@@ -85,6 +85,10 @@ pub struct RunContainerStepUseCase {
     /// The node's network for steps that reach public hosts (core's
     /// `spec.storage.git.step_network`, AEGIS ADR-141 F7, ADR-136 G12).
     egress_network: Option<String>,
+    /// Where a step's `((secret.PATH#FIELD))` env references are read: the
+    /// run's own workspace store (AEGIS ADR-157 D4). Unset: no step may name
+    /// one.
+    secrets: std::sync::OnceLock<Arc<crate::infrastructure::secrets_manager::SecretsManager>>,
 }
 
 /// The network mode a ContainerRun state names to reach package registries
@@ -436,6 +440,7 @@ impl RunContainerStepUseCase {
             repositories: std::sync::OnceLock::new(),
             attachments: std::sync::OnceLock::new(),
             trees: std::sync::OnceLock::new(),
+            secrets: std::sync::OnceLock::new(),
             egress_network: None,
         }
     }
@@ -472,6 +477,78 @@ impl RunContainerStepUseCase {
 
     /// The node's network for `network_mode: egress` steps (AEGIS ADR-141
     /// F7); `None` refuses them.
+    /// The store a step's secret references are read from (AEGIS ADR-157 D4).
+    pub fn with_secrets(
+        self,
+        secrets: Arc<crate::infrastructure::secrets_manager::SecretsManager>,
+    ) -> Self {
+        let _ = self.secrets.set(secrets);
+        self
+    }
+
+    /// Read each `((secret.PATH#FIELD))` in the step's env from the run's own
+    /// workspace and fill it in. A system or shared tenant names none; a
+    /// reference that cannot be read refuses the step, naming it, never a
+    /// value. Answers the values read, so the output can be scrubbed.
+    async fn resolve_step_secrets(
+        &self,
+        input: &mut RunContainerStepInput,
+    ) -> Result<
+        std::collections::HashMap<crate::domain::workspace_secrets::SecretRef, String>,
+        RunContainerStepError,
+    > {
+        use crate::domain::workspace_secrets::{references, render};
+        let mut wanted = Vec::new();
+        for value in input.env.values() {
+            wanted.extend(
+                references(value)
+                    .map_err(RunContainerStepError::Refused)?
+                    .into_iter()
+                    .map(|(_, r)| r),
+            );
+        }
+        let mut values = std::collections::HashMap::new();
+        if wanted.is_empty() {
+            return Ok(values);
+        }
+        let tenant = &input.tenant_id;
+        if tenant.is_system() || !(tenant.is_team() || tenant.as_str().starts_with("u-")) {
+            return Err(RunContainerStepError::Refused(
+                "only a workspace's own run may name ((secret.…)) in a step's env".into(),
+            ));
+        }
+        let Some(store) = self.secrets.get() else {
+            return Err(RunContainerStepError::Refused(
+                "this node has no secret store for a step's ((secret.…))".into(),
+            ));
+        };
+        for r in wanted {
+            if values.contains_key(&r) {
+                continue;
+            }
+            let at = r.location(tenant);
+            let read = store
+                .read_secret_field(
+                    &at.effective_mount(),
+                    &at.path,
+                    &r.field,
+                    &crate::domain::secrets::AccessContext::system("aegis-step-secrets"),
+                )
+                .await
+                .map_err(|_| {
+                    RunContainerStepError::Refused(format!(
+                        "the step's secret {}#{} could not be read from the workspace's secrets/",
+                        r.path, r.field
+                    ))
+                })?;
+            values.insert(r, read.expose().to_string());
+        }
+        for value in input.env.values_mut() {
+            *value = render(value, &values).map_err(RunContainerStepError::Refused)?;
+        }
+        Ok(values)
+    }
+
     pub fn with_egress_network(mut self, network: Option<String>) -> Self {
         self.egress_network = network;
         self
@@ -499,6 +576,13 @@ impl RunContainerStepUseCase {
             self.put_back(step);
             return Err(refused);
         }
+        let secrets = match self.resolve_step_secrets(&mut input).await {
+            Ok(values) => values,
+            Err(refused) => {
+                self.put_back(step);
+                return Err(refused);
+            }
+        };
         let staged = match self.mount_run_attachments(&mut input).await {
             Ok(staged) => staged,
             Err(refused) => {
@@ -509,7 +593,14 @@ impl RunContainerStepUseCase {
         let result = self.execute(input).await;
         self.put_back(step);
         self.remove_attachments(staged).await;
-        Ok(result?)
+        // The run's record and the workflow never see a secret's value.
+        let mut output = result?;
+        if !secrets.is_empty() {
+            use crate::domain::workspace_secrets::scrub;
+            output.stdout = scrub(&output.stdout, &secrets);
+            output.stderr = scrub(&output.stderr, &secrets);
+        }
+        Ok(output)
     }
 
     /// The step's end: its own registrations of the run's repositories are
@@ -778,6 +869,13 @@ impl RunContainerStepUseCase {
         input: RunContainerStepInput,
     ) -> Result<RunContainerStepOutput, ContainerStepError> {
         let max_attempts = input.max_attempts.max(1);
+        // A reference reaches here only on a path that did not resolve it
+        // (a parallel step): it is refused, never run with its text.
+        if input.env.values().any(|v| v.contains("((secret.")) {
+            return Err(ContainerStepError::DockerError(
+                "a step's ((secret.…)) is read only in a single ContainerRun state".into(),
+            ));
+        }
 
         for attempt in 1..=max_attempts {
             debug!(
@@ -1142,6 +1240,73 @@ mod tests {
             workflow_execution_id: None,
             tenant_id: crate::domain::tenant::TenantId::default(),
         }
+    }
+
+    /// AEGIS ADR-157 D4: a team's step gets its secret in its env, the
+    /// workflow gets the output without it, and a run of no workspace may
+    /// name none.
+    #[tokio::test]
+    async fn a_steps_secret_reaches_its_env_and_is_scrubbed_from_its_output() {
+        use crate::domain::secrets::{AccessContext, SensitiveString};
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        let team =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let store = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+        ));
+        let at = crate::domain::workspace_secrets::SecretRef::parse("cloudflare/zaru#api_token")
+            .unwrap()
+            .location(&team);
+        store
+            .write_secret(
+                &at.effective_mount(),
+                &at.path,
+                HashMap::from([(
+                    "api_token".to_string(),
+                    SensitiveString::new("cf-T0K3N-value"),
+                )]),
+                &AccessContext::system("test"),
+            )
+            .await
+            .unwrap();
+        let echo = ContainerStepResult {
+            exit_code: 0,
+            stdout: "deployed with cf-T0K3N-value".into(),
+            stderr: String::new(),
+            duration_ms: 1,
+        };
+        let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+            "deploy".to_string(),
+            vec![StubOutcome::Success(echo)],
+        )]));
+        let uc = RunContainerStepUseCase::new(runner.clone()).with_secrets(store);
+        let mut input = make_input("deploy");
+        input.tenant_id = team;
+        input.env.insert(
+            "CLOUDFLARE_API_TOKEN".into(),
+            "((secret.cloudflare/zaru#api_token))".into(),
+        );
+        let out = uc.run(input).await.expect("the step runs");
+        assert_eq!(
+            runner.recorded_configs()[0].env["CLOUDFLARE_API_TOKEN"],
+            "cf-T0K3N-value"
+        );
+        assert_eq!(
+            out.stdout,
+            "deployed with [secret cloudflare/zaru#api_token]"
+        );
+
+        let mut shared = make_input("deploy");
+        shared
+            .env
+            .insert("T".into(), "((secret.cloudflare/zaru#api_token))".into());
+        assert!(matches!(
+            RunContainerStepUseCase::new(runner.clone())
+                .run(shared)
+                .await,
+            Err(RunContainerStepError::Refused(_))
+        ));
     }
 
     fn make_step(name: &str, command: &[&str], shell: bool) -> ContainerRunConfig {
