@@ -106,3 +106,4 @@ pub mod volume;
 pub mod webhook_source;
 pub mod workflow;
 pub mod workflow_registry;
+pub mod workspace_secrets;
