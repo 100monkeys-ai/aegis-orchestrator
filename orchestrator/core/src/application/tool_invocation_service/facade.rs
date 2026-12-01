@@ -245,6 +245,7 @@ impl ToolInvocationService {
             provider_state_service: None,
             image_generation: None,
             own_server_contexts: std::sync::Mutex::new(std::collections::HashSet::new()),
+            node_wide_families: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 

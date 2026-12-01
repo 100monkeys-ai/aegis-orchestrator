@@ -1188,7 +1188,18 @@ impl ToolInvocationService {
             .list_gateway_tools(ListToolsRequest::default(), GATEWAY_LIST_TOOLS_TIMEOUT)
             .await
         {
-            Ok(listed) => listed,
+            Ok(listed) => {
+                if let Ok(mut families) = self.node_wide_families.lock() {
+                    for item in &listed {
+                        if let Some(family) = item.name.split('.').next() {
+                            if !family.is_empty() {
+                                families.insert(family.to_string());
+                            }
+                        }
+                    }
+                }
+                listed
+            }
             Err(e) => {
                 tracing::warn!(
                     error = %e,
@@ -2470,6 +2481,13 @@ impl ToolInvocationService {
             return None;
         }
         if self.remote_tool_servers.iter().any(|name| name == family) {
+            return None;
+        }
+        if self
+            .node_wide_families
+            .lock()
+            .is_ok_and(|families| families.contains(family))
+        {
             return None;
         }
         Some(family)
