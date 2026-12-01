@@ -263,7 +263,7 @@ impl ToolInvocationService {
         }
     }
 
-    fn admits_own_servers(&self, name: &str) -> bool {
+    pub(super) fn admits_own_servers(&self, name: &str) -> bool {
         self.own_server_contexts
             .lock()
             .is_ok_and(|names| names.contains(name))
@@ -2265,7 +2265,7 @@ impl ToolInvocationService {
         let own_handover = self
             .own_mcp_call(
                 tenant_id,
-                &security_context,
+                security_context,
                 caller_identity,
                 &tool_name,
                 &args,

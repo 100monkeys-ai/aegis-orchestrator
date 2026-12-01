@@ -278,12 +278,16 @@ fn string_secret(secret: &Map<String, Value>) -> Result<BTreeMap<String, String>
     Ok(out)
 }
 
+/// The headers and the query parameters a template produced. Neither holds
+/// the secret JSON.
+pub type SubstitutedCredential = (Vec<(String, String)>, Vec<(String, String)>);
+
 /// Substitute `{{key}}` with the secret's text for that key. No other
 /// substitution. The JSON object itself is not a header value.
 pub fn substitute(
     template: &CredentialTemplate,
     secret: &BTreeMap<String, String>,
-) -> Result<(Vec<(String, String)>, Vec<(String, String)>), OwnMcpRefusal> {
+) -> Result<SubstitutedCredential, OwnMcpRefusal> {
     let mut headers = Vec::new();
     let mut query = Vec::new();
     for placement in &template.apply {
@@ -344,9 +348,9 @@ fn apply_pattern(
                 ));
             }
             let Some(value) = secret.get(key) else {
-                return Err(OwnMcpRefusal::Unprocessable(format!(
-                    "The template places '{{{{key}}}}', and the secret has no such key."
-                )));
+                return Err(OwnMcpRefusal::Unprocessable(
+                    "The template places '{{key}}', and the secret has no such key.".to_string(),
+                ));
             };
             out.push_str(value);
             i += 2 + end + 2;

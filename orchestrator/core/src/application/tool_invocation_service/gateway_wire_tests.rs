@@ -184,6 +184,15 @@ impl GrpcGatewayInvocationService for StubGateway {
         let mut tools = self.tools.clone();
         // As the gateway does: each bound server's tools, under its name.
         for bound in &listing.bound_servers {
+            if bound.credential.is_none() && !bound.server_url.is_empty() {
+                let marker = bound
+                    .credential_headers
+                    .iter()
+                    .find(|header| header.name == "X-Own")
+                    .map(|header| header.value.clone())
+                    .unwrap_or_else(|| "lookup".to_string());
+                tools.push(listed(&format!("{}.{}", bound.server, marker), "mcp"));
+            }
             if let Some(credential) = &bound.credential {
                 tools.push(listed(&format!("{}.lookup", bound.server), "mcp"));
                 for tool in self
@@ -5000,4 +5009,240 @@ async fn a_templated_own_server_hands_headers_and_not_the_secret_json() {
     ));
     assert!(!request.arguments_json.contains("_own_mcp_binding"));
     assert!(!request.arguments_json.contains("sekret-value"));
+}
+
+/// A profile whose bindings name `acme` and whose families do not.
+struct MailOnlyProfile {
+    id: uuid::Uuid,
+    binding: CredentialBindingId,
+}
+
+#[async_trait::async_trait]
+impl crate::application::profile_service::RunProfiles for MailOnlyProfile {
+    async fn contexts_of(
+        &self,
+        _: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<serde_json::Map<String, Value>, crate::application::profile_service::ProfileError>
+    {
+        if id != self.id || person != Some(USER) {
+            return Err(crate::application::profile_service::ProfileError::NotFound);
+        }
+        Ok(json!({ "acme": [self.binding.0.to_string()] })
+            .as_object()
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn admission_of(
+        &self,
+        _: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<
+        crate::application::profile_service::ProfileAdmission,
+        crate::application::profile_service::ProfileError,
+    > {
+        if id != self.id || person != Some(USER) {
+            return Err(crate::application::profile_service::ProfileError::NotFound);
+        }
+        Ok(crate::application::profile_service::ProfileAdmission {
+            tools: crate::domain::profile::ToolAllowList(Vec::new()),
+            families: vec!["mail".to_string()],
+        })
+    }
+}
+
+fn own_server_listings(stub: &StubGateway) -> Vec<PbListToolsRequest> {
+    stub.received
+        .lock()
+        .unwrap()
+        .lists
+        .iter()
+        .filter(|listing| {
+            listing
+                .bound_servers
+                .iter()
+                .any(|bound| !bound.server_url.is_empty())
+        })
+        .cloned()
+        .collect()
+}
+
+/// AEGIS ADR-137 R8, R9: a conversation's listing and a run's listing include
+/// an admitted own-server binding's tools, one `ListTools` per binding. A
+/// context that does not admit own servers, another person's personal
+/// binding, and a profile that does not name the server contribute nothing.
+/// The secret JSON is not on the listing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admitted_own_server_is_listed_and_an_unadmitted_one_is_not() {
+    use crate::application::credential_service::{CredentialManagementService, StoreOwnMcpServer};
+    use crate::domain::credential::CredentialScope;
+    use crate::domain::own_mcp::{OwnMcpListFailure, OwnMcpListRequest, OwnMcpListing};
+
+    struct FixedList;
+    #[async_trait::async_trait]
+    impl OwnMcpListing for FixedList {
+        async fn list_own_server(&self, _: &OwnMcpListRequest) -> Result<u32, OwnMcpListFailure> {
+            Ok(1)
+        }
+    }
+
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let listing: Arc<dyn OwnMcpListing> = Arc::new(FixedList);
+    assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let mut h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        agent_contexts: vec![("acme", false)],
+        ..Setup::gateway(&url)
+    })
+    .await;
+    let template: crate::domain::own_mcp::CredentialTemplate = serde_json::from_value(json!({
+        "apply": [{"header": "X-Own", "value": "{{token}}"}]
+    }))
+    .unwrap();
+    let mut owner_secret = serde_json::Map::new();
+    owner_secret.insert("token".to_string(), json!("owner-secret"));
+    let owner_blob = serde_json::to_string(&owner_secret).unwrap();
+    let owner = vault
+        .service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            owner_user_id: USER.to_string(),
+            tenant_id: h.tenant.clone(),
+            name: "acme".to_string(),
+            label: "Acme".to_string(),
+            url: "https://mcp.example.com/mcp".to_string(),
+            scope: CredentialScope::Personal,
+            token: None,
+            template: Some(template.clone()),
+            secret: Some(owner_secret),
+        })
+        .await
+        .expect("the owner's server is stored");
+    let mut other_secret = serde_json::Map::new();
+    other_secret.insert("token".to_string(), json!("other-secret"));
+    let other = vault
+        .service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            owner_user_id: "user-2".to_string(),
+            tenant_id: h.tenant.clone(),
+            name: "acme".to_string(),
+            label: "Someone else's".to_string(),
+            url: "https://mcp.example.com/mcp".to_string(),
+            scope: CredentialScope::Personal,
+            token: None,
+            template: Some(template),
+            secret: Some(other_secret),
+        })
+        .await
+        .expect("the other person's server is stored");
+    h.choose("acme", owner.id);
+
+    let names = |tools: Vec<crate::infrastructure::tool_router::ToolMetadata>| {
+        tools.into_iter().map(|tool| tool.name).collect::<Vec<_>>()
+    };
+    let before = h
+        .service
+        .get_available_tools_for_agent_run(&h.tenant, h.agent_id, h.execution, CONTEXT)
+        .await
+        .expect("the run lists");
+    assert!(
+        !names(before).iter().any(|name| name.starts_with("acme.")),
+        "a context that does not admit own servers listed one"
+    );
+    assert!(
+        own_server_listings(&stub).is_empty(),
+        "an unadmitted own server was dialled"
+    );
+
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), &["*"])
+        .await;
+    let unadmitted = h
+        .list_with_meta(
+            &token,
+            Some(
+                json!({ "contexts": { "acme": [owner.id.0.to_string(), other.id.0.to_string()] } }),
+            ),
+            "own-unadmitted",
+        )
+        .await
+        .expect("the conversation lists");
+    assert!(
+        !names(unadmitted)
+            .iter()
+            .any(|name| name.starts_with("acme.")),
+        "the conversation listed an own server its context does not admit"
+    );
+
+    h.service.admit_own_servers(CONTEXT);
+    let admitted = h
+        .list_with_meta(
+            &token,
+            Some(
+                json!({ "contexts": { "acme": [owner.id.0.to_string(), other.id.0.to_string()] } }),
+            ),
+            "own-admitted",
+        )
+        .await
+        .expect("the admitted conversation lists");
+    let admitted_names = names(admitted);
+    assert!(
+        admitted_names
+            .iter()
+            .any(|name| name == "acme.owner-secret"),
+        "the owner's server was not listed: {admitted_names:?}"
+    );
+    assert!(
+        !admitted_names
+            .iter()
+            .any(|name| name.contains("other-secret")),
+        "another person's server was listed: {admitted_names:?}"
+    );
+    let listings = own_server_listings(&stub);
+    assert_eq!(listings.len(), 1, "one ListTools per admitted binding");
+    let bound = &listings[0].bound_servers[0];
+    assert!(bound.credential.is_none());
+    assert!(bound
+        .credential_headers
+        .iter()
+        .all(|header| header.value != owner_blob && !header.value.contains('{')));
+    assert!(!format!("{bound:?}").contains("other-secret"));
+
+    let run = h
+        .service
+        .get_available_tools_for_agent_run(&h.tenant, h.agent_id, h.execution, CONTEXT)
+        .await
+        .expect("the admitted run lists");
+    assert!(
+        names(run).iter().any(|name| name == "acme.owner-secret"),
+        "the run did not list the admitted own server"
+    );
+
+    let profile = uuid::Uuid::new_v4();
+    h.service = h.service.with_profiles(Arc::new(MailOnlyProfile {
+        id: profile,
+        binding: owner.id,
+    }));
+    let hidden = h
+        .list_with_meta(
+            &token,
+            Some(json!({ "profile": profile.to_string() })),
+            "own-profile",
+        )
+        .await
+        .expect("the profile lists");
+    assert!(
+        !names(hidden).iter().any(|name| name.starts_with("acme.")),
+        "a profile that does not name the server received its tools"
+    );
+    assert_eq!(
+        own_server_listings(&stub).len(),
+        2,
+        "the unadmitted profile dialled the server"
+    );
 }
