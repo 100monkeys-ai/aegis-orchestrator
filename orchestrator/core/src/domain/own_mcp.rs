@@ -4,6 +4,7 @@
 //! ADR-158 R14–R15). The binding is a row of `credential_bindings`. The secret
 //! is OpenBao field `value`. The template is metadata, not a secret.
 
+use crate::domain::secrets::SensitiveString;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -127,7 +128,9 @@ pub struct PreparedOwnMcp {
     pub label: String,
     pub url: String,
     pub host: String,
-    pub secret_value: String,
+    /// OpenBao field `value`: the token, or the secret JSON. `Debug` prints
+    /// `[REDACTED]`.
+    pub secret_value: SensitiveString,
     pub headers: Vec<(String, String)>,
     /// Query parameters appended to `url` for the dial only. The stored
     /// `service_url` stays `url`.
@@ -188,7 +191,7 @@ pub fn prepare_own_mcp(
                 return Err(OwnMcpRefusal::Unprocessable(EMPTY_TOKEN.to_string()));
             }
             (
-                token.to_string(),
+                SensitiveString::new(token),
                 vec![("Authorization".to_string(), format!("Bearer {token}"))],
                 Vec::new(),
                 None,
@@ -207,7 +210,12 @@ pub fn prepare_own_mcp(
                     "The secret must be a JSON object of text values.".to_string(),
                 )
             })?;
-            (secret_value, headers, query, Some(template.clone()))
+            (
+                SensitiveString::new(secret_value),
+                headers,
+                query,
+                Some(template.clone()),
+            )
         }
     };
 
@@ -416,7 +424,7 @@ mod tests {
         )
         .expect("stored");
         assert_eq!(prepared.host, "mcp.example.com");
-        assert_eq!(prepared.secret_value, "sekret");
+        assert_eq!(prepared.secret_value.expose(), "sekret");
         assert_eq!(
             prepared.headers,
             vec![("Authorization".to_string(), "Bearer sekret".to_string())]
@@ -524,10 +532,10 @@ mod tests {
             prepared
                 .headers
                 .iter()
-                .all(|(_, value)| value != &prepared.secret_value),
+                .all(|(_, value)| value != prepared.secret_value.expose()),
             "the secret JSON was handed as a header"
         );
-        assert!(prepared.secret_value.contains("sekret"));
+        assert!(prepared.secret_value.expose().contains("sekret"));
         assert_eq!(
             prepared.dial_url(),
             "https://mcp.example.com/mcp?team=platform"

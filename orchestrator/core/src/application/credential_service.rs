@@ -3145,10 +3145,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
         let binding_id = CredentialBindingId::new();
         let secret_path = user_credential_path(&tenant_id, &owner_user_id, &binding_id);
         let mut secret_data = HashMap::new();
-        secret_data.insert(
-            "value".to_string(),
-            SensitiveString::new(prepared.secret_value),
-        );
+        secret_data.insert("value".to_string(), prepared.secret_value);
         self.secrets
             .write_secret(
                 &secret_path.effective_mount(),

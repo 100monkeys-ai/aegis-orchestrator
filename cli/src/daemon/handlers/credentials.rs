@@ -827,7 +827,7 @@ struct StoreOwnMcpRequest {
     #[serde(default)]
     team_id: Option<uuid::Uuid>,
     #[serde(default)]
-    token: Option<String>,
+    token: Option<SensitiveString>,
     #[serde(default)]
     credential_template: Option<aegis_orchestrator_core::domain::own_mcp::CredentialTemplate>,
     #[serde(default)]
@@ -906,7 +906,7 @@ pub(crate) async fn store_own_mcp_server_handler(
             label: payload.label,
             url: payload.url,
             scope,
-            token: payload.token.as_deref().map(SensitiveString::new),
+            token: payload.token,
             template: payload.credential_template,
             secret: payload.secret,
         })
