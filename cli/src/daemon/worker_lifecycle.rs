@@ -249,7 +249,9 @@ mod tests {
     /// the configured margin.
     #[test]
     fn token_refresh_margin_is_stored_and_accessible() {
-        let signing_key = Arc::new(SigningKey::generate(&mut rand_core::OsRng));
+        let signing_key = Arc::new(SigningKey::generate(
+            &mut ed25519_dalek::rand_core::UnwrapErr(getrandom::SysRng),
+        ));
         let node_id = NodeId(Uuid::new_v4());
         let client = NodeClusterClient::new(
             "http://localhost:50051".to_string(),

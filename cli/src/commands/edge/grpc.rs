@@ -295,10 +295,10 @@ pub fn build_rotate_request(
     })
 }
 
-/// Generate a fresh Ed25519 keypair via `OsRng`. Matches the precedent in
+/// Generate a fresh Ed25519 keypair. Matches the precedent in
 /// `cli/src/commands/node.rs` and `cli/src/commands/edge/bootstrap.rs`.
 pub fn generate_signing_key() -> SigningKey {
-    let mut csprng = OsRng;
+    let mut csprng = ed25519_dalek::rand_core::UnwrapErr(getrandom::SysRng);
     SigningKey::generate(&mut csprng)
 }
 

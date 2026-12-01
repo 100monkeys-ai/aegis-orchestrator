@@ -427,9 +427,10 @@ fn extract_cep_claim(token: &str) -> Result<String> {
 }
 
 fn generate_ed25519_keypair(path: &Path) -> Result<()> {
+    use ed25519_dalek::rand_core::UnwrapErr;
     use ed25519_dalek::SigningKey;
-    use rand_core::OsRng;
-    let mut csprng = OsRng;
+    use getrandom::SysRng;
+    let mut csprng = UnwrapErr(SysRng);
     let signing_key = SigningKey::generate(&mut csprng);
     let secret_bytes = signing_key.to_bytes();
     fs::write(path, secret_bytes).with_context(|| format!("write key to {}", path.display()))?;
