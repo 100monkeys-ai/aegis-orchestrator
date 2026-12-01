@@ -391,8 +391,9 @@ mod tests {
     /// breaking the refresh path.
     #[tokio::test]
     async fn rotate_accepts_same_key_for_token_refresh() {
-        use rand_core::OsRng;
-        let mut rng = OsRng;
+        use ed25519_dalek::rand_core::UnwrapErr;
+        use getrandom::SysRng;
+        let mut rng = UnwrapErr(SysRng);
         let signing_key = SigningKey::generate(&mut rng);
         let node_id = NodeId(uuid::Uuid::new_v4());
         let svc = make_service_and_seed(&signing_key, node_id).await;
@@ -462,8 +463,9 @@ mod tests {
     /// decode `"justbase64"` as a valid JWT signature.
     #[tokio::test]
     async fn rotate_rejects_malformed_transit_signature() {
-        use rand_core::OsRng;
-        let mut rng = OsRng;
+        use ed25519_dalek::rand_core::UnwrapErr;
+        use getrandom::SysRng;
+        let mut rng = UnwrapErr(SysRng);
         for malformed in ["justbase64", "vault::abc", "vault:notv:abc", "vault:v1:"] {
             let signing_key = SigningKey::generate(&mut rng);
             let node_id = NodeId(uuid::Uuid::new_v4());
@@ -508,8 +510,9 @@ mod tests {
     /// 30-second TTL must produce a JWT whose `exp - iat` is ~30s, not 3600s.
     #[tokio::test]
     async fn rotate_honours_configured_token_ttl() {
-        use rand_core::OsRng;
-        let mut rng = OsRng;
+        use ed25519_dalek::rand_core::UnwrapErr;
+        use getrandom::SysRng;
+        let mut rng = UnwrapErr(SysRng);
         let signing_key = SigningKey::generate(&mut rng);
         let node_id = NodeId(uuid::Uuid::new_v4());
         let svc = make_service_and_seed_with_ttl(&signing_key, node_id, 30).await;
@@ -538,8 +541,9 @@ mod tests {
 
     #[tokio::test]
     async fn rotate_accepts_distinct_new_key() {
-        use rand_core::OsRng;
-        let mut rng = OsRng;
+        use ed25519_dalek::rand_core::UnwrapErr;
+        use getrandom::SysRng;
+        let mut rng = UnwrapErr(SysRng);
         let signing_key = SigningKey::generate(&mut rng);
         let new_key = SigningKey::generate(&mut rng);
         let node_id = NodeId(uuid::Uuid::new_v4());
