@@ -122,6 +122,8 @@ async fn migration_042_keeps_existing_rows_and_stores_a_bindings_reach() {
         workspace_id: None,
         login: None,
         grounded_at: now.trunc_subsecs(6),
+        host: None,
+        tool_count: None,
     };
     let binding = UserCredentialBinding {
         id,
@@ -145,6 +147,7 @@ async fn migration_042_keeps_existing_rows_and_stores_a_bindings_reach() {
             mailbox: None,
             reach: Some(reach.clone()),
             calendar: None,
+            credential_template: None,
         },
         grants: Vec::new(),
         created_at: now,
@@ -162,6 +165,8 @@ async fn migration_042_keeps_existing_rows_and_stores_a_bindings_reach() {
         workspace_id: None,
         login: None,
         grounded_at: now.trunc_subsecs(6),
+        host: None,
+        tool_count: None,
     });
     repo.save(&apex).await.expect("rewrite");
     let read = repo.find_by_id(&id).await.unwrap().expect("reads back");

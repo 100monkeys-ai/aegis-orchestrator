@@ -1170,6 +1170,7 @@ impl Vault {
                 mailbox: None,
                 reach: None,
                 calendar: None,
+                credential_template: None,
             },
             grants: Vec::new(),
             created_at: now,
@@ -3719,6 +3720,8 @@ fn instance_reach(slug: &str) -> Option<crate::domain::credential::BindingReach>
         workspace_id: None,
         login: None,
         grounded_at: chrono::Utc::now(),
+        host: None,
+        tool_count: None,
     })
 }
 
@@ -3760,6 +3763,8 @@ impl ThreeBindings {
                     workspace_id: None,
                     login: None,
                     grounded_at: chrono::Utc::now(),
+                    host: None,
+                    tool_count: None,
                 }),
             )
             .await;
@@ -4895,4 +4900,104 @@ async fn an_answered_bound_listing_still_adds_the_bound_servers_tools() {
     let listed = h.list_with_meta(&token, Some(meta), "n-1").await.unwrap();
     assert_eq!(names(&listed), vec![lookup]);
     assert_carbon_forge_was_listed(&stub);
+}
+
+/// AEGIS ADR-137 R8: a call of a person's own server, in a context that
+/// admits own servers, with no binding, is refused and nothing is dialled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_server_with_no_binding_is_refused_and_nothing_is_sent() {
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        ..Setup::gateway(&url)
+    })
+    .await;
+    h.service.admit_own_servers(CONTEXT);
+
+    let err = h
+        .call(h.execution, "linear.search")
+        .await
+        .expect_err("no binding");
+    let refusal = err.refusal();
+    assert_eq!(refusal.code, "CREDENTIAL_BINDING_REQUIRED");
+    assert_eq!(
+        refusal.message,
+        crate::domain::own_mcp::binding_required_sentence("linear")
+    );
+    assert!(
+        stub.received.lock().unwrap().tools.is_empty(),
+        "the gateway was dialled"
+    );
+}
+
+/// AEGIS ADR-158 R15: a templated server's call carries the substituted
+/// headers and the dial URL, and not the secret JSON.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_templated_own_server_hands_headers_and_not_the_secret_json() {
+    use crate::application::credential_service::{CredentialManagementService, StoreOwnMcpServer};
+    use crate::domain::credential::CredentialScope;
+    use crate::domain::own_mcp::{OwnMcpListFailure, OwnMcpListRequest, OwnMcpListing};
+
+    struct FixedList;
+    #[async_trait::async_trait]
+    impl OwnMcpListing for FixedList {
+        async fn list_own_server(&self, _: &OwnMcpListRequest) -> Result<u32, OwnMcpListFailure> {
+            Ok(1)
+        }
+    }
+
+    let stub = StubGateway::new(vec![listed("acme.search", "mcp")], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let listing: Arc<dyn OwnMcpListing> = Arc::new(FixedList);
+    assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        ..Setup::gateway(&url)
+    })
+    .await;
+    h.service.admit_own_servers(CONTEXT);
+    let template = serde_json::from_value(json!({
+        "apply": [{"header": "Authorization", "value": "Bearer {{token}}"}]
+    }))
+    .unwrap();
+    let mut secret = serde_json::Map::new();
+    secret.insert("token".to_string(), json!("sekret-value"));
+    vault
+        .service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            owner_user_id: USER.to_string(),
+            tenant_id: h.tenant.clone(),
+            name: "acme".to_string(),
+            label: "Acme".to_string(),
+            url: "https://mcp.example.com/mcp".to_string(),
+            scope: CredentialScope::Personal,
+            token: None,
+            template: Some(template),
+            secret: Some(secret),
+        })
+        .await
+        .expect("stored");
+
+    h.call(h.execution, "acme.search")
+        .await
+        .expect("the call reaches the gateway");
+    let sent = stub.received.lock().unwrap().tools.clone();
+    assert_eq!(sent.len(), 1, "the call was dialled once");
+    let request = &sent[0];
+    assert!(request.credential.is_none());
+    assert_eq!(request.server_url, "https://mcp.example.com/mcp");
+    assert!(request
+        .credential_headers
+        .iter()
+        .any(|header| { header.name == "Authorization" && header.value == "Bearer sekret-value" }));
+    assert!(request.credential_headers.iter().all(
+        |header| !header.value.contains("sekret-value") || header.value.starts_with("Bearer ")
+    ));
+    assert!(!request.arguments_json.contains("_own_mcp_binding"));
+    assert!(!request.arguments_json.contains("sekret-value"));
 }

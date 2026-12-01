@@ -1,0 +1,554 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! A person's, team's, or tenant's own remote MCP server (AEGIS ADR-137 R1–R2,
+//! ADR-158 R14–R15). The binding is a row of `credential_bindings`. The secret
+//! is OpenBao field `value`. The template is metadata, not a secret.
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+/// What the orchestrator asks the gateway to list before it stores a server.
+#[derive(Debug, Clone)]
+pub struct OwnMcpListRequest {
+    pub server: String,
+    pub server_url: String,
+    pub headers: Vec<(String, String)>,
+}
+
+/// A listing that did not yield tools.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnMcpListFailure {
+    Refused { code: String, text: String },
+    Unreachable,
+}
+
+/// Lists one own server's tools through the SEAL gateway (ADR-137 R7).
+/// The gateway dials `server_url` and sends `headers`. It does not read
+/// OpenBao.
+#[async_trait]
+pub trait OwnMcpListing: Send + Sync {
+    async fn list_own_server(&self, request: &OwnMcpListRequest) -> Result<u32, OwnMcpListFailure>;
+}
+
+/// What `POST /v1/credentials/mcp-servers` refuses before anything is stored
+/// or dialled. The sentence is the one a person reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnMcpRefusal {
+    /// 422 with [`Self::sentence`].
+    Unprocessable(String),
+    /// 403. Nothing is stored.
+    Forbidden,
+    /// The gateway could not be reached. 502. Nothing is stored.
+    GatewayUnreachable,
+}
+
+impl OwnMcpRefusal {
+    pub fn sentence(&self) -> &str {
+        match self {
+            Self::Unprocessable(sentence) => sentence,
+            Self::Forbidden => FORBIDDEN,
+            Self::GatewayUnreachable => GATEWAY_UNREACHABLE,
+        }
+    }
+}
+
+pub const FORBIDDEN: &str = "Only a tenant administrator, or an administrator of that team, can add a server for a team or a tenant.";
+
+pub const GATEWAY_UNREACHABLE: &str =
+    "The server was not stored: the platform could not reach its gateway to list the server's tools.";
+
+pub const EMPTY_TOKEN: &str =
+    "Paste the token the server gave you; a server that needs no token cannot be added yet.";
+
+pub const EMPTY_LABEL: &str = "Give the server a label you will recognise in the context list.";
+
+pub const URL_REFUSAL: &str =
+    "The server's address must be an https address on port 443, with no user or password in it.";
+
+/// R8. `<name>` is the server's name.
+pub fn binding_required_sentence(name: &str) -> String {
+    format!("This tool needs your own server '{name}', chosen for this conversation or run.")
+}
+
+pub fn name_refusal(name: &str) -> String {
+    format!(
+        "The server's name must be 1 to 40 lowercase letters, digits and hyphens; its tools are called {name}.<tool>."
+    )
+}
+
+pub fn reserved_refusal(name: &str) -> String {
+    format!("'{name}' is already the name of a tool family on this platform; choose another.")
+}
+
+pub fn listing_refused(host: &str, code: &str, text: &str) -> String {
+    format!("The server was not stored: listing its tools at {host} was refused ({code}): {text}")
+}
+
+pub fn listing_empty(host: &str) -> String {
+    format!("The server was not stored: {host} lists no tools for this token.")
+}
+
+/// One placement of a credential template (ADR-158 R15). Exactly one of
+/// `header` and `query` is set. `value` is a pattern whose `{{placeholders}}`
+/// are keys of the secret JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialPlacement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    pub value: String,
+}
+
+/// The non-secret template stored as `metadata.credential_template`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialTemplate {
+    pub apply: Vec<CredentialPlacement>,
+}
+
+/// Headers and the dial URL for one call. The secret JSON is not here.
+#[derive(Debug, Clone)]
+pub struct OwnMcpHandover {
+    pub binding_id: crate::domain::credential::CredentialBindingId,
+    pub server_url: String,
+    pub headers: Vec<(String, String)>,
+}
+
+/// What a successful check of the body is ready to store and to hand the
+/// gateway. `secret_value` is OpenBao field `value` and is never returned
+/// by a route.
+#[derive(Debug)]
+pub struct PreparedOwnMcp {
+    pub name: String,
+    pub label: String,
+    pub url: String,
+    pub host: String,
+    pub secret_value: String,
+    pub headers: Vec<(String, String)>,
+    /// Query parameters appended to `url` for the dial only. The stored
+    /// `service_url` stays `url`.
+    pub query: Vec<(String, String)>,
+    pub template: Option<CredentialTemplate>,
+}
+
+impl PreparedOwnMcp {
+    /// The address the gateway dials: `url`, plus the template's query
+    /// placements.
+    pub fn dial_url(&self) -> String {
+        if self.query.is_empty() {
+            return self.url.clone();
+        }
+        let mut url = match url::Url::parse(&self.url) {
+            Ok(url) => url,
+            Err(_) => return self.url.clone(),
+        };
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (name, value) in &self.query {
+                pairs.append_pair(name, value);
+            }
+        }
+        url.to_string()
+    }
+}
+
+/// Check the body of `POST /v1/credentials/mcp-servers` (ADR-137 R2, ADR-158
+/// R15). `reserved` is the platform's tool families, `imap`, and
+/// `seal_gateway.remote_servers`. Nothing here dials or stores.
+pub fn prepare_own_mcp(
+    name: &str,
+    label: &str,
+    url: &str,
+    token: Option<&str>,
+    template: Option<&CredentialTemplate>,
+    secret: Option<&Map<String, Value>>,
+    reserved: &[String],
+) -> Result<PreparedOwnMcp, OwnMcpRefusal> {
+    if !valid_name(name) {
+        return Err(OwnMcpRefusal::Unprocessable(name_refusal(name)));
+    }
+    if reserved.iter().any(|family| family == name) {
+        return Err(OwnMcpRefusal::Unprocessable(reserved_refusal(name)));
+    }
+    let label = label.trim();
+    if label.is_empty() {
+        return Err(OwnMcpRefusal::Unprocessable(EMPTY_LABEL.to_string()));
+    }
+    let host =
+        https_host(url).ok_or_else(|| OwnMcpRefusal::Unprocessable(URL_REFUSAL.to_string()))?;
+
+    let (secret_value, headers, query, stored_template) = match template {
+        None => {
+            let token = token.unwrap_or("");
+            if token.is_empty() {
+                return Err(OwnMcpRefusal::Unprocessable(EMPTY_TOKEN.to_string()));
+            }
+            (
+                token.to_string(),
+                vec![("Authorization".to_string(), format!("Bearer {token}"))],
+                Vec::new(),
+                None,
+            )
+        }
+        Some(template) => {
+            if template.apply.is_empty() || !template_has_placeholder(template) {
+                return Err(OwnMcpRefusal::Unprocessable(EMPTY_TOKEN.to_string()));
+            }
+            let secret =
+                secret.ok_or_else(|| OwnMcpRefusal::Unprocessable(EMPTY_TOKEN.to_string()))?;
+            let secret_strings = string_secret(secret)?;
+            let (headers, query) = substitute(template, &secret_strings)?;
+            let secret_value = serde_json::to_string(secret).map_err(|_| {
+                OwnMcpRefusal::Unprocessable(
+                    "The secret must be a JSON object of text values.".to_string(),
+                )
+            })?;
+            (secret_value, headers, query, Some(template.clone()))
+        }
+    };
+
+    Ok(PreparedOwnMcp {
+        name: name.to_string(),
+        label: label.to_string(),
+        url: url.to_string(),
+        host,
+        secret_value,
+        headers,
+        query,
+        template: stored_template,
+    })
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 40
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn https_host(url: &str) -> Option<String> {
+    if url.len() > 2048 {
+        return None;
+    }
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    // `https:///mcp` parses as a host with no authority in the text.
+    let after_scheme = url.trim().trim_start_matches("https://");
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_string();
+    if host.is_empty() {
+        return None;
+    }
+    let port = parsed.port_or_known_default()?;
+    if port != 443 {
+        return None;
+    }
+    Some(host)
+}
+
+fn template_has_placeholder(template: &CredentialTemplate) -> bool {
+    template
+        .apply
+        .iter()
+        .any(|placement| placeholder_keys(&placement.value).next().is_some())
+}
+
+fn string_secret(secret: &Map<String, Value>) -> Result<BTreeMap<String, String>, OwnMcpRefusal> {
+    let mut out = BTreeMap::new();
+    for (key, value) in secret {
+        let Some(text) = value.as_str() else {
+            return Err(OwnMcpRefusal::Unprocessable(
+                "Each value in the secret must be text.".to_string(),
+            ));
+        };
+        out.insert(key.clone(), text.to_string());
+    }
+    Ok(out)
+}
+
+/// Substitute `{{key}}` with the secret's text for that key. No other
+/// substitution. The JSON object itself is not a header value.
+pub fn substitute(
+    template: &CredentialTemplate,
+    secret: &BTreeMap<String, String>,
+) -> Result<(Vec<(String, String)>, Vec<(String, String)>), OwnMcpRefusal> {
+    let mut headers = Vec::new();
+    let mut query = Vec::new();
+    for placement in &template.apply {
+        let value = apply_pattern(&placement.value, secret)?;
+        match (&placement.header, &placement.query) {
+            (Some(name), None) => {
+                check_field_name(name)?;
+                if value.chars().any(|c| c == '\r' || c == '\n') {
+                    return Err(OwnMcpRefusal::Unprocessable(
+                        "A header value must not contain a line break.".to_string(),
+                    ));
+                }
+                headers.push((name.clone(), value));
+            }
+            (None, Some(name)) => {
+                check_field_name(name)?;
+                query.push((name.clone(), value));
+            }
+            _ => {
+                return Err(OwnMcpRefusal::Unprocessable(
+                    "Each template placement names a header or a query parameter, and not both."
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    Ok((headers, query))
+}
+
+fn check_field_name(name: &str) -> Result<(), OwnMcpRefusal> {
+    if name.is_empty() || name.chars().any(|c| c.is_control() || c == ':' || c == ' ') {
+        return Err(OwnMcpRefusal::Unprocessable(
+            "A template placement's name must be a single token.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn apply_pattern(
+    pattern: &str,
+    secret: &BTreeMap<String, String>,
+) -> Result<String, OwnMcpRefusal> {
+    let mut out = String::new();
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            let rest = &pattern[i + 2..];
+            let Some(end) = rest.find("}}") else {
+                return Err(OwnMcpRefusal::Unprocessable(
+                    "The template has a placeholder this platform does not substitute.".to_string(),
+                ));
+            };
+            let key = rest[..end].trim();
+            if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(OwnMcpRefusal::Unprocessable(
+                    "The template has a placeholder this platform does not substitute.".to_string(),
+                ));
+            }
+            let Some(value) = secret.get(key) else {
+                return Err(OwnMcpRefusal::Unprocessable(format!(
+                    "The template places '{{{{key}}}}', and the secret has no such key."
+                )));
+            };
+            out.push_str(value);
+            i += 2 + end + 2;
+        } else {
+            let ch = pattern[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Ok(out)
+}
+
+fn placeholder_keys(pattern: &str) -> impl Iterator<Item = &str> {
+    pattern.match_indices("{{").filter_map(move |(at, _)| {
+        let rest = &pattern[at + 2..];
+        let end = rest.find("}}")?;
+        let key = rest[..end].trim();
+        if key.is_empty() {
+            None
+        } else {
+            Some(key)
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn reserved() -> Vec<String> {
+        [
+            "aegis",
+            "fs",
+            "cmd",
+            "web",
+            "mail",
+            "imap",
+            "github",
+            "nuclear-notes",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    }
+
+    fn prepare(
+        name: &str,
+        label: &str,
+        url: &str,
+        token: Option<&str>,
+    ) -> Result<PreparedOwnMcp, OwnMcpRefusal> {
+        prepare_own_mcp(name, label, url, token, None, None, &reserved())
+    }
+
+    #[test]
+    fn a_personal_token_is_a_bearer_header_and_not_refused() {
+        let prepared = prepare(
+            "linear",
+            "Work",
+            "https://mcp.example.com/mcp",
+            Some("sekret"),
+        )
+        .expect("stored");
+        assert_eq!(prepared.host, "mcp.example.com");
+        assert_eq!(prepared.secret_value, "sekret");
+        assert_eq!(
+            prepared.headers,
+            vec![("Authorization".to_string(), "Bearer sekret".to_string())]
+        );
+        assert!(prepared.template.is_none());
+        assert_eq!(prepared.dial_url(), "https://mcp.example.com/mcp");
+    }
+
+    #[test]
+    fn an_empty_token_is_refused_with_r2s_sentence() {
+        let err = prepare("linear", "Work", "https://mcp.example.com/mcp", Some("")).unwrap_err();
+        assert_eq!(err.sentence(), EMPTY_TOKEN);
+    }
+
+    #[test]
+    fn a_non_https_address_and_a_port_other_than_443_are_refused() {
+        for url in [
+            "http://mcp.example.com/mcp",
+            "https://mcp.example.com:8443/mcp",
+            "https://user:pw@mcp.example.com/mcp",
+            "https:///mcp",
+        ] {
+            let err = prepare("linear", "Work", url, Some("sekret")).unwrap_err();
+            assert_eq!(err.sentence(), URL_REFUSAL, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_reserved_name_is_refused() {
+        let err = prepare(
+            "github",
+            "Work",
+            "https://mcp.example.com/mcp",
+            Some("sekret"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.sentence(),
+            "'github' is already the name of a tool family on this platform; choose another."
+        );
+    }
+
+    #[test]
+    fn a_name_of_the_wrong_shape_is_refused() {
+        let err = prepare(
+            "GitHub",
+            "Work",
+            "https://mcp.example.com/mcp",
+            Some("sekret"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.sentence(),
+            "The server's name must be 1 to 40 lowercase letters, digits and hyphens; its tools are called GitHub.<tool>."
+        );
+    }
+
+    #[test]
+    fn an_empty_label_is_refused() {
+        let err = prepare(
+            "linear",
+            "  ",
+            "https://mcp.example.com/mcp",
+            Some("sekret"),
+        )
+        .unwrap_err();
+        assert_eq!(err.sentence(), EMPTY_LABEL);
+    }
+
+    #[test]
+    fn a_template_substitutes_headers_and_does_not_hand_the_json() {
+        let template = CredentialTemplate {
+            apply: vec![
+                CredentialPlacement {
+                    header: Some("Authorization".to_string()),
+                    query: None,
+                    value: "Bearer {{token}}".to_string(),
+                },
+                CredentialPlacement {
+                    header: None,
+                    query: Some("team".to_string()),
+                    value: "{{team}}".to_string(),
+                },
+            ],
+        };
+        let secret = json!({"token": "sekret", "team": "platform"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let prepared = prepare_own_mcp(
+            "linear",
+            "Work",
+            "https://mcp.example.com/mcp",
+            None,
+            Some(&template),
+            Some(&secret),
+            &reserved(),
+        )
+        .expect("template");
+        assert_eq!(
+            prepared.headers,
+            vec![("Authorization".to_string(), "Bearer sekret".to_string())]
+        );
+        assert!(
+            prepared
+                .headers
+                .iter()
+                .all(|(_, value)| value != &prepared.secret_value),
+            "the secret JSON was handed as a header"
+        );
+        assert!(prepared.secret_value.contains("sekret"));
+        assert_eq!(
+            prepared.dial_url(),
+            "https://mcp.example.com/mcp?team=platform"
+        );
+    }
+
+    #[test]
+    fn a_template_with_no_secret_keys_is_refused_like_an_empty_token() {
+        let template = CredentialTemplate {
+            apply: vec![CredentialPlacement {
+                header: Some("X-Static".to_string()),
+                query: None,
+                value: "constant".to_string(),
+            }],
+        };
+        let err = prepare_own_mcp(
+            "linear",
+            "Work",
+            "https://mcp.example.com/mcp",
+            None,
+            Some(&template),
+            Some(&Map::new()),
+            &reserved(),
+        )
+        .unwrap_err();
+        assert_eq!(err.sentence(), EMPTY_TOKEN);
+    }
+}

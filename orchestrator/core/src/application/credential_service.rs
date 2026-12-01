@@ -523,6 +523,21 @@ pub struct StoreApiKeyCommand {
     pub credential_type: CredentialType,
 }
 
+/// `POST /v1/credentials/mcp-servers` (AEGIS ADR-137 R1, ADR-158 R14–R15).
+pub struct StoreOwnMcpServer {
+    pub owner_user_id: String,
+    pub tenant_id: TenantId,
+    pub name: String,
+    pub label: String,
+    pub url: String,
+    pub scope: CredentialScope,
+    /// Set for a personal binding with no template.
+    pub token: Option<SensitiveString>,
+    pub template: Option<crate::domain::own_mcp::CredentialTemplate>,
+    /// The secret JSON object when `template` is set. Not logged.
+    pub secret: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
 /// Command object for [`CredentialManagementService::create_imap_mailbox`]
 /// (AEGIS ADR-125 D1).
 #[derive(Debug)]
@@ -654,6 +669,13 @@ pub trait CredentialManagementService: Send + Sync {
     ///
     /// Returns the [`CredentialBindingId`] of the newly created binding.
     async fn store_api_key(&self, cmd: StoreApiKeyCommand) -> anyhow::Result<CredentialBindingId>;
+
+    /// Store a person's, team's, or tenant's own remote MCP server
+    /// (AEGIS ADR-137 R1, R2, R7 and ADR-158 R14, R15).
+    async fn store_own_mcp_server(
+        &self,
+        cmd: StoreOwnMcpServer,
+    ) -> Result<UserCredentialBinding, crate::domain::own_mcp::OwnMcpRefusal>;
 
     /// Create an `imap` mailbox binding (AEGIS ADR-125 D1) after an IMAP
     /// session (LOGIN, SELECT INBOX, LOGOUT) and an SMTP session (EHLO,
@@ -923,6 +945,19 @@ pub trait ToolCredentialSource: Send + Sync {
     /// can name the session's own agent. `Ok(None)` when they hold none, or
     /// when its OAuth token can no longer be refreshed. The default answers
     /// none.
+    /// The headers and dial URL for a person's, team's, or tenant's own MCP
+    /// server, or `Ok(None)` when the caller may not use one. The secret
+    /// JSON is not in the headers. The default answers none.
+    async fn own_mcp_handover(
+        &self,
+        _tenant_id: &TenantId,
+        _user_id: &str,
+        _server: &str,
+        _chosen: Option<CredentialBindingId>,
+    ) -> anyhow::Result<Option<crate::domain::own_mcp::OwnMcpHandover>> {
+        Ok(None)
+    }
+
     async fn own_server_credential(
         &self,
         _tenant_id: &TenantId,
@@ -1195,6 +1230,9 @@ impl ContextBinding {
                 crate::domain::credential::ReachKind::Account => {
                     reach.login.clone().unwrap_or_else(|| "unknown".to_string())
                 }
+                crate::domain::credential::ReachKind::Server => {
+                    reach.host.clone().unwrap_or_else(|| "unknown".to_string())
+                }
             },
             None => "unknown".to_string(),
         }
@@ -1294,6 +1332,103 @@ impl ToolCredentialSource for StandardCredentialManagementService {
         }
         self.active_context_bindings(tenant_id, user_id, &CredentialProvider::new(server))
             .await
+    }
+
+    async fn own_mcp_handover(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+        server: &str,
+        chosen: Option<CredentialBindingId>,
+    ) -> anyhow::Result<Option<crate::domain::own_mcp::OwnMcpHandover>> {
+        use crate::domain::own_mcp::{substitute, OwnMcpHandover};
+        let mut bindings = self.repo.find_by_owner(tenant_id, user_id).await?;
+        for extra in self.repo.find_by_tenant(tenant_id).await? {
+            if !bindings.iter().any(|have| have.id == extra.id) {
+                bindings.push(extra);
+            }
+        }
+        let registered = self
+            .remote_grounding
+            .get()
+            .map(|handle| {
+                handle
+                    .servers
+                    .iter()
+                    .map(|server| server.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut usable = Vec::new();
+        for binding in bindings {
+            if binding.provider.as_str() != server
+                || binding.credential_type != CredentialType::Secret
+                || binding.metadata.service_url.is_none()
+                || registered.iter().any(|name| name == server)
+            {
+                continue;
+            }
+            if self.may_use_on_call(user_id, &binding).await? {
+                usable.push(binding);
+            }
+        }
+        usable.sort_by_key(|binding| std::cmp::Reverse((binding.created_at, binding.id.0)));
+        let binding = match chosen {
+            Some(id) => usable.into_iter().find(|binding| binding.id == id),
+            None => usable.into_iter().next(),
+        };
+        let Some(binding) = binding else {
+            return Ok(None);
+        };
+        let url = binding.metadata.service_url.clone().unwrap_or_default();
+        let template = binding.metadata.credential_template.clone();
+        let binding_id = binding.id;
+        let Some(value) = self.binding_secret(binding, ValueReader::Platform).await? else {
+            return Ok(None);
+        };
+        let (headers, query) = if let Some(template) = template.as_ref() {
+            let parsed: serde_json::Value = serde_json::from_str(value.expose())
+                .map_err(|e| anyhow!("own MCP secret is not JSON: {e}"))?;
+            let object = parsed
+                .as_object()
+                .ok_or_else(|| anyhow!("own MCP secret is not a JSON object"))?;
+            let mut strings = std::collections::BTreeMap::new();
+            for (key, item) in object {
+                let Some(text) = item.as_str() else {
+                    continue;
+                };
+                strings.insert(key.clone(), text.to_string());
+            }
+            substitute(template, &strings)
+                .map_err(|refusal| anyhow!(refusal.sentence().to_string()))?
+        } else {
+            (
+                vec![(
+                    "Authorization".to_string(),
+                    format!("Bearer {}", value.expose()),
+                )],
+                Vec::new(),
+            )
+        };
+        let server_url = if query.is_empty() {
+            url
+        } else {
+            let mut parsed = url::Url::parse(&url).unwrap_or_else(|_| {
+                url::Url::parse("https://invalid.invalid").expect("static url")
+            });
+            {
+                let mut pairs = parsed.query_pairs_mut();
+                for (name, item) in &query {
+                    pairs.append_pair(name, item);
+                }
+            }
+            parsed.to_string()
+        };
+        Ok(Some(OwnMcpHandover {
+            binding_id,
+            server_url,
+            headers,
+        }))
     }
 
     async fn own_server_credential(
@@ -1977,6 +2112,8 @@ pub fn account_reach_from_grounding(
         workspace_id: None,
         login: Some(login.to_string()),
         grounded_at,
+        host: None,
+        tool_count: None,
     })
 }
 
@@ -2015,6 +2152,8 @@ pub fn reach_from_grounding(
             workspace_id: None,
             login: None,
             grounded_at,
+            host: None,
+            tool_count: None,
         }),
         _ => Ok(BindingReach {
             kind: ReachKind::Apex,
@@ -2023,6 +2162,8 @@ pub fn reach_from_grounding(
             workspace_id: None,
             login: None,
             grounded_at,
+            host: None,
+            tool_count: None,
         }),
     }
 }
@@ -2119,6 +2260,15 @@ pub struct StandardCredentialManagementService {
     /// V7), set by [`Self::with_vault_audit`]. Unset, a use is logged at
     /// error as a row not written.
     vault_audit: Option<Arc<dyn VaultAuditSink>>,
+    /// The team aggregate, so a tenant binding can be stored only by an
+    /// administrator of the team anchored at the caller's tenant. There is
+    /// no tenant-administrator role distinct from that membership.
+    team_repo: Option<Arc<dyn crate::domain::team::TeamRepository>>,
+    /// Lists an own MCP server's tools through the gateway before the
+    /// binding is stored (AEGIS ADR-137 R7). Unset: the store is refused
+    /// and nothing is written.
+    own_mcp_listing:
+        std::sync::OnceLock<std::sync::Weak<dyn crate::domain::own_mcp::OwnMcpListing>>,
 }
 
 impl StandardCredentialManagementService {
@@ -2152,6 +2302,8 @@ impl StandardCredentialManagementService {
             mail_userinfo_url: MAIL_USERINFO_URL.to_string(),
             remote_grounding: std::sync::OnceLock::new(),
             vault_audit: None,
+            team_repo: None,
+            own_mcp_listing: std::sync::OnceLock::new(),
         }
     }
 
@@ -2177,6 +2329,8 @@ impl StandardCredentialManagementService {
             mail_userinfo_url: MAIL_USERINFO_URL.to_string(),
             remote_grounding: std::sync::OnceLock::new(),
             vault_audit: None,
+            team_repo: None,
+            own_mcp_listing: std::sync::OnceLock::new(),
         }
     }
 
@@ -2211,6 +2365,25 @@ impl StandardCredentialManagementService {
     pub fn with_membership_repo(mut self, repo: Arc<dyn MembershipRepository>) -> Self {
         self.membership_repo = Some(repo);
         self
+    }
+
+    /// The team aggregate a tenant-scoped server is authorised against.
+    /// A tenant administrator is an owner or admin of the team anchored at
+    /// the caller's tenant (`MembershipRole::can_manage_membership`). There
+    /// is no separate tenant-administrator role, and no role named team
+    /// administrator: owner and admin both manage that team.
+    pub fn with_team_repo(mut self, repo: Arc<dyn crate::domain::team::TeamRepository>) -> Self {
+        self.team_repo = Some(repo);
+        self
+    }
+
+    /// Hand the service the gateway listing used before an own MCP server
+    /// is stored. Set once.
+    pub fn set_own_mcp_listing(
+        &self,
+        listing: std::sync::Weak<dyn crate::domain::own_mcp::OwnMcpListing>,
+    ) -> bool {
+        self.own_mcp_listing.set(listing).is_ok()
     }
 
     /// Hand the service the grounding of remote servers' tokens and the
@@ -2364,6 +2537,64 @@ impl StandardCredentialManagementService {
         }
     }
 
+    /// Whether `user_id` is an owner or admin of `team_id`. There is no
+    /// membership role named team administrator; owner and admin both manage.
+    async fn manages_team(&self, user_id: &str, team_id: uuid::Uuid) -> anyhow::Result<bool> {
+        let Some(memberships) = self.membership_repo.as_ref() else {
+            return Ok(false);
+        };
+        let member = memberships
+            .find_by_team(&TeamId(team_id))
+            .await
+            .map_err(|e| anyhow!("team membership lookup failed: {e}"))?
+            .into_iter()
+            .find(|m| m.user_id == user_id && m.status == MembershipStatus::Active);
+        Ok(member.is_some_and(|m| m.role.can_manage_membership()))
+    }
+
+    /// Whether `user_id` administers the team anchored at `tenant_id`. That
+    /// is the tenant administrator this codebase has: the same owner or
+    /// admin membership, not a distinct role.
+    async fn manages_tenant(&self, user_id: &str, tenant_id: &TenantId) -> anyhow::Result<bool> {
+        let Some(teams) = self.team_repo.as_ref() else {
+            return Ok(false);
+        };
+        let Some(team) = teams
+            .find_by_tenant_id(tenant_id)
+            .await
+            .map_err(|e| anyhow!("team lookup failed: {e}"))?
+        else {
+            return Ok(false);
+        };
+        self.manages_team(user_id, team.id.0).await
+    }
+
+    /// Whether `user_id` may use `binding` on a call: their own personal
+    /// binding, a team binding of a team they belong to, or a tenant binding
+    /// of their tenant.
+    async fn may_use_on_call(
+        &self,
+        user_id: &str,
+        binding: &UserCredentialBinding,
+    ) -> anyhow::Result<bool> {
+        if binding.status != CredentialStatus::Active {
+            return Ok(false);
+        }
+        match binding.scope {
+            CredentialScope::Personal => Ok(binding.owner_user_id == user_id),
+            CredentialScope::Tenant => Ok(true),
+            CredentialScope::Team { team_id } => {
+                let Some(memberships) = self.membership_repo.as_ref() else {
+                    return Ok(false);
+                };
+                memberships
+                    .is_active_member(user_id, &TeamId(team_id))
+                    .await
+                    .map_err(|e| anyhow!("team membership lookup failed: {e}"))
+            }
+        }
+    }
+
     /// Whether `actor` may perform `access` on `binding`.
     async fn may_access(
         &self,
@@ -2379,6 +2610,15 @@ impl StandardCredentialManagementService {
         };
         if &binding.owner_user_id == user_id && &binding.tenant_id == tenant_id {
             return Ok(true);
+        }
+        if binding.scope == CredentialScope::Tenant {
+            if &binding.tenant_id != tenant_id {
+                return Ok(false);
+            }
+            if access == BindingAccess::Read {
+                return Ok(true);
+            }
+            return self.manages_tenant(user_id, tenant_id).await;
         }
         let CredentialScope::Team { team_id } = binding.scope else {
             return Ok(false);
@@ -2795,6 +3035,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
                 mailbox: None,
                 reach,
                 calendar: None,
+                credential_template: None,
             },
             grants: Vec::new(),
             created_at: now,
@@ -2813,6 +3054,158 @@ impl CredentialManagementService for StandardCredentialManagementService {
             });
 
         Ok(binding_id)
+    }
+
+    async fn store_own_mcp_server(
+        &self,
+        cmd: StoreOwnMcpServer,
+    ) -> Result<UserCredentialBinding, crate::domain::own_mcp::OwnMcpRefusal> {
+        use crate::domain::own_mcp::{
+            listing_empty, listing_refused, prepare_own_mcp, OwnMcpListFailure, OwnMcpListRequest,
+            OwnMcpRefusal,
+        };
+        let StoreOwnMcpServer {
+            owner_user_id,
+            tenant_id,
+            name,
+            label,
+            url,
+            scope,
+            token,
+            template,
+            secret,
+        } = cmd;
+
+        match &scope {
+            CredentialScope::Personal => {}
+            CredentialScope::Team { team_id } => {
+                let allowed = self
+                    .manages_team(&owner_user_id, *team_id)
+                    .await
+                    .map_err(|_| OwnMcpRefusal::Forbidden)?;
+                if !allowed {
+                    return Err(OwnMcpRefusal::Forbidden);
+                }
+            }
+            CredentialScope::Tenant => {
+                let allowed = self
+                    .manages_tenant(&owner_user_id, &tenant_id)
+                    .await
+                    .map_err(|_| OwnMcpRefusal::Forbidden)?;
+                if !allowed {
+                    return Err(OwnMcpRefusal::Forbidden);
+                }
+            }
+        }
+
+        let mut reserved = crate::infrastructure::tool_router::builtin_families();
+        reserved.push("imap".to_string());
+        if let Some(handle) = self.remote_grounding.get() {
+            for server in &handle.servers {
+                reserved.push(server.name.clone());
+            }
+        }
+        let prepared = prepare_own_mcp(
+            &name,
+            &label,
+            &url,
+            token.as_ref().map(SensitiveString::expose),
+            template.as_ref(),
+            secret.as_ref(),
+            &reserved,
+        )?;
+
+        let listing = self
+            .own_mcp_listing
+            .get()
+            .and_then(|weak| weak.upgrade())
+            .ok_or(OwnMcpRefusal::GatewayUnreachable)?;
+        let tool_count = match listing
+            .list_own_server(&OwnMcpListRequest {
+                server: prepared.name.clone(),
+                server_url: prepared.dial_url(),
+                headers: prepared.headers.clone(),
+            })
+            .await
+        {
+            Ok(0) => {
+                return Err(OwnMcpRefusal::Unprocessable(listing_empty(&prepared.host)));
+            }
+            Ok(count) => count,
+            Err(OwnMcpListFailure::Refused { code, text }) => {
+                return Err(OwnMcpRefusal::Unprocessable(listing_refused(
+                    &prepared.host,
+                    &code,
+                    &text,
+                )));
+            }
+            Err(OwnMcpListFailure::Unreachable) => return Err(OwnMcpRefusal::GatewayUnreachable),
+        };
+
+        let binding_id = CredentialBindingId::new();
+        let secret_path = user_credential_path(&tenant_id, &owner_user_id, &binding_id);
+        let mut secret_data = HashMap::new();
+        secret_data.insert(
+            "value".to_string(),
+            SensitiveString::new(prepared.secret_value),
+        );
+        self.secrets
+            .write_secret(
+                &secret_path.effective_mount(),
+                &secret_path.path,
+                secret_data,
+                &AccessContext::system("aegis-credential-service"),
+            )
+            .await
+            .map_err(|_| OwnMcpRefusal::GatewayUnreachable)?;
+
+        let now = Utc::now();
+        let provider = CredentialProvider::new(prepared.name.clone());
+        let binding = UserCredentialBinding {
+            id: binding_id,
+            owner_user_id: owner_user_id.clone(),
+            tenant_id: tenant_id.clone(),
+            credential_type: CredentialType::Secret,
+            provider: provider.clone(),
+            secret_path,
+            scope,
+            status: CredentialStatus::Active,
+            metadata: CredentialMetadata {
+                label: prepared.label,
+                tags: None,
+                service_url: Some(prepared.url),
+                external_account_id: None,
+                oauth_scopes: None,
+                mailbox: None,
+                reach: Some(BindingReach {
+                    kind: ReachKind::Server,
+                    instance_slug: None,
+                    instance_id: None,
+                    workspace_id: None,
+                    login: None,
+                    host: Some(prepared.host),
+                    tool_count: Some(tool_count),
+                    grounded_at: now,
+                }),
+                calendar: None,
+                credential_template: prepared.template,
+            },
+            grants: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        if self.repo.save(&binding).await.is_err() {
+            return Err(OwnMcpRefusal::GatewayUnreachable);
+        }
+        self.event_bus
+            .publish_credential_event(CredentialEvent::CredentialCreated {
+                binding_id,
+                owner_user_id,
+                tenant_id,
+                provider,
+                credential_type: CredentialType::Secret,
+            });
+        Ok(binding)
     }
 
     // -----------------------------------------------------------------------
@@ -2878,6 +3271,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
                 mailbox: Some(settings),
                 reach: None,
                 calendar: None,
+                credential_template: None,
             },
             grants: Vec::new(),
             created_at: now,
@@ -2998,6 +3392,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
                     principal: discovery.principal,
                     address,
                 }),
+                credential_template: None,
             },
             grants: Vec::new(),
             created_at: now,
@@ -3109,6 +3504,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
                 mailbox: None,
                 reach: None,
                 calendar: None,
+                credential_template: None,
             },
             grants: Vec::new(),
             created_at: now,
@@ -3534,7 +3930,23 @@ impl CredentialManagementService for StandardCredentialManagementService {
         tenant_id: &TenantId,
         owner_user_id: &str,
     ) -> anyhow::Result<Vec<UserCredentialBinding>> {
-        self.repo.find_by_owner(tenant_id, owner_user_id).await
+        let mut bindings = self.repo.find_by_owner(tenant_id, owner_user_id).await?;
+        let actor = CredentialActor::User {
+            user_id: owner_user_id.to_string(),
+            tenant_id: tenant_id.clone(),
+        };
+        for binding in self.repo.find_by_tenant(tenant_id).await? {
+            if bindings.iter().any(|have| have.id == binding.id) {
+                continue;
+            }
+            if self
+                .may_access(&actor, &binding, BindingAccess::Read)
+                .await?
+            {
+                bindings.push(binding);
+            }
+        }
+        Ok(bindings)
     }
 
     // -----------------------------------------------------------------------

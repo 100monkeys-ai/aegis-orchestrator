@@ -236,6 +236,8 @@ pub struct ToolInvocationService {
     /// AEGIS ADR-143 I2: the node's image generation models, for
     /// `aegis.image.generate`. `None` answers it as a node with none.
     image_generation: Option<Arc<dyn crate::domain::vision::ImageGenerationModels>>,
+    /// Security-context names whose `own_servers` flag is set (AEGIS ADR-137 R9).
+    own_server_contexts: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl ToolInvocationService {

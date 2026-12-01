@@ -945,6 +945,7 @@ async fn migration_047_applied_twice_changes_nothing_and_the_repository_stores_c
             mailbox: None,
             reach: None,
             calendar: Some(google_settings(ADDRESS)),
+            credential_template: None,
         },
         grants: Vec::new(),
         created_at: now,

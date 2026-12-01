@@ -460,7 +460,8 @@ impl ToolInvocationService {
                 let family = tool.name.split('.').next().unwrap_or(&tool.name);
                 !(family == crate::application::profile_service::MAIL_FAMILY
                     || family == crate::application::profile_service::CALENDAR_FAMILY
-                    || self.remote_tool_of(&tool.name).is_some())
+                    || self.remote_tool_of(&tool.name).is_some()
+                    || self.own_server_family(&tool.name).is_some())
             }
         });
     }
@@ -792,6 +793,8 @@ impl ToolInvocationService {
                     kind: CredentialKind::BearerToken as i32,
                     value: credential.expose().to_string(),
                 }),
+                server_url: String::new(),
+                credential_headers: Vec::new(),
             }),
             Ok(None) => None,
             Err(e) => {
@@ -1869,6 +1872,8 @@ impl ToolInvocationService {
                 kind: CredentialKind::BearerToken as i32,
                 value: credential.expose().to_string(),
             }),
+            server_url: String::new(),
+            credential_headers: Vec::new(),
         });
         drop(credential);
         self.authorize_gateway_request(&mut request).await?;
@@ -2241,6 +2246,8 @@ impl ToolInvocationService {
                 kind: CredentialKind::BearerToken as i32,
                 value: token.expose().to_string(),
             }),
+            server_url: String::new(),
+            credential_headers: Vec::new(),
         });
         self.authorize_gateway_request(&mut request)
             .await
@@ -2284,6 +2291,122 @@ impl ToolInvocationService {
         let result = parse_gateway_result(&response.result_json)
             .map_err(|e| unreachable("INTERNAL_ERROR", e.to_string()))?;
         grounding_payload(&result)
+    }
+
+    /// The family of an own MCP server tool: `<name>.<tool>` whose `<name>`
+    /// is not a builtin family and not in `seal_gateway.remote_servers`.
+    pub(super) fn own_server_family<'a>(&self, tool_name: &'a str) -> Option<&'a str> {
+        let (family, tool) = tool_name.split_once('.')?;
+        if tool.is_empty() || crate::infrastructure::tool_router::is_builtin_family(family) {
+            return None;
+        }
+        if self.remote_tool_servers.iter().any(|name| name == family) {
+            return None;
+        }
+        Some(family)
+    }
+
+    /// `InvokeTool` for a person's, team's, or tenant's own server. The
+    /// secret JSON is not on the request. `credential` stays empty; the
+    /// substituted headers ride `credential_headers` with `server_url`.
+    pub(super) async fn invoke_own_mcp(
+        &self,
+        execution_id: crate::domain::execution::ExecutionId,
+        tenant_id: &TenantId,
+        acting: &GatewayActing,
+        tool_name: &str,
+        args: serde_json::Value,
+        handover: &crate::domain::own_mcp::OwnMcpHandover,
+    ) -> Result<serde_json::Value, SealSessionError> {
+        let Some((server, tool)) = tool_name.split_once('.') else {
+            return Err(tool_not_found(tool_name));
+        };
+        if !self.gateway_channel_is_confidential() {
+            return Err(SealSessionError::InternalError(format!(
+                "the SEAL gateway channel is not confidential; the call of '{tool_name}' was not sent"
+            ))
+            .answered(CallerAnswer::CredentialChannelNotConfidential));
+        }
+        let mut client = self.connect_gateway().await?;
+        let mut request = tonic::Request::new(InvokeToolRequest {
+            execution_id: execution_id.to_string(),
+            tenant_id: tenant_id.as_str().to_string(),
+            acting: Some(acting.to_proto()),
+            server: server.to_string(),
+            tool: tool.to_string(),
+            arguments_json: args.to_string(),
+            credential: None,
+            server_url: handover.server_url.clone(),
+            credential_headers: handover
+                .headers
+                .iter()
+                .map(
+                    |(name, value)| crate::infrastructure::seal_gateway_proto::Header {
+                        name: name.clone(),
+                        value: value.clone(),
+                    },
+                )
+                .collect(),
+        });
+        self.authorize_gateway_request(&mut request).await?;
+        let response =
+            match tokio::time::timeout(GATEWAY_INVOKE_TIMEOUT, client.invoke_tool(request)).await {
+                Ok(Ok(resp)) => resp.into_inner(),
+                Ok(Err(status)) => return Err(gateway_refusal("invoke_tool", tool_name, &status)),
+                Err(_) => {
+                    return Err(SealSessionError::InternalError(format!(
+                        "seal tooling gateway invoke_tool timeout after {}s",
+                        GATEWAY_INVOKE_TIMEOUT.as_secs()
+                    )));
+                }
+            };
+        parse_gateway_result(&response.result_json)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::domain::own_mcp::OwnMcpListing for ToolInvocationService {
+    async fn list_own_server(
+        &self,
+        request: &crate::domain::own_mcp::OwnMcpListRequest,
+    ) -> Result<u32, crate::domain::own_mcp::OwnMcpListFailure> {
+        use crate::domain::own_mcp::OwnMcpListFailure;
+        use crate::infrastructure::seal_gateway_proto::{BoundServer, Header, ListToolsRequest};
+        if !self.gateway_channel_is_confidential() {
+            return Err(OwnMcpListFailure::Unreachable);
+        }
+        let acting = GatewayActing {
+            user_id: None,
+            agent_id: crate::domain::agent::AgentId::new(),
+            workflow_id: None,
+            contexts: Default::default(),
+            has_execution_record: false,
+        };
+        let bound = BoundServer {
+            server: request.server.clone(),
+            credential: None,
+            server_url: request.server_url.clone(),
+            credential_headers: request
+                .headers
+                .iter()
+                .map(|(name, value)| Header {
+                    name: name.clone(),
+                    value: value.clone(),
+                })
+                .collect(),
+        };
+        let listing = ListToolsRequest {
+            tenant_id: String::new(),
+            acting: Some(acting.to_proto()),
+            bound_servers: vec![bound],
+        };
+        match self
+            .list_gateway_tools(listing, GATEWAY_LIST_TOOLS_TIMEOUT)
+            .await
+        {
+            Ok(tools) => Ok(tools.len() as u32),
+            Err(_) => Err(OwnMcpListFailure::Unreachable),
+        }
     }
 }
 

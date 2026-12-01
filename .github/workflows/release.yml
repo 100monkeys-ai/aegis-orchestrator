@@ -37,6 +37,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
+          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
           path: aegis-proto
 
       - name: Install dependencies
@@ -141,6 +142,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
+          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
           path: aegis-proto
 
       - name: Download all artifacts

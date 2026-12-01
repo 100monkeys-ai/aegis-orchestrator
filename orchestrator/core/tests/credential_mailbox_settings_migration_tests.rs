@@ -182,6 +182,7 @@ async fn migration_035_keeps_existing_rows_and_stores_mailbox_settings() {
             mailbox: Some(imap_settings()),
             reach: None,
             calendar: None,
+            credential_template: None,
         },
     );
     repo.save(&imap).await.expect("save imap mailbox");
@@ -210,6 +211,7 @@ async fn migration_035_keeps_existing_rows_and_stores_mailbox_settings() {
             mailbox: None,
             reach: None,
             calendar: None,
+            credential_template: None,
         },
     );
     repo.save(&google).await.unwrap();
