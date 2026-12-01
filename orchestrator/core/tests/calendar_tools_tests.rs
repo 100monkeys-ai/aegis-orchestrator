@@ -816,6 +816,8 @@ const MIGRATION_042: &str =
     include_str!("../../../cli/migrations/042_credential_binding_reach.sql");
 const MIGRATION_047: &str =
     include_str!("../../../cli/migrations/047_credential_calendar_settings.sql");
+const MIGRATION_069: &str =
+    include_str!("../../../cli/migrations/069_credential_binding_template.sql");
 
 async fn pool_in_fresh_schema(url: &str) -> (PgPool, String) {
     let schema = format!("cal_{}", uuid::Uuid::new_v4().simple());
@@ -915,6 +917,11 @@ async fn migration_047_applied_twice_changes_nothing_and_the_repository_stores_c
             "calendar_settings is {column:?}, not a nullable jsonb"
         ));
     }
+
+    // The repository selects credential_template. This schema has only been
+    // migrated through 047, so give it the column migration 069 adds before
+    // those calls. The twice-is-a-no-op checks above stay on 047's schema.
+    pool.execute(MIGRATION_069).await.expect("migration 069");
 
     let repo = PostgresCredentialBindingRepository::new(pool.clone());
     let read = repo

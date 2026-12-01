@@ -760,6 +760,11 @@ mod provider_storage_tests {
         ))
         .await
         .unwrap();
+        pool.execute(include_str!(
+            "../../../../../cli/migrations/069_credential_binding_template.sql"
+        ))
+        .await
+        .unwrap();
         let repo = PostgresCredentialBindingRepository::new(pool.clone());
         let tenant = TenantId::for_consumer_user("owner-sub").unwrap();
         let binding = |provider: &str, credential_type: CredentialType| {

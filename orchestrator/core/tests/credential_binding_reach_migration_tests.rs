@@ -28,6 +28,10 @@ const MIGRATION_042: &str =
     include_str!("../../../cli/migrations/042_credential_binding_reach.sql");
 const MIGRATION_047: &str =
     include_str!("../../../cli/migrations/047_credential_calendar_settings.sql");
+/// The repository selects `credential_template` (migration 069). Applied
+/// after the 042 assertions, before the repository reads.
+const MIGRATION_069: &str =
+    include_str!("../../../cli/migrations/069_credential_binding_template.sql");
 
 async fn pool_in_fresh_schema() -> Option<(PgPool, String)> {
     let url = std::env::var("AEGIS_DATABASE_URL")
@@ -105,6 +109,7 @@ async fn migration_042_keeps_existing_rows_and_stores_a_bindings_reach() {
     );
 
     pool.execute(MIGRATION_047).await.expect("migration 047");
+    pool.execute(MIGRATION_069).await.expect("migration 069");
     let repo = PostgresCredentialBindingRepository::new(pool.clone());
     let existing = repo
         .find_by_id(&CredentialBindingId(existing_id))

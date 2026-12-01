@@ -26,11 +26,14 @@ const MIGRATION_011: &str = include_str!("../../../cli/migrations/011_credential
 const MIGRATION_035: &str =
     include_str!("../../../cli/migrations/035_credential_mailbox_settings.sql");
 /// The repository reads every column the current schema has; 042
-/// (`reach`, AEGIS ADR-132 (7a) S2) is applied before it reads.
+/// (`reach`, AEGIS ADR-132 (7a) S2), 047 (`calendar_settings`) and 069
+/// (`credential_template`) are applied before it reads.
 const MIGRATION_042: &str =
     include_str!("../../../cli/migrations/042_credential_binding_reach.sql");
 const MIGRATION_047: &str =
     include_str!("../../../cli/migrations/047_credential_calendar_settings.sql");
+const MIGRATION_069: &str =
+    include_str!("../../../cli/migrations/069_credential_binding_template.sql");
 
 async fn pool_in_fresh_schema() -> Option<(PgPool, String)> {
     let url = std::env::var("AEGIS_DATABASE_URL")
@@ -156,6 +159,7 @@ async fn migration_035_keeps_existing_rows_and_stores_mailbox_settings() {
     assert_eq!(after, before, "migration 035 changed an existing row");
     pool.execute(MIGRATION_042).await.expect("migration 042");
     pool.execute(MIGRATION_047).await.expect("migration 047");
+    pool.execute(MIGRATION_069).await.expect("migration 069");
 
     let repo = PostgresCredentialBindingRepository::new(pool.clone());
     let read = repo
