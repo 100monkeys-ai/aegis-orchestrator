@@ -220,6 +220,7 @@ impl Vault {
                 }),
                 reach: None,
                 calendar: None,
+                credential_template: None,
             },
             grants: Vec::new(),
             created_at: now,

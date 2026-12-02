@@ -1,0 +1,549 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! A person's, a team's, and a tenant's own MCP server (AEGIS ADR-137 R1–R2,
+//! R7–R8 and ADR-158 R14–R15): what is stored, who may store it, and that
+//! another person does not receive the binding or its secret.
+
+use aegis_orchestrator_core::application::credential_service::{
+    CredentialActor, CredentialManagementService, OAuthProviderRegistry,
+    StandardCredentialManagementService, StoreOwnMcpServer, ToolCredentialSource,
+};
+use aegis_orchestrator_core::domain::credential::{
+    CredentialBindingId, CredentialBindingRepository, CredentialGrant, CredentialProvider,
+    CredentialScope, OAuthPendingState, UserCredentialBinding,
+};
+use aegis_orchestrator_core::domain::own_mcp::{
+    CredentialTemplate, OwnMcpListFailure, OwnMcpListRequest, OwnMcpListing, OwnMcpRefusal,
+    EMPTY_TOKEN, FORBIDDEN, URL_REFUSAL,
+};
+use aegis_orchestrator_core::domain::repository::RepositoryError;
+use aegis_orchestrator_core::domain::secrets::{AccessContext, SensitiveString};
+use aegis_orchestrator_core::domain::team::{
+    Membership, MembershipRepository, MembershipRole, MembershipStatus, Team, TeamId,
+    TeamRepository, TeamSlug, TeamStatus,
+};
+use aegis_orchestrator_core::domain::tenancy::TenantTier;
+use aegis_orchestrator_core::domain::tenant::TenantId;
+use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+use aegis_orchestrator_core::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+use async_trait::async_trait;
+use chrono::Utc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::RwLock;
+
+const ALICE: &str = "own-mcp-alice";
+const BOB: &str = "own-mcp-bob";
+const URL: &str = "https://mcp.example.com/mcp";
+
+struct Bindings(RwLock<Vec<UserCredentialBinding>>);
+
+#[async_trait]
+impl CredentialBindingRepository for Bindings {
+    async fn save(&self, binding: &UserCredentialBinding) -> anyhow::Result<()> {
+        let mut rows = self.0.write().await;
+        if let Some(have) = rows.iter_mut().find(|have| have.id == binding.id) {
+            *have = binding.clone();
+        } else {
+            rows.push(binding.clone());
+        }
+        Ok(())
+    }
+    async fn find_by_id(
+        &self,
+        id: &CredentialBindingId,
+    ) -> anyhow::Result<Option<UserCredentialBinding>> {
+        Ok(self.0.read().await.iter().find(|b| &b.id == id).cloned())
+    }
+    async fn find_by_owner(
+        &self,
+        tenant_id: &TenantId,
+        owner_user_id: &str,
+    ) -> anyhow::Result<Vec<UserCredentialBinding>> {
+        Ok(self
+            .0
+            .read()
+            .await
+            .iter()
+            .filter(|b| &b.tenant_id == tenant_id && b.owner_user_id == owner_user_id)
+            .cloned()
+            .collect())
+    }
+    async fn find_by_tenant(
+        &self,
+        tenant_id: &TenantId,
+    ) -> anyhow::Result<Vec<UserCredentialBinding>> {
+        Ok(self
+            .0
+            .read()
+            .await
+            .iter()
+            .filter(|b| &b.tenant_id == tenant_id)
+            .cloned()
+            .collect())
+    }
+    async fn find_active_grants_for_target(
+        &self,
+        _: &TenantId,
+        _: &str,
+        _: &CredentialProvider,
+        _: &aegis_orchestrator_core::domain::credential::GrantTarget,
+    ) -> anyhow::Result<Vec<CredentialGrant>> {
+        Ok(Vec::new())
+    }
+    async fn delete(&self, id: &CredentialBindingId) -> anyhow::Result<()> {
+        self.0.write().await.retain(|b| &b.id != id);
+        Ok(())
+    }
+    async fn save_oauth_state(
+        &self,
+        _: &str,
+        _: &CredentialBindingId,
+        _: &str,
+        _: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn find_oauth_state(&self, _: &str) -> anyhow::Result<Option<OAuthPendingState>> {
+        Ok(None)
+    }
+    async fn delete_oauth_state(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn delete_expired_oauth_states(&self, _: chrono::DateTime<Utc>) -> anyhow::Result<u64> {
+        Ok(0)
+    }
+}
+
+struct Listing {
+    calls: AtomicUsize,
+    answer: Mutex<Result<u32, OwnMcpListFailure>>,
+}
+
+impl Listing {
+    fn ok(count: u32) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            answer: Mutex::new(Ok(count)),
+        }
+    }
+}
+
+#[async_trait]
+impl OwnMcpListing for Listing {
+    async fn list_own_server(&self, request: &OwnMcpListRequest) -> Result<u32, OwnMcpListFailure> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            request
+                .headers
+                .iter()
+                .all(|(_, value)| !value.contains("\"token\"")),
+            "the listing was handed the secret JSON"
+        );
+        self.answer.lock().expect("listing").clone()
+    }
+}
+
+struct Members {
+    rows: Vec<Membership>,
+}
+
+#[async_trait]
+impl MembershipRepository for Members {
+    async fn save(&self, _: &Membership) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+    async fn find_by_team(&self, team_id: &TeamId) -> Result<Vec<Membership>, RepositoryError> {
+        Ok(self
+            .rows
+            .iter()
+            .filter(|row| &row.team_id == team_id)
+            .cloned()
+            .collect())
+    }
+    async fn find_by_user(&self, user_id: &str) -> Result<Vec<Membership>, RepositoryError> {
+        Ok(self
+            .rows
+            .iter()
+            .filter(|row| row.user_id == user_id)
+            .cloned()
+            .collect())
+    }
+    async fn find_active_for_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<Membership>, RepositoryError> {
+        self.find_by_user(user_id).await
+    }
+    async fn find_active_team_tenants_for_user(
+        &self,
+        _: &str,
+    ) -> Result<Vec<String>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn is_active_member(
+        &self,
+        user_id: &str,
+        team_id: &TeamId,
+    ) -> Result<bool, RepositoryError> {
+        Ok(self.rows.iter().any(|row| {
+            &row.team_id == team_id
+                && row.user_id == user_id
+                && row.status == MembershipStatus::Active
+        }))
+    }
+    async fn count_active(&self, _: &TeamId) -> Result<u32, RepositoryError> {
+        Ok(0)
+    }
+    async fn revoke(&self, _: &TeamId, _: &str) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+}
+
+struct Teams(Option<Team>);
+
+#[async_trait]
+impl TeamRepository for Teams {
+    async fn save(&self, _: &Team) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+    async fn find_by_id(&self, _: &TeamId) -> Result<Option<Team>, RepositoryError> {
+        Ok(None)
+    }
+    async fn find_by_slug(&self, _: &TeamSlug) -> Result<Option<Team>, RepositoryError> {
+        Ok(None)
+    }
+    async fn find_by_owner(&self, _: &str) -> Result<Vec<Team>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn find_by_tenant_id(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<Team>, RepositoryError> {
+        Ok(self.0.clone().filter(|team| &team.tenant_id == tenant_id))
+    }
+    async fn delete(&self, _: &TeamId) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+}
+
+struct Vault {
+    service: StandardCredentialManagementService,
+    bindings: Arc<Bindings>,
+    secrets: Arc<SecretsManager>,
+    listing: Arc<Listing>,
+}
+
+fn vault() -> Vault {
+    let bindings = Arc::new(Bindings(RwLock::new(Vec::new())));
+    let event_bus = Arc::new(EventBus::new(64));
+    let secrets = Arc::new(SecretsManager::from_store(
+        Arc::new(TestSecretStore::default()),
+        event_bus.clone(),
+    ));
+    let listing = Arc::new(Listing::ok(2));
+    let listing_dyn: Arc<dyn OwnMcpListing> = listing.clone();
+    let service = StandardCredentialManagementService::new(
+        bindings.clone(),
+        secrets.clone(),
+        event_bus,
+        Arc::new(OAuthProviderRegistry::new()),
+    );
+    assert!(service.set_own_mcp_listing(Arc::downgrade(&listing_dyn)));
+    Vault {
+        service,
+        bindings,
+        secrets,
+        listing,
+    }
+}
+
+fn tenant_of(sub: &str) -> TenantId {
+    TenantId::for_consumer_user(sub).expect("a person's tenant")
+}
+
+fn personal(owner: &str, name: &str, token: Option<&str>) -> StoreOwnMcpServer {
+    StoreOwnMcpServer {
+        owner_user_id: owner.to_string(),
+        tenant_id: tenant_of(owner),
+        name: name.to_string(),
+        label: "Notes".to_string(),
+        url: URL.to_string(),
+        scope: CredentialScope::Personal,
+        token: token.map(SensitiveString::new),
+        template: None,
+        secret: None,
+    }
+}
+
+async fn stored_value(vault: &Vault, id: CredentialBindingId) -> String {
+    let binding = vault
+        .bindings
+        .find_by_id(&id)
+        .await
+        .unwrap()
+        .expect("the binding was stored");
+    let fields = vault
+        .secrets
+        .read_secret(
+            &binding.secret_path.effective_mount(),
+            &binding.secret_path.path,
+            &AccessContext::system("own-mcp-test"),
+        )
+        .await
+        .expect("the secret reads");
+    fields
+        .get("value")
+        .expect("OpenBao field value")
+        .expose()
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_personal_server_is_stored_for_its_owner_and_hidden_from_another_person() {
+    let vault = vault();
+    let binding = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "acme", Some("sekret")))
+        .await
+        .expect("stored");
+    assert_eq!(binding.metadata.service_url.as_deref(), Some(URL));
+    let reach = binding.metadata.reach.expect("reach");
+    assert_eq!(
+        reach.kind,
+        aegis_orchestrator_core::domain::credential::ReachKind::Server
+    );
+    assert_eq!(reach.host.as_deref(), Some("mcp.example.com"));
+    assert_eq!(reach.tool_count, Some(2));
+    assert!(binding.metadata.credential_template.is_none());
+    assert_eq!(stored_value(&vault, binding.id).await, "sekret");
+
+    let alice = tenant_of(ALICE);
+    let handover = vault
+        .service
+        .own_mcp_handover(&alice, ALICE, "acme", None)
+        .await
+        .unwrap()
+        .expect("the owner may call it");
+    assert_eq!(
+        handover.headers,
+        vec![("Authorization".to_string(), "Bearer sekret".to_string())]
+    );
+    assert!(handover
+        .headers
+        .iter()
+        .all(|(_, value)| value != "sekret" || value.starts_with("Bearer ")));
+
+    let bob = tenant_of(BOB);
+    assert!(vault
+        .service
+        .own_mcp_handover(&bob, BOB, "acme", None)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(vault
+        .bindings
+        .find_by_owner(&bob, BOB)
+        .await
+        .unwrap()
+        .is_empty());
+    let hidden = vault
+        .service
+        .get_binding(
+            &CredentialActor::User {
+                user_id: BOB.to_string(),
+                tenant_id: bob,
+            },
+            &binding.id,
+        )
+        .await
+        .expect("the lookup answers");
+    assert!(hidden.is_none(), "another person received the binding");
+}
+
+#[tokio::test]
+async fn an_empty_token_a_non_https_address_and_a_reserved_name_store_nothing() {
+    let vault = vault();
+    for (cmd, sentence) in [
+        (personal(ALICE, "acme", Some("")), EMPTY_TOKEN.to_string()),
+        (personal(ALICE, "acme", None), EMPTY_TOKEN.to_string()),
+        (
+            StoreOwnMcpServer {
+                url: "http://mcp.example.com/mcp".to_string(),
+                ..personal(ALICE, "acme", Some("sekret"))
+            },
+            URL_REFUSAL.to_string(),
+        ),
+        (
+            StoreOwnMcpServer {
+                url: "https://mcp.example.com:8443/mcp".to_string(),
+                ..personal(ALICE, "acme", Some("sekret"))
+            },
+            URL_REFUSAL.to_string(),
+        ),
+        (
+            personal(ALICE, "aegis", Some("sekret")),
+            aegis_orchestrator_core::domain::own_mcp::reserved_refusal("aegis"),
+        ),
+    ] {
+        let err = vault
+            .service
+            .store_own_mcp_server(cmd)
+            .await
+            .expect_err("refused");
+        assert_eq!(err.sentence(), sentence);
+    }
+    assert!(vault.bindings.0.read().await.is_empty());
+    assert_eq!(vault.listing.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_listing_refusal_stores_nothing() {
+    let vault = vault();
+    *vault.listing.answer.lock().unwrap() = Err(OwnMcpListFailure::Refused {
+        code: "REMOTE_TOOL_ERROR".to_string(),
+        text: "no".to_string(),
+    });
+    let err = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "acme", Some("sekret")))
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        err.sentence(),
+        "The server was not stored: listing its tools at mcp.example.com was refused (REMOTE_TOOL_ERROR): no"
+    );
+    assert!(vault.bindings.0.read().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_team_or_tenant_server_is_stored_only_by_an_owner_or_admin() {
+    let team_id = TeamId::new();
+    let alice_tenant = tenant_of(ALICE);
+    let team = Team {
+        id: team_id,
+        slug: TeamSlug::new(team_id),
+        display_name: "Platform".to_string(),
+        owner_user_id: ALICE.to_string(),
+        tier: TenantTier::Pro,
+        tenant_id: alice_tenant.clone(),
+        status: TeamStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        domain_events: Vec::new(),
+    };
+    let members = Arc::new(Members {
+        rows: vec![
+            Membership::new_active(team_id, ALICE.to_string(), MembershipRole::Admin),
+            Membership::new_active(team_id, BOB.to_string(), MembershipRole::Member),
+        ],
+    });
+    let vault = vault();
+    let service = vault
+        .service
+        .with_membership_repo(members)
+        .with_team_repo(Arc::new(Teams(Some(team))));
+
+    let member = service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            scope: CredentialScope::Team { team_id: team_id.0 },
+            ..personal(BOB, "acme", Some("sekret"))
+        })
+        .await
+        .expect_err("a member cannot store a team server");
+    assert!(matches!(member, OwnMcpRefusal::Forbidden));
+    assert_eq!(member.sentence(), FORBIDDEN);
+
+    let stored = service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            scope: CredentialScope::Team { team_id: team_id.0 },
+            ..personal(ALICE, "acme", Some("sekret"))
+        })
+        .await
+        .expect("an admin stores the team server");
+    assert!(matches!(stored.scope, CredentialScope::Team { .. }));
+
+    let outsider = tenant_of("own-mcp-outsider");
+    assert!(service
+        .own_mcp_handover(&outsider, "own-mcp-outsider", "acme", None)
+        .await
+        .unwrap()
+        .is_none());
+
+    let tenant_refused = service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            owner_user_id: BOB.to_string(),
+            tenant_id: alice_tenant.clone(),
+            scope: CredentialScope::Tenant,
+            ..personal(BOB, "tenant-notes", Some("sekret"))
+        })
+        .await
+        .expect_err("a member cannot store a tenant server");
+    assert!(matches!(tenant_refused, OwnMcpRefusal::Forbidden));
+    assert_eq!(vault.bindings.0.read().await.len(), 1);
+
+    let tenant_binding = service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            scope: CredentialScope::Tenant,
+            ..personal(ALICE, "tenant-notes", Some("tenant-sekret"))
+        })
+        .await
+        .expect("the tenant admin stores it");
+    assert!(matches!(tenant_binding.scope, CredentialScope::Tenant));
+    assert!(service
+        .own_mcp_handover(&outsider, "own-mcp-outsider", "tenant-notes", None)
+        .await
+        .unwrap()
+        .is_none());
+    let bob_handover = service
+        .own_mcp_handover(&alice_tenant, BOB, "tenant-notes", None)
+        .await
+        .unwrap();
+    assert!(bob_handover.is_some(), "a member of the tenant may call it");
+    assert!(bob_handover
+        .unwrap()
+        .headers
+        .iter()
+        .all(|(_, value)| !value.contains("tenant-sekret") || value.starts_with("Bearer ")));
+}
+
+#[tokio::test]
+async fn a_template_stores_the_json_as_value_and_hands_headers() {
+    let vault = vault();
+    let template: CredentialTemplate = serde_json::from_value(serde_json::json!({
+        "apply": [
+            {"header": "Authorization", "value": "Bearer {{token}}"},
+            {"query": "team", "value": "{{team}}"}
+        ]
+    }))
+    .unwrap();
+    let mut secret = serde_json::Map::new();
+    secret.insert("token".to_string(), serde_json::json!("sekret"));
+    secret.insert("team".to_string(), serde_json::json!("platform"));
+    let binding = vault
+        .service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            token: None,
+            template: Some(template),
+            secret: Some(secret.clone()),
+            ..personal(ALICE, "acme", None)
+        })
+        .await
+        .expect("stored");
+    let stored = stored_value(&vault, binding.id).await;
+    assert!(stored.contains("sekret"));
+    assert!(binding.metadata.credential_template.is_some());
+    let handover = vault
+        .service
+        .own_mcp_handover(&tenant_of(ALICE), ALICE, "acme", None)
+        .await
+        .unwrap()
+        .expect("handover");
+    assert_eq!(
+        handover.headers,
+        vec![("Authorization".to_string(), "Bearer sekret".to_string())]
+    );
+    assert!(handover.server_url.contains("team=platform"));
+    assert!(handover.headers.iter().all(|(_, value)| value != &stored));
+    assert!(!stored_value(&vault, binding.id).await.is_empty());
+}

@@ -385,6 +385,8 @@ async fn the_owner_is_answered_only_under_v3s_conditions() {
             workspace_id: None,
             login: None,
             grounded_at: Utc::now(),
+            host: None,
+            tool_count: None,
         })
     })
     .await;

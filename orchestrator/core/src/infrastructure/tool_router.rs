@@ -143,6 +143,24 @@ pub const ARCHIVE_PUSH_TOOL: &str = "aegis.archive.push";
 /// Canonical registry of all builtin tool dispatchers. Single source of
 /// truth — the daemon startup and every other consumer derives its data
 /// from this slice.
+/// The tool family of each builtin, the part before the first dot, read
+/// from the catalogue (AEGIS ADR-137 R2).
+pub fn builtin_families() -> Vec<String> {
+    let mut names = Vec::new();
+    for definition in BUILTIN_TOOL_DEFINITIONS {
+        let family = definition.name.split('.').next().unwrap_or(definition.name);
+        if !names.iter().any(|have: &String| have == family) {
+            names.push(family.to_string());
+        }
+    }
+    names
+}
+
+/// Whether `family` is the part before the dot of a builtin tool.
+pub fn is_builtin_family(family: &str) -> bool {
+    builtin_families().iter().any(|have| have == family)
+}
+
 const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("cmd.run", "Runs a program inside the agent's container. `command` is the program, found on PATH; no shell runs unless you name one. `args` are that program's arguments: to run a shell line, use command \"sh\" and args [\"-c\", \"<line>\"]."),
     BuiltinToolDefinition::new("fs.read", "Read the contents of a file at the given POSIX path from the mounted Workspace volume.").skip_judge(),

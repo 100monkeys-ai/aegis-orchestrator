@@ -74,6 +74,7 @@ pub mod mcp;
 pub mod node_config;
 pub mod operator_escalation;
 pub mod output_handler;
+pub mod own_mcp;
 pub mod path_sanitizer;
 pub mod policy;
 pub mod profile;

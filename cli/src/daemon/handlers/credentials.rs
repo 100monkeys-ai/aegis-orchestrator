@@ -10,6 +10,7 @@
 //! |----------------|-------------------|----------------|
 //! | `GET /v1/credentials` | ConsumerUser \| TenantUser | `CredentialList` |
 //! | `POST /v1/credentials/api-keys` | ConsumerUser \| TenantUser | `CredentialCreate` |
+//! | `POST /v1/credentials/mcp-servers` | ConsumerUser \| TenantUser | `CredentialCreate` |
 //! | `POST /v1/credentials/mailboxes` | ConsumerUser \| TenantUser | `CredentialCreate` |
 //! | `POST /v1/credentials/calendars` | ConsumerUser \| TenantUser | `CredentialCreate` |
 //! | `GET /v1/credentials/{id}` | ConsumerUser \| TenantUser \| Operator | `CredentialRead` |
@@ -36,7 +37,7 @@
 use crate::daemon::state::AppState;
 use aegis_orchestrator_core::application::credential_service::{
     CreateCalDavCalendarCommand, CreateImapMailboxCommand, CredentialActor, CredentialError,
-    CredentialManagementService, OwnerKeyValue, StoreApiKeyCommand,
+    CredentialManagementService, OwnerKeyValue, StoreApiKeyCommand, StoreOwnMcpServer,
 };
 use aegis_orchestrator_core::domain::api_scope::ApiScope;
 use aegis_orchestrator_core::domain::credential::{
@@ -265,6 +266,10 @@ pub(crate) struct CredentialsApiKeysState {
 pub(crate) fn credentials_api_keys_router(state: CredentialsApiKeysState) -> Router {
     Router::new()
         .route("/v1/credentials/api-keys", post(store_api_key_handler))
+        .route(
+            "/v1/credentials/mcp-servers",
+            post(store_own_mcp_server_handler),
+        )
         .with_state(state)
 }
 
@@ -808,6 +813,187 @@ pub(crate) async fn store_api_key_answer(
                 .into_response()
         }),
     }
+}
+
+/// The body `POST /v1/credentials/mcp-servers` accepts. A personal server
+/// with no template sends `token`. A template sends `credential_template`
+/// and `secret` and omits `token`. `team_id` is set only for `scope: team`.
+#[derive(Debug, Deserialize)]
+struct StoreOwnMcpRequest {
+    name: String,
+    label: String,
+    url: String,
+    scope: String,
+    #[serde(default)]
+    team_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    token: Option<SensitiveString>,
+    #[serde(default)]
+    credential_template: Option<aegis_orchestrator_core::domain::own_mcp::CredentialTemplate>,
+    #[serde(default)]
+    secret: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// `POST /v1/credentials/mcp-servers` (AEGIS ADR-137 R1, ADR-158 R14).
+pub(crate) async fn store_own_mcp_server_handler(
+    State(state): State<CredentialsApiKeysState>,
+    request: axum::extract::Request,
+) -> Response {
+    let (user_id, tenant_id) =
+        match require_credential_scope(request.extensions(), ApiScope::CredentialCreate) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+    let body = match axum::body::to_bytes(request.into_body(), 1024 * 64).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "Invalid request body"})),
+            )
+                .into_response();
+        }
+    };
+    let payload: StoreOwnMcpRequest = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("Invalid JSON: {e}")})),
+            )
+                .into_response();
+        }
+    };
+    let scope = match payload.scope.as_str() {
+        "personal" => CredentialScope::Personal,
+        "tenant" => CredentialScope::Tenant,
+        "team" => match payload.team_id {
+            Some(team_id) => CredentialScope::Team { team_id },
+            None => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"message": "A server for a team names that team."})),
+                )
+                    .into_response();
+            }
+        },
+        _ => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"message": "The server's scope must be personal, team, or tenant."})),
+            )
+                .into_response();
+        }
+    };
+    let svc = match &state.credential_service {
+        Some(s) => s.clone(),
+        None => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "Credential service not configured"})),
+            )
+                .into_response();
+        }
+    };
+    let provider_name = payload.name.clone();
+    let actor_id = user_id.clone();
+    let tenant_for_audit = tenant_id.as_str().to_string();
+    match svc
+        .store_own_mcp_server(StoreOwnMcpServer {
+            owner_user_id: user_id,
+            tenant_id,
+            name: payload.name,
+            label: payload.label,
+            url: payload.url,
+            scope,
+            token: payload.token,
+            template: payload.credential_template,
+            secret: payload.secret,
+        })
+        .await
+    {
+        Ok(binding) => {
+            append_after_act(
+                state.audit.as_ref(),
+                VaultAuditRow::binding(
+                    actor_id,
+                    VaultAction::BindingStored,
+                    binding.id,
+                    &BindingAuditState {
+                        caller: VaultCaller::Session,
+                        tenant_id: Some(tenant_for_audit),
+                        provider: Some(provider_name),
+                        binding_type: Some("secret".to_string()),
+                        purpose: None,
+                        outcome: OUTCOME_ANSWERED.to_string(),
+                        execution_id: None,
+                    },
+                ),
+            )
+            .await;
+            (StatusCode::CREATED, Json(own_mcp_binding_body(&binding))).into_response()
+        }
+        Err(refusal) => {
+            use aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal;
+            let status = match &refusal {
+                OwnMcpRefusal::Forbidden => StatusCode::FORBIDDEN,
+                OwnMcpRefusal::GatewayUnreachable => StatusCode::BAD_GATEWAY,
+                OwnMcpRefusal::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            (status, Json(json!({"message": refusal.sentence()}))).into_response()
+        }
+    }
+}
+
+/// The stored binding the vault form reads. The token, the secret JSON,
+/// `value` and any password are not in it.
+fn own_mcp_binding_body(
+    binding: &aegis_orchestrator_core::domain::credential::UserCredentialBinding,
+) -> serde_json::Value {
+    let (scope, team_id) = match &binding.scope {
+        CredentialScope::Personal => ("personal", None),
+        CredentialScope::Tenant => ("tenant", None),
+        CredentialScope::Team { team_id } => ("team", Some(team_id.to_string())),
+    };
+    let mut metadata = serde_json::Map::new();
+    metadata.insert(
+        "label".to_string(),
+        serde_json::Value::String(binding.metadata.label.clone()),
+    );
+    if let Some(url) = &binding.metadata.service_url {
+        metadata.insert(
+            "service_url".to_string(),
+            serde_json::Value::String(url.clone()),
+        );
+    }
+    if let Some(reach) = &binding.metadata.reach {
+        if let Ok(value) = serde_json::to_value(reach) {
+            metadata.insert("reach".to_string(), value);
+        }
+    }
+    if let Some(template) = &binding.metadata.credential_template {
+        if let Ok(value) = serde_json::to_value(template) {
+            metadata.insert("credential_template".to_string(), value);
+        }
+    }
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "id".to_string(),
+        serde_json::Value::String(binding.id.to_string()),
+    );
+    body.insert(
+        "name".to_string(),
+        serde_json::Value::String(binding.provider.as_str().to_string()),
+    );
+    body.insert(
+        "scope".to_string(),
+        serde_json::Value::String(scope.to_string()),
+    );
+    if let Some(team_id) = team_id {
+        body.insert("team_id".to_string(), serde_json::Value::String(team_id));
+    }
+    body.insert("metadata".to_string(), serde_json::Value::Object(metadata));
+    serde_json::Value::Object(body)
 }
 
 /// `POST /v1/credentials/mailboxes` — create an SMTP-with-IMAP mailbox
@@ -4312,6 +4498,8 @@ mod vault_value_route_tests {
                 workspace_id: None,
                 login: None,
                 grounded_at: chrono::Utc::now(),
+                host: None,
+                tool_count: None,
             })
         })
         .await;
