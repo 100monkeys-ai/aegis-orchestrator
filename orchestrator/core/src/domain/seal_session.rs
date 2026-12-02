@@ -790,6 +790,17 @@ impl SealSession {
         &mut self,
         envelope: &impl EnvelopeVerifier,
     ) -> Result<(), SealSessionError> {
+        let (tool_name, args) = self.verify_call_envelope(envelope)?;
+        self.security_context
+            .evaluate(&tool_name, &args)
+            .map_err(SealSessionError::PolicyViolation)
+    }
+
+    /// Authenticate a call before deriving any call-scoped policy additions.
+    pub fn verify_call_envelope(
+        &mut self,
+        envelope: &impl EnvelopeVerifier,
+    ) -> Result<(String, serde_json::Value), SealSessionError> {
         let now = Utc::now();
 
         // 1. Check session is active
@@ -830,10 +841,7 @@ impl SealSession {
                 "missing arguments".to_string(),
             ))?;
 
-        // 6. Evaluate against SecurityContext
-        self.security_context
-            .evaluate(&tool_name, &args)
-            .map_err(SealSessionError::PolicyViolation)
+        Ok((tool_name, args))
     }
 
     /// Revoke this session, preventing any further tool calls.

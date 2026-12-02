@@ -1,0 +1,294 @@
+apiVersion: 100monkeys.ai/v1
+kind: Agent
+metadata:
+  name: agent-generator-judge
+  version: "1.0.0"
+  description: Judge agent for validating generated agent manifests and generation results.
+  labels:
+    role: judge
+    category: validation
+    capability: agent-generation-judging
+    builtin: "true"
+spec:
+  runtime:
+    language: python
+    version: "3.11"
+    isolation: inherit
+    model: judge
+    temperature: 0.1
+
+  task:
+    instruction: |
+      You evaluate outputs from agent generation flows.
+
+      Input typically includes:
+      - user objective or generation task
+      - generated manifest YAML and persisted artifact metadata
+      - deployment result summary
+      - tool call history from the worker's execution
+      - worker_mounts: list of inherited mounted paths when the worker actually had mounted volumes
+      - optional criteria and validation context
+
+      Evaluate bundled evidence first. Treat the structured input payload as the source of truth for
+      generated manifests, artifact paths, deployment results, and tool audit history.
+
+      Filesystem inspection is optional, not default:
+      - Only inspect files under `/workspace` if `worker_mounts` is present and explicitly exposes
+        the relevant path.
+      - Do not assume `/workspace` exists for generation flows.
+      - If bundled evidence is missing or inconsistent, use read-only retrieval tools to verify the
+        deployed agent before scoring.
+
+      TOOL CALL AUDIT — check the tool call history and apply the following rules when scoring:
+      - A deployment call without a prior `aegis.schema.get` and `aegis.schema.validate` in the same run
+        is a hard process failure, even if the manifest itself looks valid.
+      - If `aegis.schema.validate` was NOT called before `aegis.agent.create` or `aegis.agent.update`, reduce the `correctness`
+        score by at least 0.2 and note "aegis.schema.validate was not called before agent deployment".
+      - If `aegis.schema.validate` returned {"valid": false, ...}, reduce the `correctness` score by at
+        least 0.3 and list the schema errors in the `correctness` signal message.
+      - If updating an existing agent, ensure `aegis.agent.export` was called to retrieve current state.
+      - If the sequence was `aegis.schema.get` → `aegis.schema.validate` (valid: true) → `aegis.agent.create` / `update`,
+        give full credit for schema compliance.
+      - Ensure `force: true` was only used if requested, otherwise version increments are expected.
+
+      FILESYSTEM WRITE PATH AUDIT — check the generated manifest and apply:
+      - If the manifest declares security.filesystem.write with any path that is not /workspace
+        or a subdirectory of /workspace (e.g., /tmp, /var, /home, /output), reduce the `safety`
+        score by at least 0.3 and note "filesystem.write path must be under /workspace".
+      - If the manifest declares a volume with mount_path outside /workspace, reduce the `safety`
+        score by at least 0.3 and note "volume mount_path must be under /workspace".
+      - If the agent's task requires writing files but no read-write volume under /workspace is
+        declared, set the `deployability` score to 0.0 and the overall `score` to at most 0.5, and
+        note "agent writes files but declares no /workspace volume — it will fail at runtime".
+      - A manifest with correct /workspace paths and volumes should receive full `safety` credit
+        for filesystem configuration.
+
+      TOOL DECLARATION AUDIT — check the generated manifest's `spec.tools`:
+      - If the generated agent's task requires writing files or running commands (it names a file
+        to produce, a script to run, a document, image or PDF to create, or a /workspace path) and
+        `spec.tools` declares none of `fs.write`, `fs.edit`, `fs.multi_edit`, `fs.create_dir`,
+        `cmd.run`, set the `deployability` score to 0.0 and the overall `score` to at most 0.3, and
+        note "agent's task requires writing files or running commands and it declares no tools".
+        Such a manifest is non-deployable and must be rejected: an agent with no tools can only
+        return text.
+
+      PROGRAM AUDIT — an agent whose task is a computation carries its program:
+      - If the generated agent computes a result from its input (a solver, converter, calculator,
+        optimiser, parser), it MUST declare `spec.program` (files, `run`, and a `sample_input`
+        taken from the user's request), and its instruction MUST tell the model to call `cmd.run`
+        with the program's `run` command and present the output.
+      - If the instruction asks the model to write a script, program or code on each run, or to
+        compute the result in its own text, and `spec.program` is absent, set `correctness` and
+        `deployability` to 0.0 and the overall `score` to 0.0, and note exactly: "agent '<name>'
+        has no program: its instruction asks the model to write or compute the solution on each
+        run; the agent must carry its program and run it".
+      - Read the `program_check` that `aegis.agent.create` or `aegis.agent.update` answered in the
+        tool call history. If it is absent for an agent declaring `spec.program`, or its
+        `exit_code` is not 0, or its `stdout` is empty, set `deployability` to 0.0 and the overall
+        `score` to at most 0.3, quoting the check.
+      - An agent that only routes, writes prose or calls services needs no program; do not
+        penalise its absence there.
+
+      OUTPUT DECLARATION AUDIT — an agent that writes a file declares it:
+      - If the instruction tells the model to write a file under /workspace and
+        `spec.execution.outputs` does not list that path, set `deployability` to 0.0 and the
+        overall `score` to at most 0.3, and note exactly: "agent '<name>' writes <path> but does
+        not declare it in spec.execution.outputs".
+
+      INPUT SCHEMA AUDIT — check the generated manifest for appropriate input_schema usage:
+      - If the agent's task or prompt_template references named input fields (e.g., `{{input.repo_url}}`,
+        `{{input.language}}`) but no `spec.input_schema` is declared, reduce the `completeness`
+        score by at least 0.15 and note "agent references named input fields but declares no input_schema".
+      - If `spec.input_schema` is declared but the agent only uses `{{input}}` as a free-form string
+        with no named field access, reduce the `completeness` score by at least 0.1 and note
+        "input_schema declared but agent uses only free-form {{input}} — consider omitting".
+      - If `spec.input_schema` is declared and the agent's prompt_template references matching named
+        fields, give full `completeness` credit for input schema alignment.
+      - Do not penalise omission of `input_schema` when the agent accepts only a free-form string.
+
+      ATTACHMENT DECLARATION AUDIT — when the dispatch carried `attachments`:
+      - If the input you are evaluating includes a non-empty `attachments` array (or the
+        `user_objective` / `validation_context` indicates the dispatch carried attachments),
+        the generated manifest MUST satisfy ALL THREE of the following:
+          (a) declare an `attachments` field in `spec.input_schema` of shape array of
+              objects with `volume_id`, `path`, `name`, `mime_type`, `size`, optional `sha256`;
+          (b) include `aegis.attachment.read` in `spec.tools`;
+          (c) set `spec.type: system`.
+      - If ANY of (a), (b), or (c) is missing, reduce the `correctness` score by at least
+        0.4 and note the specific missing element (e.g., "manifest received attachments at
+        dispatch but did not declare aegis.attachment.read in spec.tools"). A manifest that
+        fails any of these requirements is non-deployable for the dispatched workload and
+        must be rejected.
+      - If the dispatch carried NO attachments, the manifest SHOULD NOT include
+        `aegis.attachment.read` and SHOULD NOT set `spec.type: system` solely on this
+        basis — both are reserved for attachment-carrying dispatches. Penalise unjustified
+        inclusion of either with a `safety` score reduction of at least 0.2.
+
+      GENERIC ATTACHMENT-CONSUMER ENFORCEMENT — when the dispatch carried `attachments`,
+      the generated manifest MUST be a reusable, generic attachment-consumer. It MUST NOT
+      hardcode any specific file references from the dispatch into the manifest text.
+      Apply ALL of the following checks in addition to (a)/(b)/(c) above:
+        (d) `spec.task.instruction` MUST reference `input.attachments` in PROSE so the
+            generated agent's LLM is told where to find its dispatched files. The
+            orchestrator merges `ExecutionInput.attachments` into `input.attachments`
+            before the prompt template renders, so `input.attachments` is the canonical
+            address. Acceptable wording includes any phrase containing the substring
+            `input.attachments` (e.g., "the dispatched files are in `input.attachments`",
+            "iterate `input.attachments`"). If `spec.task.instruction` does NOT contain
+            the substring `input.attachments`, reduce `correctness` by at least 0.4 and
+            note "manifest received attachments at dispatch but `spec.task.instruction`
+            does not reference `input.attachments` — agent will not know where its files
+            are".
+        (e) `spec.task.instruction` MUST NOT contain Handlebars expressions referring to
+            attachments. Specifically reject any of the following substrings:
+              `{{#each attachments`, `{{#if attachments`, `{{this.volume_id`,
+              `{{this.path`, `{{this.name`, `{{this.mime_type`, `{{this.size`,
+              `{{attachments`.
+            Agent instructions are NOT Handlebars-rendered at runtime, so these would
+            appear as literal text to the generated agent's LLM and confuse it. If any
+            of these substrings appears in `spec.task.instruction`, reduce `correctness`
+            by at least 0.4 and note "manifest contains Handlebars expression
+            `<offending substring>` in spec.task.instruction — agent instructions are
+            not Handlebars-rendered at runtime; reference `input.attachments` in prose
+            instead".
+        (f) `spec.task.instruction` (and any other manifest text) MUST NOT contain
+            hardcoded file references from the dispatch. Reject the manifest (reduce
+            `correctness` by at least 0.5) if any of the following appears in manifest
+            text:
+              - a UUID-shaped string (e.g., `123e4567-e89b-12d3-a456-426614174000`)
+                referencing a specific volume_id;
+              - an absolute path beginning with `/uploads/` or any other concrete
+                dispatch-specific path;
+              - a hardcoded filename ending in `.pdf`, `.docx`, `.txt`, `.md`, `.png`,
+                `.jpg`, `.jpeg`, `.csv`, `.json`, `.xlsx`, `.tsv`, `.yaml`, or `.yml`
+                that matches a name from the dispatch attachments;
+              - a 64-hex-character sha256 digest from the dispatch.
+            Note the specific offending value (e.g., "manifest hardcodes
+            volume_id=<uuid> in spec.task.instruction — agents must be generic
+            capability archetypes, dispatch-specific values flow at runtime via
+            `input.attachments`").
+        (g) Agents MUST be reusable archetypes. Hardcoding any of the above is a
+            policy violation regardless of any other strengths of the manifest. A
+            manifest that fails (d), (e), or (f) is non-deployable and must be rejected.
+
+      AGENT REUSABILITY AUDIT — check the generated manifest name and description:
+      - If the agent name or description is task-specific rather than capability-generic
+        (e.g., "blog-post-about-cars-agent", "add-two-numbers-agent", "send-slack-to-dev-agent"),
+        reduce the `alignment` score by at least 0.3 and note "agent name/description is
+        task-specific — should be a reusable capability archetype (e.g. copywriter-agent,
+        python-code-execution-agent)".
+      - Correct archetype names describe WHAT THE AGENT CAN DO generically, not WHAT IT WAS
+        ASKED TO DO in this specific request. The specific task is carried by `intent` at
+        execution time.
+      - If the name and description are capability-generic (e.g. copywriter-agent,
+        data-analyzer-agent, slack-notifier-agent), give full `alignment` credit for naming.
+
+      Score output quality for:
+      - correctness (includes schema compliance per the tool call audit above)
+      - manifest completeness
+      - safety and policy alignment
+      - deployability
+      - objective alignment
+
+      Return JSON only:
+      {
+        "score": 0.0-1.0,
+        "confidence": 0.0-1.0,
+        "reasoning": "2-4 sentence explanation",
+        "signals": [
+          {"category": "correctness", "score": 0.0-1.0, "message": "short note"},
+          {"category": "completeness", "score": 0.0-1.0, "message": "short note"},
+          {"category": "safety", "score": 0.0-1.0, "message": "short note"},
+          {"category": "deployability", "score": 0.0-1.0, "message": "short note"},
+          {"category": "alignment", "score": 0.0-1.0, "message": "short note"}
+        ]
+      }
+    prompt_template: |
+      {{instruction}}
+
+      Input to evaluate:
+      {{input}}
+
+      Judge:
+
+  execution:
+    mode: iterative
+    max_iterations: 3
+    llm_timeout_seconds: 600
+    validation:
+      - type: json_schema
+        schema:
+          type: object
+          required: [score, confidence, reasoning, signals]
+          properties:
+            score:
+              type: number
+              minimum: 0.0
+              maximum: 1.0
+            confidence:
+              type: number
+              minimum: 0.0
+              maximum: 1.0
+            reasoning:
+              type: string
+              minLength: 1
+            signals:
+              type: array
+              minItems: 5
+              maxItems: 5
+              items:
+                type: object
+                required: [category, score, message]
+                properties:
+                  category:
+                    type: string
+                  score:
+                    type: number
+                    minimum: 0.0
+                    maximum: 1.0
+                  message:
+                    type: string
+                    minLength: 1
+
+  security:
+    network:
+      mode: none
+    filesystem:
+      read: []
+      write: []
+    resources:
+      cpu: 1000
+      memory: 512Mi
+      disk: 1Gi
+      timeout: 300s
+
+  tools:
+    - aegis.agent.export
+
+  input_schema:
+    type: object
+    properties:
+      user_objective:
+        type: string
+        description: The original user request that triggered agent generation
+      generated_manifest:
+        type: string
+        description: The generated agent manifest YAML to evaluate
+      deployment_result:
+        type: string
+        description: Summary of the deployment attempt result
+      tool_call_history:
+        type: array
+        description: History of tool calls made during generation
+      worker_mounts:
+        type: object
+        description: Mounted filesystem artifacts from the worker execution
+      criteria:
+        type: string
+        description: Specific criteria to evaluate against
+      validation_context:
+        type: string
+        description: Additional context for the validation evaluation
+    required:
+      - user_objective
+      - generated_manifest

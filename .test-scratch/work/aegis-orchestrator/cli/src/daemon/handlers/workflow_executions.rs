@@ -1,0 +1,1767 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! Workflow execution handlers, log streaming, signal, cancel, remove, and helpers.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::sse::{Event, Sse};
+use axum::response::IntoResponse;
+use axum::Json;
+use sqlx::Row;
+use uuid::Uuid;
+
+use aegis_orchestrator_core::application::correlated_activity_stream::stored_repository_row;
+use aegis_orchestrator_core::application::goal_service::{
+    cancel_ending_its_goal, CancelPathError, GoalService,
+};
+use aegis_orchestrator_core::domain::events::WorkflowEvent;
+use aegis_orchestrator_core::domain::execution::ExecutionId;
+use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
+use aegis_orchestrator_core::domain::node_config::{resolve_env_value, NodeConfigManifest};
+use aegis_orchestrator_core::domain::repository::WorkflowExecutionRepository;
+use aegis_orchestrator_core::domain::tenant::TenantId;
+use aegis_orchestrator_core::domain::workflow::{WorkflowExecutionEventRecord, WorkflowId};
+use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+use aegis_orchestrator_core::infrastructure::temporal_proto::temporal::api::common::v1::WorkflowExecution as TemporalWorkflowExecution;
+use aegis_orchestrator_core::infrastructure::temporal_proto::temporal::api::workflowservice::v1::DeleteWorkflowExecutionRequest;
+use aegis_orchestrator_core::infrastructure::TemporalEventPayload;
+use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
+
+use crate::daemon::handlers::{is_operator, tenant_for_request};
+use crate::daemon::ports::{
+    cancel_workflow_run, CancelOutcome, TemporalGrpcRunControl, TemporalRunControl,
+};
+use crate::daemon::state::AppState;
+use crate::daemon::temporal_helpers::{connect_temporal_workflow_client, temporal_namespace};
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WorkflowLogEventView {
+    execution_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workflow_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workflow_name: Option<String>,
+    event_type: String,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iteration_number: Option<u8>,
+    timestamp: String,
+    details: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temporal_workflow_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temporal_run_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WorkflowExecutionTemporalLinkage {
+    pub(crate) temporal_workflow_id: String,
+    pub(crate) temporal_run_id: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+pub(crate) struct WorkflowLogQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+}
+
+pub(crate) async fn workflow_name_map_for_ids(
+    workflow_repo: Arc<dyn aegis_orchestrator_core::domain::repository::WorkflowRepository>,
+    tenant_id: &TenantId,
+    workflow_ids: &[aegis_orchestrator_core::domain::workflow::WorkflowId],
+) -> HashMap<Uuid, String> {
+    let mut map = HashMap::new();
+    for workflow_id in workflow_ids {
+        if map.contains_key(&workflow_id.0) {
+            continue;
+        }
+        if let Ok(Some(workflow)) = workflow_repo
+            .find_by_id_visible(tenant_id, *workflow_id)
+            .await
+        {
+            map.insert(workflow_id.0, workflow.metadata.name);
+        }
+    }
+    map
+}
+
+pub(crate) fn workflow_event_message(event: &WorkflowEvent) -> String {
+    match event {
+        WorkflowEvent::WorkflowExecutionStarted { .. } => "Workflow execution started".to_string(),
+        WorkflowEvent::WorkflowStateEntered { state_name, .. } => {
+            format!("Entered workflow state {state_name}")
+        }
+        WorkflowEvent::WorkflowHumanInputRequested { prompt, .. } => {
+            format!("Waiting for human input: {prompt}")
+        }
+        WorkflowEvent::WorkflowStateExited { state_name, .. } => {
+            format!("Exited workflow state {state_name}")
+        }
+        WorkflowEvent::WorkflowIterationStarted {
+            iteration_number, ..
+        } => format!("Workflow iteration {iteration_number} started"),
+        WorkflowEvent::WorkflowIterationCompleted {
+            iteration_number, ..
+        } => format!("Workflow iteration {iteration_number} completed"),
+        WorkflowEvent::WorkflowIterationFailed {
+            iteration_number,
+            error,
+            ..
+        } => format!("Workflow iteration {iteration_number} failed: {error}"),
+        WorkflowEvent::WorkflowExecutionCompleted { .. } => {
+            "Workflow execution completed".to_string()
+        }
+        WorkflowEvent::WorkflowExecutionFailed { reason, .. } => {
+            format!("Workflow execution failed: {reason}")
+        }
+        WorkflowEvent::WorkflowExecutionCancelled { .. } => {
+            "Workflow execution cancelled".to_string()
+        }
+        WorkflowEvent::WorkflowRegistered { name, .. } => {
+            format!("Workflow {name} registered")
+        }
+        WorkflowEvent::WorkflowScopeChanged {
+            workflow_name,
+            new_scope,
+            ..
+        } => {
+            format!("Workflow {workflow_name} scope changed to {new_scope}")
+        }
+        WorkflowEvent::SubworkflowTriggered {
+            child_workflow_id,
+            mode,
+            parent_state_name,
+            ..
+        } => format!(
+            "Subworkflow {child_workflow_id} triggered from state {parent_state_name} (mode: {mode})"
+        ),
+        WorkflowEvent::SubworkflowCompleted {
+            child_execution_id,
+            result_key,
+            ..
+        } => format!(
+            "Subworkflow execution {child_execution_id} completed (result_key: {result_key})"
+        ),
+        WorkflowEvent::SubworkflowFailed {
+            child_execution_id,
+            reason,
+            ..
+        } => format!("Subworkflow execution {child_execution_id} failed: {reason}"),
+        WorkflowEvent::IntentExecutionPipelineStarted { intent, .. } => {
+            format!("Intent execution pipeline started: {intent}")
+        }
+        WorkflowEvent::IntentExecutionPipelineCompleted { final_result, .. } => {
+            format!("Intent execution pipeline completed: {final_result}")
+        }
+        WorkflowEvent::IntentExecutionPipelineFailed { reason, .. } => {
+            format!("Intent execution pipeline failed: {reason}")
+        }
+        WorkflowEvent::WorkflowRemoved { workflow_name, .. } => {
+            format!("Workflow {workflow_name} removed")
+        }
+    }
+}
+
+pub(crate) fn workflow_event_type_name(event: &WorkflowEvent) -> &'static str {
+    match event {
+        WorkflowEvent::WorkflowRegistered { .. } => "WorkflowRegistered",
+        WorkflowEvent::WorkflowScopeChanged { .. } => "WorkflowScopeChanged",
+        WorkflowEvent::WorkflowExecutionStarted { .. } => "WorkflowExecutionStarted",
+        WorkflowEvent::WorkflowStateEntered { .. } => "WorkflowStateEntered",
+        WorkflowEvent::WorkflowHumanInputRequested { .. } => "HumanInputRequested",
+        WorkflowEvent::WorkflowStateExited { .. } => "WorkflowStateExited",
+        WorkflowEvent::WorkflowIterationStarted { .. } => "WorkflowIterationStarted",
+        WorkflowEvent::WorkflowIterationCompleted { .. } => "WorkflowIterationCompleted",
+        WorkflowEvent::WorkflowIterationFailed { .. } => "WorkflowIterationFailed",
+        WorkflowEvent::WorkflowExecutionCompleted { .. } => "WorkflowExecutionCompleted",
+        WorkflowEvent::WorkflowExecutionFailed { .. } => "WorkflowExecutionFailed",
+        WorkflowEvent::WorkflowExecutionCancelled { .. } => "WorkflowExecutionCancelled",
+        WorkflowEvent::SubworkflowTriggered { .. } => "SubworkflowTriggered",
+        WorkflowEvent::SubworkflowCompleted { .. } => "SubworkflowCompleted",
+        WorkflowEvent::SubworkflowFailed { .. } => "SubworkflowFailed",
+        WorkflowEvent::IntentExecutionPipelineStarted { .. } => "IntentExecutionPipelineStarted",
+        WorkflowEvent::IntentExecutionPipelineCompleted { .. } => {
+            "IntentExecutionPipelineCompleted"
+        }
+        WorkflowEvent::IntentExecutionPipelineFailed { .. } => "IntentExecutionPipelineFailed",
+        WorkflowEvent::WorkflowRemoved { .. } => "WorkflowRemoved",
+    }
+}
+
+pub(crate) fn workflow_event_view_from_domain(
+    event: &WorkflowEvent,
+    workflow_name: Option<String>,
+    workflow_id: Option<Uuid>,
+    temporal_linkage: Option<&WorkflowExecutionTemporalLinkage>,
+) -> WorkflowLogEventView {
+    let (execution_id, state_name, iteration_number, timestamp, details) = match event {
+        WorkflowEvent::WorkflowRegistered { registered_at, .. } => (
+            Uuid::nil(),
+            None,
+            None,
+            registered_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::WorkflowScopeChanged { changed_at, .. } => (
+            Uuid::nil(),
+            None,
+            None,
+            changed_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::WorkflowExecutionStarted {
+            execution_id,
+            started_at,
+            ..
+        } => (
+            execution_id.0,
+            None,
+            None,
+            started_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::WorkflowStateEntered {
+            execution_id,
+            state_name,
+            entered_at,
+        } => (
+            execution_id.0,
+            Some(state_name.clone()),
+            None,
+            entered_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::WorkflowHumanInputRequested {
+            execution_id,
+            state_name,
+            requested_at,
+            ..
+        } => (
+            execution_id.0,
+            state_name.clone(),
+            None,
+            requested_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::WorkflowStateExited {
+            execution_id,
+            state_name,
+            exited_at,
+            ..
+        } => (
+            execution_id.0,
+            Some(state_name.clone()),
+            None,
+            exited_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::WorkflowIterationStarted {
+            execution_id,
+            iteration_number,
+            started_at,
+        } => (
+            execution_id.0,
+            None,
+            Some(*iteration_number),
+            started_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::WorkflowIterationCompleted {
+            execution_id,
+            iteration_number,
+            completed_at,
+            ..
+        } => (
+            execution_id.0,
+            None,
+            Some(*iteration_number),
+            completed_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::WorkflowIterationFailed {
+            execution_id,
+            iteration_number,
+            failed_at,
+            ..
+        } => (
+            execution_id.0,
+            None,
+            Some(*iteration_number),
+            failed_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::WorkflowExecutionCompleted {
+            execution_id,
+            completed_at,
+            ..
+        } => (
+            execution_id.0,
+            None,
+            None,
+            completed_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::WorkflowExecutionFailed {
+            execution_id,
+            failed_at,
+            ..
+        } => (
+            execution_id.0,
+            None,
+            None,
+            failed_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::WorkflowExecutionCancelled {
+            execution_id,
+            cancelled_at,
+        } => (
+            execution_id.0,
+            None,
+            None,
+            cancelled_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::SubworkflowTriggered {
+            parent_execution_id,
+            triggered_at,
+            parent_state_name,
+            ..
+        } => (
+            parent_execution_id.0,
+            Some(parent_state_name.clone()),
+            None,
+            triggered_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::SubworkflowCompleted {
+            parent_execution_id,
+            completed_at,
+            ..
+        } => (
+            parent_execution_id.0,
+            None,
+            None,
+            completed_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::SubworkflowFailed {
+            parent_execution_id,
+            failed_at,
+            ..
+        } => (
+            parent_execution_id.0,
+            None,
+            None,
+            failed_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::IntentExecutionPipelineStarted {
+            pipeline_execution_id,
+            started_at,
+            ..
+        } => (
+            pipeline_execution_id.0,
+            None,
+            None,
+            started_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::IntentExecutionPipelineCompleted {
+            pipeline_execution_id,
+            completed_at,
+            ..
+        } => (
+            pipeline_execution_id.0,
+            None,
+            None,
+            completed_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::IntentExecutionPipelineFailed {
+            pipeline_execution_id,
+            failed_at,
+            ..
+        } => (
+            pipeline_execution_id.0,
+            None,
+            None,
+            failed_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+        WorkflowEvent::WorkflowRemoved { removed_at, .. } => (
+            Uuid::nil(),
+            None,
+            None,
+            removed_at.to_rfc3339(),
+            serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
+        ),
+    };
+
+    WorkflowLogEventView {
+        execution_id,
+        workflow_id,
+        workflow_name,
+        event_type: workflow_event_type_name(event).to_string(),
+        message: workflow_event_message(event),
+        state_name,
+        iteration_number,
+        timestamp,
+        details,
+        temporal_workflow_id: temporal_linkage.map(|linkage| linkage.temporal_workflow_id.clone()),
+        temporal_run_id: temporal_linkage.map(|linkage| linkage.temporal_run_id.clone()),
+    }
+}
+
+pub(crate) fn workflow_log_event_from_payload(
+    execution_id: ExecutionId,
+    workflow_id: Uuid,
+    workflow_name: Option<String>,
+    payload: TemporalEventPayload,
+    temporal_linkage: Option<&WorkflowExecutionTemporalLinkage>,
+) -> WorkflowLogEventView {
+    let event_type = payload.event_type.clone();
+    let message = match event_type.as_str() {
+        "WorkflowExecutionStarted" => "Workflow execution started".to_string(),
+        "WorkflowStateEntered" => payload
+            .state_name
+            .as_ref()
+            .map(|name| format!("Entered workflow state {name}"))
+            .unwrap_or_else(|| "Entered workflow state".to_string()),
+        "WorkflowStateExited" => payload
+            .state_name
+            .as_ref()
+            .map(|name| format!("Exited workflow state {name}"))
+            .unwrap_or_else(|| "Exited workflow state".to_string()),
+        "WorkflowIterationStarted" => payload
+            .iteration_number
+            .map(|iteration| format!("Workflow iteration {iteration} started"))
+            .unwrap_or_else(|| "Workflow iteration started".to_string()),
+        "WorkflowIterationCompleted" => payload
+            .iteration_number
+            .map(|iteration| format!("Workflow iteration {iteration} completed"))
+            .unwrap_or_else(|| "Workflow iteration completed".to_string()),
+        "WorkflowIterationFailed" => match (payload.iteration_number, payload.error.as_deref()) {
+            (Some(iteration), Some(error)) => {
+                format!("Workflow iteration {iteration} failed: {error}")
+            }
+            (Some(iteration), None) => format!("Workflow iteration {iteration} failed"),
+            _ => "Workflow iteration failed".to_string(),
+        },
+        "WorkflowExecutionCompleted" => "Workflow execution completed".to_string(),
+        "WorkflowExecutionFailed" => payload
+            .error
+            .as_ref()
+            .map(|error| format!("Workflow execution failed: {error}"))
+            .unwrap_or_else(|| "Workflow execution failed".to_string()),
+        "WorkflowExecutionCancelled" => "Workflow execution cancelled".to_string(),
+        _ => event_type.clone(),
+    };
+
+    WorkflowLogEventView {
+        execution_id: execution_id.0,
+        workflow_id: Some(workflow_id),
+        workflow_name,
+        event_type,
+        message,
+        state_name: payload.state_name.clone(),
+        iteration_number: payload.iteration_number,
+        timestamp: payload.timestamp.clone(),
+        details: serde_json::to_value(&payload).unwrap_or(serde_json::Value::Null),
+        temporal_workflow_id: temporal_linkage.map(|linkage| linkage.temporal_workflow_id.clone()),
+        temporal_run_id: temporal_linkage.map(|linkage| linkage.temporal_run_id.clone()),
+    }
+}
+
+pub(crate) async fn workflow_execution_temporal_linkage(
+    config: &NodeConfigManifest,
+    execution_id: Uuid,
+) -> anyhow::Result<Option<WorkflowExecutionTemporalLinkage>> {
+    use anyhow::Context;
+    let Some(database) = config.spec.database.as_ref() else {
+        return Ok(None);
+    };
+    let database_url = resolve_env_value(database.url.expose())
+        .with_context(|| "Failed to resolve database URL for workflow execution linkage")?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url)
+        .await
+        .context("Failed to connect to PostgreSQL for workflow execution linkage")?;
+
+    let row = sqlx::query(
+        r#"
+        SELECT temporal_workflow_id, temporal_run_id
+        FROM workflow_executions
+        WHERE id = $1
+        "#,
+    )
+    .bind(execution_id)
+    .fetch_optional(&pool)
+    .await
+    .context("Failed to query workflow execution linkage")?;
+
+    Ok(row.map(|row| WorkflowExecutionTemporalLinkage {
+        temporal_workflow_id: row.get("temporal_workflow_id"),
+        temporal_run_id: row.get("temporal_run_id"),
+    }))
+}
+
+/// GET /v1/workflows/executions - List workflow executions (paginated, newest first)
+pub(crate) async fn list_workflow_executions_handler(
+    State(state): State<Arc<AppState>>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    scope_guard.require("workflow:list")?;
+    let identity_ref = identity.as_ref().map(|identity| &identity.0);
+    let tenant_id = tenant_for_request(identity_ref, workspace.as_ref().map(|w| &w.0));
+    let limit = params
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(20);
+    let offset = params
+        .get("offset")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let workflow_id = params
+        .get("workflow_id")
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .map(aegis_orchestrator_core::domain::workflow::WorkflowId);
+
+    // Operator cross-tenant aggregation (ADR-097): when no workflow_id
+    // filter is supplied, return executions across every tenant — each
+    // carries its own `tenant_id` in the projection.
+    let repo_result = if is_operator(identity_ref) && workflow_id.is_none() {
+        state
+            .workflow_execution_repo
+            .list_paginated_all(limit, offset)
+            .await
+    } else if let Some(workflow_id) = workflow_id {
+        state
+            .workflow_execution_repo
+            .find_by_workflow_for_tenant(&tenant_id, workflow_id, limit, offset)
+            .await
+    } else {
+        state
+            .workflow_execution_repo
+            .list_paginated_for_tenant(&tenant_id, limit, offset)
+            .await
+    };
+
+    match repo_result {
+        Ok(executions) => {
+            let workflow_ids: Vec<_> = executions
+                .iter()
+                .map(|execution| execution.workflow_id)
+                .collect();
+            let workflow_name_map =
+                workflow_name_map_for_ids(state.workflow_repo.clone(), &tenant_id, &workflow_ids)
+                    .await;
+            let list: Vec<serde_json::Value> = executions
+                .iter()
+                .map(|e| {
+                    let workflow_name = workflow_name_map.get(&e.workflow_id.0).cloned();
+                    serde_json::json!({
+                        "execution_id": e.id.0,
+                        "workflow_id": e.workflow_id.0,
+                        "workflow_name": workflow_name,
+                        "status": format!("{:?}", e.status).to_lowercase(),
+                        "current_state": e.current_state.as_str(),
+                        "started_at": e.started_at,
+                        "last_transition_at": e.last_transition_at,
+                        "tenant_id": e.tenant_id.as_str(),
+                    })
+                })
+                .collect();
+            Ok((StatusCode::OK, Json(list)).into_response())
+        }
+        Err(e) => Ok((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response()),
+    }
+}
+
+/// GET /v1/workflows/executions/:execution_id - Get execution details
+pub(crate) async fn get_workflow_execution_handler(
+    State(state): State<Arc<AppState>>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
+    Path(execution_id): Path<Uuid>,
+) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    scope_guard.require("workflow:read")?;
+    let tenant_id = tenant_for_request(
+        identity.as_ref().map(|identity| &identity.0),
+        workspace.as_ref().map(|w| &w.0),
+    );
+    let execution = match state
+        .workflow_execution_repo
+        .find_by_id_for_tenant(&tenant_id, ExecutionId(execution_id))
+        .await
+    {
+        Ok(Some(execution)) => execution,
+        Ok(None) => {
+            return Ok((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "workflow execution not found"})),
+            )
+                .into_response());
+        }
+        Err(e) => {
+            return Ok((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response());
+        }
+    };
+
+    let workflow_name = match state
+        .workflow_repo
+        .find_by_id_visible(&tenant_id, execution.workflow_id)
+        .await
+    {
+        Ok(Some(workflow)) => Some(workflow.metadata.name),
+        _ => None,
+    };
+
+    let temporal_linkage =
+        match workflow_execution_temporal_linkage(&state.config, execution_id).await {
+            Ok(linkage) => linkage,
+            Err(error) => {
+                tracing::warn!(
+                    "Failed to load workflow execution linkage for {}: {}",
+                    execution_id,
+                    error
+                );
+                None
+            }
+        };
+
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "execution_id": execution.id.0,
+            "workflow_id": execution.workflow_id.0,
+            "workflow_name": workflow_name,
+            "status": format!("{:?}", execution.status).to_lowercase(),
+            "current_state": execution.current_state.as_str(),
+            "started_at": execution.started_at,
+            "last_transition_at": execution.last_transition_at,
+            "blackboard": execution.blackboard.to_json(),
+            "state_outputs": execution.state_outputs,
+            "temporal_workflow_id": temporal_linkage.as_ref().map(|linkage| linkage.temporal_workflow_id.clone()),
+            "temporal_run_id": temporal_linkage.as_ref().map(|linkage| linkage.temporal_run_id.clone()),
+        })),
+    )
+        .into_response())
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct WorkflowSignalRequest {
+    response: String,
+    /// The person's feedback with the response, read by the workflow as
+    /// `{{human.feedback}}`.
+    #[serde(default)]
+    feedback: Option<String>,
+}
+
+/// Who answers a gate through the signal route: a person's sub, or a
+/// service account's client id; `None` when the request names nobody.
+pub(crate) fn signal_answerer(identity: Option<&UserIdentity>) -> Option<String> {
+    identity.map(|identity| match &identity.identity_kind {
+        IdentityKind::ServiceAccount { client_id } => client_id.clone(),
+        _ => identity.sub.clone(),
+    })
+}
+
+/// POST /v1/workflows/executions/:execution_id/signal
+///
+/// The Temporal signal names the caller as `answered_by` (see
+/// [`signal_answerer`]), beside the response and feedback.
+pub(crate) async fn signal_workflow_execution_handler(
+    State(state): State<Arc<AppState>>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
+    Path(execution_id): Path<String>,
+    Json(request): Json<WorkflowSignalRequest>,
+) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    scope_guard.require("workflow:signal")?;
+    // Audit 002 §4.7: tenant-scoped ownership check before forwarding the
+    // signal. Cross-tenant signal injection (any caller with workflow:signal
+    // and a known execution UUID) was previously possible. Return 404 on
+    // mismatch — never 403 — to avoid leaking the existence of another
+    // tenant's execution.
+    let tenant_id = tenant_for_request(
+        identity.as_ref().map(|identity| &identity.0),
+        workspace.as_ref().map(|w| &w.0),
+    );
+    let exec_uuid = match Uuid::parse_str(&execution_id) {
+        Ok(uuid) => uuid,
+        Err(_) => {
+            return Ok((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "workflow execution not found"})),
+            )
+                .into_response());
+        }
+    };
+    match state
+        .workflow_execution_repo
+        .find_by_id_for_tenant(&tenant_id, ExecutionId(exec_uuid))
+        .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return Ok((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "workflow execution not found"})),
+            )
+                .into_response());
+        }
+        Err(error) => {
+            return Ok((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": error.to_string()})),
+            )
+                .into_response());
+        }
+    }
+    let guard = state.temporal_client_container.read().await;
+    let client = match guard.as_ref() {
+        Some(c) => c.clone(),
+        None => {
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": "Temporal client not yet connected"
+                })),
+            )
+                .into_response());
+        }
+    };
+    drop(guard);
+
+    let answered_by = signal_answerer(identity.as_ref().map(|identity| &identity.0));
+    match client
+        .send_human_signal(
+            &execution_id,
+            request.response,
+            request.feedback.as_deref(),
+            answered_by.as_deref(),
+        )
+        .await
+    {
+        Ok(()) => Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "status": "signal_sent",
+                "execution_id": execution_id
+            })),
+        )
+            .into_response()),
+        Err(e) => Ok((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response()),
+    }
+}
+
+#[cfg(test)]
+mod signal_request_tests {
+    use super::{signal_answerer, WorkflowSignalRequest};
+    use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+    use aegis_orchestrator_core::domain::tenant::TenantId;
+
+    fn identity(sub: &str, identity_kind: IdentityKind) -> UserIdentity {
+        UserIdentity {
+            sub: sub.to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind,
+        }
+    }
+
+    /// The route's Temporal signal names the person who answered by the sub
+    /// of their token.
+    #[test]
+    fn the_signal_names_the_person_by_their_sub() {
+        let person = identity(
+            "person-sub",
+            IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Free,
+                tenant_id: TenantId::for_consumer_user("person-sub").unwrap(),
+            },
+        );
+        assert_eq!(
+            signal_answerer(Some(&person)).as_deref(),
+            Some("person-sub")
+        );
+    }
+
+    /// A service account answers as its client id; a request with no
+    /// identity names nobody.
+    #[test]
+    fn the_signal_names_a_service_account_by_its_client_id_and_nobody_otherwise() {
+        let service_account = identity(
+            "service-account-sub",
+            IdentityKind::ServiceAccount {
+                client_id: "the-client".to_string(),
+            },
+        );
+        assert_eq!(
+            signal_answerer(Some(&service_account)).as_deref(),
+            Some("the-client")
+        );
+        assert_eq!(signal_answerer(None), None);
+    }
+
+    /// The person's feedback travels with the response, read by the workflow
+    /// as `{{human.feedback}}`.
+    #[test]
+    fn a_signal_request_reads_the_persons_feedback() {
+        let request: WorkflowSignalRequest = serde_json::from_value(
+            serde_json::json!({"response": "no", "feedback": "their words"}),
+        )
+        .unwrap();
+        assert_eq!(request.response, "no");
+        assert_eq!(request.feedback.as_deref(), Some("their words"));
+    }
+
+    /// A request with no feedback is the response alone.
+    #[test]
+    fn a_signal_request_without_feedback_carries_none() {
+        let request: WorkflowSignalRequest =
+            serde_json::from_value(serde_json::json!({"response": "yes"})).unwrap();
+        assert_eq!(request.response, "yes");
+        assert_eq!(request.feedback, None);
+    }
+}
+
+/// One page of a workflow run's persisted events, in sequence order, with
+/// the paging values that were applied.
+#[derive(Debug)]
+pub(crate) struct WorkflowLogPage {
+    records: Vec<aegis_orchestrator_core::domain::workflow::WorkflowExecutionEventRecord>,
+    total: usize,
+    limit: usize,
+    offset: usize,
+    has_more: bool,
+}
+
+/// The page size of the logs route when the caller names none.
+const WORKFLOW_LOG_DEFAULT_LIMIT: usize = 50;
+/// The largest page the logs route answers.
+/// One stored row of a workflow run, as its logs route answers it.
+pub(crate) fn workflow_log_event_from_record(
+    record: WorkflowExecutionEventRecord,
+    execution_id: ExecutionId,
+    workflow_id: WorkflowId,
+    workflow_name: Option<String>,
+    temporal_linkage: Option<&WorkflowExecutionTemporalLinkage>,
+) -> WorkflowLogEventView {
+    // AEGIS ADR-141's Update of 2026-10-15 (2): a run's repository row is
+    // answered with the orchestrator's own line, its details the stored row.
+    if let Some(row) = stored_repository_row(&record.payload, None) {
+        return WorkflowLogEventView {
+            execution_id: execution_id.0,
+            workflow_id: Some(workflow_id.0),
+            workflow_name,
+            event_type: row.event_type,
+            message: row.message,
+            state_name: record.state_name,
+            iteration_number: record.iteration_number,
+            timestamp: row.timestamp.to_rfc3339(),
+            details: record.payload,
+            temporal_workflow_id: temporal_linkage
+                .map(|linkage| linkage.temporal_workflow_id.clone()),
+            temporal_run_id: temporal_linkage.map(|linkage| linkage.temporal_run_id.clone()),
+        };
+    }
+    let payload = serde_json::from_value::<TemporalEventPayload>(record.payload).unwrap_or(
+        TemporalEventPayload {
+            event_type: record.event_type.clone(),
+            execution_id: execution_id.to_string(),
+            temporal_sequence_number: record.sequence,
+            workflow_id: Some(workflow_id.to_string()),
+            state_name: record.state_name.clone(),
+            output: None,
+            error: None,
+            iteration_number: record.iteration_number,
+            final_blackboard: None,
+            artifacts: None,
+            agent_id: None,
+            code_diff: None,
+            parent_execution_id: None,
+            child_execution_id: None,
+            child_workflow_id: None,
+            mode: None,
+            result_key: None,
+            parent_state_name: None,
+            timestamp: record.recorded_at.to_rfc3339(),
+            ..Default::default()
+        },
+    );
+    workflow_log_event_from_payload(
+        execution_id,
+        workflow_id.0,
+        workflow_name,
+        payload,
+        temporal_linkage,
+    )
+}
+
+const WORKFLOW_LOG_MAX_LIMIT: usize = 200;
+/// The page size the run's events are counted by.
+const WORKFLOW_LOG_COUNT_PAGE: usize = 500;
+
+/// Read the page `query` names of a workflow run's events: `limit`
+/// (default 50, at most 200) events from `offset` (default 0), in sequence
+/// order, with the run's total and whether events follow the page.
+pub(crate) async fn read_workflow_log_page(
+    repo: &dyn WorkflowExecutionRepository,
+    execution_id: ExecutionId,
+    query: &WorkflowLogQuery,
+) -> Result<WorkflowLogPage, aegis_orchestrator_core::domain::repository::RepositoryError> {
+    let limit = query
+        .limit
+        .unwrap_or(WORKFLOW_LOG_DEFAULT_LIMIT)
+        .min(WORKFLOW_LOG_MAX_LIMIT);
+    let offset = query.offset.unwrap_or(0);
+    let records = repo
+        .find_events_by_execution(execution_id, limit, offset)
+        .await?;
+    // A page that holds events but is short of the limit ends the trail, so
+    // the total is known from it; otherwise the trail is counted.
+    let total = if !records.is_empty() && records.len() < limit {
+        offset + records.len()
+    } else {
+        let mut counted = 0;
+        loop {
+            let read = repo
+                .find_events_by_execution(execution_id, WORKFLOW_LOG_COUNT_PAGE, counted)
+                .await?
+                .len();
+            counted += read;
+            if read < WORKFLOW_LOG_COUNT_PAGE {
+                break counted;
+            }
+        }
+    };
+    let has_more = offset.saturating_add(records.len()) < total;
+    Ok(WorkflowLogPage {
+        records,
+        total,
+        limit,
+        offset,
+        has_more,
+    })
+}
+
+/// GET /v1/workflows/executions/:execution_id/logs - List workflow log events
+pub(crate) async fn get_workflow_logs_handler(
+    State(state): State<Arc<AppState>>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
+    Path(execution_id): Path<Uuid>,
+    Query(params): Query<WorkflowLogQuery>,
+) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    scope_guard.require("workflow:read")?;
+    let tenant_id = tenant_for_request(
+        identity.as_ref().map(|identity| &identity.0),
+        workspace.as_ref().map(|w| &w.0),
+    );
+    let execution_id = ExecutionId(execution_id);
+    let execution = match state
+        .workflow_execution_repo
+        .find_by_id_for_tenant(&tenant_id, execution_id)
+        .await
+    {
+        Ok(Some(execution)) => execution,
+        Ok(None) => {
+            return Ok((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "workflow execution not found"})),
+            )
+                .into_response());
+        }
+        Err(error) => {
+            return Ok((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": error.to_string()})),
+            )
+                .into_response());
+        }
+    };
+
+    let workflow_name = match state
+        .workflow_repo
+        .find_by_id_visible(&tenant_id, execution.workflow_id)
+        .await
+    {
+        Ok(Some(workflow)) => Some(workflow.metadata.name),
+        _ => None,
+    };
+    let temporal_linkage = workflow_execution_temporal_linkage(&state.config, execution.id.0)
+        .await
+        .ok()
+        .flatten();
+    match read_workflow_log_page(
+        state.workflow_execution_repo.as_ref(),
+        execution.id,
+        &params,
+    )
+    .await
+    {
+        Ok(page) => {
+            let WorkflowLogPage {
+                records,
+                total,
+                limit,
+                offset,
+                has_more,
+            } = page;
+            let transformed: Vec<WorkflowLogEventView> = records
+                .into_iter()
+                .map(|record| {
+                    workflow_log_event_from_record(
+                        record,
+                        execution.id,
+                        execution.workflow_id,
+                        workflow_name.clone(),
+                        temporal_linkage.as_ref(),
+                    )
+                })
+                .collect();
+
+            let count = transformed.len();
+            Ok((
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "execution_id": execution.id.0,
+                    "events": transformed,
+                    "count": count,
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                    "has_more": has_more,
+                })),
+            )
+                .into_response())
+        }
+        Err(error) => Ok((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": error.to_string()})),
+        )
+            .into_response()),
+    }
+}
+
+#[cfg(test)]
+mod workflow_log_page_tests {
+    //! `GET /v1/workflows/executions/{id}/logs` pages a run's events by its
+    //! `limit` and `offset`, in sequence order, and answers the values it
+    //! applied with the run's total and whether more follow.
+
+    use super::{read_workflow_log_page, workflow_log_event_from_record, WorkflowLogQuery};
+    use aegis_orchestrator_core::domain::agent::AgentId;
+    use aegis_orchestrator_core::domain::events::ExecutionEvent;
+    use aegis_orchestrator_core::domain::execution::ExecutionId;
+    use aegis_orchestrator_core::domain::git_repo::TreeReset;
+    use aegis_orchestrator_core::domain::repository::{
+        RepositoryError, WorkflowExecutionRepository,
+    };
+    use aegis_orchestrator_core::domain::tenant::TenantId;
+    use aegis_orchestrator_core::domain::workflow::{
+        WorkflowExecution, WorkflowExecutionEventRecord, WorkflowId,
+    };
+
+    /// A run's event trail of `events` events, sequences 1 to `events`; the
+    /// repository pages it as the Postgres query does.
+    struct Trail(Vec<WorkflowExecutionEventRecord>);
+
+    impl Trail {
+        fn of(events: i64) -> Self {
+            Self(
+                (1..=events)
+                    .map(|sequence| WorkflowExecutionEventRecord {
+                        sequence,
+                        event_type: "WorkflowStateEntered".to_string(),
+                        state_name: None,
+                        iteration_number: None,
+                        payload: serde_json::json!({}),
+                        recorded_at: chrono::Utc::now(),
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WorkflowExecutionRepository for Trail {
+        async fn save_for_tenant(
+            &self,
+            _: &TenantId,
+            _: &WorkflowExecution,
+        ) -> Result<(), RepositoryError> {
+            unreachable!("not read by the logs page")
+        }
+        async fn find_by_id_for_tenant(
+            &self,
+            _: &TenantId,
+            _: ExecutionId,
+        ) -> Result<Option<WorkflowExecution>, RepositoryError> {
+            unreachable!("not read by the logs page")
+        }
+        async fn find_active_for_tenant(
+            &self,
+            _: &TenantId,
+        ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+            unreachable!("not read by the logs page")
+        }
+        async fn find_by_workflow_for_tenant(
+            &self,
+            _: &TenantId,
+            _: WorkflowId,
+            _: usize,
+            _: usize,
+        ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+            unreachable!("not read by the logs page")
+        }
+        async fn list_paginated_for_tenant(
+            &self,
+            _: &TenantId,
+            _: usize,
+            _: usize,
+        ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+            unreachable!("not read by the logs page")
+        }
+        async fn list_paginated_all(
+            &self,
+            _: usize,
+            _: usize,
+        ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+            unreachable!("not read by the logs page")
+        }
+        async fn count_by_workflow_for_tenant(
+            &self,
+            _: &TenantId,
+            _: WorkflowId,
+        ) -> Result<i64, RepositoryError> {
+            unreachable!("not read by the logs page")
+        }
+        async fn update_temporal_linkage_for_tenant(
+            &self,
+            _: &TenantId,
+            _: ExecutionId,
+            _: &str,
+            _: &str,
+        ) -> Result<(), RepositoryError> {
+            unreachable!("not read by the logs page")
+        }
+        async fn append_event(
+            &self,
+            _: ExecutionId,
+            _: i64,
+            _: String,
+            _: serde_json::Value,
+            _: Option<u8>,
+        ) -> Result<(), RepositoryError> {
+            unreachable!("not read by the logs page")
+        }
+        async fn find_events_by_execution(
+            &self,
+            _: ExecutionId,
+            limit: usize,
+            offset: usize,
+        ) -> Result<Vec<WorkflowExecutionEventRecord>, RepositoryError> {
+            Ok(self.0.iter().skip(offset).take(limit).cloned().collect())
+        }
+        async fn find_tenant_id_by_execution(
+            &self,
+            _: ExecutionId,
+        ) -> Result<Option<TenantId>, RepositoryError> {
+            unreachable!("not read by the logs page")
+        }
+    }
+
+    fn query(limit: Option<usize>, offset: Option<usize>) -> WorkflowLogQuery {
+        WorkflowLogQuery { limit, offset }
+    }
+
+    fn sequences(page: &super::WorkflowLogPage) -> Vec<i64> {
+        page.records.iter().map(|record| record.sequence).collect()
+    }
+
+    #[tokio::test]
+    async fn limit_one_answers_one_event_and_says_more_follow() {
+        let page = read_workflow_log_page(&Trail::of(7), ExecutionId::new(), &query(Some(1), None))
+            .await
+            .unwrap();
+        println!("limit=1 over seven events answered {page:?}");
+        assert_eq!(sequences(&page), vec![1], "one event, the first");
+        assert_eq!(page.limit, 1, "the limit applied is echoed");
+        assert_eq!(page.offset, 0);
+        assert_eq!(page.total, 7, "the run's total, not the page's length");
+        assert!(page.has_more, "six more events follow");
+    }
+
+    #[tokio::test]
+    async fn offset_five_answers_the_events_from_sequence_six() {
+        let page = read_workflow_log_page(&Trail::of(7), ExecutionId::new(), &query(None, Some(5)))
+            .await
+            .unwrap();
+        println!("offset=5 over seven events answered {page:?}");
+        assert_eq!(sequences(&page), vec![6, 7]);
+        assert_eq!(page.offset, 5);
+        assert_eq!(page.total, 7);
+        assert!(!page.has_more, "the last event is in the page");
+    }
+
+    #[tokio::test]
+    async fn no_limit_answers_fifty_and_a_larger_limit_is_bounded_at_two_hundred() {
+        let trail = Trail::of(250);
+        let page = read_workflow_log_page(&trail, ExecutionId::new(), &query(None, None))
+            .await
+            .unwrap();
+        println!(
+            "no limit over 250 events: limit {}, {} events, total {}, has_more {}",
+            page.limit,
+            page.records.len(),
+            page.total,
+            page.has_more
+        );
+        assert_eq!(page.limit, 50, "the default limit");
+        assert_eq!(page.records.len(), 50);
+        assert_eq!(page.total, 250);
+        assert!(page.has_more);
+
+        let page = read_workflow_log_page(&trail, ExecutionId::new(), &query(Some(500), None))
+            .await
+            .unwrap();
+        assert_eq!(page.limit, 200, "the limit is bounded at 200");
+        assert_eq!(page.records.len(), 200);
+        assert!(page.has_more);
+    }
+
+    /// AEGIS ADR-141's Update of 2026-10-15 (2): the run `40e66741`'s
+    /// repository line reached no surface. Its row, stored under the
+    /// workflow execution as the persister writes it, is answered by the
+    /// run's logs route as one `repository_prepared` event whose `message`
+    /// is the orchestrator's line and whose `details` are the stored row.
+    #[tokio::test]
+    async fn the_workflow_logs_carry_the_runs_repository_row() {
+        let run = ExecutionId::new();
+        let sha = "2c665dff0123456789abcdef0123456789abcdef";
+        let branch = format!("aegis/{}", &run.0.to_string()[..8]);
+        let prepared = ExecutionEvent::RepositoryPrepared {
+            execution_id: run,
+            agent_id: AgentId::new(),
+            label: "aegis-examples".to_string(),
+            branch: branch.clone(),
+            started_from: sha.to_string(),
+            created: true,
+            tree_reset: TreeReset::Hard,
+            removed: vec!["test/".to_string()],
+            removed_count: None,
+            tests: Some(Vec::new()),
+            prepared_at: chrono::Utc::now(),
+        };
+        let mut trail = Trail::of(1);
+        trail.0.push(WorkflowExecutionEventRecord {
+            sequence: 1_000_000_000_000,
+            event_type: "repository_prepared".to_string(),
+            state_name: None,
+            iteration_number: None,
+            payload: serde_json::to_value(&prepared).unwrap(),
+            recorded_at: chrono::Utc::now(),
+        });
+        let page = read_workflow_log_page(&trail, run, &query(None, None))
+            .await
+            .unwrap();
+        let events: Vec<super::WorkflowLogEventView> = page
+            .records
+            .into_iter()
+            .map(|record| {
+                workflow_log_event_from_record(
+                    record,
+                    run,
+                    WorkflowId::new(),
+                    Some("the-forge".to_string()),
+                    None,
+                )
+            })
+            .collect();
+        println!(
+            "the run's logs answered {}",
+            serde_json::to_string(&events).unwrap()
+        );
+
+        let repository: Vec<&super::WorkflowLogEventView> = events
+            .iter()
+            .filter(|event| event.event_type == "repository_prepared")
+            .collect();
+        let line = format!(
+            "Prepared repository aegis-examples at /workspace/aegis-examples: branch {branch} created from {sha}; removed 1 paths (test/)"
+        );
+        assert_eq!(
+            repository
+                .iter()
+                .map(|event| event.message.as_str())
+                .collect::<Vec<_>>(),
+            vec![line.as_str()],
+            "the run's logs do not carry its repository row with the line"
+        );
+        assert_eq!(repository[0].execution_id, run.0);
+        assert_eq!(
+            repository[0].details["RepositoryPrepared"]["label"], "aegis-examples",
+            "the event's details are not the stored row"
+        );
+        assert_eq!(events.len(), 2, "the run's own row is answered beside it");
+    }
+
+    #[tokio::test]
+    async fn an_offset_past_the_end_answers_no_events_and_the_run_total() {
+        let page = read_workflow_log_page(&Trail::of(7), ExecutionId::new(), &query(None, Some(9)))
+            .await
+            .unwrap();
+        assert!(page.records.is_empty());
+        assert_eq!(page.total, 7);
+        assert!(!page.has_more);
+    }
+}
+
+/// GET /v1/workflows/executions/:execution_id/logs/stream - Stream workflow log events
+pub(crate) async fn stream_workflow_logs_handler(
+    State(state): State<Arc<AppState>>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
+    Path(execution_id): Path<Uuid>,
+) -> axum::response::Response {
+    if let Err(e) = scope_guard.require("workflow:logs") {
+        return e.into_response();
+    }
+
+    let mk_sse = |stream: std::pin::Pin<
+        Box<
+            dyn futures::Stream<
+                    Item = std::result::Result<axum::response::sse::Event, anyhow::Error>,
+                > + Send,
+        >,
+    >| {
+        Sse::new(stream)
+            .keep_alive(axum::response::sse::KeepAlive::default())
+            .into_response()
+    };
+
+    let tenant_id = tenant_for_request(
+        identity.as_ref().map(|identity| &identity.0),
+        workspace.as_ref().map(|w| &w.0),
+    );
+    let execution_id = ExecutionId(execution_id);
+    let execution = match state
+        .workflow_execution_repo
+        .find_by_id_for_tenant(&tenant_id, execution_id)
+        .await
+    {
+        Ok(Some(execution)) => execution,
+        _ => {
+            let stream = async_stream::stream! {
+                yield Ok::<_, anyhow::Error>(Event::default().data(
+                    serde_json::json!({"error": "workflow execution not found"}).to_string()
+                ));
+            };
+            return mk_sse(Box::pin(stream));
+        }
+    };
+
+    let workflow_name = match state
+        .workflow_repo
+        .find_by_id_visible(&tenant_id, execution.workflow_id)
+        .await
+    {
+        Ok(Some(workflow)) => Some(workflow.metadata.name),
+        _ => None,
+    };
+    let temporal_linkage = workflow_execution_temporal_linkage(&state.config, execution.id.0)
+        .await
+        .ok()
+        .flatten();
+    let event_bus = state.event_bus.clone();
+    let stream = async_stream::stream! {
+        let mut receiver = event_bus.subscribe_workflow_execution(execution.id);
+        loop {
+            match receiver.recv().await {
+                Ok(event) => {
+                    let payload = serde_json::to_string(&workflow_event_view_from_domain(
+                        &event,
+                        workflow_name.clone(),
+                        Some(execution.workflow_id.0),
+                        temporal_linkage.as_ref(),
+                    ))?;
+                    let terminal = matches!(
+                        event,
+                        WorkflowEvent::WorkflowExecutionCompleted { .. }
+                            | WorkflowEvent::WorkflowExecutionFailed { .. }
+                            | WorkflowEvent::WorkflowExecutionCancelled { .. }
+                    );
+                    yield Ok::<_, anyhow::Error>(Event::default().data(payload));
+                    if terminal {
+                        break;
+                    }
+                }
+                Err(aegis_orchestrator_core::infrastructure::event_bus::EventBusError::Closed) => break,
+                Err(_) => continue,
+            }
+        }
+    };
+
+    mk_sse(Box::pin(stream))
+}
+
+/// `POST /v1/workflows/executions/{id}/cancel`'s cancel (AEGIS ADR-131
+/// U33a): the workflow execution is cancelled (or its cancel requested of
+/// Temporal), and when it is bound to an open goal the goal is closed
+/// `cancelled` before the route answers.
+pub(crate) async fn cancel_workflow_ending_its_goal(
+    run_control: &dyn TemporalRunControl,
+    workflow_execution_repo: &Arc<dyn WorkflowExecutionRepository>,
+    event_bus: &Arc<EventBus>,
+    goals: Option<&GoalService>,
+    tenant_id: &TenantId,
+    execution_id: ExecutionId,
+) -> Result<CancelOutcome, CancelPathError<anyhow::Error>> {
+    cancel_ending_its_goal(
+        goals,
+        tenant_id,
+        execution_id,
+        cancel_workflow_run(
+            run_control,
+            workflow_execution_repo,
+            event_bus,
+            tenant_id,
+            execution_id,
+            "Cancelled by aegis workflow cancel",
+        ),
+    )
+    .await
+}
+
+pub(crate) async fn cancel_workflow_execution_handler(
+    State(state): State<Arc<AppState>>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
+    Path(execution_id): Path<Uuid>,
+) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    scope_guard.require("workflow:cancel")?;
+    // Audit 002 §4.5: tenant-scoped ownership check before issuing the cancel.
+    // Cross-tenant denial of service (any caller with workflow:cancel could
+    // cancel any tenant's running workflow given the UUID) was previously
+    // possible. Return 404 on mismatch — never 403.
+    let tenant_id = tenant_for_request(
+        identity.as_ref().map(|identity| &identity.0),
+        workspace.as_ref().map(|w| &w.0),
+    );
+    match state
+        .workflow_execution_repo
+        .find_by_id_for_tenant(&tenant_id, ExecutionId(execution_id))
+        .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return Ok((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "workflow execution not found"})),
+            )
+                .into_response());
+        }
+        Err(error) => {
+            return Ok((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": error.to_string()})),
+            )
+                .into_response());
+        }
+    }
+    if let Err(error) = temporal_namespace(&state.config) {
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": error.to_string()})),
+        )
+            .into_response());
+    }
+
+    match cancel_workflow_ending_its_goal(
+        &TemporalGrpcRunControl {
+            config: &state.config,
+        },
+        &state.workflow_execution_repo,
+        &state.event_bus,
+        state
+            .tool_invocation_service
+            .goal_service()
+            .map(|goals| goals.as_ref()),
+        &tenant_id,
+        ExecutionId(execution_id),
+    )
+    .await
+    {
+        Ok(CancelOutcome::CancelRequested) => Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "status": "cancel_requested",
+                "execution_id": execution_id
+            })),
+        )
+            .into_response()),
+        Ok(CancelOutcome::Ended) => Ok((
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "cancelled",
+                "execution_id": execution_id
+            })),
+        )
+            .into_response()),
+        Err(error) => Ok((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": error.to_string()})),
+        )
+            .into_response()),
+    }
+}
+
+pub(crate) async fn remove_workflow_execution_handler(
+    State(state): State<Arc<AppState>>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
+    Path(execution_id): Path<Uuid>,
+) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    scope_guard.require("workflow:cancel")?;
+    // Audit 002 §4.6: tenant-scoped ownership check before issuing a
+    // destructive DELETE. Previously the DELETE statement carried no tenant
+    // predicate so any caller with workflow:cancel scope plus a UUID could
+    // wipe another tenant's workflow execution row. Return 404 on mismatch.
+    let tenant_id = tenant_for_request(
+        identity.as_ref().map(|identity| &identity.0),
+        workspace.as_ref().map(|w| &w.0),
+    );
+    match state
+        .workflow_execution_repo
+        .find_by_id_for_tenant(&tenant_id, ExecutionId(execution_id))
+        .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return Ok((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "workflow execution not found"})),
+            )
+                .into_response());
+        }
+        Err(error) => {
+            return Ok((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": error.to_string()})),
+            )
+                .into_response());
+        }
+    }
+    let namespace = match temporal_namespace(&state.config) {
+        Ok(namespace) => namespace,
+        Err(error) => {
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": error.to_string()})),
+            )
+                .into_response());
+        }
+    };
+
+    let temporal_result = match connect_temporal_workflow_client(&state.config).await {
+        Ok(mut client) => {
+            let request = DeleteWorkflowExecutionRequest {
+                namespace,
+                workflow_execution: Some(TemporalWorkflowExecution {
+                    workflow_id: execution_id.to_string(),
+                    run_id: String::new(),
+                }),
+            };
+            client.delete_workflow_execution(request).await.map(|_| ())
+        }
+        Err(error) => Err(tonic::Status::unavailable(error.to_string())),
+    };
+
+    if let Err(error) = temporal_result {
+        return Ok((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": error.to_string()})),
+        )
+            .into_response());
+    }
+
+    let db_cleanup = if let Some(database) = &state.config.spec.database {
+        let database_url = match resolve_env_value(database.url.expose()) {
+            Ok(url) => url,
+            Err(error) => {
+                return Ok((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": error.to_string()})),
+                )
+                    .into_response());
+            }
+        };
+        match sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&database_url)
+            .await
+        {
+            Ok(pool) => {
+                sqlx::query("DELETE FROM workflow_executions WHERE id = $1 AND tenant_id = $2")
+                    .bind(execution_id)
+                    .bind(tenant_id.as_str())
+                    .execute(&pool)
+                    .await
+                    .map(|_| ())
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        Ok(())
+    };
+
+    match db_cleanup {
+        Ok(()) => Ok((
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "removed",
+                "execution_id": execution_id
+            })),
+        )
+            .into_response()),
+        Err(error) => Ok((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("Workflow execution deleted in Temporal but local cleanup failed: {error}")
+            })),
+        )
+            .into_response()),
+    }
+}
+
+#[cfg(test)]
+mod cancel_ends_goal_tests {
+    //! AEGIS ADR-131 U33a: `POST /v1/workflows/executions/{id}/cancel`
+    //! cancels the workflow execution (here an open Temporal run, whose
+    //! cancel is requested) and closes the open goal it is bound to
+    //! `cancelled`, with the reason naming it, before it answers; a following
+    //! starting call is refused `goal_not_open`.
+
+    use super::cancel_workflow_ending_its_goal;
+    use crate::daemon::ports::{CancelOutcome, TemporalRun, TemporalRunControl};
+    use aegis_orchestrator_core::application::goal_service::{GoalCaller, GoalService};
+    use aegis_orchestrator_core::domain::execution::ExecutionId;
+    use aegis_orchestrator_core::domain::goal::{
+        BoundKind, GoalChannel, GoalRepository, GoalState,
+    };
+    use aegis_orchestrator_core::domain::node_config::GoalsConfig;
+    use aegis_orchestrator_core::domain::repository::WorkflowExecutionRepository;
+    use aegis_orchestrator_core::domain::tenant::TenantId;
+    use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+    use aegis_orchestrator_core::infrastructure::repositories::postgres_goal::InMemoryGoalRepository;
+    use aegis_orchestrator_core::infrastructure::repositories::InMemoryWorkflowExecutionRepository;
+    use std::sync::{Arc, Mutex};
+
+    /// An open Temporal run; each cancel request is recorded.
+    #[derive(Default)]
+    struct OpenRun(Mutex<Vec<ExecutionId>>);
+
+    #[async_trait::async_trait]
+    impl TemporalRunControl for OpenRun {
+        async fn run(&self, _: ExecutionId) -> anyhow::Result<TemporalRun> {
+            Ok(TemporalRun::Open)
+        }
+        async fn request_cancel(&self, execution_id: ExecutionId, _: &str) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(execution_id);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_rest_cancel_of_a_bound_workflow_execution_closes_its_goal_before_it_answers() {
+        let tenant = TenantId::for_consumer_user("owner-sub").unwrap();
+        let caller = GoalCaller {
+            tenant_id: tenant.clone(),
+            user_sub: "owner-sub".to_string(),
+        };
+        let repo = Arc::new(InMemoryGoalRepository::new());
+        let bus = Arc::new(EventBus::new(16));
+        let goals = GoalService::new(repo.clone(), bus.clone(), GoalsConfig::default());
+        let goal = goals
+            .create(
+                &caller,
+                "Run the pipeline.",
+                "conversation-1",
+                GoalChannel::Web,
+            )
+            .await
+            .unwrap();
+        let id = ExecutionId::new();
+        goals.bind(goal.id, id, BoundKind::Workflow).await.unwrap();
+        let run = OpenRun::default();
+        let workflows: Arc<dyn WorkflowExecutionRepository> =
+            Arc::new(InMemoryWorkflowExecutionRepository::new());
+
+        let outcome =
+            cancel_workflow_ending_its_goal(&run, &workflows, &bus, Some(&goals), &tenant, id)
+                .await
+                .unwrap();
+
+        assert_eq!(outcome, CancelOutcome::CancelRequested);
+        assert_eq!(
+            *run.0.lock().unwrap(),
+            vec![id],
+            "Temporal is asked to cancel"
+        );
+        let stored = repo.find_goal(goal.id).await.unwrap().unwrap();
+        println!(
+            "after POST /v1/workflows/executions/{id}/cancel: the goal is {} ({:?})",
+            stored.state.as_str(),
+            stored.closed_reason
+        );
+        assert_eq!(
+            stored.state,
+            GoalState::Cancelled,
+            "the REST cancel ends the goal"
+        );
+        assert_eq!(
+            stored.closed_reason,
+            Some(format!("its execution {id} was cancelled"))
+        );
+        let refused = goals.open_goal_for(&caller, goal.id).await.unwrap_err();
+        assert_eq!(
+            refused.code(),
+            "goal_not_open",
+            "a following starting call is refused"
+        );
+    }
+}

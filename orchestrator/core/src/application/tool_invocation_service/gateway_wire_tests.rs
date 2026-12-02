@@ -5070,6 +5070,206 @@ fn own_server_listings(stub: &StubGateway) -> Vec<PbListToolsRequest> {
         .collect()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn own_server_selected_context_authorizes_signed_invocation() {
+    use crate::application::credential_service::{CredentialManagementService, StoreOwnMcpServer};
+    use crate::domain::own_mcp::{OwnMcpListFailure, OwnMcpListRequest, OwnMcpListing};
+    use crate::infrastructure::seal::envelope::SealEnvelope;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use ed25519_dalek::{Signer, SigningKey};
+
+    struct FixedList;
+    #[async_trait::async_trait]
+    impl OwnMcpListing for FixedList {
+        async fn list_own_server(&self, _: &OwnMcpListRequest) -> Result<u32, OwnMcpListFailure> {
+            Ok(1)
+        }
+    }
+
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let listing: Arc<dyn OwnMcpListing> = Arc::new(FixedList);
+    assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let mut h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        ..Setup::gateway(&url)
+    })
+    .await;
+    let store = |owner: &'static str, url: &'static str| StoreOwnMcpServer {
+        owner_user_id: owner.to_string(),
+        tenant_id: h.tenant.clone(),
+        name: "acme".to_string(),
+        label: owner.to_string(),
+        url: url.to_string(),
+        scope: CredentialScope::Personal,
+        token: Some("test-token".into()),
+        template: None,
+        secret: None,
+    };
+    let selected = vault
+        .service
+        .store_own_mcp_server(store(USER, "https://selected.example.com/mcp"))
+        .await
+        .unwrap();
+    let _newer = vault
+        .service
+        .store_own_mcp_server(store(USER, "https://newer.example.com/mcp"))
+        .await
+        .unwrap();
+    let other = vault
+        .service
+        .store_own_mcp_server(store("user-2", "https://other.example.com/mcp"))
+        .await
+        .unwrap();
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let token = "own-server-signed-token";
+    let session = crate::domain::seal_session::SealSession::new(
+        AgentId::new(),
+        ExecutionId::new(),
+        key.verifying_key().to_bytes().to_vec(),
+        token.to_string(),
+        security_context(&["web.search"]),
+        h.tenant.clone(),
+    )
+    .with_principal_metadata(Some(USER.to_string()), Some(USER.to_string()), None, None);
+    h.sessions.save(session).await.unwrap();
+    let signed = |method: &str, meta: Value| {
+        let payload = if method == "tools/call" {
+            json!({"method": method, "params": {"name": "acme.search", "arguments": {"query": "q"}, "_meta": meta}})
+        } else {
+            json!({"method": method, "params": {"_meta": meta}})
+        };
+        let now = chrono::Utc::now();
+        let bytes = serde_json::to_vec(
+            &json!({"payload": payload, "security_token": token, "timestamp": now.timestamp()}),
+        )
+        .unwrap();
+        SealEnvelope {
+            protocol: "seal/v1".to_string(),
+            security_token: token.into(),
+            signature: STANDARD.encode(key.sign(&bytes).to_bytes()),
+            payload,
+            timestamp: now.to_rfc3339(),
+        }
+    };
+    let meta = json!({"contexts": {"acme": selected.id.0.to_string()}});
+    assert!(h
+        .service
+        .invoke_tool_with_meta(&signed("tools/call", meta.clone()), Some(&meta))
+        .await
+        .is_err());
+    h.service.admit_own_servers(CONTEXT);
+    let listed = h
+        .service
+        .list_context_tools(&signed("tools/list", meta.clone()), Some(&meta))
+        .await
+        .unwrap();
+    assert!(listed.iter().any(|tool| tool.name.starts_with("acme.")));
+    let mut forged = signed("tools/call", meta.clone());
+    forged.payload["params"]["name"] = json!("acme.other");
+    assert!(matches!(
+        h.service.invoke_tool_with_meta(&forged, Some(&meta)).await,
+        Err(SealSessionError::SignatureVerificationFailed(_))
+    ));
+    h.service
+        .invoke_tool_with_meta(&signed("tools/call", meta.clone()), Some(&meta))
+        .await
+        .expect("selected own server is admitted");
+    assert_eq!(
+        stub.received
+            .lock()
+            .unwrap()
+            .tools
+            .last()
+            .unwrap()
+            .server_url,
+        "https://selected.example.com/mcp"
+    );
+
+    let before = stub.received.lock().unwrap().tools.len();
+    for choice in [
+        json!(null),
+        json!(other.id.0.to_string()),
+        json!(uuid::Uuid::new_v4().to_string()),
+    ] {
+        let meta = json!({"contexts": {"acme": choice}});
+        assert!(h
+            .service
+            .invoke_tool_with_meta(&signed("tools/call", meta.clone()), Some(&meta))
+            .await
+            .is_err());
+    }
+    assert_eq!(stub.received.lock().unwrap().tools.len(), before);
+
+    let mut denied = security_context(&["web.search"]);
+    denied.deny_list.push("acme.search".to_string());
+    let denied_token = "own-server-denied-token";
+    let denied_session = crate::domain::seal_session::SealSession::new(
+        AgentId::new(),
+        ExecutionId::new(),
+        key.verifying_key().to_bytes().to_vec(),
+        denied_token.to_string(),
+        denied,
+        h.tenant.clone(),
+    )
+    .with_principal_metadata(Some(USER.to_string()), Some(USER.to_string()), None, None);
+    h.sessions.save(denied_session).await.unwrap();
+    let mut envelope = signed("tools/call", meta.clone());
+    envelope.security_token = denied_token.into();
+    let timestamp = chrono::DateTime::parse_from_rfc3339(&envelope.timestamp)
+        .unwrap()
+        .timestamp();
+    let bytes = serde_json::to_vec(&json!({"payload": envelope.payload, "security_token": denied_token, "timestamp": timestamp})).unwrap();
+    envelope.signature = STANDARD.encode(key.sign(&bytes).to_bytes());
+    assert!(matches!(
+        h.service
+            .invoke_tool_with_meta(&envelope, Some(&meta))
+            .await,
+        Err(SealSessionError::PolicyViolation(_))
+    ));
+    assert_eq!(stub.received.lock().unwrap().tools.len(), before);
+
+    let profile = uuid::Uuid::new_v4();
+    h.service = h.service.with_profiles(Arc::new(MailOnlyProfile {
+        id: profile,
+        binding: selected.id,
+    }));
+    let profile_meta = json!({"profile": profile.to_string()});
+    assert!(h
+        .service
+        .invoke_tool_with_meta(
+            &signed("tools/call", profile_meta.clone()),
+            Some(&profile_meta)
+        )
+        .await
+        .is_err());
+    assert_eq!(stub.received.lock().unwrap().tools.len(), before);
+
+    let approvals = Arc::new(crate::application::tool_approval_service::ToolApprovalService::new(
+        Arc::new(crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository::new()),
+        Arc::new(EventBus::new(64)),
+    ));
+    h.service = h.service.with_tool_approvals(approvals.clone());
+    let pending = h
+        .service
+        .invoke_tool_with_meta(&signed("tools/call", meta.clone()), Some(&meta))
+        .await
+        .unwrap();
+    assert!(pending.to_string().contains("approval"));
+    let rows = approvals
+        .list_for_user(&h.tenant, USER, None)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].binding_id.as_deref(),
+        Some(selected.id.0.to_string().as_str())
+    );
+    assert_eq!(stub.received.lock().unwrap().tools.len(), before);
+}
+
 /// AEGIS ADR-137 R8, R9: a conversation's listing and a run's listing include
 /// an admitted own-server binding's tools, one `ListTools` per binding. A
 /// context that does not admit own servers, another person's personal

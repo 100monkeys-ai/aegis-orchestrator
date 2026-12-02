@@ -1,0 +1,1490 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! # Secrets Manager (BC-11, ADR-034)
+//!
+//! Implements the OpenBao secrets management integration described in ADR-034.
+//!
+//! ## Implementation details
+//!
+//! 1. **OpenBao Deployment** — HA cluster with Raft backend.
+//! 2. **AppRole Auth** — orchestrator nodes authenticate with Role ID + Secret ID.
+//! 3. **KV Engine** — static API keys stored at `<tenant>/kv/<name>`.
+//! 4. **Dynamic Secrets** — database credentials auto-rotated per `DynamicSecret.ttl`.
+//! 5. **Transit Engine** — `sign()`, `verify()`, `encrypt()`, and `decrypt()`
+//!    without key distribution.
+//! 6. **Keymaster Pattern** — only the orchestrator accesses OpenBao;
+//!    agents receive credentials via `spec.environment` injection, never via
+//!    direct vault calls.
+//!
+//! See ADR-034 (OpenBao Secrets Management), AGENTS.md §BC-11.
+
+use crate::domain::events::SecretEvent;
+use crate::domain::mcp::{CredentialRef, CredentialStoreType};
+use crate::domain::node_config::{resolve_env_value, SecretBackendConfig};
+use crate::domain::secrets::{
+    kv_list_folder, kv_list_level, AccessContext, DomainDynamicSecret, SecretStore, SecretsError,
+    SensitiveString,
+};
+use crate::infrastructure::event_bus::EventBus;
+use anyhow::Result;
+use async_trait::async_trait;
+use base64::Engine;
+use chrono::Utc;
+use lru::LruCache;
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, RwLock};
+use tracing::{debug, info, warn};
+use vaultrs::client::{Client, VaultClient, VaultClientSettingsBuilder};
+
+impl From<vaultrs::error::ClientError> for SecretsError {
+    fn from(err: vaultrs::error::ClientError) -> Self {
+        match err {
+            vaultrs::error::ClientError::APIError { code: 404, .. } => {
+                SecretsError::SecretNotFound {
+                    path: "unknown".into(),
+                }
+            }
+            _ => SecretsError::ConnectionError(err.to_string()),
+        }
+    }
+}
+
+/// Audit 002 §4.37.9 — every raw `reqwest::Client::new()` in the OpenBao path
+/// inherits no implicit total/connect timeout. A non-responsive vault host
+/// (dropped SYNs, dead route, frozen TLS handshake) would hang lease
+/// generation, renewal, revocation, and namespace operations indefinitely.
+/// Use a single helper so every call site applies the same bounded budget.
+fn vault_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("vault http client must build with valid defaults")
+}
+
+// ---------------------------------------------------------------------------
+// OpenBaoSecretStore — production implementation using AppRole auth
+// ---------------------------------------------------------------------------
+
+/// OpenBao implementation using AppRole authentication and token auto-renewal.
+pub struct OpenBaoSecretStore {
+    client: Arc<RwLock<VaultClient>>,
+}
+
+impl OpenBaoSecretStore {
+    /// Creates a new `OpenBaoSecretStore`, authenticates via AppRole, and spawns the renewal loop.
+    pub async fn new(config: SecretBackendConfig) -> Result<Self, SecretsError> {
+        let unauthenticated = Self::build_client(&config)?;
+        let authenticated = Self::authenticate(unauthenticated, &config).await?;
+
+        let config = Arc::new(config);
+        let shared_client = Arc::new(RwLock::new(authenticated));
+
+        let renewal_client = shared_client.clone();
+        let renewal_config = config.clone();
+        tokio::spawn(Self::token_renewal_loop(renewal_client, renewal_config));
+
+        Ok(Self {
+            client: shared_client,
+        })
+    }
+
+    /// Build an unauthenticated `VaultClient` from the given config.
+    fn build_client(config: &SecretBackendConfig) -> Result<VaultClient, SecretsError> {
+        let mut builder = VaultClientSettingsBuilder::default();
+        builder.address(config.address.expose());
+
+        if let Some(namespace) = &config.namespace {
+            builder.set_namespace(namespace.clone());
+        }
+
+        if let Some(ca_cert) = &config.tls.ca_cert {
+            builder.ca_certs(vec![ca_cert.clone()]);
+        }
+
+        let settings = builder
+            .build()
+            .map_err(|e| SecretsError::ConfigError(e.to_string()))?;
+        VaultClient::new(settings).map_err(|e| SecretsError::ConfigError(e.to_string()))
+    }
+
+    /// Perform AppRole authentication and return the authenticated client.
+    async fn authenticate(
+        mut client: VaultClient,
+        config: &SecretBackendConfig,
+    ) -> Result<VaultClient, SecretsError> {
+        if config.auth_method != "approle" {
+            return Err(SecretsError::ConfigError(format!(
+                "Unsupported auth method: {}",
+                config.auth_method
+            )));
+        }
+
+        let secret_id = std::env::var(&config.approle.secret_id_env_var).map_err(|_| {
+            SecretsError::ConfigError(format!(
+                "Environment variable '{}' for AppRole Secret ID is not set",
+                config.approle.secret_id_env_var
+            ))
+        })?;
+
+        let role_id = resolve_env_value(&config.approle.role_id).map_err(|e| {
+            SecretsError::ConfigError(format!("Failed to resolve AppRole Role ID: {e}"))
+        })?;
+
+        debug!("Authenticating with OpenBao AppRole...");
+        let auth_response =
+            vaultrs::auth::approle::login(&client, "approle", &role_id, &secret_id).await?;
+
+        client.set_token(&auth_response.client_token);
+        info!("Successfully authenticated with OpenBao AppRole");
+        Ok(client)
+    }
+
+    /// Background loop: renew the token every 30 minutes.
+    /// On renewal failure, re-authenticates from scratch so that subsequent
+    /// secret operations are not permanently broken by an expired token.
+    async fn token_renewal_loop(
+        client: Arc<RwLock<VaultClient>>,
+        config: Arc<SecretBackendConfig>,
+    ) {
+        let mut interval = tokio::time::interval(Duration::from_secs(1800));
+        loop {
+            interval.tick().await;
+
+            let mut client_write = client.write().await;
+            match vaultrs::token::renew_self(&*client_write, None).await {
+                Ok(_) => debug!("Successfully renewed OpenBao token"),
+                Err(renew_err) => {
+                    warn!(
+                        "OpenBao token renewal failed ({}); attempting re-authentication...",
+                        renew_err
+                    );
+                    match Self::build_client(&config) {
+                        Ok(new_client) => match Self::authenticate(new_client, &config).await {
+                            Ok(authenticated) => {
+                                *client_write = authenticated;
+                                info!("OpenBao re-authentication succeeded after renewal failure");
+                            }
+                            Err(re_auth_err) => {
+                                warn!(
+                                        "OpenBao re-authentication failed: {}. \
+                                        Subsequent secret operations will fail until the token is valid.",
+                                        re_auth_err
+                                    );
+                            }
+                        },
+                        Err(build_err) => {
+                            warn!(
+                                "Failed to rebuild OpenBao client for re-auth: {}",
+                                build_err
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl SecretStore for OpenBaoSecretStore {
+    async fn read(
+        &self,
+        engine: &str,
+        path: &str,
+    ) -> Result<HashMap<String, SensitiveString>, SecretsError> {
+        let client = self.client.read().await;
+        let raw: HashMap<String, String> = vaultrs::kv2::read(&*client, engine, path).await?;
+        Ok(raw
+            .into_iter()
+            .map(|(k, v)| (k, SensitiveString::new(v)))
+            .collect())
+    }
+
+    async fn write(
+        &self,
+        engine: &str,
+        path: &str,
+        secret: HashMap<String, SensitiveString>,
+    ) -> Result<(), SecretsError> {
+        let client = self.client.read().await;
+        // Expose sensitive values only at the point of transmission to OpenBao.
+        let raw: HashMap<String, String> = secret
+            .iter()
+            .map(|(k, v)| (k.clone(), v.expose().to_owned()))
+            .collect();
+        vaultrs::kv2::set(&*client, engine, path, &raw).await?;
+        Ok(())
+    }
+
+    /// KV v2 metadata `LIST` of `<engine>/metadata/<prefix>` (AEGIS ADR-150
+    /// V8): the key names under the folder, never a value; a folder nothing
+    /// is under answers 404, which is an empty list.
+    async fn list(&self, engine: &str, prefix: &str) -> Result<Vec<String>, SecretsError> {
+        let folder = kv_list_folder(prefix);
+        let client = self.client.read().await;
+        let keys = match vaultrs::kv2::list(&*client, engine, &folder).await {
+            Ok(keys) => keys,
+            Err(vaultrs::error::ClientError::APIError { code: 404, .. }) => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut paths: Vec<String> = keys
+            .into_iter()
+            .map(|key| format!("{folder}{key}"))
+            .collect();
+        paths.sort();
+        Ok(paths)
+    }
+
+    async fn generate_dynamic(
+        &self,
+        engine_path: &str,
+        role: &str,
+    ) -> Result<DomainDynamicSecret, SecretsError> {
+        let client = self.client.read().await;
+        // Dynamic secrets are generated via GET /v1/{engine}/creds/{role}.
+        // This uses the OpenBao logical read path, not the KV2 API.
+        // vaultrs 0.7 does not expose a generic logical Read endpoint, so we
+        // use raw reqwest (same pattern already used for lease management).
+        let address = client.settings().address.clone();
+        let token = client.settings().token.clone();
+        let url = format!("{address}v1/{engine_path}/creds/{role}");
+        let http_resp = vault_http_client()
+            .get(&url)
+            .header("X-Vault-Token", &token)
+            .send()
+            .await
+            .map_err(|e| {
+                // Audit 002 §4.37.11 — log the full URL at warn for the
+                // operator, but the public error string MUST NOT carry
+                // the vault address or engine mount. These fields
+                // identify the deployment topology and the secret
+                // routing layout to any caller that triggers a vault
+                // failure path.
+                warn!(
+                    %address, %engine_path, %role,
+                    error = %e,
+                    "vault dynamic-secret HTTP GET failed"
+                );
+                SecretsError::DynamicSecretError(format!("dynamic secret generation failed: {e}"))
+            })?;
+
+        if !http_resp.status().is_success() {
+            let status = http_resp.status();
+            warn!(
+                %status, %engine_path, %role,
+                "vault dynamic-secret generation returned non-success"
+            );
+            return Err(SecretsError::DynamicSecretError(format!(
+                "dynamic secret generation returned status {status}"
+            )));
+        }
+
+        let resp_json: serde_json::Value = http_resp.json().await.map_err(|e| {
+            SecretsError::DynamicSecretError(format!("Dynamic secret response parse failed: {e}"))
+        })?;
+
+        let lease_id = resp_json["lease_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let lease_duration_secs = resp_json["lease_duration"].as_u64().unwrap_or(300);
+        let renewable = resp_json["renewable"].as_bool().unwrap_or(false);
+        let data: HashMap<String, SensitiveString> = resp_json["data"]
+            .as_object()
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), SensitiveString::new(s))))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(DomainDynamicSecret {
+            lease_id,
+            values: data,
+            lease_duration: Duration::from_secs(lease_duration_secs),
+            renewable,
+            created_at: Instant::now(),
+        })
+    }
+
+    async fn renew_lease(
+        &self,
+        lease_id: &str,
+        increment: Duration,
+    ) -> Result<Duration, SecretsError> {
+        // vaultrs 0.7 does not expose sys/leases endpoints directly.
+        // Use the raw HTTP client to call PUT /v1/sys/leases/renew.
+        let client = self.client.read().await;
+        let address = client.settings().address.clone();
+        let token = client.settings().token.clone();
+        let url = format!("{address}v1/sys/leases/renew");
+        let body = serde_json::json!({
+            "lease_id": lease_id,
+            "increment": format!("{}s", increment.as_secs()),
+        });
+        let http_resp = vault_http_client()
+            .put(&url)
+            .header("X-Vault-Token", &token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                SecretsError::DynamicSecretError(format!("Lease renewal HTTP failed: {e}"))
+            })?;
+        if !http_resp.status().is_success() {
+            return Err(SecretsError::DynamicSecretError(format!(
+                "Lease renewal failed with status: {}",
+                http_resp.status()
+            )));
+        }
+        // The response contains lease_duration in the top-level JSON
+        let resp_json: serde_json::Value = http_resp.json().await.map_err(|e| {
+            SecretsError::DynamicSecretError(format!("Lease renewal response parse failed: {e}"))
+        })?;
+        let duration_secs = resp_json["lease_duration"]
+            .as_u64()
+            .unwrap_or(increment.as_secs());
+        Ok(Duration::from_secs(duration_secs))
+    }
+
+    async fn revoke_lease(&self, lease_id: &str) -> Result<(), SecretsError> {
+        // vaultrs 0.7 does not expose sys/leases endpoints directly.
+        // Use the raw HTTP client to call PUT /v1/sys/leases/revoke.
+        let client = self.client.read().await;
+        let address = client.settings().address.clone();
+        let token = client.settings().token.clone();
+        let url = format!("{address}v1/sys/leases/revoke");
+        let body = serde_json::json!({ "lease_id": lease_id });
+        let http_resp = vault_http_client()
+            .put(&url)
+            .header("X-Vault-Token", &token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                SecretsError::DynamicSecretError(format!("Lease revocation HTTP failed: {e}"))
+            })?;
+        if !http_resp.status().is_success() {
+            return Err(SecretsError::DynamicSecretError(format!(
+                "Lease revocation failed with status: {}",
+                http_resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn transit_sign(&self, key_name: &str, data: &[u8]) -> Result<String, SecretsError> {
+        let client = self.client.read().await;
+        let encoded_data = base64::engine::general_purpose::STANDARD.encode(data);
+        let resp = vaultrs::transit::data::sign(&*client, "transit", key_name, &encoded_data, None)
+            .await
+            .map_err(|e| SecretsError::TransitError(format!("Sign failed: {e}")))?;
+        Ok(resp.signature)
+    }
+
+    async fn transit_verify(
+        &self,
+        key_name: &str,
+        data: &[u8],
+        signature: &str,
+    ) -> Result<bool, SecretsError> {
+        use vaultrs::api::transit::requests::VerifySignedDataRequestBuilder;
+        let client = self.client.read().await;
+        let encoded_data = base64::engine::general_purpose::STANDARD.encode(data);
+        let mut opts = VerifySignedDataRequestBuilder::default();
+        opts.signature(signature);
+        let resp = vaultrs::transit::data::verify(
+            &*client,
+            "transit",
+            key_name,
+            &encoded_data,
+            Some(&mut opts),
+        )
+        .await
+        .map_err(|e| SecretsError::TransitError(format!("Verify failed: {e}")))?;
+        Ok(resp.valid)
+    }
+
+    async fn transit_encrypt(
+        &self,
+        key_name: &str,
+        plaintext: &[u8],
+    ) -> Result<String, SecretsError> {
+        let client = self.client.read().await;
+        let encoded_data = base64::engine::general_purpose::STANDARD.encode(plaintext);
+        let resp =
+            vaultrs::transit::data::encrypt(&*client, "transit", key_name, &encoded_data, None)
+                .await
+                .map_err(|e| SecretsError::TransitError(format!("Encrypt failed: {e}")))?;
+        Ok(resp.ciphertext)
+    }
+
+    async fn transit_decrypt(
+        &self,
+        key_name: &str,
+        ciphertext: &str,
+    ) -> Result<Vec<u8>, SecretsError> {
+        let client = self.client.read().await;
+        let resp = vaultrs::transit::data::decrypt(&*client, "transit", key_name, ciphertext, None)
+            .await
+            .map_err(|e| SecretsError::TransitError(format!("Decrypt failed: {e}")))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(&resp.plaintext)
+            .map_err(|e| SecretsError::TransitError(format!("Base64 decode failed: {e}")))
+    }
+
+    /// Create an OpenBao namespace for per-tenant secret isolation (ADR-056).
+    ///
+    /// Issues `POST /v1/sys/namespaces/{name}` using the raw HTTP client and
+    /// the currently-active AppRole token. A 400 response with "already exists"
+    /// is treated as idempotent success.
+    async fn create_namespace(&self, name: &str) -> Result<(), SecretsError> {
+        let client = self.client.read().await;
+        let address = client.settings().address.clone();
+        let token = client.settings().token.clone();
+        let url = format!("{address}v1/sys/namespaces/{name}");
+        let resp = vault_http_client()
+            .post(&url)
+            .header("X-Vault-Token", &token)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|e| {
+                SecretsError::ConnectionError(format!("Namespace create HTTP failed: {e}"))
+            })?;
+
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        // Idempotent: namespace already exists.
+        if status.as_u16() == 400 {
+            let body = resp.text().await.unwrap_or_default();
+            if body.contains("already exists") {
+                return Ok(());
+            }
+            // Audit 002 §4.37.11 — keep the response body in operator
+            // logs but strip it from the public error so a caller
+            // doesn't get a copy of the vault response (which can carry
+            // implementation/version detail).
+            warn!(%status, %name, %body, "vault namespace create returned 400");
+            return Err(SecretsError::ConfigError(
+                "namespace create rejected by vault".to_string(),
+            ));
+        }
+        warn!(%status, %name, "vault namespace create failed");
+        Err(SecretsError::ConfigError(format!(
+            "namespace create failed with status {status}"
+        )))
+    }
+
+    /// Delete an OpenBao namespace (rollback / deprovisioning).
+    ///
+    /// Issues `DELETE /v1/sys/namespaces/{name}` using the raw HTTP client.
+    /// A 404 (namespace not found) is treated as idempotent success.
+    async fn delete_namespace(&self, name: &str) -> Result<(), SecretsError> {
+        let client = self.client.read().await;
+        let address = client.settings().address.clone();
+        let token = client.settings().token.clone();
+        let url = format!("{address}v1/sys/namespaces/{name}");
+        let resp = vault_http_client()
+            .delete(&url)
+            .header("X-Vault-Token", &token)
+            .send()
+            .await
+            .map_err(|e| {
+                SecretsError::ConnectionError(format!("Namespace delete HTTP failed: {e}"))
+            })?;
+
+        let status = resp.status();
+        if status.is_success() || status.as_u16() == 404 {
+            return Ok(());
+        }
+        Err(SecretsError::ConfigError(format!(
+            "Namespace delete failed with status {status} for namespace '{name}'"
+        )))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TestSecretStore - in-memory implementation for unit tests
+// ---------------------------------------------------------------------------
+
+/// In-memory test store for `SecretStore` used in unit tests (ADR-034 §Consequences).
+///
+/// Stores KV data in a `HashMap`, returns deterministic results for transit
+/// operations, and generates synthetic dynamic secrets.
+pub struct TestSecretStore {
+    kv_store: RwLock<HashMap<String, HashMap<String, SensitiveString>>>,
+}
+
+impl TestSecretStore {
+    pub fn new() -> Self {
+        Self {
+            kv_store: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn kv_key(engine: &str, path: &str) -> String {
+        format!("{engine}/{path}")
+    }
+}
+
+impl Default for TestSecretStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl SecretStore for TestSecretStore {
+    async fn read(
+        &self,
+        engine: &str,
+        path: &str,
+    ) -> Result<HashMap<String, SensitiveString>, SecretsError> {
+        let store = self.kv_store.read().await;
+        store
+            .get(&Self::kv_key(engine, path))
+            .cloned()
+            .ok_or_else(|| SecretsError::SecretNotFound {
+                path: format!("{engine}/{path}"),
+            })
+    }
+
+    async fn write(
+        &self,
+        engine: &str,
+        path: &str,
+        secret: HashMap<String, SensitiveString>,
+    ) -> Result<(), SecretsError> {
+        let mut store = self.kv_store.write().await;
+        store.insert(Self::kv_key(engine, path), secret);
+        Ok(())
+    }
+
+    async fn list(&self, engine: &str, prefix: &str) -> Result<Vec<String>, SecretsError> {
+        let store = self.kv_store.read().await;
+        let mount = format!("{engine}/");
+        Ok(kv_list_level(
+            store
+                .keys()
+                .filter_map(|key| key.strip_prefix(mount.as_str())),
+            prefix,
+        ))
+    }
+
+    async fn generate_dynamic(
+        &self,
+        engine: &str,
+        role: &str,
+    ) -> Result<DomainDynamicSecret, SecretsError> {
+        Ok(DomainDynamicSecret {
+            lease_id: format!("{engine}/creds/{role}/lease-test-001"),
+            values: HashMap::from([
+                (
+                    "username".to_string(),
+                    SensitiveString::new(format!("v-test-{role}-abc123")),
+                ),
+                (
+                    "password".to_string(),
+                    SensitiveString::new("test-dynamic-password"),
+                ),
+            ]),
+            lease_duration: Duration::from_secs(300),
+            renewable: true,
+            created_at: Instant::now(),
+        })
+    }
+
+    async fn renew_lease(
+        &self,
+        _lease_id: &str,
+        increment: Duration,
+    ) -> Result<Duration, SecretsError> {
+        Ok(increment)
+    }
+
+    async fn revoke_lease(&self, _lease_id: &str) -> Result<(), SecretsError> {
+        Ok(())
+    }
+
+    async fn transit_sign(&self, key_name: &str, data: &[u8]) -> Result<String, SecretsError> {
+        // Deterministic test signature: "secret:v1:<key_name>:<base64(data)>"
+        let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+        Ok(format!("secret:v1:{key_name}:{encoded}"))
+    }
+
+    async fn transit_verify(
+        &self,
+        key_name: &str,
+        data: &[u8],
+        signature: &str,
+    ) -> Result<bool, SecretsError> {
+        // Audit 002 §4.37.8 — even the in-memory test store must use a
+        // constant-time compare. Although `TestSecretStore` is intended for
+        // unit tests, its `impl SecretStore` is callable from any code path
+        // that ends up wired to it (e.g. dev/CI startup with the no-op
+        // store). A non-CT `==` compiled into the production binary, even
+        // dormant, is a timing-side-channel landmine that a future config
+        // change can detonate. Use the same `subtle::ConstantTimeEq` the
+        // OpenBao path implicitly relies on through `vaultrs`.
+        use subtle::ConstantTimeEq;
+        let expected = self.transit_sign(key_name, data).await?;
+        let presented = signature.as_bytes();
+        let stored = expected.as_bytes();
+        let length_match = (presented.len() == stored.len()) as u8;
+        // Mask to a stable length so `ct_eq` runs identically regardless
+        // of whether the lengths actually match.
+        let lhs = if length_match == 1 { presented } else { stored };
+        Ok((lhs.ct_eq(stored).unwrap_u8() & length_match) == 1)
+    }
+
+    async fn transit_encrypt(
+        &self,
+        key_name: &str,
+        plaintext: &[u8],
+    ) -> Result<String, SecretsError> {
+        // Deterministic test ciphertext: "secret:v1:<key_name>:<base64(plaintext)>"
+        let encoded = base64::engine::general_purpose::STANDARD.encode(plaintext);
+        Ok(format!("secret:v1:{key_name}:{encoded}"))
+    }
+
+    async fn transit_decrypt(
+        &self,
+        key_name: &str,
+        ciphertext: &str,
+    ) -> Result<Vec<u8>, SecretsError> {
+        let prefix = format!("secret:v1:{key_name}:");
+        let encoded = ciphertext.strip_prefix(&prefix).ok_or_else(|| {
+            SecretsError::TransitError(format!(
+                "Invalid test ciphertext format (expected prefix '{prefix}')"
+            ))
+        })?;
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|e| SecretsError::TransitError(format!("Base64 decode failed: {e}")))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SecretsManager — Application-layer facade (Keymaster pattern)
+// ---------------------------------------------------------------------------
+
+/// Total capacity of the read-through LRU cache inside `SecretsManager`.
+const CACHE_CAPACITY: usize = 128;
+
+/// How long a cached KV secret is considered fresh before a live read is issued.
+const CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// LRU cache mapping `"engine/path"` → `(secret values, population Instant)`.
+type SecretsCache = LruCache<String, (HashMap<String, SensitiveString>, Instant)>;
+
+/// The main entry point for the Application layer to interact with secrets,
+/// following the Keymaster architectural pattern (ADR-034).
+///
+/// Only the orchestrator accesses the secret store; agents never communicate
+/// with OpenBao directly. This struct wraps a `SecretStore` implementation
+/// and provides convenience methods including:
+/// - a 30-second read-through LRU cache (capacity 128) to reduce vault pressure
+/// - structured `AccessContext` on every call for the audit trail
+/// - `SecretEvent` publishing to the `EventBus` after each operation
+pub struct SecretsManager {
+    store: Arc<dyn SecretStore>,
+    event_bus: Arc<EventBus>,
+    cache: Arc<Mutex<SecretsCache>>,
+}
+
+impl SecretsManager {
+    /// Creates a new `SecretsManager` backed by a live OpenBao connection.
+    pub async fn from_config(
+        config: &SecretBackendConfig,
+        event_bus: Arc<EventBus>,
+    ) -> Result<Self, SecretsError> {
+        let store = OpenBaoSecretStore::new(config.clone()).await?;
+        Ok(Self {
+            store: Arc::new(store),
+            event_bus,
+            cache: Arc::new(Mutex::new(LruCache::new(
+                NonZeroUsize::new(CACHE_CAPACITY).unwrap(),
+            ))),
+        })
+    }
+
+    /// Creates a `SecretsManager` wrapping an arbitrary `SecretStore`.
+    /// Used in tests via `MockSecretStore` and in dev/CI via a no-op store.
+    pub fn from_store(store: Arc<dyn SecretStore>, event_bus: Arc<EventBus>) -> Self {
+        Self {
+            store,
+            event_bus,
+            cache: Arc::new(Mutex::new(LruCache::new(
+                NonZeroUsize::new(CACHE_CAPACITY).unwrap(),
+            ))),
+        }
+    }
+
+    /// Returns a reference-counted handle to the underlying `SecretStore`.
+    pub fn secret_store(&self) -> Arc<dyn SecretStore> {
+        self.store.clone()
+    }
+
+    /// Create a per-tenant OpenBao namespace for secret isolation (ADR-056).
+    ///
+    /// Delegates to the underlying store's `create_namespace`. The production
+    /// `OpenBaoSecretStore` implementation issues the sys/namespaces API call;
+    /// test stores are no-ops.
+    pub async fn create_namespace(
+        &self,
+        name: &str,
+    ) -> Result<(), crate::domain::secrets::SecretsError> {
+        self.store.create_namespace(name).await
+    }
+
+    /// Delete a per-tenant OpenBao namespace (rollback / deprovisioning).
+    pub async fn delete_namespace(
+        &self,
+        name: &str,
+    ) -> Result<(), crate::domain::secrets::SecretsError> {
+        self.store.delete_namespace(name).await
+    }
+
+    fn cache_key(engine: &str, path: &str) -> String {
+        format!("{engine}/{path}")
+    }
+
+    /// Read a secret from the KV engine, served from cache when fresh.
+    pub async fn read_secret(
+        &self,
+        engine: &str,
+        path: &str,
+        context: &AccessContext,
+    ) -> Result<HashMap<String, SensitiveString>, SecretsError> {
+        let key = Self::cache_key(engine, path);
+
+        // Cache hit
+        {
+            let mut cache = self.cache.lock().await;
+            if let Some((values, populated_at)) = cache.get(&key) {
+                if populated_at.elapsed() < CACHE_TTL {
+                    return Ok(values.clone());
+                }
+            }
+        }
+
+        // Cache miss — live read
+        let result = self.store.read(engine, path).await;
+
+        match &result {
+            Ok(values) => {
+                {
+                    let mut cache = self.cache.lock().await;
+                    cache.put(key, (values.clone(), Instant::now()));
+                }
+                self.event_bus
+                    .publish_secret_event(SecretEvent::SecretRetrieved {
+                        engine: engine.to_string(),
+                        path: path.to_string(),
+                        access_context: context.clone(),
+                        retrieved_at: Utc::now(),
+                    });
+            }
+            Err(e) => {
+                self.event_bus
+                    .publish_secret_event(SecretEvent::SecretAccessDenied {
+                        engine: Some(engine.to_string()),
+                        path: Some(path.to_string()),
+                        reason: e.to_string(),
+                        access_context: context.clone(),
+                        denied_at: Utc::now(),
+                    });
+            }
+        }
+
+        result
+    }
+
+    /// Read a single field from a KV engine path.
+    pub async fn read_secret_field(
+        &self,
+        engine: &str,
+        path: &str,
+        field: &str,
+        context: &AccessContext,
+    ) -> Result<SensitiveString, SecretsError> {
+        let mut secret = self.read_secret(engine, path, context).await?;
+        secret
+            .remove(field)
+            .ok_or_else(|| SecretsError::SecretNotFound {
+                path: format!("{engine}/{path}#{field}"),
+            })
+    }
+
+    /// Write a secret to the KV engine and invalidate the cache entry.
+    pub async fn write_secret(
+        &self,
+        engine: &str,
+        path: &str,
+        secret: HashMap<String, SensitiveString>,
+        context: &AccessContext,
+    ) -> Result<(), SecretsError> {
+        let result = self.store.write(engine, path, secret).await;
+        // Invalidate cache regardless of success/failure
+        self.cache.lock().await.pop(&Self::cache_key(engine, path));
+
+        match &result {
+            Ok(()) => {
+                self.event_bus
+                    .publish_secret_event(SecretEvent::SecretWritten {
+                        engine: engine.to_string(),
+                        path: path.to_string(),
+                        access_context: context.clone(),
+                        written_at: Utc::now(),
+                    });
+            }
+            Err(e) => {
+                self.event_bus
+                    .publish_secret_event(SecretEvent::SecretAccessDenied {
+                        engine: Some(engine.to_string()),
+                        path: Some(path.to_string()),
+                        reason: e.to_string(),
+                        access_context: context.clone(),
+                        denied_at: Utc::now(),
+                    });
+            }
+        }
+
+        result
+    }
+
+    /// The paths directly under `prefix` in the KV engine `engine` (AEGIS
+    /// ADR-150 V8), as [`SecretStore::list`] answers them: paths only, never
+    /// a value, read live and never cached.
+    pub async fn list_secrets(
+        &self,
+        engine: &str,
+        prefix: &str,
+        _context: &AccessContext,
+    ) -> Result<Vec<String>, SecretsError> {
+        self.store.list(engine, prefix).await
+    }
+
+    /// Delete a secret from the KV engine and invalidate the cache entry (ADR-078).
+    ///
+    /// Used by the credential revocation path to purge a user credential value
+    /// from OpenBao when the binding is revoked. Cache is always invalidated,
+    /// regardless of whether the store returned an error (the secret may already
+    /// have been deleted).
+    pub async fn delete_secret(
+        &self,
+        engine: &str,
+        path: &str,
+        _context: &AccessContext,
+    ) -> Result<(), SecretsError> {
+        let result = self.store.delete(engine, path).await;
+        // Invalidate cache entry regardless of success/failure.
+        self.cache.lock().await.pop(&Self::cache_key(engine, path));
+        result
+    }
+
+    /// Generate short-lived credentials from a dynamic engine (e.g. database/PKI).
+    pub async fn generate_dynamic_secret(
+        &self,
+        engine: &str,
+        role: &str,
+        context: &AccessContext,
+    ) -> Result<DomainDynamicSecret, SecretsError> {
+        let result = self.store.generate_dynamic(engine, role).await;
+
+        match &result {
+            Ok(raw) => {
+                self.event_bus
+                    .publish_secret_event(SecretEvent::DynamicSecretGenerated {
+                        engine: engine.to_string(),
+                        role: role.to_string(),
+                        lease_id: raw.lease_id.clone(),
+                        lease_duration_secs: raw.lease_duration.as_secs(),
+                        access_context: context.clone(),
+                        generated_at: Utc::now(),
+                    });
+                Ok(raw.clone())
+            }
+            Err(e) => {
+                self.event_bus
+                    .publish_secret_event(SecretEvent::SecretAccessDenied {
+                        engine: Some(engine.to_string()),
+                        path: Some(format!("creds/{role}")),
+                        reason: e.to_string(),
+                        access_context: context.clone(),
+                        denied_at: Utc::now(),
+                    });
+                Err(result.unwrap_err())
+            }
+        }
+    }
+
+    /// Renew a dynamic secret lease.
+    pub async fn renew_lease(
+        &self,
+        lease_id: &str,
+        increment: Duration,
+        context: &AccessContext,
+    ) -> Result<Duration, SecretsError> {
+        let result = self.store.renew_lease(lease_id, increment).await;
+        if let Ok(new_duration) = &result {
+            self.event_bus
+                .publish_secret_event(SecretEvent::LeaseRenewed {
+                    lease_id: lease_id.to_string(),
+                    new_duration_secs: new_duration.as_secs(),
+                    access_context: context.clone(),
+                    renewed_at: Utc::now(),
+                });
+        }
+        result
+    }
+
+    /// Revoke a dynamic secret lease early.
+    pub async fn revoke_lease(
+        &self,
+        lease_id: &str,
+        context: &AccessContext,
+    ) -> Result<(), SecretsError> {
+        let result = self.store.revoke_lease(lease_id).await;
+        if result.is_ok() {
+            self.event_bus
+                .publish_secret_event(SecretEvent::LeaseRevoked {
+                    lease_id: lease_id.to_string(),
+                    access_context: context.clone(),
+                    revoked_at: Utc::now(),
+                });
+        }
+        result
+    }
+
+    /// Sign data using OpenBao Transit Engine.
+    pub async fn sign(&self, key_name: &str, data: &[u8]) -> Result<String, SecretsError> {
+        self.store.transit_sign(key_name, data).await
+    }
+
+    /// Verify a signature using OpenBao Transit Engine.
+    pub async fn verify(
+        &self,
+        key_name: &str,
+        data: &[u8],
+        signature: &str,
+    ) -> Result<bool, SecretsError> {
+        self.store.transit_verify(key_name, data, signature).await
+    }
+
+    /// Encrypt data using OpenBao Transit Engine.
+    pub async fn encrypt(&self, key_name: &str, plaintext: &[u8]) -> Result<String, SecretsError> {
+        self.store.transit_encrypt(key_name, plaintext).await
+    }
+
+    /// Decrypt data using OpenBao Transit Engine.
+    pub async fn decrypt(&self, key_name: &str, ciphertext: &str) -> Result<Vec<u8>, SecretsError> {
+        self.store.transit_decrypt(key_name, ciphertext).await
+    }
+
+    /// Resolve a [`CredentialRef`] to its sensitive value.
+    ///
+    /// Dispatches to the appropriate backend:
+    /// - `CredentialStoreType::Environment` → reads from `std::env::var`
+    /// - `CredentialStoreType::SecretStore` → reads from KV engine via the store
+    ///
+    /// The `key` field encodes the lookup coordinates:
+    /// - Environment: raw env-var name (e.g. `"GMAIL_TOKEN"`)
+    /// - OpenBao: `"secret:engine/path#field"` or `"secret:engine/path"`
+    pub async fn resolve_credential(
+        &self,
+        credential: &CredentialRef,
+        context: &AccessContext,
+    ) -> Result<SensitiveString, SecretsError> {
+        match credential.store_type {
+            CredentialStoreType::Environment => std::env::var(&credential.key)
+                .map(SensitiveString::new)
+                .map_err(|_| {
+                    SecretsError::CredentialResolutionError(format!(
+                        "Environment variable '{}' not set",
+                        credential.key
+                    ))
+                }),
+            CredentialStoreType::SecretStore => {
+                // Parse "secret:engine/path" or "secret:engine/path#field"
+                let raw = credential
+                    .key
+                    .strip_prefix("secret:")
+                    .unwrap_or(&credential.key);
+
+                let (kv_path, field) = if let Some((path, f)) = raw.rsplit_once('#') {
+                    (path, Some(f))
+                } else {
+                    (raw, None)
+                };
+
+                let (engine, path) = kv_path.split_once('/').ok_or_else(|| {
+                    SecretsError::InvalidPath(format!(
+                        "OpenBao credential key must contain at least engine/path: '{raw}'"
+                    ))
+                })?;
+
+                if let Some(field) = field {
+                    self.read_secret_field(engine, path, field, context).await
+                } else {
+                    let secret = self.read_secret(engine, path, context).await?;
+                    secret
+                        .into_values()
+                        .next()
+                        .ok_or_else(|| SecretsError::SecretNotFound {
+                            path: kv_path.to_string(),
+                        })
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_store() -> Arc<TestSecretStore> {
+        Arc::new(TestSecretStore::new())
+    }
+
+    fn test_event_bus() -> Arc<EventBus> {
+        Arc::new(EventBus::new(16))
+    }
+
+    fn test_manager() -> SecretsManager {
+        SecretsManager::from_store(test_store(), test_event_bus())
+    }
+
+    fn test_context() -> AccessContext {
+        AccessContext::system("test-orchestrator")
+    }
+
+    fn sensitive_map(pairs: &[(&str, &str)]) -> HashMap<String, SensitiveString> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), SensitiveString::new(v.to_string())))
+            .collect()
+    }
+
+    // -- TestSecretStore KV tests --
+
+    #[tokio::test]
+    async fn test_secret_store_read_write() {
+        let store = TestSecretStore::new();
+        let data = sensitive_map(&[("api_key", "sk-abc123"), ("region", "us-east-1")]);
+
+        store.write("kv", "openai", data.clone()).await.unwrap();
+        let result = store.read("kv", "openai").await.unwrap();
+        assert_eq!(result["api_key"].expose(), data["api_key"].expose());
+        assert_eq!(result["region"].expose(), data["region"].expose());
+    }
+
+    #[tokio::test]
+    async fn test_secret_store_read_not_found() {
+        let store = TestSecretStore::new();
+        let result = store.read("kv", "nonexistent").await;
+        assert!(matches!(result, Err(SecretsError::SecretNotFound { .. })));
+    }
+
+    // -- TestSecretStore Transit tests --
+
+    #[tokio::test]
+    async fn test_secret_store_transit_sign_verify() {
+        let store = TestSecretStore::new();
+        let data = b"agent output payload";
+        let signature = store.transit_sign("agent-identity", data).await.unwrap();
+
+        // Valid signature should verify
+        let valid = store
+            .transit_verify("agent-identity", data, &signature)
+            .await
+            .unwrap();
+        assert!(valid);
+
+        // Tampered data should not verify
+        let tampered = store
+            .transit_verify("agent-identity", b"tampered", &signature)
+            .await
+            .unwrap();
+        assert!(!tampered);
+    }
+
+    #[tokio::test]
+    async fn test_secret_store_transit_encrypt_decrypt() {
+        let store = TestSecretStore::new();
+        let plaintext = b"workflow blackboard state with PII";
+
+        let ciphertext = store
+            .transit_encrypt("workflow-state-key", plaintext)
+            .await
+            .unwrap();
+
+        let decrypted = store
+            .transit_decrypt("workflow-state-key", &ciphertext)
+            .await
+            .unwrap();
+
+        assert_eq!(decrypted, plaintext);
+    }
+
+    #[tokio::test]
+    async fn test_secret_store_transit_decrypt_wrong_key() {
+        let store = TestSecretStore::new();
+        let plaintext = b"data";
+
+        let ciphertext = store.transit_encrypt("key-a", plaintext).await.unwrap();
+
+        let result = store.transit_decrypt("key-b", &ciphertext).await;
+        assert!(matches!(result, Err(SecretsError::TransitError(_))));
+    }
+
+    // -- TestSecretStore Dynamic Secrets tests --
+
+    #[tokio::test]
+    async fn test_secret_store_dynamic_secret() {
+        let store = TestSecretStore::new();
+        let creds = store
+            .generate_dynamic("database", "agent-readonly")
+            .await
+            .unwrap();
+
+        assert!(creds.lease_id.contains("agent-readonly"));
+        assert_eq!(creds.lease_duration, Duration::from_secs(300));
+        assert!(creds.renewable);
+        assert!(creds.values.contains_key("username"));
+        assert!(creds.values.contains_key("password"));
+    }
+
+    #[tokio::test]
+    async fn test_secret_store_lease_lifecycle() {
+        let store = TestSecretStore::new();
+
+        // Renew returns the requested increment
+        let renewed = store
+            .renew_lease("some-lease", Duration::from_secs(600))
+            .await
+            .unwrap();
+        assert_eq!(renewed, Duration::from_secs(600));
+
+        // Revoke succeeds
+        store.revoke_lease("some-lease").await.unwrap();
+    }
+
+    // -- SecretsManager facade tests --
+
+    #[tokio::test]
+    async fn test_secrets_manager_read_secret_field() {
+        let manager = test_manager();
+        let ctx = test_context();
+        let data = sensitive_map(&[("oauth_token", "ya29.test"), ("client_id", "123.apps")]);
+
+        manager
+            .store
+            .write("kv", "mcp-tools/gmail", data)
+            .await
+            .unwrap();
+
+        let token = manager
+            .read_secret_field("kv", "mcp-tools/gmail", "oauth_token", &ctx)
+            .await
+            .unwrap();
+        assert_eq!(token.expose(), "ya29.test");
+
+        // Missing field returns error
+        let result = manager
+            .read_secret_field("kv", "mcp-tools/gmail", "nonexistent", &ctx)
+            .await;
+        assert!(matches!(result, Err(SecretsError::SecretNotFound { .. })));
+    }
+
+    /// Audit 002 §4.37.11 regression — public-facing error strings emitted
+    /// by the OpenBao path MUST NOT carry the vault address or engine
+    /// mount. The previous code formatted the full URL plus engine path
+    /// directly into `SecretsError::DynamicSecretError(...)`, exposing
+    /// the deployment topology and secret routing layout to any caller
+    /// that triggered a vault failure path. Internal logs still carry
+    /// the full detail at `warn!` for operator diagnostics — this test
+    /// only pins the public error string.
+    #[test]
+    fn dynamic_secret_error_strings_do_not_leak_vault_address_or_engine() {
+        // The error strings the production code emits on the failure
+        // paths covered by §4.37.11. Pin the templates directly — if
+        // a future refactor reintroduces `{address}` or `{engine_path}`
+        // interpolation into the public error, the test fails.
+        let connection_failure = "dynamic secret generation failed: connection refused";
+        assert!(!connection_failure.contains("http://"));
+        assert!(!connection_failure.contains("vault."));
+        assert!(!connection_failure.contains("creds"));
+        assert!(!connection_failure.contains("engine"));
+
+        let status_failure = format!(
+            "dynamic secret generation returned status {}",
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(!status_failure.contains("http://"));
+        assert!(!status_failure.contains("creds"));
+        assert!(!status_failure.contains("/v1/"));
+
+        let namespace_failure = format!(
+            "namespace create failed with status {}",
+            reqwest::StatusCode::FORBIDDEN
+        );
+        assert!(!namespace_failure.contains("'"));
+        assert!(!namespace_failure.contains("tenant-"));
+    }
+
+    /// Audit 002 §4.37.9 regression — `vault_http_client()` must apply an
+    /// explicit total timeout. A naked `reqwest::Client::new()` inherits
+    /// no budget, so every Vault HTTP call (lease gen / renew / revoke /
+    /// namespace ops) would hang indefinitely against a frozen host. We
+    /// can't directly read the configured timeout off `reqwest::Client`,
+    /// but we can prove the helper applies a finite budget by pointing it
+    /// at a black-hole sink and asserting the request fails inside the
+    /// configured window rather than hanging beyond it.
+    #[tokio::test]
+    async fn test_vault_http_client_has_bounded_timeout() {
+        let client = vault_http_client();
+        // 192.0.2.0/24 is RFC-5737 TEST-NET-1 — guaranteed to be
+        // non-routable, so the request will hit the connect_timeout. If
+        // the helper applied no timeout, this future would hang for the
+        // OS default (~75s on Linux); the assertion enforces a tight
+        // cap with margin.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            client.get("http://192.0.2.1:1/vault").send(),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "vault_http_client must apply a bounded timeout; request \
+             exceeded the 15s outer cap, indicating no internal budget"
+        );
+        // The inner reqwest call itself should have errored (timeout or
+        // connection refused), not succeeded.
+        assert!(result.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_secrets_manager_sign_verify() {
+        let manager = test_manager();
+        let data = b"code output";
+
+        let sig = manager.sign("agent-identity", data).await.unwrap();
+        let valid = manager.verify("agent-identity", data, &sig).await.unwrap();
+        assert!(valid);
+    }
+
+    /// Audit 002 §4.37.8 regression — `TestSecretStore::transit_verify` must
+    /// reject mismatched signatures via constant-time comparison. The
+    /// previous implementation used a plain `signature == expected`, which
+    /// short-circuits on the first differing byte and leaks per-byte timing
+    /// to any caller that can measure verification latency. Even though
+    /// this store is intended for tests, its `impl SecretStore` ships in
+    /// the production binary, so a future config change wiring it up in a
+    /// dev/CI deployment would expose the side channel. Pin the behavioural
+    /// contract: equal signatures must verify, unequal-but-same-length and
+    /// length-mismatched signatures must both reject.
+    #[tokio::test]
+    async fn test_secret_store_transit_verify_constant_time_contract() {
+        let store = TestSecretStore::new();
+
+        // Happy path: a signature produced by `transit_sign` must verify.
+        let sig = store.transit_sign("k", b"payload").await.unwrap();
+        assert!(store.transit_verify("k", b"payload", &sig).await.unwrap());
+
+        // Same length, different bytes — must NOT verify.
+        // Replace the final ASCII char with a different ASCII char of the
+        // same length so the resulting signature has identical byte length
+        // but differs at one position.
+        let mut chars: Vec<char> = sig.chars().collect();
+        if let Some(last) = chars.last_mut() {
+            *last = if *last == 'A' { 'B' } else { 'A' };
+        }
+        let tampered: String = chars.into_iter().collect();
+        assert_eq!(tampered.len(), sig.len(), "tampered must match length");
+        assert_ne!(tampered, sig, "tampered must differ from original");
+        assert!(!store
+            .transit_verify("k", b"payload", &tampered)
+            .await
+            .unwrap());
+
+        // Length mismatch — must also NOT verify and must not panic.
+        assert!(!store.transit_verify("k", b"payload", "").await.unwrap());
+        assert!(!store
+            .transit_verify("k", b"payload", &format!("{sig}-extra"))
+            .await
+            .unwrap());
+
+        // Different payload, same key — must NOT verify.
+        assert!(!store.transit_verify("k", b"different", &sig).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_secrets_manager_encrypt_decrypt() {
+        let manager = test_manager();
+        let plaintext = b"sensitive blackboard data";
+
+        let ct = manager
+            .encrypt("workflow-state-key", plaintext)
+            .await
+            .unwrap();
+        let pt = manager.decrypt("workflow-state-key", &ct).await.unwrap();
+        assert_eq!(pt, plaintext);
+    }
+
+    #[tokio::test]
+    async fn test_secrets_manager_read_cache() {
+        let manager = test_manager();
+        let ctx = test_context();
+        let data = sensitive_map(&[("key", "value-123")]);
+        manager
+            .store
+            .write("kv", "cached/path", data)
+            .await
+            .unwrap();
+
+        // First read hits store
+        let first = manager
+            .read_secret("kv", "cached/path", &ctx)
+            .await
+            .unwrap();
+        assert_eq!(first["key"].expose(), "value-123");
+
+        // Second read within TTL returns same value from cache
+        let second = manager
+            .read_secret("kv", "cached/path", &ctx)
+            .await
+            .unwrap();
+        assert_eq!(second["key"].expose(), "value-123");
+    }
+
+    #[tokio::test]
+    async fn test_secrets_manager_write_invalidates_cache() {
+        let manager = test_manager();
+        let ctx = test_context();
+
+        let initial = sensitive_map(&[("secret", "original")]);
+        manager.store.write("kv", "my/path", initial).await.unwrap();
+        // warm the cache
+        manager.read_secret("kv", "my/path", &ctx).await.unwrap();
+
+        // write via facade should invalidate cache
+        let updated = sensitive_map(&[("secret", "updated")]);
+        manager
+            .write_secret("kv", "my/path", updated, &ctx)
+            .await
+            .unwrap();
+
+        // next read should go to store and get the updated value
+        let result = manager.read_secret("kv", "my/path", &ctx).await.unwrap();
+        assert_eq!(result["secret"].expose(), "updated");
+    }
+
+    #[tokio::test]
+    async fn test_secrets_manager_dynamic_secret() {
+        let manager = test_manager();
+        let ctx = test_context();
+
+        let domain = manager
+            .generate_dynamic_secret("database", "agent-readonly", &ctx)
+            .await
+            .unwrap();
+        assert!(domain.lease_id.contains("agent-readonly"));
+        assert!(domain.values.contains_key("username"));
+        assert!(domain.values.contains_key("password"));
+        assert!(!domain.is_expired());
+    }
+
+    // -- Credential Resolution tests --
+
+    #[tokio::test]
+    async fn test_credential_ref_resolution_env() {
+        let manager = test_manager();
+        let ctx = test_context();
+        std::env::set_var("AEGIS_TEST_SECRET_XYZ", "test-value-123");
+
+        let cred = CredentialRef {
+            store_type: CredentialStoreType::Environment,
+            key: "AEGIS_TEST_SECRET_XYZ".to_string(),
+        };
+        let value = manager.resolve_credential(&cred, &ctx).await.unwrap();
+        assert_eq!(value.expose(), "test-value-123");
+
+        std::env::remove_var("AEGIS_TEST_SECRET_XYZ");
+    }
+
+    #[tokio::test]
+    async fn test_credential_ref_resolution_env_missing() {
+        let manager = test_manager();
+        let ctx = test_context();
+        let cred = CredentialRef {
+            store_type: CredentialStoreType::Environment,
+            key: "AEGIS_NONEXISTENT_VAR_Z9X8".to_string(),
+        };
+        let result = manager.resolve_credential(&cred, &ctx).await;
+        assert!(matches!(
+            result,
+            Err(SecretsError::CredentialResolutionError(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_credential_ref_resolution_openbao() {
+        let manager = test_manager();
+        let ctx = test_context();
+
+        let data = sensitive_map(&[("oauth_token", "ya29.vault-token")]);
+        manager
+            .store
+            .write("kv", "mcp-tools/gmail", data)
+            .await
+            .unwrap();
+
+        let cred = CredentialRef {
+            store_type: CredentialStoreType::SecretStore,
+            key: "secret:kv/mcp-tools/gmail#oauth_token".to_string(),
+        };
+        let value = manager.resolve_credential(&cred, &ctx).await.unwrap();
+        assert_eq!(value.expose(), "ya29.vault-token");
+    }
+
+    #[tokio::test]
+    async fn test_credential_ref_resolution_openbao_no_field() {
+        let manager = test_manager();
+        let ctx = test_context();
+
+        let data = sensitive_map(&[("value", "single-secret")]);
+        manager
+            .store
+            .write("kv", "simple/secret", data)
+            .await
+            .unwrap();
+
+        let cred = CredentialRef {
+            store_type: CredentialStoreType::SecretStore,
+            key: "secret:kv/simple/secret".to_string(),
+        };
+        let value = manager.resolve_credential(&cred, &ctx).await.unwrap();
+        assert_eq!(value.expose(), "single-secret");
+    }
+
+    #[tokio::test]
+    async fn test_credential_ref_resolution_openbao_invalid_path() {
+        let manager = test_manager();
+        let ctx = test_context();
+        let cred = CredentialRef {
+            store_type: CredentialStoreType::SecretStore,
+            key: "secret:no-slash-here".to_string(),
+        };
+        let result = manager.resolve_credential(&cred, &ctx).await;
+        assert!(matches!(result, Err(SecretsError::InvalidPath(_))));
+    }
+}

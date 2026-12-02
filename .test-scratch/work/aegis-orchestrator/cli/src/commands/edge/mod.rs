@@ -1,0 +1,79 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! ADR-117 `aegis edge` subcommand family.
+
+use clap::{Args, Subcommand};
+
+use crate::output::OutputFormat;
+
+pub mod bootstrap;
+pub mod client;
+pub mod daemon;
+pub mod enroll;
+pub mod fleet;
+pub mod group;
+pub mod grpc;
+pub mod handshake;
+pub mod host_detection;
+pub mod keys;
+pub mod logout;
+pub mod ls;
+pub mod selector;
+pub mod service;
+pub mod status;
+pub mod tag;
+pub mod token;
+
+#[derive(Debug, Args)]
+pub struct EdgeArgs {
+    #[command(subcommand)]
+    pub command: EdgeCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EdgeCommand {
+    /// Redeem an enrollment token and bootstrap local edge state.
+    Enroll(enroll::EnrollArgs),
+    /// Run the long-lived ConnectEdge lifecycle (bidi stream + heartbeats).
+    Daemon(daemon::DaemonArgs),
+    /// Show local daemon status, tenant binding and capabilities.
+    Status(status::StatusArgs),
+    /// Local revocation: remove the entire edge state directory from disk.
+    Logout(logout::LogoutArgs),
+    /// List edges visible to the current operator (operator-side).
+    Ls(ls::LsArgs),
+    /// Operator-managed tag mutation.
+    #[command(subcommand)]
+    Tag(tag::TagCommand),
+    /// Edge group operations.
+    #[command(subcommand)]
+    Group(group::GroupCommand),
+    /// Fleet (multi-target) operations.
+    #[command(subcommand)]
+    Fleet(fleet::FleetCommand),
+    /// Local key rotation operations.
+    #[command(subcommand)]
+    Keys(keys::KeysCommand),
+    /// NodeSecurityToken refresh.
+    #[command(subcommand)]
+    Token(token::TokenCommand),
+    /// OS-level service unit management (install/uninstall/status/restart/logs).
+    #[command(subcommand)]
+    Service(service::ServiceCommand),
+}
+
+pub async fn run(args: EdgeArgs, output: OutputFormat) -> anyhow::Result<()> {
+    match args.command {
+        EdgeCommand::Enroll(a) => enroll::run(a, output).await,
+        EdgeCommand::Daemon(a) => daemon::run(a).await,
+        EdgeCommand::Status(a) => status::run(a, output).await,
+        EdgeCommand::Logout(a) => logout::run(a).await,
+        EdgeCommand::Ls(a) => ls::run(a, output).await,
+        EdgeCommand::Tag(c) => tag::run(c).await,
+        EdgeCommand::Group(c) => group::run(c).await,
+        EdgeCommand::Fleet(c) => fleet::run(c, output).await,
+        EdgeCommand::Keys(c) => keys::run(c).await,
+        EdgeCommand::Token(c) => token::run(c).await,
+        EdgeCommand::Service(c) => service::run(c).await,
+    }
+}

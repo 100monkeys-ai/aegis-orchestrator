@@ -1,0 +1,705 @@
+# AEGIS Agent Host - Complete Configuration Example
+#
+# This file demonstrates all available configuration options for v1.0+
+# using the Kubernetes-style manifest format.
+
+# ============================================================================
+# Kubernetes-Style Manifest Structure (REQUIRED)
+# ============================================================================
+# API version for schema evolution
+apiVersion: 100monkeys.ai/v1
+
+# Resource type discriminator
+kind: NodeConfig
+
+# ============================================================================
+# Metadata: Node Identity and Classification
+# ============================================================================
+metadata:
+  # Required: Human-readable node name (unique identifier)
+  name: "my-aegis-node"
+  
+  # Optional: Configuration version for tracking
+  version: "1.0.0"
+  
+  # Optional: Labels for categorization and discovery
+  labels:
+    environment: "development"
+    team: "alpha"
+    region: "us-west-2"
+
+# ============================================================================
+# Spec: Node Configuration
+# ============================================================================
+spec:
+  # --------------------------------------------------------------------------
+  # Node Identity and Capabilities
+  # --------------------------------------------------------------------------
+  node:
+    # Required: Unique stable identifier (UUID recommended)
+    # Generate with: uuidgen (Linux/Mac) or [guid]::NewGuid() (PowerShell)
+    id: "550e8400-e29b-41d4-a716-446655440000"
+    
+    # Required: Node type (edge, orchestrator, hybrid)
+    type: "edge"
+    
+    # Optional: Geographic region for multi-region deployments
+    region: "us-west-2"
+    
+    # Optional: Tags for organization and filtering
+    tags:
+      - "development"
+      - "team-alpha"
+
+  # Optional: Override the AEGIS-owned image tag used by `aegis update`.
+  # image_tag: "0.1.0-pre-alpha"
+
+  # --------------------------------------------------------------------------
+  # LLM Providers (BYOLLM)
+  # --------------------------------------------------------------------------
+  # Define one or more LLM providers. Agents reference models by alias
+  # (default, fast, smart) rather than specific model names.
+  llm_providers:
+    # Example 1: Local Ollama provider (free, air-gapped)
+    - name: "local"
+      type: "ollama"
+      endpoint: "http://localhost:11434"
+      enabled: true              # Provider is active (default: true)
+      # No API key required for Ollama
+      models:
+        - alias: "default"
+          model: "llama3.2:latest"
+          capabilities: ["code", "reasoning", "general"]
+          context_window: 8192
+          cost_per_1k_tokens: 0.0  # Free
+          # max_output_tokens: 8192  # Optional: override default (8192)
+          # temperature: 0.4  # Optional: override default (0.4)
+          # fallback_alias: "fast"  # Optional: another alias, tried once after the
+          #   provider's time limit on this model (a Workers AI 408 with code 3046),
+          #   with that alias's own max_output_tokens and temperature. One level:
+          #   not this alias, not an alias that names a fallback_alias itself.
+
+        - alias: "fast"
+          model: "qwen2.5-coder:7b"
+          capabilities: ["code"]
+          context_window: 4096
+          cost_per_1k_tokens: 0.0
+
+    # Example 2: OpenAI (or compatible API like Azure OpenAI)
+    - name: "openai"
+      type: "openai"
+      endpoint: "https://api.openai.com/v1"  # Default OpenAI endpoint
+      enabled: true
+      api_key: "env:OPENAI_API_KEY"  # Read from environment variable
+      models:
+        - alias: "smart"
+          model: "gpt-4o"
+          capabilities: ["code", "reasoning", "general", "vision"]
+          context_window: 128000
+          cost_per_1k_tokens: 0.005  # $5 per 1M tokens (approximate)
+
+        - alias: "fast"
+          model: "gpt-4o-mini"
+          capabilities: ["code", "general"]
+          context_window: 128000
+          cost_per_1k_tokens: 0.00015  # $0.15 per 1M tokens
+
+    # Example 3: Anthropic Claude
+    - name: "anthropic"
+      type: "anthropic"
+      endpoint: "https://api.anthropic.com/v1"
+      enabled: true
+      api_key: "env:ANTHROPIC_API_KEY"
+      models:
+        - alias: "smart"
+          model: "claude-sonnet-4-5"
+          capabilities: ["code", "reasoning", "general"]
+          context_window: 200000
+          cost_per_1k_tokens: 0.003  # $3 per 1M tokens
+
+    # Example 4: Google Gemini
+    # - name: "gemini"
+    #   type: "gemini"
+    #   enabled: true
+    #   api_key: "env:GEMINI_API_KEY"
+    #   models:
+    #     - alias: "smart"
+    #       model: "gemini-2.5-pro"
+    #       capabilities: ["code", "reasoning", "general"]
+    #       context_window: 1048576
+    #       cost_per_1k_tokens: 0.00125
+    #       # max_output_tokens: Maximum tokens the model may generate per call.
+    #       # Defaults to 8192 if omitted. Increase for models whose thinking mode
+    #       # consumes output tokens for internal reasoning (e.g. Gemini 2.5 Pro).
+    #       max_output_tokens: 16384
+
+    # Example 5: Cloudflare Workers AI through an AI Gateway (OpenAI-compatible)
+    # `headers` are sent on every request beside Authorization; the gateway is
+    # named by cf-aig-gateway-id. The key has its own field: a header named
+    # Authorization is refused at validation.
+    # - name: "workers-ai"
+    #   type: "openai-compatible"
+    #   endpoint: "https://api.cloudflare.com/client/v4/accounts/<account id>/ai/v1"
+    #   api_key: "env:CLOUDFLARE_AI_API_TOKEN"
+    #   headers:
+    #     cf-aig-gateway-id: "<gateway name>"
+    #   enabled: true
+    #   models:
+    #     - alias: "default"
+    #       model: "@cf/zai-org/glm-5.3-flash"
+    #       capabilities: ["chat", "code", "reasoning"]
+    #       context_window: 1048576
+    #       cost_per_1k_tokens: 0.00015
+
+  # --------------------------------------------------------------------------
+  # LLM Selection Strategy
+  # --------------------------------------------------------------------------
+  llm_selection:
+    # Strategy for choosing provider when multiple options available:
+    # - prefer-local: Use local Ollama if available, else cloud
+    # - prefer-cloud: Use cloud providers first
+    # - cost-optimized: Choose cheapest option for task
+    # - latency-optimized: Choose fastest responding provider
+    strategy: "prefer-local"
+    
+    # Default provider name to use
+    default_provider: "local"
+    
+    # Optional: Fallback provider if default fails, for an alias whose model
+    # entry names no fallback_alias (its first model is used)
+    fallback_provider: "openai"
+    
+    # Retry configuration
+    max_retries: 3
+    retry_delay_ms: 1000  # Initial delay, doubles on each retry (exponential backoff)
+
+    # Optional: bound in seconds on one attempt of a model call. An attempt
+    # with no answer when it elapses is abandoned and retried like an HTTP 408,
+    # counted against max_retries and inside llm_overall_timeout_secs (the
+    # budget of the whole call, default 30). Absent: no bound on an attempt.
+    # Must be positive and not above llm_overall_timeout_secs.
+    # llm_attempt_timeout_secs: 190
+
+  # --------------------------------------------------------------------------
+  # Execution Limits
+  # --------------------------------------------------------------------------
+  # Maximum number of executions returned by a single `list_executions` request.
+  # Defaults to 1000 if omitted.
+  # max_execution_list_limit: 1000
+  
+  # --------------------------------------------------------------------------
+  # Runtime Configuration (Optional)
+  # --------------------------------------------------------------------------
+  runtime:
+    # Path to bootstrap script for agent containers
+    # Default: "assets/bootstrap.py" (relative to orchestrator binary)
+    # bootstrap_script: "assets/bootstrap.py"
+    
+    # Default isolation mode for agent execution
+    # Options: "docker", "firecracker", "inherit", "process"
+    # Default: "inherit" (uses whatever the parent process provides)
+    # default_isolation: "inherit"
+    
+    # Custom path to container runtime socket (for Docker/Podman-based isolation)
+    # Optional: If not specified, uses platform defaults
+    # Examples:
+    #   - Docker (Linux/macOS): "/var/run/docker.sock"
+    #   - Podman (rootless): "unix:///run/user/1000/podman/podman.sock"
+    #   - Podman (rootful): "/run/podman/podman.sock"
+    #   - Windows: "//./pipe/docker_engine"
+    #   - Remote: "tcp://192.168.1.100:2375"
+    # container_socket_path: "/var/run/docker.sock"
+
+    # Container network for agent containers (Docker/Podman deployments)
+    # Optional: If not specified, uses the runtime's default network
+    # Supports env:VAR_NAME syntax for environment variable substitution
+    # Examples:
+    #   - Custom bridge: "aegis-network"
+    #   - Environment var: "env:AEGIS_CONTAINER_NETWORK"
+    #   - Default: null (omit field)
+    # container_network_mode: "env:AEGIS_CONTAINER_NETWORK"
+    
+    # Orchestrator URL for agent bootstrap callbacks
+    # Used by agent containers to reach the LLM proxy endpoint
+    # Default: "http://localhost:8088" (local development)
+    # Supports env:VAR_NAME syntax for environment variable substitution
+    # Examples:
+    #   - Local development: "http://localhost:8088"
+    #   - Docker deployment: "http://aegis-runtime:8088"
+    #   - Remote deployment: "https://orchestrator.example.com"
+    #   - Environment var: "env:AEGIS_ORCHESTRATOR_URL"
+    # orchestrator_url: "env:AEGIS_ORCHESTRATOR_URL"
+    
+    # NFS server hostname/IP for volume mounts (ADR-036: NFS Server Gateway)
+    # CRITICAL: Must be resolvable from the Host Environment where the Docker daemon runs, NOT the container network.
+    # Docker's NFS volume mounts happen at the daemon level, NOT inside containers.
+    # Default: "127.0.0.1" (covers local native daemon and WSL2 deployments)
+    # 
+    # Platform-specific deployment strategies:
+    #   - WSL2 / Linux Native: "127.0.0.1" (Requires port 2049 exposed to the host)
+    #   - Docker Desktop (Windows/Mac): "host.docker.internal" (Resolves host's internal IP)
+    #   - Linux Bridge Network: "172.17.0.1" (Docker bridge gateway IP)
+    #   - Firecracker VMs / Remote Hosts: <Physical Host IP Address>
+    # 
+    # Note: Docker service names (e.g., 'aegis-runtime') DO NOT WORK - they only resolve inside Docker's embedded DNS.
+    # nfs_server_host: "env:AEGIS_NFS_HOST"
+
+    # NFS server port for volume mounts (ADR-036)
+    # Default: 2049
+    # nfs_port: 2049
+
+    # NFS server mountport for volume mounts (ADR-036)
+    # Default: 2049
+    # nfs_mountport: 2049
+  
+  # --------------------------------------------------------------------------
+  # Network Configuration
+  # --------------------------------------------------------------------------
+  network:
+    # Optional: Central orchestrator endpoint for edge nodes
+    # orchestrator_endpoint: "wss://orchestrator.aegis.example.com"
+
+    # Heartbeat interval in seconds
+    heartbeat_interval_seconds: 30
+
+    # Network bind address
+    bind_address: "0.0.0.0"
+
+    # HTTP API port
+    port: 8088
+
+    # gRPC API port
+    grpc_port: 50051
+
+    # TLS configuration
+    tls:
+      enabled: true
+      cert_path: "/etc/aegis/tls/node.crt"
+      key_path: "/etc/aegis/tls/node.key"
+      ca_path: "/etc/aegis/tls/ca.crt"
+
+    # Operator-acknowledged opt-out of the security audit 002 §4.27 gate
+    # (default: false). Set to true ONLY when TLS is terminated UPSTREAM
+    # of this pod by a trusted-network ingress (e.g. a Caddy reverse proxy
+    # in the same Podman pod-network) and the bound endpoint is therefore
+    # only reachable from inside the trusted internal network. The
+    # validator will refuse to start a non-loopback bind without TLS
+    # otherwise. When true, a WARN-level entry is emitted on every boot
+    # for audit-trail visibility.
+    #
+    # Setting this true on a publicly-exposed host is a serious security
+    # regression — every external request would transit cleartext.
+    # allow_insecure_bind: false
+
+  # --------------------------------------------------------------------------
+  # Observability
+  # --------------------------------------------------------------------------
+  observability:
+    logging:
+      # Local log level: trace, debug, info, warn, error
+      level: "info"
+      # Output format: text or json
+      format: "text"
+      # Optional: Log file path (defaults to stdout)
+      # file: "/var/log/aegis/orchestrator.log"
+      
+      # Optional: Structured log export via OpenTelemetry Protocol (ADR-057)
+      # otlp_endpoint: "http://localhost:4317" # or "https://otlp.datadoghq.com"
+      # otlp_protocol: "grpc"                  # "grpc" or "http"
+      # min_level: "info"                      # Minimum level to export via OTLP
+      # service_name: "aegis-orchestrator"     # Override default service name
+      
+      # OTLP Static Headers (e.g. for API keys)
+      # otlp_headers:
+      #   "DD-API-KEY": "env:DATADOG_API_KEY"
+      
+      # OTLP Batch Export Configuration
+      # batch:
+      #   max_queue_size: 2048
+      #   scheduled_delay_ms: 5000
+      #   max_export_batch_size: 512
+      #   export_timeout_ms: 10000
+      
+      # OTLP TLS Configuration
+      # tls:
+      #   ca_cert_path: "/etc/ssl/certs/ca-certificates.crt"
+      #   verify: true
+    
+    metrics:
+      # Enable Prometheus metrics endpoint (/metrics)
+      enabled: true
+      # Bind address for the Prometheus metrics listener.
+      # Defaults to 127.0.0.1 (loopback) per security audit 002 finding
+      # 4.37.18. Set to "0.0.0.0" only when fronting the endpoint with an
+      # authenticating reverse proxy.
+      bind_address: "127.0.0.1"
+      port: 9091
+      path: "/metrics"
+
+    tracing:
+      # Enable distributed tracing
+      enabled: false
+
+  # --------------------------------------------------------------------------
+  # Storage (Optional)
+  # --------------------------------------------------------------------------
+  # Distributed storage for agent file system volumes
+  # See: ADR-032 Unified Storage via SeaweedFS
+  storage:
+    # Backend: "seaweedfs" (default), "local_host", or "opendal"
+    backend: "seaweedfs"
+
+    # Optional NFS server port (default: 2049)
+    nfs_port: 2049
+
+    # SeaweedFS configuration (production multi-node deployments)
+    seaweedfs:
+      filer_url: "http://seaweedfs-filer:8888"
+      mount_point: "/var/lib/aegis/storage"
+      default_ttl_hours: 24
+      default_size_limit_mb: 1000
+      max_size_limit_mb: 10000
+      gc_interval_minutes: 60
+      s3_endpoint: "http://seaweedfs-s3:8333"
+      s3_region: "us-east-1"
+
+    # Local filesystem configuration (development/single-node)
+    local_host:
+      mount_point: "/var/lib/aegis/local-host-volumes"
+
+    # OpenDAL storage configuration
+    opendal:
+      provider: "memory"
+      options:
+        region: "us-east-1"
+
+  # --------------------------------------------------------------------------
+  # Deploy Built-In Templates (Optional)
+  # --------------------------------------------------------------------------
+  # Deploy vendored built-in agent and workflow templates on startup.
+  # Includes agent-creator-agent, workflow-generator-planner-agent, judge agents,
+  # and the builtin-workflow-generator workflow.
+  # Required for aegis.agent.generate and aegis.workflow.generate to function.
+  # Default: false
+  # deploy_builtins: false
+
+  # Force re-deploy all built-in agents and workflows on startup, even if already registered.
+  # Use after a platform upgrade to flush stale definitions. Accepts "true" or "env:VAR_NAME".
+  # Default: disabled (omit or set to "false").
+  # force_deploy_builtins: "false"
+
+  # --------------------------------------------------------------------------
+  # Tool Capabilities (Optional)
+  # --------------------------------------------------------------------------
+  # The orchestrator runs no MCP server of its own: a tool it does not serve
+  # comes through the SEAL gateway (AEGIS ADR-132). What the approval gate
+  # knows of such a tool is declared here by tool name pattern: an exact
+  # name, "<prefix>.*" for every tool under "<prefix>.", or "*".
+  # tool_capabilities:
+  #   - tool_pattern: "carbon-forge.pages.*"
+  #     # AEGIS ADR-126: an agent's call waits for its user's answer
+  #     # (approve once, always allow, deny) at the approval gate; it
+  #     # returns approval_pending and the tool runs only on approval.
+  #     # Default: false. An agent manifest cannot clear it.
+  #     requires_approval: true
+  #     # The argument naming the credential binding the call acts through
+  #     # (the gate keys "always allow" on it), and the arguments the gate
+  #     # shows its user.
+  #     # binding_argument: "workspace"
+  #     # approval_summary: ["path"]
+
+  # --------------------------------------------------------------------------
+  # Built-In Dispatchers (Optional)
+  # --------------------------------------------------------------------------
+  # builtin_dispatchers:
+  #   - name: "cmd.run"
+  #     description: "Run local shell commands"
+  #     enabled: true
+  #     capabilities:
+  #       - name: "cmd.run"
+  #
+  # Gate a built-in tool behind its user's approval (AEGIS ADR-126) by its
+  # capability entry. An entry here replaces the built-in entry of the same
+  # name, so restate its description:
+  #   - name: "aegis.system.info"
+  #     description: "Returns system version, status, and capabilities."
+  #     enabled: true
+  #     capabilities:
+  #       - name: "aegis.system.info"
+  #         skip_judge: true
+  #         requires_approval: true
+
+  # --------------------------------------------------------------------------
+  # Registry Credentials (Optional)
+  # --------------------------------------------------------------------------
+  # registry_credentials:
+  #   - registry: "ghcr.io"
+  #     username: "my-user"
+  #     password: "env:GHCR_PASSWORD"
+
+  # --------------------------------------------------------------------------
+  # Database Configuration (Optional)
+  # --------------------------------------------------------------------------
+  # PostgreSQL database for persistent state (executions, patterns, workflows).
+  # If omitted, the daemon starts without database connectivity.
+  # database:
+  #   # Connection URL (supports "env:VAR_NAME" syntax)
+  #   url: "env:AEGIS_DATABASE_URL"
+  #   # Maximum connections in the pool (default: 5)
+  #   max_connections: 5
+  #   # Connection timeout in seconds (default: 5)
+  #   connect_timeout_seconds: 5
+
+  # --------------------------------------------------------------------------
+  # Temporal Workflow Engine (Optional)
+  # --------------------------------------------------------------------------
+  # Temporal integration for durable workflow execution.
+  # If omitted, workflow orchestration features are unavailable.
+  # See: ADR-022 Temporal Workflow Integration
+  # temporal:
+  #   # Temporal gRPC server address (default: "temporal:7233")
+  #   address: "temporal:7233"
+  #   # HTTP endpoint for Temporal worker callbacks (default: "http://localhost:3000")
+  #   worker_http_endpoint: "http://localhost:3000"
+  #   # Shared secret for worker callback authentication (supports "env:VAR_NAME")
+  #   # If omitted, worker callback authentication is disabled (dev only)
+  #   worker_secret: "env:TEMPORAL_WORKER_SECRET"
+  #   # Temporal namespace (default: "default")
+  #   namespace: "default"
+  #   # Temporal task queue (default: "aegis-agents")
+  #   task_queue: "aegis-agents"
+  #   # Maximum number of connection retries when establishing the Temporal client.
+  #   # Defaults to 30 retries if omitted.
+  #   max_connection_retries: 30
+
+  # --------------------------------------------------------------------------
+  # Cortex Memory Service (Optional)
+  # --------------------------------------------------------------------------
+  # Cortex gRPC service for pattern learning and semantic search.
+  # If omitted, Cortex integration is disabled (warning logged at startup).
+  # See: ADR-018 Weighted Cortex Memory, ADR-024 Holographic Cortex Memory
+  # cortex:
+  #   # Cortex gRPC service URL (supports "env:VAR_NAME")
+  #   grpc_url: "http://cortex:50052"
+  #   # 100monkeys Cortex API key (Zaru SaaS; absent = self-hosted / memoryless mode)
+  #   api_key: "env:CORTEX_API_KEY"
+
+  # --------------------------------------------------------------------------
+  # Secrets Management (Optional)
+  # --------------------------------------------------------------------------
+  # secrets:
+  #   backend:
+  #     address: "https://secrets.internal:8200"
+  #     auth_method: "approle"
+  #     approle:
+  #       role_id: "env:OPENBAO_ROLE_ID"
+  #       secret_id_env_var: "OPENBAO_SECRET_ID"
+  #     namespace: "aegis-system"
+  #     tls:
+  #       ca_cert: "/etc/ssl/certs/ca.pem"
+  #       client_cert: "/etc/ssl/certs/client.pem"
+  #       client_key: "/etc/ssl/private/client.key"
+
+  # --------------------------------------------------------------------------
+  # SEAL Security (Optional)
+  # --------------------------------------------------------------------------
+  # seal:
+  #   private_key_path: "/etc/aegis/seal/private.pem"
+  #   public_key_path: "/etc/aegis/seal/public.pem"
+  #   issuer: "aegis-orchestrator"
+  #   audiences: ["aegis-runtime"]
+  #   token_ttl_seconds: 3600
+
+  # --------------------------------------------------------------------------
+  # Cluster / Multi-Node Topology (Optional)
+  # --------------------------------------------------------------------------
+  # Configures the Controller-Worker cluster topology (ADR-059).
+  # Controllers manage routing and registration; workers run agent executions.
+  # See: aegis-docs/docs/deployment/multi-node
+  cluster:
+    enabled: true
+
+    # Role of this node in the cluster:
+    # - controller: Manages routing and registration; does not run executions.
+    # - worker: Runs agent executions; does not perform routing decisions.
+    # - hybrid: Both controller and worker duties (default).
+    role: "hybrid"
+
+    # Controller endpoint (required when this node acts as a worker)
+    controller:
+      endpoint: "https://aegis-controller.example.com"
+      token: "env:AEGIS_CLUSTER_TOKEN"
+
+    # Port for the NodeClusterService gRPC server
+    cluster_grpc_port: 50056
+    peers:
+      - "https://aegis-controller-1.example.com"
+      - "https://aegis-controller-2.example.com"
+    node_keypair_path: "/var/lib/aegis/node_keypair"
+    heartbeat_interval_secs: 30
+    token_refresh_margin_secs: 120
+
+    # Active-active membership (ADR-152). A clustered controller, worker or
+    # hybrid with a database joins cluster_nodes under a new incarnation at
+    # start, renews its lease by the database clock, runs each singleton
+    # background duty only while it holds that duty's lease in
+    # cluster_duties, and probes its peers over the private network.
+    membership:
+      # This node's private-network address; peers dial
+      # <vrack_address>:<cluster_grpc_port>. Required when the bind address
+      # is 0.0.0.0.
+      vrack_address: "env:AEGIS_NODE_IP"
+      lease_renew_secs: 3          # default 3
+      lease_ttl_secs: 15           # default 15; at least twice lease_renew_secs
+      probe_interval_ms: 1000      # default 1000
+      probe_failures_to_suspect: 5 # default 5
+
+    # Cluster-level security (mTLS recommended for inter-node gRPC)
+    tls:
+      enabled: true
+      cert_path: "/etc/aegis/certs/node.crt"
+      key_path: "/etc/aegis/certs/node.key"
+      ca_cert: "/etc/aegis/certs/ca.crt"
+
+  # --------------------------------------------------------------------------
+  # Node Access Policy and Protocol Security
+  # --------------------------------------------------------------------------
+  # security_contexts:
+  #   # Context names MUST start with zaru-, tenant-{slug}-, or aegis-system-.
+  #   # Bare names (e.g. "agent-runtime", "research-safe") will be rejected by
+  #   # validate_context_ownership during SEAL attestation.
+  #   - name: "aegis-system-agent-runtime"
+  #     description: "Orchestrator-spawned agent execution context."
+  #     capabilities:
+  #       - tool_pattern: "fs.*"
+  #         path_allowlist:
+  #           - "/workspace"
+  #       - tool_pattern: "cmd.run"
+  #       - tool_pattern: "aegis.agent.*"
+  #       - tool_pattern: "aegis.tools.*"
+  #       - tool_pattern: "aegis.runtime.list"
+  #     deny_list: []
+  #
+  iam:
+    # JWKS endpoints are fetched live from Keycloak at startup and cached.
+    # TTL-based refresh supports key rotation without service restarts.
+    realms:
+      - slug: "aegis-system"
+        # Full issuer URL format: https://<keycloak-host>/realms/<realm-slug>
+        issuer_url: "https://auth.example.com/realms/aegis-system"
+        # JWKS URI format: {issuer_url}/protocol/openid-connect/certs
+        jwks_uri: "https://auth.example.com/realms/aegis-system/protocol/openid-connect/certs"
+        # Must match the 'aud' claim in JWTs — set in Keycloak client's "Valid Audiences"
+        audience: "aegis-orchestrator"
+        # Realm classification: "system" | "consumer" | "tenant"
+        kind: "system"
+      # Example consumer realm (users authenticating via zaru-consumer):
+      # - slug: "zaru-consumer"
+      #   issuer_url: "https://auth.example.com/realms/zaru-consumer"
+      #   jwks_uri: "https://auth.example.com/realms/zaru-consumer/protocol/openid-connect/certs"
+      #   audience: "aegis-orchestrator"
+      #   kind: "consumer"
+    # Seconds to cache JWKS keys before re-fetching. Lower = faster rotation pickup.
+    jwks_cache_ttl_seconds: 300
+    # Keycloak attribute mapper names for custom claims.
+    claims:
+      zaru_tier: "zaru_tier"
+      aegis_role: "aegis_role"
+      tenant_id: "tenant_id"
+    # Operator escalation over MCP (AEGIS ADR-129): an operator's stepped-up
+    # web session mints a six-digit, single-use code; the operator's own
+    # consumer API key redeems it and holds the operator tool surface until
+    # the escalation ends. Omit the block for these defaults.
+    operator_escalation:
+      # Seconds an escalation lasts from its redemption (D5).
+      ttl_seconds: 1800
+      # Seconds a minted code stays redeemable (D7).
+      code_validity_seconds: 300
+      # Failed redemptions that invalidate the user's live codes (D8).
+      code_max_failed_attempts: 5
+
+  # Goals (AEGIS ADR-131): a user's request held by the orchestrator, judged
+  # after every execution turn by the built-in judge agent goal-judge. These
+  # bounds are node configuration, never a manifest or a prompt (D7). Omit
+  # the block for these defaults.
+  goals:
+    # Continuations granted at most per goal (D7).
+    max_continuations: 3
+    # Seconds a goal stays open from its creation (D7).
+    lifetime_seconds: 1800
+    # A verdict meets the goal at this score and confidence or above (D5).
+    met_min_score: 0.85
+    met_min_confidence: 0.75
+    # A verdict not met whose feasibility signal scores at or below this
+    # cannot be met (D5).
+    cannot_be_met_max_feasibility: 0.2
+
+  grpc_auth:
+    enabled: true
+    exempt_methods:
+      - "/aegis.orchestrator.v1.Health/Check"
+  #
+  # seal_gateway:
+  #   # https: dialled over TLS, the gateway's certificate verified. A call
+  #   # carrying a person's credential (a remote MCP server's tool) is never
+  #   # sent to an http address (AEGIS ADR-132 H8).
+  #   url: "https://aegis-seal-gateway:50055"
+  #   # The CA the gateway's certificate is verified against; omit it for the
+  #   # system's root certificates.
+  #   ca_cert_path: "/etc/aegis/tls/seal-gateway-ca.crt"
+  #   # The remote MCP servers the gateway serves, each by the name the
+  #   # gateway registers it under (its spec.mcp_servers[].name; the two
+  #   # lists must name the same servers). A tool <name>.<tool> is called with
+  #   # the acting user's own credential: their binding whose provider is
+  #   # <name>, granted to the agent, its workflow or all their agents (AEGIS
+  #   # ADR-132 H1, H4). Lowercase letters, digits and hyphens. Omit for none.
+  #   remote_servers:
+  #     - carbon-forge
+
+  # --------------------------------------------------------------------------
+  # OAuth Providers (Optional, ADR-078, AEGIS ADR-125 D2)
+  # --------------------------------------------------------------------------
+  # Providers users connect a credential through: POST /v1/credentials/oauth/initiate
+  # with one of these provider names. Omit the block and every initiate answers
+  # that the provider is not configured. Each entry is validated at startup:
+  # HTTPS endpoints, a non-empty client_id, at least one HTTPS redirect URI; the
+  # flow's own parameters (client_id, redirect_uri, scope, state, ...) cannot be
+  # set in extra_authorization_params. client_id and client_secret take the
+  # env:VAR_NAME form; an unset variable fails startup.
+  # oauth_providers:
+  #   - provider: google
+  #     display_name: "Google"
+  #     authorization_url: "https://accounts.google.com/o/oauth2/v2/auth"
+  #     token_url: "https://oauth2.googleapis.com/token"
+  #     client_id: "env:GOOGLE_MAIL_OAUTH_CLIENT_ID"
+  #     client_secret: "env:GOOGLE_MAIL_OAUTH_CLIENT_SECRET"
+  #     redirect_uri_allowlist:
+  #       - "https://ask.example.com/vault/connections/callback"
+  #     # Sent space-separated as `scope`.
+  #     scopes:
+  #       - "https://www.googleapis.com/auth/gmail.modify"
+  #       - "openid"
+  #       - "email"
+  #     # Appended to the authorization URL; offline + consent yields a refresh token.
+  #     extra_authorization_params:
+  #       access_type: "offline"
+  #       prompt: "consent"
+
+  # --------------------------------------------------------------------------
+  # Billing (SaaS mode only, Optional)
+  # --------------------------------------------------------------------------
+  # Stripe integration for subscription management.
+  # Omit this entire section for self-hosted deployments.
+  # billing:
+  #   stripe_secret_key: "env:STRIPE_SECRET_KEY"
+  #   stripe_webhook_secret: "env:STRIPE_WEBHOOK_SECRET"
+  #   # Price IDs are fetched dynamically from Stripe via GET /v1/billing/prices.
+  #   # Create Stripe products named "Zaru Pro", "Zaru Business", "Zaru Enterprise"
+  #   # (plus "... - Extra Seat" variants) with monthly and annual prices.
+
+  # --------------------------------------------------------------------------
+  # Execution Limits (Optional)
+  # --------------------------------------------------------------------------
+  # Maximum number of executions returned by a single `list_executions` request.
+  # Defaults to 1000 if omitted.
+  # max_execution_list_limit: 1000

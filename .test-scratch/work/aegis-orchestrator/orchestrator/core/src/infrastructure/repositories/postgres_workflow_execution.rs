@@ -1,0 +1,1002 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! PostgreSQL Workflow Execution Repository
+//!
+//! Provides PostgreSQL-backed persistence for workflow execution state tracking
+//! including Temporal run linkage, final blackboard capture, and state history.
+//!
+//! # Architecture
+//!
+//! - **Layer:** Infrastructure
+//! - **Purpose:** Track workflow execution state and Temporal run linkage
+//! - **Integration:** Domain WorkflowExecutionRepository → PostgreSQL workflow_executions table
+//!
+//! # Schema
+//!
+//! The `workflow_executions` table stores:
+//! - Workflow execution metadata (ID, workflow ID, status)
+//! - Temporal integration IDs (workflow ID, run ID)
+//! - Input parameters (JSONB)
+//! - Current FSM state and state history
+//! - Final blackboard snapshot (captured from Temporal on WorkflowExecutionCompleted)
+//! - Execution timestamps
+//!
+//! # Execution State Tracking
+//!
+//! Execution state is driven by the TypeScript `aegis_workflow` Temporal worker.
+//! Rust mirrors high-level progress from Temporal event callbacks:
+//! - **Current State**: Last reported active state (updated by `TemporalEventListener`)
+//! - **State History**: Ordered list of visited states (for audit/Cortex)
+//! - **Final Blackboard**: Snapshot captured from `WorkflowExecutionCompleted` (not mutated mid-run)
+//! - **Transitions**: Evaluated inside the TypeScript worker, not by this repository
+//!
+//! # Temporal Integration
+//!
+//! Links AEGIS workflow executions to Temporal.io workflow runs:
+//! - `temporal_workflow_id`: Temporal workflow execution identifier
+//! - `temporal_run_id`: Unique Temporal run identifier for status tracking
+//!
+//! # Usage
+//!
+//! ```ignore
+//! use sqlx::PgPool;
+//! use repositories::PostgresWorkflowExecutionRepository;
+//!
+//! let pool = PgPool::connect(&database_url).await?;
+//! let repo = PostgresWorkflowExecutionRepository::new(pool);
+//!
+//! // Save workflow execution state
+//! repo.save(&workflow_execution).await?;
+//!
+//! // Query by ID
+//! let execution = repo.find_by_id(execution_id).await?;
+//! ```
+
+use crate::domain::execution::{ExecutionId, ExecutionStatus};
+use crate::domain::repository::{RepositoryError, WorkflowExecutionRepository};
+use crate::domain::tenant::TenantId;
+use crate::domain::workflow::{Blackboard, StateName, WorkflowExecution, WorkflowId};
+use anyhow::Result;
+use async_trait::async_trait;
+use sqlx::postgres::PgPool;
+use sqlx::Row;
+use std::collections::HashMap;
+
+/// A `workflow_executions` row selected with the columns `id`,
+/// `workflow_id`, `input_params`, `status`, `current_state`, `blackboard`,
+/// `state_outputs`, `final_output`, `started_at`, `last_transition_at` and
+/// `initiating_user_sub`, as a [`WorkflowExecution`] of `tenant_id`.
+fn workflow_execution_from_row(
+    row: &sqlx::postgres::PgRow,
+    tenant_id: &TenantId,
+) -> WorkflowExecution {
+    let status_str: String = row.get("status");
+    let status = match status_str.as_str() {
+        "pending" => ExecutionStatus::Pending,
+        "running" => ExecutionStatus::Running,
+        "completed" => ExecutionStatus::Completed,
+        "failed" => ExecutionStatus::Failed,
+        "cancelled" => ExecutionStatus::Cancelled,
+        _ => ExecutionStatus::Pending,
+    };
+    let blackboard_val: serde_json::Value = row.get("blackboard");
+    let state_outputs_val: serde_json::Value = row.get("state_outputs");
+    let current_state_str: String = row.get("current_state");
+    let state_outputs: HashMap<StateName, serde_json::Value> = state_outputs_val
+        .as_object()
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| {
+                    StateName::new(k)
+                        .ok()
+                        .map(|state_name| (state_name, v.clone()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    WorkflowExecution {
+        id: ExecutionId(row.get("id")),
+        workflow_id: WorkflowId(row.get("workflow_id")),
+        tenant_id: tenant_id.clone(),
+        status,
+        current_state: StateName::new(&current_state_str)
+            .unwrap_or_else(|_| StateName::new("start").unwrap()),
+        blackboard: Blackboard::from_json(&blackboard_val).unwrap_or_else(|_| Blackboard::new()),
+        input: row.get("input_params"),
+        state_outputs,
+        final_output: row.get("final_output"),
+        started_at: row.get("started_at"),
+        last_transition_at: row.get("last_transition_at"),
+        initiating_user_sub: row.get("initiating_user_sub"),
+    }
+}
+
+pub struct PostgresWorkflowExecutionRepository {
+    pool: PgPool,
+}
+
+impl PostgresWorkflowExecutionRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
+    async fn save_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        execution: &WorkflowExecution,
+    ) -> Result<(), RepositoryError> {
+        let input_json = serde_json::to_value(&execution.input)
+            .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
+
+        let blackboard_json = serde_json::to_value(&execution.blackboard)
+            .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
+
+        let state_outputs_json = serde_json::to_value(&execution.state_outputs)
+            .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
+
+        let status_str = match execution.status {
+            ExecutionStatus::Pending => "pending",
+            ExecutionStatus::Running => "running",
+            ExecutionStatus::Completed => "completed",
+            ExecutionStatus::Failed => "failed",
+            ExecutionStatus::Cancelled => "cancelled",
+        };
+        let temporal_workflow_id = execution.id.0.to_string();
+        let temporal_run_id = String::new();
+        let state_history_json = serde_json::json!([execution.current_state.as_str()]);
+
+        let final_output_json = execution.final_output.clone();
+
+        sqlx::query(
+            r#"
+            INSERT INTO workflow_executions (
+                id, tenant_id, workflow_id, temporal_workflow_id, temporal_run_id,
+                input_params, status,
+                current_state, blackboard, state_outputs, state_history,
+                final_output,
+                started_at, last_transition_at, completed_at,
+                initiating_user_sub
+            )
+            VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7,
+                $8, $9, $10, $11,
+                $12,
+                $13, $14,
+                CASE WHEN $7 IN ('completed', 'failed', 'cancelled') THEN NOW() ELSE NULL END,
+                $15
+            )
+            ON CONFLICT (id) DO UPDATE SET
+                tenant_id = EXCLUDED.tenant_id,
+                workflow_id = EXCLUDED.workflow_id,
+                temporal_workflow_id = EXCLUDED.temporal_workflow_id,
+                temporal_run_id = EXCLUDED.temporal_run_id,
+                status = EXCLUDED.status,
+                input_params = EXCLUDED.input_params,
+                current_state = EXCLUDED.current_state,
+                blackboard = EXCLUDED.blackboard,
+                state_outputs = EXCLUDED.state_outputs,
+                state_history = workflow_executions.state_history || EXCLUDED.state_history,
+                final_output = EXCLUDED.final_output,
+                last_transition_at = EXCLUDED.last_transition_at,
+                completed_at = EXCLUDED.completed_at,
+                initiating_user_sub = COALESCE(
+                    workflow_executions.initiating_user_sub,
+                    EXCLUDED.initiating_user_sub
+                )
+            "#,
+        )
+        .bind(execution.id.0)
+        .bind(tenant_id.as_str())
+        .bind(execution.workflow_id.0)
+        .bind(temporal_workflow_id)
+        .bind(temporal_run_id)
+        .bind(input_json)
+        .bind(status_str)
+        .bind(execution.current_state.as_str())
+        .bind(blackboard_json)
+        .bind(state_outputs_json)
+        .bind(state_history_json)
+        .bind(final_output_json)
+        .bind(execution.started_at)
+        .bind(execution.last_transition_at)
+        .bind(&execution.initiating_user_sub)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            RepositoryError::Database(format!("Failed to save workflow execution: {e}"))
+        })?;
+
+        Ok(())
+    }
+
+    async fn update_temporal_linkage_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: ExecutionId,
+        temporal_workflow_id: &str,
+        temporal_run_id: &str,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query(
+            r#"
+            UPDATE workflow_executions
+            SET temporal_workflow_id = $3,
+                temporal_run_id = $4
+            WHERE tenant_id = $1 AND id = $2
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(execution_id.0)
+        .bind(temporal_workflow_id)
+        .bind(temporal_run_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            RepositoryError::Database(format!(
+                "Failed to update Temporal linkage for workflow execution {}: {e}",
+                execution_id.0
+            ))
+        })?;
+
+        Ok(())
+    }
+
+    async fn find_by_id_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+    ) -> Result<Option<WorkflowExecution>, RepositoryError> {
+        tracing::debug!(
+            target: "execution_lookup",
+            tenant_id = %tenant_id,
+            workflow_execution_id = %id,
+            "fetching workflow execution"
+        );
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, workflow_id, input_params, status,
+                current_state, blackboard, state_outputs,
+                final_output,
+                started_at, last_transition_at, initiating_user_sub
+            FROM workflow_executions
+            WHERE tenant_id = $1 AND id = $2
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            tracing::error!(
+                target: "execution_lookup",
+                tenant_id = %tenant_id,
+                workflow_execution_id = %id,
+                error = %e,
+                "workflow execution lookup error"
+            );
+            RepositoryError::Database(e.to_string())
+        })?;
+
+        if row.is_none() {
+            tracing::warn!(
+                target: "execution_lookup",
+                tenant_id = %tenant_id,
+                workflow_execution_id = %id,
+                "workflow execution not found in tenant scope"
+            );
+        }
+
+        if let Some(row) = row {
+            let id: uuid::Uuid = row.get("id");
+            let workflow_id: uuid::Uuid = row.get("workflow_id");
+            let input_val: serde_json::Value = row.get("input_params");
+            let status_str: String = row.get("status");
+            let current_state_str: String = row.get("current_state");
+            let blackboard_val: serde_json::Value = row.get("blackboard");
+            let state_outputs_val: serde_json::Value = row.get("state_outputs");
+            let final_output: Option<serde_json::Value> = row.get("final_output");
+            let started_at: chrono::DateTime<chrono::Utc> = row.get("started_at");
+            let last_transition_at: chrono::DateTime<chrono::Utc> = row.get("last_transition_at");
+            let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+
+            let status = match status_str.as_str() {
+                "pending" => ExecutionStatus::Pending,
+                "running" => ExecutionStatus::Running,
+                "completed" => ExecutionStatus::Completed,
+                "failed" => ExecutionStatus::Failed,
+                "cancelled" => ExecutionStatus::Cancelled,
+                _ => ExecutionStatus::Pending,
+            };
+
+            // Reconstructs blackboard and state_outputs from JSONB
+            let blackboard =
+                Blackboard::from_json(&blackboard_val).unwrap_or_else(|_| Blackboard::new());
+
+            let state_outputs: HashMap<StateName, serde_json::Value> = state_outputs_val
+                .as_object()
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| {
+                            StateName::new(k)
+                                .ok()
+                                .map(|state_name| (state_name, v.clone()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            Ok(Some(WorkflowExecution {
+                id: ExecutionId(id),
+                workflow_id: WorkflowId(workflow_id),
+                tenant_id: tenant_id.clone(),
+                status,
+                current_state: StateName::new(&current_state_str)
+                    .unwrap_or_else(|_| StateName::new("start").unwrap()),
+                blackboard,
+                input: input_val,
+                state_outputs,
+                final_output,
+                started_at,
+                last_transition_at,
+                initiating_user_sub,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn find_tenant_id_by_execution(
+        &self,
+        id: ExecutionId,
+    ) -> Result<Option<TenantId>, RepositoryError> {
+        let row = sqlx::query(
+            r#"
+            SELECT tenant_id
+            FROM workflow_executions
+            WHERE id = $1
+            "#,
+        )
+        .bind(id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        row.map(|row| {
+            let tenant_id: String = row.get("tenant_id");
+            TenantId::from_string(&tenant_id).map_err(|e| {
+                RepositoryError::Database(format!("Invalid tenant_id '{tenant_id}': {e}"))
+            })
+        })
+        .transpose()
+    }
+
+    async fn find_active_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, workflow_id, input_params, status,
+                current_state, blackboard, state_outputs,
+                final_output,
+                started_at, last_transition_at, initiating_user_sub
+            FROM workflow_executions
+            WHERE tenant_id = $1 AND status = 'running'
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        let mut executions = Vec::new();
+        for row in rows {
+            let id: uuid::Uuid = row.get("id");
+            let workflow_id: uuid::Uuid = row.get("workflow_id");
+            let input_val: serde_json::Value = row.get("input_params");
+            let status_str: String = row.get("status");
+            let current_state_str: String = row.get("current_state");
+            let blackboard_val: serde_json::Value = row.get("blackboard");
+            let state_outputs_val: serde_json::Value = row.get("state_outputs");
+            let final_output: Option<serde_json::Value> = row.get("final_output");
+            let started_at: chrono::DateTime<chrono::Utc> = row.get("started_at");
+            let last_transition_at: chrono::DateTime<chrono::Utc> = row.get("last_transition_at");
+            let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+
+            let status = match status_str.as_str() {
+                "running" => ExecutionStatus::Running,
+                _ => ExecutionStatus::Running,
+            };
+
+            let blackboard =
+                Blackboard::from_json(&blackboard_val).unwrap_or_else(|_| Blackboard::new());
+
+            let state_outputs: HashMap<StateName, serde_json::Value> = state_outputs_val
+                .as_object()
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| {
+                            StateName::new(k)
+                                .ok()
+                                .map(|state_name| (state_name, v.clone()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            executions.push(WorkflowExecution {
+                id: ExecutionId(id),
+                workflow_id: WorkflowId(workflow_id),
+                tenant_id: tenant_id.clone(),
+                status,
+                current_state: StateName::new(&current_state_str)
+                    .unwrap_or_else(|_| StateName::new("start").unwrap()),
+                blackboard,
+                input: input_val,
+                state_outputs,
+                final_output,
+                started_at,
+                last_transition_at,
+                initiating_user_sub,
+            });
+        }
+        Ok(executions)
+    }
+
+    async fn find_by_workflow_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        workflow_id: WorkflowId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, workflow_id, input_params, status,
+                current_state, blackboard, state_outputs,
+                final_output,
+                started_at, last_transition_at, initiating_user_sub
+            FROM workflow_executions
+            WHERE tenant_id = $1 AND workflow_id = $2
+            ORDER BY started_at DESC
+            LIMIT $3 OFFSET $4
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(workflow_id.0)
+        .bind(limit as i64)
+        .bind(offset as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        let mut executions = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: uuid::Uuid = row.get("id");
+            let workflow_id: uuid::Uuid = row.get("workflow_id");
+            let input_val: serde_json::Value = row.get("input_params");
+            let status_str: String = row.get("status");
+            let current_state_str: String = row.get("current_state");
+            let blackboard_val: serde_json::Value = row.get("blackboard");
+            let state_outputs_val: serde_json::Value = row.get("state_outputs");
+            let final_output: Option<serde_json::Value> = row.get("final_output");
+            let started_at: chrono::DateTime<chrono::Utc> = row.get("started_at");
+            let last_transition_at: chrono::DateTime<chrono::Utc> = row.get("last_transition_at");
+            let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+
+            let status = match status_str.as_str() {
+                "pending" => ExecutionStatus::Pending,
+                "running" => ExecutionStatus::Running,
+                "completed" => ExecutionStatus::Completed,
+                "failed" => ExecutionStatus::Failed,
+                "cancelled" => ExecutionStatus::Cancelled,
+                _ => ExecutionStatus::Pending,
+            };
+
+            let blackboard =
+                Blackboard::from_json(&blackboard_val).unwrap_or_else(|_| Blackboard::new());
+
+            let state_outputs: HashMap<StateName, serde_json::Value> = state_outputs_val
+                .as_object()
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(key, value)| {
+                            StateName::new(key)
+                                .ok()
+                                .map(|state_name| (state_name, value.clone()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            executions.push(WorkflowExecution {
+                id: ExecutionId(id),
+                workflow_id: WorkflowId(workflow_id),
+                tenant_id: tenant_id.clone(),
+                status,
+                current_state: StateName::new(&current_state_str)
+                    .unwrap_or_else(|_| StateName::new("start").unwrap()),
+                blackboard,
+                input: input_val,
+                state_outputs,
+                final_output,
+                started_at,
+                last_transition_at,
+                initiating_user_sub,
+            });
+        }
+
+        Ok(executions)
+    }
+
+    async fn append_event(
+        &self,
+        execution_id: ExecutionId,
+        sequence_number: i64,
+        event_type: String,
+        payload: serde_json::Value,
+        iteration_number: Option<u8>,
+    ) -> Result<(), RepositoryError> {
+        let iteration_val = iteration_number.map(|n| n as i16);
+
+        sqlx::query(
+            r#"
+            INSERT INTO execution_events (
+                execution_id, sequence_number, event_type, event_payload, iteration_number
+            )
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (execution_id, sequence_number) DO NOTHING
+            "#,
+        )
+        .bind(execution_id.0)
+        .bind(sequence_number)
+        .bind(event_type)
+        .bind(payload)
+        .bind(iteration_val)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(format!("Failed to append execution event: {e}")))?;
+
+        // Also update iteration_count if this is an iteration event
+        if iteration_number.is_some() {
+            sqlx::query(
+                r#"
+                UPDATE workflow_executions 
+                SET iteration_count = GREATEST(iteration_count, $2)
+                WHERE id = $1
+                "#,
+            )
+            .bind(execution_id.0)
+            .bind(iteration_val)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                RepositoryError::Database(format!("Failed to update iteration_count: {e}"))
+            })?;
+        }
+
+        Ok(())
+    }
+
+    async fn find_events_by_execution(
+        &self,
+        id: ExecutionId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<crate::domain::workflow::WorkflowExecutionEventRecord>, RepositoryError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT sequence_number, event_type, event_payload,
+                   iteration_number, created_at
+            FROM execution_events
+            WHERE execution_id = $1
+            ORDER BY sequence_number ASC
+            LIMIT $2 OFFSET $3
+            "#,
+        )
+        .bind(id.0)
+        .bind(limit as i64)
+        .bind(offset as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(format!("Failed to query execution events: {e}")))?;
+
+        let records = rows
+            .into_iter()
+            .map(|row| {
+                let sequence: i64 = row.get("sequence_number");
+                let event_type: String = row.get("event_type");
+                let payload: serde_json::Value = row.get("event_payload");
+                let iteration_number: Option<i16> = row.get("iteration_number");
+                let recorded_at: chrono::DateTime<chrono::Utc> = row.get("created_at");
+                crate::domain::workflow::WorkflowExecutionEventRecord {
+                    sequence,
+                    event_type,
+                    state_name: None,
+                    iteration_number: iteration_number.map(|n| n as u8),
+                    payload,
+                    recorded_at,
+                }
+            })
+            .collect();
+
+        Ok(records)
+    }
+
+    async fn find_running_with_latest_event_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<
+        Vec<(
+            WorkflowExecution,
+            Option<crate::domain::workflow::WorkflowExecutionEventRecord>,
+        )>,
+        RepositoryError,
+    > {
+        let executions = self.find_active_for_tenant(tenant_id).await?;
+        if executions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<uuid::Uuid> = executions.iter().map(|execution| execution.id.0).collect();
+        let rows = sqlx::query(
+            r#"
+            SELECT DISTINCT ON (execution_id)
+                execution_id, sequence_number, event_type, event_payload,
+                iteration_number, created_at
+            FROM execution_events
+            WHERE execution_id = ANY($1) AND sequence_number < $2
+            ORDER BY execution_id, sequence_number DESC
+            "#,
+        )
+        .bind(&ids)
+        .bind(crate::domain::repository::LOCAL_SEQUENCE_START)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            RepositoryError::Database(format!("Failed to query latest execution events: {e}"))
+        })?;
+
+        let mut latest: HashMap<uuid::Uuid, crate::domain::workflow::WorkflowExecutionEventRecord> =
+            HashMap::new();
+        for row in rows {
+            let execution_id: uuid::Uuid = row.get("execution_id");
+            let iteration_number: Option<i16> = row.get("iteration_number");
+            latest.insert(
+                execution_id,
+                crate::domain::workflow::WorkflowExecutionEventRecord {
+                    sequence: row.get("sequence_number"),
+                    event_type: row.get("event_type"),
+                    state_name: None,
+                    iteration_number: iteration_number.map(|n| n as u8),
+                    payload: row.get("event_payload"),
+                    recorded_at: row.get("created_at"),
+                },
+            );
+        }
+        Ok(executions
+            .into_iter()
+            .map(|execution| {
+                let event = latest.remove(&execution.id.0);
+                (execution, event)
+            })
+            .collect())
+    }
+
+    async fn find_gate_trails_for_initiator(
+        &self,
+        tenant_id: &TenantId,
+        initiating_user_sub: &str,
+    ) -> Result<
+        Vec<(
+            WorkflowExecution,
+            Vec<crate::domain::workflow::WorkflowExecutionEventRecord>,
+        )>,
+        RepositoryError,
+    > {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                w.id, w.workflow_id, w.input_params, w.status,
+                w.current_state, w.blackboard, w.state_outputs,
+                w.final_output,
+                w.started_at, w.last_transition_at, w.initiating_user_sub
+            FROM workflow_executions w
+            WHERE w.tenant_id = $1
+              AND w.initiating_user_sub = $2
+              AND EXISTS (
+                  SELECT 1 FROM execution_events g
+                  WHERE g.execution_id = w.id AND g.event_type = 'HumanInputRequested'
+              )
+            ORDER BY w.started_at DESC
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(initiating_user_sub)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            RepositoryError::Database(format!("Failed to query gated workflow executions: {e}"))
+        })?;
+        let executions: Vec<WorkflowExecution> = rows
+            .iter()
+            .map(|row| workflow_execution_from_row(row, tenant_id))
+            .collect();
+        if executions.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let ids: Vec<uuid::Uuid> = executions.iter().map(|execution| execution.id.0).collect();
+        let event_types: Vec<String> = crate::domain::repository::GATE_TRAIL_EVENT_TYPES
+            .iter()
+            .map(|event_type| event_type.to_string())
+            .collect();
+        // A state exit's output is narrowed to a gate answer's fields (the
+        // word, the feedback, the timeout and who answered): an Agent state's
+        // output can be large, and only a Human state's answer is read from it.
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                execution_id, sequence_number, event_type,
+                CASE WHEN event_type = 'WorkflowStateExited' THEN
+                    jsonb_set(
+                        event_payload,
+                        '{output}',
+                        jsonb_strip_nulls(jsonb_build_object(
+                            'response', event_payload->'output'->'response',
+                            'feedback', event_payload->'output'->'feedback',
+                            'timeout', event_payload->'output'->'timeout',
+                            'answered_by', event_payload->'output'->'answered_by'
+                        ))
+                    )
+                ELSE event_payload END AS event_payload,
+                iteration_number, created_at
+            FROM execution_events
+            WHERE execution_id = ANY($1) AND event_type = ANY($2)
+            ORDER BY execution_id, sequence_number ASC
+            "#,
+        )
+        .bind(&ids)
+        .bind(&event_types)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            RepositoryError::Database(format!("Failed to query gate trail events: {e}"))
+        })?;
+
+        let mut trails: HashMap<
+            uuid::Uuid,
+            Vec<crate::domain::workflow::WorkflowExecutionEventRecord>,
+        > = HashMap::new();
+        for row in rows {
+            let execution_id: uuid::Uuid = row.get("execution_id");
+            let iteration_number: Option<i16> = row.get("iteration_number");
+            trails.entry(execution_id).or_default().push(
+                crate::domain::workflow::WorkflowExecutionEventRecord {
+                    sequence: row.get("sequence_number"),
+                    event_type: row.get("event_type"),
+                    state_name: None,
+                    iteration_number: iteration_number.map(|n| n as u8),
+                    payload: row.get("event_payload"),
+                    recorded_at: row.get("created_at"),
+                },
+            );
+        }
+        Ok(executions
+            .into_iter()
+            .map(|execution| {
+                let trail = trails.remove(&execution.id.0).unwrap_or_default();
+                (execution, trail)
+            })
+            .collect())
+    }
+
+    async fn count_by_workflow_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        workflow_id: crate::domain::workflow::WorkflowId,
+    ) -> Result<i64, RepositoryError> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM workflow_executions WHERE tenant_id = $1 AND workflow_id = $2",
+        )
+        .bind(tenant_id.as_str())
+        .bind(workflow_id.0)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        Ok(count)
+    }
+
+    /// AEGIS ADR-148: a name's count is every version's, in one query.
+    async fn count_by_workflows_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        workflow_ids: &[crate::domain::workflow::WorkflowId],
+    ) -> Result<i64, RepositoryError> {
+        let ids: Vec<uuid::Uuid> = workflow_ids.iter().map(|id| id.0).collect();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM workflow_executions WHERE tenant_id = $1 AND workflow_id = ANY($2)",
+        )
+        .bind(tenant_id.as_str())
+        .bind(&ids)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        Ok(count)
+    }
+
+    async fn list_paginated_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, workflow_id, input_params, status,
+                current_state, blackboard, state_outputs,
+                final_output,
+                started_at, last_transition_at, initiating_user_sub
+            FROM workflow_executions
+            WHERE tenant_id = $1
+            ORDER BY started_at DESC
+            LIMIT $2 OFFSET $3
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(limit as i64)
+        .bind(offset as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        let mut executions = Vec::new();
+        for row in rows {
+            let id: uuid::Uuid = row.get("id");
+            let workflow_id: uuid::Uuid = row.get("workflow_id");
+            let input_val: serde_json::Value = row.get("input_params");
+            let status_str: String = row.get("status");
+            let current_state_str: String = row.get("current_state");
+            let blackboard_val: serde_json::Value = row.get("blackboard");
+            let state_outputs_val: serde_json::Value = row.get("state_outputs");
+            let final_output: Option<serde_json::Value> = row.get("final_output");
+            let started_at: chrono::DateTime<chrono::Utc> = row.get("started_at");
+            let last_transition_at: chrono::DateTime<chrono::Utc> = row.get("last_transition_at");
+            let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+
+            let status = match status_str.as_str() {
+                "pending" => ExecutionStatus::Pending,
+                "running" => ExecutionStatus::Running,
+                "completed" => ExecutionStatus::Completed,
+                "failed" => ExecutionStatus::Failed,
+                "cancelled" => ExecutionStatus::Cancelled,
+                _ => ExecutionStatus::Pending,
+            };
+
+            let blackboard =
+                Blackboard::from_json(&blackboard_val).unwrap_or_else(|_| Blackboard::new());
+
+            let state_outputs: HashMap<StateName, serde_json::Value> = state_outputs_val
+                .as_object()
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| {
+                            StateName::new(k)
+                                .ok()
+                                .map(|state_name| (state_name, v.clone()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            executions.push(WorkflowExecution {
+                id: ExecutionId(id),
+                workflow_id: WorkflowId(workflow_id),
+                tenant_id: tenant_id.clone(),
+                status,
+                current_state: StateName::new(&current_state_str)
+                    .unwrap_or_else(|_| StateName::new("start").unwrap()),
+                blackboard,
+                input: input_val,
+                state_outputs,
+                final_output,
+                started_at,
+                last_transition_at,
+                initiating_user_sub,
+            });
+        }
+        Ok(executions)
+    }
+
+    async fn list_paginated_all(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, tenant_id, workflow_id, input_params, status,
+                current_state, blackboard, state_outputs,
+                final_output,
+                started_at, last_transition_at, initiating_user_sub
+            FROM workflow_executions
+            ORDER BY started_at DESC
+            LIMIT $1 OFFSET $2
+            "#,
+        )
+        .bind(limit as i64)
+        .bind(offset as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        let mut executions = Vec::new();
+        for row in rows {
+            let id: uuid::Uuid = row.get("id");
+            let tenant_id_str: String = row.get("tenant_id");
+            let workflow_id: uuid::Uuid = row.get("workflow_id");
+            let input_val: serde_json::Value = row.get("input_params");
+            let status_str: String = row.get("status");
+            let current_state_str: String = row.get("current_state");
+            let blackboard_val: serde_json::Value = row.get("blackboard");
+            let state_outputs_val: serde_json::Value = row.get("state_outputs");
+            let final_output: Option<serde_json::Value> = row.get("final_output");
+            let started_at: chrono::DateTime<chrono::Utc> = row.get("started_at");
+            let last_transition_at: chrono::DateTime<chrono::Utc> = row.get("last_transition_at");
+            let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+
+            let tenant_id = TenantId::from_string(&tenant_id_str).map_err(|e| {
+                RepositoryError::Serialization(format!("Invalid tenant_id in database: {e}"))
+            })?;
+
+            let status = match status_str.as_str() {
+                "pending" => ExecutionStatus::Pending,
+                "running" => ExecutionStatus::Running,
+                "completed" => ExecutionStatus::Completed,
+                "failed" => ExecutionStatus::Failed,
+                "cancelled" => ExecutionStatus::Cancelled,
+                _ => ExecutionStatus::Pending,
+            };
+
+            let blackboard =
+                Blackboard::from_json(&blackboard_val).unwrap_or_else(|_| Blackboard::new());
+
+            let state_outputs: HashMap<StateName, serde_json::Value> = state_outputs_val
+                .as_object()
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| {
+                            StateName::new(k)
+                                .ok()
+                                .map(|state_name| (state_name, v.clone()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            executions.push(WorkflowExecution {
+                id: ExecutionId(id),
+                workflow_id: WorkflowId(workflow_id),
+                tenant_id,
+                status,
+                current_state: StateName::new(&current_state_str)
+                    .unwrap_or_else(|_| StateName::new("start").unwrap()),
+                blackboard,
+                input: input_val,
+                state_outputs,
+                final_output,
+                started_at,
+                last_transition_at,
+                initiating_user_sub,
+            });
+        }
+        Ok(executions)
+    }
+}

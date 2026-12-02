@@ -1,0 +1,1974 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! Validation Service
+//!
+//! This application service implements multi-agent validation patterns including
+//! Judge agents, consensus strategies, and gradient-based evaluation for agent outputs.
+//!
+//! # Architecture
+//!
+//! - **Layer:** Application Layer
+//! - **Purpose:** Orchestrate validation workflows with multiple judge agents
+//! - **Integration:** Execution Service → Child Judge Executions → Consensus Calculation
+//!
+//! # Validation Patterns
+//!
+//! ## Multi-Judge Consensus (ADR-016, ADR-017)
+//!
+//! Execute multiple judge agents as **child executions** (isolated peer agents, not
+//! direct LLM calls) in parallel and aggregate their verdicts using configurable
+//! consensus strategies:
+//!
+//! - **Weighted Average**: Combine scores using judge-specific weights
+//! - **Majority Vote**: Simple majority with optional threshold
+//! - **Top-N**: Select best N judges and average their scores
+//! - **Unanimous**: Require all judges to agree
+//!
+//! ## Gradient Evaluation
+//!
+//! Judge agents return a verdict read as a `GradientResult` with:
+//! - Continuous score 0.0–1.0 (not binary pass/fail), the one required field
+//! - Confidence score (0.0–1.0)
+//! - Detailed reasoning
+//!
+//! The verdict is read by [`read_judge_verdict`], whose contract is on
+//! [`GradientResult`]; an output it cannot read is a
+//! [`crate::domain::validation::JudgeFault`] naming the judge, not a fault in
+//! the worker's output. A judge whose verdict cannot be read is run once more
+//! as a fresh child execution with the same input; each fault publishes
+//! [`crate::domain::events::ValidationEvent::JudgeFault`], and a second fault is
+//! returned as the error, a `JudgeFault` saying the judge faulted twice (ADR-017's
+//! Update of 2026-10-01). The supervisor ends the execution on it rather than
+//! handing it to the worker as feedback. A judge's `timeout_seconds` bounds its
+//! run and its re-run together: the re-run is given the time the first run
+//! left, and is not started when none is left (AEGIS ADR-141, Update of
+//! 2026-10-16 `tries-end-names-their-cause-2026-10-16`, clause 11).
+//!
+//! # Example
+//!
+//! ```rust,ignore
+//! # use aegis_orchestrator_core::application::validation::ValidationService;
+//! # use aegis_orchestrator_core::domain::validation::ValidationRequest;
+//! # use aegis_orchestrator_core::domain::agent::AgentId;
+//! # use aegis_orchestrator_core::domain::execution::ExecutionId;
+//! # use aegis_orchestrator_core::domain::workflow::ConsensusConfig;
+//! # async fn example(service: &ValidationService) -> anyhow::Result<()> {
+//! let execution_id = ExecutionId::new();
+//! let agent_id = AgentId::new();
+//! let judges = vec![(AgentId::new(), 1.0)];
+//! let request = ValidationRequest::new();
+//! let config = ConsensusConfig::default();
+//!
+//! let consensus = service.validate_with_judges(
+//!     execution_id,
+//!     agent_id,
+//!     1,
+//!     request,
+//!     judges,
+//!     Some(config),
+//!     30,
+//!     100
+//! ).await?;
+//! # Ok(())
+//! # }
+//! ```
+
+use crate::application::agent::AgentLifecycleService;
+use crate::application::execution::ExecutionService;
+use crate::domain::agent::{AgentId, AgentManifest, ValidatorSpec};
+use crate::domain::execution::{Execution, ExecutionId, ExecutionInput, ExecutionStatus};
+use crate::domain::goal::{
+    judge_context_or_default, JudgeContext, JudgeContextSource, OverLimit,
+    JUDGE_PROMPT_RESERVE_BYTES,
+};
+use crate::domain::repository::RepositoryError;
+use crate::domain::shared_kernel::TenantId;
+use crate::domain::validation::{
+    extract_json_from_text, read_judge_verdict, GradientResult, GradientValidator, JudgeFault,
+    MultiJudgeConsensus, OutputGradientValidator, SystemGradientValidator, ValidationContext,
+    ValidationPipeline, ValidationRequest, ValidatorEntry, ValidatorKind,
+};
+use crate::domain::workflow::{ConfidenceWeighting, ConsensusConfig, ConsensusStrategy};
+use anyhow::{anyhow, Result};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub struct ValidationService {
+    event_bus: Arc<crate::infrastructure::event_bus::EventBus>,
+    execution_service: Arc<dyn ExecutionService>,
+    agent_lifecycle_service: Arc<dyn AgentLifecycleService>,
+    /// Where each judge alias's room is read (AEGIS ADR-131 U19); `None`
+    /// bounds every judge's prompt by [`JudgeContext::UNCONFIGURED`].
+    judge_context: Option<Arc<dyn JudgeContextSource>>,
+}
+
+impl ValidationService {
+    pub fn new(
+        event_bus: Arc<crate::infrastructure::event_bus::EventBus>,
+        execution_service: Arc<dyn ExecutionService>,
+        agent_lifecycle_service: Arc<dyn AgentLifecycleService>,
+    ) -> Self {
+        Self {
+            event_bus,
+            execution_service,
+            agent_lifecycle_service,
+            judge_context: None,
+        }
+    }
+
+    /// Read each judge alias's context and output allowance from `source`
+    /// (U19): the daemon passes the node configuration's alias table.
+    pub fn with_judge_context(mut self, source: Arc<dyn JudgeContextSource>) -> Self {
+        self.judge_context = Some(source);
+        self
+    }
+
+    /// The source each judge alias's room is read from, as the composition
+    /// root gave it.
+    pub fn judge_context(&self) -> Option<&Arc<dyn JudgeContextSource>> {
+        self.judge_context.as_ref()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn validate_with_judges(
+        &self,
+        execution_id: crate::domain::execution::ExecutionId,
+        agent_id: AgentId,
+        iteration_number: u8,
+        request: ValidationRequest,
+        judges: Vec<(AgentId, f64)>, // (judge_id, weight)
+        config: Option<ConsensusConfig>,
+        timeout_seconds: u64,
+        poll_interval_ms: u64,
+        tenant_id: &TenantId,
+    ) -> Result<MultiJudgeConsensus> {
+        if judges.is_empty() {
+            return Err(anyhow!("No judges provided for validation"));
+        }
+
+        let config = config.unwrap_or(ConsensusConfig {
+            strategy: ConsensusStrategy::WeightedAverage,
+            threshold: None,
+            min_agreement_confidence: None,
+            n: None,
+            min_judges_required: 1,
+            confidence_weighting: None,
+        });
+
+        // Validate confidence weighting if provided
+        if let Some(ref weighting) = config.confidence_weighting {
+            weighting
+                .validate()
+                .map_err(|e| anyhow!("Invalid confidence weighting: {e}"))?;
+        }
+
+        let mut futures = Vec::new();
+        for (judge_id, weight) in &judges {
+            let service = self.execution_service.clone();
+            let lifecycle = self.agent_lifecycle_service.clone();
+            let req = request.clone();
+            let judge = *judge_id;
+            let w = *weight;
+            let timeout = timeout_seconds;
+            let poll_interval = poll_interval_ms;
+            let parent_id = execution_id;
+            let tenant = tenant_id.clone();
+            let event_bus = self.event_bus.clone();
+            let judge_context = self.judge_context.clone();
+
+            futures.push(tokio::spawn(async move {
+                match Self::run_judge(
+                    service,
+                    lifecycle,
+                    judge,
+                    req,
+                    parent_id,
+                    tenant,
+                    timeout,
+                    poll_interval,
+                    event_bus,
+                    judge_context,
+                )
+                .await
+                {
+                    Ok((_agent_id, gradient_result)) => Ok((judge, gradient_result, w)),
+                    Err(e) => Err(e),
+                }
+            }));
+        }
+
+        let mut results = Vec::new();
+        let mut first_fault: Option<JudgeFault> = None;
+        for future in futures {
+            match future.await {
+                Ok(Ok((agent_id, result, weight))) => {
+                    // Publish individual judge result
+                    self.event_bus.publish_execution_event(
+                        crate::domain::events::ExecutionEvent::Validation(
+                            crate::domain::events::ValidationEvent::GradientValidationPerformed {
+                                execution_id,
+                                agent_id,
+                                iteration_number,
+                                score: result.score,
+                                confidence: result.confidence,
+                                validated_at: chrono::Utc::now(),
+                            },
+                        ),
+                    );
+                    results.push((agent_id, result, weight));
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!("Judge execution failed: {}", e);
+                    keep_first_judge_fault(&mut first_fault, &e);
+                }
+                Err(e) => tracing::error!("Join error: {}", e),
+            }
+        }
+
+        // Check minimum judges requirement
+        if results.len() < config.min_judges_required {
+            return Err(insufficient_judges_error(
+                format!(
+                    "Insufficient judges succeeded: {} of {} required (total: {})",
+                    results.len(),
+                    config.min_judges_required,
+                    judges.len()
+                ),
+                first_fault,
+            ));
+        }
+
+        let consensus = self.compute_consensus(results, &config)?;
+
+        // Publish consensus event
+        self.event_bus
+            .publish_execution_event(crate::domain::events::ExecutionEvent::Validation(
+                crate::domain::events::ValidationEvent::MultiJudgeConsensus {
+                    execution_id,
+                    agent_id,
+                    judge_scores: consensus
+                        .individual_results
+                        .iter()
+                        .map(|(id, r)| (*id, r.score))
+                        .collect(),
+                    final_score: consensus.final_score,
+                    confidence: consensus.consensus_confidence,
+                    reached_at: chrono::Utc::now(),
+                },
+            ));
+
+        Ok(consensus)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_judge(
+        service: Arc<dyn ExecutionService>,
+        lifecycle: Arc<dyn AgentLifecycleService>,
+        judge_id: AgentId,
+        request: ValidationRequest,
+        parent_execution_id: ExecutionId,
+        tenant_id: TenantId,
+        timeout_seconds: u64,
+        poll_interval_ms: u64,
+        event_bus: Arc<crate::infrastructure::event_bus::EventBus>,
+        judge_context: Option<Arc<dyn JudgeContextSource>>,
+    ) -> Result<(AgentId, GradientResult)> {
+        // Fetch the judge agent manifest to read its declared input_schema.
+        // Use the system tenant so global judge agents (aegis-system scope) are always found.
+        let judge_agent = lifecycle
+            .get_agent_visible(&crate::domain::shared_kernel::TenantId::system(), judge_id)
+            .await?;
+        let judge_name = judge_agent.manifest.metadata.name.clone();
+
+        // Build the execution input by mapping ValidationRequest fields to the judge's
+        // declared spec.input_schema properties.  The mapping is canonical across all
+        // four built-in judge agents; any property not covered falls back to
+        // request.context[property_name] if present.
+        let input = if let Some(schema) = &judge_agent.manifest.spec.input_schema {
+            let properties = schema
+                .get("properties")
+                .and_then(|p| p.as_object())
+                .cloned()
+                .unwrap_or_default();
+
+            let mut payload = serde_json::Map::new();
+
+            for prop_name in properties.keys() {
+                let value: serde_json::Value = match prop_name.as_str() {
+                    // content → primary output being evaluated
+                    "generated_manifest" | "output" => {
+                        serde_json::Value::String(request.content.clone())
+                    }
+                    "generated_workflow" => serde_json::Value::String(request.content.clone()),
+                    // criteria → the user objective / task goal
+                    "user_objective" | "task" => {
+                        serde_json::Value::String(request.criteria.clone())
+                    }
+                    // explicit criteria pass-through
+                    "criteria" => serde_json::Value::String(request.criteria.clone()),
+                    // context-sourced fields
+                    "deployment_result" | "tool_call_history" | "worker_mounts" => request
+                        .context
+                        .as_ref()
+                        .and_then(|c| c.get(prop_name.as_str()))
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                    // validation_context is always the judge's own name
+                    "validation_context" => serde_json::Value::String(judge_name.clone()),
+                    // fallback: look up in request.context by property name
+                    other => request
+                        .context
+                        .as_ref()
+                        .and_then(|c| c.get(other))
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                };
+                payload.insert(prop_name.clone(), value);
+            }
+
+            ExecutionInput {
+                intent: None,
+                input: serde_json::Value::Object(payload),
+                workspace_volume_id: None,
+                workspace_volume_mount_path: None,
+                workspace_remote_path: None,
+                workflow_execution_id: None,
+                attachments: Vec::new(),
+            }
+        } else {
+            // No input_schema declared — pass content directly as a plain string.
+            ExecutionInput {
+                intent: Some(request.criteria.clone()),
+                input: serde_json::Value::String(request.content.clone()),
+                workspace_volume_id: None,
+                workspace_volume_mount_path: None,
+                workspace_remote_path: None,
+                workflow_execution_id: None,
+                attachments: Vec::new(),
+            }
+        };
+
+        // Spawn as a child execution (ADR-016: judges are isolated peer agents),
+        // once more on an unreadable verdict (ADR-017's Update of 2026-10-01).
+        let result = run_judge_with_one_rerun(JudgeRun {
+            service: service.as_ref(),
+            tenant_id: &tenant_id,
+            judge_id,
+            judge_name: &judge_name,
+            input,
+            bound: JudgeBound::of(judge_context.as_deref(), &judge_agent.manifest),
+            parent_execution_id,
+            timeout_seconds,
+            poll_interval_ms,
+            event_bus: Some(event_bus.as_ref()),
+        })
+        .await?;
+        Ok((judge_id, result))
+    }
+
+    fn compute_consensus(
+        &self,
+        results: Vec<(AgentId, GradientResult, f64)>,
+        config: &ConsensusConfig,
+    ) -> Result<MultiJudgeConsensus> {
+        compute_consensus_for_strategy(results, config)
+    }
+}
+
+/// The wait between two reads of a judge's execution; zero is refused.
+fn judge_poll_interval(poll_interval_ms: u64) -> Result<Duration> {
+    if poll_interval_ms == 0 {
+        return Err(anyhow!("poll_interval_ms must be greater than 0"));
+    }
+    Ok(Duration::from_millis(poll_interval_ms))
+}
+
+/// A judge's time as its timed-out sentence states it: whole seconds when it
+/// is whole, otherwise seconds to the millisecond with no trailing zero.
+fn judge_seconds(time: Duration) -> String {
+    let millis = time.as_millis();
+    if millis.is_multiple_of(1000) {
+        format!("{}", millis / 1000)
+    } else {
+        format!("{}.{:03}", millis / 1000, millis % 1000)
+            .trim_end_matches('0')
+            .to_string()
+    }
+}
+
+// ── Running a judge (ADR-016) and its one re-run on a fault (ADR-017) ─────────
+
+/// One judge to run as a child execution of the execution it validates.
+struct JudgeRun<'a> {
+    service: &'a dyn ExecutionService,
+    tenant_id: &'a TenantId,
+    judge_id: AgentId,
+    judge_name: &'a str,
+    input: ExecutionInput,
+    /// The prompt the judge's model holds (U19).
+    bound: JudgeBound,
+    parent_execution_id: ExecutionId,
+    /// Bounds the judge's run and its one re-run together: the re-run is
+    /// given what the first run left of it.
+    timeout_seconds: u64,
+    poll_interval_ms: u64,
+    /// Where each [`JudgeFault`] is published; `None` publishes nothing.
+    event_bus: Option<&'a crate::infrastructure::event_bus::EventBus>,
+}
+
+/// The room a validation judge's prompt has (AEGIS ADR-131 U19, by U16a's
+/// measure): its alias's `context_window - max_output_tokens` from the alias
+/// table, in UTF-8 bytes, and beside the input the judge's own instruction
+/// and prompt template measured from its manifest, plus
+/// [`JUDGE_PROMPT_RESERVE_BYTES`] for the chat template, the tool
+/// definitions and the system's framing around them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JudgeBound {
+    context: JudgeContext,
+    reserve_bytes: usize,
+}
+
+impl JudgeBound {
+    fn of(source: Option<&dyn JudgeContextSource>, manifest: &AgentManifest) -> Self {
+        let task = manifest.spec.task.as_ref();
+        let own_bytes = task
+            .and_then(|t| t.instruction.as_deref())
+            .map_or(0, str::len)
+            + task
+                .and_then(|t| t.prompt_template.as_deref())
+                .map_or(0, str::len);
+        Self {
+            context: judge_context_or_default(source, &manifest.spec.runtime.model),
+            reserve_bytes: own_bytes + JUDGE_PROMPT_RESERVE_BYTES,
+        }
+    }
+
+    /// `None` when the judge's prompt with `input` fits its model; otherwise
+    /// the sizes. The input is measured as `{{input}}` renders it, compact
+    /// JSON, with the intent beside it when one is given.
+    fn over_limit(&self, input: &ExecutionInput) -> Option<OverLimit> {
+        let mut text = serde_json::to_string(&input.input).unwrap_or_default();
+        if let Some(intent) = &input.intent {
+            text.push_str(intent);
+        }
+        OverLimit::check(&text, self.reserve_bytes, self.context)
+    }
+}
+
+/// Resolve a judge's manifest and its [`JudgeBound`].
+async fn judge_bound(
+    lifecycle: &dyn AgentLifecycleService,
+    tenant_id: &TenantId,
+    judge_id: AgentId,
+    source: Option<&dyn JudgeContextSource>,
+) -> Result<JudgeBound> {
+    let judge = lifecycle.get_agent_visible(tenant_id, judge_id).await?;
+    Ok(JudgeBound::of(source, &judge.manifest))
+}
+
+/// The security context a judge started as a top-level execution runs under:
+/// the one the tool surface starts a chat session's other executions under
+/// (`aegis.agent.generate`), unless the judge's manifest names its own.
+const TOP_LEVEL_JUDGE_SECURITY_CONTEXT: &str = "aegis-system-agent-runtime";
+
+/// Start the judge as a fresh execution with `input`, wait for it up to
+/// `budget` from this call, and read its last output as a verdict. The outer
+/// error is the run itself failing (start, poll, the budget spent, the judge
+/// failed or cancelled), the timed-out sentence naming `budget`; the inner is
+/// a verdict that cannot be read.
+///
+/// The judge is a child of the execution it validates when that execution is
+/// stored. When it is stored nowhere, as a Zaru chat session's execution id
+/// minted at attestation is not, no child can be started of it, and the judge
+/// is started instead as a top-level execution in the caller's tenant (see
+/// [`start_judge`]).
+async fn run_judge_once(
+    run: &JudgeRun<'_>,
+    input: ExecutionInput,
+    budget: Duration,
+) -> Result<std::result::Result<GradientResult, JudgeFault>> {
+    let poll_interval = judge_poll_interval(run.poll_interval_ms)?;
+    let now = tokio::time::Instant::now();
+    // A budget past what the clock can hold waits as long as a year does.
+    let deadline = now
+        .checked_add(budget)
+        .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 60 * 60));
+    let exec_id = start_judge(run, input).await?;
+
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(anyhow!(
+                "Judge '{}' timed out after {} seconds",
+                run.judge_name,
+                judge_seconds(budget)
+            ));
+        }
+        let exec = run
+            .service
+            .get_execution_for_tenant(run.tenant_id, exec_id)
+            .await?;
+        match exec.status {
+            ExecutionStatus::Completed => {
+                let last_iter = exec
+                    .iterations()
+                    .last()
+                    .ok_or_else(|| anyhow!("Judge completed but has no iterations"))?;
+                let output_str = last_iter.output.as_deref().unwrap_or_default();
+                return Ok(read_judge_verdict(run.judge_name, output_str));
+            }
+            ExecutionStatus::Failed | ExecutionStatus::Cancelled => {
+                return Err(anyhow!(judge_ended_error(run.judge_name, &exec)));
+            }
+            _ => {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                tokio::time::sleep(poll_interval.min(left)).await;
+            }
+        }
+    }
+}
+
+/// The sentence for a judge execution that ended `Failed` or `Cancelled`: its
+/// status and its own error verbatim after the judge's name, then the judge's
+/// execution id, so the failure text of the run it judged names the judge's
+/// cause. The error is the execution's `error`, or else its last iteration's.
+fn judge_ended_error(judge_name: &str, exec: &Execution) -> String {
+    let error = exec
+        .error
+        .as_deref()
+        .or_else(|| {
+            exec.iterations()
+                .last()
+                .and_then(|iteration| iteration.error.as_ref())
+                .map(|error| error.message.as_str())
+        })
+        .map(str::trim)
+        .filter(|error| !error.is_empty());
+    let id = exec.id;
+    match (&exec.status, error) {
+        (ExecutionStatus::Cancelled, None) => {
+            format!("Judge '{judge_name}' was cancelled (judge execution {id})")
+        }
+        (ExecutionStatus::Cancelled, Some(error)) => {
+            format!("Judge '{judge_name}' was cancelled: {error} (judge execution {id})")
+        }
+        (_, Some(error)) => format!("Judge '{judge_name}' failed: {error} (judge execution {id})"),
+        (_, None) => format!("Judge '{judge_name}' failed (judge execution {id})"),
+    }
+}
+
+/// Start the judge as a child of `run.parent_execution_id`; when that child
+/// is refused and the parent is stored nowhere (the unscoped lookup answers
+/// none), start it instead as a top-level execution in `run.tenant_id` under
+/// [`TOP_LEVEL_JUDGE_SECURITY_CONTEXT`], with the same input and the tenant
+/// written onto it. A refused child of a stored parent stays refused, with
+/// the child start's own error.
+async fn start_judge(run: &JudgeRun<'_>, input: ExecutionInput) -> Result<ExecutionId> {
+    let child_refused = match run
+        .service
+        .start_child_execution(run.judge_id, input.clone(), run.parent_execution_id)
+        .await
+    {
+        Ok(exec_id) => return Ok(exec_id),
+        Err(e) => e,
+    };
+    if parent_is_stored(run.service, run.parent_execution_id).await? {
+        return Err(child_refused);
+    }
+    tracing::info!(
+        judge_agent = %run.judge_name,
+        parent_execution_id = %run.parent_execution_id,
+        tenant_id = %run.tenant_id.as_str(),
+        "Judge's parent execution is stored nowhere — starting the judge as a top-level execution"
+    );
+    run.service
+        .start_execution(
+            run.judge_id,
+            in_tenant(input, run.tenant_id),
+            TOP_LEVEL_JUDGE_SECURITY_CONTEXT.to_string(),
+            None,
+        )
+        .await
+}
+
+/// Whether `id` names a stored execution. The unscoped lookup answers a
+/// missing execution with an error that carries no repository error, or a
+/// repository `NotFound`; any other repository error is the lookup failing,
+/// and is returned.
+async fn parent_is_stored(service: &dyn ExecutionService, id: ExecutionId) -> Result<bool> {
+    match service.get_execution_unscoped(id).await {
+        Ok(_) => Ok(true),
+        Err(e) => match e
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<RepositoryError>())
+        {
+            None | Some(RepositoryError::NotFound(_)) => Ok(false),
+            Some(_) => Err(e.context(format!("reading the judge's parent execution {id}"))),
+        },
+    }
+}
+
+/// `input` carrying `tenant_id`, as every top-level execution must: written
+/// onto an object input, and a plain input wrapped as `{ "input": <it> }`,
+/// as the tool surface wraps a plain dispatch input.
+fn in_tenant(mut input: ExecutionInput, tenant_id: &TenantId) -> ExecutionInput {
+    let tenant = serde_json::Value::String(tenant_id.as_str().to_string());
+    match &mut input.input {
+        serde_json::Value::Object(map) => {
+            map.insert("tenant_id".to_string(), tenant);
+        }
+        other => {
+            let plain = std::mem::take(other);
+            input.input = serde_json::json!({ "input": plain, "tenant_id": tenant });
+        }
+    }
+    input
+}
+
+/// Run a judge; when its verdict cannot be read, run it once more as a fresh
+/// child execution with the same input (ADR-017's Update of 2026-10-01). Every
+/// fault publishes [`crate::domain::events::ValidationEvent::JudgeFault`]. A
+/// second fault is returned as the error: a [`JudgeFault`] naming the judge and
+/// saying it faulted twice, which the supervisor ends the execution on.
+///
+/// The judge's `timeout_seconds` bounds both runs together, its clock started
+/// before the first (AEGIS ADR-141, Update of 2026-10-16
+/// `tries-end-names-their-cause-2026-10-16`, clause 11): the re-run is given
+/// what the first run left, to the millisecond, and its timed-out sentence
+/// names that time. With nothing left the re-run is not started, and the
+/// first fault is returned, its reason saying no time was left for a re-run.
+///
+/// A prompt the judge's model cannot hold is never sent and never cut (U19):
+/// no judge runs, and the error is a [`JudgeFault`] whose reason is the sizes
+/// in a sentence, which ends the iteration's validation with that reason.
+async fn run_judge_with_one_rerun(run: JudgeRun<'_>) -> Result<GradientResult> {
+    if let Some(over) = run.bound.over_limit(&run.input) {
+        let sentence = over.sentence();
+        let fault = JudgeFault {
+            judge_agent: run.judge_name.to_string(),
+            reason: format!("no judge ran: {sentence}"),
+            output: String::new(),
+        };
+        publish_judge_fault(&run, &fault);
+        tracing::warn!(
+            judge_agent = %run.judge_name,
+            size_chars = over.size_chars,
+            size_bytes = over.size_bytes,
+            limit_bytes = over.limit_bytes,
+            "Judge input larger than its model holds — no judge runs"
+        );
+        return Err(anyhow::Error::new(fault).context(format!(
+            "Judge '{}' was not run: {sentence}",
+            run.judge_name
+        )));
+    }
+    let timeout = Duration::from_secs(run.timeout_seconds);
+    let clock = tokio::time::Instant::now();
+    let first = match run_judge_once(&run, run.input.clone(), timeout).await? {
+        Ok(verdict) => return Ok(verdict),
+        Err(fault) => fault,
+    };
+    publish_judge_fault(&run, &first);
+    let left = timeout.saturating_sub(clock.elapsed());
+    let left = Duration::from_millis(u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
+    if left.is_zero() {
+        tracing::warn!(
+            judge_agent = %first.judge_agent,
+            reason = %first.reason,
+            timeout_seconds = run.timeout_seconds,
+            "Judge verdict cannot be read and its timeout is spent — no re-run"
+        );
+        return Err(anyhow::Error::new(JudgeFault {
+            reason: format!(
+                "{}; no time was left of its {} s for a re-run",
+                first.reason, run.timeout_seconds
+            ),
+            judge_agent: first.judge_agent,
+            output: first.output,
+        }));
+    }
+    tracing::warn!(
+        judge_agent = %first.judge_agent,
+        reason = %first.reason,
+        "Judge verdict cannot be read — running the judge once more"
+    );
+
+    match run_judge_once(&run, run.input.clone(), left).await? {
+        Ok(verdict) => Ok(verdict),
+        Err(second) => {
+            publish_judge_fault(&run, &second);
+            Err(anyhow::Error::new(JudgeFault {
+                reason: format!(
+                    "it faulted twice, on two fresh runs; the first: {}; the second: {}",
+                    first.reason, second.reason
+                ),
+                judge_agent: second.judge_agent,
+                output: second.output,
+            }))
+        }
+    }
+}
+
+fn publish_judge_fault(run: &JudgeRun<'_>, fault: &JudgeFault) {
+    if let Some(event_bus) = run.event_bus {
+        event_bus.publish_execution_event(crate::domain::events::ExecutionEvent::Validation(
+            crate::domain::events::ValidationEvent::JudgeFault {
+                execution_id: run.parent_execution_id,
+                judge_agent: fault.judge_agent.clone(),
+                reason: fault.reason.clone(),
+                judge_output: fault.output.clone(),
+                faulted_at: chrono::Utc::now(),
+            },
+        ));
+    }
+}
+
+/// Keep the first [`JudgeFault`] among the judges that failed, so a shortfall
+/// of judges that faulted is reported as the judge fault it is.
+fn keep_first_judge_fault(first_fault: &mut Option<JudgeFault>, error: &anyhow::Error) {
+    if first_fault.is_none() {
+        *first_fault = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<JudgeFault>())
+            .cloned();
+    }
+}
+
+/// Too few judges succeeded. When one of them faulted, the error carries that
+/// [`JudgeFault`] beneath the shortfall, so the supervisor can tell it from a
+/// failed validation of the worker's output.
+fn insufficient_judges_error(message: String, first_fault: Option<JudgeFault>) -> anyhow::Error {
+    match first_fault {
+        Some(fault) => anyhow::Error::new(fault).context(message),
+        None => anyhow!(message),
+    }
+}
+
+// ── Consensus helpers (free functions so validators can reuse them) ───────────
+
+fn compute_consensus_for_strategy(
+    results: Vec<(AgentId, GradientResult, f64)>,
+    config: &ConsensusConfig,
+) -> Result<MultiJudgeConsensus> {
+    if results.is_empty() {
+        return Err(anyhow!("Cannot compute consensus with zero results"));
+    }
+    match config.strategy {
+        ConsensusStrategy::WeightedAverage => compute_weighted_average(results, config),
+        ConsensusStrategy::Majority => compute_majority(results, config),
+        ConsensusStrategy::Unanimous => compute_unanimous(results, config),
+        ConsensusStrategy::BestOfN => compute_best_of_n(results, config),
+    }
+}
+
+fn compute_weighted_average(
+    results: Vec<(AgentId, GradientResult, f64)>,
+    config: &ConsensusConfig,
+) -> Result<MultiJudgeConsensus> {
+    let total_weight: f64 = results.iter().map(|(_, _, w)| w).sum();
+    if total_weight == 0.0 {
+        return Err(anyhow!("Total weight is zero"));
+    }
+    let weighted_score: f64 =
+        results.iter().map(|(_, r, w)| r.score * w).sum::<f64>() / total_weight;
+    let count = results.len() as f64;
+    let unweighted_mean: f64 = results.iter().map(|(_, r, _)| r.score).sum::<f64>() / count;
+    let variance: f64 = results
+        .iter()
+        .map(|(_, r, _)| (r.score - unweighted_mean).powi(2))
+        .sum::<f64>()
+        / count;
+    let disagreement_penalty = (variance / 0.25).min(1.0);
+    let agreement_factor = 1.0 - disagreement_penalty;
+    let avg_judge_confidence: f64 = results
+        .iter()
+        .map(|(_, r, w)| r.confidence * w)
+        .sum::<f64>()
+        / total_weight;
+    let default_weighting = ConfidenceWeighting::default();
+    let weighting = config
+        .confidence_weighting
+        .as_ref()
+        .unwrap_or(&default_weighting);
+    let consensus_confidence = agreement_factor * weighting.agreement_factor
+        + avg_judge_confidence * weighting.self_confidence_factor;
+    Ok(MultiJudgeConsensus {
+        final_score: weighted_score,
+        consensus_confidence,
+        individual_results: results.iter().map(|(id, r, _)| (*id, r.clone())).collect(),
+        strategy: "weighted_average".to_string(),
+        metadata: std::collections::HashMap::new(),
+    })
+}
+
+fn compute_majority(
+    results: Vec<(AgentId, GradientResult, f64)>,
+    config: &ConsensusConfig,
+) -> Result<MultiJudgeConsensus> {
+    let threshold = config.threshold.unwrap_or(0.7);
+    let pass_votes: usize = results
+        .iter()
+        .filter(|(_, r, _)| r.score >= threshold)
+        .count();
+    let fail_votes = results.len() - pass_votes;
+    let final_score = if pass_votes > fail_votes {
+        1.0
+    } else if fail_votes > pass_votes {
+        0.0
+    } else {
+        0.5
+    };
+    let total = results.len() as f64;
+    let margin = ((pass_votes as f64 - fail_votes as f64).abs() / total).min(1.0);
+    let avg_judge_confidence: f64 =
+        results.iter().map(|(_, r, _)| r.confidence).sum::<f64>() / total;
+    let consensus_confidence = margin * 0.7 + avg_judge_confidence * 0.3;
+    Ok(MultiJudgeConsensus {
+        final_score,
+        consensus_confidence,
+        individual_results: results.iter().map(|(id, r, _)| (*id, r.clone())).collect(),
+        strategy: "majority".to_string(),
+        metadata: {
+            let mut map = std::collections::HashMap::new();
+            map.insert("pass_votes".to_string(), serde_json::json!(pass_votes));
+            map.insert("fail_votes".to_string(), serde_json::json!(fail_votes));
+            map.insert("threshold".to_string(), serde_json::json!(threshold));
+            map
+        },
+    })
+}
+
+fn compute_unanimous(
+    results: Vec<(AgentId, GradientResult, f64)>,
+    config: &ConsensusConfig,
+) -> Result<MultiJudgeConsensus> {
+    let threshold = config.threshold.unwrap_or(0.7);
+    let all_pass = results.iter().all(|(_, r, _)| r.score >= threshold);
+    let final_score = if all_pass {
+        let count = results.len() as f64;
+        results.iter().map(|(_, r, _)| r.score).sum::<f64>() / count
+    } else {
+        0.0
+    };
+    let min_confidence = results
+        .iter()
+        .map(|(_, r, _)| r.confidence)
+        .fold(f64::INFINITY, f64::min);
+    Ok(MultiJudgeConsensus {
+        final_score,
+        consensus_confidence: min_confidence,
+        individual_results: results.iter().map(|(id, r, _)| (*id, r.clone())).collect(),
+        strategy: "unanimous".to_string(),
+        metadata: {
+            let mut map = std::collections::HashMap::new();
+            map.insert("all_pass".to_string(), serde_json::json!(all_pass));
+            map.insert("threshold".to_string(), serde_json::json!(threshold));
+            map
+        },
+    })
+}
+
+fn compute_best_of_n(
+    results: Vec<(AgentId, GradientResult, f64)>,
+    config: &ConsensusConfig,
+) -> Result<MultiJudgeConsensus> {
+    let n = config.n.unwrap_or(results.len());
+    if n == 0 {
+        return Err(anyhow!("BestOfN requires n > 0"));
+    }
+    let mut sorted_results = results.clone();
+    sorted_results.sort_by(|(_, a, _), (_, b, _)| {
+        let score_a = a.score * a.confidence;
+        let score_b = b.score * b.confidence;
+        score_b
+            .partial_cmp(&score_a)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let top_n: Vec<_> = sorted_results.iter().take(n).collect();
+    let count = top_n.len() as f64;
+    let total_weight: f64 = top_n.iter().map(|(_, _, w)| w).sum();
+    let final_score = if total_weight > 0.0 {
+        top_n.iter().map(|(_, r, w)| r.score * w).sum::<f64>() / total_weight
+    } else {
+        top_n.iter().map(|(_, r, _)| r.score).sum::<f64>() / count
+    };
+    let consensus_confidence = top_n.iter().map(|(_, r, _)| r.confidence).sum::<f64>() / count;
+    Ok(MultiJudgeConsensus {
+        final_score,
+        consensus_confidence,
+        individual_results: results.iter().map(|(id, r, _)| (*id, r.clone())).collect(),
+        strategy: "best_of_n".to_string(),
+        metadata: {
+            let mut map = std::collections::HashMap::new();
+            map.insert("n".to_string(), serde_json::json!(n));
+            map.insert("total_judges".to_string(), serde_json::json!(results.len()));
+            map
+        },
+    })
+}
+
+// ── SemanticAgentValidator ────────────────────────────────────────────────────
+
+/// Configuration for [`SemanticAgentValidator`].
+pub struct SemanticAgentValidatorConfig {
+    pub judge_agent_name: String,
+    pub criteria: String,
+    pub timeout_seconds: u64,
+    pub poll_interval_ms: u64,
+    pub parent_execution_id: ExecutionId,
+    pub tenant_id: TenantId,
+}
+
+/// Gradient validator that runs a **judge agent** as a child execution (ADR-016) to
+/// semantically evaluate iteration output (ADR-017).
+///
+/// The judge agent is identified by name via [`AgentLifecycleService::lookup_agent_for_tenant`].
+/// It is spawned via [`ExecutionService::start_child_execution`] and polled for
+/// completion.  Its last output is read as a verdict by [`read_judge_verdict`].
+pub struct SemanticAgentValidator {
+    judge_agent_name: String,
+    criteria: String,
+    timeout_seconds: u64,
+    poll_interval_ms: u64,
+    agent_lifecycle_service: Arc<dyn AgentLifecycleService>,
+    execution_service: Arc<dyn ExecutionService>,
+    event_bus: Option<Arc<crate::infrastructure::event_bus::EventBus>>,
+    parent_execution_id: ExecutionId,
+    tenant_id: TenantId,
+    /// Where the judge alias's room is read (U19).
+    judge_context: Option<Arc<dyn JudgeContextSource>>,
+}
+
+impl SemanticAgentValidator {
+    pub fn new(
+        config: SemanticAgentValidatorConfig,
+        agent_lifecycle_service: Arc<dyn AgentLifecycleService>,
+        execution_service: Arc<dyn ExecutionService>,
+    ) -> Self {
+        Self {
+            judge_agent_name: config.judge_agent_name,
+            criteria: config.criteria,
+            timeout_seconds: config.timeout_seconds,
+            poll_interval_ms: config.poll_interval_ms,
+            agent_lifecycle_service,
+            execution_service,
+            event_bus: None,
+            parent_execution_id: config.parent_execution_id,
+            tenant_id: config.tenant_id,
+            judge_context: None,
+        }
+    }
+
+    /// Read the judge alias's context and output allowance from `source`
+    /// (U19).
+    pub fn with_judge_context(mut self, source: Option<Arc<dyn JudgeContextSource>>) -> Self {
+        self.judge_context = source;
+        self
+    }
+
+    /// Publish each [`JudgeFault`] of this validator's judge on `event_bus`.
+    pub fn with_event_bus(
+        mut self,
+        event_bus: Arc<crate::infrastructure::event_bus::EventBus>,
+    ) -> Self {
+        self.event_bus = Some(event_bus);
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl GradientValidator for SemanticAgentValidator {
+    async fn validate(&self, ctx: &ValidationContext) -> Result<GradientResult> {
+        // 1. Resolve judge agent id by name — use visible (cross-tenant) lookup so
+        //    aegis-system scoped judges (e.g. agent-generator-judge) are found even
+        //    when the caller's tenant is not aegis-system.
+        let judge_id = self
+            .agent_lifecycle_service
+            .lookup_agent_visible_for_tenant(&self.tenant_id, &self.judge_agent_name)
+            .await?
+            .ok_or_else(|| anyhow!("Judge agent '{}' not found", self.judge_agent_name))?;
+
+        let generation_evidence = extract_json_from_text(&ctx.output)
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+            .or_else(|| serde_json::from_str::<serde_json::Value>(&ctx.output).ok());
+        // Use the live trajectory threaded through ValidationContext to avoid the
+        // DB fetch race where store_iteration_trajectory may not yet be visible
+        // when this validator runs.
+        let tool_audit_history = ctx.tool_trajectory.clone();
+        let current_iter = self
+            .execution_service
+            .get_execution_for_tenant(&self.tenant_id, self.parent_execution_id)
+            .await
+            .ok()
+            .and_then(|execution| execution.current_iteration().cloned());
+        let mut policy_violations: Vec<String> = ctx.policy_violations.clone();
+        if let Some(iter) = &current_iter {
+            for v in &iter.policy_violations {
+                if !policy_violations.contains(v) {
+                    policy_violations.push(v.clone());
+                }
+            }
+        }
+
+        // 2. Build input for judge.
+        // Parse ctx.output as JSON so the judge receives a proper JSON value
+        // rather than a double-encoded string when the agent emits valid JSON.
+        let output_value: serde_json::Value = serde_json::from_str(&ctx.output)
+            .unwrap_or_else(|_| serde_json::Value::String(ctx.output.clone()));
+        let input = ExecutionInput {
+            intent: None,
+            input: serde_json::json!({
+                "task": ctx.task,
+                "output": output_value,
+                "generation_evidence": generation_evidence,
+                "program_checks": program_checks_of(&tool_audit_history),
+                "tool_audit_history": tool_audit_history,
+                "worker_mounts": ctx.worker_mounts.clone(),
+                "criteria": self.criteria,
+                "policy_violations": policy_violations,
+                "validation_context": "semantic_judge"
+            }),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: None,
+            attachments: Vec::new(),
+        };
+
+        // 3. Run the judge as a child execution, once more on an unreadable
+        //    verdict, when its model holds the whole input (U19).
+        let bound = judge_bound(
+            self.agent_lifecycle_service.as_ref(),
+            &self.tenant_id,
+            judge_id,
+            self.judge_context.as_deref(),
+        )
+        .await?;
+        run_judge_with_one_rerun(JudgeRun {
+            service: self.execution_service.as_ref(),
+            tenant_id: &self.tenant_id,
+            judge_id,
+            judge_name: &self.judge_agent_name,
+            input,
+            bound,
+            parent_execution_id: self.parent_execution_id,
+            timeout_seconds: self.timeout_seconds,
+            poll_interval_ms: self.poll_interval_ms,
+            event_bus: self.event_bus.as_deref(),
+        })
+        .await
+    }
+}
+
+// ── MultiJudgeAgentValidator ──────────────────────────────────────────────────
+
+/// Configuration for [`MultiJudgeAgentValidator`].
+pub struct MultiJudgeAgentValidatorConfig {
+    pub judges: Vec<String>,
+    pub consensus_config: ConsensusConfig,
+    pub min_judges_required: usize,
+    pub criteria: String,
+    pub timeout_seconds: u64,
+    pub poll_interval_ms: u64,
+    pub parent_execution_id: ExecutionId,
+    pub tenant_id: TenantId,
+}
+
+/// Gradient validator that runs **multiple judge agents** as parallel child executions
+/// (ADR-016) and aggregates their [`GradientResult`]s via a [`ConsensusConfig`] (ADR-017).
+///
+/// The final [`GradientResult`] has the consensus `score` and `confidence`, with the
+/// full [`MultiJudgeConsensus`] packed into `metadata["consensus"]` so the pipeline
+/// can store it on the iteration for later audit.
+pub struct MultiJudgeAgentValidator {
+    judges: Vec<String>,
+    consensus_config: ConsensusConfig,
+    min_judges_required: usize,
+    criteria: String,
+    timeout_seconds: u64,
+    poll_interval_ms: u64,
+    agent_lifecycle_service: Arc<dyn AgentLifecycleService>,
+    execution_service: Arc<dyn ExecutionService>,
+    event_bus: Arc<crate::infrastructure::event_bus::EventBus>,
+    parent_execution_id: ExecutionId,
+    tenant_id: TenantId,
+    /// Where each judge alias's room is read (U19).
+    judge_context: Option<Arc<dyn JudgeContextSource>>,
+}
+
+impl MultiJudgeAgentValidator {
+    pub fn new(
+        config: MultiJudgeAgentValidatorConfig,
+        agent_lifecycle_service: Arc<dyn AgentLifecycleService>,
+        execution_service: Arc<dyn ExecutionService>,
+        event_bus: Arc<crate::infrastructure::event_bus::EventBus>,
+    ) -> Self {
+        Self {
+            judges: config.judges,
+            consensus_config: config.consensus_config,
+            min_judges_required: config.min_judges_required,
+            criteria: config.criteria,
+            timeout_seconds: config.timeout_seconds,
+            poll_interval_ms: config.poll_interval_ms,
+            agent_lifecycle_service,
+            execution_service,
+            event_bus,
+            parent_execution_id: config.parent_execution_id,
+            tenant_id: config.tenant_id,
+            judge_context: None,
+        }
+    }
+
+    /// Read each judge alias's context and output allowance from `source`
+    /// (U19).
+    pub fn with_judge_context(mut self, source: Option<Arc<dyn JudgeContextSource>>) -> Self {
+        self.judge_context = source;
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl GradientValidator for MultiJudgeAgentValidator {
+    async fn validate(&self, ctx: &ValidationContext) -> Result<GradientResult> {
+        if self.judges.is_empty() {
+            return Err(anyhow!("MultiJudge validator has no judges configured"));
+        }
+
+        // 1. Resolve all judge agent ids — use visible (cross-tenant) lookup so
+        //    aegis-system scoped judges are found even when the caller's tenant
+        //    is not aegis-system.
+        let mut judge_ids: Vec<(AgentId, String, f64, JudgeBound)> = Vec::new();
+        for name in &self.judges {
+            let id = self
+                .agent_lifecycle_service
+                .lookup_agent_visible_for_tenant(&self.tenant_id, name)
+                .await?
+                .ok_or_else(|| anyhow!("Judge agent '{name}' not found"))?;
+            let bound = judge_bound(
+                self.agent_lifecycle_service.as_ref(),
+                &self.tenant_id,
+                id,
+                self.judge_context.as_deref(),
+            )
+            .await?;
+            judge_ids.push((id, name.clone(), 1.0, bound)); // Equal weight by default.
+        }
+
+        // 2. Build shared input.
+        let input_payload = serde_json::json!({
+            "task": ctx.task,
+            "output": ctx.output,
+            "worker_mounts": ctx.worker_mounts.clone(),
+            "criteria": self.criteria,
+            "validation_context": "multi_judge"
+        });
+
+        // 3. Spawn all judges as parallel child executions.
+        let mut futures = Vec::new();
+        for (judge_id, judge_name, weight, bound) in &judge_ids {
+            let svc = self.execution_service.clone();
+            let bound = *bound;
+            let payload = input_payload.clone();
+            let jid = *judge_id;
+            let judge_name = judge_name.clone();
+            let w = *weight;
+            let parent_id = self.parent_execution_id;
+            let timeout = self.timeout_seconds;
+            let poll_interval = self.poll_interval_ms;
+            let tenant = self.tenant_id.clone();
+            let event_bus = self.event_bus.clone();
+
+            futures.push(tokio::spawn(async move {
+                let exec_input = ExecutionInput {
+                    intent: None,
+                    input: payload,
+                    workspace_volume_id: None,
+                    workspace_volume_mount_path: None,
+                    workspace_remote_path: None,
+                    workflow_execution_id: None,
+                    attachments: Vec::new(),
+                };
+                let result = run_judge_with_one_rerun(JudgeRun {
+                    service: svc.as_ref(),
+                    tenant_id: &tenant,
+                    judge_id: jid,
+                    judge_name: &judge_name,
+                    input: exec_input,
+                    bound,
+                    parent_execution_id: parent_id,
+                    timeout_seconds: timeout,
+                    poll_interval_ms: poll_interval,
+                    event_bus: Some(event_bus.as_ref()),
+                })
+                .await?;
+                Ok::<(AgentId, GradientResult, f64), anyhow::Error>((jid, result, w))
+            }));
+        }
+
+        // 4. Collect results.
+        let mut results: Vec<(AgentId, GradientResult, f64)> = Vec::new();
+        let mut first_fault: Option<JudgeFault> = None;
+        for future in futures {
+            match future.await {
+                Ok(Ok(triple)) => results.push(triple),
+                Ok(Err(e)) => {
+                    tracing::warn!("MultiJudge: judge failed: {}", e);
+                    keep_first_judge_fault(&mut first_fault, &e);
+                }
+                Err(e) => tracing::error!("MultiJudge: join error: {}", e),
+            }
+        }
+
+        if results.len() < self.min_judges_required {
+            return Err(insufficient_judges_error(
+                format!(
+                    "MultiJudge: insufficient judges succeeded: {} of {} required (total: {})",
+                    results.len(),
+                    self.min_judges_required,
+                    self.judges.len()
+                ),
+                first_fault,
+            ));
+        }
+
+        // 5. Compute consensus.
+        let consensus = compute_consensus_for_strategy(results.clone(), &self.consensus_config)?;
+
+        // 6. Publish consensus event.
+        self.event_bus
+            .publish_execution_event(crate::domain::events::ExecutionEvent::Validation(
+                crate::domain::events::ValidationEvent::MultiJudgeConsensus {
+                    execution_id: self.parent_execution_id,
+                    agent_id: results.first().map(|(id, _, _)| *id).unwrap_or_default(),
+                    judge_scores: consensus
+                        .individual_results
+                        .iter()
+                        .map(|(id, r)| (*id, r.score))
+                        .collect(),
+                    final_score: consensus.final_score,
+                    confidence: consensus.consensus_confidence,
+                    reached_at: chrono::Utc::now(),
+                },
+            ));
+
+        // 7. Pack full consensus into result metadata for the pipeline to store.
+        let consensus_value = serde_json::to_value(&consensus)?;
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert("consensus".to_string(), consensus_value);
+
+        Ok(GradientResult {
+            score: consensus.final_score,
+            confidence: consensus.consensus_confidence,
+            reasoning: format!(
+                "MultiJudge consensus via {} strategy ({} judges)",
+                consensus.strategy,
+                consensus.individual_results.len()
+            ),
+            signals: vec![],
+            metadata,
+        })
+    }
+}
+
+// ── Pipeline factory ──────────────────────────────────────────────────────────
+
+/// Build a [`ValidationPipeline`] from an agent manifest's `validation` list
+/// ([`ValidatorSpec`]).
+///
+/// Each spec produces one [`ValidatorEntry`] with its own `min_score` /
+/// `min_confidence`.  `Semantic` and `MultiJudge` entries spawn judge agents as
+/// child executions (ADR-016); no LLM is called directly from the orchestrator host.
+pub fn build_validation_pipeline(
+    validators: &[ValidatorSpec],
+    agent_lifecycle_service: Arc<dyn AgentLifecycleService>,
+    execution_service: Arc<dyn ExecutionService>,
+    event_bus: Arc<crate::infrastructure::event_bus::EventBus>,
+    parent_execution_id: ExecutionId,
+    tenant_id: TenantId,
+    judge_context: Option<Arc<dyn JudgeContextSource>>,
+) -> ValidationPipeline {
+    let mut entries: Vec<ValidatorEntry> = Vec::new();
+
+    for spec in validators {
+        match spec {
+            ValidatorSpec::ExitCode {
+                expected,
+                min_score,
+            } => {
+                entries.push(ValidatorEntry {
+                    kind: ValidatorKind::System,
+                    validator: Box::new(
+                        SystemGradientValidator::new(true, false)
+                            .with_expected_exit_code(*expected),
+                    ),
+                    min_score: *min_score,
+                    min_confidence: 0.0,
+                });
+            }
+            ValidatorSpec::JsonSchema { schema, min_score } => {
+                entries.push(ValidatorEntry {
+                    kind: ValidatorKind::Output,
+                    validator: Box::new(OutputGradientValidator::new(
+                        "json".to_string(),
+                        Some(schema.clone()),
+                        None,
+                    )),
+                    min_score: *min_score,
+                    min_confidence: 0.0,
+                });
+            }
+            ValidatorSpec::Regex {
+                pattern,
+                target,
+                min_score,
+            } => {
+                entries.push(ValidatorEntry {
+                    kind: ValidatorKind::Output,
+                    validator: Box::new(OutputGradientValidator::new(
+                        target.clone(),
+                        None,
+                        Some(pattern.clone()),
+                    )),
+                    min_score: *min_score,
+                    min_confidence: 0.0,
+                });
+            }
+            ValidatorSpec::Semantic {
+                judge_agent,
+                criteria,
+                min_score,
+                min_confidence,
+                timeout_seconds,
+            } => {
+                entries.push(ValidatorEntry {
+                    kind: ValidatorKind::Semantic,
+                    validator: Box::new(
+                        SemanticAgentValidator::new(
+                            SemanticAgentValidatorConfig {
+                                judge_agent_name: judge_agent.clone(),
+                                criteria: criteria.clone(),
+                                timeout_seconds: *timeout_seconds,
+                                poll_interval_ms: 500,
+                                parent_execution_id,
+                                tenant_id: tenant_id.clone(),
+                            },
+                            agent_lifecycle_service.clone(),
+                            execution_service.clone(),
+                        )
+                        .with_event_bus(event_bus.clone())
+                        .with_judge_context(judge_context.clone()),
+                    ),
+                    min_score: *min_score,
+                    min_confidence: *min_confidence,
+                });
+            }
+            ValidatorSpec::MultiJudge {
+                judges,
+                consensus,
+                min_judges_required,
+                criteria,
+                min_score,
+                min_confidence,
+                timeout_seconds,
+            } => {
+                let consensus_config = ConsensusConfig {
+                    strategy: *consensus,
+                    threshold: None,
+                    min_agreement_confidence: None,
+                    n: None,
+                    min_judges_required: *min_judges_required,
+                    confidence_weighting: None,
+                };
+                entries.push(ValidatorEntry {
+                    kind: ValidatorKind::MultiJudge,
+                    validator: Box::new(
+                        MultiJudgeAgentValidator::new(
+                            MultiJudgeAgentValidatorConfig {
+                                judges: judges.clone(),
+                                consensus_config,
+                                min_judges_required: *min_judges_required,
+                                criteria: criteria.clone(),
+                                timeout_seconds: *timeout_seconds,
+                                poll_interval_ms: 500,
+                                parent_execution_id,
+                                tenant_id: tenant_id.clone(),
+                            },
+                            agent_lifecycle_service.clone(),
+                            execution_service.clone(),
+                            event_bus.clone(),
+                        )
+                        .with_judge_context(judge_context.clone()),
+                    ),
+                    min_score: *min_score,
+                    min_confidence: *min_confidence,
+                });
+            }
+        }
+    }
+
+    ValidationPipeline::new(entries)
+}
+
+/// Each `program_check` that `aegis.agent.create` or `aegis.agent.update`
+/// answered in the worker's tool calls, with the agent it checked, for the
+/// judge to read (AEGIS ADR-005 O7c).
+pub(crate) fn program_checks_of(
+    trajectory: &[crate::domain::execution::TrajectoryStep],
+) -> Vec<serde_json::Value> {
+    trajectory
+        .iter()
+        .filter(|step| {
+            matches!(
+                step.tool_name.as_str(),
+                "aegis.agent.create" | "aegis.agent.update"
+            )
+        })
+        .filter_map(|step| {
+            let result: serde_json::Value =
+                serde_json::from_str(step.result_json.as_deref()?).ok()?;
+            let check = result.get("program_check")?.clone();
+            Some(serde_json::json!({
+                "tool": step.tool_name,
+                "name": result.get("name").cloned().unwrap_or(serde_json::Value::Null),
+                "program_check": check,
+                "errors": result.get("errors").cloned().unwrap_or(serde_json::Value::Null),
+            }))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        judge_ended_error, judge_poll_interval, judge_seconds, run_judge_with_one_rerun,
+        JudgeBound, JudgeRun,
+    };
+    use crate::application::execution::ExecutionService;
+    use crate::domain::agent::AgentId;
+    use crate::domain::events::ExecutionEvent;
+    use crate::domain::execution::{
+        Execution, ExecutionId, ExecutionInput, ExecutionStatus, Iteration, LlmInteraction,
+        TrajectoryStep,
+    };
+    use crate::domain::goal::JudgeContext;
+    use crate::domain::iam::UserIdentity;
+    use crate::domain::shared_kernel::TenantId;
+    use crate::infrastructure::event_bus::DomainEvent;
+    use anyhow::{bail, Result};
+    use async_trait::async_trait;
+    use futures::Stream;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// A judge execution as the poll loop reads it once it has ended.
+    fn ended_judge(status: ExecutionStatus, error: Option<&str>) -> Execution {
+        let input =
+            serde_json::from_value(serde_json::json!({ "input": {} })).expect("a judge's input");
+        let mut exec = Execution::new(AgentId::new(), input, 1, "judge".to_string());
+        exec.status = status;
+        exec.error = error.map(str::to_string);
+        exec
+    }
+
+    /// A judge that failed names its own error and its execution id, so the
+    /// failure text of the run it judged carries the judge's cause.
+    #[test]
+    fn a_failed_judge_names_its_error_and_execution_id() {
+        let exec = ended_judge(ExecutionStatus::Failed, Some("model refused: token budget"));
+        let text = judge_ended_error("email-draft-judge", &exec);
+        assert_eq!(
+            text,
+            format!(
+                "Judge 'email-draft-judge' failed: model refused: token budget \
+                 (judge execution {})",
+                exec.id
+            )
+        );
+    }
+
+    /// A judge that was cancelled with no error stored says it was cancelled,
+    /// with its execution id.
+    #[test]
+    fn a_cancelled_judge_with_no_error_says_it_was_cancelled() {
+        let exec = ended_judge(ExecutionStatus::Cancelled, None);
+        let text = judge_ended_error("email-draft-judge", &exec);
+        assert_eq!(
+            text,
+            format!(
+                "Judge 'email-draft-judge' was cancelled (judge execution {})",
+                exec.id
+            )
+        );
+    }
+
+    #[test]
+    fn judge_poll_interval_rejects_zero() {
+        let err = judge_poll_interval(0).expect_err("zero interval should fail");
+        assert!(err
+            .to_string()
+            .contains("poll_interval_ms must be greater than 0"));
+    }
+
+    /// A judge's time reads in whole seconds when whole, else to the
+    /// millisecond.
+    #[test]
+    fn judge_seconds_reads_whole_seconds_and_milliseconds() {
+        assert_eq!(judge_seconds(Duration::from_secs(2)), "2");
+        assert_eq!(judge_seconds(Duration::from_millis(2450)), "2.45");
+        assert_eq!(judge_seconds(Duration::from_millis(400)), "0.4");
+        assert_eq!(judge_seconds(Duration::from_millis(1005)), "1.005");
+    }
+
+    /// A judge whose first run completes at `faults_at` with an answer that
+    /// is no verdict, and whose later runs never end; it records the time
+    /// each run was started.
+    struct FaultsOnceThenRuns {
+        faults_at: Duration,
+        clock: tokio::time::Instant,
+        starts: Mutex<Vec<(ExecutionId, Duration)>>,
+    }
+
+    impl FaultsOnceThenRuns {
+        fn new(faults_at: Duration) -> Self {
+            Self {
+                faults_at,
+                clock: tokio::time::Instant::now(),
+                starts: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// When each run was started, from the clock's start.
+        fn started_at(&self) -> Vec<Duration> {
+            let starts = self.starts.lock().expect("the starts");
+            starts.iter().map(|(_, at)| *at).collect()
+        }
+    }
+
+    #[async_trait]
+    impl ExecutionService for FaultsOnceThenRuns {
+        async fn start_execution(
+            &self,
+            _agent_id: AgentId,
+            _input: ExecutionInput,
+            _security_context_name: String,
+            _identity: Option<&UserIdentity>,
+        ) -> Result<ExecutionId> {
+            bail!("a judge is started as a child")
+        }
+
+        async fn start_execution_with_id(
+            &self,
+            _execution_id: ExecutionId,
+            _agent_id: AgentId,
+            _input: ExecutionInput,
+            _security_context_name: String,
+            _identity: Option<&UserIdentity>,
+        ) -> Result<ExecutionId> {
+            bail!("a judge is started as a child")
+        }
+
+        async fn start_child_execution(
+            &self,
+            _agent_id: AgentId,
+            _input: ExecutionInput,
+            _parent_execution_id: ExecutionId,
+        ) -> Result<ExecutionId> {
+            let id = ExecutionId::new();
+            let at = self.clock.elapsed();
+            self.starts.lock().expect("the starts").push((id, at));
+            Ok(id)
+        }
+
+        async fn get_execution_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+            id: ExecutionId,
+        ) -> Result<Execution> {
+            let (run, started_at) = {
+                let starts = self.starts.lock().expect("the starts");
+                let run = starts
+                    .iter()
+                    .position(|(started, _)| *started == id)
+                    .expect("a started judge");
+                (run, starts[run].1)
+            };
+            let mut exec = Execution::new(AgentId::new(), judge_input(), 1, "judge".to_string());
+            exec.start();
+            if run == 0 && self.clock.elapsed() >= started_at + self.faults_at {
+                exec.start_iteration("judge".to_string())
+                    .expect("an iteration");
+                exec.complete_iteration("I cannot score this answer.".to_string());
+                exec.complete();
+            }
+            Ok(exec)
+        }
+
+        async fn get_execution_unscoped(&self, _id: ExecutionId) -> Result<Execution> {
+            bail!("a judge's parent is not read here")
+        }
+
+        async fn get_iterations_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+            _exec_id: ExecutionId,
+        ) -> Result<Vec<Iteration>> {
+            bail!("a judge's iterations are read from its execution")
+        }
+
+        async fn cancel_execution_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+            _id: ExecutionId,
+        ) -> Result<()> {
+            bail!("no judge is cancelled here")
+        }
+
+        async fn stream_execution(
+            &self,
+            _id: ExecutionId,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ExecutionEvent>> + Send>>> {
+            bail!("no judge is streamed")
+        }
+
+        async fn stream_agent_events(
+            &self,
+            _id: AgentId,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<DomainEvent>> + Send>>> {
+            bail!("no judge is streamed")
+        }
+
+        async fn list_executions_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+            _agent_id: Option<AgentId>,
+            _workflow_id: Option<crate::domain::workflow::WorkflowId>,
+            _limit: usize,
+            _offset: usize,
+        ) -> Result<Vec<Execution>> {
+            bail!("no judge is listed")
+        }
+
+        async fn delete_execution_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+            _id: ExecutionId,
+        ) -> Result<()> {
+            bail!("no judge is deleted")
+        }
+
+        async fn record_llm_interaction(
+            &self,
+            _execution_id: ExecutionId,
+            _iteration: u8,
+            _interaction: LlmInteraction,
+        ) -> Result<()> {
+            bail!("a judge records nothing here")
+        }
+
+        async fn store_iteration_trajectory(
+            &self,
+            _execution_id: ExecutionId,
+            _iteration: u8,
+            _trajectory: Vec<TrajectoryStep>,
+        ) -> Result<()> {
+            bail!("a judge stores nothing here")
+        }
+    }
+
+    fn judge_input() -> ExecutionInput {
+        serde_json::from_value(serde_json::json!({ "input": {} })).expect("a judge's input")
+    }
+
+    /// AEGIS ADR-141, Update `tries-end-names-their-cause-2026-10-16`, clause
+    /// 11 and Trigger (k): a judge's `timeout_seconds` bounds its run and its
+    /// one re-run together. A judge of 5 s whose first run faults at 3 s has
+    /// its re-run ended at 2 s, the timed-out sentence naming the re-run's 2
+    /// s; before, the re-run had 5 s of its own and the judge took 8 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_judges_rerun_is_ended_at_the_time_its_first_run_left() {
+        let service = FaultsOnceThenRuns::new(Duration::from_secs(3));
+        let tenant = TenantId::system();
+        let started = tokio::time::Instant::now();
+
+        let result = run_judge_with_one_rerun(JudgeRun {
+            service: &service,
+            tenant_id: &tenant,
+            judge_id: AgentId::new(),
+            judge_name: "email-draft-judge",
+            input: judge_input(),
+            bound: JudgeBound {
+                context: JudgeContext::UNCONFIGURED,
+                reserve_bytes: 0,
+            },
+            parent_execution_id: ExecutionId::new(),
+            timeout_seconds: 5,
+            poll_interval_ms: 100,
+            event_bus: None,
+        })
+        .await;
+        let ended_after = started.elapsed();
+
+        let mut complaints = Vec::new();
+        let expected = "Judge 'email-draft-judge' timed out after 2 seconds";
+        match &result {
+            Err(error) if format!("{error:#}").contains(expected) => {}
+            other => complaints.push(format!(
+                "the judge ended {other:?}, expected \"{expected}\""
+            )),
+        }
+        let started_at = service.started_at();
+        if started_at != vec![Duration::ZERO, Duration::from_secs(3)] {
+            complaints.push(format!(
+                "the judge's runs started at {started_at:?}, expected [0s, 3s]"
+            ));
+        }
+        if ended_after != Duration::from_secs(5) {
+            complaints.push(format!(
+                "the judge ended {ended_after:?} after it started, expected 5s"
+            ));
+        }
+        assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+}
+
+/// A manifest's `- type: exit_code` validator, built into the pipeline the
+/// supervisor runs after each try, passes when the try's last exit code is the
+/// spec's `expected` code (default 0) and fails otherwise.
+#[cfg(test)]
+mod exit_code_pipeline_tests {
+    use super::build_validation_pipeline;
+    use crate::application::execution::ExecutionService;
+    use crate::domain::agent::{AgentId, ValidatorSpec};
+    use crate::domain::events::ExecutionEvent;
+    use crate::domain::execution::{
+        Execution, ExecutionId, ExecutionInput, Iteration, LlmInteraction, TrajectoryStep,
+    };
+    use crate::domain::iam::UserIdentity;
+    use crate::domain::shared_kernel::TenantId;
+    use crate::domain::validation::{ValidationContext, ValidationPipeline};
+    use crate::infrastructure::event_bus::{DomainEvent, EventBus};
+    use crate::infrastructure::repositories::InMemoryAgentRepository;
+    use anyhow::{bail, Result};
+    use async_trait::async_trait;
+    use futures::Stream;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    /// No exit-code check starts or reads an execution; every call fails.
+    struct NoExecutions;
+
+    #[async_trait]
+    impl ExecutionService for NoExecutions {
+        async fn start_execution(
+            &self,
+            _agent_id: AgentId,
+            _input: ExecutionInput,
+            _security_context_name: String,
+            _identity: Option<&UserIdentity>,
+        ) -> Result<ExecutionId> {
+            bail!("an exit-code check starts no execution")
+        }
+
+        async fn start_execution_with_id(
+            &self,
+            _execution_id: ExecutionId,
+            _agent_id: AgentId,
+            _input: ExecutionInput,
+            _security_context_name: String,
+            _identity: Option<&UserIdentity>,
+        ) -> Result<ExecutionId> {
+            bail!("an exit-code check starts no execution")
+        }
+
+        async fn start_child_execution(
+            &self,
+            _agent_id: AgentId,
+            _input: ExecutionInput,
+            _parent_execution_id: ExecutionId,
+        ) -> Result<ExecutionId> {
+            bail!("an exit-code check starts no execution")
+        }
+
+        async fn get_execution_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+            _id: ExecutionId,
+        ) -> Result<Execution> {
+            bail!("an exit-code check reads no execution")
+        }
+
+        async fn get_execution_unscoped(&self, _id: ExecutionId) -> Result<Execution> {
+            bail!("an exit-code check reads no execution")
+        }
+
+        async fn get_iterations_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+            _exec_id: ExecutionId,
+        ) -> Result<Vec<Iteration>> {
+            bail!("an exit-code check reads no execution")
+        }
+
+        async fn cancel_execution_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+            _id: ExecutionId,
+        ) -> Result<()> {
+            bail!("an exit-code check cancels no execution")
+        }
+
+        async fn stream_execution(
+            &self,
+            _id: ExecutionId,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ExecutionEvent>> + Send>>> {
+            bail!("an exit-code check streams no execution")
+        }
+
+        async fn stream_agent_events(
+            &self,
+            _id: AgentId,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<DomainEvent>> + Send>>> {
+            bail!("an exit-code check streams no events")
+        }
+
+        async fn list_executions_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+            _agent_id: Option<AgentId>,
+            _workflow_id: Option<crate::domain::workflow::WorkflowId>,
+            _limit: usize,
+            _offset: usize,
+        ) -> Result<Vec<Execution>> {
+            bail!("an exit-code check lists no execution")
+        }
+
+        async fn delete_execution_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+            _id: ExecutionId,
+        ) -> Result<()> {
+            bail!("an exit-code check deletes no execution")
+        }
+
+        async fn record_llm_interaction(
+            &self,
+            _execution_id: ExecutionId,
+            _iteration: u8,
+            _interaction: LlmInteraction,
+        ) -> Result<()> {
+            bail!("an exit-code check records nothing")
+        }
+
+        async fn store_iteration_trajectory(
+            &self,
+            _execution_id: ExecutionId,
+            _iteration: u8,
+            _trajectory: Vec<TrajectoryStep>,
+        ) -> Result<()> {
+            bail!("an exit-code check stores nothing")
+        }
+    }
+
+    /// The pipeline the supervisor would run for a manifest whose
+    /// `spec.execution.validation` is `validation_yaml`, and the specs the
+    /// manifest's YAML parsed to.
+    fn pipeline_from(validation_yaml: &str) -> (Vec<ValidatorSpec>, ValidationPipeline) {
+        let specs: Vec<ValidatorSpec> =
+            serde_yaml::from_str(validation_yaml).expect("the validation list parses");
+        let pipeline = build_validation_pipeline(
+            &specs,
+            Arc::new(InMemoryAgentRepository::new()),
+            Arc::new(NoExecutions),
+            Arc::new(EventBus::new(16)),
+            ExecutionId::new(),
+            TenantId::system(),
+            None,
+        );
+        (specs, pipeline)
+    }
+
+    /// A try that ended with `exit_code`, printing nothing on stderr.
+    fn try_ended_with(exit_code: i64) -> ValidationContext {
+        ValidationContext {
+            task: "exit with the expected code".to_string(),
+            output: "done".to_string(),
+            exit_code,
+            stderr: String::new(),
+            worker_mounts: Vec::new(),
+            policy_violations: Vec::new(),
+            tool_trajectory: Vec::new(),
+        }
+    }
+
+    /// Whether the pipeline passes a try that ended with `exit_code`, and why
+    /// not when it does not.
+    async fn verdict(pipeline: &ValidationPipeline, exit_code: i64) -> (bool, Option<String>) {
+        let result = pipeline
+            .validate(&try_ended_with(exit_code))
+            .await
+            .expect("an exit-code check runs");
+        (result.passed, result.blocking_reason)
+    }
+
+    const EXPECTS_TWO: &str = "- type: exit_code\n  expected: 2\n";
+    const EXPECTS_DEFAULT: &str = "- type: exit_code\n";
+
+    #[test]
+    fn the_manifest_parser_reads_expected_from_an_exit_code_validator() {
+        let (specs, _) = pipeline_from(EXPECTS_TWO);
+        assert_eq!(
+            specs,
+            vec![ValidatorSpec::ExitCode {
+                expected: 2,
+                min_score: 1.0,
+            }]
+        );
+        let (specs, _) = pipeline_from(EXPECTS_DEFAULT);
+        assert_eq!(
+            specs,
+            vec![ValidatorSpec::ExitCode {
+                expected: 0,
+                min_score: 1.0,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exit_code_validator_expecting_2_passes_a_try_that_exited_2() {
+        let (_, pipeline) = pipeline_from(EXPECTS_TWO);
+        let (passed, reason) = verdict(&pipeline, 2).await;
+        assert!(
+            passed,
+            "expected: 2 failed a try that exited 2: {}",
+            reason.unwrap_or_default()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exit_code_validator_expecting_2_fails_a_try_that_exited_0() {
+        let (_, pipeline) = pipeline_from(EXPECTS_TWO);
+        let (passed, _) = verdict(&pipeline, 0).await;
+        assert!(!passed, "expected: 2 passed a try that exited 0");
+    }
+
+    #[tokio::test]
+    async fn an_exit_code_validator_without_expected_passes_a_try_that_exited_0() {
+        let (_, pipeline) = pipeline_from(EXPECTS_DEFAULT);
+        let (passed, reason) = verdict(&pipeline, 0).await;
+        assert!(
+            passed,
+            "the default exit-code check failed a try that exited 0: {}",
+            reason.unwrap_or_default()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exit_code_validator_without_expected_fails_a_try_that_exited_1() {
+        let (_, pipeline) = pipeline_from(EXPECTS_DEFAULT);
+        let (passed, _) = verdict(&pipeline, 1).await;
+        assert!(
+            !passed,
+            "the default exit-code check passed a try that exited 1"
+        );
+    }
+}

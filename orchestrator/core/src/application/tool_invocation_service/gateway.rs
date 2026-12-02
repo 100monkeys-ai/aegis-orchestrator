@@ -1928,7 +1928,7 @@ impl ToolInvocationService {
     /// another; with several, the one whose name `_context` gives. A
     /// chosen binding that resolves no name is named by its first eight hex
     /// digits. Refused with the binding-required code otherwise.
-    async fn pick_binding(
+    pub(super) async fn pick_binding(
         &self,
         tenant_id: &TenantId,
         user_id: &str,

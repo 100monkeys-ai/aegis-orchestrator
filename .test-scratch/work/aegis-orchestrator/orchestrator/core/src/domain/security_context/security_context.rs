@@ -1,0 +1,717 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! # SecurityContext Aggregate (BC-4/BC-12, ADR-035)
+//!
+//! Defines the named permission boundary used by the SEAL protocol layer.
+//! A `SecurityContext` is the **protocol-level** policy object — it controls which
+//! MCP tools an agent may invoke, with what arguments, from which paths/domains,
+//! and at what rate.
+//!
+//! This is distinct from the *infrastructure-level* `SecurityPolicy` in
+//! [`crate::domain::policy`], which controls container networking, filesystem mounts,
+//! and resource limits enforced by the OS.
+//!
+//! ## Evaluation Algorithm
+//!
+//! [`SecurityContext::evaluate`] applies rules in this exact order:
+//! 1. **Deny list** — explicit denies always win
+//! 2. **Capability scan** — find the first matching `Capability` that permits the call
+//! 3. **Default deny** — no matching capability means the call is rejected
+//!
+//! ## Named Contexts
+//!
+//! Contexts are identified by name (e.g. `"research-safe"`, `"coder-unrestricted"`,
+//! `"zaru-free"`). The agent manifest declares the context name; the orchestrator
+//! looks it up via [`crate::domain::security_context::SecurityContextRepository`]
+//! during attestation.
+//!
+//! See ADR-035 (SEAL Implementation), AGENTS.md §SEAL Protocol Domain.
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use super::capability::Capability;
+use crate::domain::iam::{RealmKind, ZaruTier};
+use crate::domain::tenant::TenantId;
+
+/// Describes why a tool invocation was rejected by security policy evaluation.
+///
+/// Part of the Security Context bounded context (BC-4). Returned by
+/// [`SecurityContext::evaluate`] and [`Capability::allows`] when a tool call
+/// violates the configured security constraints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PolicyViolation {
+    ToolNotAllowed {
+        tool_name: String,
+        allowed_tools: Vec<String>,
+    },
+    ToolExplicitlyDenied {
+        tool_name: String,
+    },
+    RateLimitExceeded {
+        resource_type: String,
+        bucket: String,
+        limit: u64,
+        current: u64,
+        retry_after_seconds: u64,
+    },
+    PathOutsideBoundary {
+        path: PathBuf,
+        allowed_paths: Vec<PathBuf>,
+    },
+    PathTraversalAttempt {
+        path: PathBuf,
+    },
+    DomainNotAllowed {
+        domain: String,
+        allowed_domains: Vec<String>,
+    },
+    MissingRequiredArgument(String),
+    TimeoutExceeded {
+        tool_name: String,
+        max_duration: Duration,
+    },
+    CommandNotAllowed {
+        command: String,
+        allowed_commands: Vec<String>,
+    },
+    SubcommandNotAllowed {
+        command: String,
+        subcommand: String,
+        allowed_subcommands: Vec<String>,
+    },
+    ConcurrentExecLimitExceeded {
+        limit: u32,
+        active: u32,
+    },
+    OutputSizeLimitExceeded {
+        actual_bytes: u64,
+        max_bytes: u64,
+    },
+    ExecTimeoutCeilingExceeded {
+        requested_secs: u32,
+        ceiling_secs: u32,
+    },
+}
+
+impl std::fmt::Display for PolicyViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PolicyViolation::ToolNotAllowed { tool_name, allowed_tools } => write!(
+                f,
+                "tool '{}' is not allowed; permitted tools: [{}]",
+                tool_name,
+                allowed_tools.join(", ")
+            ),
+            PolicyViolation::ToolExplicitlyDenied { tool_name } => {
+                write!(f, "tool '{}' is explicitly denied", tool_name)
+            }
+            PolicyViolation::RateLimitExceeded {
+                resource_type,
+                bucket,
+                limit,
+                current,
+                retry_after_seconds,
+            } => write!(
+                f,
+                "rate limit exceeded for {resource_type}/{bucket}: {current}/{limit}, retry after {retry_after_seconds}s"
+            ),
+            PolicyViolation::PathOutsideBoundary { path, allowed_paths } => write!(
+                f,
+                "path '{}' is outside allowed boundaries: [{}]",
+                path.display(),
+                allowed_paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            PolicyViolation::PathTraversalAttempt { path } => {
+                write!(f, "path traversal attempt detected: '{}'", path.display())
+            }
+            PolicyViolation::DomainNotAllowed { domain, allowed_domains } => write!(
+                f,
+                "domain '{}' is not allowed; permitted domains: [{}]",
+                domain,
+                allowed_domains.join(", ")
+            ),
+            PolicyViolation::MissingRequiredArgument(arg) => {
+                write!(f, "missing required argument: '{arg}'")
+            }
+            PolicyViolation::TimeoutExceeded { tool_name, max_duration } => write!(
+                f,
+                "tool '{}' exceeded max duration of {:?}",
+                tool_name, max_duration
+            ),
+            PolicyViolation::CommandNotAllowed { command, allowed_commands } => write!(
+                f,
+                "command '{}' is not allowed; permitted commands: [{}]",
+                command,
+                allowed_commands.join(", ")
+            ),
+            PolicyViolation::SubcommandNotAllowed {
+                command,
+                subcommand,
+                allowed_subcommands,
+            } => write!(
+                f,
+                "subcommand '{}' is not allowed for '{}'; permitted subcommands: [{}]",
+                subcommand,
+                command,
+                allowed_subcommands.join(", ")
+            ),
+            PolicyViolation::ConcurrentExecLimitExceeded { limit, active } => {
+                write!(f, "concurrent execution limit of {limit} exceeded (active={active})")
+            }
+            PolicyViolation::OutputSizeLimitExceeded { actual_bytes, max_bytes } => write!(
+                f,
+                "output size {actual_bytes} bytes exceeds maximum of {max_bytes} bytes"
+            ),
+            PolicyViolation::ExecTimeoutCeilingExceeded { requested_secs, ceiling_secs } => write!(
+                f,
+                "exec timeout ceiling exceeded: requested={requested_secs}s, ceiling={ceiling_secs}s"
+            ),
+        }
+    }
+}
+
+/// Audit metadata for a [`SecurityContext`] record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SecurityContextMetadata {
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// Monotonically incrementing version number. Incremented on every `update_agent` call.
+    pub version: u32,
+}
+
+/// Named permission boundary for agent MCP tool access (BC-12 SEAL, ADR-035).
+///
+/// **Aggregate root** for the Security Context bounded context. Owned by the
+/// orchestrator; referenced in `SealSession` by value (cloned at attestation time
+/// so per-execution policy snapshots are immune to runtime context updates).
+///
+/// # Invariants
+///
+/// - `name` is unique across all contexts in the registry.
+/// - `deny_list` entries take precedence over any matching `capabilities` entry.
+/// - An empty `capabilities` vec means **no tools are allowed** (most restrictive).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SecurityContext {
+    /// Unique name identifying this context (e.g. `"research-safe"`, `"zaru-free"`).
+    pub name: String,
+    /// Human-readable description shown in the Zaru client admin console.
+    pub description: String,
+    /// Permitted tool capabilities. Evaluated in order; first match wins.
+    pub capabilities: Vec<Capability>,
+    /// Tool names explicitly denied regardless of any matching `capabilities` entry.
+    pub deny_list: Vec<String>,
+    /// Audit metadata (timestamps, version).
+    pub metadata: SecurityContextMetadata,
+}
+
+impl SecurityContext {
+    /// Determine whether this context may invoke a tool by name, ignoring runtime-only
+    /// constraints such as path, command, or URL arguments.
+    pub fn permits_tool_name(&self, tool_name: &str) -> bool {
+        if self.deny_list.contains(&tool_name.to_string()) {
+            return false;
+        }
+
+        self.capabilities
+            .iter()
+            .any(|capability| capability.matches_tool_name(tool_name))
+    }
+
+    /// Whether this context may invoke some tool named `<family>.<tool>` by
+    /// name (AEGIS ADR-140 D2's check of a profile's `<family>.*` pattern):
+    /// a capability pattern of `*`, a `<prefix>.*` pattern overlapping the
+    /// family, or an exact name in the family that the deny list does not
+    /// name. Read-only; the dispatch's own check is [`Self::evaluate`].
+    pub fn admits_some_tool_of(&self, family: &str) -> bool {
+        let family_prefix = format!("{family}.");
+        self.capabilities.iter().any(|capability| {
+            let pattern = capability.tool_pattern.as_str();
+            if pattern == "*" {
+                return true;
+            }
+            match pattern.strip_suffix(".*") {
+                // The capability matches every name starting with `stem`.
+                Some(stem) => family_prefix.starts_with(stem) || stem.starts_with(&family_prefix),
+                None => {
+                    pattern.len() > family_prefix.len()
+                        && pattern.starts_with(&family_prefix)
+                        && !self.deny_list.iter().any(|denied| denied == pattern)
+                }
+            }
+        })
+    }
+
+    /// Evaluate whether a tool call is permitted by this `SecurityContext`.
+    ///
+    /// Applies the three-step policy algorithm:
+    /// 1. Deny list check (explicit denies win over any capability)
+    /// 2. Linear capability scan (first accepting capability returns `Ok(())`)
+    /// 3. Default-deny (no capability matched → `ToolNotAllowed`)
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`PolicyViolation`] describing *why* the call was denied:
+    /// - `ToolExplicitlyDenied` — `tool_name` is in `deny_list`
+    /// - `ToolNotAllowed` — no capability matches `tool_name`
+    /// - `PathOutsideBoundary` / `DomainNotAllowed` — capability constraint violation
+    ///
+    /// # Security
+    ///
+    /// This method is called by [`crate::domain::seal_session::SealSession::evaluate_call`]
+    /// on **every** MCP tool invocation. It must be O(n) in capabilities and
+    /// must **not** panic or silently permit on unexpected input.
+    pub fn evaluate(&self, tool_name: &str, args: &Value) -> Result<(), PolicyViolation> {
+        // 1. Check deny list first (explicit denies take precedence)
+        if self.deny_list.contains(&tool_name.to_string()) {
+            return Err(PolicyViolation::ToolExplicitlyDenied {
+                tool_name: tool_name.to_string(),
+            });
+        }
+
+        // 2. Check if any capability allows this call
+        for capability in &self.capabilities {
+            match capability.allows(tool_name, args) {
+                Ok(()) => return Ok(()),
+                Err(_) => continue, // Try next capability
+            }
+        }
+
+        // 3. No capability matched — deny by default
+        Err(PolicyViolation::ToolNotAllowed {
+            tool_name: tool_name.to_string(),
+            allowed_tools: self
+                .capabilities
+                .iter()
+                .map(|c| c.tool_pattern.clone())
+                .collect(),
+        })
+    }
+
+    /// Validate that the given principal is allowed to use this SecurityContext (ADR-056).
+    ///
+    /// SecurityContext names must follow tenant-namespaced conventions:
+    /// - `zaru-*` — only for consumer realm principals (any per-user tenant in the consumer realm, ADR-097)
+    /// - `tenant-{slug}-*` — only for the matching enterprise tenant
+    /// - `aegis-system-*` — only for system realm principals
+    /// - Legacy bare names (no recognised prefix) are rejected outright.
+    ///
+    /// The `realm` parameter classifies the authenticated principal's OIDC realm
+    /// and is the authoritative signal for the `zaru-*` and `aegis-system-*`
+    /// prefixes. The `tenant_id` is still used for the `tenant-{slug}-*` prefix
+    /// because the slug is encoded in the context name itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error string describing the ownership violation.
+    pub fn validate_tenant_ownership(
+        &self,
+        tenant_id: &TenantId,
+        realm: &RealmKind,
+    ) -> Result<(), String> {
+        validate_context_ownership(&self.name, tenant_id, realm)
+    }
+}
+
+/// Validate that a SecurityContext name is owned by the requesting principal (ADR-056).
+///
+/// This is a free function so it can be called before the `SecurityContext` is
+/// loaded from the repository (e.g. to fail fast on obviously-wrong names).
+///
+/// # Rules
+///
+/// 1. `zaru-*` → requires `realm == RealmKind::Consumer`. Per ADR-056 these
+///    tier contexts are global and orthogonal to the per-user tenant slug
+///    introduced by ADR-097, so the predicate is realm membership rather than
+///    a literal tenant slug match.
+/// 2. `tenant-{slug}-*` → requires context name starts with `tenant-{tenant_id}-`.
+///    The slug is encoded in the name; matching against `tenant_id` is the
+///    correct check regardless of realm classification.
+/// 3. `aegis-system-*` → requires `realm == RealmKind::System`.
+/// 4. Any other prefix → rejected as a legacy bare name.
+pub fn validate_context_ownership(
+    context_name: &str,
+    tenant_id: &TenantId,
+    realm: &RealmKind,
+) -> Result<(), String> {
+    if context_name.starts_with("zaru-") {
+        if !matches!(realm, RealmKind::Consumer) {
+            return Err(format!(
+                "SecurityContext '{}' uses the 'zaru-' prefix which is reserved for consumer \
+                 realm principals, but the requesting principal is in realm '{:?}' (tenant '{}')",
+                context_name,
+                realm,
+                tenant_id.as_str()
+            ));
+        }
+        return Ok(());
+    }
+
+    if context_name.starts_with("tenant-") {
+        let expected_prefix = format!("tenant-{}-", tenant_id.as_str());
+        if !context_name.starts_with(&expected_prefix) {
+            return Err(format!(
+                "SecurityContext '{}' uses the 'tenant-' prefix but does not match the \
+                 requesting tenant '{}'; expected prefix '{}'",
+                context_name,
+                tenant_id.as_str(),
+                expected_prefix,
+            ));
+        }
+        return Ok(());
+    }
+
+    if context_name.starts_with("aegis-system-") {
+        if !matches!(realm, RealmKind::System) {
+            return Err(format!(
+                "SecurityContext '{}' uses the 'aegis-system-' prefix which is reserved for \
+                 system realm principals, but the requesting principal is in realm '{:?}' (tenant '{}')",
+                context_name,
+                realm,
+                tenant_id.as_str()
+            ));
+        }
+        return Ok(());
+    }
+
+    Err(format!(
+        "SecurityContext '{}' does not follow the required tenant-namespaced naming convention. \
+         Context names must start with 'zaru-', 'tenant-{{slug}}-', or 'aegis-system-'",
+        context_name
+    ))
+}
+
+/// Validate that the principal may attest a session bound to `context_name`:
+/// it owns the name ([`validate_context_ownership`]) and, for a `zaru-*`
+/// name, the name is its own tier's.
+///
+/// A consumer's context is its tier's and no other: the records map each
+/// consumer identity to exactly one context (AEGIS ADR-073 §13c,
+/// `zaru_tier.security_context_name()`; ADR-041's ZaruAuthMiddleware,
+/// `tier.to_security_context_name()`; ADR-071, step 4), and none lets it
+/// choose another, higher or lower. `zaru_tier` is the tier of the verified
+/// identity, never a value the caller wrote; a consumer with no verified
+/// tier is entitled to no `zaru-*` context. The `tenant-{slug}-*` and
+/// `aegis-system-*` rules are [`validate_context_ownership`]'s, unchanged.
+///
+/// # Errors
+///
+/// Returns a human-readable reason for the operator's log. It names the
+/// requested context and the entitled one, so it is never shown to the
+/// caller.
+pub fn validate_context_entitlement(
+    context_name: &str,
+    tenant_id: &TenantId,
+    realm: &RealmKind,
+    zaru_tier: Option<&ZaruTier>,
+) -> Result<(), String> {
+    validate_context_ownership(context_name, tenant_id, realm)?;
+    if context_name.starts_with("zaru-") {
+        let entitled = zaru_tier.map(ZaruTier::to_security_context_name);
+        if entitled != Some(context_name) {
+            return Err(format!(
+                "SecurityContext '{}' is not the requesting consumer's own tier context \
+                 (entitled: {}; tenant '{}')",
+                context_name,
+                entitled.unwrap_or("none: no verified tier"),
+                tenant_id.as_str()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_consumer_is_entitled_to_its_own_tier_context_only() {
+        let tenant = TenantId::for_consumer_user("user-1").unwrap();
+        let tiers = [
+            ZaruTier::Free,
+            ZaruTier::Pro,
+            ZaruTier::Business,
+            ZaruTier::Enterprise,
+        ];
+        for own in &tiers {
+            for asked in &tiers {
+                let result = validate_context_entitlement(
+                    asked.to_security_context_name(),
+                    &tenant,
+                    &RealmKind::Consumer,
+                    Some(own),
+                );
+                assert_eq!(result.is_ok(), own == asked, "{own:?} asking {asked:?}");
+            }
+        }
+        assert!(
+            validate_context_entitlement("zaru-free", &tenant, &RealmKind::Consumer, None).is_err(),
+            "no verified tier, no zaru context"
+        );
+        assert!(validate_context_entitlement(
+            "zaru-nonexistent",
+            &tenant,
+            &RealmKind::Consumer,
+            Some(&ZaruTier::Enterprise)
+        )
+        .is_err());
+        assert!(validate_context_entitlement(
+            "aegis-system-operator",
+            &tenant,
+            &RealmKind::Consumer,
+            Some(&ZaruTier::Enterprise)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn the_system_and_tenant_rules_are_ownerships() {
+        let system = TenantId::system();
+        assert!(validate_context_entitlement(
+            "aegis-system-operator",
+            &system,
+            &RealmKind::System,
+            None
+        )
+        .is_ok());
+        let tenant = TenantId::from_realm_slug("acme-corp").unwrap();
+        let realm = RealmKind::Tenant {
+            slug: "acme-corp".to_string(),
+        };
+        assert!(
+            validate_context_entitlement("tenant-acme-corp-research", &tenant, &realm, None)
+                .is_ok()
+        );
+    }
+
+    fn test_metadata() -> SecurityContextMetadata {
+        SecurityContextMetadata {
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            version: 1,
+        }
+    }
+
+    #[test]
+    fn test_security_context_evaluate_allowlist() {
+        let ctx = SecurityContext {
+            name: "test-ctx".to_string(),
+            description: "Testing context".to_string(),
+            capabilities: vec![Capability {
+                tool_pattern: "fs.read".to_string(),
+                path_allowlist: Some(vec!["/workspace".into()]),
+                command_allowlist: None,
+                subcommand_allowlist: None,
+                domain_allowlist: None,
+                max_response_size: None,
+                rate_limit: None,
+                max_concurrent: None,
+            }],
+            deny_list: vec![],
+            metadata: test_metadata(),
+        };
+
+        // Allowed
+        assert!(ctx
+            .evaluate("fs.read", &json!({"path": "/workspace/test.txt"}))
+            .is_ok());
+
+        // Denied by capability limits (path)
+        assert!(ctx
+            .evaluate("fs.read", &json!({"path": "/etc/passwd"}))
+            .is_err());
+
+        // Denied implicitly (not in capabilities)
+        assert!(ctx
+            .evaluate("fs.write", &json!({"path": "/workspace/test.txt"}))
+            .is_err());
+    }
+
+    #[test]
+    fn test_security_context_evaluate_denylist_override() {
+        let ctx = SecurityContext {
+            name: "test-ctx".to_string(),
+            description: "Testing context".to_string(),
+            capabilities: vec![Capability {
+                tool_pattern: "fs.*".to_string(),
+                path_allowlist: Some(vec!["/workspace".into()]),
+                command_allowlist: None,
+                subcommand_allowlist: None,
+                domain_allowlist: None,
+                max_response_size: None,
+                rate_limit: None,
+                max_concurrent: None,
+            }],
+            // Although fs.* is allowed, fs.delete is explicitly denied
+            deny_list: vec!["fs.delete".to_string()],
+            metadata: test_metadata(),
+        };
+
+        // Allowed due to wildcard
+        assert!(ctx
+            .evaluate("fs.read", &json!({"path": "/workspace/test.txt"}))
+            .is_ok());
+
+        // Denied due to explicit deny list
+        assert!(matches!(
+            ctx.evaluate("fs.delete", &json!({"path": "/workspace/test.txt"})),
+            Err(PolicyViolation::ToolExplicitlyDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn test_validate_context_ownership_zaru_consumer() {
+        let tenant = TenantId::consumer();
+        assert!(validate_context_ownership("zaru-free", &tenant, &RealmKind::Consumer).is_ok());
+        assert!(validate_context_ownership("zaru-pro", &tenant, &RealmKind::Consumer).is_ok());
+    }
+
+    #[test]
+    fn test_validate_context_ownership_zaru_per_user_consumer_tenant() {
+        // Regression: ADR-097 per-user tenant slugs (`u-{sub}`) must be accepted
+        // for `zaru-*` SecurityContexts as long as the principal authenticated
+        // against the consumer realm. Tier contexts are realm-scoped, not
+        // tenant-slug-scoped (ADR-056).
+        let per_user_tenant = TenantId::new("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+        assert!(
+            validate_context_ownership("zaru-pro", &per_user_tenant, &RealmKind::Consumer).is_ok()
+        );
+        assert!(
+            validate_context_ownership("zaru-free", &per_user_tenant, &RealmKind::Consumer).is_ok()
+        );
+    }
+
+    #[test]
+    fn test_validate_context_ownership_zaru_rejected_for_non_consumer_realm() {
+        // Same per-user tenant slug shape, but principal authenticated against
+        // a non-consumer realm — must still be rejected.
+        let per_user_tenant = TenantId::new("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+        let realm = RealmKind::Tenant {
+            slug: "acme-corp".to_string(),
+        };
+        assert!(validate_context_ownership("zaru-pro", &per_user_tenant, &realm).is_err());
+
+        let tenant = TenantId::system();
+        assert!(validate_context_ownership("zaru-free", &tenant, &RealmKind::System).is_err());
+        let enterprise = TenantId::from_realm_slug("acme").unwrap();
+        let tenant_realm = RealmKind::Tenant {
+            slug: "acme".to_string(),
+        };
+        assert!(validate_context_ownership("zaru-pro", &enterprise, &tenant_realm).is_err());
+    }
+
+    #[test]
+    fn test_validate_context_ownership_tenant_prefix_matching() {
+        let tenant = TenantId::from_realm_slug("acme-corp").unwrap();
+        let realm = RealmKind::Tenant {
+            slug: "acme-corp".to_string(),
+        };
+        assert!(validate_context_ownership("tenant-acme-corp-research", &tenant, &realm).is_ok());
+        assert!(validate_context_ownership("tenant-acme-corp-deploy", &tenant, &realm).is_ok());
+        // Wrong tenant
+        let other = TenantId::from_realm_slug("other-corp").unwrap();
+        let other_realm = RealmKind::Tenant {
+            slug: "other-corp".to_string(),
+        };
+        assert!(
+            validate_context_ownership("tenant-acme-corp-research", &other, &other_realm).is_err()
+        );
+    }
+
+    #[test]
+    fn test_validate_context_ownership_aegis_system() {
+        let system = TenantId::system();
+        assert!(
+            validate_context_ownership("aegis-system-internal", &system, &RealmKind::System)
+                .is_ok()
+        );
+        let consumer = TenantId::consumer();
+        assert!(validate_context_ownership(
+            "aegis-system-internal",
+            &consumer,
+            &RealmKind::Consumer
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_validate_context_ownership_rejects_legacy_bare_names() {
+        let consumer = TenantId::consumer();
+        assert!(
+            validate_context_ownership("research-safe", &consumer, &RealmKind::Consumer).is_err()
+        );
+        assert!(
+            validate_context_ownership("coder-unrestricted", &consumer, &RealmKind::Consumer)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_security_context_permits_tool_name_uses_patterns_and_denylist() {
+        let ctx = SecurityContext {
+            name: "test-ctx".to_string(),
+            description: "Testing context".to_string(),
+            capabilities: vec![Capability {
+                tool_pattern: "fs.*".to_string(),
+                path_allowlist: Some(vec!["/workspace".into()]),
+                command_allowlist: None,
+                subcommand_allowlist: None,
+                domain_allowlist: None,
+                max_response_size: None,
+                rate_limit: None,
+                max_concurrent: None,
+            }],
+            deny_list: vec!["fs.delete".to_string()],
+            metadata: test_metadata(),
+        };
+
+        assert!(ctx.permits_tool_name("fs.read"));
+        assert!(!ctx.permits_tool_name("fs.delete"));
+        assert!(!ctx.permits_tool_name("cmd.run"));
+    }
+
+    /// A family is admitted by a wildcard over it, or by an exact name in
+    /// it that is not denied; a family no capability reaches is not.
+    #[test]
+    fn admits_some_tool_of_a_family_by_pattern_or_undenied_name() {
+        let capability = |pattern: &str| Capability {
+            tool_pattern: pattern.to_string(),
+            path_allowlist: None,
+            command_allowlist: None,
+            subcommand_allowlist: None,
+            domain_allowlist: None,
+            max_response_size: None,
+            rate_limit: None,
+            max_concurrent: None,
+        };
+        let ctx = SecurityContext {
+            name: "zaru-test".to_string(),
+            description: "Testing context".to_string(),
+            capabilities: vec![
+                capability("github.*"),
+                capability("mail.reply"),
+                capability("calendar.list"),
+            ],
+            deny_list: vec!["calendar.list".to_string()],
+            metadata: test_metadata(),
+        };
+        let wrong: Vec<(&str, bool)> = [
+            ("github", true),
+            ("mail", true),
+            ("calendar", false),
+            ("nuclear-notes", false),
+        ]
+        .into_iter()
+        .filter(|(family, admitted)| ctx.admits_some_tool_of(family) != *admitted)
+        .collect();
+        assert!(wrong.is_empty(), "families answered wrongly: {wrong:?}");
+    }
+}

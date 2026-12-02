@@ -1,0 +1,100 @@
+
+# Aegis Orchestrator Guardian Ignore File
+# Project-specific exclusions for rust-guardian
+
+# === Build and Dependencies ===
+target/
+**/*.rs.bk
+Cargo.lock
+
+# === Environment and Config ===
+.env
+.env.local
+.env.*
+*.env
+aegis-config.yaml
+
+# === Logs and Temporary ===
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.temp
+workspaces/
+build_check.log
+build_error.log
+build_error_core.log
+check_error*.log
+error.log
+full_error.log
+guardian_report.txt
+rust_guardian.txt
+guardian.yaml
+.guardianignore
+**/rust_guardian.txt
+**/guardian_report.txt
+**/guardian.yaml
+**/.guardianignore
+
+# === IDE and Tools ===
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# === Documentation and Assets ===
+assets/
+docs/_build/
+site/
+*.png
+*.jpg
+*.jpeg
+*.svg
+*.pdf
+*.zip
+*.exe
+*.md
+
+# === Database ===
+*.db
+*.sqlite
+*.sqlite3
+
+# === Generated Files ===
+*.generated.*
+*.pb.rs
+*.g.rs
+
+# Vendor protobuf files
+proto/
+*.proto
+
+# === Project Specific ===
+# Exclude demo agents as they might simulate simplified behavior
+demo-agents/
+# Exclude scripts from strict enforcement
+scripts/
+# Exclude node_modules if present (e.g. in docs or frontend)
+**/node_modules/
+# Non-Rust template/infra files that trigger placeholder/path keywords by design
+cli/templates/
+cli/migrations/
+docker/
+.github/workflows/
+**/cli/templates/
+**/cli/migrations/
+**/docker/
+**/.github/workflows/
+
+# === Cache Files ===
+.guardian_cache.json
+.fastembed_cache/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+htmlcov/
+.coverage

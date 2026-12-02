@@ -1,0 +1,267 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+
+mod agents;
+#[cfg(test)]
+mod approval_gate_tests;
+mod approvals;
+mod attachment_args;
+mod attachments;
+mod audit;
+mod context_args;
+mod discovery;
+mod documents;
+mod execute;
+mod facade;
+mod gateway;
+#[cfg(test)]
+mod goal_tests;
+mod goals;
+mod host_states;
+#[cfg(test)]
+mod mail_tools_tests;
+#[cfg(test)]
+mod operator_escalation_tests;
+mod repository_args;
+mod runtime;
+mod schedules;
+mod storage;
+mod summary;
+mod system;
+mod tasks;
+#[cfg(test)]
+mod tests;
+mod trees;
+mod workflows;
+
+pub use facade::{GeneratedImageFile, ImageGenerateAnswer, ImageGenerateError, ImageGenerateStep};
+pub use schedules::{schedule_run_view, schedule_view};
+
+use anyhow::Result;
+use chrono::Utc;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::application::agent::AgentLifecycleService;
+use crate::application::execution::ExecutionService;
+use crate::application::nfs_gateway::NfsVolumeRegistry;
+use crate::application::ports::{
+    AgentActivityPort, ExternalWebToolPort, WorkflowExecutionControlPort,
+};
+use crate::application::register_workflow::RegisterWorkflowUseCase;
+use crate::application::schema_registry::SchemaRegistry;
+use crate::application::start_workflow_execution::StartWorkflowExecutionUseCase;
+use crate::application::tool_catalog::StandardToolCatalog;
+use crate::application::validation_service::ValidationService;
+use crate::domain::agent::AgentId;
+use crate::domain::dispatch::DispatchAction;
+use crate::domain::events::{MCPToolEvent, ViolationType};
+use crate::domain::execution::{ExecutionInput, TrajectoryStep};
+use crate::domain::fsal::AegisFSAL;
+use crate::domain::mcp::{MCPError, PolicyViolation, ToolInputContract, ToolInvocationId};
+use crate::domain::runtime_registry::StandardRuntimeRegistry;
+use crate::domain::seal_session::{EnvelopeVerifier, SealSessionError};
+use crate::domain::seal_session_repository::SealSessionRepository;
+use crate::domain::security_context::repository::SecurityContextRepository;
+use crate::domain::tenant::TenantId;
+use crate::domain::validation::extract_json_from_text;
+use crate::domain::workflow::{
+    ConfidenceWeighting, ConsensusConfig, ConsensusStrategy, TransitionCondition, Workflow,
+    WorkflowValidator,
+};
+use crate::domain::{repository, validation::ValidationRequest};
+use crate::infrastructure::agent_manifest_parser::AgentManifestParser;
+use crate::infrastructure::event_bus::EventBus;
+use crate::infrastructure::seal::middleware::SealMiddleware;
+use crate::infrastructure::seal_gateway_proto::gateway_invocation_service_client::GatewayInvocationServiceClient;
+use crate::infrastructure::seal_gateway_proto::{
+    FsalMount, InvokeCliRequest, InvokeWorkflowRequest, ListToolsRequest,
+};
+use crate::infrastructure::tool_router::ToolRouter;
+use crate::infrastructure::workflow_parser::WorkflowParser;
+
+const JUDGE_POLL_INTERVAL_MS: u64 = 500;
+const COMPACT_JSON_INLINE_LIMIT: usize = 256;
+const COMPACT_STRING_PREVIEW_LIMIT: usize = 96;
+const COMPACT_ERROR_PREVIEW_LIMIT: usize = 3;
+/// The `validation_context` the inner-loop tool judge receives (ADR-049).
+const INNER_LOOP_VALIDATION_CONTEXT: &str = "semantic_judge_pre_execution_inner_loop";
+/// A string argument of a file tool reaches the tool judge verbatim up to
+/// this many characters, and above it as its size, head and tail.
+const JUDGE_FILE_ARGUMENT_INLINE_CHARS: usize = 800;
+const JUDGE_FILE_ARGUMENT_HEAD_CHARS: usize = 600;
+const JUDGE_FILE_ARGUMENT_TAIL_CHARS: usize = 200;
+/// A `cmd.run` command reaches the tool judge verbatim up to this many bytes,
+/// and above it as its size, head and tail, so no command hides its verb.
+const JUDGE_COMMAND_INLINE_BYTES: usize = 4096;
+const JUDGE_COMMAND_HEAD_CHARS: usize = 2048;
+const JUDGE_COMMAND_TAIL_CHARS: usize = 1024;
+
+#[derive(Debug)]
+pub enum ToolInvocationResult {
+    Direct(Value),
+    DispatchRequired(DispatchAction),
+}
+
+pub struct ToolInvocationService {
+    seal_session_repo: Arc<dyn SealSessionRepository>,
+    security_context_repo: Arc<dyn SecurityContextRepository>,
+    seal_middleware: Arc<SealMiddleware>,
+    tool_router: Arc<ToolRouter>,
+    /// AegisFSAL security boundary for all storage operations (ADR-033 Path 1, ADR-047)
+    /// Delegates to the appropriate StorageProvider (SeaweedFS, OpenDAL, SEAL, LocalHost)
+    fsal: Arc<AegisFSAL>,
+    /// Volume registry for resolving execution_id -> volume context
+    volume_registry: NfsVolumeRegistry,
+    /// Agent lifecycle service for semantic validation
+    agent_lifecycle: Arc<dyn AgentLifecycleService>,
+    /// Execution service for spawning inner-loop judges
+    execution_service: Arc<dyn ExecutionService>,
+    /// Adapter for external web tools (Path 2).
+    web_tool_port: Arc<dyn ExternalWebToolPort>,
+    /// Event bus for MCP invocation and policy audit events.
+    event_bus: Arc<EventBus>,
+    /// Optional workflow registration use case for built-in aegis workflow authoring tools.
+    register_workflow_use_case: Option<Arc<dyn RegisterWorkflowUseCase>>,
+    /// Optional validation service for semantic stage in workflow authoring tools.
+    validation_service: Option<Arc<ValidationService>>,
+    /// Optional workflow repository for managing workflows.
+    workflow_repository: Option<Arc<dyn repository::WorkflowRepository>>,
+    /// Optional workflow execution repository for `aegis.workflow.logs` and `aegis.task.logs`.
+    workflow_execution_repo: Option<Arc<dyn repository::WorkflowExecutionRepository>>,
+    /// Optional workflow execution use case.
+    start_workflow_execution_use_case: Option<Arc<dyn StartWorkflowExecutionUseCase>>,
+    /// Optional root directory for persisting generated manifests on disk.
+    generated_manifests_root: Option<PathBuf>,
+    /// Optional path to node-config.yaml for system.config tool.
+    node_config_path: Option<PathBuf>,
+    /// Optional ADR-053 SEAL gateway URL from node config.
+    seal_gateway_url: Option<String>,
+    /// Operator credentials for the SEAL gateway's gRPC services (ADR-088
+    /// §6.6). `None` only when none are configured.
+    seal_gateway_operator_token:
+        Option<Arc<crate::infrastructure::seal::operator_token::OperatorTokenSource>>,
+    /// The CA an `https` SEAL gateway's certificate is verified against
+    /// (`seal_gateway.ca_cert_path`, AEGIS ADR-132 H8); `None`: the system's
+    /// root certificates.
+    seal_gateway_ca: Option<tonic::transport::Certificate>,
+    /// Resolves and grant-checks the acting user's credential for a remote
+    /// tool server's call (AEGIS ADR-132 H1). `None`: no remote tool can be
+    /// called.
+    tool_credentials: Option<Arc<dyn crate::application::credential_service::ToolCredentialSource>>,
+    /// The remote MCP servers registered with the SEAL gateway, by name: a
+    /// tool named `<server>.<tool>` of one of them is called with
+    /// `InvokeTool` and the acting user's credential (AEGIS ADR-132 H4).
+    remote_tool_servers: Vec<String>,
+    /// The remote servers' former names, each with the name of the server
+    /// it now names (Carbon Forge ADR-0198, Update of 2026-10-21, R3 step
+    /// 1): a tool, a contexts key, a manifest or a pattern naming one is
+    /// read as naming that server. Empty: every name reads as written.
+    remote_tool_former_names: crate::domain::node_config::FormerNames,
+    /// The mail tools (AEGIS ADR-125 D4): the acting person's mailbox and
+    /// the connector their sessions open over. `None`: every mail tool is
+    /// answered as not configured.
+    mail_tools: Option<Arc<crate::application::tools::builtin_mail::MailTools>>,
+    /// The calendar tools (AEGIS ADR-138 K6's read half): the acting
+    /// person's calendar account and the transport their requests go over.
+    /// `None`: every calendar tool is answered as not configured.
+    calendar_tools: Option<Arc<crate::application::tools::builtin_calendar::CalendarTools>>,
+    /// Schema registry for builtin schema.get / schema.validate tools.
+    schema_registry: Arc<SchemaRegistry>,
+    /// Optional port for workflow execution control (cancel, signal, remove).
+    workflow_execution_control: Option<Arc<dyn WorkflowExecutionControlPort>>,
+    /// Optional port for agent-level activity logs.
+    agent_activity: Option<Arc<dyn AgentActivityPort>>,
+    /// Optional tool catalog for aegis.tools.list / aegis.tools.search discovery.
+    tool_catalog: Option<Arc<StandardToolCatalog>>,
+    /// Optional discovery service for semantic search over agents and workflows (ADR-075).
+    discovery_service: Option<Arc<dyn crate::application::discovery_service::DiscoveryService>>,
+    /// Optional StandardRuntime registry for aegis.runtime.list tool.
+    runtime_registry: Option<Arc<StandardRuntimeRegistry>>,
+    /// Runs an agent's program on its sample input before it is created or
+    /// updated (AEGIS ADR-005 O7c). `None`: a manifest carrying a program is
+    /// refused, never deployed unchecked.
+    program_runner: Option<Arc<dyn crate::domain::runtime::ContainerStepRunner>>,
+    /// File operations service for post-mortem execution file reads (aegis.execution.file)
+    /// and user-volume file operations (aegis.file.*).
+    file_operations_service:
+        Option<Arc<crate::application::file_operations_service::FileOperationsService>>,
+    /// User volume lifecycle service for aegis.volume.* tools.
+    user_volume_service: Option<Arc<crate::application::user_volume_service::UserVolumeService>>,
+    /// Git repository binding service for aegis.git.* tools.
+    git_repo_service: Option<Arc<crate::application::git_repo_service::GitRepoService>>,
+    /// Script service for aegis.script.* tools.
+    script_service: Option<Arc<crate::application::script_service::ScriptService>>,
+    /// ADR-117: edge dispatcher consumed by the four-step pre-routing hook.
+    /// `None` on deployments without edge enrollment.
+    edge_dispatcher: Option<Arc<crate::application::edge::dispatch_to_edge::DispatchToEdgeService>>,
+    /// ADR-117: edge fleet resolver. Used by the pre-routing hook to map
+    /// `target.edge_selector` to a concrete node set.
+    edge_resolver: Option<Arc<crate::application::edge::fleet::EdgeFleetResolver>>,
+    /// ADR-117: edge fleet dispatcher and registry — consumed by the
+    /// `aegis.edge.fleet.*` system tools.
+    edge_fleet_dispatcher:
+        Option<Arc<crate::application::edge::fleet::dispatcher::FleetDispatcher>>,
+    /// ADR-117: cancel handle for fleet operations.
+    edge_fleet_cancel: Option<Arc<crate::application::edge::fleet::CancelFleetService>>,
+    /// ADR-126: the approval gate; `None` leaves every tool ungated.
+    tool_approval_service:
+        Option<Arc<crate::application::tool_approval_service::ToolApprovalService>>,
+    /// A run's or a conversation call's profile, read at each call of a
+    /// governed tool (AEGIS ADR-140 D6, D7); unset, a call carrying a profile
+    /// is refused.
+    run_profiles: Option<Arc<dyn crate::application::profile_service::RunProfiles>>,
+    /// AEGIS ADR-129: the operator escalation, re-checked at every call on a
+    /// session attested under one (D19) and audited (D18). A session bound
+    /// to an escalation is refused when this is `None`.
+    operator_escalations:
+        Option<Arc<crate::application::operator_escalation_service::OperatorEscalationService>>,
+    /// AEGIS ADR-129 D17: the execution store, for the all-tenant list an
+    /// escalated `aegis.task.list` reads.
+    execution_repository: Option<Arc<dyn repository::ExecutionRepository>>,
+    /// AEGIS ADR-131: goals, their evaluation by `goal-judge`, and the
+    /// `goal_id` of the four starting tools. `None` refuses every goal.
+    goal_service: Option<Arc<crate::application::goal_service::GoalService>>,
+    /// AEGIS ADR-139 N11: the person's schedules, for the `aegis.schedule.*`
+    /// tools. `None` answers every schedule tool as unavailable.
+    schedule_service: Option<Arc<crate::application::schedule_service::ScheduleService>>,
+    /// AEGIS ADR-157 D2: host state, for the `aegis.host_state.*` tools.
+    /// `None` answers every host state tool as unavailable.
+    host_state_service: Option<Arc<crate::application::host_state_service::HostStateService>>,
+    /// ADR-157 D11: the provider states a workflow plans and applies.
+    provider_state_service:
+        Option<Arc<crate::application::provider_state_service::ProviderStateService>>,
+    /// AEGIS ADR-143 I2: the node's image generation models, for
+    /// `aegis.image.generate`. `None` answers it as a node with none.
+    image_generation: Option<Arc<dyn crate::domain::vision::ImageGenerationModels>>,
+    /// Security-context names whose `own_servers` flag is set (AEGIS ADR-137 R9).
+    own_server_contexts: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Tool families the gateway lists with no bound server. They are the
+    /// node's tools, not a person's own server.
+    node_wide_families: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl ToolInvocationService {
+    /// The runner that checks an agent's program on its sample input before
+    /// `aegis.agent.create` or `aegis.agent.update` deploys it (AEGIS ADR-005
+    /// O7c).
+    pub fn with_program_runner(
+        mut self,
+        runner: Arc<dyn crate::domain::runtime::ContainerStepRunner>,
+    ) -> Self {
+        self.program_runner = Some(runner);
+        self
+    }
+
+    /// The schedule service the `aegis.schedule.*` tools use (AEGIS ADR-139
+    /// N11), the one the `/v1/schedules` routes use.
+    pub fn with_schedule_service(
+        mut self,
+        service: Arc<crate::application::schedule_service::ScheduleService>,
+    ) -> Self {
+        self.schedule_service = Some(service);
+        self
+    }
+}

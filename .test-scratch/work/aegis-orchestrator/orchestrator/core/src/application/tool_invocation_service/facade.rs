@@ -1,0 +1,4468 @@
+use super::*;
+use crate::domain::iam::TenantScope;
+use crate::domain::seal_session::{CallerAnswer, RefusalNeeds};
+
+/// The tools that start an execution from a call (AEGIS ADR-126, Update of
+/// 2026-10-07 (2), clause 3).
+const STARTING_TOOLS: [&str; 5] = [
+    "aegis.task.execute",
+    "aegis.agent.generate",
+    "aegis.execute.intent",
+    "aegis.workflow.generate",
+    "aegis.workflow.run",
+];
+
+/// A call's conversation as the gate and a starting tool each take it
+/// (ADR-126, Update of 2026-10-07 (2), clauses 2, 3, 3a, 3b and 3d).
+struct CallConversation {
+    /// What the gate stores for the call.
+    gated: Option<String>,
+    /// What a starting tool keeps in the run it starts.
+    started: Option<String>,
+}
+
+/// What a gated call of a session acting as its person answers beside
+/// `approval_pending` (Zaru ADR-0069 D5).
+pub(super) const APPROVAL_WAITS_IN_ZARU_WEB: &str =
+    "This waits for your answer in Zaru Web, under Approvals.";
+
+/// Why a run's or a conversation's profile refused a governed tool (AEGIS
+/// ADR-140 D7; Zaru ADR-0070 D1 (d)).
+enum ProfileRefusal {
+    /// The profile's list does not admit the tool.
+    NotAdmitted,
+    /// The profile is not the person's or was deleted.
+    Gone,
+    /// The profile could not be read; the sentence says why.
+    Other(String),
+}
+
+impl ProfileRefusal {
+    /// The refusal's sentence, a run's or a conversation's.
+    fn sentence(&self, in_run: bool) -> String {
+        match self {
+            Self::NotAdmitted if in_run => crate::domain::execution::PROFILE_NOT_ADMITTED,
+            Self::NotAdmitted => crate::domain::execution::PROFILE_NOT_ADMITTED_IN_CONVERSATION,
+            Self::Gone => crate::domain::execution::PROFILE_GONE,
+            Self::Other(sentence) => sentence,
+        }
+        .to_string()
+    }
+
+    /// What the call is refused with: a tool narrowed away by `profile` is
+    /// answered 403 `TOOL_NOT_IN_PROFILE` with the sentence alone and needs
+    /// that profile; a gone profile keeps its answer and needs the Profiles
+    /// page. The inner loop is shown the refusal as before.
+    fn into_error(self, profile: uuid::Uuid, in_run: bool) -> SealSessionError {
+        let sentence = self.sentence(in_run);
+        match self {
+            Self::NotAdmitted => SealSessionError::InvalidArguments(sentence.clone()).answered(
+                CallerAnswer::ToolNotInProfile(sentence)
+                    .needing(RefusalNeeds::profile(Some(profile))),
+            ),
+            Self::Gone => profile_gone(),
+            Self::Other(_) => SealSessionError::InvalidArguments(sentence),
+        }
+    }
+}
+
+/// An envelope whose tool is read by its server's own name (Carbon Forge
+/// ADR-0198, Update of 2026-10-21, R3 step 1): `<former>.<tool>` reads as
+/// `<server>.<tool>` to the session's policy, the gate and the routing;
+/// the token, the signature, the arguments and the nonce are the sent
+/// envelope's own. With no former names every tool reads as sent.
+pub(super) struct FormerNamesEnvelope<'e, E> {
+    inner: &'e E,
+    tool: Option<String>,
+}
+
+impl<'e, E: EnvelopeVerifier> FormerNamesEnvelope<'e, E> {
+    pub(super) fn new(
+        inner: &'e E,
+        former_names: &crate::domain::node_config::FormerNames,
+    ) -> Self {
+        let tool = inner
+            .extract_tool_name()
+            .map(|tool| former_names.tool(&tool).into_owned());
+        Self { inner, tool }
+    }
+}
+
+impl<E: EnvelopeVerifier> EnvelopeVerifier for FormerNamesEnvelope<'_, E> {
+    fn security_token(&self) -> &crate::domain::secrets::SensitiveString {
+        self.inner.security_token()
+    }
+
+    fn verify_signature(&self, public_key_bytes: &[u8]) -> Result<(), SealSessionError> {
+        self.inner.verify_signature(public_key_bytes)
+    }
+
+    fn extract_tool_name(&self) -> Option<String> {
+        self.tool.clone()
+    }
+
+    fn extract_arguments(&self) -> Option<Value> {
+        self.inner.extract_arguments()
+    }
+
+    fn replay_nonce(&self) -> String {
+        self.inner.replay_nonce()
+    }
+}
+
+/// The refusal of a profile that is not the person's or was deleted, at a
+/// call: its sentence and code as before, needing the Profiles page (Zaru
+/// ADR-0070 D1 (d)).
+fn profile_gone() -> SealSessionError {
+    let shown =
+        SealSessionError::InvalidArguments(crate::domain::execution::PROFILE_GONE.to_string());
+    let answer = CallerAnswer::InvalidArguments(shown.to_string());
+    shown.answered(answer.needing(RefusalNeeds::profile(None)))
+}
+
+#[allow(clippy::too_many_arguments)]
+impl ToolInvocationService {
+    /// Bind the `tenant_id` argument of an `aegis.*` tool call to the
+    /// authenticated caller's tenant per [`TenantScope`].
+    ///
+    /// Semantics (ADR-097, ADR-100):
+    /// 1. If `args.tenant_id` (or legacy `args.tenant`) is **absent**,
+    ///    inject `scope.authenticated_tenant` and return it.
+    /// 2. If present and equal to `scope.authenticated_tenant`, accept
+    ///    the value and return it.
+    /// 3. If present and **different**, reject with
+    ///    [`SealSessionError::TenantMismatch`] — **except** when the
+    ///    caller is a `ServiceAccount`, which may delegate per ADR-100, or an
+    ///    `aegis:admin` under an active operator escalation (AEGIS ADR-129
+    ///    D17, the tool-path equivalent of `X-Aegis-Tenant`).
+    ///
+    /// On acceptance, the canonical `tenant_id` is also written back into
+    /// `args` (overwriting any legacy `tenant` key normalization) so that
+    /// downstream handlers see a single, authoritative value.
+    pub(super) fn enforce_tenant_arg(
+        args: &mut Value,
+        scope: &TenantScope,
+    ) -> Result<TenantId, SealSessionError> {
+        let supplied = args
+            .get("tenant_id")
+            .and_then(|v| v.as_str())
+            .or_else(|| args.get("tenant").and_then(|v| v.as_str()))
+            .map(|s| s.to_string());
+
+        let resolved = match supplied {
+            None => scope.authenticated_tenant.clone(),
+            Some(raw) => {
+                let parsed = TenantId::from_string(&raw).map_err(|e| {
+                    SealSessionError::InvalidArguments(format!(
+                        "invalid tenant identifier '{raw}': {e}"
+                    ))
+                })?;
+                if parsed == scope.authenticated_tenant
+                    || scope.may_delegate()
+                    || scope.may_name_tenant_as_admin()
+                {
+                    parsed
+                } else {
+                    return Err(SealSessionError::TenantMismatch {
+                        authenticated: scope.authenticated_tenant.as_str().to_string(),
+                        requested: parsed.as_str().to_string(),
+                    });
+                }
+            }
+        };
+
+        if let Value::Object(map) = args {
+            map.insert(
+                "tenant_id".to_string(),
+                Value::String(resolved.as_str().to_string()),
+            );
+        }
+
+        Ok(resolved)
+    }
+
+    pub fn new(
+        seal_session_repo: Arc<dyn SealSessionRepository>,
+        security_context_repo: Arc<dyn SecurityContextRepository>,
+        seal_middleware: Arc<SealMiddleware>,
+        tool_router: Arc<ToolRouter>,
+        fsal: Arc<AegisFSAL>,
+        volume_registry: NfsVolumeRegistry,
+        agent_lifecycle: Arc<dyn AgentLifecycleService>,
+        execution_service: Arc<dyn ExecutionService>,
+        web_tool_port: Arc<dyn ExternalWebToolPort>,
+        event_bus: Arc<EventBus>,
+        seal_gateway_url: Option<String>,
+    ) -> Self {
+        Self {
+            seal_session_repo,
+            security_context_repo,
+            seal_middleware,
+            tool_router,
+            fsal,
+            volume_registry,
+            agent_lifecycle,
+            execution_service,
+            web_tool_port,
+            event_bus,
+            register_workflow_use_case: None,
+            validation_service: None,
+            workflow_repository: None,
+            workflow_execution_repo: None,
+            start_workflow_execution_use_case: None,
+            generated_manifests_root: None,
+            node_config_path: None,
+            seal_gateway_url,
+            seal_gateway_operator_token: None,
+            seal_gateway_ca: None,
+            tool_credentials: None,
+            remote_tool_servers: Vec::new(),
+            remote_tool_former_names: Default::default(),
+            mail_tools: None,
+            calendar_tools: None,
+            schema_registry: Arc::new(SchemaRegistry::build()),
+            workflow_execution_control: None,
+            agent_activity: None,
+            tool_catalog: None,
+            discovery_service: None,
+            runtime_registry: None,
+            program_runner: None,
+            file_operations_service: None,
+            user_volume_service: None,
+            git_repo_service: None,
+            script_service: None,
+            edge_dispatcher: None,
+            edge_resolver: None,
+            edge_fleet_dispatcher: None,
+            edge_fleet_cancel: None,
+            tool_approval_service: None,
+            run_profiles: None,
+            operator_escalations: None,
+            execution_repository: None,
+            goal_service: None,
+            schedule_service: None,
+            host_state_service: None,
+            provider_state_service: None,
+            image_generation: None,
+            own_server_contexts: std::sync::Mutex::new(std::collections::HashSet::new()),
+            node_wide_families: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    /// Security contexts that admit a person's, team's, or tenant's own MCP
+    /// servers (AEGIS ADR-137 R9, `own_servers: true`).
+    pub fn admit_own_servers(&self, name: &str) {
+        if let Ok(mut names) = self.own_server_contexts.lock() {
+            names.insert(name.to_string());
+        }
+    }
+
+    pub fn set_own_server_contexts(&self, names: impl IntoIterator<Item = impl Into<String>>) {
+        if let Ok(mut set) = self.own_server_contexts.lock() {
+            set.clear();
+            set.extend(names.into_iter().map(Into::into));
+        }
+    }
+
+    pub(super) fn admits_own_servers(&self, name: &str) -> bool {
+        self.own_server_contexts
+            .lock()
+            .is_ok_and(|names| names.contains(name))
+    }
+
+    fn add_own_server_pattern(
+        context: &mut crate::domain::security_context::SecurityContext,
+        tool: &str,
+        family: &str,
+    ) {
+        if context
+            .capabilities
+            .iter()
+            .any(|capability| capability.matches_tool_name(tool))
+        {
+            return;
+        }
+        context
+            .capabilities
+            .push(crate::domain::security_context::Capability {
+                tool_pattern: format!("{family}.*"),
+                path_allowlist: None,
+                command_allowlist: None,
+                subcommand_allowlist: None,
+                domain_allowlist: None,
+                max_response_size: None,
+                rate_limit: None,
+                max_concurrent: None,
+            });
+    }
+
+    async fn selected_own_handover(
+        &self,
+        tenant: &crate::domain::tenant::TenantId,
+        person: Option<&str>,
+        family: &str,
+        contexts: &crate::domain::execution::ExecutionContexts,
+        args: &Value,
+    ) -> Result<crate::domain::own_mcp::OwnMcpHandover, SealSessionError> {
+        use crate::domain::execution::{ContextChoice, ServerChoice};
+        let refusal = || {
+            super::gateway::binding_required(
+                crate::domain::own_mcp::binding_required_sentence(family),
+                None,
+            )
+        };
+        let (person, source) = person
+            .zip(self.tool_credentials.as_ref())
+            .ok_or_else(refusal)?;
+        let ServerChoice::Bindings(ids) = contexts.server(family) else {
+            return Err(refusal());
+        };
+        let choice = self
+            .pick_binding(tenant, person, family, &ids, args.get("_context"))
+            .await?;
+        let ContextChoice::Binding(id) = choice else {
+            return Err(refusal());
+        };
+        source
+            .own_mcp_handover(tenant, person, family, Some(id))
+            .await
+            .map_err(|e| {
+                SealSessionError::InternalError(format!(
+                    "resolving the server '{family}' failed: {e}"
+                ))
+            })?
+            .ok_or_else(refusal)
+    }
+
+    async fn own_run_manifest_admits(
+        &self,
+        tenant: &crate::domain::tenant::TenantId,
+        agent_id: AgentId,
+        family: &str,
+        tool: &str,
+    ) -> bool {
+        let Ok(agent) = self
+            .agent_lifecycle
+            .get_agent_visible(tenant, agent_id)
+            .await
+        else {
+            return false;
+        };
+        let manifest = self.remote_tool_former_names.manifest(agent.manifest);
+        manifest
+            .spec
+            .contexts
+            .iter()
+            .any(|context| context.service.trim() == family)
+            && (manifest.spec.tools.iter().any(|name| name == tool)
+                || crate::domain::agent::context_brings_whole_server(family, &manifest.spec.tools))
+    }
+
+    /// The handover for an own-server call this context admits, or `Ok(None)`
+    /// when the tool is not one. No binding is the R8 refusal.
+    async fn own_mcp_call(
+        &self,
+        tenant_id: &crate::domain::tenant::TenantId,
+        security_context: &crate::domain::security_context::SecurityContext,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
+        agent_id: AgentId,
+        execution_id: crate::domain::execution::ExecutionId,
+        call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<Option<crate::domain::own_mcp::OwnMcpHandover>, SealSessionError> {
+        let Some(family) = self.own_server_family(tool_name) else {
+            return Ok(None);
+        };
+        if !self.admits_own_servers(&security_context.name) {
+            return Err(SealSessionError::PolicyViolation(
+                crate::domain::security_context::PolicyViolation::ToolNotAllowed {
+                    tool_name: tool_name.to_string(),
+                    allowed_tools: security_context
+                        .capabilities
+                        .iter()
+                        .map(|c| c.tool_pattern.clone())
+                        .collect(),
+                },
+            ));
+        }
+        let chosen = args
+            .get("_own_mcp_binding")
+            .and_then(Value::as_str)
+            .and_then(|text| {
+                uuid::Uuid::parse_str(text)
+                    .ok()
+                    .map(crate::domain::credential::CredentialBindingId)
+            });
+        let acting = self
+            .gateway_acting(
+                agent_id,
+                execution_id,
+                tenant_id,
+                caller_identity,
+                call_contexts,
+            )
+            .await;
+        let handover = self
+            .selected_own_handover(
+                tenant_id,
+                acting.user_id.as_deref(),
+                family,
+                &acting.contexts,
+                args,
+            )
+            .await?;
+        if chosen != Some(handover.binding_id) {
+            return Err(super::gateway::binding_required(
+                crate::domain::own_mcp::binding_required_sentence(family),
+                None,
+            ));
+        }
+        let mut context = security_context.clone();
+        Self::add_own_server_pattern(&mut context, tool_name, family);
+        context
+            .evaluate(tool_name, args)
+            .map_err(SealSessionError::PolicyViolation)?;
+        Ok(Some(handover))
+    }
+
+    /// AEGIS ADR-143 I2: the node's image generation models, which
+    /// `aegis.image.generate` calls.
+    pub fn with_image_generation(
+        mut self,
+        models: Arc<dyn crate::domain::vision::ImageGenerationModels>,
+    ) -> Self {
+        self.image_generation = Some(models);
+        self
+    }
+
+    /// AEGIS ADR-129: re-check and audit the operator escalation of every
+    /// session attested under one.
+    pub fn with_operator_escalations(
+        mut self,
+        service: Arc<crate::application::operator_escalation_service::OperatorEscalationService>,
+    ) -> Self {
+        self.operator_escalations = Some(service);
+        self
+    }
+
+    /// AEGIS ADR-129 D17: the execution store the escalated all-tenant
+    /// `aegis.task.list` reads.
+    pub fn with_execution_repository(
+        mut self,
+        repository: Arc<dyn crate::domain::repository::ExecutionRepository>,
+    ) -> Self {
+        self.execution_repository = Some(repository);
+        self
+    }
+
+    /// AEGIS ADR-126: enable the approval gate. A call of a tool the router
+    /// marks `requires_approval` then waits for its user's answer.
+    pub fn with_tool_approvals(
+        mut self,
+        service: Arc<crate::application::tool_approval_service::ToolApprovalService>,
+    ) -> Self {
+        self.tool_approval_service = Some(service);
+        self
+    }
+
+    /// AEGIS ADR-140: read the profile a run or a conversation's call
+    /// carries, at its start's tools and at each call of a governed tool.
+    pub fn with_profiles(
+        mut self,
+        profiles: Arc<dyn crate::application::profile_service::RunProfiles>,
+    ) -> Self {
+        self.run_profiles = Some(profiles);
+        self
+    }
+
+    /// The approval gate's service, when enabled (the daemon's
+    /// `/v1/tool-approvals` routes answer through it).
+    pub fn tool_approvals(
+        &self,
+    ) -> Option<Arc<crate::application::tool_approval_service::ToolApprovalService>> {
+        self.tool_approval_service.clone()
+    }
+
+    /// Authenticate calls to the SEAL gateway's gRPC services with this
+    /// operator token source.
+    pub fn with_seal_gateway_operator_token(
+        mut self,
+        source: Arc<crate::infrastructure::seal::operator_token::OperatorTokenSource>,
+    ) -> Self {
+        self.seal_gateway_operator_token = Some(source);
+        self
+    }
+
+    /// Verify the SEAL gateway's TLS certificate against the CA in the PEM
+    /// file at `path` (`seal_gateway.ca_cert_path`, AEGIS ADR-132 H8).
+    /// Without it an `https` gateway is verified against the system's roots.
+    /// A file that cannot be read, or holds no certificate, is an error.
+    pub fn with_seal_gateway_ca_cert(mut self, path: &Path) -> anyhow::Result<Self> {
+        let pem = std::fs::read(path).map_err(|e| {
+            anyhow::anyhow!(
+                "seal_gateway.ca_cert_path '{}' cannot be read: {e}",
+                path.display()
+            )
+        })?;
+        if !String::from_utf8_lossy(&pem).contains("-----BEGIN CERTIFICATE-----") {
+            anyhow::bail!(
+                "seal_gateway.ca_cert_path '{}' holds no PEM certificate",
+                path.display()
+            );
+        }
+        self.seal_gateway_ca = Some(tonic::transport::Certificate::from_pem(pem));
+        Ok(self)
+    }
+
+    /// Resolve the acting user's credential for a remote tool server's call,
+    /// checking the binding's grant to the calling agent or its workflow
+    /// where the secret is read (AEGIS ADR-132 H1).
+    pub fn with_tool_credentials(
+        mut self,
+        source: Arc<dyn crate::application::credential_service::ToolCredentialSource>,
+    ) -> Self {
+        self.tool_credentials = Some(source);
+        self
+    }
+
+    /// The mail tools, resolving the acting person's mailbox through
+    /// `mailboxes`, opening their sessions with the production connector
+    /// (TLS and the address guard; AEGIS ADR-125 D4), and saving an
+    /// attachment through `files` (its Update of 2026-10-08 (5) clause 31).
+    pub fn with_mail_tools(
+        mut self,
+        mailboxes: Arc<dyn crate::application::credential_service::ToolMailboxSource>,
+        files: crate::application::tools::builtin_mail::MailFiles,
+    ) -> Self {
+        self.mail_tools = Some(Arc::new(
+            crate::application::tools::builtin_mail::MailTools::new(mailboxes).with_files(files),
+        ));
+        self
+    }
+
+    /// The mail tools over another connector (tests: a plaintext one to
+    /// loopback stand-ins).
+    pub fn with_mail_tools_over(
+        mut self,
+        mailboxes: Arc<dyn crate::application::credential_service::ToolMailboxSource>,
+        connector: Arc<dyn crate::infrastructure::mail::MailConnector>,
+    ) -> Self {
+        self.mail_tools = Some(Arc::new(
+            crate::application::tools::builtin_mail::MailTools::with_connector(
+                mailboxes, connector,
+            ),
+        ));
+        self
+    }
+
+    /// The mail tools over another connector with the file services an
+    /// attachment is read and saved through (tests: loopback stand-ins and a
+    /// file service on a scratch directory).
+    pub fn with_mail_tools_and_files_over(
+        mut self,
+        mailboxes: Arc<dyn crate::application::credential_service::ToolMailboxSource>,
+        connector: Arc<dyn crate::infrastructure::mail::MailConnector>,
+        files: crate::application::tools::builtin_mail::MailFiles,
+    ) -> Self {
+        self.mail_tools = Some(Arc::new(
+            crate::application::tools::builtin_mail::MailTools::with_connector(
+                mailboxes, connector,
+            )
+            .with_files(files),
+        ));
+        self
+    }
+
+    /// The calendar tools, resolving the acting person's calendar account
+    /// through `accounts` and sending their requests over `https` with no
+    /// redirect followed (AEGIS ADR-138 K1, K6).
+    pub fn with_calendar_tools(
+        self,
+        accounts: Arc<dyn crate::application::credential_service::ToolCalendarSource>,
+    ) -> Self {
+        self.with_calendar_tools_over(
+            accounts,
+            Arc::new(crate::infrastructure::calendar::ReqwestTransport::new()),
+        )
+    }
+
+    /// The calendar tools over another transport (tests: one that sends
+    /// every request to a loopback stand-in).
+    pub fn with_calendar_tools_over(
+        mut self,
+        accounts: Arc<dyn crate::application::credential_service::ToolCalendarSource>,
+        transport: Arc<dyn crate::infrastructure::calendar::CalDavTransport>,
+    ) -> Self {
+        self.calendar_tools = Some(Arc::new(
+            crate::application::tools::builtin_calendar::CalendarTools::with_transport(
+                accounts, transport,
+            ),
+        ));
+        self
+    }
+
+    /// The remote MCP servers registered with the SEAL gateway, by name (the
+    /// gateway's `spec.mcp_servers[].name`). A tool named `<server>.<tool>`
+    /// of one of them is called with `InvokeTool`, carrying the acting
+    /// user's credential for the binding whose provider is the server's
+    /// name (AEGIS ADR-132 H1, H4).
+    pub fn with_remote_tool_servers(mut self, names: Vec<String>) -> Self {
+        self.remote_tool_servers = names;
+        self
+    }
+
+    /// The remote servers' former names (Carbon Forge ADR-0198, Update of
+    /// 2026-10-21, R3 step 1): a call of `<former>.<tool>` is routed as
+    /// `<server>.<tool>`, a contexts key `<former>` chooses for the server,
+    /// and a manifest, a profile or a policy naming a former name is read
+    /// as naming the server; every listing and refusal names the server's
+    /// own name.
+    pub fn with_remote_tool_former_names(
+        mut self,
+        former_names: crate::domain::node_config::FormerNames,
+    ) -> Self {
+        self.remote_tool_former_names = former_names;
+        self
+    }
+
+    /// The SEAL gateway's part of the service as the node configures it
+    /// (AEGIS ADR-132 H1, H4, H8), the one way the daemon wires it:
+    /// `seal_gateway.ca_cert_path`'s CA, `seal_gateway.remote_servers`'
+    /// names, and `credentials`, the source each remote tool call resolves
+    /// the acting user's credential through. The gateway's address is the
+    /// one [`Self::new`] was given.
+    ///
+    /// With no `seal_gateway` (`None`) nothing changes: no CA, no remote
+    /// server, no credential source, so a tool no builtin serves is
+    /// answered as not found and nothing dials. A CA file that cannot be
+    /// read, a server name the gateway could not register, or remote
+    /// servers on a node with no credential store are refused with the
+    /// reason, so the daemon does not start with them.
+    pub fn with_seal_gateway_config(
+        self,
+        gateway: Option<&crate::domain::node_config::SealGatewayConfig>,
+        credentials: Option<Arc<dyn crate::application::credential_service::ToolCredentialSource>>,
+    ) -> anyhow::Result<Self> {
+        let Some(gateway) = gateway else {
+            return Ok(self);
+        };
+        let names = gateway.remote_server_names()?;
+        let mut service = match &gateway.ca_cert_path {
+            Some(ca) => self.with_seal_gateway_ca_cert(ca)?,
+            None => self,
+        };
+        if names.is_empty() {
+            return Ok(service);
+        }
+        let Some(credentials) = credentials else {
+            anyhow::bail!(
+                "seal_gateway.remote_servers names {names:?}, but this node has no credential \
+                 store (no database) to resolve a person's credential from"
+            );
+        };
+        if !service.gateway_channel_is_confidential() {
+            tracing::warn!(
+                remote_servers = ?names,
+                "seal_gateway.url is not an https address: every call of a remote server's tool \
+                 is refused CREDENTIAL_CHANNEL_NOT_CONFIDENTIAL and none of their tools is listed"
+            );
+        }
+        service = service
+            .with_remote_tool_servers(names)
+            .with_remote_tool_former_names(gateway.former_names())
+            .with_tool_credentials(credentials);
+        Ok(service)
+    }
+
+    /// ADR-117: enable the four-step edge dispatch pre-routing hook.
+    pub fn with_edge_router(
+        mut self,
+        dispatcher: Arc<crate::application::edge::dispatch_to_edge::DispatchToEdgeService>,
+        resolver: Arc<crate::application::edge::fleet::EdgeFleetResolver>,
+        fleet_dispatcher: Arc<crate::application::edge::fleet::dispatcher::FleetDispatcher>,
+        fleet_cancel: Arc<crate::application::edge::fleet::CancelFleetService>,
+    ) -> Self {
+        self.edge_dispatcher = Some(dispatcher);
+        self.edge_resolver = Some(resolver);
+        self.edge_fleet_dispatcher = Some(fleet_dispatcher);
+        self.edge_fleet_cancel = Some(fleet_cancel);
+        self
+    }
+
+    /// Enables built-in workflow authoring tools that require registration and semantic validation.
+    pub fn with_workflow_authoring(
+        mut self,
+        register_workflow_use_case: Arc<dyn RegisterWorkflowUseCase>,
+        validation_service: Arc<ValidationService>,
+    ) -> Self {
+        self.register_workflow_use_case = Some(register_workflow_use_case);
+        self.validation_service = Some(validation_service);
+        self
+    }
+
+    pub fn with_workflow_repository(
+        mut self,
+        workflow_repository: Arc<dyn crate::domain::repository::WorkflowRepository>,
+    ) -> Self {
+        self.workflow_repository = Some(workflow_repository);
+        self
+    }
+
+    /// Attach a `WorkflowExecutionRepository` to enable `aegis.workflow.logs`
+    /// and `aegis.task.logs`.
+    pub fn with_workflow_execution_repo(
+        mut self,
+        repo: Arc<dyn crate::domain::repository::WorkflowExecutionRepository>,
+    ) -> Self {
+        self.workflow_execution_repo = Some(repo);
+        self
+    }
+
+    pub fn with_workflow_execution(
+        mut self,
+        use_case: Arc<dyn StartWorkflowExecutionUseCase>,
+    ) -> Self {
+        self.start_workflow_execution_use_case = Some(use_case);
+        self
+    }
+
+    /// Enables persistence of generated manifests to local disk.
+    pub fn with_generated_manifests_root(mut self, root: PathBuf) -> Self {
+        self.generated_manifests_root = Some(root);
+        self
+    }
+
+    pub fn with_node_config_path(mut self, path: Option<PathBuf>) -> Self {
+        self.node_config_path = path;
+        self
+    }
+
+    /// Attach a `WorkflowExecutionControlPort` to enable `aegis.workflow.cancel`,
+    /// `aegis.workflow.signal`, and `aegis.workflow.remove`.
+    pub fn with_workflow_execution_control(
+        mut self,
+        port: Arc<dyn WorkflowExecutionControlPort>,
+    ) -> Self {
+        self.workflow_execution_control = Some(port);
+        self
+    }
+
+    /// Attach an `AgentActivityPort` to enable `aegis.agent.logs`.
+    pub fn with_agent_activity(mut self, port: Arc<dyn AgentActivityPort>) -> Self {
+        self.agent_activity = Some(port);
+        self
+    }
+
+    /// Attach a `StandardToolCatalog` to enable `aegis.tools.list` and `aegis.tools.search`.
+    pub fn with_tool_catalog(mut self, catalog: Arc<StandardToolCatalog>) -> Self {
+        self.tool_catalog = Some(catalog);
+        self
+    }
+
+    /// Attach a `DiscoveryService` for semantic search over agents and workflows (ADR-075).
+    pub fn with_discovery_service(
+        mut self,
+        svc: Arc<dyn crate::application::discovery_service::DiscoveryService>,
+    ) -> Self {
+        self.discovery_service = Some(svc);
+        self
+    }
+
+    /// Attach a `StandardRuntimeRegistry` to enable `aegis.runtime.list`.
+    pub fn with_runtime_registry(
+        mut self,
+        registry: Arc<crate::domain::runtime_registry::StandardRuntimeRegistry>,
+    ) -> Self {
+        self.runtime_registry = Some(registry);
+        self
+    }
+
+    /// Attach a `FileOperationsService` to enable `aegis.execution.file`.
+    pub fn with_file_operations_service(
+        mut self,
+        svc: Arc<crate::application::file_operations_service::FileOperationsService>,
+    ) -> Self {
+        self.file_operations_service = Some(svc);
+        self
+    }
+
+    /// Attach a `UserVolumeService` to enable `aegis.volume.*` tools.
+    pub fn with_user_volume_service(
+        mut self,
+        svc: Arc<crate::application::user_volume_service::UserVolumeService>,
+    ) -> Self {
+        self.user_volume_service = Some(svc);
+        self
+    }
+
+    /// Attach a `GitRepoService` to enable `aegis.git.*` tools.
+    pub fn with_git_repo_service(
+        mut self,
+        svc: Arc<crate::application::git_repo_service::GitRepoService>,
+    ) -> Self {
+        self.git_repo_service = Some(svc);
+        self
+    }
+
+    /// Attach a `ScriptService` to enable `aegis.script.*` tools.
+    pub fn with_script_service(
+        mut self,
+        svc: Arc<crate::application::script_service::ScriptService>,
+    ) -> Self {
+        self.script_service = Some(svc);
+        self
+    }
+
+    /// Return the `max_concurrent` limit for `cmd.run` from the first matching
+    /// `Capability` in the named `SecurityContext`, if any.
+    pub async fn get_cmd_run_max_concurrent(
+        &self,
+        _tenant_id: &TenantId,
+        security_context_name: &str,
+    ) -> anyhow::Result<Option<u32>> {
+        let ctx = self
+            .security_context_repo
+            .find_by_name(security_context_name)
+            .await?;
+        Ok(ctx.and_then(|c| {
+            c.capabilities
+                .into_iter()
+                .find(|cap| cap.matches_tool_name("cmd.run"))
+                .and_then(|cap| cap.max_concurrent)
+        }))
+    }
+
+    /// SEAL envelope-based tool invocation (Path 1).
+    /// Verifies the SEAL envelope, validates tool input contracts, then delegates
+    /// to `dispatch_tool_core` for unified tool dispatch.
+    pub async fn invoke_tool(
+        &self,
+        envelope: &(impl EnvelopeVerifier + Send + Sync),
+    ) -> Result<Value, SealSessionError> {
+        self.invoke_tool_with_meta(envelope, None).await
+    }
+
+    /// [`Self::invoke_tool`] with the payload's `params._meta`, as the invoke
+    /// route reads it from the signed payload. Its `contexts`
+    /// (`{"<server>": "<binding id>" | null}`) is a conversation's choice of
+    /// a binding per remote server (AEGIS ADR-132 S7): it chooses the
+    /// credential of a remote tool call only when the session's execution
+    /// has no record, and it never reaches the remote server. Any other
+    /// shape is refused before anything runs.
+    pub async fn invoke_tool_with_meta(
+        &self,
+        envelope: &(impl EnvelopeVerifier + Send + Sync),
+        meta: Option<&Value>,
+    ) -> Result<Value, SealSessionError> {
+        // Carbon Forge ADR-0198, Update of 2026-10-21, R3 step 1: a tool of
+        // a former server name is evaluated, gated and routed as its
+        // server's own; the signed payload is verified as sent.
+        let envelope = &FormerNamesEnvelope::new(envelope, &self.remote_tool_former_names);
+        // 1. Look up the active session by the opaque security_token string.
+        let mut session = self
+            .seal_session_repo
+            .find_active_by_security_token(envelope.security_token())
+            .await
+            .map_err(|e| {
+                SealSessionError::InternalError(format!("session repository lookup failed: {}", e))
+            })?
+            .ok_or(SealSessionError::SessionInactive(
+                crate::domain::seal_session::SessionStatus::Expired,
+            ))?;
+
+        let agent_id = session.agent_id;
+        let execution_id = session.execution_id;
+
+        // 1b. Zaru ADR-0069: a session acting as its person, with no
+        // execution record (a remote MCP client on the person's key, or a
+        // conversation), calls what the person connected.
+        let acts_as_person = session.user_id.is_some()
+            && self
+                .execution_service
+                .get_execution_unscoped(execution_id)
+                .await
+                .is_err();
+        // 1c. D7: under an operator escalation the escalation changes the
+        // role, not the person's reach. A tool the operator's context does
+        // not admit is evaluated against the person's plan context, for this
+        // call only; the session's own record is unchanged.
+        if acts_as_person && session.operator_escalation.is_some() {
+            if let Some(tool) = envelope.extract_tool_name() {
+                if !session.security_context.permits_tool_name(&tool) {
+                    let plan = Self::person_plan_context(session.zaru_tier.as_deref());
+                    let plan = self
+                        .security_context_repo
+                        .find_by_name(&plan)
+                        .await
+                        .map_err(|e| SealSessionError::ConfigurationError(e.to_string()))?;
+                    if let Some(plan) = plan.filter(|plan| plan.permits_tool_name(&tool)) {
+                        session.security_context = plan;
+                    }
+                }
+            }
+        }
+
+        // Authenticate before using any request choices to derive a per-call policy.
+        let (requested_tool, requested_args) = session.verify_call_envelope(envelope)?;
+        if let Some(family) = self.own_server_family(&requested_tool) {
+            if self.admits_own_servers(&session.security_context.name)
+                && !session.security_context.deny_list.contains(&requested_tool)
+            {
+                let execution = self
+                    .execution_service
+                    .get_execution_unscoped(execution_id)
+                    .await
+                    .ok();
+                let choices = if let Some(execution) = &execution {
+                    self.remote_tool_former_names
+                        .execution_contexts(execution.input.contexts())
+                } else {
+                    let profile = meta
+                        .map(super::context_args::parse_meta_profile)
+                        .transpose()?
+                        .flatten();
+                    match profile {
+                        Some(profile) => {
+                            self.profile_contexts(
+                                &session.tenant_id,
+                                session.user_id.as_deref(),
+                                profile,
+                            )
+                            .await?
+                        }
+                        None => {
+                            let choices = meta
+                                .map(super::context_args::parse_contexts)
+                                .transpose()?
+                                .flatten()
+                                .map(|choices| self.resolve_former_contexts(choices))
+                                .transpose()?;
+                            crate::domain::execution::ExecutionContexts::from_value(
+                                choices.map(Value::Object).as_ref(),
+                            )
+                        }
+                    }
+                };
+                let manifest_admits = execution.is_none()
+                    || self
+                        .own_run_manifest_admits(
+                            &session.tenant_id,
+                            agent_id,
+                            family,
+                            &requested_tool,
+                        )
+                        .await;
+                if manifest_admits
+                    && self
+                        .selected_own_handover(
+                            &session.tenant_id,
+                            session.user_id.as_deref(),
+                            family,
+                            &choices,
+                            &requested_args,
+                        )
+                        .await
+                        .is_ok()
+                {
+                    Self::add_own_server_pattern(
+                        &mut session.security_context,
+                        &requested_tool,
+                        family,
+                    );
+                }
+            }
+        }
+
+        // 2. Middleware verifies signature and evaluates against SecurityContext
+        let args = self
+            .seal_middleware
+            .verify_and_unwrap(&mut session, envelope)
+            .await?;
+        let tool_name = envelope
+            .extract_tool_name()
+            .ok_or(SealSessionError::MalformedPayload(
+                "missing tool name".to_string(),
+            ))?;
+
+        // 2b2. AEGIS ADR-132 S7: the conversation's choices, refused before
+        // anything runs when malformed.
+        let call_contexts = match meta {
+            Some(meta) => match super::context_args::parse_contexts(meta)? {
+                Some(choices) => Some(crate::domain::execution::ExecutionContexts::from_value(
+                    Some(&Value::Object(self.resolve_former_contexts(choices)?)),
+                )),
+                None => None,
+            },
+            None => None,
+        };
+        // 2b3. AEGIS ADR-126, Update of 2026-10-07 (2), clause 2: the
+        // conversation the call was made in, refused before anything runs
+        // when malformed. The gate reads it only for a session with no
+        // execution record.
+        let call_conversation = match meta {
+            Some(meta) => super::context_args::parse_conversation_id(meta)?,
+            None => None,
+        };
+        // 2b4. AEGIS ADR-140 D12, D10: the conversation's profile, one id,
+        // never beside chosen contexts; refused before anything runs.
+        let call_profile = match meta {
+            Some(meta) => super::context_args::parse_meta_profile(meta)?,
+            None => None,
+        };
+
+        // 2c. AEGIS ADR-129 D19: a session attested under an operator
+        // escalation runs a call only while that escalation is active,
+        // checked here at dispatch beside the session's policy evaluation.
+        // A call dispatched before the end runs to its own completion; one
+        // arriving after it is refused `operator_escalation_expired`.
+        let escalation = self.active_session_escalation(&session).await?;
+
+        // 3. Get security context and tenant_id from the session.
+        let security_context = session.security_context;
+
+        // 4. Tenant is already carried on the session — no DB lookup needed.
+        let tenant_id = session.tenant_id.clone();
+
+        // 4b. AEGIS ADR-140 D6, D12: a conversation's call on a profile acts
+        // with the profile's active bindings, read as the session's person,
+        // as a run on it does with those written at its start.
+        let call_contexts = match call_profile {
+            Some(profile) => Some(
+                self.profile_contexts(&tenant_id, session.user_id.as_deref(), profile)
+                    .await?,
+            ),
+            None => call_contexts,
+        };
+
+        // 4b2. Zaru ADR-0071 D1 (c), D2, D3: a call acting as its person
+        // reaches a connection only as the credential that attested its
+        // session allows; refused before anything runs otherwise.
+        let (call_profile, call_contexts) = match (acts_as_person, session.user_id.as_deref()) {
+            (true, Some(user_id)) => {
+                self.bound_by_attestation(
+                    session.attested_by,
+                    &tool_name,
+                    &tenant_id,
+                    user_id,
+                    call_profile,
+                    call_contexts,
+                )
+                .await?
+            }
+            _ => (call_profile, call_contexts),
+        };
+
+        // 4c. Zaru ADR-0069 D1, D3, D4: a call for a family its person has
+        // not connected is refused before anything runs; an absent `mailbox`
+        // or `account` resolves to the person's own, which the answer names.
+        let mut args = args;
+        let named = match (acts_as_person, session.user_id.as_deref()) {
+            (true, Some(user_id)) => {
+                self.admit_person_connection(
+                    &tool_name,
+                    &mut args,
+                    &tenant_id,
+                    user_id,
+                    call_contexts.as_ref(),
+                )
+                .await?
+            }
+            _ => None,
+        };
+
+        // 4d. Validate required arguments against the tool's input contract (ADR-055).
+        ToolInputContract::validate(&tool_name, &args)
+            .map_err(SealSessionError::InvalidArguments)?;
+
+        // 5. Build caller identity from the session's user_id, if present.
+        let seal_caller_identity: Option<crate::domain::iam::UserIdentity> = session
+            .user_id
+            .as_ref()
+            .map(|uid| crate::domain::iam::UserIdentity {
+                sub: uid.clone(),
+                realm_slug: "zaru-consumer".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
+                    zaru_tier: crate::domain::iam::ZaruTier::from_security_context_name(
+                        &security_context.name,
+                    )
+                    .unwrap_or(crate::domain::iam::ZaruTier::Free),
+                    tenant_id: tenant_id.clone(),
+                },
+            });
+
+        // 6. Build the authoritative TenantScope for this dispatch from the
+        //    SEAL session's tenant + the reconstructed identity kind.
+        let scope_identity_kind = seal_caller_identity
+            .as_ref()
+            .map(|id| id.identity_kind.clone())
+            .unwrap_or_else(|| crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::from_security_context_name(
+                    &security_context.name,
+                )
+                .unwrap_or(crate::domain::iam::ZaruTier::Free),
+                tenant_id: tenant_id.clone(),
+            });
+        let mut tenant_scope = TenantScope::new(tenant_id.clone(), scope_identity_kind);
+        if let Some(escalation) = &escalation {
+            tenant_scope = tenant_scope.with_operator_escalation(
+                crate::domain::iam::tenant_scope::EscalationScope {
+                    aegis_role: escalation.aegis_role.clone(),
+                },
+            );
+            self.audit_escalated_call(escalation, &tool_name, &args, &tenant_scope)
+                .await?;
+        }
+
+        // 7. Delegate to unified dispatch core (iteration_number=0, empty audit history for SEAL path).
+        let result = self
+            .dispatch_tool_core(
+                &agent_id,
+                execution_id,
+                &tenant_scope,
+                &security_context,
+                tool_name,
+                args,
+                0,
+                Vec::new(),
+                seal_caller_identity.as_ref(),
+                call_contexts.as_ref(),
+                call_conversation.as_deref(),
+                call_profile,
+            )
+            .await?;
+
+        // 5. Map ToolInvocationResult to Value for SEAL return type.
+        match result {
+            ToolInvocationResult::Direct(mut value) => {
+                if let Some(answer) = value.as_object_mut() {
+                    // Zaru ADR-0069 D4: the binding the call used, by its
+                    // context name.
+                    if let Some((field, name)) = named {
+                        answer
+                            .entry(field.to_string())
+                            .or_insert(Value::String(name));
+                    }
+                    // D5: a call with no execution record is answered in Zaru
+                    // Web, where its person reads the request.
+                    if acts_as_person
+                        && answer.get("status").and_then(Value::as_str) == Some("approval_pending")
+                    {
+                        answer.insert(
+                            "message".to_string(),
+                            Value::String(APPROVAL_WAITS_IN_ZARU_WEB.to_string()),
+                        );
+                    }
+                }
+                Ok(value)
+            }
+            ToolInvocationResult::DispatchRequired(action) => Ok(serde_json::json!({
+                "status": "dispatch_required",
+                "action": format!("{:?}", action)
+            })),
+        }
+    }
+
+    /// Bound a call of a session acting as its person by the credential that
+    /// attested the session (Zaru ADR-0071 D1 (c), D2, D3), for a tool of a
+    /// connection family the person has connected; a family not connected,
+    /// or not served by the node, is left to [`Self::admit_person_connection`].
+    ///
+    /// - An API key reaches a connection only through the profile the call
+    ///   names, else the key's own (which then stands for the call's, so
+    ///   its bindings and its tools bound the call), or bindings the call
+    ///   chose; a family none of them names is refused with D1 (e)'s key
+    ///   sentence and `needs` naming the Profiles page.
+    /// - The person's own chat turn (the person's session token, a call
+    ///   carrying the turn's choice in `_meta.contexts`) that chose nothing
+    ///   for the family is refused with the sentence for a family connected
+    ///   but not chosen, and the family's `needs`. A call with no choice at
+    ///   all, and one on a profile, keep their rule.
+    ///
+    /// Answers the call's profile and contexts, as they then stand.
+    async fn bound_by_attestation(
+        &self,
+        attested_by: crate::domain::seal_session::AttestingCredential,
+        tool_name: &str,
+        tenant_id: &TenantId,
+        user_id: &str,
+        call_profile: Option<uuid::Uuid>,
+        call_contexts: Option<crate::domain::execution::ExecutionContexts>,
+    ) -> Result<
+        (
+            Option<uuid::Uuid>,
+            Option<crate::domain::execution::ExecutionContexts>,
+        ),
+        SealSessionError,
+    > {
+        use crate::application::credential_service::{
+            connection_key, connection_needs, not_chosen_sentence, KEY_REACHES_NONE,
+        };
+        use crate::domain::execution::ServerChoice;
+        use crate::domain::seal_session::{AttestingCredential, RefusalNeeds};
+        let Some(key) = connection_key(tool_name, &self.remote_tool_servers) else {
+            return Ok((call_profile, call_contexts));
+        };
+        let connected = matches!(
+            self.person_bindings(tenant_id, user_id, key).await?,
+            Some(bindings) if !bindings.is_empty()
+        );
+        if !connected {
+            return Ok((call_profile, call_contexts));
+        }
+        let not_given = |contexts: &Option<crate::domain::execution::ExecutionContexts>| {
+            contexts
+                .as_ref()
+                .is_none_or(|contexts| contexts.server(key) == ServerChoice::NotGiven)
+        };
+        match attested_by {
+            AttestingCredential::ApiKey { profile } => {
+                let chose_binding = call_contexts.as_ref().is_some_and(|contexts| {
+                    contexts
+                        .servers()
+                        .any(|(_, choice)| matches!(choice, ServerChoice::Bindings(_)))
+                });
+                let (call_profile, call_contexts) = match (call_profile, profile) {
+                    (None, Some(profile)) if !chose_binding => (
+                        Some(profile),
+                        Some(
+                            self.profile_contexts(tenant_id, Some(user_id), profile)
+                                .await?,
+                        ),
+                    ),
+                    _ => (call_profile, call_contexts),
+                };
+                if not_given(&call_contexts) {
+                    return Err(super::gateway::binding_required_needing(
+                        KEY_REACHES_NONE.to_string(),
+                        RefusalNeeds::profile(None),
+                    ));
+                }
+                Ok((call_profile, call_contexts))
+            }
+            AttestingCredential::Interactive => {
+                if call_profile.is_none() && call_contexts.is_some() && not_given(&call_contexts) {
+                    return Err(super::gateway::binding_required_needing(
+                        not_chosen_sentence(key),
+                        connection_needs(key),
+                    ));
+                }
+                Ok((call_profile, call_contexts))
+            }
+        }
+    }
+
+    /// Admit a call of a session acting as its person against the person's
+    /// connections (Zaru ADR-0069 D1, D3, D4). A tool of a connection family
+    /// (`connection_key`) the person holds no active binding of is refused
+    /// `CREDENTIAL_BINDING_REQUIRED` with D3's sentence. For a mail or
+    /// calendar tool, an absent `mailbox` or `account` is written as the
+    /// binding D4 resolves (the only one, else the newest, within the call's
+    /// choice); a given one is named when it is one of the person's. Answers
+    /// the answer's field and the binding's context name, when there is one
+    /// to name. A family the node does not serve is left to its own path.
+    async fn admit_person_connection(
+        &self,
+        tool_name: &str,
+        args: &mut Value,
+        tenant_id: &TenantId,
+        user_id: &str,
+        call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
+    ) -> Result<Option<(&'static str, String)>, SealSessionError> {
+        use crate::application::credential_service::{
+            connection_key, not_connected_sentence, CALENDAR_CHOICE_KEY,
+        };
+        use crate::domain::credential::CredentialProvider;
+        let Some(key) = connection_key(tool_name, &self.remote_tool_servers) else {
+            return Ok(None);
+        };
+        let Some(bindings) = self.person_bindings(tenant_id, user_id, key).await? else {
+            return Ok(None);
+        };
+        if bindings.is_empty() {
+            return Err(super::gateway::binding_required(
+                not_connected_sentence(key),
+                Some(key),
+            ));
+        }
+        let (argument, field, resolve): (_, _, fn(_, &_) -> _) = match key {
+            CredentialProvider::IMAP => (
+                "mailbox",
+                "mailbox_name",
+                crate::application::tools::builtin_mail::own_for_absent,
+            ),
+            CALENDAR_CHOICE_KEY => (
+                "account",
+                "account_name",
+                crate::application::tools::builtin_calendar::own_for_absent,
+            ),
+            _ => return Ok(None),
+        };
+        if let Some(given) = args.get(argument).filter(|given| !given.is_null()) {
+            let named = given.as_str().and_then(|raw| {
+                bindings
+                    .iter()
+                    .find(|binding| binding.id.0.to_string() == raw || binding.name == raw)
+            });
+            return Ok(named.map(|binding| (field, binding.name.clone())));
+        }
+        let Some(arguments) = args.as_object_mut() else {
+            return Ok(None);
+        };
+        let choice = call_contexts
+            .map(|contexts| contexts.server(key))
+            .unwrap_or(crate::domain::execution::ServerChoice::NotGiven);
+        Ok(resolve(bindings, &choice).map(|binding| {
+            arguments.insert(
+                argument.to_string(),
+                Value::String(binding.id.0.to_string()),
+            );
+            (field, binding.name)
+        }))
+    }
+
+    /// The active operator escalation `session` was attested under, if any
+    /// (AEGIS ADR-129 D19). A session bound to an escalation that has ended,
+    /// or on a node without the escalation service, is refused.
+    ///
+    /// Once the escalation is found active, the operator's federated record
+    /// is re-read on every escalated call (ADR-129 — Updates, V1): a record
+    /// that no longer grants the escalation's role ends every active
+    /// escalation of that person (`operator_demoted`) and refuses the call
+    /// `operator_escalation_expired`; a record that cannot be read, or a
+    /// node that cannot read it, refuses the call and ends nothing (V5).
+    async fn active_session_escalation(
+        &self,
+        session: &crate::domain::seal_session::SealSession,
+    ) -> Result<Option<crate::domain::operator_escalation::OperatorEscalation>, SealSessionError>
+    {
+        use crate::application::operator_escalation_service::OperatorEscalationError;
+        let Some(binding) = &session.operator_escalation else {
+            return Ok(None);
+        };
+        let service = self
+            .operator_escalations
+            .as_ref()
+            .ok_or(SealSessionError::OperatorEscalationExpired)?;
+        let checked = match service.check_active(binding.escalation_id).await {
+            Ok(escalation) => service.confirm_role(&escalation).await.map(|()| escalation),
+            Err(e) => Err(e),
+        };
+        match checked {
+            Ok(escalation) => Ok(Some(escalation)),
+            Err(OperatorEscalationError::Expired) => {
+                Err(SealSessionError::OperatorEscalationExpired)
+            }
+            Err(e) => Err(SealSessionError::InternalError(format!(
+                "operator escalation check failed: {e}"
+            ))),
+        }
+    }
+
+    /// Audit a call made under an operator escalation (AEGIS ADR-129 D18):
+    /// the tool and the tenant it acts on, `*` when an escalated read can
+    /// reach every tenant (D17). A call naming another tenant also emits
+    /// `TenantEvent::AdminCrossTenantAccess` (ADR-056: non-optional). An
+    /// audit row that cannot be written refuses the call.
+    async fn audit_escalated_call(
+        &self,
+        escalation: &crate::domain::operator_escalation::OperatorEscalation,
+        tool_name: &str,
+        args: &Value,
+        scope: &TenantScope,
+    ) -> Result<(), SealSessionError> {
+        let named = args
+            .get("tenant_id")
+            .and_then(|v| v.as_str())
+            .or_else(|| args.get("tenant").and_then(|v| v.as_str()));
+        let target = match named {
+            Some(tenant) => tenant.to_string(),
+            None if Self::escalated_read_reaches_every_tenant(tool_name, args) => "*".to_string(),
+            None => scope.authenticated_tenant.as_str().to_string(),
+        };
+        if let Some(named) = named {
+            if let Ok(target_tenant) = TenantId::from_string(named) {
+                if target_tenant != scope.authenticated_tenant && scope.may_name_tenant_as_admin() {
+                    self.event_bus.publish_tenant_event(
+                        crate::domain::events::TenantEvent::AdminCrossTenantAccess {
+                            admin_identity: escalation.system_sub.clone(),
+                            target_tenant_id: target_tenant,
+                            accessed_at: Utc::now(),
+                        },
+                    );
+                }
+            }
+        }
+        let service = self
+            .operator_escalations
+            .as_ref()
+            .ok_or(SealSessionError::OperatorEscalationExpired)?;
+        service
+            .audit_tool_call(escalation, tool_name, &target)
+            .await
+            .map_err(|e| {
+                SealSessionError::InternalError(format!("operator escalation audit failed: {e}"))
+            })
+    }
+
+    /// The reads an active escalation widens to every tenant when no
+    /// `tenant_id` is named (AEGIS ADR-129 D17): `aegis.task.list` without
+    /// an `agent_id`, and `aegis.task.status`, `aegis.task.logs` and
+    /// `aegis.workflow.logs` by execution id.
+    pub(super) fn escalated_read_reaches_every_tenant(tool_name: &str, args: &Value) -> bool {
+        match tool_name {
+            "aegis.task.list" => args.get("agent_id").is_none(),
+            "aegis.task.status" | "aegis.task.logs" | "aegis.workflow.logs" => true,
+            _ => false,
+        }
+    }
+
+    /// Internal orchestrator-driven tool invocation (Gateway pattern).
+    /// Resolves the SecurityContext from the execution's `security_context_name`
+    /// (ADR-083), then delegates to `dispatch_tool_core`.
+    ///
+    /// `tenant_id` is passed by the caller — for the inner loop path this comes from
+    /// `ExecutionContext::tenant_id` (sourced from the execution record at loop init),
+    /// avoiding a redundant per-call DB lookup just to recover the tenant.
+    pub async fn invoke_tool_internal(
+        &self,
+        agent_id: &AgentId,
+        execution_id: crate::domain::execution::ExecutionId,
+        tenant_id: TenantId,
+        iteration_number: u8,
+        tool_audit_history: Vec<TrajectoryStep>,
+        tool_name: String,
+        args: Value,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        // 1. Load the execution to obtain its security_context_name (ADR-083).
+        // Use the unscoped lookup — the caller holds a trusted orchestrator-provisioned
+        // ExecutionId. tenant_id is already provided by the caller.
+        let execution = self
+            .execution_service
+            .get_execution_unscoped(execution_id)
+            .await
+            .map_err(|e| {
+                SealSessionError::MalformedPayload(format!(
+                    "Failed to load execution {execution_id}: {e}"
+                ))
+                .answered(crate::domain::seal_session::CallerAnswer::Internal(
+                    crate::domain::seal_session::InternalFailure::Server,
+                ))
+            })?;
+
+        // Extract the caller identity from the parent execution's initiating_user_sub:
+        // the person the execution acts for, or none. It is never a service
+        // account's subject: a workflow-started agent state records the
+        // workflow's starter, and a service account with no workflow records
+        // none (AEGIS ADR-132's Update, G2; `execution::person_sub`). A row
+        // written before that rule may still hold the worker's subject.
+        let caller_identity: Option<crate::domain::iam::UserIdentity> = execution
+            .initiating_user_sub
+            .as_ref()
+            .map(|sub| crate::domain::iam::UserIdentity {
+                sub: sub.clone(),
+                realm_slug: "zaru-consumer".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
+                    zaru_tier: crate::domain::iam::ZaruTier::Free,
+                    tenant_id: execution.tenant_id.clone(),
+                },
+            });
+
+        let security_context = self
+            .security_context_repo
+            .find_by_name(&execution.security_context_name)
+            .await
+            .map_err(|e| {
+                SealSessionError::MalformedPayload(format!(
+                    "Failed to load security context '{}': {e}",
+                    execution.security_context_name
+                ))
+                .answered(crate::domain::seal_session::CallerAnswer::Internal(
+                    crate::domain::seal_session::InternalFailure::Server,
+                ))
+            })?
+            .ok_or_else(|| {
+                SealSessionError::MalformedPayload(format!(
+                    "Security context '{}' not found for execution {execution_id}",
+                    execution.security_context_name
+                ))
+                .answered(crate::domain::seal_session::CallerAnswer::Internal(
+                    crate::domain::seal_session::InternalFailure::Server,
+                ))
+            })?;
+
+        // Build the authoritative TenantScope for this internal dispatch from
+        // the parent execution's tenant + the reconstructed caller identity.
+        let scope_identity_kind = caller_identity
+            .as_ref()
+            .map(|id| id.identity_kind.clone())
+            .unwrap_or_else(|| crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::Free,
+                tenant_id: tenant_id.clone(),
+            });
+        let tenant_scope = TenantScope::new(tenant_id.clone(), scope_identity_kind);
+
+        // 2. Delegate to unified dispatch core.
+        self.dispatch_tool_core(
+            agent_id,
+            execution_id,
+            &tenant_scope,
+            &security_context,
+            tool_name,
+            args,
+            iteration_number,
+            tool_audit_history,
+            caller_identity.as_ref(),
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Unified tool dispatch core shared by both SEAL (`invoke_tool`) and
+    /// container (`invoke_tool_internal`) paths. Contains ALL dispatch logic:
+    /// - ADR-073 operator-only param stripping
+    /// - SecurityContext policy enforcement
+    /// - Inner-loop semantic judge (ADR-049)
+    /// - aegis.* built-in tool dispatch
+    /// - try_invoke_builtin fallback (cmd.run, fs.*, web.*, aegis.schema.*)
+    /// - SEAL gateway fallback
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_tool_core(
+        &self,
+        agent_id: &AgentId,
+        execution_id: crate::domain::execution::ExecutionId,
+        tenant_scope: &TenantScope,
+        security_context: &crate::domain::security_context::SecurityContext,
+        tool_name: String,
+        args: Value,
+        iteration_number: u8,
+        tool_audit_history: Vec<TrajectoryStep>,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
+        // A conversation's choices from the call's payload (AEGIS ADR-132
+        // S7); `None` on every path but the invoke route's.
+        call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
+        // The conversation the call names in its payload's
+        // `_meta.conversation_id` (AEGIS ADR-126, Update of 2026-10-07 (2),
+        // clause 2); `None` on every path but the invoke route's.
+        call_conversation: Option<&str>,
+        // The profile the call names in its payload's `_meta.profile` (AEGIS
+        // ADR-140 D12); `None` on every path but the invoke route's.
+        call_profile: Option<uuid::Uuid>,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        // Convenience binding for code paths that only need the authenticated
+        // tenant — agent lookups, judge spawning, gateway forwarding, etc.
+        // All `aegis.*` arg-bearing tool dispatch goes through `enforce_tenant_arg`.
+        let tenant_id = &tenant_scope.authenticated_tenant;
+        // Carbon Forge ADR-0198, Update of 2026-10-21, R3 step 1: a tool of a
+        // former server name is the server's own tool from here on.
+        let tool_name = match self.remote_tool_former_names.tool(&tool_name) {
+            std::borrow::Cow::Owned(resolved) => resolved,
+            std::borrow::Cow::Borrowed(_) => tool_name,
+        };
+        let invocation_id = ToolInvocationId::new();
+        let started_at = Instant::now();
+        self.publish_invocation_requested(
+            invocation_id,
+            execution_id,
+            *agent_id,
+            &tool_name,
+            &args,
+        );
+
+        // ADR-073: Strip operator-only parameters for consumer tier contexts.
+        // Consumer security contexts (zaru-*) must not pass `force` or `version`
+        // through to tool handlers — those are operator-level overrides.
+        let mut args = args;
+        if security_context.name.starts_with("zaru-") {
+            if let Some(map) = args.as_object_mut() {
+                for key in &["force", "version"] {
+                    if map.remove(*key).is_some() {
+                        tracing::info!(
+                            param = *key,
+                            "Stripped operator-only parameter from consumer tier tool call"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Normalize relative paths for fs.* tools to /workspace before policy check.
+        // The agent container's working directory is /workspace, so a relative path
+        // like "solution.py" is equivalent to "/workspace/solution.py".
+        if tool_name.starts_with("fs.") {
+            if let Some(path_val) = args.get("path").and_then(|v| v.as_str()) {
+                if !path_val.starts_with('/') {
+                    let normalized = format!("/workspace/{}", path_val);
+                    args["path"] = serde_json::Value::String(normalized);
+                }
+            }
+        }
+
+        // A person's own server is admitted by `own_servers`, which adds
+        // `<name>.*` for this call (AEGIS ADR-137 R9). A context that does
+        // not admit the server is unchanged, so the call is refused here.
+        let own_family = self.own_server_family(&tool_name);
+        let mut security_context = security_context.clone();
+        if own_family.is_some() && !self.admits_own_servers(&security_context.name) {
+            return Err(SealSessionError::PolicyViolation(
+                crate::domain::security_context::PolicyViolation::ToolNotAllowed {
+                    tool_name,
+                    allowed_tools: security_context
+                        .capabilities
+                        .iter()
+                        .map(|c| c.tool_pattern.clone())
+                        .collect(),
+                },
+            ));
+        }
+        if let Some(family) = own_family {
+            if self.admits_own_servers(&security_context.name) {
+                Self::add_own_server_pattern(&mut security_context, &tool_name, family);
+            }
+        }
+        // Enforce SecurityContext constraints (e.g. subcommand_allowlist for cmd.run)
+        if let Err(violation) = security_context.evaluate(&tool_name, &args) {
+            let (violation_type, details) = Self::map_policy_violation(&violation);
+            self.event_bus
+                .publish_mcp_event(MCPToolEvent::PolicyViolation {
+                    execution_id,
+                    agent_id: *agent_id,
+                    tool_name: tool_name.clone(),
+                    violation_type,
+                    details: details.clone(),
+                    blocked_at: Utc::now(),
+                });
+            // Record the blocked tool name on the iteration so validators can
+            // surface policy violations to the judge agent (ADR-049).
+            if let Err(e) = self
+                .execution_service
+                .store_policy_violation(execution_id, tool_name.clone())
+                .await
+            {
+                tracing::warn!(
+                    execution_id = %execution_id,
+                    error = %e,
+                    "Failed to record policy violation on iteration"
+                );
+            }
+            self.publish_invocation_failed(
+                invocation_id,
+                execution_id,
+                *agent_id,
+                format!("Policy violation: {details}"),
+            );
+            return Err(SealSessionError::PolicyViolation(violation));
+        }
+
+        // --- The run's profile (AEGIS ADR-140 D7) ---
+        // After the security context allowed the call and before the mail
+        // tools' mailbox admission and the gate: a governed tool the
+        // profile does not admit is refused, read from the profile as it
+        // stands now, and nothing is written for it.
+        let run_profile = self
+            .profile_of_call(execution_id, call_profile, caller_identity)
+            .await;
+        if let Some((profile, person, in_run)) = &run_profile {
+            if let Err(refused) = self
+                .admit_by_profile(
+                    tenant_id,
+                    person.as_deref(),
+                    *profile,
+                    &tool_name,
+                    execution_id,
+                    call_contexts,
+                )
+                .await
+            {
+                let refusal = refused.sentence(*in_run);
+                self.event_bus
+                    .publish_mcp_event(MCPToolEvent::PolicyViolation {
+                        execution_id,
+                        agent_id: *agent_id,
+                        tool_name: tool_name.clone(),
+                        violation_type: crate::domain::events::ViolationType::ToolNotAllowed,
+                        details: refusal.clone(),
+                        blocked_at: Utc::now(),
+                    });
+                if let Err(e) = self
+                    .execution_service
+                    .store_policy_violation(execution_id, tool_name.clone())
+                    .await
+                {
+                    tracing::warn!(
+                        execution_id = %execution_id,
+                        error = %e,
+                        "Failed to record policy violation on iteration"
+                    );
+                }
+                self.publish_invocation_failed(
+                    invocation_id,
+                    execution_id,
+                    *agent_id,
+                    format!("Policy violation: {refusal}"),
+                );
+                return Err(refused.into_error(*profile, *in_run));
+            }
+        }
+        let run_profile = run_profile.map(|(profile, _, _)| profile);
+
+        // --- A gated mail tool's mailbox, admitted before the gate (AEGIS
+        // ADR-125's Update of 2026-10-07 (3) clause 11) ---
+        // A person is never asked about a call its mailbox or its arguments
+        // would refuse, and the stored call and any standing choice name the
+        // binding by id, never by a context name: an approved call is run
+        // again with no call choices to resolve a name in.
+        if crate::application::tools::builtin_mail::is_mail_tool(&tool_name)
+            && self.tool_router.requires_approval(&tool_name)
+        {
+            if let Some(tools) = self.mail_tools.as_deref() {
+                let acting = self
+                    .mail_acting(
+                        *agent_id,
+                        execution_id,
+                        tenant_id,
+                        caller_identity,
+                        call_contexts,
+                    )
+                    .await;
+                match tools.admit_mailbox(&tool_name, &args, &acting).await {
+                    Ok(admitted) => {
+                        args["mailbox"] = Value::String(admitted.binding.0.to_string());
+                        for (name, value) in admitted.shown {
+                            args[name] = value;
+                        }
+                    }
+                    Err(e) => {
+                        self.publish_invocation_failed(
+                            invocation_id,
+                            execution_id,
+                            *agent_id,
+                            e.to_string(),
+                        );
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        // --- A gated calendar tool's account and event, admitted before the
+        // gate (AEGIS ADR-138 K7a, the mail tools' clause 11) ---
+        // A person is never asked about a call its account, its arguments or
+        // its event would refuse; the stored call names the account by id,
+        // and the values a person reads (the event's title, times,
+        // attendees, organiser) are the event's as read, never the model's.
+        if crate::application::tools::builtin_calendar::is_calendar_tool(&tool_name)
+            && self.tool_router.requires_approval(&tool_name)
+        {
+            if let Some(tools) = self.calendar_tools.as_deref() {
+                let acting = self
+                    .calendar_acting(
+                        *agent_id,
+                        execution_id,
+                        tenant_id,
+                        caller_identity,
+                        call_contexts,
+                    )
+                    .await;
+                match tools.admit(&tool_name, &args, &acting).await {
+                    Ok(admitted) => {
+                        args["account"] = Value::String(admitted.binding.0.to_string());
+                        for (name, value) in admitted.shown {
+                            args[name] = value;
+                        }
+                    }
+                    Err(e) => {
+                        self.publish_invocation_failed(
+                            invocation_id,
+                            execution_id,
+                            *agent_id,
+                            e.to_string(),
+                        );
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        // --- Approval gate (ADR-126 D2) ---
+        // After the security context allowed the call and before the
+        // inner-loop judge: a call the policy forbids never reaches a person,
+        // and a person is never asked about a call that is then rejected for
+        // a reason they could not see.
+        // An own server's call is resolved before the gate and before any
+        // dial (AEGIS ADR-137 R8, R10). No binding: the refusal, and nothing
+        // leaves the orchestrator. A context that does not admit own servers
+        // never reaches this branch.
+        let own_handover =
+            if own_family.is_some() && self.admits_own_servers(&security_context.name) {
+                let acting = self
+                    .gateway_acting(
+                        *agent_id,
+                        execution_id,
+                        tenant_id,
+                        caller_identity,
+                        call_contexts,
+                    )
+                    .await;
+                if acting.has_execution_record
+                    && !self
+                        .own_run_manifest_admits(
+                            tenant_id,
+                            *agent_id,
+                            own_family.unwrap_or(""),
+                            &tool_name,
+                        )
+                        .await
+                {
+                    return Err(SealSessionError::PolicyViolation(
+                        crate::domain::security_context::PolicyViolation::ToolNotAllowed {
+                            tool_name: tool_name.clone(),
+                            allowed_tools: Vec::new(),
+                        },
+                    ));
+                }
+                Some(
+                    self.selected_own_handover(
+                        tenant_id,
+                        acting.user_id.as_deref(),
+                        own_family.unwrap_or(""),
+                        &acting.contexts,
+                        &args,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+        if let Some(handover) = &own_handover {
+            if let Some(map) = args.as_object_mut() {
+                map.insert(
+                    "_own_mcp_binding".to_string(),
+                    Value::String(handover.binding_id.0.to_string()),
+                );
+            }
+        }
+        let mut own_contract = self.tool_router.approval_contract(&tool_name);
+        if own_handover.is_some() {
+            own_contract.binding_argument = Some("_own_mcp_binding".to_string());
+            own_contract.approval_summary = None;
+        }
+
+        let mut auto_allowed = None;
+        if let Some(approvals) = &self.tool_approval_service {
+            if self.tool_router.requires_approval(&tool_name) || own_handover.is_some() {
+                use crate::application::tool_approval_service::{
+                    GateOutcome, GatedCall, ToolApprovalError,
+                };
+                // ADR-126, Update of 2026-10-07 (2), clauses 2, 3, 3a and 3d:
+                // a conversation's call names its own; a call of an execution
+                // with a record takes the record's.
+                let gated_conversation = self
+                    .conversation_of_call(execution_id, call_conversation)
+                    .await
+                    .gated;
+                let conversation_id = gated_conversation.as_deref();
+                // ADR-126, Update of 2026-10-14, clause 1: a conversation's
+                // call keeps its choice of bindings for the approved re-run;
+                // a call of an execution with a record (its record governs)
+                // and a call on a profile (the profile stands for it, AEGIS
+                // ADR-140 D10) keep none.
+                let contexts = match (call_contexts, run_profile) {
+                    (Some(contexts), None) => match self
+                        .execution_service
+                        .get_execution_unscoped(execution_id)
+                        .await
+                    {
+                        Ok(_) => None,
+                        Err(_) => Some(crate::application::tool_approval_service::stored_contexts(
+                            contexts,
+                        )),
+                    },
+                    _ => None,
+                };
+                let gated = approvals
+                    .gate(GatedCall {
+                        tenant_id,
+                        user_sub: caller_identity.map(|id| id.sub.as_str()),
+                        execution_id,
+                        agent_id: *agent_id,
+                        tool_name: &tool_name,
+                        arguments: &args,
+                        security_context_name: &security_context.name,
+                        conversation_id,
+                        profile_id: run_profile,
+                        contexts,
+                        contract: own_contract.clone(),
+                    })
+                    .await;
+                match gated {
+                    Ok(GateOutcome::Proceed { approval_id }) => auto_allowed = Some(approval_id),
+                    Ok(GateOutcome::Pending { result } | GateOutcome::Denied { result }) => {
+                        self.publish_invocation_completed(
+                            invocation_id,
+                            execution_id,
+                            *agent_id,
+                            &result,
+                            started_at,
+                        );
+                        return Ok(ToolInvocationResult::Direct(result));
+                    }
+                    Err(e) => {
+                        self.publish_invocation_failed(
+                            invocation_id,
+                            execution_id,
+                            *agent_id,
+                            e.to_string(),
+                        );
+                        return Err(match e {
+                            ToolApprovalError::RequiresUser(_) => {
+                                SealSessionError::ConfigurationError(e.to_string())
+                            }
+                            other => SealSessionError::InternalError(other.to_string()),
+                        });
+                    }
+                }
+            }
+        }
+
+        // ADR-126, Update of 2026-10-07 (2), clauses 3 and 3b: the
+        // conversation a starting tool keeps in the run it starts.
+        let started_conversation = if STARTING_TOOLS.contains(&tool_name.as_str()) {
+            self.conversation_of_call(execution_id, call_conversation)
+                .await
+                .started
+        } else {
+            None
+        };
+        let outcome = self
+            .dispatch_after_gate_choosing(
+                agent_id,
+                execution_id,
+                tenant_scope,
+                &security_context,
+                tool_name,
+                args,
+                iteration_number,
+                tool_audit_history,
+                caller_identity,
+                invocation_id,
+                started_at,
+                call_contexts,
+                started_conversation.as_deref(),
+                run_profile,
+                call_profile,
+            )
+            .await;
+        if let (Some(approval_id), Some(approvals)) = (auto_allowed, &self.tool_approval_service) {
+            let recorded = match &outcome {
+                Ok(ToolInvocationResult::Direct(value)) => Ok(value.clone()),
+                Ok(ToolInvocationResult::DispatchRequired(_)) => {
+                    Ok(serde_json::json!({"status": "dispatch_required"}))
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(e) = approvals.record_outcome(approval_id, &recorded).await {
+                tracing::warn!(
+                    approval_id = %approval_id,
+                    error = %e,
+                    "Failed to record the outcome of an auto-allowed tool call"
+                );
+            }
+        }
+        outcome
+    }
+
+    /// The dispatch stages after the approval gate (ADR-126 D2): the
+    /// inner-loop judge, then edge, `aegis.*`, built-in, router and gateway
+    /// dispatch. Called by [`Self::dispatch_tool_core`] for every call the
+    /// gate lets through, and by the run of a stored call on its user's
+    /// approval (`approvals.rs`), with the stored arguments and the choice
+    /// the call was stored with (AEGIS ADR-126, Update of 2026-10-14, clause
+    /// 2): `call_contexts`, its stored `contexts` or its stored profile's
+    /// bindings, and `profile`, its stored `profile_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn dispatch_after_gate(
+        &self,
+        agent_id: &AgentId,
+        execution_id: crate::domain::execution::ExecutionId,
+        tenant_scope: &TenantScope,
+        security_context: &crate::domain::security_context::SecurityContext,
+        tool_name: String,
+        args: Value,
+        iteration_number: u8,
+        tool_audit_history: Vec<TrajectoryStep>,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
+        invocation_id: ToolInvocationId,
+        started_at: Instant,
+        call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
+        profile: Option<uuid::Uuid>,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        self.dispatch_after_gate_choosing(
+            agent_id,
+            execution_id,
+            tenant_scope,
+            security_context,
+            tool_name,
+            args,
+            iteration_number,
+            tool_audit_history,
+            caller_identity,
+            invocation_id,
+            started_at,
+            call_contexts,
+            // ADR-126, Update of 2026-10-07 (2), clause 3c: a stored call
+            // run on its user's approval starts with no conversation.
+            None,
+            // The stored profile is the call's, as its `_meta.profile` was
+            // (AEGIS ADR-140 D6, D12).
+            profile,
+            profile,
+        )
+        .await
+    }
+
+    /// [`Self::dispatch_after_gate`] with a conversation's choices from the
+    /// call's payload (AEGIS ADR-132 S7), handed to the gateway's acting
+    /// identity.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_after_gate_choosing(
+        &self,
+        agent_id: &AgentId,
+        execution_id: crate::domain::execution::ExecutionId,
+        tenant_scope: &TenantScope,
+        security_context: &crate::domain::security_context::SecurityContext,
+        tool_name: String,
+        mut args: Value,
+        iteration_number: u8,
+        tool_audit_history: Vec<TrajectoryStep>,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
+        invocation_id: ToolInvocationId,
+        started_at: Instant,
+        call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
+        // The conversation a starting tool keeps in the run it starts (ADR-126,
+        // Update of 2026-10-07 (2), clauses 3 and 3b); `None` for every other
+        // tool, inside an execution with a record, and on an approved re-run.
+        started_conversation: Option<&str>,
+        // The profile the call carries (the run's, else its `_meta.profile`),
+        // which a starting tool choosing nothing itself starts its run on
+        // (AEGIS ADR-140 D6).
+        run_profile: Option<uuid::Uuid>,
+        // The call's own `_meta.profile` (D12), which `aegis.schedule.create`
+        // takes as it takes `_meta.contexts`.
+        call_profile: Option<uuid::Uuid>,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        let tenant_id = &tenant_scope.authenticated_tenant;
+
+        // --- Inner-Loop Semantic Pre-Execution Validation (ADR-049) ---
+        // Agent lookup is optional — Zaru SEAL sessions use synthetic agent IDs
+        // that don't correspond to registered agents. Skip the judge pipeline
+        // when no agent manifest is available.
+        let agent = self
+            .agent_lifecycle
+            .get_agent_visible(tenant_id, *agent_id)
+            .await
+            .ok();
+
+        if let Some(ref agent) = agent {
+            if let Some(exec_spec) = &agent.manifest.spec.execution {
+                let should_skip_judge = self.tool_router.is_skip_judge(&tool_name).await;
+                if should_skip_judge {
+                    tracing::debug!(
+                        tool_name = %tool_name,
+                        "Inner-loop semantic judge skipped (skip_judge=true in node config for this tool)"
+                    );
+                } else if let Some(validation_pipeline) = &exec_spec.tool_validation {
+                    for validator in validation_pipeline {
+                        if let crate::domain::agent::ValidatorSpec::Semantic {
+                            judge_agent,
+                            criteria,
+                            min_score,
+                            min_confidence,
+                            timeout_seconds,
+                        } = validator
+                        {
+                            tracing::info!(
+                                "Running inner-loop semantic validation for tool '{}' via judge '{}'",
+                                tool_name,
+                                judge_agent
+                            );
+
+                            let judge_id = self
+                                .agent_lifecycle
+                                .lookup_agent_visible_for_tenant(tenant_id, judge_agent)
+                                .await
+                                .map_err(|e| {
+                                    SealSessionError::InternalError(format!(
+                                        "Failed to lookup judge: {e}"
+                                    ))
+                                })?
+                                .ok_or_else(|| {
+                                    // The node's configured judge, not the caller's.
+                                    SealSessionError::NotFound(format!(
+                                        "Judge agent '{judge_agent}' not found"
+                                    ))
+                                    .answered(
+                                        crate::domain::seal_session::CallerAnswer::Internal(
+                                            crate::domain::seal_session::InternalFailure::Server,
+                                        ),
+                                    )
+                                })?;
+
+                            let worker_execution = self
+                                .execution_service
+                                .get_execution_unscoped(execution_id)
+                                .await
+                                .map_err(|e| {
+                                    SealSessionError::InternalError(format!(
+                                        "Inner-loop semantic judge: cannot read execution {execution_id}: {e}"
+                                    ))
+                                })?;
+                            let execution_objective = Self::semantic_judge_task(
+                                execution_id,
+                                &worker_execution.input,
+                                agent,
+                            )?;
+                            let available_tools = self
+                                .get_available_tools_for_agent(tenant_id, *agent_id)
+                                .await
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|t| t.name)
+                                .collect::<Vec<String>>();
+                            let worker_mounts = self
+                                .volume_registry
+                                .find_all_by_execution(execution_id)
+                                .into_iter()
+                                .map(|ctx| ctx.mount_point.to_string_lossy().to_string())
+                                .collect::<Vec<String>>();
+
+                            let input = ExecutionInput {
+                                intent: None,
+                                input: Self::build_semantic_judge_payload(
+                                    execution_id,
+                                    execution_objective,
+                                    &tool_name,
+                                    &args,
+                                    available_tools,
+                                    worker_mounts,
+                                    criteria,
+                                    INNER_LOOP_VALIDATION_CONTEXT,
+                                    iteration_number,
+                                    &tool_audit_history,
+                                ),
+                                workspace_volume_id: None,
+                                workspace_volume_mount_path: None,
+                                workspace_remote_path: None,
+                                workflow_execution_id: None,
+                                attachments: Vec::new(),
+                            };
+
+                            // Start the single iteration judge as child execution
+                            let exec_id = self
+                                .execution_service
+                                .start_child_execution(judge_id, input, execution_id)
+                                .await
+                                .map_err(|e| {
+                                    SealSessionError::InternalError(format!(
+                                        "Failed to spawn judge child execution: {e}"
+                                    ))
+                                })?;
+
+                            let poll_interval_ms = JUDGE_POLL_INTERVAL_MS;
+                            let timeout_ms = timeout_seconds.saturating_mul(1000);
+                            let max_attempts = timeout_ms
+                                .saturating_add(poll_interval_ms.saturating_sub(1))
+                                / poll_interval_ms;
+                            let mut attempts = 0;
+
+                            loop {
+                                if attempts >= max_attempts {
+                                    self.publish_invocation_failed(
+                                    invocation_id,
+                                    execution_id,
+                                    *agent_id,
+                                    format!(
+                                        "Inner-loop semantic judge '{judge_agent}' timed out after {timeout_seconds} seconds"
+                                    ),
+                                );
+                                    return Err(SealSessionError::JudgeTimeout(format!(
+                                        "Inner-loop semantic judge '{judge_agent}' timed out after {timeout_seconds} seconds."
+                                    )));
+                                }
+
+                                let exec = self
+                                    .execution_service
+                                    .get_execution_for_tenant(tenant_id, exec_id)
+                                    .await
+                                    .map_err(|e| {
+                                        SealSessionError::InternalError(format!(
+                                            "Failed to get judge execution {exec_id}: {e}"
+                                        ))
+                                    })?;
+
+                                match exec.status {
+                                    crate::domain::execution::ExecutionStatus::Completed => {
+                                        let last_iter =
+                                            exec.iterations().last().ok_or_else(|| {
+                                                SealSessionError::InternalError(
+                                                    "Judge completed but has no iterations"
+                                                        .to_string(),
+                                                )
+                                            })?;
+                                        let output_str =
+                                            last_iter.output.as_ref().ok_or_else(|| {
+                                                SealSessionError::InternalError(
+                                                    "Judge completed but has no output".to_string(),
+                                                )
+                                            })?;
+
+                                        let json_str = extract_json_from_text(output_str)
+                                            .unwrap_or_else(|| output_str.clone());
+                                        let result: crate::domain::validation::GradientResult =
+                                            serde_json::from_str(&json_str).map_err(|e| {
+                                                SealSessionError::InternalError(format!(
+                                                    "Failed to parse judge output: {e}"
+                                                ))
+                                            })?;
+
+                                        if !(result.score >= *min_score
+                                            && result.confidence >= *min_confidence)
+                                        {
+                                            self.publish_invocation_failed(
+                                            invocation_id,
+                                            execution_id,
+                                            *agent_id,
+                                            format!(
+                                                "Inner-loop tool execution rejected by semantic judge \
+                                                 (Score: {:.2}, criteria_min: {:.2}). Reasoning: {}",
+                                                result.score, min_score, result.reasoning
+                                            ),
+                                        );
+                                            return Err(SealSessionError::InternalError(format!(
+                                                "Inner-loop tool execution rejected by semantic judge \
+                                                 (Score: {:.2}, criteria_min: {:.2}). Reasoning: {}",
+                                                result.score, min_score, result.reasoning,
+                                            ))
+                                            .answered(
+                                                crate::domain::seal_session::CallerAnswer::JudgeRejected(format!(
+                                                    "The semantic judge rejected this tool call \
+                                                     (score {:.2}, minimum {:.2}): {}",
+                                                    result.score, min_score, result.reasoning,
+                                                )),
+                                            ));
+                                        }
+                                        break;
+                                    }
+                                    crate::domain::execution::ExecutionStatus::Failed
+                                    | crate::domain::execution::ExecutionStatus::Cancelled => {
+                                        self.publish_invocation_failed(
+                                        invocation_id,
+                                        execution_id,
+                                        *agent_id,
+                                        "Inner-loop semantic judge execution failed or was cancelled"
+                                            .to_string(),
+                                    );
+                                        return Err(SealSessionError::InternalError("Inner-loop semantic judge execution failed or was cancelled".to_string()));
+                                    }
+                                    _ => {
+                                        tokio::time::sleep(std::time::Duration::from_millis(
+                                            poll_interval_ms,
+                                        ))
+                                        .await;
+                                        attempts += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } // end if let Some(ref agent)
+          // --- End Pre-Execution Validation ---
+
+        // Helper closure to publish invocation events based on tool result.
+        let publish_result = |result: &Result<ToolInvocationResult, SealSessionError>| match result
+        {
+            Ok(ToolInvocationResult::Direct(value)) => self.publish_invocation_completed(
+                invocation_id,
+                execution_id,
+                *agent_id,
+                value,
+                started_at,
+            ),
+            Ok(ToolInvocationResult::DispatchRequired(_)) => self.publish_invocation_completed(
+                invocation_id,
+                execution_id,
+                *agent_id,
+                &serde_json::json!({"status":"dispatch_required"}),
+                started_at,
+            ),
+            Err(e) => self.publish_invocation_failed(
+                invocation_id,
+                execution_id,
+                *agent_id,
+                e.to_string(),
+            ),
+        };
+
+        // Tenant arg injection / enforcement happens per-handler via
+        // `Self::enforce_tenant_arg(&mut args, tenant_scope)` so that any
+        // caller-supplied `tenant_id` mismatching the authenticated scope is
+        // rejected (ADR-097) instead of silently honored. The previous
+        // `entry().or_insert_with(...)` shortcut was a leak: it accepted any
+        // caller-supplied value without comparing it to the session tenant.
+
+        // ADR-117 §D: edge dispatch pre-routing hook. Resolves four cases in
+        // strict order before the standard aegis.* / builtin / MCP / SEAL
+        // chain runs:
+        //   1. args.target.edge_node_id          → DispatchToEdge
+        //   2. args.target.edge_selector         → resolve → DispatchToEdge
+        //                                          (singular) or fail with
+        //                                          MultiTargetRequiresFleetTool
+        //   3. tool descriptor `executor=="edge"` and tenant has exactly one
+        //      connected edge → DispatchToEdge that node
+        //   4. otherwise fall through to the existing routing.
+        if let Some(edge_result) = self
+            .try_dispatch_via_edge(&tool_name, &args, security_context, tenant_scope)
+            .await
+        {
+            publish_result(&edge_result);
+            return edge_result;
+        }
+
+        // Built-in orchestrator aegis.* tool dispatch chain.
+        let aegis_result = self
+            .try_dispatch_aegis_tool(
+                &tool_name,
+                &mut args,
+                execution_id,
+                *agent_id,
+                iteration_number,
+                &tool_audit_history,
+                security_context,
+                caller_identity,
+                tenant_scope,
+                started_conversation,
+                call_contexts,
+                run_profile,
+                call_profile,
+            )
+            .await;
+        if let Some(result) = aegis_result {
+            publish_result(&result);
+            return result;
+        }
+
+        // A mail tool acts for the call's person, under its run's choice
+        // and grant (AEGIS ADR-125 D4, its Update of 2026-10-07 clause 7).
+        let mail_call = if crate::application::tools::builtin_mail::is_mail_tool(&tool_name) {
+            Some(crate::application::tools::MailCall {
+                tools: self.mail_tools.as_deref(),
+                acting: self
+                    .mail_acting(
+                        *agent_id,
+                        execution_id,
+                        tenant_id,
+                        caller_identity,
+                        call_contexts,
+                    )
+                    .await,
+            })
+        } else {
+            None
+        };
+
+        // A calendar tool acts for the call's person, under its run's choice
+        // and grant (AEGIS ADR-138 K5a).
+        let calendar_call =
+            if crate::application::tools::builtin_calendar::is_calendar_tool(&tool_name) {
+                Some(crate::application::tools::CalendarCall {
+                    tools: self.calendar_tools.as_deref(),
+                    acting: self
+                        .calendar_acting(
+                            *agent_id,
+                            execution_id,
+                            tenant_id,
+                            caller_identity,
+                            call_contexts,
+                        )
+                        .await,
+                })
+            } else {
+                None
+            };
+
+        // Try invoking built-in tools (ADR-033, ADR-040, ADR-048)
+        match crate::application::tools::try_invoke_builtin(
+            &tool_name,
+            &args,
+            execution_id,
+            &self.fsal,
+            &self.volume_registry,
+            &self.web_tool_port,
+            &self.schema_registry,
+            mail_call,
+            calendar_call,
+        )
+        .await
+        {
+            Ok(crate::application::tools::BuiltinToolResult::Handled(result)) => {
+                match &result {
+                    ToolInvocationResult::Direct(value) => self.publish_invocation_completed(
+                        invocation_id,
+                        execution_id,
+                        *agent_id,
+                        value,
+                        started_at,
+                    ),
+                    ToolInvocationResult::DispatchRequired(_) => self.publish_invocation_completed(
+                        invocation_id,
+                        execution_id,
+                        *agent_id,
+                        &serde_json::json!({"status":"dispatch_required"}),
+                        started_at,
+                    ),
+                }
+                return Ok(result);
+            }
+            Ok(crate::application::tools::BuiltinToolResult::NotBuiltin) => {} // Continue to dynamic routing
+            Err(e) => {
+                self.publish_invocation_failed(
+                    invocation_id,
+                    execution_id,
+                    *agent_id,
+                    e.to_string(),
+                );
+                return Err(e);
+            }
+        }
+
+        // No builtin serves the tool: the SEAL gateway is the one path for an
+        // external tool (AEGIS ADR-132 G1, G4). The orchestrator runs no MCP
+        // server of its own, so nothing here answers for a tool it did not run.
+        // What the gateway answers reaches the caller: its result, or its
+        // refusal by code (H5), never a not-found in place of a refusal.
+        if self.own_server_family(&tool_name).is_some() {
+            if let Some(profile) = run_profile {
+                self.admit_by_profile(
+                    tenant_id,
+                    caller_identity.map(|identity| identity.sub.as_str()),
+                    profile,
+                    &tool_name,
+                    execution_id,
+                    call_contexts,
+                )
+                .await
+                .map_err(|refused| refused.into_error(profile, false))?;
+            }
+        }
+        let own_handover = self
+            .own_mcp_call(
+                tenant_id,
+                security_context,
+                caller_identity,
+                *agent_id,
+                execution_id,
+                call_contexts,
+                &tool_name,
+                &args,
+            )
+            .await?;
+        let outcome = if let Some(handover) = own_handover {
+            if let Some(map) = args.as_object_mut() {
+                map.remove("_own_mcp_binding");
+                map.remove("_context");
+            }
+            let acting = self
+                .gateway_acting(
+                    *agent_id,
+                    execution_id,
+                    tenant_id,
+                    caller_identity,
+                    call_contexts,
+                )
+                .await;
+            self.invoke_own_mcp(
+                execution_id,
+                tenant_id,
+                &acting,
+                &tool_name,
+                args,
+                &handover,
+            )
+            .await
+        } else if self.seal_gateway_url.is_some() {
+            let acting = self
+                .gateway_acting(
+                    *agent_id,
+                    execution_id,
+                    tenant_id,
+                    caller_identity,
+                    call_contexts,
+                )
+                .await;
+            self.invoke_seal_gateway_internal_grpc(
+                execution_id,
+                &tool_name,
+                args,
+                tenant_id,
+                &acting,
+            )
+            .await
+        } else {
+            Err(super::gateway::tool_not_found(&tool_name))
+        };
+        match outcome {
+            Ok(value) => {
+                self.publish_invocation_completed(
+                    invocation_id,
+                    execution_id,
+                    *agent_id,
+                    &value,
+                    started_at,
+                );
+                Ok(ToolInvocationResult::Direct(value))
+            }
+            Err(e) => {
+                // A tool nothing serves keeps the words its failure event has
+                // always carried; any other failure carries its own.
+                let message = match &e {
+                    SealSessionError::Answered {
+                        answer: crate::domain::seal_session::CallerAnswer::NotFound(_),
+                        ..
+                    } => format!("Tool not found: {tool_name}"),
+                    other => other.to_string(),
+                };
+                self.publish_invocation_failed(invocation_id, execution_id, *agent_id, message);
+                Err(e)
+            }
+        }
+    }
+
+    /// Who a mail tool's call acts for (AEGIS ADR-125's Update of
+    /// 2026-10-07 clause 7): the call's person, the calling agent and its
+    /// workflow, the choice for `imap` (the execution record's `contexts`
+    /// when the execution has a record, else the call's `_meta.contexts`),
+    /// a set of any number of mailboxes (its Update of 2026-10-07 (2)), and
+    /// whether the execution has a record.
+    async fn mail_acting(
+        &self,
+        agent_id: AgentId,
+        execution_id: crate::domain::execution::ExecutionId,
+        tenant_id: &TenantId,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
+        call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
+    ) -> crate::application::tools::builtin_mail::MailActing {
+        let has_execution_record = self
+            .execution_service
+            .get_execution_unscoped(execution_id)
+            .await
+            .is_ok();
+        // The same person, workflow and choices a remote server's call
+        // carries (AEGIS ADR-132 S7, Zaru ADR-0055 D15).
+        let acting = self
+            .gateway_acting(
+                agent_id,
+                execution_id,
+                tenant_id,
+                caller_identity,
+                call_contexts,
+            )
+            .await;
+        crate::application::tools::builtin_mail::MailActing {
+            tenant_id: tenant_id.clone(),
+            user_id: acting.user_id,
+            agent_id: acting.agent_id,
+            workflow_id: acting.workflow_id,
+            choice: acting
+                .contexts
+                .server(crate::application::tools::builtin_mail::MailActing::choice_key()),
+            has_execution_record,
+            tier: caller_identity.and_then(|identity| match &identity.identity_kind {
+                crate::domain::iam::IdentityKind::ConsumerUser { zaru_tier, .. } => {
+                    Some(zaru_tier.clone())
+                }
+                _ => None,
+            }),
+        }
+    }
+
+    /// Who a calendar tool's call acts for (AEGIS ADR-138 K5a, the mail
+    /// tools' rule): the call's person, the calling agent and its workflow,
+    /// the choice for `caldav` (the execution record's `contexts` when the
+    /// execution has a record, else the call's `_meta.contexts`), and
+    /// whether the execution has a record.
+    async fn calendar_acting(
+        &self,
+        agent_id: AgentId,
+        execution_id: crate::domain::execution::ExecutionId,
+        tenant_id: &TenantId,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
+        call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
+    ) -> crate::application::tools::builtin_calendar::CalendarActing {
+        let has_execution_record = self
+            .execution_service
+            .get_execution_unscoped(execution_id)
+            .await
+            .is_ok();
+        let acting = self
+            .gateway_acting(
+                agent_id,
+                execution_id,
+                tenant_id,
+                caller_identity,
+                call_contexts,
+            )
+            .await;
+        crate::application::tools::builtin_calendar::CalendarActing {
+            tenant_id: tenant_id.clone(),
+            user_id: acting.user_id,
+            agent_id: acting.agent_id,
+            workflow_id: acting.workflow_id,
+            choice: acting
+                .contexts
+                .server(crate::application::tools::builtin_calendar::CalendarActing::choice_key()),
+            has_execution_record,
+        }
+    }
+
+    /// The profile a call carries and its person (AEGIS ADR-140 D7): for an
+    /// execution with a record, the record's `profile` and initiating
+    /// person; for a session with no record, the call's `_meta.profile` and
+    /// the caller.
+    async fn profile_of_call(
+        &self,
+        execution_id: crate::domain::execution::ExecutionId,
+        call_profile: Option<uuid::Uuid>,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
+    ) -> Option<(uuid::Uuid, Option<String>, bool)> {
+        match self
+            .execution_service
+            .get_execution_unscoped(execution_id)
+            .await
+        {
+            Ok(execution) => execution
+                .input
+                .profile()
+                .map(|profile| (profile, execution.initiating_user_sub.clone(), true)),
+            Err(_) => call_profile.map(|profile| {
+                (
+                    profile,
+                    crate::application::execution::person_sub(caller_identity),
+                    false,
+                )
+            }),
+        }
+    }
+
+    /// A conversation call's `contexts` from its profile (AEGIS ADR-140 D6,
+    /// D12): the profile's active bindings, read as `person`'s.
+    pub(super) async fn profile_contexts(
+        &self,
+        tenant_id: &TenantId,
+        person: Option<&str>,
+        profile: uuid::Uuid,
+    ) -> Result<crate::domain::execution::ExecutionContexts, SealSessionError> {
+        use crate::application::profile_service::ProfileError;
+        let profiles = self.run_profiles.as_ref().ok_or_else(|| {
+            SealSessionError::InvalidArguments(
+                crate::domain::profile::UNAVAILABLE_REFUSAL.to_string(),
+            )
+        })?;
+        match profiles.contexts_of(tenant_id, person, profile).await {
+            Ok(map) => Ok(crate::domain::execution::ExecutionContexts::from_value(
+                Some(&Value::Object(self.resolve_former_contexts(map)?)),
+            )),
+            Err(ProfileError::NotFound) => Err(profile_gone()),
+            Err(e) => Err(SealSessionError::InternalError(format!(
+                "reading the call's profile failed: {e}"
+            ))),
+        }
+    }
+
+    /// AEGIS ADR-140 D2, D7: whether the run's profile lets `tool_name`
+    /// through, read now; `Err` carries the refusal. A profile
+    /// that can no longer be read (deleted, or not the person's) refuses
+    /// every tool of `mail`, `calendar` and of each server the run chose
+    /// bindings for (the reading R2).
+    async fn admit_by_profile(
+        &self,
+        tenant_id: &TenantId,
+        person: Option<&str>,
+        profile: uuid::Uuid,
+        tool_name: &str,
+        execution_id: crate::domain::execution::ExecutionId,
+        call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
+    ) -> Result<(), ProfileRefusal> {
+        use crate::application::profile_service::ProfileError;
+        let read = match self.run_profiles.as_ref() {
+            Some(profiles) => profiles.admission_of(tenant_id, person, profile).await,
+            None => Err(ProfileError::Refused(
+                crate::domain::profile::UNAVAILABLE_REFUSAL.to_string(),
+            )),
+        };
+        let unreadable = match read {
+            Ok(admission) if self.profile_admits(&admission, tool_name) => return Ok(()),
+            Ok(_) => return Err(ProfileRefusal::NotAdmitted),
+            Err(ProfileError::NotFound) => ProfileRefusal::Gone,
+            Err(ProfileError::Refused(sentence)) => ProfileRefusal::Other(sentence),
+            Err(e) => ProfileRefusal::Other(format!("reading the run's profile failed: {e}")),
+        };
+        let family = tool_name.split('.').next().unwrap_or(tool_name);
+        let contexts = match self
+            .execution_service
+            .get_execution_unscoped(execution_id)
+            .await
+        {
+            Ok(execution) => self
+                .remote_tool_former_names
+                .execution_contexts(execution.input.contexts()),
+            Err(_) => call_contexts.cloned().unwrap_or_default(),
+        };
+        let governed = tool_name.contains('.')
+            && (family == crate::application::profile_service::MAIL_FAMILY
+                || family == crate::application::profile_service::CALENDAR_FAMILY
+                || self.own_server_family(tool_name).is_some()
+                || contexts.servers().any(|(server, _)| server == family));
+        if governed {
+            Err(unreadable)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A `contexts` map with each server read by its own name (Carbon
+    /// Forge ADR-0198, Update of 2026-10-21, R3 step 1); a server named
+    /// twice with a `null` beside a choice is refused before anything runs.
+    pub(super) fn resolve_former_contexts(
+        &self,
+        map: serde_json::Map<String, Value>,
+    ) -> Result<serde_json::Map<String, Value>, SealSessionError> {
+        self.remote_tool_former_names
+            .contexts(map)
+            .map_err(SealSessionError::InvalidArguments)
+    }
+
+    /// Whether `admission` lets `tool_name` through (AEGIS ADR-140 D2, D7),
+    /// the tool read by every name of its server (Carbon Forge ADR-0198,
+    /// Update of 2026-10-21, R3 step 1): the profile governs it when it
+    /// governs any of them, and its list admits it when a pattern admits
+    /// any of them.
+    pub(super) fn profile_admits(
+        &self,
+        admission: &crate::application::profile_service::ProfileAdmission,
+        tool_name: &str,
+    ) -> bool {
+        if self.own_server_family(tool_name).is_some() {
+            let family = tool_name.split('.').next().unwrap_or(tool_name);
+            return admission.families.iter().any(|have| have == family);
+        }
+        let spellings = self.remote_tool_former_names.spellings(tool_name);
+        let governed = spellings.iter().any(|tool| admission.governs(tool));
+        !governed || spellings.iter().any(|tool| admission.tools.admits(tool))
+    }
+
+    /// The conversation of a call (AEGIS ADR-126, Update of 2026-10-07 (2),
+    /// clauses 2, 3, 3a, 3b and 3d). For an execution with a record, the
+    /// gate takes the record's `conversation_id` (a UUID string only) and a
+    /// starting tool keeps none; for a session with no record (a
+    /// conversation's call, or a record that cannot be read), both take the
+    /// call's `_meta.conversation_id`.
+    async fn conversation_of_call(
+        &self,
+        execution_id: crate::domain::execution::ExecutionId,
+        call_conversation: Option<&str>,
+    ) -> CallConversation {
+        match self
+            .execution_service
+            .get_execution_unscoped(execution_id)
+            .await
+        {
+            // Clauses 3, 3a and 3b: a run's record names its conversation
+            // for the gate; a start inside it keeps none.
+            Ok(execution) => CallConversation {
+                gated: execution.input.conversation_id().map(str::to_string),
+                started: None,
+            },
+            // Clauses 2 and 3d: a session with no record, or a record that
+            // cannot be read, takes the call's own.
+            Err(_) => CallConversation {
+                gated: call_conversation.map(str::to_string),
+                started: call_conversation.map(str::to_string),
+            },
+        }
+    }
+
+    /// Attempt to dispatch an aegis.* tool by name. Returns `Some(result)` if
+    /// the tool name matched an aegis.* handler, `None` if it should fall through
+    /// to the builtin / gateway chain.
+    #[allow(clippy::too_many_arguments)]
+    /// `aegis.image.generate` (AEGIS ADR-143 I2): generate `count` images
+    /// from `prompt` with the alias named, or the node's first image
+    /// generation alias, and write each as a file. Inside an execution, to
+    /// the execution's workspace volume at `/workspace/generated/<n>.<ext>`,
+    /// each recorded as a produced file of the call's iteration; called out
+    /// of band (a session whose execution has no record: a person's
+    /// conversation), to the person's `chat-attachments` volume under
+    /// `generated/`. Each file's extension follows the image's content type
+    /// ([`generated_image_extension`]). The answer is `{files: [{volume_id,
+    /// path, content_type, size_bytes}]}` and names no URL. Every refusal is
+    /// answered before the provider is called.
+    async fn invoke_aegis_image_generate_tool(
+        &self,
+        args: &Value,
+        execution_id: crate::domain::execution::ExecutionId,
+        iteration_number: u8,
+        tenant_id: &TenantId,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        let request = self.image_request(args)?;
+
+        // Where the files go is settled before the provider is called.
+        let in_run = self
+            .execution_service
+            .get_execution_unscoped(execution_id)
+            .await
+            .is_ok();
+        let target = if in_run {
+            let Some(executions) = self.execution_repository.as_ref() else {
+                return Err(SealSessionError::InternalError(
+                    "image generation in a run is not configured on this node".to_string(),
+                )
+                .answered(crate::domain::seal_session::CallerAnswer::Internal(
+                    crate::domain::seal_session::InternalFailure::Server,
+                )));
+            };
+            let volume = self
+                .volume_registry
+                .find_by_execution_and_path(execution_id, "/workspace/generated")
+                .or_else(|| {
+                    self.volume_registry
+                        .find_primary_workspace_by_execution(execution_id)
+                })
+                .ok_or_else(|| {
+                    SealSessionError::NotFound(format!(
+                        "No volume registered for execution {execution_id}"
+                    ))
+                    .answered(
+                        crate::domain::seal_session::CallerAnswer::Internal(
+                            crate::domain::seal_session::InternalFailure::Server,
+                        ),
+                    )
+                })?;
+            GeneratedTarget::Run {
+                executions: executions.clone(),
+                volume,
+            }
+        } else {
+            let user_id =
+                crate::application::execution::person_sub(caller_identity).ok_or_else(|| {
+                    SealSessionError::InvalidArguments(
+                        "image generation out of a run is for a person's conversation, and this call has no person".to_string(),
+                    )
+                })?;
+            let (Some(files), Some(volumes)) = (
+                self.file_operations_service.as_ref(),
+                self.user_volume_service.as_ref(),
+            ) else {
+                return Err(SealSessionError::InternalError(
+                    "image generation in a conversation is not configured on this node".to_string(),
+                )
+                .answered(crate::domain::seal_session::CallerAnswer::Internal(
+                    crate::domain::seal_session::InternalFailure::Server,
+                )));
+            };
+            let tier = caller_identity
+                .and_then(|identity| match &identity.identity_kind {
+                    crate::domain::iam::IdentityKind::ConsumerUser { zaru_tier, .. } => {
+                        Some(zaru_tier.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or(crate::domain::iam::ZaruTier::Free);
+            GeneratedTarget::Person {
+                files: files.clone(),
+                volumes: volumes.clone(),
+                user_id,
+                tier,
+            }
+        };
+
+        let generated = Self::generate_images(&request).await?;
+
+        let mut answered = Vec::with_capacity(generated.images.len());
+        match target {
+            GeneratedTarget::Run { executions, volume } => {
+                let produced = self
+                    .write_generated_to_run(
+                        &executions,
+                        execution_id,
+                        iteration_number,
+                        &volume,
+                        "/generated",
+                        &generated.images,
+                    )
+                    .await?;
+                for file in produced {
+                    answered.push(serde_json::json!({
+                        "volume_id": volume.volume_id.to_string(),
+                        "path": file.path,
+                        "content_type": file.content_type,
+                        "size_bytes": file.size_bytes,
+                    }));
+                }
+            }
+            GeneratedTarget::Person {
+                files,
+                volumes,
+                user_id,
+                tier,
+            } => {
+                let volume_id = volumes
+                    .find_or_provision_chat_attachments(tenant_id, &user_id, &tier)
+                    .await
+                    .map_err(|e| {
+                        SealSessionError::InternalError(format!(
+                            "the attachments volume failed: {e}"
+                        ))
+                        .answered(
+                            crate::domain::seal_session::CallerAnswer::Internal(
+                                crate::domain::seal_session::InternalFailure::Server,
+                            ),
+                        )
+                    })?;
+                let batch = uuid::Uuid::new_v4();
+                for (i, image) in generated.images.iter().enumerate() {
+                    let path = format!(
+                        "generated/{batch}/{}.{}",
+                        i + 1,
+                        generated_image_extension(&image.content_type)
+                    );
+                    files
+                        .write_file_for_tier(
+                            &volume_id,
+                            tenant_id,
+                            &user_id,
+                            &path,
+                            &image.bytes,
+                            &tier,
+                        )
+                        .await
+                        .map_err(|e| match e {
+                            crate::application::file_operations_service::FileOperationsError::FileTooLarge => {
+                                SealSessionError::InvalidArguments(
+                                    "a generated image is larger than your plan's file limit"
+                                        .to_string(),
+                                )
+                            }
+                            other => SealSessionError::InternalError(format!(
+                                "saving a generated image failed: {other}"
+                            ))
+                            .answered(crate::domain::seal_session::CallerAnswer::Internal(
+                    crate::domain::seal_session::InternalFailure::Server,
+                )),
+                        })?;
+                    answered.push(serde_json::json!({
+                        "volume_id": volume_id.to_string(),
+                        "path": path,
+                        "content_type": image.content_type,
+                        "size_bytes": image.bytes.len(),
+                    }));
+                }
+            }
+        }
+        let fetch = generated_fetch_sentence(&answered);
+        Ok(ToolInvocationResult::Direct(
+            serde_json::json!({ "files": answered, "fetch": fetch }),
+        ))
+    }
+
+    /// What an image generation call asks for, every refusal answered
+    /// before the provider is called (AEGIS ADR-143 I2): the prompt, the
+    /// count (1 to 4, default 1), the size, and the alias named or the
+    /// node's first image generation alias, with its provider.
+    fn image_request(&self, args: &Value) -> Result<ImageRequest, SealSessionError> {
+        use crate::domain::vision::IMAGE_COUNT_MAX;
+
+        let prompt = args
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                SealSessionError::InvalidArguments(
+                    "'prompt' is required: what the image shows".to_string(),
+                )
+            })?;
+        let count = match args.get("count") {
+            None | Some(Value::Null) => 1,
+            Some(value) => value
+                .as_u64()
+                .filter(|n| (1..=u64::from(IMAGE_COUNT_MAX)).contains(n))
+                .map(|n| n as u8)
+                .ok_or_else(|| {
+                    SealSessionError::InvalidArguments(format!("'count' is 1 to {IMAGE_COUNT_MAX}"))
+                })?,
+        };
+        let size = args.get("size").and_then(Value::as_str).map(str::to_string);
+        let aliases = self
+            .image_generation
+            .as_ref()
+            .map(|models| models.image_generation_aliases())
+            .unwrap_or_default();
+        let Some(models) = self
+            .image_generation
+            .as_ref()
+            .filter(|_| !aliases.is_empty())
+        else {
+            return Err(SealSessionError::InvalidArguments(
+                crate::domain::vision::NO_IMAGE_GENERATION_MODEL.to_string(),
+            ));
+        };
+        let alias = match args.get("alias").and_then(Value::as_str) {
+            Some(alias) => alias.to_string(),
+            None => aliases[0].clone(),
+        };
+        let provider = models.image_provider(&alias).ok_or_else(|| {
+            SealSessionError::InvalidArguments(format!(
+                "'{alias}' is not an image generation model; the image generation models are {}",
+                aliases.join(", ")
+            ))
+        })?;
+        Ok(ImageRequest {
+            prompt: prompt.to_string(),
+            count,
+            size,
+            alias,
+            provider,
+        })
+    }
+
+    /// Call the request's provider: a refusal of the request is the
+    /// caller's, any other failure the provider's.
+    async fn generate_images(
+        request: &ImageRequest,
+    ) -> Result<crate::domain::vision::ImageResponse, SealSessionError> {
+        use crate::domain::vision::{ImageOptions, VisionError};
+        request
+            .provider
+            .generate_image(
+                &request.prompt,
+                &ImageOptions {
+                    size: request.size.clone(),
+                    count: request.count,
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                VisionError::InvalidInput(message) => SealSessionError::InvalidArguments(format!(
+                    "the image generation model refused the request: {message}"
+                )),
+                // A provider's rate limit, already retried by the adapter, is
+                // told in the person's words under the upstream failure's
+                // code, whose answer carries `Retry-After`: the tool error
+                // codes have no rate-limit code of an upstream's own
+                // (`RATE_LIMIT_EXCEEDED` is the caller's own policy limit).
+                VisionError::RateLimit => SealSessionError::UpstreamUnavailable(
+                    "The image model is busy; try again in a moment.".to_string(),
+                ),
+                other => SealSessionError::UpstreamUnavailable(format!(
+                    "the image generation model '{}' failed: {other}",
+                    request.alias
+                )),
+            })
+    }
+
+    /// Write `images` into `volume` under the volume-local directory `dir`
+    /// (`/generated`, or a workflow step's `path`), numbered on from the
+    /// files already there, and record each as a produced file of the
+    /// execution's iteration `iteration_number`. Answers the files recorded.
+    async fn write_generated_to_run(
+        &self,
+        executions: &Arc<dyn crate::domain::repository::ExecutionRepository>,
+        execution_id: crate::domain::execution::ExecutionId,
+        iteration_number: u8,
+        volume: &crate::infrastructure::nfs::server::NfsVolumeContext,
+        dir: &str,
+        images: &[crate::domain::vision::Image],
+    ) -> Result<Vec<crate::domain::execution::ProducedFile>, SealSessionError> {
+        let produced = self.write_generated_files(volume, dir, images).await?;
+        self.record_generated_files(executions, execution_id, iteration_number, produced.clone())
+            .await?;
+        Ok(produced)
+    }
+
+    /// Write each image into `volume` under `dir`, numbered on from the files
+    /// already there, as the volume's execution or, for a volume of a
+    /// workflow execution, as that workflow execution; recording nothing.
+    async fn write_generated_files(
+        &self,
+        volume: &crate::infrastructure::nfs::server::NfsVolumeContext,
+        dir: &str,
+        images: &[crate::domain::vision::Image],
+    ) -> Result<Vec<crate::domain::execution::ProducedFile>, SealSessionError> {
+        let policy = &volume.policy;
+        let first = self
+            .fsal
+            .readdir(
+                volume.execution_id,
+                volume.volume_id,
+                dir,
+                policy,
+                None,
+                None,
+                volume.workflow_execution_id,
+            )
+            .await
+            .map(|entries| entries.len())
+            .unwrap_or(0)
+            + 1;
+        // A volume of a workflow execution is that execution's to write.
+        let handle = match volume.workflow_execution_id {
+            Some(run) => {
+                crate::domain::fsal::AegisFileHandle::new_for_workflow(run, volume.volume_id, "/")
+            }
+            None => crate::domain::fsal::AegisFileHandle::new(
+                volume.execution_id,
+                volume.volume_id,
+                "/",
+            ),
+        };
+        let mut produced = Vec::with_capacity(images.len());
+        for (i, image) in images.iter().enumerate() {
+            let in_volume = format!(
+                "{dir}/{}.{}",
+                first + i,
+                generated_image_extension(&image.content_type)
+            );
+            let write_failed = |e: crate::domain::fsal::FsalError| {
+                SealSessionError::InternalError(format!("saving a generated image failed: {e}"))
+                    .answered(crate::domain::seal_session::CallerAnswer::Internal(
+                        crate::domain::seal_session::InternalFailure::Server,
+                    ))
+            };
+            self.fsal
+                .create_file(crate::domain::fsal::CreateFsalFileRequest {
+                    execution_id: volume.execution_id,
+                    volume_id: volume.volume_id,
+                    path: &in_volume,
+                    policy,
+                    emit_event: false,
+                    caller_node_id: None,
+                    host_node_id: None,
+                    workflow_execution_id: volume.workflow_execution_id,
+                })
+                .await
+                .map_err(write_failed)?;
+            self.fsal
+                .write(&handle, &in_volume, policy, 0, &image.bytes)
+                .await
+                .map_err(write_failed)?;
+            produced.push(crate::domain::execution::ProducedFile {
+                path: format!("/workspace{in_volume}"),
+                size_bytes: image.bytes.len() as u64,
+                content_type: image.content_type.clone(),
+                volume_id: Some(volume.volume_id),
+                path_in_volume: Some(in_volume),
+                declared: true,
+            });
+        }
+        Ok(produced)
+    }
+
+    /// The workflow interpreter's own image generation step (AEGIS ADR-143
+    /// I5a): `aegis.image.generate`'s call for the workflow execution `run`.
+    /// Generates `count` images (default 1) from the step's `prompt` and
+    /// writes them into the workflow execution's volume under the step's
+    /// `path` (default `generated/`). In a run with an agent execution, the
+    /// volume is the one its latest agent execution mounted, and each image
+    /// is recorded as a produced file of that execution, as the tool records
+    /// a run's. In a run with none (an `image_generate` state before or
+    /// without any Agent state), the volume is one the workflow execution
+    /// owns (found, else made for it: `workflow_owned_volume`), and
+    /// no produced file is recorded, there being no agent execution to
+    /// record it on; the answer's `files` are the record. A refusal the tool
+    /// would answer its caller (no image generation model, the count, the
+    /// size, an empty prompt), a run whose record has ended, and a run with
+    /// no volume where none can be made are the answer's `sentence`, with no
+    /// file written; a run with no record is
+    /// [`ImageGenerateError::RunNotFound`]; a provider failure is
+    /// [`ImageGenerateError::Failed`] in the provider's words.
+    pub async fn run_image_generate(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        step: &ImageGenerateStep,
+    ) -> Result<ImageGenerateAnswer, ImageGenerateError> {
+        let refused = |sentence: String| ImageGenerateAnswer {
+            files: Vec::new(),
+            sentence: Some(sentence),
+        };
+        let mut args = serde_json::json!({ "prompt": step.prompt });
+        if let Some(alias) = &step.alias {
+            args["alias"] = serde_json::json!(alias);
+        }
+        if let Some(size) = &step.size {
+            args["size"] = serde_json::json!(size);
+        }
+        if let Some(count) = step.count {
+            args["count"] = serde_json::json!(count);
+        }
+        let request = match self.image_request(&args) {
+            Ok(request) => request,
+            Err(SealSessionError::InvalidArguments(sentence)) => return Ok(refused(sentence)),
+            Err(other) => return Err(ImageGenerateError::Failed(step_failure(other))),
+        };
+        let dir = match step_directory(step.path.as_deref()) {
+            Ok(dir) => dir,
+            Err(sentence) => return Ok(refused(sentence.to_string())),
+        };
+
+        let runs =
+            self.workflow_execution_repo
+                .as_ref()
+                .ok_or(ImageGenerateError::NotConfigured(
+                    "the workflow execution store",
+                ))?;
+        let record = runs
+            .find_by_id_for_tenant(tenant_id, crate::domain::execution::ExecutionId(run))
+            .await
+            .map_err(|e| ImageGenerateError::Failed(e.to_string()))?
+            .ok_or_else(|| {
+                ImageGenerateError::RunNotFound(format!("workflow execution {run} is not found"))
+            })?;
+        if matches!(
+            record.status,
+            crate::domain::execution::ExecutionStatus::Completed
+                | crate::domain::execution::ExecutionStatus::Failed
+                | crate::domain::execution::ExecutionStatus::Cancelled
+        ) {
+            return Ok(refused(STEP_RUN_HAS_ENDED.to_string()));
+        }
+
+        // Where the files go is settled before the provider is called.
+        let executions = self
+            .execution_repository
+            .as_ref()
+            .ok_or(ImageGenerateError::NotConfigured("the execution store"))?;
+        let agent_execution = executions
+            .find_by_workflow_execution_for_tenant(tenant_id, run)
+            .await
+            .map_err(|e| ImageGenerateError::Failed(e.to_string()))?
+            .pop();
+        let (volume, record_on) = match agent_execution {
+            Some(execution) => match self.workflow_run_volume(&execution, run) {
+                Some(volume) => (volume, Some(execution.id)),
+                None => return Ok(refused(STEP_RUN_HAS_NO_VOLUME.to_string())),
+            },
+            None => match self.workflow_owned_volume(tenant_id, run).await {
+                Some(volume) => (volume, None),
+                None => return Ok(refused(STEP_RUN_HAS_NO_VOLUME.to_string())),
+            },
+        };
+
+        let generated = match Self::generate_images(&request).await {
+            Ok(generated) => generated,
+            Err(SealSessionError::InvalidArguments(sentence)) => return Ok(refused(sentence)),
+            Err(other) => return Err(ImageGenerateError::Failed(step_failure(other))),
+        };
+        let produced = match record_on {
+            Some(execution_id) => {
+                self.write_generated_to_run(
+                    executions,
+                    execution_id,
+                    0,
+                    &volume,
+                    &dir,
+                    &generated.images,
+                )
+                .await
+            }
+            None => {
+                self.write_generated_files(&volume, &dir, &generated.images)
+                    .await
+            }
+        }
+        .map_err(|e| ImageGenerateError::Failed(step_failure(e)))?;
+        Ok(ImageGenerateAnswer {
+            files: produced
+                .into_iter()
+                .map(|file| GeneratedImageFile {
+                    volume_id: volume.volume_id,
+                    path: file
+                        .path_in_volume
+                        .as_deref()
+                        .unwrap_or_default()
+                        .trim_start_matches('/')
+                        .to_string(),
+                    content_type: file.content_type,
+                    size_bytes: file.size_bytes,
+                })
+                .collect(),
+            sentence: None,
+        })
+    }
+
+    /// The workflow execution `run`'s workspace volume as its agent
+    /// execution mounted it: the volume its record names, by the gateway's
+    /// registration where there is one, else at the record's mount path;
+    /// with no volume on the record, the execution's primary workspace
+    /// registered for `run`.
+    fn workflow_run_volume(
+        &self,
+        execution: &crate::domain::execution::Execution,
+        run: uuid::Uuid,
+    ) -> Option<crate::infrastructure::nfs::server::NfsVolumeContext> {
+        let of_run = |ctx: &crate::infrastructure::nfs::server::NfsVolumeContext| {
+            ctx.workflow_execution_id == Some(run)
+        };
+        let Some(volume_id) = execution.input.workspace_volume_id else {
+            return self
+                .volume_registry
+                .find_primary_workspace_by_execution(execution.id)
+                .filter(of_run);
+        };
+        self.volume_registry
+            .lookup(volume_id)
+            .filter(of_run)
+            .or_else(|| {
+                Some(crate::infrastructure::nfs::server::NfsVolumeContext {
+                    execution_id: execution.id,
+                    volume_id,
+                    workflow_execution_id: Some(run),
+                    run_repository: None,
+                    container_uid: 1000,
+                    container_gid: 1000,
+                    policy: crate::domain::fsal::FsalAccessPolicy {
+                        read: vec!["/*".to_string()],
+                        write: vec!["/*".to_string()],
+                    },
+                    mount_point: execution
+                        .input
+                        .workspace_volume_mount_path
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from("/workspace")),
+                    remote_path: execution
+                        .input
+                        .workspace_remote_path
+                        .clone()
+                        .unwrap_or_default(),
+                })
+            })
+    }
+
+    /// The volume the workflow execution `run` of `tenant_id` owns for its
+    /// steps' files when no agent execution of it has mounted one: the
+    /// volume registered with the gateway for `run` at `/workspace` and
+    /// owned by `run`; else the run's own `workspace-<run>` volume in the
+    /// store, owned by `run`; else one made for it by the volume service,
+    /// owned by `run`, as a step's copy of its run's attachments is made.
+    /// A volume found in the store or made is registered with the gateway
+    /// for `run` at `/workspace`, so a later step finds it and the gateway
+    /// serves it as the workflow execution's. `None`: none is found and none
+    /// can be made (no volume service on this node, or its creation failed).
+    async fn workflow_owned_volume(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+    ) -> Option<crate::infrastructure::nfs::server::NfsVolumeContext> {
+        use crate::domain::volume::{StorageClass, VolumeOwnership, VolumeStatus};
+        let owner = VolumeOwnership::workflow(run);
+        let store = self.fsal.volume_repository();
+        let the_runs = |volume: &crate::domain::volume::Volume| {
+            volume.ownership == owner
+                && &volume.tenant_id == tenant_id
+                && matches!(
+                    volume.status,
+                    VolumeStatus::Available | VolumeStatus::Attached
+                )
+        };
+
+        let mut registered: Vec<_> = self
+            .volume_registry
+            .list_volumes()
+            .into_iter()
+            .filter_map(|id| self.volume_registry.lookup(id))
+            .filter(|ctx| {
+                ctx.workflow_execution_id == Some(run)
+                    && ctx.mount_point == std::path::Path::new(RUN_VOLUME_MOUNT)
+            })
+            .collect();
+        registered.sort_by_key(|ctx| ctx.volume_id.to_string());
+        for ctx in registered {
+            if let Ok(Some(volume)) = store.find_by_id(ctx.volume_id).await {
+                if the_runs(&volume) {
+                    return Some(ctx);
+                }
+            }
+        }
+
+        let name = format!("workspace-{run}");
+        let stored = match store.find_by_ownership(&owner).await {
+            Ok(volumes) => volumes
+                .into_iter()
+                .find(|volume| volume.name == name && the_runs(volume)),
+            Err(e) => {
+                tracing::warn!(workflow_execution_id = %run, error = %e, "The volumes a run owns could not be read");
+                None
+            }
+        };
+        let volume = match stored {
+            Some(volume) => volume,
+            None => {
+                let volumes = &self.user_volume_service.as_ref()?.volume_service;
+                let made = async {
+                    let id = volumes
+                        .create_volume(
+                            name,
+                            tenant_id.clone(),
+                            StorageClass::ephemeral_hours(24),
+                            RUN_VOLUME_SIZE_MB,
+                            owner,
+                        )
+                        .await?;
+                    volumes.get_volume(id).await
+                }
+                .await;
+                match made {
+                    Ok(volume) => volume,
+                    Err(e) => {
+                        tracing::warn!(workflow_execution_id = %run, error = %e, "A run's volume for its generated images could not be made");
+                        return None;
+                    }
+                }
+            }
+        };
+        let mount_point = PathBuf::from(RUN_VOLUME_MOUNT);
+        let registration = crate::application::nfs_gateway::VolumeRegistration {
+            volume_id: volume.id,
+            execution_id: crate::domain::execution::ExecutionId(run),
+            workflow_execution_id: Some(run),
+            run_repository: None,
+            container_uid: 1000,
+            container_gid: 1000,
+            policy: crate::domain::fsal::FsalAccessPolicy {
+                read: vec!["/*".to_string()],
+                write: vec!["/*".to_string()],
+            },
+            remote_path: volume
+                .to_mount(
+                    mount_point.clone(),
+                    crate::domain::volume::AccessMode::ReadWrite,
+                )
+                .remote_path,
+            mount_point,
+        };
+        self.volume_registry.register(registration);
+        self.volume_registry.lookup(volume.id)
+    }
+
+    /// Record `produced` on the call's iteration of the execution, or on its
+    /// current iteration where the call names none (a call over SEAL carries
+    /// iteration 0).
+    async fn record_generated_files(
+        &self,
+        executions: &Arc<dyn crate::domain::repository::ExecutionRepository>,
+        execution_id: crate::domain::execution::ExecutionId,
+        iteration_number: u8,
+        produced: Vec<crate::domain::execution::ProducedFile>,
+    ) -> Result<(), SealSessionError> {
+        let record_failed = |e: String| {
+            SealSessionError::InternalError(format!(
+                "recording a generated image as a produced file failed: {e}"
+            ))
+            .answered(crate::domain::seal_session::CallerAnswer::Internal(
+                crate::domain::seal_session::InternalFailure::Server,
+            ))
+        };
+        let mut execution = executions
+            .find_by_id_unscoped(execution_id)
+            .await
+            .map_err(|e| record_failed(e.to_string()))?
+            .ok_or_else(|| record_failed(format!("no execution {execution_id}")))?;
+        let iteration = if iteration_number == 0 {
+            execution
+                .iterations()
+                .last()
+                .map(|i| i.number)
+                .ok_or_else(|| record_failed("the execution has no iteration".to_string()))?
+        } else {
+            iteration_number
+        };
+        execution
+            .store_produced_files(iteration, produced)
+            .map_err(|e| record_failed(e.to_string()))?;
+        let tenant_id = execution.tenant_id.clone();
+        executions
+            .save_for_tenant(&tenant_id, &execution)
+            .await
+            .map_err(|e| record_failed(e.to_string()))
+    }
+
+    async fn try_dispatch_aegis_tool(
+        &self,
+        tool_name: &str,
+        args: &mut Value,
+        execution_id: crate::domain::execution::ExecutionId,
+        agent_id: AgentId,
+        iteration_number: u8,
+        tool_audit_history: &[TrajectoryStep],
+        security_context: &crate::domain::security_context::SecurityContext,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
+        tenant_scope: &TenantScope,
+        started_conversation: Option<&str>,
+        // A conversation's choices from the call's payload (AEGIS ADR-132
+        // S7), which `aegis.schedule.create` takes when it carries none.
+        call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
+        run_profile: Option<uuid::Uuid>,
+        call_profile: Option<uuid::Uuid>,
+    ) -> Option<Result<ToolInvocationResult, SealSessionError>> {
+        // ADR-126, Update of 2026-10-07 (2), clauses 3 and 3a: a starting
+        // tool's handler keeps, from its `args`, only the conversation
+        // written here; whatever the call itself wrote there is removed.
+        if STARTING_TOOLS.contains(&tool_name) {
+            super::context_args::put_conversation(args, started_conversation);
+            // AEGIS ADR-140 D6: a start that chooses nothing itself starts
+            // its run on the profile the call carries.
+            super::context_args::give_profile(args, run_profile);
+        }
+        // AEGIS ADR-157 D2: the tenant's host state.
+        if super::host_states::HOST_STATE_TOOLS.contains(&tool_name) {
+            return Some(
+                self.invoke_aegis_host_state_tool(
+                    tool_name,
+                    args,
+                    execution_id,
+                    caller_identity,
+                    tenant_scope,
+                )
+                .await,
+            );
+        }
+        // AEGIS ADR-139 N11: the person's schedules.
+        if super::schedules::SCHEDULE_TOOLS.contains(&tool_name) {
+            return Some(
+                self.invoke_aegis_schedule_tool(
+                    tool_name,
+                    args,
+                    execution_id,
+                    caller_identity,
+                    tenant_scope,
+                    call_contexts,
+                    call_profile,
+                )
+                .await,
+            );
+        }
+        match tool_name {
+            "aegis.image.generate" => Some(
+                self.invoke_aegis_image_generate_tool(
+                    args,
+                    execution_id,
+                    iteration_number,
+                    &tenant_scope.authenticated_tenant,
+                    caller_identity,
+                )
+                .await,
+            ),
+            "aegis.agent.create" => {
+                // The calling agent's name reaches the generator's floor
+                // (AEGIS ADR-005 O7d).
+                let caller = self.calling_agent_name(tenant_scope, agent_id).await;
+                Some(
+                    self.invoke_aegis_agent_create_tool(args, tenant_scope, caller.as_deref())
+                        .await,
+                )
+            }
+            "aegis.agent.update" => {
+                let caller = self.calling_agent_name(tenant_scope, agent_id).await;
+                Some(
+                    self.invoke_aegis_agent_update_tool(args, tenant_scope, caller.as_deref())
+                        .await,
+                )
+            }
+            "aegis.agent.delete" => Some(
+                self.invoke_aegis_agent_delete_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.agent.generate" => Some(
+                self.invoke_aegis_agent_generate_tool(
+                    args,
+                    security_context,
+                    caller_identity,
+                    tenant_scope,
+                )
+                .await,
+            ),
+            "aegis.agent.export" => Some(
+                self.invoke_aegis_agent_export_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.agent.list" => Some(self.invoke_aegis_agent_list_tool(args, tenant_scope).await),
+            "aegis.agent.logs" => Some(self.invoke_aegis_agent_logs_tool(args, tenant_scope).await),
+            "aegis.workflow.delete" => Some(
+                self.invoke_aegis_workflow_delete_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.validate" => Some(self.invoke_aegis_workflow_validate_tool(args).await),
+            "aegis.workflow.run" => Some(
+                self.invoke_aegis_workflow_run_tool(
+                    args,
+                    security_context,
+                    caller_identity,
+                    tenant_scope,
+                )
+                .await,
+            ),
+            "aegis.workflow.executions.list" => Some(
+                self.invoke_aegis_workflow_execution_list_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.executions.get" => Some(
+                self.invoke_aegis_workflow_execution_get_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.status" => Some(
+                self.invoke_aegis_workflow_status_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.generate" => Some(
+                self.invoke_aegis_workflow_generate_tool(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.logs" => Some(
+                self.invoke_aegis_workflow_logs_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.wait" => Some(
+                self.invoke_aegis_workflow_wait_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.cancel" => Some(
+                self.invoke_aegis_workflow_cancel_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.signal" => Some(
+                self.invoke_aegis_workflow_signal_tool(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.remove" => Some(
+                self.invoke_aegis_workflow_remove_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.list" => Some(
+                self.invoke_aegis_workflow_list_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.promote" => Some(
+                self.invoke_aegis_workflow_promote_tool(args, security_context, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.demote" => Some(
+                self.invoke_aegis_workflow_demote_tool(args, security_context, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.export" => Some(
+                self.invoke_aegis_workflow_export_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.update" => Some(
+                self.invoke_aegis_workflow_update_tool(args, execution_id, agent_id, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.create" => Some(
+                self.invoke_aegis_workflow_create_tool(
+                    args,
+                    execution_id,
+                    agent_id,
+                    iteration_number,
+                    tool_audit_history,
+                    tenant_scope,
+                )
+                .await,
+            ),
+            "aegis.task.execute" => Some(
+                self.invoke_aegis_task_execute_tool(
+                    args,
+                    security_context,
+                    caller_identity,
+                    tenant_scope,
+                )
+                .await,
+            ),
+            "aegis.task.status" => {
+                Some(self.invoke_aegis_task_status_tool(args, tenant_scope).await)
+            }
+            "aegis.task.wait" | "aegis.agent.wait" => {
+                Some(self.invoke_aegis_task_wait_tool(args, tenant_scope).await)
+            }
+            "aegis.task.logs" => Some(self.invoke_aegis_task_logs_tool(args, tenant_scope).await),
+            "aegis.task.list" => Some(self.invoke_aegis_task_list_tool(args, tenant_scope).await),
+            "aegis.task.cancel" => {
+                Some(self.invoke_aegis_task_cancel_tool(args, tenant_scope).await)
+            }
+            "aegis.task.remove" => {
+                Some(self.invoke_aegis_task_remove_tool(args, tenant_scope).await)
+            }
+            "aegis.system.info" => Some(self.invoke_aegis_system_info_tool().await),
+            "aegis.system.config" => Some(self.invoke_aegis_system_config_tool().await),
+            "aegis.approval.status" => Some(
+                self.invoke_aegis_approval_status_tool(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            // ── AEGIS ADR-131 goals ─────────────────────────────────────
+            "aegis.goal.create" => Some(
+                self.invoke_aegis_goal_create_tool(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.goal.evaluate" => Some(
+                self.invoke_aegis_goal_evaluate_tool(
+                    args,
+                    security_context,
+                    caller_identity,
+                    tenant_scope,
+                )
+                .await,
+            ),
+            "aegis.goal.status" => Some(
+                self.invoke_aegis_goal_status_tool(
+                    args,
+                    security_context,
+                    caller_identity,
+                    tenant_scope,
+                )
+                .await,
+            ),
+            "aegis.goal.cancel" => Some(
+                self.invoke_aegis_goal_cancel_tool(
+                    args,
+                    security_context,
+                    caller_identity,
+                    tenant_scope,
+                )
+                .await,
+            ),
+            // ── ADR-117 Edge fleet system tools ────────────────────
+            "aegis.edge.fleet.list" => Some(
+                self.invoke_aegis_edge_fleet_list_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.edge.fleet.invoke" => Some(
+                self.invoke_aegis_edge_fleet_invoke_tool(args, security_context, tenant_scope)
+                    .await,
+            ),
+            "aegis.edge.fleet.cancel" => Some(
+                self.invoke_aegis_edge_fleet_cancel_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.tools.list" => Some(self.invoke_aegis_tools_list(args, security_context).await),
+            "aegis.tools.search" => {
+                Some(self.invoke_aegis_tools_search(args, security_context).await)
+            }
+            "aegis.agent.search" => Some(
+                self.invoke_aegis_agent_search_tool(args, security_context, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.search" => Some(
+                self.invoke_aegis_workflow_search_tool(args, security_context, tenant_scope)
+                    .await,
+            ),
+            "aegis.execute.intent" => Some(
+                self.invoke_aegis_execute_intent_for_goal(
+                    args,
+                    security_context,
+                    caller_identity,
+                    tenant_scope,
+                )
+                .await,
+            ),
+            "aegis.execute.status" => Some(
+                self.invoke_aegis_execute_status_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.execute.wait" => Some(
+                self.invoke_aegis_workflow_wait_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.runtime.list" => Some(self.invoke_aegis_runtime_list_tool(args).await),
+            // AEGIS ADR-135 D6: a document rendered by the renderer's fixed
+            // program, answered as the file it produced.
+            "aegis.document.render" => Some(
+                self.invoke_aegis_document_render_tool(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+
+            // ── File operations (aegis.file.*) ─────────────────────────
+            "aegis.file.list" => Some(
+                self.invoke_aegis_file_list(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.file.read" => Some(
+                self.invoke_aegis_file_read(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.file.write" => Some(
+                self.invoke_aegis_file_write(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.file.delete" => Some(
+                self.invoke_aegis_file_delete(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.file.mkdir" => Some(
+                self.invoke_aegis_file_mkdir(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+
+            // ── Volume operations (aegis.volume.*) ─────────────────────
+            "aegis.volume.create" => Some(
+                self.invoke_aegis_volume_create(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.volume.delete" => {
+                Some(self.invoke_aegis_volume_delete(args, caller_identity).await)
+            }
+            "aegis.volume.list" => Some(
+                self.invoke_aegis_volume_list(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.volume.quota" => Some(
+                self.invoke_aegis_volume_quota(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+
+            // ── Git operations (aegis.git.*) ───────────────────────────
+            "aegis.git.clone" => Some(
+                self.invoke_aegis_git_clone(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.git.commit" => Some(
+                self.invoke_aegis_git_commit(args, caller_identity, tenant_scope, execution_id)
+                    .await,
+            ),
+            "aegis.git.delete" => Some(
+                self.invoke_aegis_git_delete(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.git.diff" => Some(
+                self.invoke_aegis_git_diff(args, caller_identity, tenant_scope, execution_id)
+                    .await,
+            ),
+            "aegis.git.land" => Some(
+                self.invoke_aegis_git_land(args, caller_identity, tenant_scope, execution_id)
+                    .await,
+            ),
+            "aegis.git.list" => Some(
+                self.invoke_aegis_git_list(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.git.push" => Some(
+                self.invoke_aegis_git_push(args, caller_identity, tenant_scope, execution_id)
+                    .await,
+            ),
+            "aegis.git.refresh" => Some(
+                self.invoke_aegis_git_refresh(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.git.status" => Some(
+                self.invoke_aegis_git_status(args, caller_identity, tenant_scope, execution_id)
+                    .await,
+            ),
+
+            // ── Script operations (aegis.script.*) ─────────────────────
+            "aegis.script.delete" => Some(
+                self.invoke_aegis_script_delete(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.script.get" => Some(
+                self.invoke_aegis_script_get(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.script.list" => Some(
+                self.invoke_aegis_script_list(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.script.save" => Some(
+                self.invoke_aegis_script_save(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+            "aegis.script.update" => Some(
+                self.invoke_aegis_script_update(args, caller_identity, tenant_scope)
+                    .await,
+            ),
+
+            "aegis.execution.file" => {
+                let tenant_id = match Self::enforce_tenant_arg(args, tenant_scope) {
+                    Ok(id) => id,
+                    Err(e) => return Some(Err(e)),
+                };
+                match &self.file_operations_service {
+                    Some(svc) => Some(
+                        crate::application::tools::builtin_execution_file::invoke_execution_file_tool(
+                            svc,
+                            &tenant_id,
+                            args,
+                        )
+                        .await,
+                    ),
+                    None => Some(Err(SealSessionError::InternalError(
+                        "aegis.execution.file: file operations service not configured".to_string(),
+                    )
+                    .answered(crate::domain::seal_session::CallerAnswer::Internal(crate::domain::seal_session::InternalFailure::Unavailable)))),
+                }
+            }
+            "aegis.attachment.read" => {
+                let tenant_id = match Self::enforce_tenant_arg(args, tenant_scope) {
+                    Ok(id) => id,
+                    Err(e) => return Some(Err(e)),
+                };
+                match &self.file_operations_service {
+                    Some(svc) => Some(
+                        super::attachments::invoke_aegis_attachment_read_tool(
+                            svc, &tenant_id, args,
+                        )
+                        .await,
+                    ),
+                    None => Some(Err(SealSessionError::InternalError(
+                        "aegis.attachment.read: file operations service not configured".to_string(),
+                    )
+                    .answered(
+                        crate::domain::seal_session::CallerAnswer::Internal(
+                            crate::domain::seal_session::InternalFailure::Unavailable,
+                        ),
+                    ))),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// ADR-117 §D: edge dispatch pre-routing hook.
+    ///
+    /// Returns `Some(result)` when the tool was dispatched (or rejected) via
+    /// the EdgeRouter, `None` to fall through to the standard routing chain.
+    ///
+    /// Decision order (strict):
+    ///   1. `args.target.edge_node_id` set → DispatchToEdge that node.
+    ///   2. `args.target.edge_selector` set → resolve via EdgeFleetResolver.
+    ///       - exactly 1 match → DispatchToEdge that node.
+    ///       - >1 matches → reject with `MultiTargetRequiresFleetTool` (single-target path; fleet calls go through `aegis.edge.fleet.invoke`).
+    ///   3. tool descriptor `executor=="edge"` and tenant has exactly one
+    ///      connected edge → DispatchToEdge that node.
+    ///   4. fall through.
+    async fn try_dispatch_via_edge(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        security_context: &crate::domain::security_context::SecurityContext,
+        tenant_scope: &TenantScope,
+    ) -> Option<Result<ToolInvocationResult, SealSessionError>> {
+        let dispatcher = self.edge_dispatcher.as_ref()?;
+        let resolver = self.edge_resolver.as_ref()?;
+
+        let tenant = &tenant_scope.authenticated_tenant;
+
+        // Step 1 — explicit node id.
+        let target = args.get("target");
+        let explicit_node = target
+            .and_then(|t| t.get("edge_node_id"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| crate::domain::shared_kernel::NodeId::from_string(s).ok());
+
+        // Step 2 — selector.
+        let explicit_selector = target.and_then(|t| t.get("edge_selector")).cloned();
+
+        let resolved_node: Option<crate::domain::shared_kernel::NodeId> = if let Some(n) =
+            explicit_node
+        {
+            Some(n)
+        } else if let Some(sel_value) = explicit_selector {
+            let sel: crate::domain::edge::EdgeSelector = match serde_json::from_value(sel_value) {
+                Ok(s) => s,
+                Err(e) => {
+                    return Some(Err(SealSessionError::MalformedPayload(format!(
+                        "edge_selector parse: {e}"
+                    ))));
+                }
+            };
+            match resolver
+                .resolve(tenant, &crate::domain::edge::EdgeTarget::Selector(sel))
+                .await
+            {
+                Ok(nodes) if nodes.len() == 1 => Some(nodes[0]),
+                Ok(_) => {
+                    let message = "edge_selector matched multiple nodes; use \
+                         aegis.edge.fleet.invoke for fan-out (\
+                         MultiTargetRequiresFleetTool)";
+                    return Some(Err(SealSessionError::InternalError(message.to_string())
+                        .answered(
+                            crate::domain::seal_session::CallerAnswer::InvalidArguments(format!(
+                                "Invalid tool arguments: {message}"
+                            )),
+                        )));
+                }
+                Err(e) => {
+                    return Some(Err(edge_refusal("edge resolve", e)));
+                }
+            }
+        } else {
+            // Step 3 — implicit single-edge tenant for executor=="edge" tools.
+            let advertises_edge = self.tool_advertises_edge_executor(tool_name).await;
+            if advertises_edge {
+                match resolver
+                    .resolve(tenant, &crate::domain::edge::EdgeTarget::All)
+                    .await
+                {
+                    Ok(nodes) if nodes.len() == 1 => Some(nodes[0]),
+                    Ok(_) => None, // ambiguous; fall through to other routing
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        };
+
+        let node_id = resolved_node?;
+
+        // Build args struct.
+        let args_struct: prost_types::Struct =
+            match crate::application::edge::json_value_to_prost_struct(args.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    return Some(Err(SealSessionError::MalformedPayload(format!(
+                        "args must be a JSON object for edge dispatch: {e}"
+                    ))));
+                }
+            };
+
+        let dispatch_req = crate::application::edge::dispatch_to_edge::DispatchRequest {
+            node_id,
+            tenant_id: tenant.clone(),
+            tool_name: tool_name.to_string(),
+            args: args_struct,
+            security_context_name: security_context.name.clone(),
+            user_seal_envelope: crate::infrastructure::aegis_cluster_proto::SealEnvelope {
+                user_security_token: String::new(),
+                tenant_id: tenant.as_str().to_string(),
+                security_context_name: security_context.name.clone(),
+                payload: None,
+                signature: vec![],
+            },
+            deadline: std::time::Duration::from_secs(60),
+        };
+
+        match dispatcher.dispatch(dispatch_req).await {
+            Ok(result) => Some(Ok(ToolInvocationResult::Direct(serde_json::json!({
+                "ok": result.ok,
+                "exit_code": result.exit_code,
+                "stdout": String::from_utf8_lossy(&result.stdout).to_string(),
+                "stderr": String::from_utf8_lossy(&result.stderr).to_string(),
+                "error_kind": result.error_kind,
+                "error_message": result.error_message,
+            })))),
+            Err(e) => Some(Err(edge_refusal("edge dispatch", e))),
+        }
+    }
+
+    /// `aegis.edge.fleet.list` — resolve an EdgeTarget and return matched +
+    /// skipped lists without dispatching.
+    async fn invoke_aegis_edge_fleet_list_tool(
+        &self,
+        args: &Value,
+        tenant_scope: &TenantScope,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        let resolver = self.edge_resolver.as_ref().ok_or_else(|| {
+            SealSessionError::InternalError(
+                "edge fleet not configured on this orchestrator".to_string(),
+            )
+            .answered(crate::domain::seal_session::CallerAnswer::Internal(
+                crate::domain::seal_session::InternalFailure::Unavailable,
+            ))
+        })?;
+        let target_value = args
+            .get("target")
+            .ok_or_else(|| SealSessionError::MalformedPayload("missing target".to_string()))?;
+        let target: crate::domain::edge::EdgeTarget = serde_json::from_value(target_value.clone())
+            .map_err(|e| SealSessionError::MalformedPayload(format!("target parse: {e}")))?;
+        let resolved = resolver
+            .resolve(&tenant_scope.authenticated_tenant, &target)
+            .await
+            .map_err(|e| edge_refusal("resolve", e))?;
+        Ok(ToolInvocationResult::Direct(serde_json::json!({
+            "resolved": resolved.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+            "skipped": Vec::<serde_json::Value>::new(),
+        })))
+    }
+
+    /// `aegis.edge.fleet.invoke` — multi-target reverse-RPC dispatch via
+    /// `FleetDispatcher::spawn`. Returns the fleet command id; per-node
+    /// progress is observable via the FleetEvent stream surfaced over the
+    /// REST `/v1/edge/fleet/invoke` SSE channel.
+    async fn invoke_aegis_edge_fleet_invoke_tool(
+        &self,
+        args: &Value,
+        security_context: &crate::domain::security_context::SecurityContext,
+        tenant_scope: &TenantScope,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        let resolver = self.edge_resolver.as_ref().ok_or_else(|| {
+            SealSessionError::InternalError(
+                "edge fleet not configured on this orchestrator".to_string(),
+            )
+            .answered(crate::domain::seal_session::CallerAnswer::Internal(
+                crate::domain::seal_session::InternalFailure::Unavailable,
+            ))
+        })?;
+        let dispatcher = self.edge_fleet_dispatcher.as_ref().ok_or_else(|| {
+            SealSessionError::InternalError("edge fleet dispatcher not configured".to_string())
+                .answered(crate::domain::seal_session::CallerAnswer::Internal(
+                    crate::domain::seal_session::InternalFailure::Unavailable,
+                ))
+        })?;
+
+        let target_value = args
+            .get("target")
+            .ok_or_else(|| SealSessionError::MalformedPayload("missing target".to_string()))?;
+        let target: crate::domain::edge::EdgeTarget = serde_json::from_value(target_value.clone())
+            .map_err(|e| SealSessionError::MalformedPayload(format!("target parse: {e}")))?;
+        let tool_name = args
+            .get("tool_name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| SealSessionError::MalformedPayload("missing tool_name".to_string()))?
+            .to_string();
+        let inner_args = args.get("args").cloned().unwrap_or(serde_json::json!({}));
+        let args_struct: prost_types::Struct =
+            crate::application::edge::json_value_to_prost_struct(inner_args)
+                .map_err(|e| SealSessionError::MalformedPayload(format!("args: {e}")))?;
+
+        let resolved = resolver
+            .resolve(&tenant_scope.authenticated_tenant, &target)
+            .await
+            .map_err(|e| edge_refusal("resolve", e))?;
+
+        let policy = crate::domain::cluster::FleetDispatchPolicy {
+            mode: crate::domain::cluster::FleetMode::Parallel,
+            max_concurrency: None,
+            failure_policy: crate::domain::cluster::FailurePolicy::ContinueOnError,
+            require_min_targets: None,
+            per_target_deadline: std::time::Duration::from_secs(60),
+        };
+
+        let inv = crate::application::edge::fleet::dispatcher::FleetInvocation {
+            fleet_command_id: crate::domain::cluster::FleetCommandId::new(),
+            tenant_id: tenant_scope.authenticated_tenant.clone(),
+            tool_name,
+            args: args_struct,
+            security_context_name: security_context.name.clone(),
+            user_seal_envelope: crate::infrastructure::aegis_cluster_proto::SealEnvelope {
+                user_security_token: String::new(),
+                tenant_id: tenant_scope.authenticated_tenant.as_str().to_string(),
+                security_context_name: security_context.name.clone(),
+                payload: None,
+                signature: vec![],
+            },
+            resolved: resolved.clone(),
+            policy,
+        };
+        let fleet_id = inv.fleet_command_id.0.to_string();
+        // Spawn returns a Receiver of FleetEvent; we don't consume it here —
+        // SSE consumers go through the REST endpoint.
+        let _rx = dispatcher.clone().spawn(inv);
+        Ok(ToolInvocationResult::Direct(serde_json::json!({
+            "fleet_command_id": fleet_id,
+            "resolved": resolved.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+        })))
+    }
+
+    /// `aegis.edge.fleet.cancel` — cancel a running fleet operation.
+    ///
+    /// Only the tenant that invoked the command, or an operator whose role
+    /// may write, may cancel it (ADR-117 §F; ADR-073 §3e, §12). Any other
+    /// caller gets `cancelled: false`, the answer for a command that does
+    /// not exist.
+    async fn invoke_aegis_edge_fleet_cancel_tool(
+        &self,
+        args: &Value,
+        tenant_scope: &TenantScope,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        let cancel = self.edge_fleet_cancel.as_ref().ok_or_else(|| {
+            SealSessionError::InternalError(
+                "edge fleet cancel not configured on this orchestrator".to_string(),
+            )
+            .answered(crate::domain::seal_session::CallerAnswer::Internal(
+                crate::domain::seal_session::InternalFailure::Unavailable,
+            ))
+        })?;
+        let id_str = args
+            .get("fleet_command_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                SealSessionError::MalformedPayload("missing fleet_command_id".to_string())
+            })?;
+        let uuid = uuid::Uuid::parse_str(id_str)
+            .map_err(|e| SealSessionError::MalformedPayload(format!("fleet_command_id: {e}")))?;
+        let cancelled = match crate::application::edge::fleet::FleetCancelAuthority::for_identity(
+            &tenant_scope.identity_kind,
+            &tenant_scope.authenticated_tenant,
+        ) {
+            Some(authority) => {
+                cancel
+                    .cancel(crate::domain::cluster::FleetCommandId(uuid), authority)
+                    .await
+            }
+            None => false,
+        };
+        Ok(ToolInvocationResult::Direct(serde_json::json!({
+            "cancelled": cancelled,
+        })))
+    }
+
+    /// Look up a tool descriptor in the catalog and check whether it
+    /// advertises `executor == "edge"`. Returns false when the catalog is not
+    /// configured or the tool is not present.
+    ///
+    /// ADR-117 §D step 3: when a tool's descriptor declares `executor: "edge"`
+    /// and the caller's tenant has exactly one connected edge daemon, the
+    /// EdgeRouter dispatches the tool through that edge implicitly (no
+    /// explicit `target.*` argument required). This accessor is the data
+    /// source for that decision.
+    async fn tool_advertises_edge_executor(&self, tool_name: &str) -> bool {
+        let Some(catalog) = self.tool_catalog.as_ref() else {
+            return false;
+        };
+        catalog
+            .lookup(tool_name)
+            .await
+            .map(|entry| entry.executor.as_deref() == Some("edge"))
+            .unwrap_or(false)
+    }
+}
+
+/// An edge routing error, answered by its variant (AEGIS ADR-035, Update of
+/// 2026-10-04, R5): each names only the caller's own edges, groups and
+/// selectors. What the inner loop and the log see is `"<context>: <error>"`,
+/// as before.
+fn edge_refusal(context: &str, e: crate::domain::edge::EdgeRouterError) -> SealSessionError {
+    use crate::domain::edge::EdgeRouterError;
+    use crate::domain::seal_session::CallerAnswer;
+    let answer = match &e {
+        EdgeRouterError::NoMatchingEdges | EdgeRouterError::GroupNotFound(_) => {
+            CallerAnswer::NotFound(format!("Not found: {e}."))
+        }
+        EdgeRouterError::CrossTenantAccessDenied { node_id, .. } => {
+            CallerAnswer::TenantMismatch(format!("Edge {node_id} is not in your tenant."))
+        }
+        EdgeRouterError::InsufficientTargets { .. } => {
+            CallerAnswer::InvalidArguments(format!("Invalid tool arguments: {e}"))
+        }
+        EdgeRouterError::EdgeUnavailable { .. }
+        | EdgeRouterError::Timeout(_)
+        | EdgeRouterError::EdgeDisconnected => {
+            CallerAnswer::EdgeUnavailable(format!("Your edge did not answer: {e}."))
+        }
+    };
+    SealSessionError::InternalError(format!("{context}: {e}")).answered(answer)
+}
+
+/// An image generation call's request, its refusals answered.
+struct ImageRequest {
+    prompt: String,
+    count: u8,
+    size: Option<String>,
+    alias: String,
+    provider: Arc<dyn crate::domain::vision::VisionProvider>,
+}
+
+/// The refusal of a workflow step's `path` that leaves the run's volume or
+/// names none.
+const STEP_PATH_OUTSIDE_THE_RUN: &str = "'path' must name a directory inside the run's volume";
+
+/// The refusal of an image generation step in a run whose record has ended.
+const STEP_RUN_HAS_ENDED: &str = "this run has ended";
+
+/// The refusal of an image generation step in a run with no volume, where
+/// none can be made.
+const STEP_RUN_HAS_NO_VOLUME: &str = "this run has no volume to write into";
+
+/// Where a workflow execution's own volume is registered with the gateway,
+/// as an agent state's workspace is.
+const RUN_VOLUME_MOUNT: &str = "/workspace";
+
+/// The size of a volume made for a workflow execution's generated images,
+/// as a workflow workspace's.
+const RUN_VOLUME_SIZE_MB: u64 = 256;
+
+/// A workflow step's `path` as a volume-local directory: `/generated` when
+/// absent; refused when it names no directory or climbs out of the volume.
+fn step_directory(path: Option<&str>) -> Result<String, &'static str> {
+    let path = path.map(str::trim).filter(|p| !p.is_empty());
+    let Some(path) = path else {
+        return Ok("/generated".to_string());
+    };
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() || parts.iter().any(|p| *p == "." || *p == "..") {
+        return Err(STEP_PATH_OUTSIDE_THE_RUN);
+    }
+    Ok(format!("/{}", parts.join("/")))
+}
+
+/// A failure of the image generation step in the words of whatever failed,
+/// without the tool path's class prefix.
+fn step_failure(e: SealSessionError) -> String {
+    match e {
+        SealSessionError::Answered { shown, .. } => step_failure(*shown),
+        SealSessionError::UpstreamUnavailable(words)
+        | SealSessionError::InternalError(words)
+        | SealSessionError::NotFound(words) => words,
+        other => other.to_string(),
+    }
+}
+
+/// The file extension of a generated image whose bytes are of
+/// `content_type`: `jpg` for `image/jpeg`, `png` for `image/png`, `webp` for
+/// `image/webp`, and `png` for any other, so a file's name says what its
+/// bytes are.
+fn generated_image_extension(content_type: &str) -> &'static str {
+    match content_type {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        _ => "png",
+    }
+}
+
+/// The sentence an `aegis.image.generate` answer carries on how its caller
+/// fetches each file: `aegis.execution.file` with the file's `volume_id` and
+/// `path`, the route an MCP caller outside the chat has to the bytes.
+fn generated_fetch_sentence(files: &[Value]) -> String {
+    let named: Vec<String> = files
+        .iter()
+        .map(|file| {
+            format!(
+                "volume_id {}, path {}",
+                file["volume_id"].as_str().unwrap_or_default(),
+                file["path"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    match named.as_slice() {
+        [one] => format!("Fetch it with aegis.execution.file, {one}."),
+        many => format!("Fetch each with aegis.execution.file: {}.", many.join("; ")),
+    }
+}
+
+/// Where `aegis.image.generate` writes its files.
+enum GeneratedTarget {
+    /// Inside an execution: its workspace volume, and the store its produced
+    /// files are recorded in.
+    Run {
+        executions: Arc<dyn crate::domain::repository::ExecutionRepository>,
+        volume: crate::infrastructure::nfs::server::NfsVolumeContext,
+    },
+    /// Out of band: the person's `chat-attachments` volume.
+    Person {
+        files: Arc<crate::application::file_operations_service::FileOperationsService>,
+        volumes: Arc<crate::application::user_volume_service::UserVolumeService>,
+        user_id: String,
+        tier: crate::domain::iam::ZaruTier,
+    },
+}
+
+/// What the workflow interpreter's image generation step asks for (AEGIS
+/// ADR-143 I5a), as the state's rendered arguments.
+#[derive(Debug, Clone, Default)]
+pub struct ImageGenerateStep {
+    /// What the image shows.
+    pub prompt: String,
+    /// The node's image generation alias; absent, the node's first.
+    pub alias: Option<String>,
+    /// The image size, as `<width>x<height>`.
+    pub size: Option<String>,
+    /// How many images, 1 to 4; absent, one.
+    pub count: Option<u32>,
+    /// The directory inside the run's volume the images go under; absent,
+    /// `generated/`.
+    pub path: Option<String>,
+}
+
+/// One image the step wrote: its volume and its path inside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedImageFile {
+    pub volume_id: crate::domain::shared_kernel::VolumeId,
+    pub path: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+}
+
+/// What the step answers: the images written, or, when nothing was
+/// generated, the refusal `aegis.image.generate` would answer its caller.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageGenerateAnswer {
+    pub files: Vec<GeneratedImageFile>,
+    pub sentence: Option<String>,
+}
+
+/// Why the step did not answer.
+#[derive(Debug, thiserror::Error)]
+pub enum ImageGenerateError {
+    /// The workflow execution has no record.
+    #[error("{0}")]
+    RunNotFound(String),
+    /// What the step needs is not configured on this node.
+    #[error("{0} is not configured on this node")]
+    NotConfigured(&'static str),
+    /// The provider, the volume or the record failed.
+    #[error("{0}")]
+    Failed(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{generated_fetch_sentence, generated_image_extension};
+
+    /// The image answer names how its caller fetches each file, by the
+    /// file's volume and path (row `image-generate-file-unfetchable`).
+    #[test]
+    fn an_image_answer_names_how_to_fetch_each_file() {
+        let file = |n: u8| {
+            serde_json::json!({
+                "volume_id": "9f0b2e1f-02cb-4e5b-9e45-51b16e5beaf6",
+                "path": format!("generated/54a33efd/{n}.jpg"),
+                "content_type": "image/jpeg",
+                "size_bytes": 242323,
+            })
+        };
+        assert_eq!(
+            generated_fetch_sentence(&[file(1)]),
+            "Fetch it with aegis.execution.file, volume_id 9f0b2e1f-02cb-4e5b-9e45-51b16e5beaf6, path generated/54a33efd/1.jpg."
+        );
+        assert_eq!(
+            generated_fetch_sentence(&[file(1), file(2)]),
+            "Fetch each with aegis.execution.file: volume_id 9f0b2e1f-02cb-4e5b-9e45-51b16e5beaf6, path generated/54a33efd/1.jpg; volume_id 9f0b2e1f-02cb-4e5b-9e45-51b16e5beaf6, path generated/54a33efd/2.jpg."
+        );
+    }
+
+    #[test]
+    fn a_generated_images_extension_follows_its_content_type() {
+        for (content_type, extension) in [
+            ("image/jpeg", "jpg"),
+            ("image/png", "png"),
+            ("image/webp", "webp"),
+            ("image/gif", "png"),
+            ("application/octet-stream", "png"),
+            ("", "png"),
+        ] {
+            assert_eq!(
+                generated_image_extension(content_type),
+                extension,
+                "the extension of '{content_type}'"
+            );
+        }
+    }
+}

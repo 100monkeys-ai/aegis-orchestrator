@@ -1,0 +1,3524 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! # Git Clone Executor (BC-7 Storage Gateway, ADR-081 §Domain Service)
+//!
+//! Low-level clone / fetch primitive. Owns all interaction with `git2`
+//! (libgit2) so that the application service
+//! ([`crate::application::git_repo_service::GitRepoService`]) stays
+//! transport-agnostic.
+//!
+//! ## A3 Scope (Phases 2 / 3 / 4)
+//!
+//! - Libgit2 clone of public HTTPS repos
+//! - Libgit2 clone of private HTTPS repos using a PAT via
+//!   `Cred::userpass_plaintext` (GitHub fine-grained tokens default to
+//!   `"x-access-token"` as the username)
+//! - Libgit2 clone using a user-provided SSH private key. The key is
+//!   materialised to a mode-`0600` temp file via `scopeguard` guard, used
+//!   by libgit2's credentials callback, then zeroed and removed.
+//! - [`GitCloneExecutor::fetch_and_checkout`] — ref pinning for
+//!   Branch / Tag / Commit [`GitRef`] variants.
+//! - [`GitCloneExecutor::select_strategy`] — chooses between libgit2 and
+//!   the [`EphemeralCliEngine`] container fallback based on the bound
+//!   volume's backend.
+//! - [`EphemeralCliEngine`] — containerised `git` fallback for storage
+//!   backends libgit2 cannot write to directly (SeaweedFS, OpenDAL, SEAL).
+//!   Spawns an `alpine/git` container through the ADR-050
+//!   [`ContainerStepRunner`] and mounts the target volume via the
+//!   orchestrator's FUSE gateway.
+//! - Where a credential goes: in process, only into libgit2's credentials
+//!   callback. In the container, only onto the step's standard input; the
+//!   step keeps it in a directory on its memory-backed `/tmp`, gives it to
+//!   git through a credential helper (or to ssh with `-i`), and removes the
+//!   directory when it ends. User info in a binding's URL is taken off the
+//!   URL git is given and used as the credential, so no command line,
+//!   `.git/config` or message of git's holds it. Text from git is redacted
+//!   (`redact_git_output`) before it is stored or shown.
+//! - Sparse checkout — applied post-clone by writing
+//!   `.git/info/sparse-checkout` and re-running `checkout_head`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use git2::{Cred, FetchOptions, Oid, RemoteCallbacks, Repository};
+use thiserror::Error;
+use tracing::{debug, info, instrument, warn};
+
+use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key, SshKeyTempFile};
+use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
+use crate::domain::execution::ExecutionId;
+use crate::domain::fsal::{AegisFSAL, FsalAccessPolicy};
+use crate::domain::git_host_keys::{host_keys_for, known_hosts_file, SshHostKey};
+use crate::domain::git_repo::{
+    CloneStrategy, GitRef, GitRepoBinding, RunTreePreparation, TreeReset,
+};
+use crate::domain::runtime::{
+    ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner,
+    ContainerVolumeMount,
+};
+use crate::domain::secrets::{SensitiveBytes, SensitiveString};
+use crate::domain::shared_kernel::ImagePullPolicy;
+use crate::domain::volume::{Volume, VolumeBackend, VolumeId};
+use crate::domain::workflow::StateName;
+use crate::infrastructure::secrets_manager::SecretsManager;
+
+// ============================================================================
+// EphemeralCliEngine — containerised `git` fallback (ADR-081 §Phase 3)
+// ============================================================================
+
+/// Containerised `git` fallback used when libgit2 cannot write directly to
+/// the bound volume (SeaweedFS / OpenDAL / SEAL backends — ADR-081
+/// §Sub-Decision 2).
+///
+/// The engine spawns an `alpine/git` container through the ADR-050
+/// [`ContainerStepRunner`] with the bound volume mounted at `/workspace`
+/// (FUSE transport — ADR-107). The credential is handed to the step on its
+/// standard input and never appears in its command, environment or labels,
+/// which anyone who can inspect the container or list the host's processes
+/// can read.
+pub struct EphemeralCliEngine {
+    runner: Arc<dyn ContainerStepRunner>,
+    volume_registry: Arc<NfsVolumeRegistry>,
+    image: String,
+    paths: EphemeralCliPaths,
+    /// The network every git step runs on (`spec.storage.git.step_network`);
+    /// absent, the step runner's default network.
+    step_network: Option<String>,
+    /// One git step per volume at a time: the volume registry holds one
+    /// registration per volume, and the first step to end would otherwise
+    /// deregister a second one still running (AEGIS ADR-136 G11b).
+    volume_locks: Mutex<HashMap<VolumeId, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// What the daemon logs at start when no network is configured for git
+/// steps: they then run on the runner's default network, the agents' one,
+/// which reaches no git host.
+pub const GIT_STEPS_ON_AGENT_NETWORK: &str =
+    "git steps run on the agents' network and cannot reach a git host";
+
+/// The refusal of a push from a volume to a remote other than `origin`
+/// (AEGIS ADR-136 G11a).
+pub const PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN: &str =
+    "a push from a volume goes to the repository's own remote, origin";
+
+/// The refusal of a diff whose output reaches the step runner's cap
+/// (AEGIS ADR-136 G11c).
+pub const DIFF_TOO_LARGE: &str =
+    "the diff is larger than 1 MiB; commit or narrow the change and ask again";
+
+/// The most a step's standard output carries: the container step runner
+/// keeps 1 MiB of each stream and drops the rest without saying so.
+const STEP_OUTPUT_CAP: usize = 1024 * 1024;
+
+/// The exit status the commit step uses for a tree with nothing to commit.
+const NOTHING_TO_COMMIT_EXIT: i32 = 3;
+
+/// The exit status the push step uses when the remote refuses the push as
+/// not a fast-forward: its branch has commits the tree does not (AEGIS
+/// ADR-136 G8a).
+const PUSH_REJECTED_EXIT: i32 = 4;
+
+/// The exit status the landing step uses when the remote refuses the push
+/// of the work branch's HEAD to the binding's branch as not a fast-forward:
+/// the branch moved on the remote (AEGIS ADR-141 F8). The work branch was
+/// pushed; the binding's branch is unchanged.
+const LAND_REF_REJECTED_EXIT: i32 = 5;
+
+/// What a landing from a tree on a volume answers (AEGIS ADR-141 F8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VolumeLanding {
+    /// The work branch and the binding's branch are both at this commit.
+    Landed(String),
+    /// The binding's branch, named here, moved on the remote: the work
+    /// branch was pushed and the binding's branch is unchanged.
+    RefAhead(String),
+}
+
+/// Where the clone step works inside its container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EphemeralCliPaths {
+    /// Where the bound volume is mounted. The clone lands in `repo` under it.
+    pub workspace: String,
+    /// A directory the step makes for the credential and removes when it
+    /// ends.
+    pub scratch: String,
+}
+
+impl Default for EphemeralCliPaths {
+    fn default() -> Self {
+        Self {
+            workspace: "/workspace".to_string(),
+            scratch: "/tmp/aegis-git".to_string(),
+        }
+    }
+}
+
+impl EphemeralCliEngine {
+    /// Default image tag. Pinned to a specific Alpine release at deploy
+    /// time by operators via `NodeConfigSpec.runtime`; this is a safe
+    /// fallback for local development.
+    const DEFAULT_IMAGE: &'static str = "alpine/git:latest";
+
+    pub fn new(
+        runner: Arc<dyn ContainerStepRunner>,
+        volume_registry: Arc<NfsVolumeRegistry>,
+    ) -> Self {
+        Self {
+            runner,
+            volume_registry,
+            image: Self::DEFAULT_IMAGE.to_string(),
+            paths: EphemeralCliPaths::default(),
+            step_network: None,
+            volume_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Run every git step on `network` (`spec.storage.git.step_network`).
+    /// Absent or empty, a step runs on the step runner's default network,
+    /// and this logs [`GIT_STEPS_ON_AGENT_NETWORK`] (AEGIS ADR-136 G12,
+    /// G12a). The daemon calls it once, at start.
+    pub fn with_step_network(mut self, network: Option<String>) -> Self {
+        let network = network.filter(|n| !n.trim().is_empty());
+        if network.is_none() {
+            warn!("{GIT_STEPS_ON_AGENT_NETWORK}");
+        }
+        self.step_network = network;
+        self
+    }
+
+    /// Run the step with other paths. The daemon keeps the defaults; tests
+    /// use it to run the step's script in directories of their own.
+    pub fn with_paths(mut self, paths: EphemeralCliPaths) -> Self {
+        self.paths = paths;
+        self
+    }
+
+    pub fn with_image(mut self, image: impl Into<String>) -> Self {
+        self.image = image.into();
+        self
+    }
+
+    /// Clone `repo_url` at `git_ref` into the volume bound to `binding`.
+    ///
+    /// Returns the resolved HEAD SHA. Applies sparse-checkout via
+    /// `git sparse-checkout set --cone` when `binding.sparse_paths` is set.
+    async fn clone_into_volume(
+        &self,
+        binding: &GitRepoBinding,
+        volume: &Volume,
+        credential: Option<ResolvedCredential>,
+        shallow: bool,
+    ) -> Result<String, CloneError> {
+        let (clone_url, credential) = clone_credential(binding.repo_url.expose(), credential);
+        let secrets = credential_secrets(credential.as_ref());
+        // Refused here, before a container starts, when an SSH host has no
+        // known key.
+        let host_keys =
+            host_keys_for(&clone_url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
+        let step = clone_step(
+            &self.paths,
+            binding,
+            &clone_url,
+            credential.as_ref(),
+            shallow,
+            host_keys.as_deref(),
+        )?;
+        let result = self
+            .run_git_step(
+                volume,
+                &format!("git-clone-{}", binding.id),
+                "clone",
+                "GIT_CLONE",
+                step,
+                &secrets,
+            )
+            .await?;
+        head_sha(&result, &secrets)
+    }
+
+    /// Fetch the binding's ref into the tree on `volume` and check it out,
+    /// as [`GitCloneExecutor::fetch_and_checkout`] does for a host
+    /// directory: `origin` is pointed at the binding's URL first. Returns
+    /// the HEAD SHA.
+    async fn fetch_and_checkout_in_volume(
+        &self,
+        binding: &GitRepoBinding,
+        volume: &Volume,
+        credential: Option<ResolvedCredential>,
+    ) -> Result<String, CloneError> {
+        let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
+        let secrets = credential_secrets(credential.as_ref());
+        let host_keys = host_keys_for(&url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
+        let step = fetch_step(
+            &self.paths,
+            &binding.git_ref,
+            &url,
+            credential.as_ref(),
+            host_keys.as_deref(),
+        )?;
+        let result = self
+            .run_git_step(
+                volume,
+                &format!("git-fetch-{}", binding.id),
+                "fetch",
+                "GIT_FETCH",
+                step,
+                &secrets,
+            )
+            .await?;
+        head_sha(&result, &secrets)
+    }
+
+    /// Check out the run's work branch `branch` in the tree on `volume`
+    /// (AEGIS ADR-136 G5, G5a): `origin` pointed at the binding's URL, the
+    /// binding's ref fetched; the remote's copy of `branch` checked out when
+    /// the remote has one, else `branch` created from the ref; then the tree
+    /// reset as `tree` says and its tracked test files listed (AEGIS
+    /// ADR-141's Update of 2026-10-14, R1 and R5), all in the one step.
+    async fn check_out_work_branch_in_volume(
+        &self,
+        binding: &GitRepoBinding,
+        volume: &Volume,
+        branch: &str,
+        tree: &RunTreePreparation,
+        credential: Option<ResolvedCredential>,
+    ) -> Result<WorkBranchCheckout, CloneError> {
+        let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
+        let secrets = credential_secrets(credential.as_ref());
+        let host_keys = host_keys_for(&url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
+        let step = work_branch_step(
+            &self.paths,
+            &binding.git_ref,
+            branch,
+            tree,
+            &url,
+            credential.as_ref(),
+            host_keys.as_deref(),
+        )?;
+        let result = self
+            .run_git_step(
+                volume,
+                &format!("git-branch-{}", binding.id),
+                "branch",
+                "GIT_BRANCH",
+                step,
+                &secrets,
+            )
+            .await?;
+        let sha = head_sha(&result, &secrets)?;
+        let created = match result.stdout.lines().rev().nth(1).map(str::trim) {
+            Some("created") => true,
+            Some("existing") => false,
+            _ => {
+                return Err(CloneError::Git(
+                    "ephemeral-cli branch step printed neither created nor existing".to_string(),
+                ))
+            }
+        };
+        let stdout = redact_git_output(&result.stdout, &secrets);
+        let (removed, tests) = removed_and_tests(&stdout, tree.test_globs.is_some());
+        Ok(WorkBranchCheckout {
+            started_from: sha,
+            created,
+            removed,
+            tests,
+        })
+    }
+
+    /// Stage every change of the tree on `volume` and commit it on HEAD
+    /// with `author_name` and `author_email` as author and committer.
+    /// `None` when there is nothing to commit.
+    async fn commit_in_volume(
+        &self,
+        volume: &Volume,
+        message: &str,
+        author_name: &str,
+        author_email: &str,
+    ) -> Result<Option<String>, CloneError> {
+        let step = commit_step(&self.paths, message, author_name, author_email);
+        let result = self
+            .run_git_step(
+                volume,
+                &format!("git-commit-{}", volume.id),
+                "commit",
+                "GIT_COMMIT",
+                step,
+                &[],
+            )
+            .await?;
+        if result.exit_code == NOTHING_TO_COMMIT_EXIT {
+            return Ok(None);
+        }
+        head_sha(&result, &[]).map(Some)
+    }
+
+    /// Push the tree on `volume` to `origin`, pointed at the binding's URL
+    /// first: `ref_name`, or the branch HEAD is on. Never with force.
+    /// Returns the ref pushed.
+    async fn push_in_volume(
+        &self,
+        binding: &GitRepoBinding,
+        volume: &Volume,
+        ref_name: Option<&str>,
+        credential: Option<ResolvedCredential>,
+    ) -> Result<String, CloneError> {
+        let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
+        let secrets = credential_secrets(credential.as_ref());
+        let host_keys = host_keys_for(&url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
+        let step = push_step(
+            &self.paths,
+            &url,
+            ref_name,
+            credential.as_ref(),
+            host_keys.as_deref(),
+        )?;
+        let result = self
+            .run_git_step(
+                volume,
+                &format!("git-push-{}", binding.id),
+                "push",
+                "GIT_PUSH",
+                step,
+                &secrets,
+            )
+            .await?;
+        if result.exit_code == PUSH_REJECTED_EXIT {
+            let branch = result
+                .stdout
+                .lines()
+                .last()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            return Err(CloneError::RemoteAhead(branch));
+        }
+        if result.exit_code != 0 {
+            return Err(step_failed(&result, &secrets));
+        }
+        let pushed = result
+            .stdout
+            .lines()
+            .last()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if pushed.is_empty() {
+            return Err(CloneError::Git(
+                "ephemeral-cli push printed no ref name".to_string(),
+            ));
+        }
+        Ok(pushed)
+    }
+
+    /// Land the work branch `branch` of the tree on `volume` on the
+    /// binding's branch `git_ref` (AEGIS ADR-141 F8): `origin` pointed at
+    /// the binding's URL, the work branch pushed to `origin`, then its HEAD
+    /// pushed to `refs/heads/<git_ref>`, neither with force. A refusal of
+    /// the first push answers [`CloneError::RemoteAhead`] and lands nothing;
+    /// of the second, [`VolumeLanding::RefAhead`] with the ref unchanged.
+    async fn land_in_volume(
+        &self,
+        binding: &GitRepoBinding,
+        volume: &Volume,
+        branch: &str,
+        git_ref: &str,
+        credential: Option<ResolvedCredential>,
+    ) -> Result<VolumeLanding, CloneError> {
+        let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
+        let secrets = credential_secrets(credential.as_ref());
+        let host_keys = host_keys_for(&url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
+        let step = land_step(
+            &self.paths,
+            &url,
+            branch,
+            git_ref,
+            credential.as_ref(),
+            host_keys.as_deref(),
+        )?;
+        let result = self
+            .run_git_step(
+                volume,
+                &format!("git-land-{}", binding.id),
+                "land",
+                "GIT_LAND",
+                step,
+                &secrets,
+            )
+            .await?;
+        let last_line = || {
+            result
+                .stdout
+                .lines()
+                .last()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+        match result.exit_code {
+            PUSH_REJECTED_EXIT => Err(CloneError::RemoteAhead(last_line())),
+            LAND_REF_REJECTED_EXIT => Ok(VolumeLanding::RefAhead(last_line())),
+            _ => head_sha(&result, &secrets).map(VolumeLanding::Landed),
+        }
+    }
+
+    /// The unified diff of the tree on `volume`: index to working tree, or
+    /// HEAD to index when `staged`. A diff whose output reaches the step's
+    /// output cap is refused rather than answered cut off.
+    async fn diff_in_volume(&self, volume: &Volume, staged: bool) -> Result<String, CloneError> {
+        let step = diff_step(&self.paths, staged);
+        let result = self
+            .run_git_step(
+                volume,
+                &format!("git-diff-{}", volume.id),
+                "diff",
+                "GIT_DIFF",
+                step,
+                &[],
+            )
+            .await?;
+        if result.exit_code != 0 {
+            return Err(step_failed(&result, &[]));
+        }
+        if result.stdout.len() >= STEP_OUTPUT_CAP {
+            return Err(CloneError::Git(DIFF_TOO_LARGE.to_string()));
+        }
+        Ok(result.stdout)
+    }
+
+    /// Whether the tree on `volume` holds changes, and its HEAD (AEGIS
+    /// ADR-136 G7c).
+    async fn head_and_status_in_volume(
+        &self,
+        volume: &Volume,
+    ) -> Result<(bool, String), CloneError> {
+        let step = head_and_status_step(&self.paths);
+        let result = self
+            .run_git_step(
+                volume,
+                &format!("git-status-{}", volume.id),
+                "status",
+                "GIT_STATUS",
+                step,
+                &[],
+            )
+            .await?;
+        let sha = head_sha(&result, &[])?;
+        let clean = match result.stdout.lines().rev().nth(1).map(str::trim) {
+            Some("clean") => true,
+            Some("changed") => false,
+            _ => {
+                return Err(CloneError::Git(
+                    "ephemeral-cli status printed neither clean nor changed".to_string(),
+                ))
+            }
+        };
+        Ok((clean, sha))
+    }
+
+    /// The lock that keeps one git step at a time on `volume`.
+    fn volume_lock(&self, volume_id: VolumeId) -> Arc<tokio::sync::Mutex<()>> {
+        self.volume_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(volume_id)
+            .or_default()
+            .clone()
+    }
+
+    /// Run one git step with `volume` mounted at the workspace through the
+    /// FUSE gateway, on the configured step network. The volume is
+    /// registered with the gateway for the step's length, under the
+    /// volume's lock, and deregistered however the step ends. A failure to
+    /// run the step is reported with no part of `secrets` in its text.
+    async fn run_git_step(
+        &self,
+        volume: &Volume,
+        name: &str,
+        kind: &str,
+        state: &str,
+        step: GitStep,
+        secrets: &[SensitiveString],
+    ) -> Result<ContainerStepResult, CloneError> {
+        let remote_path = volume_remote_path(volume)?;
+        let lock = self.volume_lock(volume.id);
+        let _held = lock.lock().await;
+
+        // Register with NFS gateway so FUSE mount is authorised for the
+        // ephemeral container's scope.
+        let mount_point = PathBuf::from(&self.paths.workspace);
+        let execution_id = ExecutionId::new();
+        // A run that mounts this volume keeps its own registration beside
+        // the step's; the step removes only its own afterwards (AEGIS ADR-136
+        // G5e).
+        self.volume_registry.register(VolumeRegistration {
+            volume_id: volume.id,
+            execution_id,
+            workflow_execution_id: None,
+            run_repository: None,
+            container_uid: 0,
+            container_gid: 0,
+            policy: FsalAccessPolicy::default(),
+            mount_point,
+            remote_path,
+        });
+
+        let cfg = ContainerStepConfig {
+            name: name.to_string(),
+            image: self.image.clone(),
+            image_pull_policy: ImagePullPolicy::IfNotPresent,
+            // The image's own entrypoint may be `git` (it is in `alpine/git`),
+            // which would run `git sh -c …`.
+            entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
+            command: vec![step.script],
+            stdin: step.stdin,
+            env: std::collections::HashMap::new(),
+            workdir: Some(self.paths.workspace.clone()),
+            volumes: vec![ContainerVolumeMount {
+                name: volume.id.0.to_string(),
+                mount_path: self.paths.workspace.clone(),
+                read_only: false,
+            }],
+            resources: None,
+            registry_credentials: None,
+            tenant_id: None,
+            execution_id,
+            state_name: StateName::new(state).expect("static state name is valid"),
+            // A read-only root file system comes with a memory-backed `/tmp`,
+            // where the step keeps the credential while git runs.
+            read_only_root_filesystem: true,
+            run_as_user: None,
+            network_mode: self.step_network.clone(),
+            workflow_execution_id: None,
+            files: Vec::new(),
+        };
+
+        let result = self.runner.run_step(cfg).await.map_err(|e| {
+            match e {
+                ContainerStepError::ImagePullFailed { image, error } => CloneError::Git(format!(
+                    "ephemeral-cli image pull failed for '{image}': {error}"
+                )),
+                ContainerStepError::TimeoutExpired { timeout_secs } => CloneError::Git(format!(
+                    "ephemeral-cli {kind} timed out after {timeout_secs}s"
+                )),
+                ContainerStepError::VolumeMountFailed { volume, error } => CloneError::Io(format!(
+                    "ephemeral-cli volume mount failed for '{volume}': {error}"
+                )),
+                ContainerStepError::ResourceExhausted { detail } => {
+                    CloneError::Git(format!("ephemeral-cli resource exhausted: {detail}"))
+                }
+                ContainerStepError::DockerError(m) => CloneError::Git(format!("docker: {m}")),
+            }
+            .redacted(secrets)
+        });
+
+        // Always remove the step's own registration, and only its own, even
+        // on error.
+        self.volume_registry.deregister_execution(execution_id);
+        result
+    }
+}
+
+/// Where a volume's data lives behind the FUSE gateway.
+fn volume_remote_path(volume: &Volume) -> Result<String, CloneError> {
+    match &volume.backend {
+        VolumeBackend::SeaweedFS { remote_path, .. } => Ok(remote_path.clone()),
+        VolumeBackend::OpenDal { .. } => Ok(format!(
+            "/aegis/opendal/volumes/{}/{}",
+            volume.tenant_id, volume.id
+        )),
+        VolumeBackend::Seal {
+            node_id,
+            remote_volume_id,
+        } => Ok(format!("/aegis/seal/{node_id}/{remote_volume_id}")),
+        VolumeBackend::HostPath { .. } => Err(CloneError::Io(
+            "EphemeralCliEngine is for non-HostPath backends only".into(),
+        )),
+    }
+}
+
+/// The error of a step that exited non-zero, with what git printed,
+/// redacted before it is cut, so no cut can leave part of a credential
+/// behind.
+fn step_failed(result: &ContainerStepResult, secrets: &[SensitiveString]) -> CloneError {
+    let stdout = redact_git_output(&result.stdout, secrets);
+    let stderr = redact_git_output(&result.stderr, secrets);
+    CloneError::Git(format!(
+        "ephemeral-cli git exited {}: stdout={:?} stderr={:?}",
+        result.exit_code,
+        truncate(&stdout, 256),
+        truncate(&stderr, 256)
+    ))
+}
+
+/// The HEAD SHA a successful step printed as its last line (from
+/// `git rev-parse HEAD`).
+fn head_sha(
+    result: &ContainerStepResult,
+    secrets: &[SensitiveString],
+) -> Result<String, CloneError> {
+    if result.exit_code != 0 {
+        return Err(step_failed(result, secrets));
+    }
+    let stdout = redact_git_output(&result.stdout, secrets);
+    let sha = stdout
+        .lines()
+        .last()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if sha.len() != 40 {
+        return Err(CloneError::Git(format!(
+            "ephemeral-cli could not parse HEAD sha from stdout tail: {:?}",
+            truncate(&stdout, 256)
+        )));
+    }
+    Ok(sha)
+}
+
+/// A git step's script and what it is handed on standard input.
+struct GitStep {
+    script: String,
+    stdin: Option<SensitiveBytes>,
+}
+
+/// The opening every git step's script shares, and what it hands the step.
+///
+/// The credential is never in the script: it is the step's standard input,
+/// which the script writes to a file in a directory only its user can read.
+/// git reads it from there through a credential helper, or ssh through
+/// `-i`. The directory is removed when the script ends, whether git
+/// succeeded or not.
+///
+/// For a remote reached over SSH, `host_keys` are the keys its host must
+/// present: ssh gets them as its only known-hosts file, checks them strictly
+/// before it authenticates, and reads no configuration of the image's or
+/// the user's that could change that.
+///
+/// The script defines `g`, the git every step runs: it trusts the mounted
+/// tree, whose owner a FUSE mount may report as another user
+/// (`safe.directory`), and runs none of the tree's hooks or file-system
+/// monitor, which the in-process (libgit2) path never runs either.
+///
+/// Returns the script so far, the step's standard input, and the options
+/// git takes to use the credential.
+fn step_prelude(
+    paths: &EphemeralCliPaths,
+    url: &str,
+    credential: Option<&ResolvedCredential>,
+    host_keys: Option<&[SshHostKey]>,
+) -> Result<(String, Option<SensitiveBytes>, String), CloneError> {
+    let mut s = String::new();
+    s.push_str("set -eu\numask 077\n");
+    s.push_str(&format!("scratch={}\n", shell_escape(&paths.scratch)));
+    s.push_str(
+        "rm -rf \"$scratch\"\n\
+         mkdir -m 700 \"$scratch\"\n\
+         trap 'rm -rf \"$scratch\"' EXIT\n\
+         trap 'exit 129' HUP\n\
+         trap 'exit 130' INT\n\
+         trap 'exit 143' TERM\n\
+         GIT_TERMINAL_PROMPT=0\n\
+         export GIT_TERMINAL_PROMPT\n\
+         g() { git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsmonitor=false \"$@\"; }\n",
+    );
+
+    let mut git_options = String::new();
+    let mut stdin = None;
+    let mut ssh_identity = String::new();
+    match credential {
+        Some(ResolvedCredential::HttpsPat { username, token }) => {
+            if username.contains(['\n', '\r']) || token.expose().contains(['\n', '\r']) {
+                return Err(CloneError::Git(
+                    "the credential holds a line break, which git cannot be given".to_string(),
+                ));
+            }
+            stdin = Some(SensitiveBytes::from(
+                format!("{username}\n{}", token.expose()).into_bytes(),
+            ));
+            s.push_str(
+                "AEGIS_GIT_CREDENTIAL_FILE=\"$scratch/credential\"\n\
+                 export AEGIS_GIT_CREDENTIAL_FILE\n\
+                 cat >\"$AEGIS_GIT_CREDENTIAL_FILE\"\n",
+            );
+            // git runs a helper that starts with `!` through the shell. This
+            // one answers `get` from the file; the empty value first drops
+            // any helper the image configures, so git stores nothing.
+            let helper = "credential.helper=!f() { test \"$1\" = get || exit 0; \
+                          printf 'username=%s\\npassword=%s\\n' \
+                          \"$(head -n 1 \"$AEGIS_GIT_CREDENTIAL_FILE\")\" \
+                          \"$(tail -n +2 \"$AEGIS_GIT_CREDENTIAL_FILE\")\"; }; f";
+            git_options = format!(" -c credential.helper= -c {}", shell_escape(helper));
+        }
+        Some(ResolvedCredential::SshKey {
+            private_key_pem,
+            passphrase: _, // container-ephemeral passphrases not supported
+        }) => {
+            stdin = Some(SensitiveBytes::from(
+                private_key_pem.expose().as_bytes().to_vec(),
+            ));
+            s.push_str(
+                "cat >\"$scratch/key\"\n\
+                 if [ -n \"$(tail -c 1 \"$scratch/key\")\" ]; then printf '\\n' >>\"$scratch/key\"; fi\n",
+            );
+            ssh_identity = " -i '$scratch/key' -o IdentitiesOnly=yes".to_string();
+        }
+        None => {}
+    }
+    if let Some(keys) = host_keys {
+        let known_hosts = known_hosts_file(url, keys).ok_or_else(|| {
+            CloneError::Git("host keys were given for a remote not reached over SSH".to_string())
+        })?;
+        s.push_str(&format!(
+            "printf '%s' {} >\"$scratch/known_hosts\"\n",
+            shell_escape(&known_hosts)
+        ));
+        s.push_str(&format!(
+            "GIT_SSH_COMMAND=\"ssh -F /dev/null{ssh_identity} -o BatchMode=yes \
+             -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$scratch/known_hosts' \
+             -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no\"\n\
+             export GIT_SSH_COMMAND\n"
+        ));
+    }
+    Ok((s, stdin, git_options))
+}
+
+/// The tree's place on a non-HostPath volume: `repo` under the workspace,
+/// where the clone step puts it (AEGIS ADR-136 G11d).
+fn tree_path(paths: &EphemeralCliPaths) -> String {
+    shell_escape(&format!("{}/repo", paths.workspace))
+}
+
+/// The commands that point `origin` at `url`, creating it when absent.
+fn point_origin_script(url: &str) -> String {
+    let url = shell_escape(url);
+    format!("g remote set-url origin {url} 2>/dev/null || g remote add origin {url}\n")
+}
+
+/// Build the clone step (see [`step_prelude`]).
+fn clone_step(
+    paths: &EphemeralCliPaths,
+    binding: &GitRepoBinding,
+    clone_url: &str,
+    credential: Option<&ResolvedCredential>,
+    shallow: bool,
+    host_keys: Option<&[SshHostKey]>,
+) -> Result<GitStep, CloneError> {
+    let dest = tree_path(paths);
+    let (mut s, stdin, git_options) = step_prelude(paths, clone_url, credential, host_keys)?;
+    let ref_flag = match &binding.git_ref {
+        GitRef::Branch(name) | GitRef::Tag(name) => format!(" --branch {}", shell_escape(name)),
+        GitRef::Commit(_) => String::new(),
+    };
+    let depth_flag = if shallow { " --depth=1" } else { "" };
+    s.push_str(&format!(
+        "g{git_options} clone{depth_flag} --filter=blob:limit=10M{ref_flag} -- {} {dest}\n",
+        shell_escape(clone_url)
+    ));
+    if let GitRef::Commit(sha) = &binding.git_ref {
+        s.push_str(&format!("g -C {dest} checkout {}\n", shell_escape(sha)));
+    }
+    if let Some(sparse) = &binding.sparse_paths {
+        let escaped: Vec<String> = sparse.iter().map(|p| shell_escape(p)).collect();
+        s.push_str(&format!(
+            "g -C {dest} sparse-checkout set --cone {}\n",
+            escaped.join(" ")
+        ));
+    }
+    s.push_str(&format!("g -C {dest} rev-parse HEAD\n"));
+    Ok(GitStep { script: s, stdin })
+}
+
+/// Build the fetch step: `origin` pointed at `url`, the ref fetched, and
+/// HEAD detached at it with the tree checked out, as the in-process path
+/// does (a commit already present is not fetched).
+fn fetch_step(
+    paths: &EphemeralCliPaths,
+    git_ref: &GitRef,
+    url: &str,
+    credential: Option<&ResolvedCredential>,
+    host_keys: Option<&[SshHostKey]>,
+) -> Result<GitStep, CloneError> {
+    let (mut s, stdin, git_options) = step_prelude(paths, url, credential, host_keys)?;
+    s.push_str(&format!("cd {}\n", tree_path(paths)));
+    s.push_str(&point_origin_script(url));
+    match git_ref {
+        GitRef::Branch(name) => {
+            s.push_str(&format!(
+                "g{git_options} fetch origin {}\n",
+                shell_escape(&format!("+refs/heads/{name}:refs/remotes/origin/{name}"))
+            ));
+            s.push_str(&format!(
+                "target=$(g rev-parse --verify {})\n",
+                shell_escape(&format!("refs/remotes/origin/{name}^{{commit}}"))
+            ));
+        }
+        GitRef::Tag(name) => {
+            s.push_str(&format!(
+                "g{git_options} fetch origin {}\n",
+                shell_escape(&format!("+refs/tags/{name}:refs/tags/{name}"))
+            ));
+            s.push_str(&format!(
+                "target=$(g rev-parse --verify {})\n",
+                shell_escape(&format!("refs/tags/{name}^{{commit}}"))
+            ));
+        }
+        GitRef::Commit(sha) => {
+            let commit = shell_escape(&format!("{sha}^{{commit}}"));
+            s.push_str(&format!(
+                "if ! g cat-file -e {commit} 2>/dev/null; then \
+                 g{git_options} fetch origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'; fi\n"
+            ));
+            s.push_str(&format!("target=$(g rev-parse --verify {commit})\n"));
+        }
+    }
+    s.push_str("g checkout --quiet --force --detach \"$target\"\ng rev-parse HEAD\n");
+    Ok(GitStep { script: s, stdin })
+}
+
+/// What a run's work-branch checkout did (AEGIS ADR-136 G5a; ADR-141's
+/// Update of 2026-10-14, R1 and R5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkBranchCheckout {
+    /// The commit the work branch stood at once checked out.
+    pub started_from: String,
+    /// Whether the branch was created from the binding's ref.
+    pub created: bool,
+    /// Every path the reset removed, as `git clean` prints it: a directory
+    /// removed whole with its trailing `/`.
+    pub removed: Vec<String>,
+    /// The tracked files matching the run's test globs; `None` when it
+    /// names none.
+    pub tests: Option<Vec<String>>,
+}
+
+/// The line a work-branch step prints before its tracked test files.
+const TESTS_BEGIN: &str = "tests-begin";
+/// The line a work-branch step prints after its tracked test files.
+const TESTS_END: &str = "tests-end";
+
+/// The paths a work-branch step's `git clean` printed (`Removing <path>`),
+/// and, when `listed`, the tracked files it printed between
+/// [`TESTS_BEGIN`] and [`TESTS_END`].
+fn removed_and_tests(stdout: &str, listed: bool) -> (Vec<String>, Option<Vec<String>>) {
+    let mut removed = Vec::new();
+    let mut tests = Vec::new();
+    let mut in_tests = false;
+    for line in stdout.lines() {
+        if in_tests {
+            if line == TESTS_END {
+                in_tests = false;
+            } else {
+                tests.push(line.to_string());
+            }
+        } else if line == TESTS_BEGIN {
+            in_tests = true;
+        } else if let Some(path) = line.strip_prefix("Removing ") {
+            removed.push(path.to_string());
+        }
+    }
+    (removed, listed.then_some(tests))
+}
+
+/// The part of a work-branch step after the checkout: the tree reset as
+/// `tree` says, each removed path printed, then the tracked files matching
+/// its test globs between [`TESTS_BEGIN`] and [`TESTS_END`] (AEGIS
+/// ADR-141's Update of 2026-10-14, R1 and R5).
+fn tree_reset_script(tree: &RunTreePreparation) -> String {
+    // Paths printed as they are, so `removed` and `tests` read them back.
+    let g = "g -c core.quotepath=off";
+    let mut s = String::new();
+    match tree.tree_reset {
+        TreeReset::None => s.push_str("g clean -ffdq\n"),
+        TreeReset::Hard => {
+            s.push_str("g reset --quiet --hard HEAD\n");
+            s.push_str(&format!("{g} clean -ffdx\n"));
+        }
+        TreeReset::List => {
+            s.push_str(&format!("{g} clean -ffd\n"));
+            for pattern in &tree.purge {
+                s.push_str(&format!(
+                    "{g} clean -ffdx -- {}\n",
+                    shell_escape(&format!(":(glob){pattern}"))
+                ));
+            }
+        }
+    }
+    if let Some(globs) = &tree.test_globs {
+        s.push_str(&format!("printf '%s\\n' {TESTS_BEGIN}\n"));
+        if !globs.is_empty() {
+            let specs: Vec<String> = globs
+                .iter()
+                .map(|glob| shell_escape(&format!(":(glob){glob}")))
+                .collect();
+            s.push_str(&format!("{g} ls-files -- {}\n", specs.join(" ")));
+        }
+        s.push_str(&format!("printf '%s\\n' {TESTS_END}\n"));
+    }
+    s
+}
+
+/// Build the work-branch step (AEGIS ADR-136 G5a): `origin` pointed at
+/// `url` and `git_ref` fetched as the fetch step does; then the remote's copy
+/// of `branch` checked out when `ls-remote` finds it, else `branch` created
+/// from the ref, both with `checkout --force -B`; then the tree reset as
+/// `tree` says and its tracked test files listed ([`tree_reset_script`]).
+/// Prints `created` or `existing`, then the HEAD SHA.
+fn work_branch_step(
+    paths: &EphemeralCliPaths,
+    git_ref: &GitRef,
+    branch: &str,
+    tree: &RunTreePreparation,
+    url: &str,
+    credential: Option<&ResolvedCredential>,
+    host_keys: Option<&[SshHostKey]>,
+) -> Result<GitStep, CloneError> {
+    let (mut s, stdin, git_options) = step_prelude(paths, url, credential, host_keys)?;
+    s.push_str(&format!("cd {}\n", tree_path(paths)));
+    s.push_str(&point_origin_script(url));
+    match git_ref {
+        GitRef::Branch(name) => {
+            s.push_str(&format!(
+                "g{git_options} fetch origin {}\n",
+                shell_escape(&format!("+refs/heads/{name}:refs/remotes/origin/{name}"))
+            ));
+            s.push_str(&format!(
+                "target=$(g rev-parse --verify {})\n",
+                shell_escape(&format!("refs/remotes/origin/{name}^{{commit}}"))
+            ));
+        }
+        GitRef::Tag(name) => {
+            s.push_str(&format!(
+                "g{git_options} fetch origin {}\n",
+                shell_escape(&format!("+refs/tags/{name}:refs/tags/{name}"))
+            ));
+            s.push_str(&format!(
+                "target=$(g rev-parse --verify {})\n",
+                shell_escape(&format!("refs/tags/{name}^{{commit}}"))
+            ));
+        }
+        GitRef::Commit(sha) => {
+            let commit = shell_escape(&format!("{sha}^{{commit}}"));
+            s.push_str(&format!(
+                "if ! g cat-file -e {commit} 2>/dev/null; then \
+                 g{git_options} fetch origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'; fi\n"
+            ));
+            s.push_str(&format!("target=$(g rev-parse --verify {commit})\n"));
+        }
+    }
+    s.push_str(&format!("branch={}\n", shell_escape(branch)));
+    s.push_str(&format!(
+        "if g{git_options} ls-remote --exit-code --heads origin \"refs/heads/$branch\" >/dev/null; then\n\
+         g{git_options} fetch origin \"+refs/heads/$branch:refs/remotes/origin/$branch\"\n\
+         g checkout --quiet --force -B \"$branch\" \"refs/remotes/origin/$branch\"\n\
+         made=existing\n\
+         else\n\
+         rc=$?\n\
+         if [ \"$rc\" -ne 2 ]; then exit \"$rc\"; fi\n\
+         g checkout --quiet --force -B \"$branch\" \"$target\"\n\
+         made=created\n\
+         fi\n"
+    ));
+    s.push_str(&tree_reset_script(tree));
+    s.push_str("printf '%s\\n' \"$made\"\ng rev-parse HEAD\n");
+    Ok(GitStep { script: s, stdin })
+}
+
+/// Build the commit step: every change staged, then committed on HEAD with
+/// one identity as author and committer. A tree with nothing to commit
+/// exits [`NOTHING_TO_COMMIT_EXIT`]. It is handed no credential.
+fn commit_step(
+    paths: &EphemeralCliPaths,
+    message: &str,
+    author_name: &str,
+    author_email: &str,
+) -> GitStep {
+    let (mut s, _, _) =
+        step_prelude(paths, "", None, None).expect("a step with no credential always builds");
+    s.push_str(&format!("cd {}\n", tree_path(paths)));
+    s.push_str("g add -A\n");
+    s.push_str(&format!(
+        "if g diff --cached --quiet; then exit {NOTHING_TO_COMMIT_EXIT}; fi\n"
+    ));
+    s.push_str(&format!(
+        "g -c user.name={} -c user.email={} commit --quiet --no-verify -m {}\n",
+        shell_escape(author_name),
+        shell_escape(author_email),
+        shell_escape(message)
+    ));
+    s.push_str("g rev-parse HEAD\n");
+    GitStep {
+        script: s,
+        stdin: None,
+    }
+}
+
+/// Build the push step: `origin` pointed at `url`, then `ref_name` (or the
+/// branch HEAD is on) pushed there, never with force. Prints the ref pushed
+/// as its last line.
+fn push_step(
+    paths: &EphemeralCliPaths,
+    url: &str,
+    ref_name: Option<&str>,
+    credential: Option<&ResolvedCredential>,
+    host_keys: Option<&[SshHostKey]>,
+) -> Result<GitStep, CloneError> {
+    let (mut s, stdin, git_options) = step_prelude(paths, url, credential, host_keys)?;
+    s.push_str(&format!("cd {}\n", tree_path(paths)));
+    s.push_str(&point_origin_script(url));
+    match ref_name {
+        Some(r) => s.push_str(&format!("ref={}\n", shell_escape(r))),
+        None => s.push_str("ref=$(g rev-parse --abbrev-ref HEAD)\n"),
+    }
+    // A refusal as not a fast-forward exits PUSH_REJECTED_EXIT with the
+    // branch as its last line (AEGIS ADR-136 G8a); any other failure exits
+    // with git's status and what git printed on standard error.
+    s.push_str(&format!(
+        "if out=$(g{git_options} push --porcelain --no-verify origin \"refs/heads/$ref:refs/heads/$ref\" 2>&1); then :; else\n\
+         rc=$?\n\
+         if printf '%s\\n' \"$out\" | grep -Eq '^!.*\\[rejected\\] \\((non-fast-forward|fetch first)\\)'; then\n\
+         printf '%s\\n' \"$ref\"\n\
+         exit {PUSH_REJECTED_EXIT}\n\
+         fi\n\
+         printf '%s\\n' \"$out\" >&2\n\
+         exit \"$rc\"\n\
+         fi\n\
+         printf '%s\\n' \"$ref\"\n"
+    ));
+    Ok(GitStep { script: s, stdin })
+}
+
+/// Build the landing step (AEGIS ADR-141 F8): `origin` pointed at `url`,
+/// then `refs/heads/$branch:refs/heads/$branch` and
+/// `refs/heads/$branch:refs/heads/$ref` pushed there in turn, each with
+/// `--porcelain --no-verify` and never with force. A refusal of the first
+/// as not a fast-forward exits [`PUSH_REJECTED_EXIT`] with the branch as its
+/// last line; of the second, [`LAND_REF_REJECTED_EXIT`] with the ref; any
+/// other failure exits with git's status and what git printed on standard
+/// error. Prints the work branch's HEAD, the commit landed, as its last
+/// line.
+fn land_step(
+    paths: &EphemeralCliPaths,
+    url: &str,
+    branch: &str,
+    git_ref: &str,
+    credential: Option<&ResolvedCredential>,
+    host_keys: Option<&[SshHostKey]>,
+) -> Result<GitStep, CloneError> {
+    let (mut s, stdin, git_options) = step_prelude(paths, url, credential, host_keys)?;
+    s.push_str(&format!("cd {}\n", tree_path(paths)));
+    s.push_str(&point_origin_script(url));
+    s.push_str(&format!("branch={}\n", shell_escape(branch)));
+    s.push_str(&format!("ref={}\n", shell_escape(git_ref)));
+    for (refspec, refused_name, refused_exit) in [
+        (
+            "refs/heads/$branch:refs/heads/$branch",
+            "$branch",
+            PUSH_REJECTED_EXIT,
+        ),
+        (
+            "refs/heads/$branch:refs/heads/$ref",
+            "$ref",
+            LAND_REF_REJECTED_EXIT,
+        ),
+    ] {
+        s.push_str(&format!(
+            "if out=$(g{git_options} push --porcelain --no-verify origin \"{refspec}\" 2>&1); then :; else\n\
+             rc=$?\n\
+             if printf '%s\\n' \"$out\" | grep -Eq '^!.*\\[rejected\\] \\((non-fast-forward|fetch first)\\)'; then\n\
+             printf '%s\\n' \"{refused_name}\"\n\
+             exit {refused_exit}\n\
+             fi\n\
+             printf '%s\\n' \"$out\" >&2\n\
+             exit \"$rc\"\n\
+             fi\n"
+        ));
+    }
+    s.push_str("g rev-parse --verify \"refs/heads/$branch^{commit}\"\n");
+    Ok(GitStep { script: s, stdin })
+}
+
+/// Build the step that reads the tree's HEAD and whether it holds changes:
+/// its last two lines are `clean` or `changed`, then the HEAD sha (AEGIS
+/// ADR-136 G7c). It is handed no credential.
+fn head_and_status_step(paths: &EphemeralCliPaths) -> GitStep {
+    let (mut s, _, _) =
+        step_prelude(paths, "", None, None).expect("a step with no credential always builds");
+    s.push_str(&format!("cd {}\n", tree_path(paths)));
+    s.push_str(
+        "if [ -z \"$(g status --porcelain)\" ]; then printf 'clean\\n'; else printf 'changed\\n'; fi\n\
+         g rev-parse HEAD\n",
+    );
+    GitStep {
+        script: s,
+        stdin: None,
+    }
+}
+
+/// Build the diff step: index to working tree, or HEAD to index when
+/// `staged`, with no colour, external diff or text conversion. Before the
+/// working-tree diff, every untracked file that is not ignored is marked
+/// intent to add, so a new file shows as an addition; `--ignore-removal`
+/// keeps deleted files out of the index, so their deletion still shows.
+/// It is handed no credential.
+fn diff_step(paths: &EphemeralCliPaths, staged: bool) -> GitStep {
+    let (mut s, _, _) =
+        step_prelude(paths, "", None, None).expect("a step with no credential always builds");
+    s.push_str(&format!("cd {}\n", tree_path(paths)));
+    if !staged {
+        s.push_str("g add --intent-to-add --ignore-removal .\n");
+    }
+    let cached = if staged { " --cached" } else { "" };
+    s.push_str(&format!(
+        "g diff --no-color --no-ext-diff --no-textconv{cached}\n"
+    ));
+    GitStep {
+        script: s,
+        stdin: None,
+    }
+}
+
+/// The URL git is given and the credential it authenticates with.
+///
+/// User info in the binding's URL (`https://user:token@host/…`) is taken off
+/// the URL, so that no command line, `.git/config` or message of git's holds
+/// it, and becomes the credential when the binding names none. A credential
+/// the binding names wins, and the URL's user info is then not used.
+pub(crate) fn clone_credential(
+    repo_url: &str,
+    credential: Option<ResolvedCredential>,
+) -> (String, Option<ResolvedCredential>) {
+    let (url, from_url) = split_repo_url(repo_url);
+    (url, credential.or(from_url))
+}
+
+/// Split the user info off an `http(s)` URL. Any other URL is returned as it
+/// is.
+pub(crate) fn split_repo_url(raw: &str) -> (String, Option<ResolvedCredential>) {
+    if !(raw.starts_with("https://") || raw.starts_with("http://")) {
+        return (raw.to_string(), None);
+    }
+    let Ok(mut url) = url::Url::parse(raw) else {
+        return (raw.to_string(), None);
+    };
+    if url.username().is_empty() && url.password().is_none() {
+        return (raw.to_string(), None);
+    }
+    let username = percent_decode(url.username());
+    let token = url.password().map(percent_decode).unwrap_or_default();
+    // Clearing both cannot fail on an http(s) URL, which has a host.
+    let _ = url.set_password(None);
+    let _ = url.set_username("");
+    (
+        url.to_string(),
+        Some(ResolvedCredential::HttpsPat {
+            username,
+            token: SensitiveString::new(token),
+        }),
+    )
+}
+
+fn percent_decode(s: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        (b as char).to_digit(16).map(|d| d as u8)
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// The values a clone's output must never show: the token or password, the
+/// user name (which may itself be a token), and a key and each line of it.
+pub(crate) fn credential_secrets(credential: Option<&ResolvedCredential>) -> Vec<SensitiveString> {
+    let mut out = Vec::new();
+    match credential {
+        Some(ResolvedCredential::HttpsPat { username, token }) => {
+            out.push(token.clone());
+            out.push(SensitiveString::new(username.clone()));
+        }
+        Some(ResolvedCredential::SshKey {
+            private_key_pem,
+            passphrase,
+        }) => {
+            out.push(private_key_pem.clone());
+            for line in private_key_pem.expose().lines() {
+                if line.len() >= 8 && !line.starts_with("-----") {
+                    out.push(SensitiveString::new(line));
+                }
+            }
+            if let Some(p) = passphrase {
+                out.push(p.clone());
+            }
+        }
+        None => {}
+    }
+    out.retain(|s| !s.expose().is_empty());
+    // Longest first, so a value is not left partly replaced by a shorter one
+    // it contains.
+    out.sort_by_key(|s| std::cmp::Reverse(s.expose().len()));
+    out
+}
+
+/// Text from git (an error, its output) made fit to store or show: every
+/// value in `secrets` is replaced, and so is the user info of any URL in it.
+pub(crate) fn redact_git_output(text: &str, secrets: &[SensitiveString]) -> String {
+    let mut out = text.to_string();
+    for s in secrets {
+        out = out.replace(s.expose(), "[REDACTED]");
+    }
+    redact_user_info_in_text(&out)
+}
+
+/// Replace the user info of every `scheme://user[:password]@host` in `text`.
+fn redact_user_info_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c.is_whitespace() || "/?#'\"<>`".contains(c))
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        match authority.rfind('@') {
+            Some(at) => {
+                out.push_str("[REDACTED]");
+                out.push_str(&authority[at..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn shell_escape(s: &str) -> String {
+    // Wrap in single quotes, escaping any embedded single quotes via the
+    // standard '\'' dance.
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        s.to_string()
+    } else {
+        let mut cut = max;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}…", &s[..cut])
+    }
+}
+
+// ============================================================================
+// Errors
+// ============================================================================
+
+/// Errors emitted by [`GitCloneExecutor`].
+#[derive(Debug, Error)]
+pub enum CloneError {
+    /// `git2` / libgit2 returned an error during the operation.
+    #[error("git error: {0}")]
+    Git(String),
+
+    /// I/O error preparing or writing the target working tree.
+    #[error("io error: {0}")]
+    Io(String),
+
+    /// Functionality not yet implemented in this wave — deferred to a
+    /// later ADR-081 phase.
+    #[error("not yet implemented: {0}")]
+    NotYetImplemented(&'static str),
+
+    /// The remote refused a push of the named branch as not a fast-forward
+    /// (AEGIS ADR-136 G8a).
+    #[error("the remote branch '{0}' has commits this run does not have; nothing was pushed")]
+    RemoteAhead(String),
+}
+
+impl CloneError {
+    /// The same error with every value in `secrets`, and the user info of any
+    /// URL, taken out of its text.
+    pub(crate) fn redacted(self, secrets: &[SensitiveString]) -> Self {
+        match self {
+            Self::Git(m) => Self::Git(redact_git_output(&m, secrets)),
+            Self::Io(m) => Self::Io(redact_git_output(&m, secrets)),
+            other => other,
+        }
+    }
+}
+
+impl From<git2::Error> for CloneError {
+    fn from(e: git2::Error) -> Self {
+        Self::Git(e.message().to_string())
+    }
+}
+
+impl From<std::io::Error> for CloneError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.to_string())
+    }
+}
+
+// ============================================================================
+// Resolved Credential (Keymaster-safe carrier)
+// ============================================================================
+
+/// Credential material resolved just-in-time for a single clone / fetch
+/// operation, per ADR-081 §Security and ADR-034 (Keymaster Pattern).
+///
+/// Never serialized, never logged, never returned to the caller. Scoped
+/// tightly to the executor's call stack and dropped as soon as the git
+/// operation completes.
+pub enum ResolvedCredential {
+    /// HTTPS Personal Access Token. Uses `"x-access-token"` as the
+    /// libgit2 username by default (GitHub fine-grained PAT convention).
+    /// `username` lets callers override for generic providers.
+    HttpsPat {
+        username: String,
+        token: SensitiveString,
+    },
+    /// SSH private key material. The executor materialises the key to a
+    /// mode-`0600` temp file (libgit2 path, zeroed and removed when the
+    /// operation ends) or hands it to the clone step on standard input
+    /// (EphemeralCli path, where the step removes its copy when it ends).
+    SshKey {
+        private_key_pem: SensitiveString,
+        passphrase: Option<SensitiveString>,
+    },
+}
+
+impl ResolvedCredential {
+    /// Construct an HTTPS PAT credential with the default GitHub-style
+    /// username (`"x-access-token"`).
+    pub fn github_pat(token: SensitiveString) -> Self {
+        Self::HttpsPat {
+            username: "x-access-token".to_string(),
+            token,
+        }
+    }
+}
+
+// ============================================================================
+// GitCloneExecutor
+// ============================================================================
+
+/// Domain service that executes git clone / fetch operations against the
+/// bound [`crate::domain::volume::Volume`].
+///
+/// Injected dependencies:
+/// - `secret_manager` — retained for caller-symmetry with ADR-034; the
+///   executor itself never resolves secrets directly.
+/// - `fsal` — path & policy boundary owned by the application layer; the
+///   executor writes to the resolved path but does not authorize.
+/// - `cli_engine` — containerised fallback for non-HostPath backends.
+pub struct GitCloneExecutor {
+    #[allow(dead_code)]
+    secret_manager: Arc<SecretsManager>,
+    #[allow(dead_code)]
+    fsal: Arc<AegisFSAL>,
+    cli_engine: Option<Arc<EphemeralCliEngine>>,
+}
+
+impl GitCloneExecutor {
+    pub fn new(
+        secret_manager: Arc<SecretsManager>,
+        fsal: Arc<AegisFSAL>,
+        cli_engine: Option<Arc<EphemeralCliEngine>>,
+    ) -> Self {
+        Self {
+            secret_manager,
+            fsal,
+            cli_engine,
+        }
+    }
+
+    /// Select the [`CloneStrategy`] for a [`GitRepoBinding`] backed by
+    /// `volume`.
+    ///
+    /// Routing rules (ADR-081 §Sub-Decision 2):
+    /// - `HostPath` volumes → [`CloneStrategy::Libgit2`] (in-process clone).
+    /// - `SeaweedFS` / `OpenDal` / `Seal` volumes → [`CloneStrategy::EphemeralCli`]
+    ///   — libgit2 cannot write through FUSE + userspace filers safely, so
+    ///   we defer to a FUSE-mounted container running the real `git` CLI.
+    ///
+    /// LFS / submodule / custom-git-config detection is out of scope for
+    /// ADR-081 Phase 3 and will be added once ADR-081 Phase 5 wires in
+    /// `.gitattributes` post-clone inspection.
+    pub fn select_strategy(&self, _binding: &GitRepoBinding, volume: &Volume) -> CloneStrategy {
+        match &volume.backend {
+            VolumeBackend::HostPath { .. } => CloneStrategy::Libgit2,
+            VolumeBackend::SeaweedFS { .. } => CloneStrategy::EphemeralCli {
+                reason: "SeaweedFS volume requires FUSE-mounted container".to_string(),
+            },
+            VolumeBackend::OpenDal { .. } => CloneStrategy::EphemeralCli {
+                reason: "OpenDAL volume requires FUSE-mounted container".to_string(),
+            },
+            VolumeBackend::Seal { .. } => CloneStrategy::EphemeralCli {
+                reason: "SEAL remote-node volume requires FUSE-mounted container".to_string(),
+            },
+        }
+    }
+
+    /// Clone the `binding` into `target_dir` and return the HEAD commit
+    /// SHA on success.
+    ///
+    /// - `credential` is `None` for public repos. When `Some`, it is
+    ///   passed into libgit2's credentials callback for the duration of
+    ///   the clone and dropped immediately afterward.
+    /// - `shallow == true` sets `depth = 1` on the fetch.
+    #[instrument(skip(self, credential), fields(binding_id = %binding.id, repo_url = %binding.repo_url.redacted()))]
+    pub async fn clone_libgit2(
+        &self,
+        binding: &GitRepoBinding,
+        target_dir: &Path,
+        credential: Option<ResolvedCredential>,
+        shallow: bool,
+    ) -> Result<String, CloneError> {
+        let (repo_url, credential) = clone_credential(binding.repo_url.expose(), credential);
+        let secrets = credential_secrets(credential.as_ref());
+        let host_keys =
+            host_keys_for(&repo_url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
+        let target_dir: PathBuf = target_dir.to_path_buf();
+        let sparse_paths = binding.sparse_paths.clone();
+
+        info!(
+            target = %target_dir.display(),
+            shallow,
+            "cloning git repository (libgit2)"
+        );
+
+        let sha = tokio::task::spawn_blocking(move || -> Result<String, CloneError> {
+            blocking_clone(
+                &repo_url,
+                &target_dir,
+                credential,
+                shallow,
+                sparse_paths,
+                host_keys,
+            )
+        })
+        .await
+        .map_err(|e| CloneError::Io(format!("clone task panicked: {e}")))?
+        .map_err(|e| e.redacted(&secrets))?;
+
+        debug!(commit_sha = %sha, "clone completed");
+        Ok(sha)
+    }
+
+    /// Clone via the [`EphemeralCliEngine`]. Used for non-HostPath volume
+    /// backends. Returns an error when no engine was injected at
+    /// construction time.
+    #[instrument(skip(self, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
+    pub async fn clone_ephemeral(
+        &self,
+        binding: &GitRepoBinding,
+        volume: &Volume,
+        credential: Option<ResolvedCredential>,
+        shallow: bool,
+    ) -> Result<String, CloneError> {
+        self.engine()?
+            .clone_into_volume(binding, volume, credential, shallow)
+            .await
+    }
+
+    /// Fetch and check out the binding's ref in its tree on a non-HostPath
+    /// `volume`, through a git step. Returns the HEAD SHA.
+    #[instrument(skip(self, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
+    pub async fn fetch_ephemeral(
+        &self,
+        binding: &GitRepoBinding,
+        volume: &Volume,
+        credential: Option<ResolvedCredential>,
+    ) -> Result<String, CloneError> {
+        self.engine()?
+            .fetch_and_checkout_in_volume(binding, volume, credential)
+            .await
+    }
+
+    /// Check out the run's work branch in the tree on a non-HostPath
+    /// `volume` and reset the tree as `tree` says, through one git step
+    /// (AEGIS ADR-136 G5a; ADR-141's Update of 2026-10-14, R1).
+    #[instrument(skip(self, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
+    pub async fn work_branch_ephemeral(
+        &self,
+        binding: &GitRepoBinding,
+        volume: &Volume,
+        branch: &str,
+        tree: &RunTreePreparation,
+        credential: Option<ResolvedCredential>,
+    ) -> Result<WorkBranchCheckout, CloneError> {
+        self.engine()?
+            .check_out_work_branch_in_volume(binding, volume, branch, tree, credential)
+            .await
+    }
+
+    /// Commit every change of the tree on a non-HostPath `volume`, through
+    /// a git step. `None` when there is nothing to commit.
+    #[instrument(skip(self, volume, message), fields(volume_id = %volume.id))]
+    pub async fn commit_ephemeral(
+        &self,
+        volume: &Volume,
+        message: &str,
+        author_name: &str,
+        author_email: &str,
+    ) -> Result<Option<String>, CloneError> {
+        self.engine()?
+            .commit_in_volume(volume, message, author_name, author_email)
+            .await
+    }
+
+    /// Push the tree on a non-HostPath `volume` to `origin`, pointed at the
+    /// binding's URL, through a git step. Returns the ref pushed.
+    #[instrument(skip(self, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
+    pub async fn push_ephemeral(
+        &self,
+        binding: &GitRepoBinding,
+        volume: &Volume,
+        ref_name: Option<&str>,
+        credential: Option<ResolvedCredential>,
+    ) -> Result<String, CloneError> {
+        self.engine()?
+            .push_in_volume(binding, volume, ref_name, credential)
+            .await
+    }
+
+    /// Land the work branch `branch` of the tree on a non-HostPath `volume`
+    /// on the binding's branch `git_ref`, through one git step (AEGIS
+    /// ADR-141 F8).
+    #[instrument(skip(self, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
+    pub async fn land_ephemeral(
+        &self,
+        binding: &GitRepoBinding,
+        volume: &Volume,
+        branch: &str,
+        git_ref: &str,
+        credential: Option<ResolvedCredential>,
+    ) -> Result<VolumeLanding, CloneError> {
+        self.engine()?
+            .land_in_volume(binding, volume, branch, git_ref, credential)
+            .await
+    }
+
+    /// The unified diff of the tree on a non-HostPath `volume`, through a
+    /// git step.
+    #[instrument(skip(self, volume), fields(volume_id = %volume.id, staged))]
+    pub async fn diff_ephemeral(
+        &self,
+        volume: &Volume,
+        staged: bool,
+    ) -> Result<String, CloneError> {
+        self.engine()?.diff_in_volume(volume, staged).await
+    }
+
+    /// Whether the tree on a non-HostPath `volume` is clean, and its HEAD,
+    /// through a git step (AEGIS ADR-136 G7c).
+    #[instrument(skip(self, volume), fields(volume_id = %volume.id))]
+    pub async fn head_and_status_ephemeral(
+        &self,
+        volume: &Volume,
+    ) -> Result<(bool, String), CloneError> {
+        self.engine()?.head_and_status_in_volume(volume).await
+    }
+
+    /// The git step engine, or `NotYetImplemented` when none was injected.
+    fn engine(&self) -> Result<&EphemeralCliEngine, CloneError> {
+        self.cli_engine
+            .as_deref()
+            .ok_or(CloneError::NotYetImplemented(
+                "EphemeralCliEngine not configured; non-HostPath volume backends require it",
+            ))
+    }
+
+    /// Fetch the bound remote and check out the binding's [`GitRef`].
+    ///
+    /// Branch refs fast-forward HEAD. Tag refs checkout the tag
+    /// commit. Commit refs do a best-effort fetch (so a shallow clone
+    /// can reach the commit) before checking out the exact SHA.
+    ///
+    /// Returns the HEAD SHA after checkout.
+    #[instrument(skip(self, credential), fields(binding_id = %binding.id, git_ref = ?binding.git_ref))]
+    pub async fn fetch_and_checkout(
+        &self,
+        binding: &GitRepoBinding,
+        target_dir: &Path,
+        credential: Option<ResolvedCredential>,
+    ) -> Result<String, CloneError> {
+        let target_dir: PathBuf = target_dir.to_path_buf();
+        let git_ref = binding.git_ref.clone();
+        let (repo_url, credential) = clone_credential(binding.repo_url.expose(), credential);
+        let secrets = credential_secrets(credential.as_ref());
+        let host_keys =
+            host_keys_for(&repo_url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
+
+        let sha = tokio::task::spawn_blocking(move || -> Result<String, CloneError> {
+            blocking_fetch_and_checkout(&repo_url, &target_dir, &git_ref, credential, host_keys)
+        })
+        .await
+        .map_err(|e| CloneError::Io(format!("fetch task panicked: {e}")))?
+        .map_err(|e| e.redacted(&secrets))?;
+
+        Ok(sha)
+    }
+}
+
+// ============================================================================
+// Blocking git2 helpers
+// ============================================================================
+
+/// Attach a credentials callback to `callbacks` that honours
+/// `credential`. For SSH keys, delegates to the shared
+/// [`attach_ssh_credentials`] helper which materialises the key to a
+/// mode-`0600` tempfile and returns a drop-guard that zeroes + removes
+/// the file on drop.
+fn configure_credentials<'cb>(
+    callbacks: &mut RemoteCallbacks<'cb>,
+    credential: Option<ResolvedCredential>,
+) -> Result<Option<SshKeyTempFile>, CloneError> {
+    let Some(cred) = credential else {
+        return Ok(None);
+    };
+    match cred {
+        ResolvedCredential::HttpsPat { username, token } => {
+            callbacks.credentials(move |_url, _user_from_url, _allowed| {
+                Cred::userpass_plaintext(&username, token.expose())
+            });
+            Ok(None)
+        }
+        ResolvedCredential::SshKey {
+            private_key_pem,
+            passphrase,
+        } => {
+            let passphrase_ref = passphrase.as_ref().map(|p| p.expose());
+            let guard =
+                attach_ssh_credentials(callbacks, private_key_pem.expose(), passphrase_ref)?;
+            Ok(Some(guard))
+        }
+    }
+}
+
+/// Apply the binding's sparse-checkout paths to an open repository.
+///
+/// We set the standard sparse-checkout config and write
+/// `.git/info/sparse-checkout` so that a subsequent `git` CLI invocation
+/// inside the volume behaves correctly. libgit2 itself does **not**
+/// interpret the sparse-checkout file during `checkout_head` — that is a
+/// feature of the git CLI's checkout, not libgit2. To actually prune the
+/// working tree we walk it and delete any path not covered by a sparse
+/// prefix. Paths are compared in "cone mode" semantics: a sparse entry
+/// `keep` matches `keep/**`. The `.git` directory is always preserved.
+fn apply_sparse_checkout(repo: &Repository, paths: &[String]) -> Result<(), CloneError> {
+    let mut cfg = repo.config()?;
+    cfg.set_bool("core.sparseCheckout", true)?;
+    cfg.set_bool("core.sparseCheckoutCone", true)?;
+
+    let info_dir = repo.path().join("info");
+    std::fs::create_dir_all(&info_dir)?;
+    let sparse_file = info_dir.join("sparse-checkout");
+    let mut contents = String::new();
+    for p in paths {
+        contents.push_str(p);
+        contents.push('\n');
+    }
+    std::fs::write(&sparse_file, contents)?;
+
+    repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))?;
+
+    // Workdir is the repo root; `repo.path()` is `.git/`. Prune anything
+    // outside the sparse prefixes from the workdir.
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| CloneError::Git("bare repo has no workdir to prune".to_string()))?
+        .to_path_buf();
+    prune_workdir(&workdir, paths)?;
+
+    Ok(())
+}
+
+/// Remove every path under `workdir` that does not sit under one of the
+/// sparse-checkout `include` prefixes. The `.git` directory is always
+/// preserved. Empty directories left behind by pruning are also removed.
+fn prune_workdir(workdir: &Path, paths: &[String]) -> Result<(), CloneError> {
+    // Normalise: drop leading `./` and trailing `/` so comparisons are
+    // unambiguous. Empty entries are treated as "no include" (drop).
+    let prefixes: Vec<String> = paths
+        .iter()
+        .map(|p| p.trim_matches('/').trim_start_matches("./").to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    prune_dir_recursive(workdir, workdir, &prefixes)?;
+    Ok(())
+}
+
+fn prune_dir_recursive(root: &Path, dir: &Path, prefixes: &[String]) -> Result<(), CloneError> {
+    let entries = std::fs::read_dir(dir)?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+
+        // Never touch `.git/`.
+        if path == root.join(".git") {
+            continue;
+        }
+
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| CloneError::Git("sparse prune: strip_prefix failed".to_string()))?
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            if sparse_dir_is_kept(&rel, prefixes) {
+                prune_dir_recursive(root, &path, prefixes)?;
+                // If the directory is now empty and not itself a
+                // sparse-root, drop it. We keep named sparse roots even
+                // when empty — they represent the caller's intent.
+                if std::fs::read_dir(&path)?.next().is_none() && !prefixes.iter().any(|p| p == &rel)
+                {
+                    std::fs::remove_dir(&path)?;
+                }
+            } else {
+                std::fs::remove_dir_all(&path)?;
+            }
+        } else if !sparse_file_is_kept(&rel, prefixes) {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// A file at `rel` is kept iff some prefix `p` satisfies `rel == p` or
+/// `rel` starts with `p/`.
+fn sparse_file_is_kept(rel: &str, prefixes: &[String]) -> bool {
+    prefixes
+        .iter()
+        .any(|p| rel == p || rel.starts_with(&format!("{p}/")))
+}
+
+/// A directory at `rel` is worth descending into if any prefix either
+/// equals it, starts with `rel/` (the dir is an ancestor of a sparse
+/// root), or `rel` is already under a sparse root.
+fn sparse_dir_is_kept(rel: &str, prefixes: &[String]) -> bool {
+    prefixes
+        .iter()
+        .any(|p| rel == p || rel.starts_with(&format!("{p}/")) || p.starts_with(&format!("{rel}/")))
+}
+
+/// Return `true` if `repo_url` resolves to libgit2's local transport.
+///
+/// libgit2 uses its local transport for `file://` URLs and for paths that
+/// don't carry a transport scheme (bare filesystem paths). The local
+/// transport does not implement the shallow-fetch extension and will
+/// abort any fetch that requests `depth != 0`.
+fn is_local_transport(repo_url: &str) -> bool {
+    // Explicit `file://` scheme.
+    if repo_url.starts_with("file://") {
+        return true;
+    }
+    // Any URL with a recognised non-local scheme is remote. Anything else
+    // (a bare filesystem path like `/srv/repos/foo.git` or `./foo.git`)
+    // is handled by libgit2's local transport.
+    let scheme_end = repo_url.find("://");
+    match scheme_end {
+        Some(_) => false,
+        None => {
+            // SCP-style `user@host:path` is an SSH remote, not local.
+            !is_scp_like(repo_url)
+        }
+    }
+}
+
+/// Detect SCP-style SSH URLs like `git@github.com:owner/repo.git`.
+///
+/// Rule: a `:` appears before the first `/`, and there's a non-empty
+/// segment before the `:`. Absolute paths (`:` never present, or present
+/// only after `/`) are excluded.
+fn is_scp_like(repo_url: &str) -> bool {
+    let first_slash = repo_url.find('/');
+    let first_colon = repo_url.find(':');
+    match (first_colon, first_slash) {
+        (Some(c), Some(s)) => c < s && c > 0,
+        (Some(c), None) => c > 0,
+        _ => false,
+    }
+}
+
+/// Run the libgit2 clone on the calling (blocking) thread.
+fn blocking_clone(
+    repo_url: &str,
+    target_dir: &Path,
+    credential: Option<ResolvedCredential>,
+    shallow: bool,
+    sparse_paths: Option<Vec<String>>,
+    host_keys: Option<Vec<SshHostKey>>,
+) -> Result<String, CloneError> {
+    // Ensure parent exists.
+    if let Some(parent) = target_dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut callbacks = RemoteCallbacks::new();
+    if let Some(keys) = host_keys {
+        check_ssh_host_key(&mut callbacks, keys);
+    }
+    let _ssh_guard = configure_credentials(&mut callbacks, credential)?;
+
+    let mut fetch_opts = FetchOptions::new();
+    fetch_opts.remote_callbacks(callbacks);
+    // libgit2's local transport (`file://` and bare filesystem paths)
+    // cannot honour a shallow fetch — it returns "shallow fetch is not
+    // supported by the local transport" and aborts the whole clone. We
+    // never issue shallow fetches over local transport in production
+    // (the service-layer URL validator rejects `file://`), but test
+    // fixtures bypass that validator to exercise the executor against a
+    // real bare repo on disk. Silently drop the depth hint for local
+    // transport so both paths behave consistently.
+    if shallow && !is_local_transport(repo_url) {
+        fetch_opts.depth(1);
+    }
+
+    let mut builder = git2::build::RepoBuilder::new();
+    builder.fetch_options(fetch_opts);
+
+    let repo: Repository = builder.clone(repo_url, target_dir).map_err(|e| {
+        warn!(error = %e, "libgit2 clone failed");
+        CloneError::from(e)
+    })?;
+
+    if let Some(paths) = sparse_paths.as_ref() {
+        if !paths.is_empty() {
+            apply_sparse_checkout(&repo, paths)?;
+        }
+    }
+
+    let head = repo.head()?;
+    let commit_sha = head
+        .target()
+        .ok_or_else(|| CloneError::Git("HEAD has no direct target".to_string()))?
+        .to_string();
+    Ok(commit_sha)
+}
+
+/// Point the tree's `origin` at `url`, the repository's URL without user
+/// info. A tree cloned with the user info in the URL (before it was taken off)
+/// loses it from `.git/config` here.
+fn point_origin_at(repo: &Repository, url: &str) -> Result<(), git2::Error> {
+    match repo.find_remote("origin") {
+        // `url()` fails only on a URL that is not UTF-8; that one is rewritten.
+        Ok(r) => {
+            if r.url().ok() != Some(url) {
+                drop(r);
+                repo.remote_set_url("origin", url)?;
+            }
+        }
+        Err(_) => {
+            repo.remote("origin", url)?;
+        }
+    }
+    Ok(())
+}
+
+/// Take any user info off the URL of the tree's remote `name`, leaving the
+/// remote where it points. A tree cloned before user info was taken off
+/// the URL loses it from `.git/config` here.
+pub(crate) fn strip_remote_user_info(repo: &Repository, name: &str) -> Result<(), git2::Error> {
+    let url = match repo.find_remote(name) {
+        Ok(r) => match r.url() {
+            Ok(u) => u.to_string(),
+            Err(_) => return Ok(()),
+        },
+        Err(_) => return Ok(()),
+    };
+    let (clean, user_info) = split_repo_url(&url);
+    if user_info.is_some() {
+        repo.remote_set_url(name, &clean)?;
+    }
+    Ok(())
+}
+
+/// Run libgit2 fetch + checkout on the calling (blocking) thread.
+fn blocking_fetch_and_checkout(
+    repo_url: &str,
+    target_dir: &Path,
+    git_ref: &GitRef,
+    credential: Option<ResolvedCredential>,
+    host_keys: Option<Vec<SshHostKey>>,
+) -> Result<String, CloneError> {
+    let repo = Repository::open(target_dir)?;
+
+    point_origin_at(&repo, repo_url)?;
+
+    let mut callbacks = RemoteCallbacks::new();
+    if let Some(keys) = host_keys {
+        check_ssh_host_key(&mut callbacks, keys);
+    }
+    let _ssh_guard = configure_credentials(&mut callbacks, credential)?;
+    let mut fetch_opts = FetchOptions::new();
+    fetch_opts.remote_callbacks(callbacks);
+
+    let mut remote = repo.find_remote("origin")?;
+
+    let refspecs: Vec<String> = match git_ref {
+        GitRef::Branch(name) => vec![format!("+refs/heads/{name}:refs/remotes/origin/{name}")],
+        GitRef::Tag(name) => vec![format!("+refs/tags/{name}:refs/tags/{name}")],
+        GitRef::Commit(_) => vec![
+            "+refs/heads/*:refs/remotes/origin/*".to_string(),
+            "+refs/tags/*:refs/tags/*".to_string(),
+        ],
+    };
+
+    // For commit pins, skip the fetch if the commit is already present.
+    let skip_fetch = if let GitRef::Commit(sha) = git_ref {
+        let oid = Oid::from_str(sha)
+            .map_err(|e| CloneError::Git(format!("invalid commit sha {sha}: {e}")))?;
+        repo.find_commit(oid).is_ok()
+    } else {
+        false
+    };
+
+    if !skip_fetch {
+        let refspec_refs: Vec<&str> = refspecs.iter().map(String::as_str).collect();
+        remote.fetch(&refspec_refs, Some(&mut fetch_opts), None)?;
+    }
+
+    // Resolve target OID based on ref kind, then detach HEAD there.
+    let target_oid = match git_ref {
+        GitRef::Branch(name) => {
+            let refname = format!("refs/remotes/origin/{name}");
+            let r = repo.find_reference(&refname)?;
+            r.peel_to_commit()?.id()
+        }
+        GitRef::Tag(name) => {
+            let refname = format!("refs/tags/{name}");
+            let r = repo.find_reference(&refname)?;
+            r.peel_to_commit()?.id()
+        }
+        GitRef::Commit(sha) => Oid::from_str(sha)
+            .map_err(|e| CloneError::Git(format!("invalid commit sha {sha}: {e}")))?,
+    };
+
+    // Verify the commit exists (good error message for missing SHAs).
+    let _commit = repo
+        .find_commit(target_oid)
+        .map_err(|e| CloneError::Git(format!("commit {target_oid} not found after fetch: {e}")))?;
+
+    repo.set_head_detached(target_oid)?;
+    repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))?;
+
+    Ok(target_oid.to_string())
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn github_pat_default_username() {
+        let cred = ResolvedCredential::github_pat(SensitiveString::new("abc123"));
+        match cred {
+            ResolvedCredential::HttpsPat { username, .. } => {
+                assert_eq!(username, "x-access-token");
+            }
+            _ => panic!("expected HttpsPat variant"),
+        }
+    }
+
+    /// DIFF shows new files: before the working-tree diff, the step marks
+    /// every untracked file that is not ignored as intent to add, keeping
+    /// deletions out of the index, so a new file reads as an addition. Run
+    /// `e946aeab`'s DIFF left out the eight test files TEST wrote. The staged
+    /// variant is unchanged.
+    #[test]
+    fn diff_step_marks_untracked_files_intent_to_add_before_the_diff() {
+        let paths = EphemeralCliPaths::default();
+        let script = diff_step(&paths, false).script;
+        let intent = script
+            .find("g add --intent-to-add --ignore-removal .\n")
+            .unwrap_or_else(|| {
+                panic!("the diff step must mark untracked files intent to add:\n{script}")
+            });
+        let diff = script
+            .find("g diff --no-color --no-ext-diff --no-textconv\n")
+            .expect("the working-tree diff");
+        assert!(
+            intent < diff,
+            "the intent to add must come before the diff:\n{script}"
+        );
+
+        let staged = diff_step(&paths, true).script;
+        assert!(
+            !staged.contains("intent-to-add"),
+            "the staged diff is unchanged:\n{staged}"
+        );
+        assert!(staged.contains("g diff --no-color --no-ext-diff --no-textconv --cached\n"));
+    }
+
+    #[test]
+    fn shell_escape_quotes_single_quotes() {
+        assert_eq!(shell_escape("a'b"), "'a'\\''b'");
+        assert_eq!(shell_escape("abc"), "'abc'");
+    }
+
+    /// User info in the repository URL is taken off the URL git is given and
+    /// becomes the credential, percent-decoded, in both HTTPS forms. A URL
+    /// with none, and an SSH URL, are returned as they are.
+    #[test]
+    fn repository_url_user_info_is_taken_off_and_becomes_the_credential() {
+        let (url, cred) = split_repo_url("https://x-access-token:Mk7%40tok@github.com/o/r.git");
+        assert_eq!(url, "https://github.com/o/r.git");
+        match cred {
+            Some(ResolvedCredential::HttpsPat { username, token }) => {
+                assert_eq!(username, "x-access-token");
+                assert_eq!(token.expose(), "Mk7@tok");
+            }
+            _ => panic!("the URL's user info did not become the credential"),
+        }
+        let (url, cred) = split_repo_url("https://Mk7tokenasuser@github.com/o/r.git");
+        assert_eq!(url, "https://github.com/o/r.git");
+        match cred {
+            Some(ResolvedCredential::HttpsPat { username, token }) => {
+                assert_eq!(username, "Mk7tokenasuser");
+                assert_eq!(token.expose(), "");
+            }
+            _ => panic!("a token carried as the user name did not become the credential"),
+        }
+        for plain in ["https://github.com/o/r.git", "git@github.com:o/r.git"] {
+            let (url, cred) = split_repo_url(plain);
+            assert_eq!(url, plain);
+            assert!(cred.is_none());
+        }
+    }
+
+    /// A credential the binding names wins over user info in its URL, which
+    /// is still taken off the URL.
+    #[test]
+    fn a_named_credential_wins_over_url_user_info() {
+        let (url, cred) = clone_credential(
+            "https://u:from-url@github.com/o/r.git",
+            ResolvedCredential::github_pat(SensitiveString::new("named")).into(),
+        );
+        assert_eq!(url, "https://github.com/o/r.git");
+        match cred {
+            Some(ResolvedCredential::HttpsPat { token, .. }) => {
+                assert_eq!(token.expose(), "named")
+            }
+            _ => panic!("the named credential was not used"),
+        }
+    }
+
+    /// Text from git loses every credential value and the user info of any
+    /// URL in it, a key line by line as well as whole.
+    #[test]
+    fn redact_git_output_removes_credentials_and_url_user_info() {
+        let secrets = credential_secrets(Some(&ResolvedCredential::HttpsPat {
+            username: "Mk7-user-marker".to_string(),
+            token: SensitiveString::new("Mk7-token-marker"),
+        }));
+        let out = redact_git_output(
+            "fatal: could not read from 'https://a:b@host/r.git': Mk7-token-marker for Mk7-user-marker\n\
+             see ssh://git:pw@host:22/x and http://host/plain",
+            &secrets,
+        );
+        assert!(!out.contains("Mk7-"), "a credential value survived: {out}");
+        assert!(
+            !out.contains("a:b@") && !out.contains("git:pw@"),
+            "user info survived: {out}"
+        );
+        assert!(out.contains("https://[REDACTED]@host/r.git"));
+        assert!(out.contains("http://host/plain"));
+
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nMk7keyline1abcdef\nMk7keyline2abcdef\n-----END OPENSSH PRIVATE KEY-----\n";
+        let secrets = credential_secrets(Some(&ResolvedCredential::SshKey {
+            private_key_pem: SensitiveString::new(key),
+            passphrase: None,
+        }));
+        let out = redact_git_output("load failed: Mk7keyline2abcdef", &secrets);
+        assert!(!out.contains("Mk7keyline"), "a key line survived: {out}");
+    }
+
+    /// The clone command names the repository URL without its user info, in
+    /// each credential arm, and never holds the credential.
+    #[test]
+    fn clone_command_names_the_repository_url_without_user_info() {
+        use crate::domain::tenant::TenantId;
+        let binding = GitRepoBinding::new(
+            TenantId::system(),
+            None,
+            "https://x-access-token:Mk7-url-marker@github.com/owner/repo.git".to_string(),
+            GitRef::Branch("main".to_string()),
+            None,
+            VolumeId::new(),
+            "clone-url".to_string(),
+            CloneStrategy::EphemeralCli {
+                reason: "test".to_string(),
+            },
+            false,
+            None,
+            None,
+            None,
+        );
+        let arms: [(&str, Option<ResolvedCredential>); 3] = [
+            (
+                "https token",
+                Some(ResolvedCredential::github_pat(SensitiveString::new(
+                    "Mk7-pat-marker",
+                ))),
+            ),
+            (
+                "ssh key",
+                Some(ResolvedCredential::SshKey {
+                    private_key_pem: SensitiveString::new("Mk7-key-marker"),
+                    passphrase: None,
+                }),
+            ),
+            ("no credential", None),
+        ];
+        for (arm, credential) in arms {
+            let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
+            let step = clone_step(
+                &EphemeralCliPaths::default(),
+                &binding,
+                &url,
+                credential.as_ref(),
+                true,
+                None,
+            )
+            .unwrap();
+            assert!(
+                step.script
+                    .contains(" -- 'https://github.com/owner/repo.git' '/workspace/repo'"),
+                "{arm}: the clone command does not name the URL without user info:\n{}",
+                step.script
+            );
+            assert!(
+                !step.script.contains("Mk7-"),
+                "{arm}: the clone command holds the credential"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Regression: libgit2's local transport rejects shallow fetches.
+    //
+    // `blocking_clone` must NOT set `depth(1)` on a `file://` URL or a
+    // bare filesystem path, otherwise libgit2 aborts with
+    // `"shallow fetch is not supported by the local transport"` and the
+    // integration tests in `tests/git_clone_executor_tests.rs` fail.
+    // These tests pin the classifier so the depth-suppression branch is
+    // guarded going forward.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn is_local_transport_accepts_file_scheme() {
+        assert!(is_local_transport("file:///srv/repos/foo.git"));
+        assert!(is_local_transport("file:///tmp/x"));
+    }
+
+    #[test]
+    fn is_local_transport_accepts_bare_filesystem_paths() {
+        assert!(is_local_transport("/srv/repos/foo.git"));
+        assert!(is_local_transport("./foo.git"));
+        assert!(is_local_transport("foo.git"));
+    }
+
+    #[test]
+    fn is_local_transport_rejects_https() {
+        assert!(!is_local_transport("https://github.com/owner/repo.git"));
+        assert!(!is_local_transport(
+            "https://x-access-token:pat@github.com/o/r.git"
+        ));
+    }
+
+    #[test]
+    fn is_local_transport_rejects_ssh_schemes() {
+        assert!(!is_local_transport("ssh://git@github.com/owner/repo.git"));
+        assert!(!is_local_transport("git://github.com/owner/repo.git"));
+    }
+
+    #[test]
+    fn is_local_transport_rejects_scp_style_ssh() {
+        assert!(!is_local_transport("git@github.com:owner/repo.git"));
+        assert!(!is_local_transport("user@host.example:path/to/repo"));
+    }
+
+    // -----------------------------------------------------------------
+    // Regression: sparse-checkout pruning must physically remove files
+    // outside the include prefixes.
+    //
+    // libgit2 does not interpret `.git/info/sparse-checkout` during
+    // `checkout_head`; that is a git CLI feature. The original
+    // `apply_sparse_checkout` only wrote the sparse file and relied on
+    // libgit2 to prune the working tree — it didn't. The integration
+    // test `sparse_checkout_prunes_working_tree` in
+    // `tests/git_clone_executor_tests.rs` caught this: `prune/b.txt`
+    // remained after the clone despite the sparse config. These unit
+    // tests pin the keep / prune predicates so a future regression on
+    // the matcher is caught without needing the full clone harness.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn sparse_file_is_kept_exact_match() {
+        let prefixes = vec!["keep/a.txt".to_string()];
+        assert!(sparse_file_is_kept("keep/a.txt", &prefixes));
+    }
+
+    #[test]
+    fn sparse_file_is_kept_under_prefix() {
+        let prefixes = vec!["keep".to_string()];
+        assert!(sparse_file_is_kept("keep/a.txt", &prefixes));
+        assert!(sparse_file_is_kept("keep/nested/b.txt", &prefixes));
+    }
+
+    #[test]
+    fn sparse_file_not_kept_outside_prefix() {
+        let prefixes = vec!["keep".to_string()];
+        assert!(!sparse_file_is_kept("prune/b.txt", &prefixes));
+        assert!(!sparse_file_is_kept("keepsake/x.txt", &prefixes));
+        assert!(!sparse_file_is_kept("top.txt", &prefixes));
+    }
+
+    #[test]
+    fn sparse_dir_kept_when_prefix_exact() {
+        let prefixes = vec!["keep".to_string()];
+        assert!(sparse_dir_is_kept("keep", &prefixes));
+    }
+
+    #[test]
+    fn sparse_dir_kept_when_ancestor_of_prefix() {
+        // Sparse entry `src/app` means we must descend into `src`.
+        let prefixes = vec!["src/app".to_string()];
+        assert!(sparse_dir_is_kept("src", &prefixes));
+        assert!(sparse_dir_is_kept("src/app", &prefixes));
+    }
+
+    #[test]
+    fn sparse_dir_kept_when_under_prefix() {
+        let prefixes = vec!["keep".to_string()];
+        assert!(sparse_dir_is_kept("keep/nested", &prefixes));
+    }
+
+    #[test]
+    fn sparse_dir_not_kept_when_outside() {
+        let prefixes = vec!["keep".to_string()];
+        assert!(!sparse_dir_is_kept("prune", &prefixes));
+        assert!(!sparse_dir_is_kept("keepsake", &prefixes));
+    }
+
+    #[test]
+    fn prune_workdir_drops_excluded_and_preserves_included() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(root.join("keep")).unwrap();
+        std::fs::create_dir_all(root.join("prune")).unwrap();
+        std::fs::write(root.join("keep/a.txt"), b"k").unwrap();
+        std::fs::write(root.join("prune/b.txt"), b"p").unwrap();
+        std::fs::write(root.join("top.txt"), b"t").unwrap();
+
+        prune_workdir(root, &["keep".to_string()]).unwrap();
+
+        assert!(root.join(".git/HEAD").exists(), ".git must be preserved");
+        assert!(root.join("keep/a.txt").exists(), "included path kept");
+        assert!(!root.join("prune").exists(), "excluded dir removed");
+        assert!(
+            !root.join("top.txt").exists(),
+            "excluded top-level file removed"
+        );
+    }
+}
+
+// ============================================================================
+// Tests: where a clone's credential goes
+// ============================================================================
+
+/// Every test here makes a marker credential of its own and then looks for it,
+/// or any run of 8 of its characters, everywhere it must not be: the step's
+/// configuration (command, entrypoint, environment, name; one `Debug` print
+/// covers them all), the host's process table while the step runs, the error
+/// a failed clone returns, and every file of the cloned tree, `.git` included.
+/// The servers are real git servers on the loopback interface that demand the
+/// password (`git_test_server`).
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+    use crate::application::git_test_server::{
+        container_engine, container_runner, files_holding, holds_any_part_of, marker,
+        GitTestServer, HostShellRunner, ProcessWatch, SshTestServer,
+    };
+    use crate::domain::git_host_keys::SshHostKey;
+    use crate::domain::runtime::{ContainerStepResult, ContainerStepRunner};
+    use crate::domain::tenant::TenantId;
+    use crate::domain::volume::{FilerEndpoint, StorageClass, VolumeOwnership};
+    use std::sync::Mutex;
+
+    const USER: &str = "aegis-test-user";
+
+    fn seaweed_volume() -> Volume {
+        Volume::new(
+            "clone-credential".to_string(),
+            TenantId::system(),
+            StorageClass::ephemeral_hours(1),
+            VolumeBackend::SeaweedFS {
+                filer_endpoint: FilerEndpoint::new("http://filer:8888").unwrap(),
+                remote_path: "/aegis/seaweedfs/test".to_string(),
+            },
+            1024 * 1024,
+            VolumeOwnership::persistent("clone-credential"),
+        )
+        .unwrap()
+    }
+
+    /// A host key for the SSH remotes of these tests that no server
+    /// presents. The private half was discarded when it was made.
+    const EXAMPLE_HOST_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILLVgzw/nXIVlhnSJ6bOJHA+tbKKmPAvtpuRyFvqJnQ6";
+
+    /// A binding of `url`; an SSH remote is given [`EXAMPLE_HOST_KEY`].
+    fn binding(url: &str, volume: &Volume, strategy: CloneStrategy) -> GitRepoBinding {
+        let keys = match crate::domain::git_host_keys::ssh_remote(url) {
+            Some(_) => vec![SshHostKey::parse(EXAMPLE_HOST_KEY).unwrap()],
+            None => vec![],
+        };
+        GitRepoBinding::new(
+            TenantId::system(),
+            None,
+            url.to_string(),
+            GitRef::Branch("main".to_string()),
+            None,
+            volume.id,
+            "clone-credential".to_string(),
+            strategy,
+            false,
+            None,
+            None,
+            None,
+        )
+        .with_ssh_host_keys(keys)
+    }
+
+    fn ephemeral() -> CloneStrategy {
+        CloneStrategy::EphemeralCli {
+            reason: "test".to_string(),
+        }
+    }
+
+    fn pat(token: &str) -> Option<ResolvedCredential> {
+        Some(ResolvedCredential::HttpsPat {
+            username: USER.to_string(),
+            token: SensitiveString::new(token),
+        })
+    }
+
+    /// `http://user:password@host/...` from a URL that has none.
+    fn with_user_info(url: &str, password: &str) -> String {
+        url.replacen("http://", &format!("http://{USER}:{password}@"), 1)
+    }
+
+    fn stdin_of(cfg: &ContainerStepConfig) -> String {
+        cfg.stdin
+            .as_ref()
+            .map(|b| String::from_utf8_lossy(b.expose()).to_string())
+            .unwrap_or_default()
+    }
+
+    struct CapturingRunner {
+        captured: Mutex<Option<ContainerStepConfig>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ContainerStepRunner for CapturingRunner {
+        async fn run_step(
+            &self,
+            config: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            *self.captured.lock().unwrap() = Some(config);
+            Ok(ContainerStepResult {
+                exit_code: 0,
+                stdout: format!("{}\n", "a".repeat(40)),
+                stderr: String::new(),
+                duration_ms: 1,
+            })
+        }
+    }
+
+    /// AEGIS ADR-136 G5e: a git step on a volume a run has mounted puts the
+    /// run's registration back when it ends; on a volume nobody had
+    /// registered it leaves none.
+    #[tokio::test]
+    async fn a_git_step_puts_back_the_registration_it_found() {
+        let registry = Arc::new(NfsVolumeRegistry::new());
+        let runner = Arc::new(CapturingRunner {
+            captured: Mutex::new(None),
+        });
+        let engine = EphemeralCliEngine::new(runner, registry.clone());
+        let volume = seaweed_volume();
+        let run = ExecutionId::new();
+        registry.register(VolumeRegistration {
+            volume_id: volume.id,
+            execution_id: run,
+            workflow_execution_id: None,
+            run_repository: None,
+            container_uid: 1000,
+            container_gid: 1000,
+            policy: FsalAccessPolicy::default(),
+            mount_point: PathBuf::from("/workspace/app"),
+            remote_path: "/aegis/seaweedfs/app/repo".to_string(),
+        });
+        engine
+            .commit_in_volume(&volume, "m", "A", "a@example.invalid")
+            .await
+            .expect("the captured step answers");
+        match registry.lookup(volume.id) {
+            Some(context)
+                if context.execution_id == run
+                    && context.mount_point == PathBuf::from("/workspace/app")
+                    && context.remote_path == "/aegis/seaweedfs/app/repo"
+                    && context.container_uid == 1000 => {}
+            other => panic!("the run's registration was not put back after the step: {other:?}"),
+        }
+
+        let unregistered = seaweed_volume();
+        engine
+            .commit_in_volume(&unregistered, "m", "A", "a@example.invalid")
+            .await
+            .expect("the captured step answers");
+        assert!(
+            registry.lookup(unregistered.id).is_none(),
+            "a step left a registration on a volume nobody had registered"
+        );
+    }
+
+    /// A git step on a volume a run holds removes its own registration when
+    /// it ends and leaves the run's: the step's execution holds nothing
+    /// after the step.
+    #[tokio::test]
+    async fn a_git_step_removes_its_own_registration_and_leaves_the_runs() {
+        let registry = Arc::new(NfsVolumeRegistry::new());
+        let runner = Arc::new(CapturingRunner {
+            captured: Mutex::new(None),
+        });
+        let engine = EphemeralCliEngine::new(runner, registry.clone());
+        let volume = seaweed_volume();
+        let run = ExecutionId::new();
+        registry.register(VolumeRegistration {
+            volume_id: volume.id,
+            execution_id: run,
+            workflow_execution_id: None,
+            run_repository: None,
+            container_uid: 1000,
+            container_gid: 1000,
+            policy: FsalAccessPolicy::default(),
+            mount_point: PathBuf::from("/workspace/app"),
+            remote_path: "/aegis/seaweedfs/app/repo".to_string(),
+        });
+
+        engine
+            .commit_in_volume(&volume, "m", "A", "a@example.invalid")
+            .await
+            .expect("the captured step answers");
+
+        assert_eq!(
+            registry.count(),
+            1,
+            "the git step's own registration of the volume outlived the step"
+        );
+        assert!(
+            registry.holds(volume.id, run),
+            "the git step's end took the run's registration of the volume"
+        );
+    }
+
+    /// The clone step's configuration holds no part of the credential in any
+    /// credential arm, and its standard input carries it.
+    #[tokio::test]
+    async fn clone_step_configuration_holds_no_credential() {
+        let secret = marker("Kq");
+        let key = format!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n{secret}\n-----END OPENSSH PRIVATE KEY-----\n"
+        );
+        let arms: Vec<(&str, String, Option<ResolvedCredential>)> = vec![
+            (
+                "https token",
+                "https://example.invalid/owner/repo.git".to_string(),
+                pat(&secret),
+            ),
+            (
+                "ssh key",
+                "git@example.invalid:owner/repo.git".to_string(),
+                Some(ResolvedCredential::SshKey {
+                    private_key_pem: SensitiveString::new(key.clone()),
+                    passphrase: None,
+                }),
+            ),
+            (
+                "token in the URL's user info",
+                format!("https://{USER}:{secret}@example.invalid/owner/repo.git"),
+                None,
+            ),
+        ];
+        for (arm, url, credential) in arms {
+            let runner = Arc::new(CapturingRunner {
+                captured: Mutex::new(None),
+            });
+            let engine =
+                EphemeralCliEngine::new(runner.clone(), Arc::new(NfsVolumeRegistry::new()));
+            let volume = seaweed_volume();
+            engine
+                .clone_into_volume(
+                    &binding(&url, &volume, ephemeral()),
+                    &volume,
+                    credential,
+                    true,
+                )
+                .await
+                .expect("captured runner returns Ok");
+            let cfg = runner.captured.lock().unwrap().clone().expect("one step");
+            assert!(
+                !holds_any_part_of(&format!("{cfg:?}"), &secret),
+                "{arm}: the clone step's configuration holds the credential"
+            );
+            assert!(
+                stdin_of(&cfg).contains(&secret),
+                "{arm}: the clone step's standard input does not carry the credential"
+            );
+        }
+    }
+
+    /// Run the clone step's own script with the host's shell against a git
+    /// server that demands the password, in each HTTPS arm. The clone
+    /// authenticates; afterwards no argument list or environment seen in the
+    /// process table, no step configuration and no file of the cloned tree
+    /// holds any part of the credential, and the credential's directory is
+    /// gone.
+    #[tokio::test]
+    async fn clone_step_run_by_a_shell_authenticates_and_leaves_no_credential() {
+        for arm in ["https token", "token in the URL's user info"] {
+            let secret = marker("Kq");
+            let server = GitTestServer::start(USER, &secret);
+            let (url, credential) = match arm {
+                "https token" => (server.url(), pat(&secret)),
+                _ => (with_user_info(&server.url(), &secret), None),
+            };
+            let dirs = tempfile::tempdir().unwrap();
+            let workspace = dirs.path().join("ws");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let scratch = dirs.path().join("scratch").join("aegis-git");
+            std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+            let runner = Arc::new(HostShellRunner::new());
+            let engine =
+                EphemeralCliEngine::new(runner.clone(), Arc::new(NfsVolumeRegistry::new()))
+                    .with_paths(EphemeralCliPaths {
+                        workspace: workspace.display().to_string(),
+                        scratch: scratch.display().to_string(),
+                    });
+            let volume = seaweed_volume();
+
+            let watch = ProcessWatch::start(&secret);
+            let result = engine
+                .clone_into_volume(
+                    &binding(&url, &volume, ephemeral()),
+                    &volume,
+                    credential,
+                    true,
+                )
+                .await;
+            let (seen_in, rounds) = watch.stop();
+
+            assert!(
+                !holds_any_part_of(&runner.seen_debug(), &secret),
+                "{arm}: the clone step's configuration holds the credential"
+            );
+            assert!(
+                seen_in.is_empty(),
+                "{arm}: the credential was in the process table at {seen_in:?} ({rounds} reads)"
+            );
+            let sha = result.unwrap_or_else(|e| panic!("{arm}: the clone failed: {e}"));
+            assert_eq!(sha, server.head(), "{arm}: cloned the wrong commit");
+            assert!(
+                server.authorized_requests() > 0,
+                "{arm}: no request authenticated"
+            );
+            let holding = files_holding(&workspace, &secret);
+            assert!(
+                holding.is_empty(),
+                "{arm}: files of the cloned tree hold the credential: {holding:?}"
+            );
+            let config = std::fs::read_to_string(workspace.join("repo/.git/config")).unwrap();
+            assert!(
+                config.contains(&format!("url = {}", server.url())),
+                "{arm}: the remote URL in .git/config is not the repository's URL"
+            );
+            assert!(
+                !scratch.exists(),
+                "{arm}: the credential's directory is still there after the clone"
+            );
+        }
+    }
+
+    /// A clone with a wrong credential fails, and nothing it leaves or returns
+    /// holds any part of the credential it was given.
+    #[tokio::test]
+    async fn failed_clone_step_shows_no_part_of_the_credential() {
+        for arm in ["https token", "token in the URL's user info"] {
+            let wrong = marker("Kq");
+            let server = GitTestServer::start(USER, &marker("Rw"));
+            let (url, credential) = match arm {
+                "https token" => (server.url(), pat(&wrong)),
+                _ => (with_user_info(&server.url(), &wrong), None),
+            };
+            let dirs = tempfile::tempdir().unwrap();
+            let workspace = dirs.path().join("ws");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let scratch = dirs.path().join("scratch").join("aegis-git");
+            std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+            let runner = Arc::new(HostShellRunner::new());
+            let engine =
+                EphemeralCliEngine::new(runner.clone(), Arc::new(NfsVolumeRegistry::new()))
+                    .with_paths(EphemeralCliPaths {
+                        workspace: workspace.display().to_string(),
+                        scratch: scratch.display().to_string(),
+                    });
+            let volume = seaweed_volume();
+
+            let watch = ProcessWatch::start(&wrong);
+            let result = engine
+                .clone_into_volume(
+                    &binding(&url, &volume, ephemeral()),
+                    &volume,
+                    credential,
+                    true,
+                )
+                .await;
+            let (seen_in, rounds) = watch.stop();
+
+            assert!(
+                !holds_any_part_of(&runner.seen_debug(), &wrong),
+                "{arm}: the clone step's configuration holds the credential"
+            );
+            assert!(
+                seen_in.is_empty(),
+                "{arm}: the credential was in the process table at {seen_in:?} ({rounds} reads)"
+            );
+            let error = match result {
+                Ok(_) => panic!("{arm}: a clone with a wrong credential succeeded"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                !holds_any_part_of(&error, &wrong),
+                "{arm}: the failed clone's error holds the credential"
+            );
+            assert!(
+                server.refused_requests() > 0,
+                "{arm}: the server refused nothing"
+            );
+            let holding = files_holding(dirs.path(), &wrong);
+            assert!(
+                holding.is_empty(),
+                "{arm}: files left by the failed clone hold the credential: {holding:?}"
+            );
+            assert!(
+                !scratch.exists(),
+                "{arm}: the credential's directory is still there after the failed clone"
+            );
+        }
+    }
+
+    /// The SSH arm: the key reaches ssh as a file named on its command line,
+    /// never as the key itself, and the file is gone when the step ends.
+    /// `ssh` here is a stand-in that records its arguments, copies the file
+    /// it is given with `-i`, and fails.
+    #[tokio::test]
+    async fn ssh_clone_step_hands_the_key_to_ssh_in_a_file_that_is_removed() {
+        let secret = marker("Kq");
+        let key = format!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n{secret}\n-----END OPENSSH PRIVATE KEY-----\n"
+        );
+        let dirs = tempfile::tempdir().unwrap();
+        let bin = dirs.path().join("bin");
+        let out = dirs.path().join("ssh-out");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let fake_ssh = bin.join("ssh");
+        std::fs::write(
+            &fake_ssh,
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" >\"$FAKE_SSH_OUT/args\"\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = -i ]; then cp \"$2\" \"$FAKE_SSH_OUT/key\"; fi\n\
+               shift\n\
+             done\n\
+             exit 255\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let workspace = dirs.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let scratch = dirs.path().join("scratch").join("aegis-git");
+        std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+        let runner = Arc::new(
+            HostShellRunner::new()
+                .with_env("PATH", &bin.display().to_string())
+                .with_env("FAKE_SSH_OUT", &out.display().to_string()),
+        );
+        let engine = EphemeralCliEngine::new(runner.clone(), Arc::new(NfsVolumeRegistry::new()))
+            .with_paths(EphemeralCliPaths {
+                workspace: workspace.display().to_string(),
+                scratch: scratch.display().to_string(),
+            });
+        let volume = seaweed_volume();
+
+        let watch = ProcessWatch::start(&secret);
+        let result = engine
+            .clone_into_volume(
+                &binding("git@example.invalid:owner/repo.git", &volume, ephemeral()),
+                &volume,
+                Some(ResolvedCredential::SshKey {
+                    private_key_pem: SensitiveString::new(key.clone()),
+                    passphrase: None,
+                }),
+                true,
+            )
+            .await;
+        let (seen_in, rounds) = watch.stop();
+
+        assert!(
+            !holds_any_part_of(&runner.seen_debug(), &secret),
+            "ssh key: the clone step's configuration holds the key"
+        );
+        assert!(
+            seen_in.is_empty(),
+            "ssh key: the key was in the process table at {seen_in:?} ({rounds} reads)"
+        );
+        let error = match result {
+            Ok(_) => panic!("ssh key: the stand-in ssh fails, so the clone must fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            !holds_any_part_of(&error, &secret),
+            "ssh key: the failed clone's error holds the key"
+        );
+        let args = std::fs::read_to_string(out.join("args")).expect("ssh was run");
+        assert!(
+            !holds_any_part_of(&args, &secret),
+            "ssh key: ssh's arguments hold the key"
+        );
+        let handed = std::fs::read_to_string(out.join("key")).unwrap_or_default();
+        assert!(
+            handed == key,
+            "ssh key: ssh was not handed the key in its file"
+        );
+        std::fs::remove_file(out.join("key")).unwrap();
+        assert!(
+            !scratch.exists(),
+            "ssh key: the key's directory is still there after the step"
+        );
+        let holding = files_holding(&workspace, &secret);
+        assert!(
+            holding.is_empty(),
+            "ssh key: files hold the key: {holding:?}"
+        );
+    }
+
+    /// The in-process clone and a later fetch, in each HTTPS arm, against a
+    /// server that demands the password: both authenticate, and no file of the
+    /// cloned tree holds any part of the credential after either.
+    #[tokio::test]
+    async fn libgit2_clone_and_fetch_authenticate_and_leave_no_credential_in_the_tree() {
+        for arm in ["https token", "token in the URL's user info"] {
+            let secret = marker("Kq");
+            let server = GitTestServer::start(USER, &secret);
+            let (url, credential): (String, fn(&str) -> Option<ResolvedCredential>) = match arm {
+                "https token" => (server.url(), pat),
+                _ => (with_user_info(&server.url(), &secret), |_| None),
+            };
+            let dirs = tempfile::tempdir().unwrap();
+            let target = dirs.path().join("repo");
+            let volume = seaweed_volume();
+            let b = binding(&url, &volume, CloneStrategy::Libgit2);
+            let executor = test_executor(dirs.path());
+
+            let sha = executor
+                .clone_libgit2(&b, &target, credential(&secret), true)
+                .await
+                .unwrap_or_else(|e| panic!("{arm}: the clone failed: {e}"));
+            assert_eq!(sha, server.head(), "{arm}: cloned the wrong commit");
+            let holding = files_holding(&target, &secret);
+            assert!(
+                holding.is_empty(),
+                "{arm}: files of the cloned tree hold the credential: {holding:?}"
+            );
+
+            let before = server.authorized_requests();
+            let next = server.add_commit("second.txt", "second\n");
+            let fetched = executor
+                .fetch_and_checkout(&b, &target, credential(&secret))
+                .await
+                .unwrap_or_else(|e| panic!("{arm}: the fetch failed: {e}"));
+            assert_eq!(
+                fetched, next,
+                "{arm}: the fetch did not reach the new commit"
+            );
+            assert!(
+                server.authorized_requests() > before,
+                "{arm}: the fetch made no authenticated request"
+            );
+            let holding = files_holding(&target, &secret);
+            assert!(
+                holding.is_empty(),
+                "{arm}: files of the tree hold the credential after the fetch: {holding:?}"
+            );
+        }
+    }
+
+    /// A failed in-process clone with a wrong credential returns an error
+    /// that holds no part of it, and leaves no file that does.
+    #[tokio::test]
+    async fn libgit2_failed_clone_shows_no_part_of_the_credential() {
+        for arm in ["https token", "token in the URL's user info"] {
+            let wrong = marker("Kq");
+            let server = GitTestServer::start(USER, &marker("Rw"));
+            let (url, credential) = match arm {
+                "https token" => (server.url(), pat(&wrong)),
+                _ => (with_user_info(&server.url(), &wrong), None),
+            };
+            let dirs = tempfile::tempdir().unwrap();
+            let target = dirs.path().join("repo");
+            let volume = seaweed_volume();
+            let result = test_executor(dirs.path())
+                .clone_libgit2(
+                    &binding(&url, &volume, CloneStrategy::Libgit2),
+                    &target,
+                    credential,
+                    true,
+                )
+                .await;
+            let error = match result {
+                Ok(_) => panic!("{arm}: a clone with a wrong credential succeeded"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                !holds_any_part_of(&error, &wrong),
+                "{arm}: the failed clone's error holds the credential"
+            );
+            let holding = files_holding(dirs.path(), &wrong);
+            assert!(
+                holding.is_empty(),
+                "{arm}: files left by the failed clone hold the credential: {holding:?}"
+            );
+        }
+    }
+
+    /// A push after an in-process clone authenticates in each HTTPS arm, and
+    /// leaves no file of the tree holding any part of the credential.
+    #[tokio::test]
+    async fn push_authenticates_and_leaves_no_credential_in_the_tree() {
+        use crate::application::git_repo_service::push_to_remote;
+        for arm in ["https token", "token in the URL's user info"] {
+            let secret = marker("Kq");
+            let server = GitTestServer::start(USER, &secret);
+            let (url, credential): (String, fn(&str) -> Option<ResolvedCredential>) = match arm {
+                "https token" => (server.url(), pat),
+                _ => (with_user_info(&server.url(), &secret), |_| None),
+            };
+            let dirs = tempfile::tempdir().unwrap();
+            let target = dirs.path().join("repo");
+            let volume = seaweed_volume();
+            let b = binding(&url, &volume, CloneStrategy::Libgit2);
+            test_executor(dirs.path())
+                .clone_libgit2(&b, &target, credential(&secret), false)
+                .await
+                .unwrap_or_else(|e| panic!("{arm}: the clone failed: {e}"));
+
+            let repo = Repository::open(&target).unwrap();
+            std::fs::write(target.join("pushed.txt"), "pushed\n").unwrap();
+            let mut index = repo.index().unwrap();
+            index.add_path(Path::new("pushed.txt")).unwrap();
+            index.write().unwrap();
+            let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+            let sig = git2::Signature::now("test", "test@example.invalid").unwrap();
+            let parent = repo.head().unwrap().peel_to_commit().unwrap();
+            let commit = repo
+                .commit(Some("HEAD"), &sig, &sig, "pushed", &tree, &[&parent])
+                .unwrap();
+
+            let target_for_push = target.clone();
+            let repo_url = b.repo_url.clone();
+            let cred = credential(&secret);
+            tokio::task::spawn_blocking(move || {
+                push_to_remote(
+                    &target_for_push,
+                    &repo_url,
+                    "origin",
+                    Some("main".into()),
+                    cred,
+                    &[],
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{arm}: the push failed: {e}"));
+            assert_eq!(
+                server.head(),
+                commit.to_string(),
+                "{arm}: the push did not land"
+            );
+            let holding = files_holding(&target, &secret);
+            assert!(
+                holding.is_empty(),
+                "{arm}: files of the tree hold the credential after the push: {holding:?}"
+            );
+        }
+    }
+
+    /// The fetch and push steps, run with the host's shell against a git
+    /// server that demands the password, in each HTTPS arm: both
+    /// authenticate; each step's standard input carries the credential and
+    /// no step configuration, argument list or environment seen in the
+    /// process table, or file of the tree, holds any part of it; the
+    /// credential's directory is gone (AEGIS ADR-136 G11).
+    #[tokio::test]
+    async fn fetch_and_push_steps_authenticate_with_the_credential_on_standard_input_only() {
+        for arm in ["https token", "token in the URL's user info"] {
+            let secret = marker("Kq");
+            let server = GitTestServer::start(USER, &secret);
+            let (url, credential): (String, fn(&str) -> Option<ResolvedCredential>) = match arm {
+                "https token" => (server.url(), pat),
+                _ => (with_user_info(&server.url(), &secret), |_| None),
+            };
+            let dirs = tempfile::tempdir().unwrap();
+            let workspace = dirs.path().join("ws");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let scratch = dirs.path().join("scratch").join("aegis-git");
+            std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+            let runner = Arc::new(HostShellRunner::new());
+            let engine =
+                EphemeralCliEngine::new(runner.clone(), Arc::new(NfsVolumeRegistry::new()))
+                    .with_paths(EphemeralCliPaths {
+                        workspace: workspace.display().to_string(),
+                        scratch: scratch.display().to_string(),
+                    });
+            let volume = seaweed_volume();
+            let b = binding(&url, &volume, ephemeral());
+            engine
+                .clone_into_volume(&b, &volume, credential(&secret), true)
+                .await
+                .unwrap_or_else(|e| panic!("{arm}: the clone failed: {e}"));
+            let cloned_steps = runner.seen.lock().unwrap().len();
+
+            let later = server.add_commit("later.txt", "a later commit\n");
+            let watch = ProcessWatch::start(&secret);
+            let fetched = engine
+                .fetch_and_checkout_in_volume(&b, &volume, credential(&secret))
+                .await;
+            // The fetch leaves HEAD detached, as the in-process refresh does;
+            // put the tree back on its branch before committing to it.
+            let tree = workspace.join("repo");
+            let checkout = std::process::Command::new("git")
+                .args(["checkout", "--quiet", "-B", "main"])
+                .current_dir(&tree)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", &tree)
+                .status()
+                .expect("git runs");
+            assert!(checkout.success(), "{arm}: the branch checkout failed");
+            std::fs::write(tree.join("pushed.txt"), "pushed\n").unwrap();
+            let committed = engine
+                .commit_in_volume(&volume, "pushed", "Jane Person", "jane@example.invalid")
+                .await;
+            let pushed = engine
+                .push_in_volume(&b, &volume, Some("main"), credential(&secret))
+                .await;
+            let (seen_in, rounds) = watch.stop();
+
+            let fetched = fetched.unwrap_or_else(|e| panic!("{arm}: the fetch failed: {e}"));
+            assert_eq!(
+                fetched, later,
+                "{arm}: the fetch checked out the wrong commit"
+            );
+            let commit = committed
+                .unwrap_or_else(|e| panic!("{arm}: the commit failed: {e}"))
+                .expect("a change to commit");
+            let pushed = pushed.unwrap_or_else(|e| panic!("{arm}: the push failed: {e}"));
+            assert_eq!(pushed, "main");
+            assert_eq!(server.head(), commit, "{arm}: the push did not land");
+
+            let seen = runner.seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), cloned_steps + 3, "{arm}: fetch, commit, push");
+            assert!(
+                seen[cloned_steps + 1].stdin.is_none(),
+                "{arm}: the commit step was handed a credential"
+            );
+            for (step, cfg) in [
+                ("fetch", &seen[cloned_steps]),
+                ("push", &seen[cloned_steps + 2]),
+            ] {
+                let mut shown = cfg.clone();
+                shown.stdin = None;
+                assert!(
+                    !holds_any_part_of(&format!("{shown:?}"), &secret),
+                    "{arm}: the {step} step's configuration holds the credential"
+                );
+                assert!(
+                    stdin_of(cfg).contains(&secret),
+                    "{arm}: the {step} step's standard input does not carry the credential"
+                );
+            }
+            assert!(
+                seen_in.is_empty(),
+                "{arm}: the credential was in the process table at {seen_in:?} ({rounds} reads)"
+            );
+            let holding = files_holding(&workspace, &secret);
+            assert!(
+                holding.is_empty(),
+                "{arm}: files of the tree hold the credential: {holding:?}"
+            );
+            assert!(
+                !scratch.exists(),
+                "{arm}: the credential's directory is still there after the push"
+            );
+        }
+    }
+
+    // ── SSH host keys ────────────────────────────────────────────────────
+
+    /// A binding to the test SSH server whose host keys are `keys`.
+    fn ssh_binding(
+        server: &SshTestServer,
+        keys: &[String],
+        volume: &Volume,
+        strategy: CloneStrategy,
+    ) -> GitRepoBinding {
+        binding(&server.url(), volume, strategy).with_ssh_host_keys(
+            keys.iter()
+                .map(|k| SshHostKey::parse(k).expect("a test host key parses"))
+                .collect(),
+        )
+    }
+
+    fn deploy_key(server: &SshTestServer) -> Option<ResolvedCredential> {
+        Some(ResolvedCredential::SshKey {
+            private_key_pem: SensitiveString::new(server.client_key()),
+            passphrase: None,
+        })
+    }
+
+    fn shell_engine(dirs: &Path) -> (EphemeralCliEngine, std::path::PathBuf) {
+        let workspace = dirs.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let scratch = dirs.join("scratch").join("aegis-git");
+        std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+        let engine = EphemeralCliEngine::new(
+            Arc::new(HostShellRunner::new()),
+            Arc::new(NfsVolumeRegistry::new()),
+        )
+        .with_paths(EphemeralCliPaths {
+            workspace: workspace.display().to_string(),
+            scratch: scratch.display().to_string(),
+        });
+        (engine, workspace)
+    }
+
+    /// The clone step checks the host's key against the binding's before it
+    /// offers the deploy key: a host presenting any other key is refused
+    /// before it is asked to authenticate anything, and the host with the
+    /// binding's key is cloned from.
+    #[tokio::test]
+    async fn clone_step_checks_the_host_key_before_offering_the_deploy_key() {
+        let test = "clone_step_checks_the_host_key_before_offering_the_deploy_key";
+        let Some(server) = SshTestServer::start(test) else {
+            return;
+        };
+        let volume = seaweed_volume();
+
+        let dirs = tempfile::tempdir().unwrap();
+        let (engine, _) = shell_engine(dirs.path());
+        let refused = engine
+            .clone_into_volume(
+                &ssh_binding(&server, &[server.other_host_key()], &volume, ephemeral()),
+                &volume,
+                deploy_key(&server),
+                true,
+            )
+            .await;
+        let asked = server.authentication_requests();
+        assert!(
+            asked == 0,
+            "the clone step offered a credential to a host whose key is not the binding's: \
+             {asked} authentication request(s)"
+        );
+        assert!(
+            refused.is_err(),
+            "the clone step cloned from a host whose key is not the binding's"
+        );
+
+        let dirs = tempfile::tempdir().unwrap();
+        let (engine, _) = shell_engine(dirs.path());
+        let sha = engine
+            .clone_into_volume(
+                &ssh_binding(&server, &[server.host_key()], &volume, ephemeral()),
+                &volume,
+                deploy_key(&server),
+                true,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "the clone step from the host with the binding's key failed: {e}\n{}",
+                    server.log()
+                )
+            });
+        assert_eq!(sha, server.head(), "cloned the wrong commit");
+        assert!(
+            server.authentication_requests() > 0,
+            "the server logs no authentication request, so the check above proves nothing"
+        );
+    }
+
+    /// The in-process clone, fetch and push check the host's key against the
+    /// binding's before they offer the deploy key.
+    #[tokio::test]
+    async fn libgit2_checks_the_host_key_before_offering_the_deploy_key() {
+        use crate::application::git_repo_service::push_to_remote;
+        let test = "libgit2_checks_the_host_key_before_offering_the_deploy_key";
+        let Some(server) = SshTestServer::start(test) else {
+            return;
+        };
+        let volume = seaweed_volume();
+        let dirs = tempfile::tempdir().unwrap();
+        let executor = test_executor(dirs.path());
+        let wrong = ssh_binding(
+            &server,
+            &[server.other_host_key()],
+            &volume,
+            CloneStrategy::Libgit2,
+        );
+        let right = ssh_binding(
+            &server,
+            &[server.host_key()],
+            &volume,
+            CloneStrategy::Libgit2,
+        );
+
+        let refused = executor
+            .clone_libgit2(
+                &wrong,
+                &dirs.path().join("wrong"),
+                deploy_key(&server),
+                true,
+            )
+            .await;
+        let asked = server.authentication_requests();
+        assert!(
+            asked == 0,
+            "the in-process clone offered a credential to a host whose key is not the binding's: \
+             {asked} authentication request(s)"
+        );
+        assert!(
+            refused.is_err(),
+            "the in-process clone cloned from a host whose key is not the binding's"
+        );
+
+        let target = dirs.path().join("right");
+        let sha = executor
+            .clone_libgit2(&right, &target, deploy_key(&server), false)
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "the in-process clone from the host with the binding's key failed: {e}\n{}",
+                    server.log()
+                )
+            });
+        assert_eq!(sha, server.head(), "cloned the wrong commit");
+        let asked = server.authentication_requests();
+        assert!(
+            asked > 0,
+            "the server logs no authentication request, so the check above proves nothing"
+        );
+
+        let refused = executor
+            .fetch_and_checkout(&wrong, &target, deploy_key(&server))
+            .await;
+        assert!(
+            refused.is_err() && server.authentication_requests() == asked,
+            "the fetch offered a credential to a host whose key is not the binding's"
+        );
+        executor
+            .fetch_and_checkout(&right, &target, deploy_key(&server))
+            .await
+            .unwrap_or_else(|e| {
+                panic!("the fetch from the host with the binding's key failed: {e}")
+            });
+
+        let asked = server.authentication_requests();
+        for (binding, lands) in [(&wrong, false), (&right, true)] {
+            let target = target.clone();
+            let keys = binding.ssh_host_keys.clone();
+            let repo_url = binding.repo_url.clone();
+            let credential = deploy_key(&server);
+            let pushed = tokio::task::spawn_blocking(move || {
+                push_to_remote(
+                    &target,
+                    &repo_url,
+                    "origin",
+                    Some("main".into()),
+                    credential,
+                    &keys,
+                )
+            })
+            .await
+            .unwrap();
+            if lands {
+                pushed.unwrap_or_else(|e| {
+                    panic!("the push to the host with the binding's key failed: {e}")
+                });
+            } else {
+                assert!(
+                    pushed.is_err() && server.authentication_requests() == asked,
+                    "the push offered a credential to a host whose key is not the binding's"
+                );
+            }
+        }
+    }
+
+    /// Runs the clone step on the real container runner with three test-only
+    /// changes: no volume (the clone lands in the container's `/tmp`), the
+    /// host's network (to reach the loopback server), and, after the step's
+    /// own script, a report on standard error of the cloned tree (as a tar)
+    /// and of whether the credential's directory is still there. The report is
+    /// taken off the result before the engine sees it.
+    struct ReportingContainerRunner {
+        inner: Arc<crate::infrastructure::container_step_runner::ContainerStepRunnerImpl>,
+        workspace: String,
+        scratch: String,
+        tree: Mutex<Vec<u8>>,
+        scratch_left: Mutex<Option<bool>>,
+        seen: Mutex<Vec<ContainerStepConfig>>,
+    }
+
+    const REPORT: &str = "AEGIS-TEST-REPORT";
+
+    #[async_trait::async_trait]
+    impl ContainerStepRunner for ReportingContainerRunner {
+        async fn run_step(
+            &self,
+            mut config: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            self.seen.lock().unwrap().push(config.clone());
+            config.volumes.clear();
+            config.network_mode = Some("host".to_string());
+            let script = config.command.pop().expect("a script");
+            config.command.push(format!(
+                "( {script}\n)\nrc=$?\n{{ echo {REPORT}; tar -C {ws} -cf - repo 2>/dev/null | base64; \
+                 echo {REPORT}; if [ -e {scratch} ]; then echo left; else echo gone; fi; }} >&2\nexit $rc",
+                ws = self.workspace,
+                scratch = self.scratch,
+            ));
+            let mut result = self.inner.run_step(config).await?;
+            if let Some((before, report)) = result.stderr.split_once(REPORT) {
+                let (tar_b64, rest) = report.split_once(REPORT).unwrap_or((report, ""));
+                use base64::Engine;
+                let compact: String = tar_b64.chars().filter(|c| !c.is_whitespace()).collect();
+                *self.tree.lock().unwrap() = base64::engine::general_purpose::STANDARD
+                    .decode(compact)
+                    .unwrap_or_default();
+                *self.scratch_left.lock().unwrap() = Some(rest.trim() == "left");
+                result.stderr = before.to_string();
+            }
+            Ok(result)
+        }
+    }
+
+    /// The clone step in a real container, in each HTTPS arm and with a wrong
+    /// credential: the clone authenticates (or fails, for the wrong one), and
+    /// no part of the credential is in the container's configuration as the
+    /// engine shows it, in any event published for the step, in the cloned
+    /// tree, or in the error; the credential's directory is gone when the step
+    /// ends. Needs a container engine (see `container_engine`).
+    #[tokio::test]
+    async fn clone_step_in_a_container_authenticates_and_leaves_no_credential() {
+        let test = "clone_step_in_a_container_authenticates_and_leaves_no_credential";
+        let Some(docker) = container_engine(test).await else {
+            return;
+        };
+        for arm in ["https token", "token in the URL's user info", "wrong token"] {
+            let secret = marker("Kq");
+            let server = GitTestServer::start(
+                USER,
+                &if arm == "wrong token" {
+                    marker("Rw")
+                } else {
+                    secret.clone()
+                },
+            );
+            let (url, credential) = match arm {
+                "token in the URL's user info" => (with_user_info(&server.url(), &secret), None),
+                _ => (server.url(), pat(&secret)),
+            };
+            let bus = Arc::new(crate::infrastructure::event_bus::EventBus::new(256));
+            let mut events = bus.subscribe();
+            let paths = EphemeralCliPaths {
+                workspace: "/tmp/aegis-ws".to_string(),
+                scratch: "/tmp/aegis-git".to_string(),
+            };
+            let runner = Arc::new(ReportingContainerRunner {
+                inner: container_runner(docker.clone(), bus.clone()),
+                workspace: paths.workspace.clone(),
+                scratch: paths.scratch.clone(),
+                tree: Mutex::new(Vec::new()),
+                scratch_left: Mutex::new(None),
+                seen: Mutex::new(Vec::new()),
+            });
+            let engine =
+                EphemeralCliEngine::new(runner.clone(), Arc::new(NfsVolumeRegistry::new()))
+                    .with_paths(paths);
+            let volume = seaweed_volume();
+            let result = engine
+                .clone_into_volume(
+                    &binding(&url, &volume, ephemeral()),
+                    &volume,
+                    credential,
+                    true,
+                )
+                .await;
+
+            let seen = format!("{:?}", runner.seen.lock().unwrap());
+            assert!(
+                !holds_any_part_of(&seen, &secret),
+                "{arm}: the clone step's configuration holds the credential"
+            );
+            let mut published = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                published.push(serde_json::to_string(&event).unwrap_or_default());
+            }
+            assert!(
+                !published.is_empty(),
+                "{arm}: the runner published no event"
+            );
+            assert!(
+                !published.iter().any(|e| holds_any_part_of(e, &secret)),
+                "{arm}: an event published for the step holds the credential"
+            );
+            let tree = String::from_utf8_lossy(&runner.tree.lock().unwrap()).to_string();
+            assert!(
+                !holds_any_part_of(&tree, &secret),
+                "{arm}: the cloned tree holds the credential"
+            );
+            assert_eq!(
+                *runner.scratch_left.lock().unwrap(),
+                Some(false),
+                "{arm}: the credential's directory is still there after the step, \
+                 or the step did not report"
+            );
+            if arm == "wrong token" {
+                let error = match result {
+                    Ok(_) => panic!("{arm}: a clone with a wrong credential succeeded"),
+                    Err(e) => e.to_string(),
+                };
+                assert!(
+                    !holds_any_part_of(&error, &secret),
+                    "{arm}: the failed clone's error holds the credential"
+                );
+                assert!(
+                    server.refused_requests() > 0,
+                    "{arm}: the server refused nothing"
+                );
+            } else {
+                let sha = result.unwrap_or_else(|e| panic!("{arm}: the clone failed: {e}"));
+                assert_eq!(sha, server.head(), "{arm}: cloned the wrong commit");
+                assert!(
+                    server.authorized_requests() > 0,
+                    "{arm}: no request authenticated"
+                );
+                assert!(
+                    tree.contains(&format!("url = {}", server.url())),
+                    "{arm}: the cloned tree's .git/config does not name the repository's URL"
+                );
+            }
+        }
+    }
+
+    /// A tree whose remote URL still holds user info (a clone made before
+    /// it was taken off) loses it on push, and the remote keeps pointing
+    /// where it did.
+    #[test]
+    fn push_takes_user_info_off_the_remote_url_and_leaves_it_pointing_where_it_did() {
+        let dirs = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dirs.path()).unwrap();
+        repo.remote(
+            "origin",
+            "https://u:Mk7-old-tree-marker@git.example.invalid/o/r.git",
+        )
+        .unwrap();
+        repo.remote("mirror", "https://mirror.example.invalid/o/r.git")
+            .unwrap();
+        strip_remote_user_info(&repo, "origin").unwrap();
+        strip_remote_user_info(&repo, "mirror").unwrap();
+        strip_remote_user_info(&repo, "absent").unwrap();
+        let origin = repo.find_remote("origin").unwrap();
+        assert_eq!(
+            origin.url().unwrap(),
+            "https://git.example.invalid/o/r.git",
+            "the remote's URL still holds user info, or points elsewhere"
+        );
+        let mirror = repo.find_remote("mirror").unwrap();
+        assert_eq!(
+            mirror.url().unwrap(),
+            "https://mirror.example.invalid/o/r.git"
+        );
+        let config = std::fs::read_to_string(dirs.path().join(".git/config")).unwrap();
+        assert!(
+            !config.contains("Mk7-"),
+            ".git/config still holds the user info"
+        );
+    }
+
+    struct NoEvents;
+
+    #[async_trait::async_trait]
+    impl crate::domain::fsal::EventPublisher for NoEvents {
+        async fn publish_storage_event(&self, _event: crate::domain::events::StorageEvent) {}
+    }
+
+    /// The executor with an FSAL over a temporary directory. The libgit2 path
+    /// writes to the directory it is given and never reads the FSAL.
+    fn test_executor(dir: &Path) -> GitCloneExecutor {
+        use crate::infrastructure::event_bus::EventBus;
+        use crate::infrastructure::repositories::InMemoryVolumeRepository;
+        use crate::infrastructure::secrets_manager::TestSecretStore;
+        use crate::infrastructure::storage::LocalHostStorageProvider;
+        let bus = Arc::new(EventBus::new(16));
+        let secrets = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            bus,
+        ));
+        let root = dir.join("fsal");
+        std::fs::create_dir_all(&root).unwrap();
+        let fsal = Arc::new(AegisFSAL::new(
+            Arc::new(LocalHostStorageProvider::new(&root).unwrap()),
+            Arc::new(InMemoryVolumeRepository::new()),
+            Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
+            Arc::new(NoEvents),
+        ));
+        GitCloneExecutor::new(secrets, fsal, None)
+    }
+}

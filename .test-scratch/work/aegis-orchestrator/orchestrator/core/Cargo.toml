@@ -1,0 +1,147 @@
+[package]
+name = "aegis-orchestrator-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core domain and runtime primitives for the 100monkeys.ai AEGIS orchestrator"
+readme = "README.md"
+
+# Include proto-vendor in published packages (created by CI)
+include = [
+    "src/**/*.rs",
+    "Cargo.toml",
+    "README.md",
+    "build.rs",
+    "proto-vendor/**/*.proto",
+]
+
+[dependencies]
+tokio = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml = "0.9"
+schemars = { version = "0.8", features = ["uuid1", "chrono"] }
+uuid = { workspace = true }
+chrono = { workspace = true }
+jiff = { version = "0.2.35", features = ["tzdb-bundle-always"] }
+humantime-serde = "1.1"
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+handlebars = "6.4"
+async-trait = "0.1"
+futures = { workspace = true }
+sha2 = "0.10"
+sha1 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+subtle = "2.6"
+dashmap = "6"
+governor = { version = "0.10", features = ["std", "dashmap"] }
+bollard.workspace = true
+sqlx = { workspace = true, features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "json"] }
+tracing.workspace = true
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
+axum.workspace = true
+tower.workspace = true
+tokio-stream = { version = "0.1.18", features = ["net"] }
+tokio-util = "0.7"
+tower-http.workspace = true
+hostname = "0.4"
+dirs = "6.0"
+reqwest = { version = "0.13", features = ["json", "multipart", "query", "form", "stream"] }
+walkdir = "2.4"
+aegis_orchestrator_proto = { path = "../../../aegis-proto", package = "aegis-orchestrator-proto", version = "1.2.0-beta" }
+tonic = { workspace = true }
+prost = { workspace = true }
+bytes = { workspace = true }
+prost-types = "0.14"
+tonic-prost = "0.14"
+# grpc.health.v1.Health on every gRPC server the orchestrator starts
+tonic-health = "0.14.5"
+tar = "0.4"
+regex = "1"
+# fs.search's structure (AEGIS ADR-145 S4): tree-sitter and six grammars,
+# compiled in and each pinned exactly; none opens a connection or fetches a
+# grammar at run time. Raising one is a change of its own, with fs.search's
+# tests re-run.
+tree-sitter = { version = "=0.25.10", default-features = false }
+tree-sitter-rust = "=0.24.2"
+tree-sitter-python = "=0.23.6"
+tree-sitter-javascript = "=0.23.1"
+tree-sitter-typescript = "=0.23.2"
+tree-sitter-go = "=0.23.4"
+tree-sitter-java = "=0.23.5"
+jsonschema = "0.45.0"
+
+# NFS Server Gateway (ADR-036)
+nfsserve = { workspace = true }
+bincode = { workspace = true }
+parking_lot = "0.12"
+
+# FUSE FSAL Transport (ADR-107)
+fuser = "0.17"
+libc = "0.2"
+
+url = "2.5.8"
+html2md = "0.2"
+# Content-based MIME sniffing (ADR-113 attachment uploads).
+infer = "0.16"
+
+# Cryptography & Security (SEAL)
+ed25519-dalek = { version = "3.0", features = ["rand_core"] }
+# SysRng for SigningKey::generate. ed25519-dalek 3 signs with rand_core 0.10,
+# which no longer ships OsRng; getrandom 0.4 is already in the lockfile.
+getrandom = { version = "0.4", features = ["sys_rng"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+base64 = "0.22"
+# Mail bodies and header words in charsets other than UTF-8 (the mail tools).
+encoding_rs = "0.8"
+# WebDAV multistatus answers of a calendar server (the CalDAV client).
+quick-xml = "0.41"
+jsonwebtoken = { version = "10.3.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+opendal = "0.58"
+vaultrs = "0.7"
+
+# Secrets Manager (ADR-034)
+lru = "0.18"
+
+# Git Repository Volumes (ADR-081).
+# Vendored features keep the build self-contained and consistent with the
+# project's rustls-only posture in the runtime image (no libssl).
+git2 = { version = "0.21", default-features = false, features = ["https", "ssh", "vendored-libgit2", "vendored-openssl"] }
+scopeguard = "1.2"
+
+# Mailbox session checks (AEGIS ADR-125 D1): the IMAP and SMTP sessions are
+# written in infrastructure/mail/; these two give them TLS. rustls with the
+# ring provider and the Mozilla roots keeps the rustls-only posture above.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+# `services-fs` is dev-only: under resolver 2 a feature enabled through a
+# dev-dependency is not enabled for the normal build, so the shipped binary
+# still registers only the `memory` scheme. It exists so the OpenDAL storage
+# provider can be exercised against a real local filesystem under a scratch
+# root, which is the only way a behaviour difference in `delete_directory` is
+# measurable rather than mocked away.
+opendal = { version = "0.58", features = ["services-fs"] }
+tokio-test = "0.4"
+tempfile = "3.27"
+mockito = "1"
+tower = { version = "0.4", features = ["util"] }
+# Generates the throwaway certificate the loopback SEAL gateway serves in the
+# TLS tests (tool_invocation_service/gateway_wire_tests.rs).
+rcgen = "0.14"
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+protoc-bin-vendored = "3.0"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+targets = ["x86_64-unknown-linux-gnu"]

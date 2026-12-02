@@ -1,0 +1,24 @@
+warning: function `agent` is never used
+   --> orchestrator/core/src/application/tool_invocation_service/gateway_wire_tests.rs:307:4
+    |
+307 | fn agent(tools: &[&str]) -> Agent {
+    |    ^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+
+running 1 test
+
+thread 'application::tool_invocation_service::gateway::gateway_wire_tests::own_server_selected_context_authorizes_signed_invocation' (24998) panicked at orchestrator/core/src/application/tool_invocation_service/gateway_wire_tests.rs:5140:93:
+selected own server is admitted: PolicyViolation(ToolNotAllowed { tool_name: "acme.search", allowed_tools: ["web.search"] })
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+application::tool_invocation_service::gateway::gateway_wire_tests::own_server_selected_context_authorizes_signed_invocation --- FAILED
+
+failures:
+
+failures:
+    application::tool_invocation_service::gateway::gateway_wire_tests::own_server_selected_context_authorizes_signed_invocation
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2204 filtered out; finished in 0.09s
+
+error: test failed, to rerun pass `-p aegis-orchestrator-core --lib`

@@ -1,0 +1,1976 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! Start Workflow Execution Use Case
+//!
+//! Application service for starting workflow executions with Temporal.
+//!
+//! # DDD Pattern: Application Service
+//!
+//! - **Layer:** Application
+//! - **Responsibility:** Orchestrate workflow execution startup
+//! - **Collaborators:**
+//!   - Domain: Workflow, WorkflowExecution aggregates
+//!   - Infrastructure: WorkflowRepository, WorkflowExecutionRepository, TemporalClient, EventBus
+//!
+//! # Architecture
+//!
+//! - **Layer:** Application Layer
+//! - **Purpose:** Implements internal responsibilities for start workflow execution
+
+use crate::application::ports::WorkflowEnginePort;
+use crate::domain::execution::ExecutionId;
+use crate::domain::iam::UserIdentity;
+use crate::domain::repository::{ArchivedTarget, WorkflowExecutionRepository, WorkflowRepository};
+use crate::domain::tenant::TenantId;
+use crate::domain::workflow::{
+    Workflow, WorkflowExecution, WorkflowId, WorkflowScope, WorkflowStatus,
+};
+use crate::infrastructure::event_bus::EventBus;
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use chrono::Utc;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tracing::error;
+
+/// Workflow execution start request
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct StartWorkflowExecutionRequest {
+    /// Workflow ID to execute
+    pub workflow_id: String,
+
+    /// Input context/parameters for workflow
+    pub input: serde_json::Value,
+
+    /// Optional blackboard seed: key-value context forwarded to the TypeScript worker at startup.
+    /// Values are included in the `StartWorkflowExecution` Temporal payload and accessible
+    /// inside the worker via Handlebars templates (e.g. `{{blackboard.judges}}`).
+    /// Rust does not mutate the blackboard during workflow execution.
+    pub blackboard: Option<serde_json::Value>,
+
+    /// Optional version qualifier for workflow resolution. When set, the workflow is
+    /// looked up by name **and** version rather than name alone.
+    #[serde(default)]
+    pub version: Option<String>,
+
+    #[serde(default)]
+    pub tenant_id: Option<TenantId>,
+
+    /// Security context name resolved from the calling agent's SEAL session (ADR-083).
+    /// Propagated so the workflow engine can enforce the same security boundary on
+    /// child agent executions spawned within workflow states.
+    #[serde(default)]
+    pub security_context_name: Option<String>,
+
+    /// Optional intent string passed as a top-level field in the Temporal workflow
+    /// input (sibling of `input`, not nested inside it).  The TypeScript worker
+    /// destructures `GenericWorkflowInput` as `{ intent, ...inputFields }`.
+    #[serde(default)]
+    pub intent: Option<String>,
+}
+
+/// Started workflow execution response
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StartedWorkflowExecution {
+    pub execution_id: String,
+    pub workflow_id: String,
+    pub temporal_run_id: String,
+    pub status: String,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Start Workflow Execution Use Case
+#[async_trait]
+pub trait StartWorkflowExecutionUseCase: Send + Sync {
+    async fn start_execution_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        request: StartWorkflowExecutionRequest,
+        identity: Option<&UserIdentity>,
+    ) -> Result<StartedWorkflowExecution>;
+
+    /// The refusal a new run or schedule naming `workflow_id` (and
+    /// `version`) would be answered with when the row it resolves to is
+    /// archived (AEGIS ADR-148, A10); `None` when it resolves to an active
+    /// row or to none.
+    async fn archived_target(
+        &self,
+        _tenant_id: &TenantId,
+        _workflow_id: &str,
+        _version: Option<&str>,
+    ) -> Result<Option<ArchivedTarget>> {
+        Ok(None)
+    }
+
+    /// Start a workflow execution
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - Start execution request with workflow_id and input
+    ///
+    /// # Returns
+    ///
+    /// Started execution metadata with Temporal run_id
+    ///
+    /// # Errors
+    ///
+    /// - WorkflowNotFound: Specified workflow_id doesn't exist
+    /// - TemporalError: Temporal server unavailable
+    /// - PersistenceError: Database save failed
+    async fn start_execution(
+        &self,
+        request: StartWorkflowExecutionRequest,
+    ) -> Result<StartedWorkflowExecution> {
+        // ADR-097 footgun #4: refuse to silently fall back to
+        // `TenantId::consumer()` when the request omits a tenant. The
+        // caller must either supply a tenant explicitly (the
+        // authenticated path) or use `start_execution_for_tenant` with a
+        // deliberate `TenantId::system()` (system-initiated path —
+        // operator dashboards, internal cron, system agents). Silent
+        // fallback to consumer was leaking system executions into the
+        // shared consumer tenant.
+        let tenant_id = request.tenant_id.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "StartWorkflowExecutionRequest.tenant_id is required: \
+                 caller must supply an explicit tenant or invoke \
+                 start_execution_for_tenant directly with TenantId::system() \
+                 for system-initiated workflows"
+            )
+        })?;
+        self.start_execution_for_tenant(&tenant_id, request, None)
+            .await
+    }
+}
+
+/// Standard implementation of StartWorkflowExecutionUseCase
+pub struct StandardStartWorkflowExecutionUseCase {
+    workflow_repository: Arc<dyn WorkflowRepository>,
+    execution_repository: Arc<dyn WorkflowExecutionRepository>,
+    workflow_engine: Arc<tokio::sync::RwLock<Option<Arc<dyn WorkflowEnginePort>>>>,
+    event_bus: Arc<EventBus>,
+    /// Optional rate limit enforcer for checking workflow execution quotas (ADR-072).
+    rate_limit_enforcer: Option<Arc<dyn crate::domain::rate_limit::RateLimitEnforcer>>,
+    /// Optional rate limit policy resolver (ADR-072).
+    rate_limit_resolver: Option<Arc<dyn crate::domain::rate_limit::RateLimitPolicyResolver>>,
+    /// Where a workflow run's repositories are prepared (AEGIS ADR-136 G3
+    /// to G5). Set once at the composition root via `set_repositories()`;
+    /// unset, a start that names repositories is refused.
+    run_repositories:
+        std::sync::OnceLock<Arc<dyn crate::application::git_repo_service::RunRepositories>>,
+    /// Where a start reads the profile its input names (AEGIS ADR-140 D6).
+    /// Set once at the composition root via `set_profiles()`; unset, a
+    /// start that names a profile is refused.
+    run_profiles: std::sync::OnceLock<Arc<dyn crate::application::profile_service::RunProfiles>>,
+    /// Where a workflow run's Carbon Forge trees are materialized (AEGIS
+    /// ADR-147 C4). Set once at the composition root via `set_trees()`;
+    /// unset, a start that names trees is refused.
+    run_trees: std::sync::OnceLock<Arc<dyn crate::domain::run_tree::RunTrees>>,
+    /// Mints a run's execution token at its start (AEGIS ADR-147 Update
+    /// `execution-token-2026-10-17` X2): the same service as `run_trees`,
+    /// set with it by `set_trees()`.
+    execution_tokens: std::sync::OnceLock<Arc<dyn crate::domain::execution_token::ExecutionTokens>>,
+}
+
+impl StandardStartWorkflowExecutionUseCase {
+    /// The row a run naming `workflow_id` (and `version`) resolves to: a
+    /// UUID names the tenant's row or a built-in's global row, as the
+    /// Postgres repository reads it; a name and version name that row in any
+    /// status; a name alone names the active row (AEGIS ADR-148).
+    async fn resolve_workflow(
+        &self,
+        tenant_id: &TenantId,
+        workflow_id: &str,
+        version: Option<&str>,
+    ) -> Result<Option<Workflow>> {
+        if let Ok(uuid) = uuid::Uuid::parse_str(workflow_id) {
+            let id = WorkflowId::from_uuid(uuid);
+            self.workflow_repository
+                .find_by_id_visible(tenant_id, id)
+                .await
+                .map(|found| {
+                    found.filter(|w| w.tenant_id == *tenant_id || w.scope == WorkflowScope::Global)
+                })
+        } else if let Some(version) = version {
+            self.workflow_repository
+                .resolve_by_name_and_version(tenant_id, workflow_id, version)
+                .await
+        } else {
+            self.workflow_repository
+                .resolve_by_name(tenant_id, workflow_id)
+                .await
+        }
+        .context("Failed to query workflow repository")
+    }
+
+    /// The refusal of an archived `workflow`, naming its name's active
+    /// version (AEGIS ADR-148, A10); `None` for an active row.
+    async fn archived_refusal(
+        &self,
+        tenant_id: &TenantId,
+        workflow: &Workflow,
+    ) -> Result<Option<ArchivedTarget>> {
+        if workflow.status != WorkflowStatus::Archived {
+            return Ok(None);
+        }
+        let active_version = self
+            .workflow_repository
+            .resolve_by_name(tenant_id, &workflow.metadata.name)
+            .await
+            .context("Failed to query workflow repository")?
+            .and_then(|w| w.metadata.version.clone());
+        Ok(Some(ArchivedTarget::workflow(workflow, active_version)))
+    }
+
+    const RESERVED_BLACKBOARD_KEYS: [&'static str; 6] = [
+        "instruction",
+        "input",
+        "iteration_number",
+        "previous_error",
+        "context",
+        "workflow",
+    ];
+
+    pub fn new(
+        workflow_repository: Arc<dyn WorkflowRepository>,
+        execution_repository: Arc<dyn WorkflowExecutionRepository>,
+        workflow_engine: Arc<tokio::sync::RwLock<Option<Arc<dyn WorkflowEnginePort>>>>,
+        event_bus: Arc<EventBus>,
+    ) -> Self {
+        Self {
+            workflow_repository,
+            execution_repository,
+            workflow_engine,
+            event_bus,
+            rate_limit_enforcer: None,
+            rate_limit_resolver: None,
+            run_repositories: std::sync::OnceLock::new(),
+            run_profiles: std::sync::OnceLock::new(),
+            run_trees: std::sync::OnceLock::new(),
+            execution_tokens: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Materialize a workflow run's trees through `trees` (AEGIS ADR-147
+    /// C4). Wired once at startup, after the tool invocation service exists.
+    /// The same service mints and releases a run's execution token (AEGIS
+    /// ADR-147 Update `execution-token-2026-10-17` X2).
+    pub fn set_trees<T>(&self, trees: Arc<T>)
+    where
+        T: crate::domain::run_tree::RunTrees
+            + crate::domain::execution_token::ExecutionTokens
+            + 'static,
+    {
+        // OnceLock silently ignores a second set; the service is wired once at startup.
+        let _ = self.execution_tokens.set(trees.clone());
+        let _ = self.run_trees.set(trees);
+    }
+
+    /// AEGIS ADR-147 Update `execution-token-2026-10-17` X2: a run naming a
+    /// tree whose workflow declares a Carbon Forge reach (X1) is given its
+    /// execution token before its tree is prepared, minted with the binding
+    /// its `contexts` chose for Carbon Forge, for the tree's workspace and
+    /// path, its own lane, the declared tools and a day. A refusal refuses
+    /// the run with Carbon Forge's sentence, before anything is persisted;
+    /// the run never starts on the binding's wider reach. The guard releases
+    /// the token if the start fails after the mint.
+    async fn mint_execution_token(
+        &self,
+        workflow: &Workflow,
+        tenant_id: &TenantId,
+        identity: Option<&UserIdentity>,
+        run: ExecutionId,
+        input: &serde_json::Value,
+    ) -> Result<ExecutionTokenGuard> {
+        use crate::domain::execution::ExecutionError;
+        use crate::domain::execution_token::declared_reach;
+        use crate::domain::run_tree::{
+            parse_requested_trees, RunTreeError, NO_TREE_SERVICE, TREES_INPUT_KEY,
+        };
+        let unarmed = ExecutionTokenGuard { armed: None };
+        let requested = match input.get(TREES_INPUT_KEY) {
+            None => return Ok(unarmed),
+            Some(value) => parse_requested_trees(value)
+                .map_err(|sentence| anyhow::Error::new(ExecutionError::Refused(sentence)))?,
+        };
+        let Some(tree) = requested.first() else {
+            return Ok(unarmed);
+        };
+        let reach: Vec<&'static str> = declared_reach(workflow).into_iter().collect();
+        if reach.is_empty() {
+            return Ok(unarmed);
+        }
+        let Some(tokens) = self.execution_tokens.get() else {
+            return Err(ExecutionError::Refused(NO_TREE_SERVICE.to_string()).into());
+        };
+        let person = crate::application::execution::person_sub(identity);
+        let contexts = crate::domain::execution::ExecutionContexts::from_value(
+            input.get(crate::domain::execution::CONTEXTS_INPUT_KEY),
+        );
+        tokens
+            .mint_for_run(
+                tenant_id,
+                person.as_deref(),
+                run.0,
+                &workflow.metadata.name,
+                &contexts,
+                tree,
+                &reach,
+            )
+            .await
+            .map_err(|e| match e {
+                RunTreeError::Refused(sentence) => {
+                    anyhow::Error::new(ExecutionError::Refused(sentence))
+                }
+                RunTreeError::Failed(e) => anyhow::anyhow!("{e}"),
+            })?;
+        Ok(ExecutionTokenGuard {
+            armed: Some(ArmedExecutionToken {
+                tokens: tokens.clone(),
+                tenant_id: tenant_id.clone(),
+                person,
+                run: run.0,
+                contexts,
+            }),
+        })
+    }
+
+    /// AEGIS ADR-147 C2, C4: the trees a start names, by
+    /// `[{workspace, path, revision}]`, each materialized into the run's
+    /// volume `tree` before its first agent, as the run's person, through
+    /// the binding the run's `contexts` chose for Carbon Forge. The
+    /// persisted input keeps each tree with its volume and the blob refs
+    /// its files were verified against. A workflow whose every state is an
+    /// Action needing only the tree's name (AEGIS ADR-149 C2,
+    /// `ActionNeed::RunTreeRef`) has nothing materialized: each tree is kept
+    /// as named, with no volume.
+    async fn prepare_trees(
+        &self,
+        workflow: &Workflow,
+        tenant_id: &TenantId,
+        identity: Option<&UserIdentity>,
+        run: ExecutionId,
+        input: &mut serde_json::Value,
+    ) -> Result<()> {
+        use crate::domain::execution::ExecutionError;
+        use crate::domain::run_tree::{
+            parse_requested_trees, RunTreeError, NO_TREE_SERVICE, TREES_INPUT_KEY,
+        };
+        use crate::domain::workflow::{ActionNeed, StateKind};
+        let requested = match input.get(TREES_INPUT_KEY) {
+            None => return Ok(()),
+            Some(value) => parse_requested_trees(value)
+                .map_err(|sentence| anyhow::Error::new(ExecutionError::Refused(sentence)))?,
+        };
+        if requested.is_empty() {
+            return Ok(());
+        }
+        let materializes = workflow
+            .spec
+            .states
+            .values()
+            .any(|state| match &state.kind {
+                StateKind::Action { action, .. } => action.needs() == ActionNeed::RunTree,
+                _ => true,
+            });
+        if !materializes {
+            if let serde_json::Value::Object(map) = input {
+                map.insert(
+                    TREES_INPUT_KEY.to_string(),
+                    serde_json::to_value(&requested)?,
+                );
+            }
+            return Ok(());
+        }
+        let Some(trees) = self.run_trees.get() else {
+            return Err(ExecutionError::Refused(NO_TREE_SERVICE.to_string()).into());
+        };
+        let person = crate::application::execution::person_sub(identity);
+        let contexts = crate::domain::execution::ExecutionContexts::from_value(
+            input.get(crate::domain::execution::CONTEXTS_INPUT_KEY),
+        );
+        let filled = trees
+            .materialize_for_run(tenant_id, person.as_deref(), run.0, &contexts, requested)
+            .await
+            .map_err(|e| match e {
+                RunTreeError::Refused(sentence) => {
+                    anyhow::Error::new(ExecutionError::Refused(sentence))
+                }
+                RunTreeError::Failed(e) => anyhow::anyhow!("{e}"),
+            })?;
+        if let serde_json::Value::Object(map) = input {
+            map.insert(TREES_INPUT_KEY.to_string(), serde_json::to_value(&filled)?);
+        }
+        Ok(())
+    }
+
+    /// Prepare a workflow run's repositories through `repositories` (AEGIS
+    /// ADR-136 G3 to G5). Wired once at startup, after the git repository
+    /// service exists.
+    pub fn set_repositories(
+        &self,
+        repositories: Arc<dyn crate::application::git_repo_service::RunRepositories>,
+    ) {
+        // OnceLock silently ignores a second set; the service is wired once at startup.
+        let _ = self.run_repositories.set(repositories);
+    }
+
+    /// Read the profile a start's input names through `profiles` (AEGIS
+    /// ADR-140 D6). Wired once at startup, after the profile service exists.
+    pub fn set_profiles(
+        &self,
+        profiles: Arc<dyn crate::application::profile_service::RunProfiles>,
+    ) {
+        // OnceLock silently ignores a second set; the source is wired once at startup.
+        let _ = self.run_profiles.set(profiles);
+    }
+
+    /// AEGIS ADR-140 D6, D10: a workflow started on a profile carries it
+    /// alone, never beside chosen bindings; the profile is read as the
+    /// starting person's (another person's, or one deleted, refuses with
+    /// "The profile chosen for this run no longer exists.") and its active
+    /// bindings are written into `contexts` for the agent states to inherit.
+    async fn resolve_profile(
+        &self,
+        tenant_id: &TenantId,
+        identity: Option<&UserIdentity>,
+        input: &mut serde_json::Value,
+    ) -> Result<()> {
+        let refused = |sentence: &str| {
+            anyhow::anyhow!(
+                "{}",
+                crate::domain::execution::ExecutionError::Refused(sentence.to_string())
+            )
+        };
+        crate::domain::execution::check_profile_choice(input).map_err(refused)?;
+        let Some(profile) = input
+            .get(crate::domain::execution::PROFILE_INPUT_KEY)
+            .map(crate::domain::execution::read_profile_value)
+            .transpose()
+            .map_err(refused)?
+        else {
+            return Ok(());
+        };
+        let profiles = self
+            .run_profiles
+            .get()
+            .ok_or_else(|| refused(crate::domain::profile::UNAVAILABLE_REFUSAL))?;
+        let person = crate::application::execution::person_sub(identity);
+        let contexts = match profiles
+            .contexts_of(tenant_id, person.as_deref(), profile)
+            .await
+        {
+            Ok(contexts) => contexts,
+            Err(crate::application::profile_service::ProfileError::NotFound) => {
+                return Err(refused(crate::domain::execution::PROFILE_GONE))
+            }
+            Err(e) => return Err(anyhow::anyhow!("reading the profile a start names: {e}")),
+        };
+        if let serde_json::Value::Object(map) = input {
+            map.insert(
+                crate::domain::execution::CONTEXTS_INPUT_KEY.to_string(),
+                serde_json::Value::Object(contexts),
+            );
+        }
+        Ok(())
+    }
+
+    /// AEGIS ADR-136 G3 to G5: a workflow execution is its run. Before
+    /// anything is recorded or started, its repositories are checked, held
+    /// and their work branches checked out, and each entry's branch is
+    /// written back into `input` for the agent states to inherit. Each
+    /// entry also carries how its tree is reset and which test files it
+    /// lists, from the run's `tree_reset`, `purge` and `test_globs` or the
+    /// workflow's `input_schema` defaults for them (AEGIS ADR-141's Update
+    /// of 2026-10-14, R1 and R5). Answers the guard that releases them
+    /// should the start not complete.
+    async fn prepare_repositories(
+        &self,
+        tenant_id: &TenantId,
+        identity: Option<&UserIdentity>,
+        run: ExecutionId,
+        input: &mut serde_json::Value,
+        input_schema: Option<&serde_json::Value>,
+    ) -> Result<crate::application::git_repo_service::RunHoldGuard> {
+        use crate::application::git_repo_service::{RunHoldGuard, RunRepositoryError};
+        use crate::domain::execution::ExecutionError;
+        use crate::domain::git_repo::{
+            parse_requested_repositories, RunTreePreparation, REPOSITORIES_INPUT_KEY,
+        };
+        let requested = match input.get(REPOSITORIES_INPUT_KEY) {
+            None => return Ok(RunHoldGuard::new(None, run.0)),
+            Some(value) => parse_requested_repositories(value).map_err(|sentence| {
+                anyhow::Error::new(ExecutionError::Refused(sentence.to_string()))
+            })?,
+        };
+        if requested.is_empty() {
+            return Ok(RunHoldGuard::new(None, run.0));
+        }
+        // Refused before anything is held.
+        let tree = RunTreePreparation::from_input(input, input_schema)
+            .map_err(|sentence| anyhow::Error::new(ExecutionError::Refused(sentence)))?;
+        let Some(repositories) = self.run_repositories.get() else {
+            return Err(ExecutionError::Refused(
+                "this node has no git repository service, so a run cannot be given repositories"
+                    .to_string(),
+            )
+            .into());
+        };
+        let person = crate::application::execution::person_sub(identity);
+        let refused = |e: RunRepositoryError| match e {
+            RunRepositoryError::Refused(sentence) => {
+                anyhow::Error::new(ExecutionError::Refused(sentence))
+            }
+            RunRepositoryError::Failed(e) => {
+                anyhow::anyhow!("preparing the run's repositories failed: {e}")
+            }
+        };
+        // AEGIS ADR-141 F2a: a repository named by its URL becomes a binding
+        // of the person's before anything is held.
+        // Zaru ADR-0071 D1 (d): only through the GitHub binding the run
+        // named (a profile's bindings are written into `contexts` first).
+        let github = crate::domain::execution::ExecutionContexts::from_value(
+            input.get(crate::domain::execution::CONTEXTS_INPUT_KEY),
+        )
+        .server(crate::application::git_repo_service::GITHUB_PROVIDER);
+        let mut entries = repositories
+            .resolve_requested(
+                tenant_id,
+                person.as_deref(),
+                crate::application::git_repo_service::zaru_tier_of(identity),
+                &github,
+                requested,
+            )
+            .await
+            .map_err(refused)?;
+        for entry in &mut entries {
+            tree.apply_to(entry);
+        }
+        let filled = repositories
+            .prepare_for_run(tenant_id, person.as_deref(), run.0, &entries)
+            .await
+            .map_err(refused)?;
+        if let serde_json::Value::Object(map) = input {
+            map.insert(
+                REPOSITORIES_INPUT_KEY.to_string(),
+                serde_json::to_value(&filled)?,
+            );
+        }
+        Ok(RunHoldGuard::new(Some(repositories.clone()), run.0))
+    }
+
+    /// AEGIS ADR-141 F2: the number of repositories a run names against
+    /// the number its workflow works on, when the workflow declares one.
+    fn refuse_repository_count(workflow: &Workflow, input: &serde_json::Value) -> Result<()> {
+        let Some(count) = workflow.spec.repositories else {
+            return Ok(());
+        };
+        let named = match input.get(crate::domain::git_repo::REPOSITORIES_INPUT_KEY) {
+            None => 0,
+            Some(serde_json::Value::Array(entries)) => entries.len(),
+            Some(_) => return Ok(()),
+        };
+        if named == count as usize {
+            return Ok(());
+        }
+        Err(crate::domain::execution::ExecutionError::Refused(
+            crate::domain::workflow::repository_count_refusal(
+                &workflow.metadata.name,
+                count,
+                named,
+            ),
+        )
+        .into())
+    }
+
+    /// Attach rate limiting enforcement for workflow execution quotas (ADR-072).
+    pub fn with_rate_limiting(
+        mut self,
+        enforcer: Arc<dyn crate::domain::rate_limit::RateLimitEnforcer>,
+        resolver: Arc<dyn crate::domain::rate_limit::RateLimitPolicyResolver>,
+    ) -> Self {
+        self.rate_limit_enforcer = Some(enforcer);
+        self.rate_limit_resolver = Some(resolver);
+        self
+    }
+
+    fn normalize_blackboard(
+        blackboard: Option<serde_json::Value>,
+    ) -> Result<Option<HashMap<String, serde_json::Value>>> {
+        match blackboard {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::Object(map)) => {
+                if let Some(key) = map.keys().find(|key| {
+                    Self::RESERVED_BLACKBOARD_KEYS
+                        .iter()
+                        .any(|reserved| reserved == key)
+                }) {
+                    anyhow::bail!("Workflow blackboard overrides contain reserved key '{key}'");
+                }
+
+                Ok(Some(map.into_iter().collect()))
+            }
+            Some(_) => Err(anyhow::anyhow!(
+                "Workflow blackboard overrides must be a JSON/YAML object"
+            )),
+        }
+    }
+}
+
+#[async_trait]
+impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
+    async fn archived_target(
+        &self,
+        tenant_id: &TenantId,
+        workflow_id: &str,
+        version: Option<&str>,
+    ) -> Result<Option<ArchivedTarget>> {
+        match self
+            .resolve_workflow(tenant_id, workflow_id, version)
+            .await?
+        {
+            Some(workflow) => self.archived_refusal(tenant_id, &workflow).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn start_execution_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        request: StartWorkflowExecutionRequest,
+        identity: Option<&UserIdentity>,
+    ) -> Result<StartedWorkflowExecution> {
+        let normalized_blackboard = Self::normalize_blackboard(request.blackboard.clone())?;
+
+        // Step 0: Rate limit check (ADR-072): enforce WorkflowExecution quota at tenant scope
+        if let (Some(enforcer), Some(resolver)) =
+            (&self.rate_limit_enforcer, &self.rate_limit_resolver)
+        {
+            use crate::domain::rate_limit::{RateLimitResourceType, RateLimitScope};
+
+            let scope = RateLimitScope::Tenant {
+                tenant_id: tenant_id.clone(),
+            };
+
+            // Build a default identity for tenant-scoped resolution (user identity not
+            // available at this layer — tier defaults apply via the resolver).
+            let default_identity = crate::domain::iam::UserIdentity {
+                sub: "tenant-scope".to_string(),
+                realm_slug: "aegis-system".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: crate::domain::iam::IdentityKind::TenantUser {
+                    tenant_slug: tenant_id.as_str().to_string(),
+                },
+            };
+
+            let resource_type = RateLimitResourceType::WorkflowExecution;
+
+            match resolver
+                .resolve_policy(&default_identity, tenant_id, &resource_type)
+                .await
+            {
+                Ok(policy) => match enforcer.check_and_increment(&scope, &policy, 1).await {
+                    Ok(decision) if !decision.allowed => {
+                        let retry_hint = decision
+                            .retry_after_seconds
+                            .map(|s| format!(", retry after {s}s"))
+                            .unwrap_or_default();
+                        tracing::warn!(
+                            tenant_id = %tenant_id.as_str(),
+                            workflow_id = %request.workflow_id,
+                            bucket = ?decision.exhausted_bucket,
+                            "Rate limit exceeded for WorkflowExecution"
+                        );
+                        anyhow::bail!(
+                            "Rate limit exceeded for workflow execution (tenant: {}){retry_hint}",
+                            tenant_id.as_str()
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            tenant_id = %tenant_id.as_str(),
+                            error = %e,
+                            "Rate limit enforcement error (allowing workflow execution)"
+                        );
+                    }
+                    Ok(_) => {} // allowed
+                },
+                Err(e) => {
+                    tracing::warn!(
+                        tenant_id = %tenant_id.as_str(),
+                        error = %e,
+                        "Rate limit policy resolution failed (allowing workflow execution)"
+                    );
+                }
+            }
+
+            // ADR-072: dual-scope — enforce user-scoped rate limit when identity is available
+            if let Some(id) = identity {
+                let user_scope = RateLimitScope::User {
+                    tenant_id: tenant_id.clone(),
+                    user_id: id.sub.clone(),
+                };
+                let resource_type = RateLimitResourceType::WorkflowExecution;
+
+                match resolver.resolve_policy(id, tenant_id, &resource_type).await {
+                    Ok(policy) => {
+                        match enforcer.check_and_increment(&user_scope, &policy, 1).await {
+                            Ok(decision) if !decision.allowed => {
+                                let retry_hint = decision
+                                    .retry_after_seconds
+                                    .map(|s| format!(", retry after {s}s"))
+                                    .unwrap_or_default();
+                                tracing::warn!(
+                                    user_id = %id.sub,
+                                    tenant_id = %tenant_id.as_str(),
+                                    workflow_id = %request.workflow_id,
+                                    bucket = ?decision.exhausted_bucket,
+                                    "User-scoped rate limit exceeded for WorkflowExecution"
+                                );
+                                anyhow::bail!(
+                                    "Rate limit exceeded for workflow execution (user: {}){retry_hint}",
+                                    id.sub
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    user_id = %id.sub,
+                                    error = %e,
+                                    "User-scoped rate limit enforcement error (allowing workflow execution)"
+                                );
+                            }
+                            Ok(_) => {} // allowed
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            user_id = %id.sub,
+                            error = %e,
+                            "User-scoped rate limit policy resolution failed (allowing workflow execution)"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Step 1: Load workflow from repository
+        let workflow = self
+            .resolve_workflow(tenant_id, &request.workflow_id, request.version.as_deref())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Workflow not found: {}", request.workflow_id))?;
+
+        // AEGIS ADR-148, A10: an archived version stays readable, and a new
+        // run naming it is refused with the name's active version.
+        if let Some(refusal) = self.archived_refusal(tenant_id, &workflow).await? {
+            return Err(refusal.into());
+        }
+
+        // AEGIS ADR-141 F2: a workflow that works on a fixed number of
+        // repositories refuses a run naming another number, before anything
+        // is held. A `repositories` of another shape is refused by its own
+        // sentence when the run's repositories are prepared.
+        Self::refuse_repository_count(&workflow, &request.input)?;
+
+        // The dispatch's binding choices (Zaru ADR-0055 D14) are the
+        // platform's: the workflow's schema and its Temporal input never see
+        // them; the persisted execution keeps them for its agent states.
+        // So are the run's repositories (AEGIS ADR-136 G3), the
+        // conversation it was started from (AEGIS ADR-126, Update of
+        // 2026-10-07 (2), clause 3), its profile (AEGIS ADR-140 D6) and its
+        // trees (AEGIS ADR-147 C2).
+        let input_without_contexts = match &request.input {
+            serde_json::Value::Object(map)
+                if map.contains_key(crate::domain::execution::CONTEXTS_INPUT_KEY)
+                    || map.contains_key(crate::domain::git_repo::REPOSITORIES_INPUT_KEY)
+                    || map.contains_key(crate::domain::execution::CONVERSATION_INPUT_KEY)
+                    || map.contains_key(crate::domain::execution::PROFILE_INPUT_KEY)
+                    || map.contains_key(crate::domain::run_tree::TREES_INPUT_KEY) =>
+            {
+                let mut map = map.clone();
+                map.remove(crate::domain::execution::CONTEXTS_INPUT_KEY);
+                map.remove(crate::domain::git_repo::REPOSITORIES_INPUT_KEY);
+                map.remove(crate::domain::execution::CONVERSATION_INPUT_KEY);
+                map.remove(crate::domain::execution::PROFILE_INPUT_KEY);
+                map.remove(crate::domain::run_tree::TREES_INPUT_KEY);
+                serde_json::Value::Object(map)
+            }
+            other => other.clone(),
+        };
+
+        // Step 1.5: Validate request input against workflow's declared input_schema (ADR-092 D7)
+        if let Some(schema) = &workflow.metadata.input_schema {
+            let compiled = jsonschema::validator_for(schema).map_err(|e| {
+                anyhow::anyhow!(
+                    "{}",
+                    crate::domain::execution::ExecutionError::InvalidExecutionInput(format!(
+                        "Workflow input_schema is invalid: {e}"
+                    ))
+                )
+            })?;
+            let errors: Vec<String> = compiled
+                .iter_errors(&input_without_contexts)
+                .map(|e| e.to_string())
+                .collect();
+            if !errors.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "{}",
+                    crate::domain::execution::ExecutionError::InvalidExecutionInput(format!(
+                        "Input validation failed: {}",
+                        errors.join("; ")
+                    ))
+                ));
+            }
+        }
+
+        // Step 2: Create workflow execution aggregate
+        let execution_id = ExecutionId(uuid::Uuid::new_v4());
+        let mut persisted_input = request.input.clone();
+        self.resolve_profile(tenant_id, identity, &mut persisted_input)
+            .await?;
+        let hold = self
+            .prepare_repositories(
+                tenant_id,
+                identity,
+                execution_id,
+                &mut persisted_input,
+                workflow.metadata.input_schema.as_ref(),
+            )
+            .await?;
+        // AEGIS ADR-147 Update `execution-token-2026-10-17` X2: the run's
+        // `tokens.mint_execution`, once, after its execution id is made and
+        // before its trees are prepared.
+        let execution_token = self
+            .mint_execution_token(
+                &workflow,
+                tenant_id,
+                identity,
+                execution_id,
+                &persisted_input,
+            )
+            .await?;
+        self.prepare_trees(
+            &workflow,
+            tenant_id,
+            identity,
+            execution_id,
+            &mut persisted_input,
+        )
+        .await?;
+        let mut workflow_execution =
+            WorkflowExecution::new(&workflow, execution_id, persisted_input);
+        // The person who started it, never a service account: the agents its
+        // states run act for this person (AEGIS ADR-132's Update, G2).
+        workflow_execution.initiating_user_sub =
+            crate::application::execution::person_sub(identity);
+
+        // Step 3: Merge initial blackboard if provided
+        if let Some(blackboard_map) = normalized_blackboard.clone() {
+            for (key, value) in blackboard_map {
+                workflow_execution.blackboard.set(key, value);
+            }
+        }
+
+        // Step 4: Persist execution to repository (establishes idempotency key)
+        self.execution_repository
+            .save_for_tenant(tenant_id, &workflow_execution)
+            .await
+            .map_err(|error| {
+                error!(
+                    tenant_id = %tenant_id.as_str(),
+                    execution_id = %workflow_execution.id.0,
+                    workflow_id = %workflow_execution.workflow_id.0,
+                    error = %error,
+                    "Failed to persist workflow execution before Temporal start"
+                );
+                anyhow::Error::new(error)
+            })
+            .context("Failed to persist workflow execution to repository")?;
+
+        // Step 5: Start execution in Temporal via gRPC
+        let engine = {
+            let lock = self.workflow_engine.read().await;
+            lock.clone()
+                .ok_or_else(|| anyhow::anyhow!("Workflow engine not connected yet"))?
+        };
+
+        let workflow_id = workflow.id.to_string();
+        let temporal_workflow_id = execution_id.0.to_string();
+
+        let temporal_run_id = engine
+            .start_workflow(crate::application::ports::StartWorkflowParams {
+                workflow_id: &workflow_id,
+                execution_id,
+                tenant_id: tenant_id.as_str(),
+                input: match &input_without_contexts {
+                    serde_json::Value::Object(map) => {
+                        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                    }
+                    _ => {
+                        // Wrap non-object inputs
+                        let mut map = HashMap::new();
+                        map.insert("input".to_string(), input_without_contexts.clone());
+                        map
+                    }
+                },
+                blackboard: normalized_blackboard,
+                security_context_name: request.security_context_name.clone(),
+                intent: request.intent.clone(),
+                repositories: workflow_execution
+                    .input
+                    .get(crate::domain::git_repo::REPOSITORIES_INPUT_KEY)
+                    .cloned(),
+            })
+            .await
+            .context("Failed to start workflow execution in Temporal")?;
+
+        self.execution_repository
+            .update_temporal_linkage_for_tenant(
+                tenant_id,
+                execution_id,
+                &temporal_workflow_id,
+                &temporal_run_id,
+            )
+            .await
+            .map_err(|error| {
+                error!(
+                    tenant_id = %tenant_id.as_str(),
+                    execution_id = %execution_id.0,
+                    workflow_id = %workflow.id.0,
+                    temporal_workflow_id = %temporal_workflow_id,
+                    temporal_run_id = %temporal_run_id,
+                    error = %error,
+                    "Failed to persist Temporal linkage for workflow execution"
+                );
+                anyhow::Error::new(error)
+            })
+            .context("Failed to persist Temporal linkage for workflow execution")?;
+
+        // The workflow has started: its end releases its repositories, and
+        // its terminal event its execution token.
+        hold.disarm();
+        execution_token.disarm();
+
+        // Step 7: Publish domain event
+        self.event_bus.publish_workflow_event(
+            crate::domain::events::WorkflowEvent::WorkflowExecutionStarted {
+                execution_id,
+                workflow_id: workflow.id,
+                started_at: Utc::now(),
+            },
+        );
+
+        // Step 8: Record Prometheus metrics (ADR-058, BC-3)
+        metrics::counter!("aegis_workflow_executions_total", "status" => "started").increment(1);
+        metrics::gauge!("aegis_workflow_executions_active").increment(1.0);
+
+        Ok(StartedWorkflowExecution {
+            execution_id: execution_id.0.to_string(),
+            workflow_id,
+            temporal_run_id,
+            status: "running".to_string(),
+            started_at: Utc::now(),
+        })
+    }
+}
+
+/// A run's execution token minted at its start, released when dropped
+/// unless the run started (AEGIS ADR-147 Update `execution-token-2026-10-17`
+/// X2, X4): every early return of a start after the mint drops it.
+struct ExecutionTokenGuard {
+    armed: Option<ArmedExecutionToken>,
+}
+
+struct ArmedExecutionToken {
+    tokens: Arc<dyn crate::domain::execution_token::ExecutionTokens>,
+    tenant_id: TenantId,
+    person: Option<String>,
+    run: uuid::Uuid,
+    contexts: crate::domain::execution::ExecutionContexts,
+}
+
+impl ExecutionTokenGuard {
+    /// Keep the token: the run has started and its terminal event releases it.
+    fn disarm(mut self) {
+        self.armed = None;
+    }
+}
+
+impl Drop for ExecutionTokenGuard {
+    fn drop(&mut self) {
+        let Some(armed) = self.armed.take() else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                armed
+                    .tokens
+                    .release_for_run(
+                        &armed.tenant_id,
+                        armed.person.as_deref(),
+                        armed.run,
+                        &armed.contexts,
+                    )
+                    .await;
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::events::WorkflowEvent;
+    use crate::domain::repository::{RepositoryError, WorkflowExecutionRepository};
+    use crate::domain::workflow::{
+        StateKind, StateName, TransitionCondition, TransitionRule, Workflow, WorkflowId,
+        WorkflowMetadata, WorkflowSpec, WorkflowState,
+    };
+    use crate::infrastructure::event_bus::DomainEvent;
+    use crate::infrastructure::repositories::{
+        InMemoryWorkflowExecutionRepository, InMemoryWorkflowRepository,
+    };
+    use async_trait::async_trait;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone)]
+    struct StartCall {
+        workflow_id: String,
+        execution_id: ExecutionId,
+        input: HashMap<String, serde_json::Value>,
+        blackboard: Option<HashMap<String, serde_json::Value>>,
+    }
+
+    struct RecordingWorkflowEngine {
+        calls: Mutex<Vec<StartCall>>,
+        run_id: String,
+    }
+
+    impl RecordingWorkflowEngine {
+        fn new(run_id: &str) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                run_id: run_id.to_string(),
+            }
+        }
+
+        fn calls(&self) -> Vec<StartCall> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl WorkflowEnginePort for RecordingWorkflowEngine {
+        async fn register_workflow(
+            &self,
+            _definition: &crate::application::temporal_mapper::TemporalWorkflowDefinition,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn start_workflow(
+            &self,
+            params: crate::application::ports::StartWorkflowParams<'_>,
+        ) -> Result<String> {
+            self.calls.lock().unwrap().push(StartCall {
+                workflow_id: params.workflow_id.to_string(),
+                execution_id: params.execution_id,
+                input: params.input,
+                blackboard: params.blackboard,
+            });
+            Ok(self.run_id.clone())
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct TemporalLinkageCall {
+        tenant_id: TenantId,
+        execution_id: ExecutionId,
+        temporal_workflow_id: String,
+        temporal_run_id: String,
+    }
+
+    #[derive(Default)]
+    struct RecordingWorkflowExecutionRepository {
+        executions: Mutex<HashMap<ExecutionId, WorkflowExecution>>,
+        temporal_linkage_updates: Mutex<Vec<TemporalLinkageCall>>,
+    }
+
+    impl RecordingWorkflowExecutionRepository {
+        fn temporal_linkage_updates(&self) -> Vec<TemporalLinkageCall> {
+            self.temporal_linkage_updates.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl WorkflowExecutionRepository for RecordingWorkflowExecutionRepository {
+        async fn find_tenant_id_by_execution(
+            &self,
+            id: ExecutionId,
+        ) -> Result<Option<TenantId>, RepositoryError> {
+            Ok(self
+                .executions
+                .lock()
+                .unwrap()
+                .get(&id)
+                .map(|e| e.tenant_id.clone()))
+        }
+
+        async fn save_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+            execution: &WorkflowExecution,
+        ) -> Result<(), RepositoryError> {
+            self.executions
+                .lock()
+                .unwrap()
+                .insert(execution.id, execution.clone());
+            Ok(())
+        }
+
+        async fn find_by_id_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+            id: ExecutionId,
+        ) -> Result<Option<WorkflowExecution>, RepositoryError> {
+            Ok(self.executions.lock().unwrap().get(&id).cloned())
+        }
+
+        async fn find_active_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+        ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+            Ok(self.executions.lock().unwrap().values().cloned().collect())
+        }
+
+        async fn find_by_workflow_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+            workflow_id: crate::domain::workflow::WorkflowId,
+            limit: usize,
+            offset: usize,
+        ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+            let mut matches: Vec<_> = self
+                .executions
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|execution| execution.workflow_id == workflow_id)
+                .cloned()
+                .collect();
+            matches.sort_by_key(|execution| execution.started_at);
+            matches.reverse();
+            Ok(matches.into_iter().skip(offset).take(limit).collect())
+        }
+
+        async fn update_temporal_linkage_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            execution_id: ExecutionId,
+            temporal_workflow_id: &str,
+            temporal_run_id: &str,
+        ) -> Result<(), RepositoryError> {
+            self.temporal_linkage_updates
+                .lock()
+                .unwrap()
+                .push(TemporalLinkageCall {
+                    tenant_id: tenant_id.clone(),
+                    execution_id,
+                    temporal_workflow_id: temporal_workflow_id.to_string(),
+                    temporal_run_id: temporal_run_id.to_string(),
+                });
+            Ok(())
+        }
+
+        async fn append_event(
+            &self,
+            _execution_id: ExecutionId,
+            _sequence_number: i64,
+            _event_type: String,
+            _payload: serde_json::Value,
+            _iteration_number: Option<u8>,
+        ) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+
+        async fn find_events_by_execution(
+            &self,
+            _id: ExecutionId,
+            _limit: usize,
+            _offset: usize,
+        ) -> Result<Vec<crate::domain::workflow::WorkflowExecutionEventRecord>, RepositoryError>
+        {
+            Ok(vec![])
+        }
+
+        async fn count_by_workflow_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+            _workflow_id: WorkflowId,
+        ) -> Result<i64, RepositoryError> {
+            Ok(0)
+        }
+
+        async fn list_paginated_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+            _limit: usize,
+            _offset: usize,
+        ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+            Ok(vec![])
+        }
+
+        async fn list_paginated_all(
+            &self,
+            _limit: usize,
+            _offset: usize,
+        ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+            Ok(vec![])
+        }
+    }
+
+    fn build_test_workflow(name: &str) -> Workflow {
+        let mut states = HashMap::new();
+        states.insert(
+            StateName::new("START").unwrap(),
+            WorkflowState {
+                kind: StateKind::System {
+                    command: "echo ready".to_string(),
+                    env: HashMap::new(),
+                    workdir: None,
+                },
+                transitions: vec![TransitionRule {
+                    condition: TransitionCondition::Always,
+                    target: StateName::new("END").unwrap(),
+                    feedback: None,
+                }],
+                timeout: None,
+                max_state_visits: None,
+            },
+        );
+        states.insert(
+            StateName::new("END").unwrap(),
+            WorkflowState {
+                kind: StateKind::System {
+                    command: "echo done".to_string(),
+                    env: HashMap::new(),
+                    workdir: None,
+                },
+                transitions: vec![],
+                timeout: None,
+                max_state_visits: None,
+            },
+        );
+
+        Workflow::new(
+            WorkflowMetadata {
+                name: name.to_string(),
+                version: Some("1.0.0".to_string()),
+                description: None,
+                labels: HashMap::new(),
+                annotations: HashMap::new(),
+                input_schema: None,
+                output_schema: None,
+                output_template: None,
+            },
+            WorkflowSpec {
+                initial_state: StateName::new("START").unwrap(),
+                context: HashMap::new(),
+                states,
+                storage: Default::default(),
+                max_total_transitions: None,
+                default_schedule: None,
+                repositories: None,
+            },
+        )
+        .unwrap()
+    }
+
+    fn identity(sub: &str, identity_kind: crate::domain::iam::IdentityKind) -> UserIdentity {
+        UserIdentity {
+            sub: sub.to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind,
+        }
+    }
+
+    async fn started_by(identity: Option<&UserIdentity>) -> Option<String> {
+        let workflow = build_test_workflow("outreach");
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        workflow_repo
+            .save_for_tenant(&TenantId::consumer(), &workflow)
+            .await
+            .unwrap();
+        let execution_repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        let engine = Arc::new(RecordingWorkflowEngine::new("temporal-run-1"));
+        let service = StandardStartWorkflowExecutionUseCase::new(
+            workflow_repo,
+            execution_repo.clone(),
+            Arc::new(tokio::sync::RwLock::new(Some(engine))),
+            Arc::new(EventBus::new(32)),
+        );
+        let started = service
+            .start_execution_for_tenant(
+                &TenantId::consumer(),
+                StartWorkflowExecutionRequest {
+                    workflow_id: workflow.metadata.name.clone(),
+                    input: json!({}),
+                    blackboard: None,
+                    version: None,
+                    tenant_id: Some(TenantId::consumer()),
+                    security_context_name: None,
+                    intent: None,
+                },
+                identity,
+            )
+            .await
+            .unwrap();
+        execution_repo
+            .find_by_id_for_tenant(
+                &TenantId::consumer(),
+                ExecutionId::from_string(&started.execution_id).unwrap(),
+            )
+            .await
+            .unwrap()
+            .expect("the workflow execution is stored")
+            .initiating_user_sub
+    }
+
+    /// AEGIS ADR-132's Update, G2: a workflow execution records the person
+    /// who started it, so the agents its states run act for that person; a
+    /// service account or no caller records none.
+    #[tokio::test]
+    async fn a_workflow_execution_records_the_person_who_started_it_and_never_a_service_account() {
+        let person = identity(
+            "u-starter",
+            crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::Pro,
+                tenant_id: TenantId::consumer(),
+            },
+        );
+        assert_eq!(
+            started_by(Some(&person)).await.as_deref(),
+            Some("u-starter")
+        );
+
+        let worker = identity(
+            "service-account-aegis-temporal-worker",
+            crate::domain::iam::IdentityKind::ServiceAccount {
+                client_id: "aegis-temporal-worker".to_string(),
+            },
+        );
+        assert_eq!(started_by(Some(&worker)).await, None);
+        assert_eq!(started_by(None).await, None);
+    }
+
+    #[tokio::test]
+    async fn start_execution_wraps_scalar_input_seeds_blackboard_and_publishes_event() {
+        let workflow = build_test_workflow("build-and-test");
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        workflow_repo
+            .save_for_tenant(&TenantId::consumer(), &workflow)
+            .await
+            .unwrap();
+        let execution_repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        let engine = Arc::new(RecordingWorkflowEngine::new("temporal-run-123"));
+        let event_bus = Arc::new(EventBus::new(32));
+        let mut receiver = event_bus.subscribe();
+
+        let service = StandardStartWorkflowExecutionUseCase::new(
+            workflow_repo.clone(),
+            execution_repo.clone(),
+            Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+            event_bus,
+        );
+
+        let result = service
+            .start_execution(StartWorkflowExecutionRequest {
+                workflow_id: workflow.metadata.name.clone(),
+                input: json!("run-ci"),
+                blackboard: Some(json!({
+                    "judges": ["lint-judge", "security-judge"],
+                    "validation_threshold": 0.85
+                })),
+                version: None,
+                tenant_id: Some(TenantId::consumer()),
+                security_context_name: None,
+                intent: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(result.status, "running");
+        assert_eq!(result.temporal_run_id, "temporal-run-123");
+
+        let calls = engine.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].workflow_id, workflow.id.to_string());
+        assert_eq!(calls[0].input.get("input"), Some(&json!("run-ci")));
+        assert_eq!(
+            calls[0]
+                .blackboard
+                .as_ref()
+                .and_then(|blackboard| blackboard.get("validation_threshold")),
+            Some(&json!(0.85))
+        );
+        assert_eq!(calls[0].execution_id.to_string(), result.execution_id);
+
+        let execution_id = ExecutionId::from_string(&result.execution_id).unwrap();
+        let persisted = execution_repo
+            .find_by_id_for_tenant(&TenantId::consumer(), execution_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.blackboard.get("validation_threshold"),
+            Some(&json!(0.85))
+        );
+        assert_eq!(
+            persisted.blackboard.get("judges"),
+            Some(&json!(["lint-judge", "security-judge"]))
+        );
+
+        let event = receiver.recv().await.unwrap();
+        match event {
+            DomainEvent::Workflow(WorkflowEvent::WorkflowExecutionStarted {
+                execution_id,
+                workflow_id,
+                ..
+            }) => {
+                assert_eq!(execution_id.to_string(), result.execution_id);
+                assert_eq!(workflow_id, workflow.id);
+            }
+            other => panic!("unexpected event type: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn start_execution_saves_before_engine_connection_check() {
+        let workflow = build_test_workflow("save-first-workflow");
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        workflow_repo
+            .save_for_tenant(&TenantId::consumer(), &workflow)
+            .await
+            .unwrap();
+        let execution_repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
+
+        let service = StandardStartWorkflowExecutionUseCase::new(
+            workflow_repo,
+            execution_repo.clone(),
+            Arc::new(tokio::sync::RwLock::new(None)),
+            Arc::new(EventBus::new(8)),
+        );
+
+        let err = service
+            .start_execution(StartWorkflowExecutionRequest {
+                workflow_id: workflow.metadata.name.clone(),
+                input: json!({ "branch": "main" }),
+                blackboard: None,
+                version: None,
+                tenant_id: Some(TenantId::consumer()),
+                security_context_name: None,
+                intent: None,
+            })
+            .await
+            .unwrap_err();
+
+        assert!(err
+            .to_string()
+            .contains("Workflow engine not connected yet"));
+
+        let active = execution_repo
+            .find_active_for_tenant(&TenantId::consumer())
+            .await
+            .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].workflow_id, workflow.id);
+    }
+
+    #[tokio::test]
+    async fn start_execution_rejects_non_object_blackboard() {
+        let workflow = build_test_workflow("invalid-blackboard");
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        workflow_repo
+            .save_for_tenant(&TenantId::consumer(), &workflow)
+            .await
+            .unwrap();
+        let execution_repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        let engine = Arc::new(RecordingWorkflowEngine::new("temporal-run-invalid"));
+
+        let service = StandardStartWorkflowExecutionUseCase::new(
+            workflow_repo,
+            execution_repo,
+            Arc::new(tokio::sync::RwLock::new(Some(engine))),
+            Arc::new(EventBus::new(8)),
+        );
+
+        let err = service
+            .start_execution(StartWorkflowExecutionRequest {
+                workflow_id: workflow.metadata.name.clone(),
+                input: json!({ "target": "release" }),
+                blackboard: Some(json!(["not", "an", "object"])),
+                version: None,
+                tenant_id: Some(TenantId::consumer()),
+                security_context_name: None,
+                intent: None,
+            })
+            .await
+            .unwrap_err();
+
+        assert!(err
+            .to_string()
+            .contains("Workflow blackboard overrides must be a JSON/YAML object"));
+    }
+
+    #[tokio::test]
+    async fn start_execution_rejects_reserved_blackboard_keys() {
+        let workflow = build_test_workflow("reserved-blackboard");
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        workflow_repo
+            .save_for_tenant(&TenantId::consumer(), &workflow)
+            .await
+            .unwrap();
+        let execution_repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        let engine = Arc::new(RecordingWorkflowEngine::new("temporal-run-reserved"));
+
+        let service = StandardStartWorkflowExecutionUseCase::new(
+            workflow_repo,
+            execution_repo,
+            Arc::new(tokio::sync::RwLock::new(Some(engine))),
+            Arc::new(EventBus::new(8)),
+        );
+
+        let err = service
+            .start_execution(StartWorkflowExecutionRequest {
+                workflow_id: workflow.metadata.name.clone(),
+                input: json!({ "target": "release" }),
+                blackboard: Some(json!({ "input": "reserved" })),
+                version: None,
+                tenant_id: Some(TenantId::consumer()),
+                security_context_name: None,
+                intent: None,
+            })
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("reserved key 'input'"));
+    }
+
+    #[tokio::test]
+    async fn start_execution_resolves_workflow_by_uuid_identifier() {
+        let workflow = build_test_workflow("uuid-resolve-workflow");
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        workflow_repo
+            .save_for_tenant(&TenantId::consumer(), &workflow)
+            .await
+            .unwrap();
+        let execution_repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        let engine = Arc::new(RecordingWorkflowEngine::new("temporal-run-xyz"));
+
+        let service = StandardStartWorkflowExecutionUseCase::new(
+            workflow_repo,
+            execution_repo,
+            Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+            Arc::new(EventBus::new(8)),
+        );
+
+        let response = service
+            .start_execution(StartWorkflowExecutionRequest {
+                workflow_id: workflow.id.to_string(),
+                input: json!({ "target": "release" }),
+                blackboard: None,
+                version: None,
+                tenant_id: Some(TenantId::consumer()),
+                security_context_name: None,
+                intent: None,
+            })
+            .await
+            .unwrap();
+
+        let calls = engine.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].workflow_id, workflow.id.to_string());
+        assert_eq!(calls[0].input.get("target"), Some(&json!("release")));
+        assert_eq!(response.temporal_run_id, "temporal-run-xyz");
+    }
+
+    #[tokio::test]
+    async fn start_execution_persists_temporal_linkage_after_temporal_start() {
+        let workflow = build_test_workflow("temporal-linkage-workflow");
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        workflow_repo
+            .save_for_tenant(&TenantId::consumer(), &workflow)
+            .await
+            .unwrap();
+        let execution_repo = Arc::new(RecordingWorkflowExecutionRepository::default());
+        let engine = Arc::new(RecordingWorkflowEngine::new("temporal-run-456"));
+
+        let service = StandardStartWorkflowExecutionUseCase::new(
+            workflow_repo,
+            execution_repo.clone(),
+            Arc::new(tokio::sync::RwLock::new(Some(engine))),
+            Arc::new(EventBus::new(8)),
+        );
+
+        let response = service
+            .start_execution(StartWorkflowExecutionRequest {
+                workflow_id: workflow.metadata.name.clone(),
+                input: json!({ "prompt": "ship it" }),
+                blackboard: None,
+                version: None,
+                tenant_id: Some(TenantId::consumer()),
+                security_context_name: None,
+                intent: None,
+            })
+            .await
+            .unwrap();
+
+        let execution_id = ExecutionId::from_string(&response.execution_id).unwrap();
+        let updates = execution_repo.temporal_linkage_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            updates[0],
+            TemporalLinkageCall {
+                tenant_id: TenantId::consumer(),
+                execution_id,
+                temporal_workflow_id: response.execution_id.clone(),
+                temporal_run_id: "temporal-run-456".to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn start_execution_returns_not_found_for_unknown_workflow() {
+        struct EmptyWorkflowRepo;
+
+        #[async_trait]
+        impl WorkflowRepository for EmptyWorkflowRepo {
+            async fn save_for_tenant(
+                &self,
+                _tenant_id: &TenantId,
+                _workflow: &Workflow,
+            ) -> Result<(), RepositoryError> {
+                Ok(())
+            }
+
+            async fn find_by_id_for_tenant(
+                &self,
+                _tenant_id: &TenantId,
+                _id: WorkflowId,
+            ) -> Result<Option<Workflow>, RepositoryError> {
+                Ok(None)
+            }
+
+            async fn find_by_name_for_tenant(
+                &self,
+                _tenant_id: &TenantId,
+                _name: &str,
+            ) -> Result<Option<Workflow>, RepositoryError> {
+                Ok(None)
+            }
+
+            async fn find_by_name_and_version_for_tenant(
+                &self,
+                _tenant_id: &TenantId,
+                _name: &str,
+                _version: &str,
+            ) -> Result<Option<Workflow>, RepositoryError> {
+                Ok(None)
+            }
+
+            async fn list_all_for_tenant(
+                &self,
+                _tenant_id: &TenantId,
+            ) -> Result<Vec<Workflow>, RepositoryError> {
+                Ok(vec![])
+            }
+
+            async fn list_all(&self) -> Result<Vec<Workflow>, RepositoryError> {
+                Ok(vec![])
+            }
+
+            async fn delete_for_tenant(
+                &self,
+                _tenant_id: &TenantId,
+                _id: WorkflowId,
+            ) -> Result<(), RepositoryError> {
+                Ok(())
+            }
+
+            async fn resolve_by_name(
+                &self,
+                _tenant_id: &TenantId,
+                _name: &str,
+            ) -> Result<Option<Workflow>, RepositoryError> {
+                Ok(None)
+            }
+            async fn resolve_by_name_and_version(
+                &self,
+                _tenant_id: &TenantId,
+                _name: &str,
+                _version: &str,
+            ) -> Result<Option<Workflow>, RepositoryError> {
+                Ok(None)
+            }
+            async fn list_visible(
+                &self,
+                _tenant_id: &TenantId,
+            ) -> Result<Vec<Workflow>, RepositoryError> {
+                Ok(vec![])
+            }
+            async fn list_global(&self) -> Result<Vec<Workflow>, RepositoryError> {
+                Ok(vec![])
+            }
+            async fn update_scope(
+                &self,
+                _id: WorkflowId,
+                _new_scope: crate::domain::workflow::WorkflowScope,
+                _new_tenant_id: &TenantId,
+            ) -> Result<(), RepositoryError> {
+                Ok(())
+            }
+
+            async fn list_by_name_for_tenant(
+                &self,
+                _tenant_id: &TenantId,
+                _name: &str,
+            ) -> Result<Vec<Workflow>, RepositoryError> {
+                Ok(vec![])
+            }
+
+            async fn find_by_name_visible(
+                &self,
+                _tenant_id: &TenantId,
+                _name: &str,
+            ) -> Result<Option<Workflow>, RepositoryError> {
+                Ok(None)
+            }
+        }
+
+        let service = StandardStartWorkflowExecutionUseCase::new(
+            Arc::new(EmptyWorkflowRepo),
+            Arc::new(InMemoryWorkflowExecutionRepository::new()),
+            Arc::new(tokio::sync::RwLock::new(None)),
+            Arc::new(EventBus::new(8)),
+        );
+
+        let err = service
+            .start_execution(StartWorkflowExecutionRequest {
+                workflow_id: "does-not-exist".to_string(),
+                input: json!({}),
+                blackboard: None,
+                version: None,
+                tenant_id: Some(TenantId::consumer()),
+                security_context_name: None,
+                intent: None,
+            })
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("Workflow not found"));
+    }
+
+    // =========================================================================
+    // ADR-092 D7 regression tests: input_schema validation at dispatch
+    // =========================================================================
+
+    fn build_workflow_with_schema(name: &str, input_schema: serde_json::Value) -> Workflow {
+        let mut states = HashMap::new();
+        states.insert(
+            StateName::new("START").unwrap(),
+            WorkflowState {
+                kind: StateKind::System {
+                    command: "echo ready".to_string(),
+                    env: HashMap::new(),
+                    workdir: None,
+                },
+                transitions: vec![TransitionRule {
+                    condition: TransitionCondition::Always,
+                    target: StateName::new("END").unwrap(),
+                    feedback: None,
+                }],
+                timeout: None,
+                max_state_visits: None,
+            },
+        );
+        states.insert(
+            StateName::new("END").unwrap(),
+            WorkflowState {
+                kind: StateKind::System {
+                    command: "echo done".to_string(),
+                    env: HashMap::new(),
+                    workdir: None,
+                },
+                transitions: vec![],
+                timeout: None,
+                max_state_visits: None,
+            },
+        );
+        Workflow::new(
+            WorkflowMetadata {
+                name: name.to_string(),
+                version: Some("1.0.0".to_string()),
+                description: None,
+                labels: HashMap::new(),
+                annotations: HashMap::new(),
+                input_schema: Some(input_schema),
+                output_schema: None,
+                output_template: None,
+            },
+            WorkflowSpec {
+                initial_state: StateName::new("START").unwrap(),
+                context: HashMap::new(),
+                states,
+                storage: Default::default(),
+                max_total_transitions: None,
+                default_schedule: None,
+                repositories: None,
+            },
+        )
+        .unwrap()
+    }
+
+    /// ADR-092 D7 regression: dispatching a workflow with a required field missing must
+    /// return an error containing "InvalidExecutionInput" — never proceed to Temporal.
+    #[tokio::test]
+    async fn input_schema_validation_rejects_missing_required_field() {
+        let schema = json!({
+            "type": "object",
+            "required": ["branch"],
+            "properties": {
+                "branch": { "type": "string" }
+            }
+        });
+        let workflow = build_workflow_with_schema("schema-required-field", schema);
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        workflow_repo
+            .save_for_tenant(&TenantId::consumer(), &workflow)
+            .await
+            .unwrap();
+        let engine = Arc::new(RecordingWorkflowEngine::new("should-not-be-called"));
+
+        let service = StandardStartWorkflowExecutionUseCase::new(
+            workflow_repo,
+            Arc::new(InMemoryWorkflowExecutionRepository::new()),
+            Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+            Arc::new(EventBus::new(8)),
+        );
+
+        let err = service
+            .start_execution(StartWorkflowExecutionRequest {
+                workflow_id: workflow.metadata.name.clone(),
+                input: json!({}), // missing required "branch"
+                blackboard: None,
+                version: None,
+                tenant_id: Some(TenantId::consumer()),
+                security_context_name: None,
+                intent: None,
+            })
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("Input validation failed"),
+            "expected input validation error, got: {err}"
+        );
+        // Temporal must not have been invoked
+        assert!(
+            engine.calls().is_empty(),
+            "Temporal engine must not be called when input validation fails"
+        );
+    }
+
+    /// ADR-092 D7 regression: dispatching a workflow with valid input matching the declared
+    /// input_schema must succeed and proceed to Temporal normally.
+    #[tokio::test]
+    async fn input_schema_validation_accepts_valid_input() {
+        let schema = json!({
+            "type": "object",
+            "required": ["branch"],
+            "properties": {
+                "branch": { "type": "string" }
+            }
+        });
+        let workflow = build_workflow_with_schema("schema-valid-input", schema);
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        workflow_repo
+            .save_for_tenant(&TenantId::consumer(), &workflow)
+            .await
+            .unwrap();
+        let engine = Arc::new(RecordingWorkflowEngine::new("temporal-run-schema-ok"));
+
+        let service = StandardStartWorkflowExecutionUseCase::new(
+            workflow_repo,
+            Arc::new(InMemoryWorkflowExecutionRepository::new()),
+            Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+            Arc::new(EventBus::new(8)),
+        );
+
+        let result = service
+            .start_execution(StartWorkflowExecutionRequest {
+                workflow_id: workflow.metadata.name.clone(),
+                input: json!({ "branch": "main" }),
+                blackboard: None,
+                version: None,
+                tenant_id: Some(TenantId::consumer()),
+                security_context_name: None,
+                intent: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(result.status, "running");
+        assert_eq!(engine.calls().len(), 1);
+    }
+
+    // ── ADR-097 footgun #4 regression test ────────────────────────────────
+    //
+    // The default `start_execution(request)` trait method previously
+    // silently coerced a missing `tenant_id` to `TenantId::consumer()`.
+    // That was unsafe — system-initiated workflows ended up landing in
+    // the shared consumer tenant. The default impl now rejects when
+    // `request.tenant_id` is None; callers must either supply a tenant
+    // explicitly or invoke `start_execution_for_tenant` deliberately
+    // with `TenantId::system()` for system-initiated workflows.
+    #[tokio::test]
+    async fn start_execution_without_tenant_id_is_rejected() {
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        let engine = Arc::new(RecordingWorkflowEngine::new("ignored"));
+        let service = StandardStartWorkflowExecutionUseCase::new(
+            workflow_repo,
+            Arc::new(InMemoryWorkflowExecutionRepository::new()),
+            Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+            Arc::new(EventBus::new(8)),
+        );
+
+        let err = service
+            .start_execution(StartWorkflowExecutionRequest {
+                workflow_id: "anything".to_string(),
+                input: json!({}),
+                blackboard: None,
+                version: None,
+                tenant_id: None, // ← the footgun condition
+                security_context_name: None,
+                intent: None,
+            })
+            .await
+            .expect_err("missing tenant_id MUST be rejected (ADR-097)");
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("tenant_id is required"),
+            "expected ADR-097 rejection message, got: {msg}"
+        );
+        // Most importantly: the engine was not invoked — no workflow
+        // accidentally landed in the consumer tenant.
+        assert_eq!(
+            engine.calls().len(),
+            0,
+            "no workflow should be started when tenant_id is missing"
+        );
+    }
+}

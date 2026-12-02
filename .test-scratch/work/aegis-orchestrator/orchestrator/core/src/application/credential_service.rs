@@ -1,0 +1,4504 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! # Credential Management Application Service (BC-11, ADR-078)
+//!
+//! Defines [`CredentialManagementService`] — the primary interface for managing
+//! user-owned third-party credential bindings, and
+//! [`StandardCredentialManagementService`] — the production implementation backed
+//! by [`CredentialBindingRepository`] and [`SecretsManager`].
+//!
+//! ## Responsibilities
+//!
+//! - Store API-key credentials securely in OpenBao and record the binding in Postgres
+//! - Create an SMTP-with-IMAP mailbox binding after a live check of both
+//!   servers (AEGIS ADR-125 D1)
+//! - Hand out a mailbox's OAuth access token, refreshing it when it is
+//!   within 60 seconds of expiry (ADR-125 D3)
+//! - Initiate and complete OAuth2 PKCE flows, managing pending state lifecycle
+//! - Rotate credential values in OpenBao without changing the binding id
+//! - Add / revoke grants that control which agents and workflows may use a credential
+//! - Revoke entire credential bindings and purge the secret from OpenBao
+//! - Publish [`CredentialEvent`]s for audit, observability, and Cortex learning
+//!
+//! ## Bounded Context
+//!
+//! BC-11 Secrets & Identity Management (ADR-078).
+
+use crate::domain::agent::AgentId;
+use crate::domain::credential::{
+    BindingReach, CalendarSettings, CredentialBindingId, CredentialBindingRepository,
+    CredentialGrantId, CredentialMetadata, CredentialProvider, CredentialScope, CredentialStatus,
+    CredentialType, GrantTarget, MailboxSettings, OAuthPendingState, ReachKind,
+    UserCredentialBinding,
+};
+use crate::domain::events::CredentialEvent;
+use crate::domain::execution_token::ExecutionToken;
+use crate::domain::node_config::{resolve_env_value, OAuthProviderEntry, RemoteServer};
+use crate::domain::secrets::{AccessContext, SecretPath, SensitiveString, SensitiveUrl};
+use crate::domain::team::{MembershipRepository, MembershipStatus, TeamId};
+use crate::domain::tenant::TenantId;
+use crate::domain::vault_audit::{
+    append_after_act, BindingAuditState, VaultAction, VaultAuditRow, VaultAuditSink, VaultCaller,
+    OUTCOME_ANSWERED,
+};
+use crate::infrastructure::calendar::{
+    grants_calendar_scope, oauth_calendar_settings, CalDavAuth, CalDavProbe, CalendarCheckFailure,
+    CalendarProbe,
+};
+use crate::infrastructure::event_bus::EventBus;
+use crate::infrastructure::mail::{
+    grants_mail_scope, oauth_mailbox_settings, CheckFailureKind, MailAuth, MailboxCheckFailure,
+    MailboxProbe, SessionMailboxProbe,
+};
+use crate::infrastructure::secrets_manager::SecretsManager;
+use anyhow::anyhow;
+use async_trait::async_trait;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use chrono::Utc;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use url::Url;
+
+/// An access token whose `expires_at` is nearer than this is refreshed
+/// before it is handed out (ADR-125 D3).
+pub const ACCESS_TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
+
+// ============================================================================
+// OAuth Provider Configuration
+// ============================================================================
+
+/// Per-provider OAuth 2.0 client configuration required to drive an
+/// authorization-code + PKCE flow (RFC 6749 §4.1, RFC 7636).
+///
+/// `client_secret` is optional: public clients (per RFC 6749 §2.1) omit it and
+/// rely on PKCE for proof of possession.
+///
+/// `authorization_url` and `redirect_uri_allowlist` are mandatory and validated
+/// at registry construction time via [`validate_oauth_provider_registry`]:
+/// placeholder hosts (`oauth.placeholder`, anything containing the literal
+/// substring `"placeholder"`) are rejected, and the allowlist must be
+/// non-empty. This is the fix for security audit 002 §4.11 and §4.18.
+#[derive(Debug, Clone)]
+pub struct OAuthProviderConfig {
+    /// Provider's authorization endpoint URL (where the user-agent is sent
+    /// to begin the flow). MUST be HTTPS and MUST NOT be a placeholder.
+    /// A URL can carry a credential, so it prints redacted.
+    pub authorization_url: SensitiveUrl,
+    /// Provider's token endpoint URL. MUST be HTTPS (localhost exempted for dev).
+    /// Prints redacted.
+    pub token_url: SensitiveUrl,
+    /// OAuth 2.0 `client_id` registered with the provider.
+    pub client_id: String,
+    /// OAuth 2.0 `client_secret` for confidential clients. `None` for public clients.
+    pub client_secret: Option<SensitiveString>,
+    /// Exact-match allowlist of `redirect_uri` values the application is
+    /// permitted to use. The caller-supplied `redirect_uri` is rejected
+    /// unless it appears verbatim in this list.
+    pub redirect_uri_allowlist: Vec<String>,
+    /// Scopes requested, sent space-separated as `scope` on the
+    /// authorization URL; none sends no `scope` (ADR-125 D2).
+    pub scopes: Vec<String>,
+    /// Further authorization-request parameters, appended in key order
+    /// (e.g. `access_type=offline`, `prompt=consent`).
+    pub extra_authorization_params: BTreeMap<String, String>,
+    /// The name a client shows for the provider; `None` shows the provider
+    /// string (AEGIS ADR-125, Update of 2026-10-04, clause 2).
+    pub display_name: Option<String>,
+}
+
+/// One provider the registry serves, as `GET /v1/credentials/oauth/providers`
+/// answers it (AEGIS ADR-125, Update of 2026-10-04, clause 2): its name and
+/// its display name, never a client id, a client secret or an endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OAuthProviderListing {
+    pub provider: String,
+    pub display_name: String,
+}
+
+/// The providers `registry` serves, by provider name.
+pub fn oauth_provider_listing(registry: &OAuthProviderRegistry) -> Vec<OAuthProviderListing> {
+    let mut listing: Vec<OAuthProviderListing> = registry
+        .iter()
+        .map(|(provider, cfg)| OAuthProviderListing {
+            provider: provider.to_string(),
+            display_name: cfg
+                .display_name
+                .clone()
+                .unwrap_or_else(|| provider.to_string()),
+        })
+        .collect();
+    listing.sort_by(|a, b| a.provider.cmp(&b.provider));
+    listing
+}
+
+/// Registry mapping `CredentialProvider` → `OAuthProviderConfig`.
+///
+/// Shared across the service; loaded at startup from platform configuration.
+/// Validate the registry with [`validate_oauth_provider_registry`] before
+/// wrapping it in `Arc` and handing it to the service.
+pub type OAuthProviderRegistry = HashMap<CredentialProvider, OAuthProviderConfig>;
+
+/// Errors produced by [`validate_oauth_provider_registry`] at startup.
+///
+/// Boot MUST fail when any of these are returned — see security audit 002
+/// §4.11 (placeholder URLs leak PKCE state) and §4.18 (open redirect via
+/// arbitrary `redirect_uri`).
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum OAuthRegistryError {
+    #[error("OAuth provider {provider}: authorization_url must not be empty")]
+    EmptyAuthorizationUrl { provider: String },
+    #[error(
+        "OAuth provider {provider}: authorization_url is a placeholder ({url}) — \
+         configure a real provider endpoint before booting"
+    )]
+    PlaceholderAuthorizationUrl { provider: String, url: String },
+    #[error("OAuth provider {provider}: authorization_url must be HTTPS: {url}")]
+    InsecureAuthorizationUrl { provider: String, url: String },
+    #[error("OAuth provider {provider}: authorization_url is unparseable: {detail}")]
+    UnparseableAuthorizationUrl { provider: String, detail: String },
+    #[error("OAuth provider {provider}: redirect_uri_allowlist must contain at least one entry")]
+    EmptyRedirectAllowlist { provider: String },
+    #[error("OAuth provider {provider}: redirect_uri_allowlist entry is unparseable: {detail}")]
+    UnparseableRedirectUri { provider: String, detail: String },
+    #[error("OAuth provider {provider}: {detail}")]
+    InvalidEntry { provider: String, detail: String },
+    #[error("OAuth provider {provider} is configured more than once")]
+    DuplicateProvider { provider: String },
+    #[error("OAuth provider {provider}: {field} could not be resolved: {detail}")]
+    UnresolvedValue {
+        provider: String,
+        field: &'static str,
+        detail: String,
+    },
+    #[error("OAuth provider {provider}: client_id must not be empty")]
+    EmptyClientId { provider: String },
+}
+
+/// Build the registry from the node configuration's `spec.oauth_providers`
+/// (AEGIS ADR-125 D2): each entry validated, its `env:` values resolved, and
+/// the whole registry validated by [`validate_oauth_provider_registry`].
+/// The daemon refuses to boot on any error.
+pub fn oauth_provider_registry_from_config(
+    entries: &[OAuthProviderEntry],
+) -> Result<OAuthProviderRegistry, OAuthRegistryError> {
+    let mut registry = OAuthProviderRegistry::new();
+    for entry in entries {
+        let name = entry.provider.trim().to_string();
+        entry
+            .validate()
+            .map_err(|e| OAuthRegistryError::InvalidEntry {
+                provider: name.clone(),
+                detail: e.to_string(),
+            })?;
+        let provider = CredentialProvider::new(name.clone());
+        if registry.contains_key(&provider) {
+            return Err(OAuthRegistryError::DuplicateProvider { provider: name });
+        }
+        let client_id = resolve_env_value(entry.client_id.trim()).map_err(|e| {
+            OAuthRegistryError::UnresolvedValue {
+                provider: name.clone(),
+                field: "client_id",
+                detail: e.to_string(),
+            }
+        })?;
+        if client_id.trim().is_empty() {
+            return Err(OAuthRegistryError::EmptyClientId { provider: name });
+        }
+        let client_secret = match &entry.client_secret {
+            None => None,
+            Some(raw) => {
+                let value = resolve_env_value(raw.expose().trim()).map_err(|e| {
+                    OAuthRegistryError::UnresolvedValue {
+                        provider: name.clone(),
+                        field: "client_secret",
+                        detail: e.to_string(),
+                    }
+                })?;
+                if value.is_empty() {
+                    return Err(OAuthRegistryError::InvalidEntry {
+                        provider: name,
+                        detail: "client_secret resolves to an empty value".to_string(),
+                    });
+                }
+                Some(SensitiveString::new(value))
+            }
+        };
+        registry.insert(
+            provider,
+            OAuthProviderConfig {
+                authorization_url: entry.authorization_url.clone(),
+                token_url: entry.token_url.clone(),
+                client_id: client_id.trim().to_string(),
+                client_secret,
+                redirect_uri_allowlist: entry.redirect_uri_allowlist.clone(),
+                scopes: entry.scopes.clone(),
+                extra_authorization_params: entry.extra_authorization_params.clone(),
+                display_name: entry
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string),
+            },
+        );
+    }
+    validate_oauth_provider_registry(&registry)?;
+    Ok(registry)
+}
+
+/// Validate every entry in the registry before the service is constructed.
+///
+/// Refuses to return `Ok` if any provider has a placeholder authorization
+/// URL or an empty allowlist. Callers MUST propagate this error and refuse
+/// to boot — there is no safe fallback.
+pub fn validate_oauth_provider_registry(
+    registry: &OAuthProviderRegistry,
+) -> Result<(), OAuthRegistryError> {
+    for (provider, cfg) in registry.iter() {
+        let provider_str = provider.to_string();
+
+        // Read to validate its form; any URL an error carries is redacted.
+        let authorization_url = cfg.authorization_url.expose();
+        if authorization_url.is_empty() {
+            return Err(OAuthRegistryError::EmptyAuthorizationUrl {
+                provider: provider_str,
+            });
+        }
+        // Hard refusal of any URL that contains the literal substring
+        // "placeholder" anywhere — this catches the legacy
+        // `oauth.placeholder` host and any developer copy-paste of the
+        // default value.
+        if authorization_url.contains("placeholder") {
+            return Err(OAuthRegistryError::PlaceholderAuthorizationUrl {
+                provider: provider_str,
+                url: cfg.authorization_url.redacted(),
+            });
+        }
+        let parsed = Url::parse(authorization_url).map_err(|e| {
+            OAuthRegistryError::UnparseableAuthorizationUrl {
+                provider: provider_str.clone(),
+                detail: e.to_string(),
+            }
+        })?;
+        if parsed.scheme() != "https" {
+            return Err(OAuthRegistryError::InsecureAuthorizationUrl {
+                provider: provider_str,
+                url: cfg.authorization_url.redacted(),
+            });
+        }
+
+        if cfg.redirect_uri_allowlist.is_empty() {
+            return Err(OAuthRegistryError::EmptyRedirectAllowlist {
+                provider: provider_str,
+            });
+        }
+        for entry in &cfg.redirect_uri_allowlist {
+            Url::parse(entry).map_err(|e| OAuthRegistryError::UnparseableRedirectUri {
+                provider: provider_str.clone(),
+                detail: format!("{entry}: {e}"),
+            })?;
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Error types
+// ============================================================================
+
+/// Typed errors produced by the credential service during OAuth exchange and
+/// related operations. Wrapped in `anyhow::Result` at the trait boundary.
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialError {
+    /// The provider returned an RFC 6749 §5.2 error response (e.g. `invalid_grant`).
+    #[error("OAuth token exchange rejected by provider: {error}{}",
+        .description.as_ref().map(|d| format!(" — {d}")).unwrap_or_default())]
+    OAuthExchangeFailed {
+        error: String,
+        description: Option<String>,
+    },
+    /// The provider's `token_url` is not HTTPS (and not `http://localhost`).
+    /// The URL prints redacted.
+    #[error("OAuth token_url must use HTTPS (or http://localhost for dev): {0}")]
+    InsecureTokenUrl(SensitiveUrl),
+    /// The provider's `token_url` cannot be parsed. Carries the parser's
+    /// message, which does not repeat the URL.
+    #[error("OAuth token_url is unparseable: {0}")]
+    UnparseableTokenUrl(String),
+    /// No `OAuthProviderConfig` was registered for the provider.
+    #[error("No OAuth provider configuration registered for: {0}")]
+    ProviderNotConfigured(String),
+    /// Transport-level failure reaching the token endpoint.
+    #[error("OAuth token endpoint transport error: {0}")]
+    HttpError(String),
+    /// Provider returned a malformed or unparseable token response.
+    #[error("OAuth token response was malformed: {0}")]
+    InvalidResponse(String),
+    /// Caller-supplied `redirect_uri` was not in the per-provider allowlist
+    /// (security audit 002 §4.18 — open-redirect prevention).
+    #[error("OAuth redirect_uri not in provider allowlist")]
+    RedirectUriNotAllowlisted,
+    /// The IMAP or the SMTP session of a mailbox check did not complete;
+    /// `reply` is the server's answer, the password redacted (ADR-125 D1).
+    #[error("mailbox_unreachable: the {protocol} server answered: {reply}")]
+    MailboxUnreachable { protocol: String, reply: String },
+    /// The mailbox check's guard refused a host or port before any
+    /// connection: only the mail ports and public unicast addresses are
+    /// reached (ADR-125 D1, its server-side request forgery rule). `field`
+    /// is the setting refused; `reason` the sentence naming it.
+    #[error("mailbox_host_not_allowed: {reason}")]
+    MailboxHostNotAllowed { field: String, reason: String },
+    /// The connect-time check of a calendar account did not pass: its
+    /// principal refused the `PROPFIND`, or answered without a
+    /// `calendar-home-set` (AEGIS ADR-138 K5). `status` is the server's, if
+    /// it answered; `reply` its answer with the token redacted, control
+    /// characters removed and at most 512 characters. Nothing was stored.
+    #[error("calendar_unreachable: the calendar server answered{}: {reply}", status.map(|s| format!(" {s}")).unwrap_or_default())]
+    CalendarUnreachable { status: Option<u16>, reply: String },
+    /// A calendar account's server is outside the address rule: its URL is
+    /// not `https` on port 443, carries a user name, or resolves to an
+    /// address that is not public unicast (AEGIS ADR-138 K10, K10a).
+    /// Refused before any connection; `field` is the setting refused
+    /// (`url`), `reason` the sentence naming it. Nothing was stored.
+    #[error("calendar_host_not_allowed: {reason}")]
+    CalendarHostNotAllowed { field: String, reason: String },
+    /// Calendar settings no request could use (an empty user name or
+    /// password, a URL that does not parse).
+    #[error("invalid calendar settings: {0}")]
+    InvalidCalendarSettings(String),
+    /// Mailbox settings no session could use.
+    #[error("invalid mailbox settings: {0}")]
+    InvalidMailboxSettings(String),
+    /// The binding is not `Active` (expired, revoked or pending), so no
+    /// token is handed out for it.
+    #[error("credential binding {binding_id} is not active (status: {status})")]
+    BindingNotActive { binding_id: String, status: String },
+    /// The binding holds no OAuth access token to hand out or refresh.
+    #[error("credential binding {binding_id} holds no OAuth access token")]
+    NoAccessToken { binding_id: String },
+    /// The gateway refused the grounding of a remote server's token with
+    /// its R5 `code` and caller-facing `message` (AEGIS ADR-132 (7a) S2):
+    /// nothing was stored, or the stored reach was not rewritten.
+    #[error("{prefix}: grounding it at the remote server '{server}' was refused ({code}): {message}", prefix = .stage.prefix())]
+    ReachRefused {
+        stage: ReachStage,
+        server: String,
+        code: String,
+        message: String,
+    },
+    /// The gateway could not be reached, or the call could not be made, to
+    /// ground a remote server's token; the detail is in the operator's log.
+    #[error("{prefix}: the remote server '{server}' could not be reached to ground it.", prefix = .stage.prefix())]
+    ReachUnreachable {
+        stage: ReachStage,
+        server: String,
+        code: String,
+    },
+    /// The grounding answered without what its tool's reader reads:
+    /// `you.instances` for `cortex.ground`, the top-level `login` for any
+    /// other grounding tool (AEGIS ADR-136 G14b). `missing` says which.
+    #[error("{prefix}: the grounding '{server}' answered did not say {missing}.", prefix = .stage.prefix(), missing = .missing.sentence())]
+    ReachNotReported {
+        stage: ReachStage,
+        server: String,
+        missing: ReachSubject,
+    },
+    /// The grounding answered an empty `you.instances`.
+    #[error("{prefix}: the grounding '{server}' answered says the token reaches no instance.", prefix = .stage.prefix())]
+    ReachesNoInstance { stage: ReachStage, server: String },
+    /// An introspection of a binding whose provider is not a remote server
+    /// of this node.
+    #[error("Binding {binding_id} is to '{provider}', which is not a remote server of this node; it has no reach to introspect.")]
+    NotARemoteServerBinding {
+        binding_id: String,
+        provider: String,
+    },
+}
+
+/// What a grounding answered without (AEGIS ADR-136 G14b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReachSubject {
+    /// `cortex.ground`'s `you.instances`.
+    Instances,
+    /// Any other grounding tool's `login`.
+    Account,
+}
+
+impl ReachSubject {
+    /// The end of the refusal sentence.
+    pub fn sentence(&self) -> &'static str {
+        match self {
+            Self::Instances => "which instances the token reaches",
+            Self::Account => "which account the token belongs to",
+        }
+    }
+}
+
+/// Which act a remote server's grounding of a token serves: a store (or a
+/// rotation, by the same rule), or an introspection of a stored binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReachStage {
+    /// `store_api_key` or `rotate_credential`: the token is not stored when
+    /// its reach is unknown.
+    Store,
+    /// `introspect_binding`: the stored reach is not rewritten.
+    Introspect,
+}
+
+impl ReachStage {
+    /// The opening of every refusal sentence of this stage.
+    pub fn prefix(&self) -> &'static str {
+        match self {
+            Self::Store => "The token was not stored",
+            Self::Introspect => "The binding's reach was not rewritten",
+        }
+    }
+}
+
+/// Enforce HTTPS on the token URL per RFC 6749 §3.1.2.1, with a development
+/// exemption for `http://localhost` / `http://127.0.0.1`.
+fn ensure_secure_token_url(token_url: &str) -> Result<(), CredentialError> {
+    let parsed =
+        Url::parse(token_url).map_err(|e| CredentialError::UnparseableTokenUrl(e.to_string()))?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let host = parsed.host_str().unwrap_or("");
+            if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+                Ok(())
+            } else {
+                Err(CredentialError::InsecureTokenUrl(SensitiveUrl::new(
+                    token_url,
+                )))
+            }
+        }
+        _ => Err(CredentialError::InsecureTokenUrl(SensitiveUrl::new(
+            token_url,
+        ))),
+    }
+}
+
+// ============================================================================
+// Wire-format types for the token endpoint (RFC 6749 §5.1 / §5.2)
+// ============================================================================
+
+/// RFC 6749 §5.1 successful token response. The tokens are held in
+/// `SensitiveString`, so the derived `Debug` prints them redacted.
+#[derive(Debug, serde::Deserialize)]
+struct OAuthTokenResponse {
+    access_token: SensitiveString,
+    #[allow(dead_code)]
+    token_type: String,
+    expires_in: Option<u64>,
+    refresh_token: Option<SensitiveString>,
+    scope: Option<String>,
+    /// The OpenID Connect ID token, present when `openid` was requested.
+    id_token: Option<SensitiveString>,
+}
+
+/// RFC 6749 §5.2 error response.
+#[derive(Debug, serde::Deserialize)]
+struct OAuthErrorResponse {
+    error: String,
+    error_description: Option<String>,
+}
+
+// ============================================================================
+// Command types
+// ============================================================================
+
+/// Command object for [`CredentialManagementService::store_api_key`].
+///
+/// Bundles all parameters to keep the method signature within clippy's
+/// `too_many_arguments` limit (max 7).
+#[derive(Debug)]
+pub struct StoreApiKeyCommand {
+    pub owner_user_id: String,
+    pub tenant_id: TenantId,
+    pub provider: CredentialProvider,
+    pub label: String,
+    pub scope: CredentialScope,
+    pub api_key_value: SensitiveString,
+    pub credential_type: CredentialType,
+}
+
+/// `POST /v1/credentials/mcp-servers` (AEGIS ADR-137 R1, ADR-158 R14–R15).
+pub struct StoreOwnMcpServer {
+    pub owner_user_id: String,
+    pub tenant_id: TenantId,
+    pub name: String,
+    pub label: String,
+    pub url: String,
+    pub scope: CredentialScope,
+    /// Set for a personal binding with no template.
+    pub token: Option<SensitiveString>,
+    pub template: Option<crate::domain::own_mcp::CredentialTemplate>,
+    /// The secret JSON object when `template` is set. Not logged.
+    pub secret: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// Command object for [`CredentialManagementService::create_imap_mailbox`]
+/// (AEGIS ADR-125 D1).
+#[derive(Debug)]
+pub struct CreateImapMailboxCommand {
+    pub owner_user_id: String,
+    pub tenant_id: TenantId,
+    /// Display label; the address when absent.
+    pub label: Option<String>,
+    pub scope: CredentialScope,
+    /// The non-secret settings, stored as the binding's metadata.
+    pub settings: MailboxSettings,
+    /// The password both servers accept; stored only in OpenBao, under the
+    /// field `password`.
+    pub password: SensitiveString,
+}
+
+/// Command object for [`CredentialManagementService::create_caldav_calendar`]
+/// (AEGIS ADR-138 K10).
+#[derive(Debug)]
+pub struct CreateCalDavCalendarCommand {
+    pub owner_user_id: String,
+    pub tenant_id: TenantId,
+    /// Display label; the account's address when absent (K10a (d)).
+    pub label: Option<String>,
+    pub scope: CredentialScope,
+    /// The CalDAV server's URL, `https` on port 443; stored as given.
+    pub url: String,
+    /// The user name the server accepts by HTTP Basic; stored only in
+    /// OpenBao, under the field `username` (K10a (b)).
+    pub username: String,
+    /// The password; stored only in OpenBao, under the field `password`.
+    pub password: SensitiveString,
+}
+
+// ============================================================================
+// Return type for OAuth initiation
+// ============================================================================
+
+/// Return value of [`CredentialManagementService::initiate_oauth_connection`].
+#[derive(Debug)]
+pub struct OAuthInitiation {
+    /// The provider's authorization URL the client must redirect to.
+    /// Prints redacted; serialises as the bare string.
+    pub authorization_url: SensitiveUrl,
+    /// The opaque CSRF/state token — the client MUST pass this back at callback.
+    pub state: String,
+}
+
+// ============================================================================
+// Who may reach a binding by id
+// ============================================================================
+
+/// The caller of a by-id credential operation, as the presentation layer
+/// derived it from the authenticated identity.
+///
+/// A binding is reachable by (a) its owner; (b) where its scope is
+/// `team:<uuid>`, an active member of that team to read it, and an active
+/// member with a membership-managing role (owner or admin) to rotate it,
+/// change its grants or revoke it; (c) an operator — every role reads, only
+/// `aegis:admin` and `aegis:operator` write (ADR-073 §3e). Every other
+/// caller gets exactly the answer for a binding that does not exist, so an
+/// id cannot be probed. Security audit 003, finding F-1; ADR-078.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialActor {
+    /// A consumer or tenant-realm user acting as themselves.
+    User {
+        /// Keycloak `sub` of the caller.
+        user_id: String,
+        /// The caller's own tenant, as derived from its identity.
+        tenant_id: TenantId,
+    },
+    /// A platform operator. `may_write` is false for `aegis:readonly`.
+    Operator { may_write: bool },
+}
+
+/// The answer of [`CredentialManagementService::owner_key_value`] (AEGIS
+/// ADR-150 V3).
+pub enum OwnerKeyValue {
+    /// No such binding, or one that is not the caller's own: answered
+    /// exactly as for a binding that does not exist, so an id cannot be
+    /// probed. A team binding the caller is only a member of is here.
+    NotFound,
+    /// The caller's own binding, which the vault does not answer: a type
+    /// other than `secret`, a team scope, a reach, or a status other than
+    /// `active`. The binding is carried for the audit row only.
+    NotReadable(Box<UserCredentialBinding>),
+    /// The caller's own personal, active `secret` binding with no reach,
+    /// and its stored `value`.
+    Value {
+        binding: Box<UserCredentialBinding>,
+        value: SensitiveString,
+    },
+}
+
+/// Whether the vault answers `binding`'s value to its owner (V3): a
+/// personal, active `secret` binding whose metadata names no reach.
+pub fn owner_may_read_value(binding: &UserCredentialBinding) -> bool {
+    binding.credential_type == CredentialType::Secret
+        && binding.scope == CredentialScope::Personal
+        && binding.status == CredentialStatus::Active
+        && binding.metadata.reach.is_none()
+}
+
+/// What a by-id operation does to a binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BindingAccess {
+    /// Read the binding's metadata or its grants.
+    Read,
+    /// Rotate the secret, change the grants, or revoke the binding.
+    Manage,
+}
+
+// ============================================================================
+// Service Trait
+// ============================================================================
+
+/// Primary interface for managing user-owned third-party credential bindings
+/// (BC-11 Secrets & Identity Management, ADR-078).
+///
+/// All methods are async and return `anyhow::Result` so that database,
+/// validation, and secret-store errors propagate cleanly to callers.
+///
+/// # See Also
+///
+/// `StandardCredentialManagementService` — the production implementation.
+#[async_trait]
+pub trait CredentialManagementService: Send + Sync {
+    /// Store an API key in OpenBao and create a new [`UserCredentialBinding`].
+    ///
+    /// Returns the [`CredentialBindingId`] of the newly created binding.
+    async fn store_api_key(&self, cmd: StoreApiKeyCommand) -> anyhow::Result<CredentialBindingId>;
+
+    /// Store a person's, team's, or tenant's own remote MCP server
+    /// (AEGIS ADR-137 R1, R2, R7 and ADR-158 R14, R15).
+    async fn store_own_mcp_server(
+        &self,
+        cmd: StoreOwnMcpServer,
+    ) -> Result<UserCredentialBinding, crate::domain::own_mcp::OwnMcpRefusal>;
+
+    /// Create an `imap` mailbox binding (AEGIS ADR-125 D1) after an IMAP
+    /// session (LOGIN, SELECT INBOX, LOGOUT) and an SMTP session (EHLO,
+    /// AUTH, QUIT) both succeed with the supplied settings and password.
+    /// Either refusal is [`CredentialError::MailboxUnreachable`] and nothing
+    /// is stored. The password is written only to OpenBao, under `password`.
+    async fn create_imap_mailbox(
+        &self,
+        cmd: CreateImapMailboxCommand,
+    ) -> anyhow::Result<UserCredentialBinding>;
+
+    /// Create a `calendar` binding of provider `caldav` (AEGIS ADR-138
+    /// K10) after the account's server, held to the address rule, answers a
+    /// `PROPFIND` authenticated by HTTP Basic naming a calendar home set. A
+    /// URL outside the rule is [`CredentialError::CalendarHostNotAllowed`]
+    /// and nothing is dialled; a refusal is
+    /// [`CredentialError::CalendarUnreachable`]; either way nothing is
+    /// stored. The user name and password are written only to OpenBao.
+    async fn create_caldav_calendar(
+        &self,
+        cmd: CreateCalDavCalendarCommand,
+    ) -> anyhow::Result<UserCredentialBinding>;
+
+    /// The binding's OAuth access token (ADR-125 D3): the stored one when
+    /// its `expires_at` is more than 60 seconds away, otherwise a fresh one
+    /// from the provider's token endpoint, written back to the same OpenBao
+    /// path. A refresh answered `invalid_grant` (or impossible for want of a
+    /// refresh token) sets the binding `Expired` and publishes
+    /// [`CredentialEvent::CredentialExpired`].
+    async fn access_token_for(
+        &self,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<SensitiveString>;
+
+    /// Begin an OAuth2 PKCE authorisation flow for `provider`.
+    ///
+    /// Creates a pending binding row, stores the PKCE verifier, and returns the
+    /// constructed authorization URL + opaque state token.
+    async fn initiate_oauth_connection(
+        &self,
+        owner_user_id: &str,
+        tenant_id: &TenantId,
+        provider: CredentialProvider,
+        redirect_uri: String,
+    ) -> anyhow::Result<OAuthInitiation>;
+
+    /// Complete an OAuth2 PKCE flow using the `code` and `state` returned by the
+    /// provider's callback.
+    ///
+    /// Looks up the pending state, simulates token exchange, stores the token in
+    /// OpenBao, and transitions the binding to `Active`.
+    async fn complete_oauth_connection(
+        &self,
+        state: &str,
+        code: &str,
+    ) -> anyhow::Result<CredentialBindingId>;
+
+    /// Rotate the underlying secret value in OpenBao for an existing binding.
+    ///
+    /// The [`CredentialBindingId`] is stable; only the stored secret value changes.
+    async fn rotate_credential(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+        new_value: SensitiveString,
+    ) -> anyhow::Result<()>;
+
+    /// Grant `target` access to use the credential.
+    ///
+    /// Returns the new [`CredentialGrantId`].
+    async fn add_grant(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+        target: GrantTarget,
+        granted_by: String,
+    ) -> anyhow::Result<CredentialGrantId>;
+
+    /// Revoke a single grant by id.
+    async fn revoke_grant(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+        grant_id: &CredentialGrantId,
+    ) -> anyhow::Result<()>;
+
+    /// Revoke the entire binding: clears all grants, deletes the secret from
+    /// OpenBao, and marks the binding `Revoked`.
+    async fn revoke_binding(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<()>;
+
+    /// The OAuth providers this node's registry serves, by name and display
+    /// name, never a client id or secret (AEGIS ADR-125, Update of
+    /// 2026-10-04, clause 2).
+    fn oauth_providers(&self) -> Vec<OAuthProviderListing>;
+
+    /// List all bindings owned by `owner_user_id` within `tenant_id`.
+    async fn list_bindings(
+        &self,
+        tenant_id: &TenantId,
+        owner_user_id: &str,
+    ) -> anyhow::Result<Vec<UserCredentialBinding>>;
+
+    /// Load a single binding by id, or `None` if it does not exist or
+    /// `actor` may not read it (see [`CredentialActor`]).
+    async fn get_binding(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<Option<UserCredentialBinding>>;
+
+    /// The value of `binding_id` for its owner, the person `owner_user_id`
+    /// in `tenant_id`, under AEGIS ADR-150 V3's conditions: answered only
+    /// for the caller's own personal, active `secret` binding with no
+    /// reach, read through the secrets manager with an access context
+    /// naming the caller. Anyone else's binding, a team binding and an id
+    /// that does not exist are [`OwnerKeyValue::NotFound`]. An error means
+    /// the binding store or the secret store could not be read.
+    ///
+    /// The default answers none: an implementation that does not keep
+    /// values answers every id as one that does not exist.
+    async fn owner_key_value(
+        &self,
+        owner_user_id: &str,
+        tenant_id: &TenantId,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<OwnerKeyValue> {
+        let _ = (owner_user_id, tenant_id, binding_id);
+        Ok(OwnerKeyValue::NotFound)
+    }
+
+    /// Ground the binding's token at the remote server its provider names
+    /// again and rewrite its `reach` (AEGIS ADR-132 (7a) S2, "and on
+    /// demand"). `actor` must be able to manage the binding; anyone else is
+    /// answered as for a binding that does not exist. A binding whose
+    /// provider is not a remote server is
+    /// [`CredentialError::NotARemoteServerBinding`]; a grounding that gives
+    /// no reach leaves the stored one unchanged.
+    async fn introspect_binding(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<UserCredentialBinding>;
+}
+
+// ============================================================================
+// A tool call's credential (AEGIS ADR-132's Update (3), H1)
+// ============================================================================
+
+/// Who a tool call acts for, as its credential's grant is checked: the
+/// acting user in their tenant, the calling agent, and the workflow the
+/// call runs in, if any (AEGIS ADR-132 H4's acting identity).
+#[derive(Debug, Clone, Copy)]
+pub struct ToolCallActor<'a> {
+    pub tenant_id: &'a TenantId,
+    /// The person the run acts for: the Keycloak subject that owns bindings.
+    pub user_id: &'a str,
+    pub agent_id: AgentId,
+    pub workflow_id: Option<uuid::Uuid>,
+    /// What the execution's dispatch chose for this server (Zaru ADR-0055
+    /// D15): a binding, none, or nothing, which reaches no binding (Zaru
+    /// ADR-0071 D1 (b)).
+    pub context: crate::domain::execution::ContextChoice,
+}
+
+/// For whom a binding's value is read inside the orchestrator (AEGIS ADR-150
+/// V5, V7).
+#[derive(Debug, Clone, Copy)]
+enum ValueReader<'a> {
+    /// A tool call inside a run: the read names the run's person, the
+    /// execution and the calling agent, and writes one `vault.tool_value_used`
+    /// row.
+    Run {
+        execution_id: uuid::Uuid,
+        user_id: &'a str,
+        agent_id: AgentId,
+    },
+    /// A read V5 does not cover (a call that belongs to no run, a mail or
+    /// calendar tool's account): under the platform's own context, with no
+    /// row.
+    Platform,
+}
+
+impl ValueReader<'_> {
+    /// The access context the secret store's read is made under.
+    fn access_context(&self) -> AccessContext {
+        match self {
+            ValueReader::Run {
+                execution_id,
+                user_id,
+                agent_id,
+            } => AccessContext::for_execution(
+                *user_id,
+                crate::domain::execution::ExecutionId(*execution_id),
+                *agent_id,
+            ),
+            ValueReader::Platform => AccessContext::system(CREDENTIAL_SERVICE),
+        }
+    }
+}
+
+/// The name the credential service's own secret-store reads are made under.
+const CREDENTIAL_SERVICE: &str = "aegis-credential-service";
+
+/// The credential a remote tool server's call carries (AEGIS ADR-132 H1):
+/// resolved by the orchestrator, which owns the bindings and the vault, and
+/// checked against the binding's grants where the secret is read.
+#[async_trait]
+pub trait ToolCredentialSource: Send + Sync {
+    /// The acting user's credential for the tool server `server`, as the
+    /// execution's choice for the server names it (Zaru ADR-0055 D15, Zaru
+    /// ADR-0071 D1 (a), (b)): a chosen binding is the credential when it is
+    /// the acting user's own active binding for the server in the tenant,
+    /// and `Ok(None)` otherwise; a choice of none, and a choice of nothing,
+    /// answer `Ok(None)` whatever is granted, since a grant names no binding
+    /// for a run (the grant path of AEGIS ADR-132 S6 is closed). `Ok(None)`
+    /// also when the chosen binding's OAuth token can no longer be
+    /// refreshed: the call is then refused, and no other credential path is
+    /// tried. An `OAuth2` binding answers its access token, refreshed when
+    /// it is within 60 seconds of `expires_at` (`access_token_for`); any
+    /// other answers its `token` or `value` field.
+    async fn tool_server_credential(
+        &self,
+        actor: &ToolCallActor<'_>,
+        server: &str,
+    ) -> anyhow::Result<Option<SensitiveString>>;
+
+    /// The credential for `server` of a call made inside the run
+    /// `execution_id`, chosen exactly as [`Self::tool_server_credential`]
+    /// chooses it, the binding's value read for the run's person and the
+    /// execution, and that use recorded as one `vault.tool_value_used` row
+    /// naming the execution (AEGIS ADR-150 V5, V7). The default answers as
+    /// [`Self::tool_server_credential`] does, for a source that keeps no
+    /// vault and so records no use.
+    async fn run_tool_server_credential(
+        &self,
+        actor: &ToolCallActor<'_>,
+        server: &str,
+        execution_id: uuid::Uuid,
+    ) -> anyhow::Result<Option<SensitiveString>> {
+        let _ = execution_id;
+        self.tool_server_credential(actor, server).await
+    }
+
+    /// The acting person's own Active bindings of the provider `server` in
+    /// the tenant, each with its context name (AEGIS ADR-132 Update (13)
+    /// S11c) and what it reaches: what a run's listing, a call's
+    /// `_context` and the start's check read a chosen binding by. The
+    /// default answers none, so no chosen binding resolves through a source
+    /// that does not override it.
+    async fn context_bindings(
+        &self,
+        _tenant_id: &TenantId,
+        _user_id: &str,
+        _server: &str,
+    ) -> anyhow::Result<Vec<ContextBinding>> {
+        Ok(Vec::new())
+    }
+
+    /// The person's own credential for `server` on a call that belongs to no
+    /// execution and chose nothing (a remote client acting as the person,
+    /// Zaru ADR-0069 D4): the secret of their newest Active binding whose
+    /// provider is the server, in the tenant, no grant needed, since no grant
+    /// can name the session's own agent. `Ok(None)` when they hold none, or
+    /// when its OAuth token can no longer be refreshed. The default answers
+    /// none.
+    /// The headers and dial URL for a person's, team's, or tenant's own MCP
+    /// server, or `Ok(None)` when the caller may not use one. The secret
+    /// JSON is not in the headers. The default answers none.
+    async fn own_mcp_handover(
+        &self,
+        _tenant_id: &TenantId,
+        _user_id: &str,
+        _server: &str,
+        _chosen: Option<CredentialBindingId>,
+    ) -> anyhow::Result<Option<crate::domain::own_mcp::OwnMcpHandover>> {
+        Ok(None)
+    }
+
+    async fn own_server_credential(
+        &self,
+        _tenant_id: &TenantId,
+        _user_id: &str,
+        _server: &str,
+    ) -> anyhow::Result<Option<SensitiveString>> {
+        Ok(None)
+    }
+
+    /// Keep the execution token minted for the workflow execution
+    /// `execution_id` of `user_id` in the secret store, keyed by the
+    /// execution id (AEGIS ADR-147 Update `execution-token-2026-10-17`
+    /// X3), never in the execution record, an event or a log. The default
+    /// keeps none and refuses, so a run on a source that cannot keep it is
+    /// refused at its start.
+    async fn store_execution_token(
+        &self,
+        _tenant_id: &TenantId,
+        _user_id: &str,
+        _execution_id: uuid::Uuid,
+        _token: &ExecutionToken,
+    ) -> anyhow::Result<()> {
+        Err(anyhow!(
+            "this node's credential source keeps no execution token"
+        ))
+    }
+
+    /// The execution token kept for `execution_id` of `user_id` (X3), or
+    /// `Ok(None)` when it holds none. The default holds none.
+    async fn execution_token(
+        &self,
+        _tenant_id: &TenantId,
+        _user_id: &str,
+        _execution_id: uuid::Uuid,
+    ) -> anyhow::Result<Option<ExecutionToken>> {
+        Ok(None)
+    }
+
+    /// Delete the execution token kept for `execution_id` of `user_id`
+    /// (X4); a token already gone is no failure. The default holds none.
+    async fn delete_execution_token(
+        &self,
+        _tenant_id: &TenantId,
+        _user_id: &str,
+        _execution_id: uuid::Uuid,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// The binding key a tool's connection family is chosen and connected under
+/// (Zaru ADR-0069 D1): `imap` for a `mail.*` tool (a mailbox of either form),
+/// `caldav` for a `calendar.*` tool (a calendar account), and the server's
+/// name for a tool of a registered remote server (`<server>.<tool>`). `None`
+/// for a tool of no connection family (`web.*`, `aegis.*`, the built-ins).
+pub fn connection_key<'a>(tool_name: &'a str, remote_servers: &[String]) -> Option<&'a str> {
+    let (family, tool) = tool_name.split_once('.')?;
+    if tool.is_empty() {
+        return None;
+    }
+    match family {
+        "mail" => Some(CredentialProvider::IMAP),
+        "calendar" => Some(CALENDAR_CHOICE_KEY),
+        server if remote_servers.iter().any(|name| name == server) => Some(family),
+        _ => None,
+    }
+}
+
+/// The sentence a call for a family its person has not connected is refused
+/// with (Zaru ADR-0069 D3), naming the family as a person reads it and the
+/// page where it is connected.
+pub fn not_connected_sentence(key: &str) -> String {
+    let what = match key {
+        CredentialProvider::IMAP => "a mailbox",
+        CALENDAR_CHOICE_KEY => "a calendar",
+        "github" => "GitHub",
+        "nuclear-notes" | "carbon-forge" => "Carbon Forge",
+        server => server,
+    };
+    format!(
+        "You have not connected {what} to Zaru. Connect it on the Connections page in Zaru Web (ask.myzaru.com/vault/connections), then try again."
+    )
+}
+
+/// A family as a person reads it after "your" (Zaru ADR-0071 D1 (e)):
+/// `imap` is a mailbox, `caldav` a calendar, a remote server its product's
+/// name, and a person's own server its own name.
+fn your_family(key: &str) -> &str {
+    match key {
+        CredentialProvider::IMAP => "mailbox",
+        CALENDAR_CHOICE_KEY => "calendar",
+        "github" => "GitHub",
+        "nuclear-notes" | "carbon-forge" => "Carbon Forge",
+        server => server,
+    }
+}
+
+/// The sentence a run's or a schedule's call is refused with when nothing
+/// the run carries names a binding of the family `key` (Zaru ADR-0071 D1
+/// (a), (b), (e)): a run reaches a connection only when its profile, or the
+/// bindings chosen one by one, name it.
+pub fn no_profile_names_sentence(key: &str) -> String {
+    format!(
+        "This run has no profile that names your {}. Choose a profile that names it, then start the run again.",
+        your_family(key)
+    )
+}
+
+/// The sentence the person's own chat turn is refused with when it chose
+/// nothing of the family `key`, which the person has connected (Zaru
+/// ADR-0071 D2, in ADR-0070 D2's words for a family connected but not
+/// chosen).
+pub fn not_chosen_sentence(key: &str) -> String {
+    format!(
+        "Your {} is connected but not chosen for this conversation.",
+        your_family(key)
+    )
+}
+
+/// The sentence a call on an API key is refused with when neither the
+/// key's profile nor the request names a binding of the call's family
+/// (Zaru ADR-0071 D1 (e), D3).
+pub const KEY_REACHES_NONE: &str = "This key reaches none of your connections. Choose a profile for it on the API keys page in Zaru Web, or name one in the request.";
+
+/// What a refusal for a family its person has not connected needs (Zaru
+/// ADR-0070 D1 (a) to (c)), from the same binding key as
+/// [`not_connected_sentence`]: `imap` is a mailbox, `caldav` a calendar, a
+/// server's key its own name; every family is connected on the Connections
+/// page.
+pub fn connection_needs(key: &str) -> crate::domain::seal_session::RefusalNeeds {
+    let family = match key {
+        CredentialProvider::IMAP => "mailbox",
+        CALENDAR_CHOICE_KEY => "calendar",
+        server => server,
+    };
+    crate::domain::seal_session::RefusalNeeds::connection(family)
+}
+
+/// A mail tool's mailbox (AEGIS ADR-125 D4 and its Update of 2026-10-07
+/// clauses 7, 8 and 10): a mailbox binding of the acting person, its
+/// settings and how its sessions authenticate (an `imap` binding's
+/// password, or an OAuth binding's access token for XOAUTH2).
+pub struct ToolMailbox {
+    pub binding_id: CredentialBindingId,
+    pub settings: crate::domain::credential::MailboxSettings,
+    pub auth: MailAuth,
+}
+
+/// Whether `binding` is a mailbox (AEGIS ADR-125's Update of 2026-10-07
+/// clause 10, 8b): it carries mailbox settings, and it is either an `imap`
+/// `mailbox` binding (D1) or an OAuth binding whose callback found Google's
+/// mail scope granted and gave it Google's settings (8a).
+pub fn is_mailbox_binding(binding: &UserCredentialBinding) -> bool {
+    binding.metadata.mailbox.is_some()
+        && match binding.credential_type {
+            CredentialType::Mailbox => binding.provider == CredentialProvider::imap(),
+            CredentialType::OAuth2 => true,
+            _ => false,
+        }
+}
+
+/// Whether `binding` is a calendar account (AEGIS ADR-138 K4, K10): it
+/// carries calendar settings, and it is either an OAuth binding whose
+/// callback found the calendar scope granted (K4) or a `calendar` binding
+/// of provider `caldav` connected by password (K10).
+pub fn is_calendar_binding(binding: &UserCredentialBinding) -> bool {
+    binding.metadata.calendar.is_some()
+        && match binding.credential_type {
+            CredentialType::OAuth2 => true,
+            CredentialType::Calendar => binding.provider == CredentialProvider::caldav(),
+            _ => false,
+        }
+}
+
+/// The key a run's or a conversation's chosen calendar accounts are read
+/// under (AEGIS ADR-138 K5a), whatever the binding's provider.
+pub const CALENDAR_CHOICE_KEY: &str = "caldav";
+
+/// A calendar tool's account (AEGIS ADR-138 K5a, K6): a calendar binding of
+/// the acting person ([`is_calendar_binding`]), its CalDAV settings, how its
+/// requests authenticate (the OAuth access token as a bearer, or the user
+/// name and password of a binding connected by password by HTTP Basic,
+/// K10).
+pub struct ToolCalendar {
+    pub binding_id: CredentialBindingId,
+    pub settings: crate::domain::credential::CalendarSettings,
+    pub auth: CalDavAuth,
+}
+
+/// Answers the calendar account a calendar tool's `account` argument names
+/// (AEGIS ADR-138 K5a), as [`ToolMailboxSource`] answers a mailbox.
+#[async_trait]
+pub trait ToolCalendarSource: Send + Sync {
+    /// `binding_id` when it is the acting person's own Active calendar
+    /// account in the tenant, with the access token `access_token_for`
+    /// answers (refreshed within 60 seconds of expiry); `Ok(None)` for
+    /// anything else, another person's binding and a binding whose token can
+    /// no longer be refreshed included. Whether the call may use it (the
+    /// run's choice) is the calendar tools' decision.
+    async fn tool_calendar(
+        &self,
+        actor: &ToolCallActor<'_>,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<Option<ToolCalendar>>;
+
+    /// The acting person's own Active calendar accounts in the tenant,
+    /// oldest first, each with its context name (ADR-132 Update (13) S11c),
+    /// so `account` may name a chosen one by name. The default answers none.
+    async fn calendar_contexts(
+        &self,
+        _tenant_id: &TenantId,
+        _user_id: &str,
+    ) -> anyhow::Result<Vec<ContextBinding>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Answers the mailbox a mail tool's `mailbox` argument names (AEGIS
+/// ADR-125 D4, its Update of 2026-10-07 clause 7).
+#[async_trait]
+pub trait ToolMailboxSource: Send + Sync {
+    /// `binding_id` when it is the acting person's own Active mailbox in the
+    /// tenant ([`is_mailbox_binding`]: an `imap` binding with its password,
+    /// or an OAuth binding with mailbox settings and the access token
+    /// `access_token_for` answers, refreshed within 60 seconds of expiry);
+    /// `Ok(None)` for anything else, another person's binding and an OAuth
+    /// binding whose token can no longer be refreshed included. Whether the
+    /// call may use it (the run's choice) is the mail tools' decision.
+    async fn tool_mailbox(
+        &self,
+        actor: &ToolCallActor<'_>,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<Option<ToolMailbox>>;
+
+    /// The acting person's own Active mailboxes in the tenant (`imap`
+    /// bindings and OAuth mailboxes together, ADR-125's Update of
+    /// 2026-10-07 clause 10, 8b), each with its context name (AEGIS ADR-125's Update of 2026-10-07 (2)
+    /// clause 2, ADR-132 Update (13) S11c), so a mail tool's `mailbox` may
+    /// name a chosen mailbox by name. The default answers none.
+    async fn mailbox_contexts(
+        &self,
+        _tenant_id: &TenantId,
+        _user_id: &str,
+    ) -> anyhow::Result<Vec<ContextBinding>> {
+        Ok(Vec::new())
+    }
+}
+
+/// One of the acting person's bindings as a context: its id, its name (AEGIS
+/// ADR-132 Update (13) S11c) and what its token reaches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextBinding {
+    pub id: CredentialBindingId,
+    pub name: String,
+    pub reach: Option<crate::domain::credential::BindingReach>,
+}
+
+impl ContextBinding {
+    /// What the binding reaches, as a `_context` description says it
+    /// (S11j): the instance's slug, "every instance", the account's login
+    /// (AEGIS ADR-136 G14b), or "unknown".
+    pub fn reach_text(&self) -> String {
+        match &self.reach {
+            Some(reach) => match reach.kind {
+                crate::domain::credential::ReachKind::Apex => "every instance".to_string(),
+                crate::domain::credential::ReachKind::Instance => reach
+                    .instance_slug
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string()),
+                crate::domain::credential::ReachKind::Account => {
+                    reach.login.clone().unwrap_or_else(|| "unknown".to_string())
+                }
+                crate::domain::credential::ReachKind::Server => {
+                    reach.host.clone().unwrap_or_else(|| "unknown".to_string())
+                }
+            },
+            None => "unknown".to_string(),
+        }
+    }
+}
+
+/// The first eight hex digits of a binding's id, by which a binding with no
+/// label, two with one label, and a binding that resolves no name are told
+/// apart (AEGIS ADR-132 Update (13) S11c, S11f).
+pub fn binding_digits(id: &CredentialBindingId) -> String {
+    id.0.simple().to_string()[..8].to_string()
+}
+
+/// The context names of a person's active bindings of one server, in the
+/// order given (AEGIS ADR-132 Update (13) S11c): each label with
+/// surrounding space removed; a label equal to another's ignoring case is
+/// followed by `" (<first eight hex digits>)"`; an empty label is the eight
+/// digits alone.
+pub fn context_names(bindings: &[(CredentialBindingId, &str)]) -> Vec<String> {
+    let folded: Vec<String> = bindings
+        .iter()
+        .map(|(_, label)| label.trim().to_lowercase())
+        .collect();
+    bindings
+        .iter()
+        .enumerate()
+        .map(|(i, (id, label))| {
+            let label = label.trim();
+            if label.is_empty() {
+                return binding_digits(id);
+            }
+            let shared = folded
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != i && *other == folded[i]);
+            if shared {
+                format!("{label} ({})", binding_digits(id))
+            } else {
+                label.to_string()
+            }
+        })
+        .collect()
+}
+
+#[async_trait]
+impl ToolCredentialSource for StandardCredentialManagementService {
+    async fn tool_server_credential(
+        &self,
+        actor: &ToolCallActor<'_>,
+        server: &str,
+    ) -> anyhow::Result<Option<SensitiveString>> {
+        match self.chosen_server_binding(actor, server).await? {
+            Some(binding) => self.binding_secret(binding, ValueReader::Platform).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn run_tool_server_credential(
+        &self,
+        actor: &ToolCallActor<'_>,
+        server: &str,
+        execution_id: uuid::Uuid,
+    ) -> anyhow::Result<Option<SensitiveString>> {
+        match self.chosen_server_binding(actor, server).await? {
+            Some(binding) => {
+                self.binding_secret(
+                    binding,
+                    ValueReader::Run {
+                        execution_id,
+                        user_id: actor.user_id,
+                        agent_id: actor.agent_id,
+                    },
+                )
+                .await
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn context_bindings(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+        server: &str,
+    ) -> anyhow::Result<Vec<ContextBinding>> {
+        // The key `imap` chooses mailboxes of either form (ADR-125's Update
+        // of 2026-10-07 clause 10, 8b): the start check and the run's
+        // mailbox names read the same pool as the mail tools.
+        if server == CredentialProvider::IMAP {
+            return self.active_mailbox_bindings(tenant_id, user_id).await;
+        }
+        // The key `caldav` chooses calendar accounts whatever their provider
+        // (AEGIS ADR-138 K5a): the start check and the run's account names
+        // read the same pool as the calendar tools.
+        if server == CALENDAR_CHOICE_KEY {
+            return self.active_calendar_bindings(tenant_id, user_id).await;
+        }
+        self.active_context_bindings(tenant_id, user_id, &CredentialProvider::new(server))
+            .await
+    }
+
+    async fn own_mcp_handover(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+        server: &str,
+        chosen: Option<CredentialBindingId>,
+    ) -> anyhow::Result<Option<crate::domain::own_mcp::OwnMcpHandover>> {
+        use crate::domain::own_mcp::{substitute, OwnMcpHandover};
+        let mut bindings = self.repo.find_by_owner(tenant_id, user_id).await?;
+        for extra in self.repo.find_by_tenant(tenant_id).await? {
+            if !bindings.iter().any(|have| have.id == extra.id) {
+                bindings.push(extra);
+            }
+        }
+        let registered = self
+            .remote_grounding
+            .get()
+            .map(|handle| {
+                handle
+                    .servers
+                    .iter()
+                    .map(|server| server.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut usable = Vec::new();
+        for binding in bindings {
+            if binding.provider.as_str() != server
+                || binding.credential_type != CredentialType::Secret
+                || binding.metadata.service_url.is_none()
+                || registered.iter().any(|name| name == server)
+            {
+                continue;
+            }
+            if self.may_use_on_call(user_id, &binding).await? {
+                usable.push(binding);
+            }
+        }
+        usable.sort_by_key(|binding| std::cmp::Reverse((binding.created_at, binding.id.0)));
+        let binding = match chosen {
+            Some(id) => usable.into_iter().find(|binding| binding.id == id),
+            None => usable.into_iter().next(),
+        };
+        let Some(binding) = binding else {
+            return Ok(None);
+        };
+        let url = binding.metadata.service_url.clone().unwrap_or_default();
+        let template = binding.metadata.credential_template.clone();
+        let binding_id = binding.id;
+        let Some(value) = self.binding_secret(binding, ValueReader::Platform).await? else {
+            return Ok(None);
+        };
+        let (headers, query) = if let Some(template) = template.as_ref() {
+            let parsed: serde_json::Value = serde_json::from_str(value.expose())
+                .map_err(|e| anyhow!("own MCP secret is not JSON: {e}"))?;
+            let object = parsed
+                .as_object()
+                .ok_or_else(|| anyhow!("own MCP secret is not a JSON object"))?;
+            let mut strings = std::collections::BTreeMap::new();
+            for (key, item) in object {
+                let Some(text) = item.as_str() else {
+                    continue;
+                };
+                strings.insert(key.clone(), text.to_string());
+            }
+            substitute(template, &strings)
+                .map_err(|refusal| anyhow!(refusal.sentence().to_string()))?
+        } else {
+            (
+                vec![(
+                    "Authorization".to_string(),
+                    format!("Bearer {}", value.expose()),
+                )],
+                Vec::new(),
+            )
+        };
+        let server_url = if query.is_empty() {
+            url
+        } else {
+            let mut parsed = url::Url::parse(&url).unwrap_or_else(|_| {
+                url::Url::parse("https://invalid.invalid").expect("static url")
+            });
+            {
+                let mut pairs = parsed.query_pairs_mut();
+                for (name, item) in &query {
+                    pairs.append_pair(name, item);
+                }
+            }
+            parsed.to_string()
+        };
+        Ok(Some(OwnMcpHandover {
+            binding_id,
+            server_url,
+            headers,
+        }))
+    }
+
+    async fn own_server_credential(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+        server: &str,
+    ) -> anyhow::Result<Option<SensitiveString>> {
+        let provider = CredentialProvider::new(server);
+        let mut own: Vec<UserCredentialBinding> = self
+            .repo
+            .find_by_owner(tenant_id, user_id)
+            .await?
+            .into_iter()
+            .filter(|binding| {
+                self.same_server(&binding.provider, &provider)
+                    && binding.owner_user_id == user_id
+                    && &binding.tenant_id == tenant_id
+                    && binding.status == CredentialStatus::Active
+            })
+            .collect();
+        own.sort_by_key(|binding| std::cmp::Reverse((binding.created_at, binding.id.0)));
+        match own.into_iter().next() {
+            Some(binding) => self.binding_secret(binding, ValueReader::Platform).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn store_execution_token(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+        execution_id: uuid::Uuid,
+        token: &ExecutionToken,
+    ) -> anyhow::Result<()> {
+        let path = execution_token_path(tenant_id, user_id, execution_id);
+        let mut fields = HashMap::new();
+        fields.insert(
+            EXECUTION_TOKEN_SECRET_FIELD.to_string(),
+            token.secret.clone(),
+        );
+        fields.insert(
+            EXECUTION_TOKEN_ID_FIELD.to_string(),
+            SensitiveString::new(token.token_id.clone()),
+        );
+        fields.insert(
+            EXECUTION_TOKEN_USER_FIELD.to_string(),
+            SensitiveString::new(token.user_id.clone()),
+        );
+        self.secrets
+            .write_secret(
+                &path.effective_mount(),
+                &path.path,
+                fields,
+                &AccessContext::system("aegis-credential-service"),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn execution_token(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+        execution_id: uuid::Uuid,
+    ) -> anyhow::Result<Option<ExecutionToken>> {
+        let path = execution_token_path(tenant_id, user_id, execution_id);
+        let mut fields = match self
+            .secrets
+            .read_secret(
+                &path.effective_mount(),
+                &path.path,
+                &AccessContext::system("aegis-credential-service"),
+            )
+            .await
+        {
+            Ok(fields) => fields,
+            Err(crate::domain::secrets::SecretsError::SecretNotFound { .. }) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let (Some(secret), Some(token_id), Some(user)) = (
+            fields.remove(EXECUTION_TOKEN_SECRET_FIELD),
+            fields.remove(EXECUTION_TOKEN_ID_FIELD),
+            fields.remove(EXECUTION_TOKEN_USER_FIELD),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(ExecutionToken {
+            token_id: token_id.expose_owned(),
+            secret,
+            user_id: user.expose_owned(),
+        }))
+    }
+
+    async fn delete_execution_token(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+        execution_id: uuid::Uuid,
+    ) -> anyhow::Result<()> {
+        let path = execution_token_path(tenant_id, user_id, execution_id);
+        match self
+            .secrets
+            .delete_secret(
+                &path.effective_mount(),
+                &path.path,
+                &AccessContext::system("aegis-credential-service"),
+            )
+            .await
+        {
+            Ok(()) | Err(crate::domain::secrets::SecretsError::SecretNotFound { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+#[async_trait]
+impl ToolMailboxSource for StandardCredentialManagementService {
+    async fn tool_mailbox(
+        &self,
+        actor: &ToolCallActor<'_>,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<Option<ToolMailbox>> {
+        let Some(binding) = self.repo.find_by_id(binding_id).await? else {
+            return Ok(None);
+        };
+        let settings = match &binding.metadata.mailbox {
+            Some(settings)
+                if binding.owner_user_id == actor.user_id
+                    && &binding.tenant_id == actor.tenant_id
+                    && is_mailbox_binding(&binding)
+                    && binding.status == CredentialStatus::Active =>
+            {
+                settings.clone()
+            }
+            _ => return Ok(None),
+        };
+        if binding.credential_type == CredentialType::OAuth2 {
+            // XOAUTH2 with the access token (clause 10, 8b): read from
+            // `access_token`, refreshed inside the margin; never `value`. A
+            // token that can no longer be refreshed has set the binding
+            // Expired, and the mailbox is not an active one.
+            let binding_id = binding.id;
+            return Ok(self
+                .binding_secret(binding, ValueReader::Platform)
+                .await?
+                .map(|token| ToolMailbox {
+                    binding_id,
+                    settings,
+                    auth: MailAuth::XOAuth2(token),
+                }));
+        }
+        let stored = self
+            .secrets
+            .read_secret(
+                &binding.secret_path.effective_mount(),
+                &binding.secret_path.path,
+                &AccessContext::system("aegis-credential-service"),
+            )
+            .await?;
+        let password = stored
+            .get("password")
+            .cloned()
+            .ok_or_else(|| anyhow!("mailbox binding {} holds no password field", binding.id))?;
+        Ok(Some(ToolMailbox {
+            binding_id: binding.id,
+            settings,
+            auth: MailAuth::Password(password),
+        }))
+    }
+
+    async fn mailbox_contexts(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+    ) -> anyhow::Result<Vec<ContextBinding>> {
+        self.active_mailbox_bindings(tenant_id, user_id).await
+    }
+}
+
+#[async_trait]
+impl ToolCalendarSource for StandardCredentialManagementService {
+    async fn tool_calendar(
+        &self,
+        actor: &ToolCallActor<'_>,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<Option<ToolCalendar>> {
+        let Some(binding) = self.repo.find_by_id(binding_id).await? else {
+            return Ok(None);
+        };
+        let settings = match &binding.metadata.calendar {
+            Some(settings)
+                if binding.owner_user_id == actor.user_id
+                    && &binding.tenant_id == actor.tenant_id
+                    && is_calendar_binding(&binding)
+                    && binding.status == CredentialStatus::Active =>
+            {
+                settings.clone()
+            }
+            _ => return Ok(None),
+        };
+        let binding_id = binding.id;
+        if binding.credential_type == CredentialType::Calendar {
+            // Connected by password (K10): HTTP Basic with the user name and
+            // password stored in OpenBao.
+            let stored = self
+                .secrets
+                .read_secret(
+                    &binding.secret_path.effective_mount(),
+                    &binding.secret_path.path,
+                    &AccessContext::system("aegis-credential-service"),
+                )
+                .await?;
+            let field = |name: &str| {
+                stored
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("calendar binding {binding_id} holds no {name} field"))
+            };
+            let username = field("username")?.expose().to_string();
+            let password = field("password")?;
+            return Ok(Some(ToolCalendar {
+                binding_id,
+                settings,
+                auth: CalDavAuth::Basic { username, password },
+            }));
+        }
+        // The access token, read from `access_token` and refreshed inside the
+        // margin; a token that can no longer be refreshed has set the binding
+        // Expired, and the account is not an active one.
+        Ok(self
+            .binding_secret(binding, ValueReader::Platform)
+            .await?
+            .map(|token| ToolCalendar {
+                binding_id,
+                settings,
+                auth: CalDavAuth::Bearer(token),
+            }))
+    }
+
+    async fn calendar_contexts(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+    ) -> anyhow::Result<Vec<ContextBinding>> {
+        self.active_calendar_bindings(tenant_id, user_id).await
+    }
+}
+
+impl StandardCredentialManagementService {
+    /// The person's own Active calendar accounts in the tenant
+    /// ([`is_calendar_binding`]), oldest first, named as contexts in one
+    /// pool (AEGIS ADR-138 K5a; ADR-132 Update (13) S11c).
+    async fn active_calendar_bindings(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+    ) -> anyhow::Result<Vec<ContextBinding>> {
+        let mut active: Vec<UserCredentialBinding> = self
+            .repo
+            .find_by_owner(tenant_id, user_id)
+            .await?
+            .into_iter()
+            .filter(|binding| {
+                is_calendar_binding(binding)
+                    && binding.owner_user_id == user_id
+                    && &binding.tenant_id == tenant_id
+                    && binding.status == CredentialStatus::Active
+            })
+            .collect();
+        Ok(Self::named_contexts(&mut active))
+    }
+
+    /// The person's own Active mailboxes in the tenant, of either form (the
+    /// `imap` bindings and the OAuth bindings with mailbox settings), oldest
+    /// first, named as contexts in one pool
+    /// (AEGIS ADR-125's Update of 2026-10-07 clause 10, 8b; ADR-132 Update
+    /// (13) S11c).
+    async fn active_mailbox_bindings(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+    ) -> anyhow::Result<Vec<ContextBinding>> {
+        let mut active: Vec<UserCredentialBinding> = self
+            .repo
+            .find_by_owner(tenant_id, user_id)
+            .await?
+            .into_iter()
+            .filter(|binding| {
+                // Every `imap` binding, as the key chose before; and every
+                // OAuth binding the callback gave mailbox settings.
+                (binding.provider == CredentialProvider::imap()
+                    || (binding.credential_type == CredentialType::OAuth2
+                        && binding.metadata.mailbox.is_some()))
+                    && binding.owner_user_id == user_id
+                    && &binding.tenant_id == tenant_id
+                    && binding.status == CredentialStatus::Active
+            })
+            .collect();
+        Ok(Self::named_contexts(&mut active))
+    }
+
+    /// `bindings` oldest first, each with its S11c name.
+    fn named_contexts(bindings: &mut [UserCredentialBinding]) -> Vec<ContextBinding> {
+        bindings.sort_by_key(|binding| (binding.created_at, binding.id.0));
+        let labelled: Vec<(CredentialBindingId, &str)> = bindings
+            .iter()
+            .map(|binding| (binding.id, binding.metadata.label.as_str()))
+            .collect();
+        let names = context_names(&labelled);
+        bindings
+            .iter()
+            .zip(names)
+            .map(|(binding, name)| ContextBinding {
+                id: binding.id,
+                name,
+                reach: binding.metadata.reach.clone(),
+            })
+            .collect()
+    }
+
+    /// The person's own Active bindings of `provider` in the tenant, oldest
+    /// first, named as contexts (AEGIS ADR-132 Update (13) S11c).
+    async fn active_context_bindings(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+        provider: &CredentialProvider,
+    ) -> anyhow::Result<Vec<ContextBinding>> {
+        let mut active: Vec<UserCredentialBinding> = self
+            .repo
+            .find_by_owner(tenant_id, user_id)
+            .await?
+            .into_iter()
+            .filter(|binding| {
+                self.same_server(&binding.provider, provider)
+                    && binding.owner_user_id == user_id
+                    && &binding.tenant_id == tenant_id
+                    && binding.status == CredentialStatus::Active
+            })
+            .collect();
+        Ok(Self::named_contexts(&mut active))
+    }
+
+    /// The binding's OAuth access token, as
+    /// [`CredentialManagementService::access_token_for`] answers it, its
+    /// secret read and written back under `ctx`.
+    async fn access_token_read(
+        &self,
+        binding_id: &CredentialBindingId,
+        ctx: &AccessContext,
+    ) -> anyhow::Result<SensitiveString> {
+        let binding = self
+            .repo
+            .find_by_id(binding_id)
+            .await?
+            .ok_or_else(|| anyhow!("Credential binding not found: {}", binding_id))?;
+        if binding.status != CredentialStatus::Active {
+            return Err(CredentialError::BindingNotActive {
+                binding_id: binding_id.to_string(),
+                status: format!("{:?}", binding.status).to_lowercase(),
+            }
+            .into());
+        }
+
+        let mount = binding.secret_path.effective_mount();
+        let mut stored = self
+            .secrets
+            .read_secret(&mount, &binding.secret_path.path, ctx)
+            .await?;
+        let access_token =
+            stored
+                .get("access_token")
+                .cloned()
+                .ok_or_else(|| CredentialError::NoAccessToken {
+                    binding_id: binding_id.to_string(),
+                })?;
+
+        // A token stored without `expires_at` was issued without
+        // `expires_in` and is used as it is.
+        let fresh = match stored.get("expires_at") {
+            None => true,
+            Some(at) => chrono::DateTime::parse_from_rfc3339(at.expose())
+                .map(|at| {
+                    at.with_timezone(&Utc)
+                        > Utc::now() + chrono::Duration::seconds(ACCESS_TOKEN_REFRESH_MARGIN_SECS)
+                })
+                .unwrap_or(false),
+        };
+        if fresh {
+            return Ok(access_token);
+        }
+
+        let Some(refresh_token) = stored.get("refresh_token").cloned() else {
+            // Nothing to refresh with: the user must reconnect.
+            self.expire(binding).await?;
+            return Err(CredentialError::OAuthExchangeFailed {
+                error: "invalid_grant".to_string(),
+                description: Some("no refresh token is held for this binding".to_string()),
+            }
+            .into());
+        };
+
+        let refreshed = match self
+            .refresh_access_token(&binding.provider, &refresh_token)
+            .await
+        {
+            Ok(token) => token,
+            Err(CredentialError::OAuthExchangeFailed { error, description })
+                if error == "invalid_grant" =>
+            {
+                self.expire(binding).await?;
+                return Err(CredentialError::OAuthExchangeFailed { error, description }.into());
+            }
+            Err(other) => return Err(other.into()),
+        };
+
+        stored.insert("access_token".to_string(), refreshed.access_token.clone());
+        match refreshed.expires_in {
+            Some(expires_in) => {
+                let expires_at = Utc::now() + chrono::Duration::seconds(expires_in as i64);
+                stored.insert(
+                    "expires_at".to_string(),
+                    SensitiveString::new(expires_at.to_rfc3339()),
+                );
+            }
+            None => {
+                stored.remove("expires_at");
+            }
+        }
+        if let Some(rotated) = refreshed.refresh_token {
+            stored.insert("refresh_token".to_string(), rotated);
+        }
+        if let Some(scope) = refreshed.scope {
+            stored.insert("scope".to_string(), SensitiveString::new(scope));
+        }
+        self.secrets
+            .write_secret(&mount, &binding.secret_path.path, stored, ctx)
+            .await?;
+        tracing::info!(
+            binding_id = %binding_id,
+            provider = %binding.provider,
+            "OAuth access token refreshed and stored"
+        );
+        Ok(refreshed.access_token)
+    }
+
+    /// The binding a remote tool server's call reaches for `server`, as the
+    /// execution's choice for the server names it (Zaru ADR-0055 D15, Zaru
+    /// ADR-0071 D1 (a), (b)): a chosen binding when it is the acting
+    /// person's own active binding for the server in the tenant, and none
+    /// otherwise; a choice of none, and a choice of nothing, reach none.
+    async fn chosen_server_binding(
+        &self,
+        actor: &ToolCallActor<'_>,
+        server: &str,
+    ) -> anyhow::Result<Option<UserCredentialBinding>> {
+        let provider = CredentialProvider::new(server);
+        Ok(match actor.context {
+            // Zaru ADR-0055 D2: `null` chose no credential for the server,
+            // whatever is granted.
+            crate::domain::execution::ContextChoice::None => None,
+            // D15: the chosen binding, no grant needed, when it is the acting
+            // person's own active binding for this server in this tenant;
+            // nothing otherwise, another person's binding included.
+            crate::domain::execution::ContextChoice::Binding(id) => {
+                match self.repo.find_by_id(&id).await? {
+                    Some(binding)
+                        if binding.owner_user_id == actor.user_id
+                            && &binding.tenant_id == actor.tenant_id
+                            && self.same_server(&binding.provider, &provider)
+                            && binding.status == CredentialStatus::Active =>
+                    {
+                        Some(binding)
+                    }
+                    _ => None,
+                }
+            }
+            // Zaru ADR-0071 D1 (b): a run that named nothing for the server
+            // reaches none of its person's bindings, whatever is granted.
+            crate::domain::execution::ContextChoice::NotGiven => None,
+        })
+    }
+
+    /// The secret a remote tool server's call carries from `binding`: an
+    /// OAuth access token, refreshed as needed, or the stored token or value,
+    /// read for `reader`. A read for a run writes one `vault.tool_value_used`
+    /// row once the value is in hand (AEGIS ADR-150 V5, V7); a row that
+    /// cannot be written is logged at error and the read stands.
+    async fn binding_secret(
+        &self,
+        binding: UserCredentialBinding,
+        reader: ValueReader<'_>,
+    ) -> anyhow::Result<Option<SensitiveString>> {
+        let used = self.binding_value(&binding, &reader).await?;
+        if let (
+            Some(_),
+            ValueReader::Run {
+                execution_id,
+                user_id,
+                ..
+            },
+        ) = (&used, reader)
+        {
+            self.record_tool_use(&binding, execution_id, user_id).await;
+        }
+        Ok(used)
+    }
+
+    /// The `vault.tool_value_used` row of a run's use of `binding`'s value:
+    /// actor the run's person, the binding as target, the execution's id,
+    /// and no value (AEGIS ADR-150 V7).
+    async fn record_tool_use(
+        &self,
+        binding: &UserCredentialBinding,
+        execution_id: uuid::Uuid,
+        user_id: &str,
+    ) {
+        let row = VaultAuditRow::binding(
+            user_id,
+            VaultAction::ToolValueUsed,
+            binding.id,
+            &BindingAuditState {
+                caller: VaultCaller::Execution,
+                tenant_id: Some(binding.tenant_id.as_str().to_string()),
+                provider: Some(binding.provider.to_string()),
+                binding_type: serde_json::to_value(&binding.credential_type)
+                    .ok()
+                    .and_then(|t| t.as_str().map(str::to_string)),
+                purpose: None,
+                outcome: OUTCOME_ANSWERED.to_string(),
+                execution_id: Some(execution_id.to_string()),
+            },
+        );
+        match &self.vault_audit {
+            Some(sink) => append_after_act(sink.as_ref(), row).await,
+            None => tracing::error!(
+                action = %row.action,
+                target = %row.target_resource,
+                "the vault audit row was not written: this credential service has no audit sink"
+            ),
+        }
+    }
+
+    /// `binding`'s value as a tool call carries it, read for `reader`.
+    async fn binding_value(
+        &self,
+        binding: &UserCredentialBinding,
+        reader: &ValueReader<'_>,
+    ) -> anyhow::Result<Option<SensitiveString>> {
+        if binding.credential_type == CredentialType::OAuth2 {
+            return match self
+                .access_token_read(&binding.id, &reader.access_context())
+                .await
+            {
+                Ok(token) => Ok(Some(token)),
+                // The token can no longer be refreshed; the binding is now
+                // `Expired` and its user must connect it again.
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<CredentialError>(),
+                        Some(CredentialError::OAuthExchangeFailed { error, .. })
+                            if error == "invalid_grant"
+                    ) =>
+                {
+                    tracing::info!(
+                        binding_id = %binding.id,
+                        provider = %binding.provider,
+                        "a tool server's OAuth binding can no longer be refreshed; the call carries none"
+                    );
+                    Ok(None)
+                }
+                Err(e) => Err(e),
+            };
+        }
+
+        let stored = self
+            .secrets
+            .read_secret(
+                &binding.secret_path.effective_mount(),
+                &binding.secret_path.path,
+                &reader.access_context(),
+            )
+            .await?;
+        stored
+            .get("token")
+            .or_else(|| stored.get("value"))
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| {
+                anyhow!(
+                    "credential binding {} holds no token or value field",
+                    binding.id
+                )
+            })
+    }
+}
+
+// ============================================================================
+// A remote server's grounding of a token (AEGIS ADR-132 (7a) S2)
+// ============================================================================
+
+/// Why a remote server's grounding of a token answered no payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroundingRefusal {
+    /// The SEAL gateway refused the call: its R5 `code` and caller-facing
+    /// `message`.
+    Refused { code: String, message: String },
+    /// The gateway could not be reached or the call could not be made;
+    /// `detail` goes to the operator's log only.
+    Unreachable { code: String, detail: String },
+}
+
+/// Grounds a token at a remote tool server: the server's grounding tool
+/// (`cortex.ground`, `get_me`, as `seal_gateway.remote_servers` names it)
+/// through the SEAL gateway's `InvokeTool`, the token as the call's
+/// credential and the binding's owner as the acting identity (AEGIS ADR-132
+/// (7a) S2, ADR-136 G14; H2: the orchestrator makes no connection of its
+/// own to a remote server).
+#[async_trait]
+pub trait RemoteServerGrounding: Send + Sync {
+    /// The grounding payload `server`'s tool `tool` answers for `token`,
+    /// acting for `user_id` in `tenant_id`.
+    async fn ground_token(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+        server: &str,
+        tool: &str,
+        token: &SensitiveString,
+    ) -> Result<serde_json::Value, GroundingRefusal>;
+}
+
+/// Why a grounding payload gives no reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReachReading {
+    /// No `you.instances` list of instances with a slug and an id.
+    NotReported,
+    /// `you.instances` is empty.
+    NoInstance,
+    /// No top-level `login` that is a non-empty string.
+    NoLogin,
+}
+
+/// The grounding tool whose payload reports instances (AEGIS ADR-132 (7a)
+/// S2); every other grounding tool reports an account (ADR-136 G14b).
+pub const INSTANCE_GROUNDING_TOOL: &str = "cortex.ground";
+
+/// The reach a grounding payload of the tool `tool` reports, the reader
+/// chosen by the tool, never by the server (AEGIS ADR-136 G14b):
+/// `cortex.ground`'s by [`reach_from_grounding`]; any other tool's by
+/// [`account_reach_from_grounding`].
+pub fn reach_from_tool(
+    tool: &str,
+    payload: &serde_json::Value,
+    grounded_at: chrono::DateTime<Utc>,
+) -> Result<BindingReach, ReachReading> {
+    if tool == INSTANCE_GROUNDING_TOOL {
+        reach_from_grounding(payload, grounded_at)
+    } else {
+        account_reach_from_grounding(payload, grounded_at)
+    }
+}
+
+/// The account reach a grounding payload reports (AEGIS ADR-136 G14b): its
+/// top-level `login`, a non-empty string, as `{kind: account, login,
+/// grounded_at}`.
+pub fn account_reach_from_grounding(
+    payload: &serde_json::Value,
+    grounded_at: chrono::DateTime<Utc>,
+) -> Result<BindingReach, ReachReading> {
+    let login = payload
+        .get("login")
+        .and_then(serde_json::Value::as_str)
+        .filter(|login| !login.is_empty())
+        .ok_or(ReachReading::NoLogin)?;
+    Ok(BindingReach {
+        kind: ReachKind::Account,
+        instance_slug: None,
+        instance_id: None,
+        workspace_id: None,
+        login: Some(login.to_string()),
+        grounded_at,
+        host: None,
+        tool_count: None,
+    })
+}
+
+/// The reach a grounding payload reports (AEGIS ADR-132 (7a) S2, the
+/// coordinator's B2): read from `you.instances` alone. Exactly one entry is
+/// `instance`, with that entry's slug and id; more than one is `apex`.
+/// An apex token whose holder reaches one instance reads `instance` until
+/// it is introspected again. `workspace_id` is never written: the payload
+/// does not say whether a token is narrowed to workspaces.
+pub fn reach_from_grounding(
+    payload: &serde_json::Value,
+    grounded_at: chrono::DateTime<Utc>,
+) -> Result<BindingReach, ReachReading> {
+    let instances = payload
+        .get("you")
+        .and_then(|you| you.get("instances"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or(ReachReading::NotReported)?;
+    let mut named = Vec::with_capacity(instances.len());
+    for instance in instances {
+        let id = instance.get("id").and_then(serde_json::Value::as_str);
+        let slug = instance.get("slug").and_then(serde_json::Value::as_str);
+        match (id, slug) {
+            (Some(id), Some(slug)) if !id.is_empty() && !slug.is_empty() => {
+                named.push((id.to_string(), slug.to_string()))
+            }
+            _ => return Err(ReachReading::NotReported),
+        }
+    }
+    match named.as_slice() {
+        [] => Err(ReachReading::NoInstance),
+        [(id, slug)] => Ok(BindingReach {
+            kind: ReachKind::Instance,
+            instance_slug: Some(slug.clone()),
+            instance_id: Some(id.clone()),
+            workspace_id: None,
+            login: None,
+            grounded_at,
+            host: None,
+            tool_count: None,
+        }),
+        _ => Ok(BindingReach {
+            kind: ReachKind::Apex,
+            instance_slug: None,
+            instance_id: None,
+            workspace_id: None,
+            login: None,
+            grounded_at,
+            host: None,
+            tool_count: None,
+        }),
+    }
+}
+
+/// The grounding handle and the remote servers it grounds for, handed to
+/// the service after the tool invocation service that implements it is
+/// built (the two are built in that order and each refers to the other).
+struct RemoteGroundingHandle {
+    grounding: std::sync::Weak<dyn RemoteServerGrounding>,
+    servers: Vec<RemoteServer>,
+}
+
+// ============================================================================
+// Helper — build the OpenBao secret path for a user credential
+// ============================================================================
+
+fn user_credential_path(
+    tenant_id: &TenantId,
+    owner_user_id: &str,
+    binding_id: &CredentialBindingId,
+) -> SecretPath {
+    SecretPath::for_tenant(
+        tenant_id.clone(),
+        "kv",
+        format!(
+            "users/{}/{}/credentials/{}",
+            tenant_id.as_str(),
+            owner_user_id,
+            binding_id.0
+        ),
+    )
+}
+
+/// The fields an execution token is kept under (AEGIS ADR-147 Update
+/// `execution-token-2026-10-17` X3).
+const EXECUTION_TOKEN_SECRET_FIELD: &str = "token";
+const EXECUTION_TOKEN_ID_FIELD: &str = "token_id";
+const EXECUTION_TOKEN_USER_FIELD: &str = "user_id";
+
+/// Where the execution token of the workflow execution `execution_id` of
+/// `owner_user_id` is kept: keyed by the execution id, under its person's
+/// own path (X3).
+pub(crate) fn execution_token_path(
+    tenant_id: &TenantId,
+    owner_user_id: &str,
+    execution_id: uuid::Uuid,
+) -> SecretPath {
+    SecretPath::for_tenant(
+        tenant_id.clone(),
+        "kv",
+        format!(
+            "users/{}/{}/executions/{}",
+            tenant_id.as_str(),
+            owner_user_id,
+            execution_id
+        ),
+    )
+}
+
+// ============================================================================
+// Concrete Service Implementation
+// ============================================================================
+
+/// Production implementation of [`CredentialManagementService`].
+///
+/// Wires together:
+/// - [`CredentialBindingRepository`] — Postgres persistence
+/// - [`SecretsManager`] — OpenBao read/write
+/// - [`EventBus`] — domain event publication
+pub struct StandardCredentialManagementService {
+    repo: Arc<dyn CredentialBindingRepository>,
+    secrets: Arc<SecretsManager>,
+    event_bus: Arc<EventBus>,
+    http: reqwest::Client,
+    oauth_providers: Arc<OAuthProviderRegistry>,
+    /// Answers "is this caller an active member (or manager) of the team a
+    /// `team:<uuid>` binding is scoped to". `None` denies every team-scope
+    /// reach, leaving owner and operator access.
+    membership_repo: Option<Arc<dyn MembershipRepository>>,
+    /// The live IMAP and SMTP check run before a mailbox is stored: an
+    /// `imap` mailbox, or an OAuth binding granted Google's mail scope.
+    mailbox_probe: Arc<dyn MailboxProbe>,
+    /// The CalDAV check run before an OAuth binding granted the calendar
+    /// scope is stored (AEGIS ADR-138 K5).
+    calendar_probe: Arc<dyn CalendarProbe>,
+    /// Where an OAuth mailbox's address is read when its token response
+    /// carries no id_token naming one ([`MAIL_USERINFO_URL`]).
+    mail_userinfo_url: String,
+    /// Grounds a remote server's token (AEGIS ADR-132 (7a) S2); set once,
+    /// late, by [`Self::set_remote_grounding`]. Unset: no provider is a
+    /// remote server and nothing is grounded.
+    remote_grounding: std::sync::OnceLock<RemoteGroundingHandle>,
+    /// Where a run's use of a binding's value is recorded (AEGIS ADR-150 V5,
+    /// V7), set by [`Self::with_vault_audit`]. Unset, a use is logged at
+    /// error as a row not written.
+    vault_audit: Option<Arc<dyn VaultAuditSink>>,
+    /// The team aggregate, so a tenant binding can be stored only by an
+    /// administrator of the team anchored at the caller's tenant. There is
+    /// no tenant-administrator role distinct from that membership.
+    team_repo: Option<Arc<dyn crate::domain::team::TeamRepository>>,
+    /// Lists an own MCP server's tools through the gateway before the
+    /// binding is stored (AEGIS ADR-137 R7). Unset: the store is refused
+    /// and nothing is written.
+    own_mcp_listing:
+        std::sync::OnceLock<std::sync::Weak<dyn crate::domain::own_mcp::OwnMcpListing>>,
+}
+
+impl StandardCredentialManagementService {
+    /// Production constructor.
+    ///
+    /// Builds a default `reqwest::Client` and accepts the `OAuthProviderRegistry`
+    /// loaded from platform configuration.
+    pub fn new(
+        repo: Arc<dyn CredentialBindingRepository>,
+        secrets: Arc<SecretsManager>,
+        event_bus: Arc<EventBus>,
+        oauth_providers: Arc<OAuthProviderRegistry>,
+    ) -> Self {
+        Self {
+            repo,
+            secrets,
+            event_bus,
+            // Audit 002 §4.37.9 — explicit timeout. A naked
+            // `reqwest::Client::new()` inherits no implicit total/connect
+            // timeout, so a frozen OAuth provider hangs the credential
+            // service indefinitely.
+            http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .expect("default reqwest client must build"),
+            oauth_providers,
+            membership_repo: None,
+            mailbox_probe: Arc::new(SessionMailboxProbe::tls()),
+            calendar_probe: Arc::new(CalDavProbe::https()),
+            mail_userinfo_url: MAIL_USERINFO_URL.to_string(),
+            remote_grounding: std::sync::OnceLock::new(),
+            vault_audit: None,
+            team_repo: None,
+            own_mcp_listing: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Test / advanced constructor that takes an explicit `reqwest::Client`.
+    ///
+    /// Used to point the service at a mockito server for integration tests.
+    pub fn with_http_client(
+        repo: Arc<dyn CredentialBindingRepository>,
+        secrets: Arc<SecretsManager>,
+        event_bus: Arc<EventBus>,
+        oauth_providers: Arc<OAuthProviderRegistry>,
+        http: reqwest::Client,
+    ) -> Self {
+        Self {
+            repo,
+            secrets,
+            event_bus,
+            http,
+            oauth_providers,
+            membership_repo: None,
+            mailbox_probe: Arc::new(SessionMailboxProbe::tls()),
+            calendar_probe: Arc::new(CalDavProbe::https()),
+            mail_userinfo_url: MAIL_USERINFO_URL.to_string(),
+            remote_grounding: std::sync::OnceLock::new(),
+            vault_audit: None,
+            team_repo: None,
+            own_mcp_listing: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Replace the mailbox check (tests point it at loopback stand-ins).
+    pub fn with_mailbox_probe(mut self, probe: Arc<dyn MailboxProbe>) -> Self {
+        self.mailbox_probe = probe;
+        self
+    }
+
+    /// Replace the calendar check (tests point it at a loopback stand-in).
+    pub fn with_calendar_probe(mut self, probe: Arc<dyn CalendarProbe>) -> Self {
+        self.calendar_probe = probe;
+        self
+    }
+
+    /// Read an OAuth mailbox's address from another userinfo endpoint
+    /// (tests point it at a loopback stand-in).
+    pub fn with_mail_userinfo_url(mut self, url: impl Into<String>) -> Self {
+        self.mail_userinfo_url = url.into();
+        self
+    }
+
+    /// Record each run's use of a binding's value in `sink` (AEGIS ADR-150
+    /// V5, V7): `admin_audit_log` in production.
+    pub fn with_vault_audit(mut self, sink: Arc<dyn VaultAuditSink>) -> Self {
+        self.vault_audit = Some(sink);
+        self
+    }
+
+    /// Wire the team-membership repository that team-scoped bindings are
+    /// authorised against (ADR-111 memberships).
+    pub fn with_membership_repo(mut self, repo: Arc<dyn MembershipRepository>) -> Self {
+        self.membership_repo = Some(repo);
+        self
+    }
+
+    /// The team aggregate a tenant-scoped server is authorised against.
+    /// A tenant administrator is an owner or admin of the team anchored at
+    /// the caller's tenant (`MembershipRole::can_manage_membership`). There
+    /// is no separate tenant-administrator role, and no role named team
+    /// administrator: owner and admin both manage that team.
+    pub fn with_team_repo(mut self, repo: Arc<dyn crate::domain::team::TeamRepository>) -> Self {
+        self.team_repo = Some(repo);
+        self
+    }
+
+    /// Hand the service the gateway listing used before an own MCP server
+    /// is stored. Set once.
+    pub fn set_own_mcp_listing(
+        &self,
+        listing: std::sync::Weak<dyn crate::domain::own_mcp::OwnMcpListing>,
+    ) -> bool {
+        self.own_mcp_listing.set(listing).is_ok()
+    }
+
+    /// Hand the service the grounding of remote servers' tokens and the
+    /// remote servers (`seal_gateway.remote_servers`), each with its
+    /// grounding tool: a binding whose provider is one with a grounding
+    /// tool is grounded with that tool when it is stored, rotated or
+    /// introspected (AEGIS ADR-132 (7a) S2, ADR-136 G14); one whose server
+    /// has none is never grounded (G14c). Set once; a second call changes
+    /// nothing and answers `false`. The handle is weak: the tool invocation
+    /// service that implements it holds this service.
+    pub fn set_remote_grounding(
+        &self,
+        grounding: std::sync::Weak<dyn RemoteServerGrounding>,
+        servers: Vec<RemoteServer>,
+    ) -> bool {
+        self.remote_grounding
+            .set(RemoteGroundingHandle { grounding, servers })
+            .is_ok()
+    }
+
+    /// The remote server of this node `provider` names, by its name or a
+    /// former name (Carbon Forge ADR-0198, Update of 2026-10-21, R3 step 1).
+    fn remote_server(&self, provider: &CredentialProvider) -> Option<&RemoteServer> {
+        self.remote_grounding.get().and_then(|handle| {
+            handle
+                .servers
+                .iter()
+                .find(|s| s.is_named(provider.as_str()))
+        })
+    }
+
+    /// `provider` by its remote server's own name when it names a former
+    /// name of one (Carbon Forge ADR-0198, Update of 2026-10-21, R3 step
+    /// 1), else as given.
+    fn current_provider(&self, provider: CredentialProvider) -> CredentialProvider {
+        match self.remote_server(&provider) {
+            Some(server) if server.name != provider.as_str() => {
+                CredentialProvider::new(server.name.clone())
+            }
+            _ => provider,
+        }
+    }
+
+    /// Whether the providers `a` and `b` name one server: equal, or one
+    /// remote server by its name and a former name (Carbon Forge ADR-0198,
+    /// Update of 2026-10-21, R3 step 1), so a binding stored under a former
+    /// name is found for the server.
+    fn same_server(&self, a: &CredentialProvider, b: &CredentialProvider) -> bool {
+        a == b
+            || self
+                .remote_server(a)
+                .is_some_and(|server| server.is_named(b.as_str()))
+    }
+
+    /// Re-lists the tools of a user-owned MCP server and rewrites the
+    /// binding's reach with the count (AEGIS ADR-137 R7).
+    async fn introspect_own_server(
+        &self,
+        mut binding: UserCredentialBinding,
+    ) -> anyhow::Result<UserCredentialBinding> {
+        use crate::domain::own_mcp::{OwnMcpListFailure, OwnMcpListRequest};
+        let server = binding.provider.to_string();
+        if binding.status != CredentialStatus::Active {
+            return Err(CredentialError::BindingNotActive {
+                binding_id: binding.id.to_string(),
+                status: format!("{:?}", binding.status).to_lowercase(),
+            }
+            .into());
+        }
+        let unreachable = |code: &str| CredentialError::ReachUnreachable {
+            stage: ReachStage::Introspect,
+            server: server.clone(),
+            code: code.to_string(),
+        };
+        let Some(handover) = self
+            .own_mcp_handover(
+                &binding.tenant_id,
+                &binding.owner_user_id,
+                &server,
+                Some(binding.id),
+            )
+            .await?
+        else {
+            return Err(unreachable("SERVICE_UNAVAILABLE").into());
+        };
+        let listing = self
+            .own_mcp_listing
+            .get()
+            .and_then(|weak| weak.upgrade())
+            .ok_or_else(|| unreachable("SERVICE_UNAVAILABLE"))?;
+        let tool_count = match listing
+            .list_own_server(&OwnMcpListRequest {
+                server: server.clone(),
+                server_url: handover.server_url,
+                headers: handover.headers,
+            })
+            .await
+        {
+            Ok(0) => {
+                return Err(CredentialError::ReachRefused {
+                    stage: ReachStage::Introspect,
+                    server: server.clone(),
+                    code: "NO_TOOLS".to_string(),
+                    message: "the server lists no tools for this token".to_string(),
+                }
+                .into());
+            }
+            Ok(count) => count,
+            Err(OwnMcpListFailure::Refused { code, text }) => {
+                return Err(CredentialError::ReachRefused {
+                    stage: ReachStage::Introspect,
+                    server: server.clone(),
+                    code,
+                    message: text,
+                }
+                .into());
+            }
+            Err(OwnMcpListFailure::Unreachable) => {
+                return Err(unreachable("SERVICE_UNAVAILABLE").into());
+            }
+        };
+        let now = Utc::now();
+        let previous = binding.metadata.reach.take();
+        let host = previous.and_then(|reach| reach.host).or_else(|| {
+            binding
+                .metadata
+                .service_url
+                .as_deref()
+                .and_then(|url| Url::parse(url).ok())
+                .and_then(|url| url.host_str().map(str::to_string))
+        });
+        binding.metadata.reach = Some(BindingReach {
+            kind: ReachKind::Server,
+            instance_slug: None,
+            instance_id: None,
+            workspace_id: None,
+            login: None,
+            host,
+            tool_count: Some(tool_count),
+            grounded_at: now,
+        });
+        binding.updated_at = now;
+        self.repo.save(&binding).await?;
+        Ok(binding)
+    }
+
+    /// Whether `provider` names a remote server of this node.
+    fn is_remote_server(&self, provider: &CredentialProvider) -> bool {
+        self.remote_server(provider).is_some()
+    }
+
+    /// Whether `provider` names a remote server of this node that has a
+    /// grounding tool (AEGIS ADR-136 G14).
+    fn has_grounding_tool(&self, provider: &CredentialProvider) -> bool {
+        self.remote_server(provider)
+            .is_some_and(|server| server.grounding_tool.is_some())
+    }
+
+    /// What `token` reaches on the remote server `provider` names, or
+    /// `None` when `provider` is no remote server of this node or one with
+    /// no grounding tool, which is then never called (AEGIS ADR-132 (7a)
+    /// S2, ADR-136 G14c). A grounding that gives no reach is the refusal of
+    /// `stage`, and nothing is grounded twice.
+    async fn ground_reach(
+        &self,
+        stage: ReachStage,
+        tenant_id: &TenantId,
+        owner_user_id: &str,
+        provider: &CredentialProvider,
+        token: &SensitiveString,
+    ) -> anyhow::Result<Option<BindingReach>> {
+        let Some(handle) = self.remote_grounding.get() else {
+            return Ok(None);
+        };
+        // Carbon Forge ADR-0198, Update of 2026-10-21, R3 step 1: a former
+        // name grounds with its server, called by the server's own name.
+        let Some(entry) = handle
+            .servers
+            .iter()
+            .find(|s| s.is_named(provider.as_str()))
+        else {
+            return Ok(None);
+        };
+        let server = entry.name.as_str();
+        let Some(tool) = entry.grounding_tool.as_deref() else {
+            return Ok(None);
+        };
+        let Some(grounding) = handle.grounding.upgrade() else {
+            tracing::error!(
+                server,
+                "the remote server grounding is gone; nothing was grounded"
+            );
+            return Err(CredentialError::ReachUnreachable {
+                stage,
+                server: server.to_string(),
+                code: "SERVICE_UNAVAILABLE".to_string(),
+            }
+            .into());
+        };
+        let payload = match grounding
+            .ground_token(tenant_id, owner_user_id, server, tool, token)
+            .await
+        {
+            Ok(payload) => payload,
+            Err(GroundingRefusal::Refused { code, message }) => {
+                return Err(CredentialError::ReachRefused {
+                    stage,
+                    server: server.to_string(),
+                    code,
+                    message,
+                }
+                .into());
+            }
+            Err(GroundingRefusal::Unreachable { code, detail }) => {
+                tracing::warn!(server, code = %code, detail = %detail, "a remote server's token could not be grounded");
+                return Err(CredentialError::ReachUnreachable {
+                    stage,
+                    server: server.to_string(),
+                    code,
+                }
+                .into());
+            }
+        };
+        match reach_from_tool(tool, &payload, Utc::now()) {
+            Ok(reach) => Ok(Some(reach)),
+            Err(ReachReading::NotReported) => Err(CredentialError::ReachNotReported {
+                stage,
+                server: server.to_string(),
+                missing: ReachSubject::Instances,
+            }
+            .into()),
+            Err(ReachReading::NoLogin) => Err(CredentialError::ReachNotReported {
+                stage,
+                server: server.to_string(),
+                missing: ReachSubject::Account,
+            }
+            .into()),
+            Err(ReachReading::NoInstance) => Err(CredentialError::ReachesNoInstance {
+                stage,
+                server: server.to_string(),
+            }
+            .into()),
+        }
+    }
+
+    /// Whether `user_id` is an owner or admin of `team_id`. There is no
+    /// membership role named team administrator; owner and admin both manage.
+    async fn manages_team(&self, user_id: &str, team_id: uuid::Uuid) -> anyhow::Result<bool> {
+        let Some(memberships) = self.membership_repo.as_ref() else {
+            return Ok(false);
+        };
+        let member = memberships
+            .find_by_team(&TeamId(team_id))
+            .await
+            .map_err(|e| anyhow!("team membership lookup failed: {e}"))?
+            .into_iter()
+            .find(|m| m.user_id == user_id && m.status == MembershipStatus::Active);
+        Ok(member.is_some_and(|m| m.role.can_manage_membership()))
+    }
+
+    /// Whether `user_id` administers the team anchored at `tenant_id`. That
+    /// is the tenant administrator this codebase has: the same owner or
+    /// admin membership, not a distinct role.
+    async fn manages_tenant(&self, user_id: &str, tenant_id: &TenantId) -> anyhow::Result<bool> {
+        let Some(teams) = self.team_repo.as_ref() else {
+            return Ok(false);
+        };
+        let Some(team) = teams
+            .find_by_tenant_id(tenant_id)
+            .await
+            .map_err(|e| anyhow!("team lookup failed: {e}"))?
+        else {
+            return Ok(false);
+        };
+        self.manages_team(user_id, team.id.0).await
+    }
+
+    /// Whether `user_id` may use `binding` on a call: their own personal
+    /// binding, a team binding of a team they belong to, or a tenant binding
+    /// of their tenant.
+    async fn may_use_on_call(
+        &self,
+        user_id: &str,
+        binding: &UserCredentialBinding,
+    ) -> anyhow::Result<bool> {
+        if binding.status != CredentialStatus::Active {
+            return Ok(false);
+        }
+        match binding.scope {
+            CredentialScope::Personal => Ok(binding.owner_user_id == user_id),
+            CredentialScope::Tenant => Ok(true),
+            CredentialScope::Team { team_id } => {
+                let Some(memberships) = self.membership_repo.as_ref() else {
+                    return Ok(false);
+                };
+                memberships
+                    .is_active_member(user_id, &TeamId(team_id))
+                    .await
+                    .map_err(|e| anyhow!("team membership lookup failed: {e}"))
+            }
+        }
+    }
+
+    /// Whether `actor` may perform `access` on `binding`.
+    async fn may_access(
+        &self,
+        actor: &CredentialActor,
+        binding: &UserCredentialBinding,
+        access: BindingAccess,
+    ) -> anyhow::Result<bool> {
+        let (user_id, tenant_id) = match actor {
+            CredentialActor::Operator { may_write } => {
+                return Ok(access == BindingAccess::Read || *may_write)
+            }
+            CredentialActor::User { user_id, tenant_id } => (user_id, tenant_id),
+        };
+        if &binding.owner_user_id == user_id && &binding.tenant_id == tenant_id {
+            return Ok(true);
+        }
+        if binding.scope == CredentialScope::Tenant {
+            if &binding.tenant_id != tenant_id {
+                return Ok(false);
+            }
+            if access == BindingAccess::Read {
+                return Ok(true);
+            }
+            return self.manages_tenant(user_id, tenant_id).await;
+        }
+        let CredentialScope::Team { team_id } = binding.scope else {
+            return Ok(false);
+        };
+        let Some(memberships) = self.membership_repo.as_ref() else {
+            return Ok(false);
+        };
+        let member = memberships
+            .find_by_team(&TeamId(team_id))
+            .await
+            .map_err(|e| anyhow!("team membership lookup failed: {e}"))?
+            .into_iter()
+            .find(|m| &m.user_id == user_id && m.status == MembershipStatus::Active);
+        Ok(match (member, access) {
+            (Some(_), BindingAccess::Read) => true,
+            (Some(m), BindingAccess::Manage) => m.role.can_manage_membership(),
+            (None, _) => false,
+        })
+    }
+
+    /// Load `binding_id` for `actor`. A binding that does not exist and one
+    /// the actor may not reach produce the same error, word for word.
+    async fn load_for(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+        access: BindingAccess,
+    ) -> anyhow::Result<UserCredentialBinding> {
+        let not_found = || anyhow!("Credential binding not found: {}", binding_id);
+        let binding = self
+            .repo
+            .find_by_id(binding_id)
+            .await?
+            .ok_or_else(not_found)?;
+        if self.may_access(actor, &binding, access).await? {
+            Ok(binding)
+        } else {
+            Err(not_found())
+        }
+    }
+
+    /// RFC 6749 §4.1.3 + RFC 7636 authorization-code-for-token exchange.
+    ///
+    /// Posts to `provider.token_url` and returns the parsed token response.
+    /// Never logs the `code`, `code_verifier`, `client_secret`, or any returned
+    /// token material.
+    async fn exchange_authorization_code(
+        &self,
+        provider: &CredentialProvider,
+        code: &str,
+        pending: &OAuthPendingState,
+    ) -> Result<OAuthTokenResponse, CredentialError> {
+        self.post_token_request(
+            provider,
+            "authorization-code exchange",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", &pending.redirect_uri),
+                ("code_verifier", &pending.pkce_verifier),
+            ],
+        )
+        .await
+    }
+
+    /// RFC 6749 §6 refresh-token grant (ADR-125 D3).
+    async fn refresh_access_token(
+        &self,
+        provider: &CredentialProvider,
+        refresh_token: &SensitiveString,
+    ) -> Result<OAuthTokenResponse, CredentialError> {
+        self.post_token_request(
+            provider,
+            "refresh-token grant",
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token.expose()),
+            ],
+        )
+        .await
+    }
+
+    /// Post `grant` to the provider's token endpoint with the client's
+    /// credentials, as `application/x-www-form-urlencoded`. `client_secret`
+    /// is included only for confidential clients. Logs the provider, the
+    /// redacted URL and the outcome; never a code, verifier, secret or token.
+    async fn post_token_request(
+        &self,
+        provider: &CredentialProvider,
+        purpose: &'static str,
+        grant: &[(&str, &str)],
+    ) -> Result<OAuthTokenResponse, CredentialError> {
+        let cfg = self
+            .oauth_providers
+            .get(provider)
+            .ok_or_else(|| CredentialError::ProviderNotConfigured(provider.to_string()))?;
+
+        // Read to check its scheme before any request is sent.
+        ensure_secure_token_url(cfg.token_url.expose())?;
+
+        let mut form: Vec<(&str, &str)> = grant.to_vec();
+        form.push(("client_id", &cfg.client_id));
+        let secret_holder;
+        if let Some(s) = &cfg.client_secret {
+            secret_holder = s.expose().to_string();
+            form.push(("client_secret", &secret_holder));
+        }
+
+        tracing::info!(
+            provider = %provider,
+            token_url = %cfg.token_url.redacted(),
+            "Posting OAuth {purpose} to provider token endpoint"
+        );
+
+        let resp = self
+            .http
+            // Read to send the request to the token endpoint.
+            .post(cfg.token_url.expose())
+            .header("Accept", "application/json")
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| CredentialError::HttpError(e.to_string()))?;
+
+        let status = resp.status();
+
+        if status.is_success() {
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| CredentialError::HttpError(e.to_string()))?;
+            let token: OAuthTokenResponse = serde_json::from_str(&body).map_err(|e| {
+                // Do NOT include the raw body in the error — it contains the token.
+                CredentialError::InvalidResponse(format!("deserialisation failed: {e}"))
+            })?;
+            tracing::info!(
+                provider = %provider,
+                scope = ?token.scope,
+                expires_in = ?token.expires_in,
+                has_refresh_token = token.refresh_token.is_some(),
+                "OAuth {purpose} succeeded"
+            );
+            Ok(token)
+        } else if status.is_client_error() {
+            // RFC 6749 §5.2: expect a JSON error object with `error` + optional
+            // `error_description`. Fall back to a generic variant if the
+            // provider returns something non-conforming.
+            let body = resp.text().await.unwrap_or_default();
+            match serde_json::from_str::<OAuthErrorResponse>(&body) {
+                Ok(err) => {
+                    tracing::warn!(
+                        provider = %provider,
+                        error = %err.error,
+                        "Provider rejected OAuth {purpose}"
+                    );
+                    Err(CredentialError::OAuthExchangeFailed {
+                        error: err.error,
+                        description: err.error_description,
+                    })
+                }
+                Err(_) => Err(CredentialError::OAuthExchangeFailed {
+                    error: format!("http_{}", status.as_u16()),
+                    description: None,
+                }),
+            }
+        } else {
+            Err(CredentialError::HttpError(format!(
+                "unexpected status {} from token endpoint",
+                status
+            )))
+        }
+    }
+
+    /// The verified email address the provider's userinfo answers for
+    /// `access_token` (OpenID Connect Core §5.3), for an OAuth mailbox whose
+    /// token response named none. Logs the outcome, never the token.
+    async fn userinfo_email(
+        &self,
+        access_token: &SensitiveString,
+    ) -> Result<String, CredentialError> {
+        ensure_secure_token_url(&self.mail_userinfo_url)?;
+        let resp = self
+            .http
+            .get(&self.mail_userinfo_url)
+            .bearer_auth(access_token.expose())
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| CredentialError::HttpError(e.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(CredentialError::InvalidResponse(format!(
+                "the provider's userinfo answered {status}"
+            )));
+        }
+        let claims: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| CredentialError::InvalidResponse(format!("userinfo: {e}")))?;
+        if claims.get("email_verified") == Some(&serde_json::Value::Bool(false)) {
+            return Err(CredentialError::InvalidResponse(
+                "the userinfo's email is not verified".to_string(),
+            ));
+        }
+        claims
+            .get("email")
+            .and_then(|e| e.as_str())
+            .filter(|e| e.contains('@'))
+            .map(str::to_string)
+            .ok_or_else(|| {
+                CredentialError::InvalidResponse("the userinfo carries no email".to_string())
+            })
+    }
+
+    /// Mark `binding` `Expired` and publish [`CredentialEvent::CredentialExpired`].
+    async fn expire(&self, mut binding: UserCredentialBinding) -> anyhow::Result<()> {
+        binding.status = CredentialStatus::Expired;
+        binding.updated_at = Utc::now();
+        self.repo.save(&binding).await?;
+        tracing::warn!(
+            binding_id = %binding.id,
+            provider = %binding.provider,
+            "OAuth token can no longer be refreshed; binding set Expired"
+        );
+        self.event_bus
+            .publish_credential_event(CredentialEvent::CredentialExpired {
+                binding_id: binding.id,
+                tenant_id: binding.tenant_id,
+            });
+        Ok(())
+    }
+}
+
+/// Google's OpenID Connect userinfo endpoint, where an OAuth mailbox's
+/// address is read when its token response carries no id_token naming one
+/// (AEGIS ADR-125's Update of 2026-10-07 clauses 8 and 10, 8a). Like
+/// [`crate::infrastructure::mail::XOAUTH2_MAIL_SCOPE`]'s hosts it belongs to the scope that made the
+/// binding a mailbox, not to a provider name.
+pub const MAIL_USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
+
+/// The error a mailbox check's refusal answers: `mailbox_host_not_allowed`
+/// for an endpoint the guard refused, else `mailbox_unreachable` with the
+/// server's reply (ADR-125 D1; its Update of 2026-10-07 clause 10, 8a).
+fn mailbox_check_refusal(failure: MailboxCheckFailure, address: &str) -> CredentialError {
+    if let CheckFailureKind::HostNotAllowed { field } = failure.kind {
+        tracing::warn!(
+            address = %address,
+            field,
+            reason = %failure.reply,
+            "Mailbox check refused an endpoint outside the rule; no connection made"
+        );
+        return CredentialError::MailboxHostNotAllowed {
+            field: field.to_string(),
+            reason: failure.reply,
+        };
+    }
+    tracing::info!(
+        address = %address,
+        protocol = %failure.protocol,
+        reply = %failure.reply,
+        "Mailbox check failed; no binding stored"
+    );
+    CredentialError::MailboxUnreachable {
+        protocol: failure.protocol.to_string(),
+        reply: failure.reply,
+    }
+}
+
+/// The error a calendar check's refusal answers: `calendar_unreachable` with
+/// the server's status and reply (AEGIS ADR-138 K5). The reply arrives with
+/// the token already redacted.
+fn calendar_check_refusal(failure: CalendarCheckFailure, address: &str) -> CredentialError {
+    tracing::info!(
+        address = %address,
+        status = ?failure.status,
+        reply = %failure.reply,
+        "Calendar check failed; no binding stored"
+    );
+    CredentialError::CalendarUnreachable {
+        status: failure.status,
+        reply: failure.reply,
+    }
+}
+
+/// The URL of a calendar account connected by password, refused unless it
+/// is an absolute `https` URL with a host, on port 443, carrying no user
+/// name or password (AEGIS ADR-138 K10). Nothing is resolved or dialled
+/// here; the transport's address rule judges the addresses.
+fn calendar_url_refusal(url: &str) -> Result<(), CredentialError> {
+    let not_allowed = |reason: String| CredentialError::CalendarHostNotAllowed {
+        field: "url".to_string(),
+        reason,
+    };
+    let parsed = url::Url::parse(url.trim()).map_err(|e| {
+        CredentialError::InvalidCalendarSettings(format!("url is not an absolute URL: {e}"))
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(not_allowed(format!(
+            "url must be an https URL; the calendar check does not connect over {}",
+            parsed.scheme()
+        )));
+    }
+    if parsed.host().is_none() {
+        return Err(not_allowed("url must name a host".to_string()));
+    }
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(crate::infrastructure::calendar::CALDAV_PORT);
+    if port != crate::infrastructure::calendar::CALDAV_PORT {
+        return Err(not_allowed(format!(
+            "url must be on port 443; the calendar check does not connect to port {port}"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(not_allowed(
+            "url must not carry a user name or password; give them as username and password"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The email address in an OpenID Connect ID token's claims. The token came
+/// straight from the token endpoint over TLS, which OpenID Connect Core
+/// §3.1.3.7 accepts in place of validating its signature; an address the
+/// provider marks unverified is refused.
+fn email_from_id_token(id_token: &SensitiveString) -> Result<String, CredentialError> {
+    let claims = id_token
+        .expose()
+        .split('.')
+        .nth(1)
+        .ok_or_else(|| CredentialError::InvalidResponse("id_token is not a JWT".to_string()))?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(claims.trim_end_matches('='))
+        .map_err(|e| CredentialError::InvalidResponse(format!("id_token claims: {e}")))?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| CredentialError::InvalidResponse(format!("id_token claims: {e}")))?;
+    if claims.get("email_verified") == Some(&serde_json::Value::Bool(false)) {
+        return Err(CredentialError::InvalidResponse(
+            "the id_token's email is not verified".to_string(),
+        ));
+    }
+    claims
+        .get("email")
+        .and_then(|e| e.as_str())
+        .filter(|e| e.contains('@'))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            CredentialError::InvalidResponse("the id_token carries no email claim".to_string())
+        })
+}
+
+#[async_trait]
+impl CredentialManagementService for StandardCredentialManagementService {
+    // -----------------------------------------------------------------------
+    // store_api_key
+    // -----------------------------------------------------------------------
+
+    async fn store_api_key(&self, cmd: StoreApiKeyCommand) -> anyhow::Result<CredentialBindingId> {
+        let StoreApiKeyCommand {
+            owner_user_id,
+            tenant_id,
+            provider,
+            label,
+            scope,
+            api_key_value,
+            credential_type,
+        } = cmd;
+        // Carbon Forge ADR-0198, Update of 2026-10-21, R3 step 1: a binding
+        // stored for a former name is stored for its server.
+        let provider = self.current_provider(provider);
+        // A remote server's token is grounded before anything is written:
+        // a token whose reach is unknown is never stored (ADR-132 (7a) S2).
+        let reach = self
+            .ground_reach(
+                ReachStage::Store,
+                &tenant_id,
+                &owner_user_id,
+                &provider,
+                &api_key_value,
+            )
+            .await?;
+        let binding_id = CredentialBindingId::new();
+        let secret_path = user_credential_path(&tenant_id, &owner_user_id, &binding_id);
+
+        // Write the raw API key to OpenBao under the binding's path.
+        let mut secret_data = HashMap::new();
+        secret_data.insert("value".to_string(), api_key_value);
+        self.secrets
+            .write_secret(
+                &secret_path.effective_mount(),
+                &secret_path.path,
+                secret_data,
+                &AccessContext::system("aegis-credential-service"),
+            )
+            .await?;
+
+        let now = Utc::now();
+        let binding = UserCredentialBinding {
+            id: binding_id,
+            owner_user_id: owner_user_id.to_string(),
+            tenant_id: tenant_id.clone(),
+            credential_type: credential_type.clone(),
+            provider: provider.clone(),
+            secret_path,
+            scope,
+            status: CredentialStatus::Active,
+            metadata: CredentialMetadata {
+                label,
+                tags: None,
+                service_url: None,
+                external_account_id: None,
+                oauth_scopes: None,
+                mailbox: None,
+                reach,
+                calendar: None,
+                credential_template: None,
+            },
+            grants: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.repo.save(&binding).await?;
+
+        self.event_bus
+            .publish_credential_event(CredentialEvent::CredentialCreated {
+                binding_id,
+                owner_user_id: owner_user_id.to_string(),
+                tenant_id: tenant_id.clone(),
+                provider,
+                credential_type,
+            });
+
+        Ok(binding_id)
+    }
+
+    async fn store_own_mcp_server(
+        &self,
+        cmd: StoreOwnMcpServer,
+    ) -> Result<UserCredentialBinding, crate::domain::own_mcp::OwnMcpRefusal> {
+        use crate::domain::own_mcp::{
+            listing_empty, listing_refused, prepare_own_mcp, OwnMcpListFailure, OwnMcpListRequest,
+            OwnMcpRefusal,
+        };
+        let StoreOwnMcpServer {
+            owner_user_id,
+            tenant_id,
+            name,
+            label,
+            url,
+            scope,
+            token,
+            template,
+            secret,
+        } = cmd;
+
+        match &scope {
+            CredentialScope::Personal => {}
+            CredentialScope::Team { team_id } => {
+                let allowed = self
+                    .manages_team(&owner_user_id, *team_id)
+                    .await
+                    .map_err(|_| OwnMcpRefusal::Forbidden)?;
+                if !allowed {
+                    return Err(OwnMcpRefusal::Forbidden);
+                }
+            }
+            CredentialScope::Tenant => {
+                let allowed = self
+                    .manages_tenant(&owner_user_id, &tenant_id)
+                    .await
+                    .map_err(|_| OwnMcpRefusal::Forbidden)?;
+                if !allowed {
+                    return Err(OwnMcpRefusal::Forbidden);
+                }
+            }
+        }
+
+        let mut reserved = crate::infrastructure::tool_router::builtin_families();
+        reserved.push("imap".to_string());
+        if let Some(handle) = self.remote_grounding.get() {
+            for server in &handle.servers {
+                reserved.push(server.name.clone());
+            }
+        }
+        let prepared = prepare_own_mcp(
+            &name,
+            &label,
+            &url,
+            token.as_ref().map(SensitiveString::expose),
+            template.as_ref(),
+            secret.as_ref(),
+            &reserved,
+        )?;
+
+        let listing = self
+            .own_mcp_listing
+            .get()
+            .and_then(|weak| weak.upgrade())
+            .ok_or(OwnMcpRefusal::GatewayUnreachable)?;
+        let tool_count = match listing
+            .list_own_server(&OwnMcpListRequest {
+                server: prepared.name.clone(),
+                server_url: prepared.dial_url(),
+                headers: prepared.headers.clone(),
+            })
+            .await
+        {
+            Ok(0) => {
+                return Err(OwnMcpRefusal::Unprocessable(listing_empty(&prepared.host)));
+            }
+            Ok(count) => count,
+            Err(OwnMcpListFailure::Refused { code, text }) => {
+                return Err(OwnMcpRefusal::Unprocessable(listing_refused(
+                    &prepared.host,
+                    &code,
+                    &text,
+                )));
+            }
+            Err(OwnMcpListFailure::Unreachable) => return Err(OwnMcpRefusal::GatewayUnreachable),
+        };
+
+        let binding_id = CredentialBindingId::new();
+        let secret_path = user_credential_path(&tenant_id, &owner_user_id, &binding_id);
+        let mut secret_data = HashMap::new();
+        secret_data.insert("value".to_string(), prepared.secret_value);
+        self.secrets
+            .write_secret(
+                &secret_path.effective_mount(),
+                &secret_path.path,
+                secret_data,
+                &AccessContext::system("aegis-credential-service"),
+            )
+            .await
+            .map_err(|_| OwnMcpRefusal::GatewayUnreachable)?;
+
+        let now = Utc::now();
+        let provider = CredentialProvider::new(prepared.name.clone());
+        let binding = UserCredentialBinding {
+            id: binding_id,
+            owner_user_id: owner_user_id.clone(),
+            tenant_id: tenant_id.clone(),
+            credential_type: CredentialType::Secret,
+            provider: provider.clone(),
+            secret_path,
+            scope,
+            status: CredentialStatus::Active,
+            metadata: CredentialMetadata {
+                label: prepared.label,
+                tags: None,
+                service_url: Some(prepared.url),
+                external_account_id: None,
+                oauth_scopes: None,
+                mailbox: None,
+                reach: Some(BindingReach {
+                    kind: ReachKind::Server,
+                    instance_slug: None,
+                    instance_id: None,
+                    workspace_id: None,
+                    login: None,
+                    host: Some(prepared.host),
+                    tool_count: Some(tool_count),
+                    grounded_at: now,
+                }),
+                calendar: None,
+                credential_template: prepared.template,
+            },
+            grants: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        if self.repo.save(&binding).await.is_err() {
+            return Err(OwnMcpRefusal::GatewayUnreachable);
+        }
+        self.event_bus
+            .publish_credential_event(CredentialEvent::CredentialCreated {
+                binding_id,
+                owner_user_id,
+                tenant_id,
+                provider,
+                credential_type: CredentialType::Secret,
+            });
+        Ok(binding)
+    }
+
+    // -----------------------------------------------------------------------
+    // create_imap_mailbox (ADR-125 D1)
+    // -----------------------------------------------------------------------
+
+    async fn create_imap_mailbox(
+        &self,
+        cmd: CreateImapMailboxCommand,
+    ) -> anyhow::Result<UserCredentialBinding> {
+        let CreateImapMailboxCommand {
+            owner_user_id,
+            tenant_id,
+            label,
+            scope,
+            settings,
+            password,
+        } = cmd;
+        settings
+            .validate()
+            .map_err(CredentialError::InvalidMailboxSettings)?;
+        if password.is_empty() {
+            return Err(CredentialError::InvalidMailboxSettings(
+                "password must not be empty".into(),
+            )
+            .into());
+        }
+
+        // The live check, before anything is stored.
+        if let Err(failure) = self.mailbox_probe.check(&settings, &password).await {
+            return Err(mailbox_check_refusal(failure, &settings.address).into());
+        }
+
+        let binding_id = CredentialBindingId::new();
+        let secret_path = user_credential_path(&tenant_id, &owner_user_id, &binding_id);
+        let mut secret_data = HashMap::new();
+        secret_data.insert("password".to_string(), password);
+        self.secrets
+            .write_secret(
+                &secret_path.effective_mount(),
+                &secret_path.path,
+                secret_data,
+                &AccessContext::system("aegis-credential-service"),
+            )
+            .await?;
+
+        let now = Utc::now();
+        let binding = UserCredentialBinding {
+            id: binding_id,
+            owner_user_id: owner_user_id.clone(),
+            tenant_id: tenant_id.clone(),
+            credential_type: CredentialType::Mailbox,
+            provider: CredentialProvider::imap(),
+            secret_path,
+            scope,
+            status: CredentialStatus::Active,
+            metadata: CredentialMetadata {
+                label: label.unwrap_or_else(|| settings.address.clone()),
+                tags: None,
+                service_url: None,
+                external_account_id: Some(settings.address.clone()),
+                oauth_scopes: None,
+                mailbox: Some(settings),
+                reach: None,
+                calendar: None,
+                credential_template: None,
+            },
+            grants: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        self.repo.save(&binding).await?;
+
+        tracing::info!(
+            binding_id = %binding_id,
+            address = ?binding.metadata.external_account_id,
+            "Mailbox checks passed; imap binding stored"
+        );
+        self.event_bus
+            .publish_credential_event(CredentialEvent::CredentialCreated {
+                binding_id,
+                owner_user_id,
+                tenant_id,
+                provider: CredentialProvider::imap(),
+                credential_type: CredentialType::Mailbox,
+            });
+
+        Ok(binding)
+    }
+
+    // -----------------------------------------------------------------------
+    // create_caldav_calendar (ADR-138 K10)
+    // -----------------------------------------------------------------------
+
+    async fn create_caldav_calendar(
+        &self,
+        cmd: CreateCalDavCalendarCommand,
+    ) -> anyhow::Result<UserCredentialBinding> {
+        let CreateCalDavCalendarCommand {
+            owner_user_id,
+            tenant_id,
+            label,
+            scope,
+            url,
+            username,
+            password,
+        } = cmd;
+        let url = url.trim().to_string();
+        let username = username.trim().to_string();
+        if username.is_empty() {
+            return Err(CredentialError::InvalidCalendarSettings(
+                "username must not be empty".into(),
+            )
+            .into());
+        }
+        if password.is_empty() {
+            return Err(CredentialError::InvalidCalendarSettings(
+                "password must not be empty".into(),
+            )
+            .into());
+        }
+        calendar_url_refusal(&url)?;
+
+        // The live check, before anything is stored: the address rule, then
+        // a PROPFIND with HTTP Basic naming a calendar home set.
+        let auth = CalDavAuth::Basic {
+            username: username.clone(),
+            password: password.clone(),
+        };
+        let discovery = match self.calendar_probe.discover_account(&url, &auth).await {
+            Ok(discovery) => discovery,
+            Err(failure) if failure.host_not_allowed => {
+                tracing::info!(
+                    reason = %failure.reply,
+                    "Calendar server outside the address rule; no binding stored"
+                );
+                return Err(CredentialError::CalendarHostNotAllowed {
+                    field: "url".to_string(),
+                    reason: failure.reply,
+                }
+                .into());
+            }
+            Err(failure) => return Err(calendar_check_refusal(failure, &username).into()),
+        };
+        let address = discovery.address.unwrap_or_else(|| username.clone());
+
+        let binding_id = CredentialBindingId::new();
+        let secret_path = user_credential_path(&tenant_id, &owner_user_id, &binding_id);
+        let mut secret_data = HashMap::new();
+        secret_data.insert("username".to_string(), SensitiveString::new(username));
+        secret_data.insert("password".to_string(), password);
+        self.secrets
+            .write_secret(
+                &secret_path.effective_mount(),
+                &secret_path.path,
+                secret_data,
+                &AccessContext::system("aegis-credential-service"),
+            )
+            .await?;
+
+        let now = Utc::now();
+        let binding = UserCredentialBinding {
+            id: binding_id,
+            owner_user_id: owner_user_id.clone(),
+            tenant_id: tenant_id.clone(),
+            credential_type: CredentialType::Calendar,
+            provider: CredentialProvider::caldav(),
+            secret_path,
+            scope,
+            status: CredentialStatus::Active,
+            metadata: CredentialMetadata {
+                label: label
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| address.clone()),
+                tags: None,
+                service_url: None,
+                external_account_id: Some(address.clone()),
+                oauth_scopes: None,
+                mailbox: None,
+                reach: None,
+                calendar: Some(CalendarSettings {
+                    server: url,
+                    principal: discovery.principal,
+                    address,
+                }),
+                credential_template: None,
+            },
+            grants: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        self.repo.save(&binding).await?;
+
+        tracing::info!(
+            binding_id = %binding_id,
+            address = ?binding.metadata.external_account_id,
+            "Calendar check passed; caldav binding stored"
+        );
+        self.event_bus
+            .publish_credential_event(CredentialEvent::CredentialCreated {
+                binding_id,
+                owner_user_id,
+                tenant_id,
+                provider: CredentialProvider::caldav(),
+                credential_type: CredentialType::Calendar,
+            });
+
+        Ok(binding)
+    }
+
+    // -----------------------------------------------------------------------
+    // access_token_for (ADR-125 D3)
+    // -----------------------------------------------------------------------
+
+    async fn access_token_for(
+        &self,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<SensitiveString> {
+        self.access_token_read(binding_id, &AccessContext::system(CREDENTIAL_SERVICE))
+            .await
+    }
+
+    // -----------------------------------------------------------------------
+    // initiate_oauth_connection
+    // -----------------------------------------------------------------------
+
+    async fn initiate_oauth_connection(
+        &self,
+        owner_user_id: &str,
+        tenant_id: &TenantId,
+        provider: CredentialProvider,
+        redirect_uri: String,
+    ) -> anyhow::Result<OAuthInitiation> {
+        // Resolve the provider's configuration up front. Refuse to start the
+        // flow if the provider is unconfigured — this is the fix for
+        // security audit 002 §4.11 (no more `oauth.placeholder` host).
+        let cfg = self
+            .oauth_providers
+            .get(&provider)
+            .ok_or_else(|| CredentialError::ProviderNotConfigured(provider.to_string()))?;
+
+        // §4.18: the caller-supplied `redirect_uri` MUST be an exact match
+        // against one of the provider's allowlisted entries. Anything else
+        // is a potential open-redirect / token-leak vector.
+        if !cfg
+            .redirect_uri_allowlist
+            .iter()
+            .any(|allowed| allowed == &redirect_uri)
+        {
+            return Err(CredentialError::RedirectUriNotAllowlisted.into());
+        }
+
+        // Generate a cryptographically random state token using two UUIDs concatenated.
+        let state = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+
+        // PKCE: generate a random 128-char verifier (only URL-safe chars are needed).
+        let code_verifier = format!(
+            "{}{}{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple(),
+        );
+
+        // Compute S256 code challenge: BASE64URL(SHA256(code_verifier))
+        let digest = Sha256::digest(code_verifier.as_bytes());
+        let code_challenge = URL_SAFE_NO_PAD.encode(digest);
+
+        let binding_id = CredentialBindingId::new();
+        let now = Utc::now();
+        // Every OAuth binding is of type `oauth2`, whatever its provider's
+        // name (ADR-125, Update of 2026-10-04, clause 1).
+        let credential_type = CredentialType::OAuth2;
+
+        let binding = UserCredentialBinding {
+            id: binding_id,
+            owner_user_id: owner_user_id.to_string(),
+            tenant_id: tenant_id.clone(),
+            credential_type,
+            provider: provider.clone(),
+            // Placeholder path — updated to real path once the flow completes.
+            secret_path: SecretPath::new("PENDING_OAUTH", "PENDING_OAUTH", "PENDING_OAUTH"),
+            scope: CredentialScope::Personal,
+            status: CredentialStatus::PendingOAuth,
+            metadata: CredentialMetadata {
+                label: format!("{} OAuth connection", provider),
+                tags: None,
+                service_url: None,
+                external_account_id: None,
+                oauth_scopes: None,
+                mailbox: None,
+                reach: None,
+                calendar: None,
+                credential_template: None,
+            },
+            grants: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.repo.save(&binding).await?;
+        self.repo
+            .save_oauth_state(&state, &binding_id, &code_verifier, &redirect_uri)
+            .await?;
+
+        // Build the authorization URL by parsing the validated provider
+        // base and appending properly-encoded query parameters via
+        // `Url::query_pairs_mut` — never via `format!` (security audit 002
+        // §4.11: caller-supplied `redirect_uri` must be percent-encoded).
+        // Read to build the redirect the client follows.
+        let mut auth_url = Url::parse(cfg.authorization_url.expose()).map_err(|e| {
+            anyhow!(
+                "configured authorization_url for {} is unparseable: {}",
+                provider,
+                e
+            )
+        })?;
+        auth_url
+            .query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &cfg.client_id)
+            .append_pair("state", &state)
+            .append_pair("code_challenge", &code_challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("redirect_uri", &redirect_uri);
+        // ADR-125 D2: the configured scopes, space-separated, and every
+        // extra parameter (e.g. Google's `access_type` and `prompt`).
+        {
+            let mut query = auth_url.query_pairs_mut();
+            if !cfg.scopes.is_empty() {
+                query.append_pair("scope", &cfg.scopes.join(" "));
+            }
+            for (key, value) in &cfg.extra_authorization_params {
+                query.append_pair(key, value);
+            }
+        }
+
+        Ok(OAuthInitiation {
+            authorization_url: SensitiveUrl::new(auth_url.to_string()),
+            state,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // complete_oauth_connection
+    // -----------------------------------------------------------------------
+
+    async fn complete_oauth_connection(
+        &self,
+        state: &str,
+        code: &str,
+    ) -> anyhow::Result<CredentialBindingId> {
+        let pending: OAuthPendingState = self
+            .repo
+            .find_oauth_state(state)
+            .await?
+            .ok_or_else(|| anyhow!("OAuth state invalid or expired"))?;
+
+        // Reject states older than 10 minutes.
+        let age = Utc::now().signed_duration_since(pending.created_at);
+        if age.num_minutes() > 10 {
+            self.repo.delete_oauth_state(state).await?;
+            return Err(anyhow!("OAuth state invalid or expired"));
+        }
+
+        let mut binding = self
+            .repo
+            .find_by_id(&pending.binding_id)
+            .await?
+            .ok_or_else(|| anyhow!("Credential binding not found for pending OAuth state"))?;
+
+        // §4.18 (defence in depth): re-validate the persisted redirect_uri
+        // against the current allowlist. If the operator has tightened the
+        // allowlist since the flow started, reject the callback rather than
+        // proceeding with a now-disallowed URI.
+        if let Some(cfg) = self.oauth_providers.get(&binding.provider) {
+            if !cfg
+                .redirect_uri_allowlist
+                .iter()
+                .any(|allowed| allowed == &pending.redirect_uri)
+            {
+                self.repo.delete_oauth_state(state).await?;
+                return Err(CredentialError::RedirectUriNotAllowlisted.into());
+            }
+        }
+
+        // RFC 6749 §4.1.3 + RFC 7636: exchange the authorization code + PKCE
+        // verifier for an access token at the provider's token endpoint. A
+        // single attempt only — authorization codes are single-use, so retries
+        // are unsafe.
+        let token_response = self
+            .exchange_authorization_code(&binding.provider, code, &pending)
+            .await?;
+
+        let secret_path =
+            user_credential_path(&binding.tenant_id, &binding.owner_user_id, &binding.id);
+
+        // A `mailbox` binding in its OAuth form, pending since before ADR-125's
+        // Update of 2026-10-04, records its address and the scopes granted
+        // (ADR-125 D1); without the address it cannot be used, so the
+        // callback fails before anything is stored. Any other OAuth binding
+        // records the scopes granted (its scopes are its registry entry's,
+        // the Update's clause 1) and, where the token response carries an
+        // id_token naming an email, that account; no provider is named.
+        if binding.credential_type != CredentialType::Mailbox {
+            binding.metadata.oauth_scopes = Some(match &token_response.scope {
+                Some(scope) => scope.split_whitespace().map(str::to_string).collect(),
+                None => self
+                    .oauth_providers
+                    .get(&binding.provider)
+                    .map(|c| c.scopes.clone())
+                    .unwrap_or_default(),
+            });
+            if let Some(address) = token_response
+                .id_token
+                .as_ref()
+                .and_then(|t| email_from_id_token(t).ok())
+            {
+                binding.metadata.external_account_id = Some(address);
+            }
+
+            // ADR-125's Update of 2026-10-07 clause 10, 8a: a binding granted
+            // Google's mail scope is a mailbox. Its address is the id_token's
+            // email, else the userinfo's; it takes Google's settings and its
+            // address as label; and IMAP and SMTP must accept its token by
+            // XOAUTH2 before anything is stored. A refusal stores nothing and
+            // leaves the binding pending.
+            let granted = binding.metadata.oauth_scopes.clone().unwrap_or_default();
+            if grants_mail_scope(&granted) {
+                let address = match binding.metadata.external_account_id.clone() {
+                    Some(address) => address,
+                    None => match self.userinfo_email(&token_response.access_token).await {
+                        Ok(address) => address,
+                        Err(e) => {
+                            self.repo.delete_oauth_state(state).await?;
+                            return Err(CredentialError::InvalidResponse(format!(
+                                "the mailbox's address could not be read: the token response names no email and the provider's userinfo did not either ({e})"
+                            ))
+                            .into());
+                        }
+                    },
+                };
+                let settings =
+                    oauth_mailbox_settings(&granted, &address).expect("the mail scope was granted");
+                if let Err(failure) = self
+                    .mailbox_probe
+                    .check_xoauth2(&settings, &token_response.access_token)
+                    .await
+                {
+                    self.repo.delete_oauth_state(state).await?;
+                    return Err(mailbox_check_refusal(failure, &address).into());
+                }
+                binding.metadata.label = address.clone();
+                binding.metadata.external_account_id = Some(address);
+                binding.metadata.mailbox = Some(settings);
+            }
+
+            // AEGIS ADR-138 K4 and K5: a binding granted the calendar scope
+            // is a calendar account. Its address is the id_token's email,
+            // else the userinfo's; it takes the CalDAV settings of that
+            // scope and its address as label; and its principal must answer
+            // a PROPFIND with its token, naming a calendar home set, before
+            // anything is stored. A refusal stores nothing and leaves the
+            // binding pending.
+            if grants_calendar_scope(&granted) {
+                let address = match binding.metadata.external_account_id.clone() {
+                    Some(address) => address,
+                    None => match self.userinfo_email(&token_response.access_token).await {
+                        Ok(address) => address,
+                        Err(e) => {
+                            self.repo.delete_oauth_state(state).await?;
+                            return Err(CredentialError::InvalidResponse(format!(
+                                "the calendar account's address could not be read: the token response names no email and the provider's userinfo did not either ({e})"
+                            ))
+                            .into());
+                        }
+                    },
+                };
+                let settings = oauth_calendar_settings(&granted, &address)
+                    .expect("the calendar scope was granted");
+                let auth = CalDavAuth::Bearer(token_response.access_token.clone());
+                if let Err(failure) = self.calendar_probe.check(&settings, &auth).await {
+                    self.repo.delete_oauth_state(state).await?;
+                    return Err(calendar_check_refusal(failure, &address).into());
+                }
+                binding.metadata.label = address.clone();
+                binding.metadata.external_account_id = Some(address);
+                binding.metadata.calendar = Some(settings);
+            }
+        }
+        if binding.credential_type == CredentialType::Mailbox {
+            let id_token = token_response.id_token.as_ref().ok_or_else(|| {
+                CredentialError::InvalidResponse(
+                    "the token response carries no id_token; request the openid and email scopes"
+                        .to_string(),
+                )
+            })?;
+            let address = email_from_id_token(id_token)?;
+            // RFC 6749 §5.1: an absent `scope` means the scopes requested.
+            let granted: Vec<String> = match &token_response.scope {
+                Some(scope) => scope.split_whitespace().map(str::to_string).collect(),
+                None => self
+                    .oauth_providers
+                    .get(&binding.provider)
+                    .map(|c| c.scopes.clone())
+                    .unwrap_or_default(),
+            };
+            binding.metadata.label = address.clone();
+            binding.metadata.external_account_id = Some(address);
+            binding.metadata.oauth_scopes = Some(granted);
+        }
+
+        // Persist the tokens returned by the provider. Compute an absolute
+        // `expires_at` so the refresh path doesn't need clock math on read.
+        let mut secret_data = HashMap::new();
+        secret_data.insert("access_token".to_string(), token_response.access_token);
+        if let Some(refresh_token) = token_response.refresh_token {
+            secret_data.insert("refresh_token".to_string(), refresh_token);
+        }
+        if let Some(expires_in) = token_response.expires_in {
+            let expires_at = Utc::now() + chrono::Duration::seconds(expires_in as i64);
+            secret_data.insert(
+                "expires_at".to_string(),
+                SensitiveString::new(expires_at.to_rfc3339()),
+            );
+        }
+        if let Some(scope) = token_response.scope {
+            secret_data.insert("scope".to_string(), SensitiveString::new(scope));
+        }
+
+        self.secrets
+            .write_secret(
+                &secret_path.effective_mount(),
+                &secret_path.path,
+                secret_data,
+                &AccessContext::system("aegis-credential-service"),
+            )
+            .await?;
+
+        binding.secret_path = secret_path;
+        binding.status = CredentialStatus::Active;
+        binding.updated_at = Utc::now();
+
+        self.repo.save(&binding).await?;
+        self.repo.delete_oauth_state(state).await?;
+
+        self.event_bus
+            .publish_credential_event(CredentialEvent::CredentialCreated {
+                binding_id: binding.id,
+                owner_user_id: binding.owner_user_id.clone(),
+                tenant_id: binding.tenant_id.clone(),
+                provider: binding.provider.clone(),
+                credential_type: binding.credential_type.clone(),
+            });
+
+        Ok(binding.id)
+    }
+
+    // -----------------------------------------------------------------------
+    // rotate_credential
+    // -----------------------------------------------------------------------
+
+    async fn rotate_credential(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+        new_value: SensitiveString,
+    ) -> anyhow::Result<()> {
+        let mut binding = self
+            .load_for(actor, binding_id, BindingAccess::Manage)
+            .await?;
+
+        // A rotated remote server's token is grounded before its secret is
+        // written, by the same rule as a store (ADR-132 (7a) S2; B4).
+        let reach = self
+            .ground_reach(
+                ReachStage::Store,
+                &binding.tenant_id,
+                &binding.owner_user_id,
+                &binding.provider,
+                &new_value,
+            )
+            .await?;
+
+        let mut secret_data = HashMap::new();
+        secret_data.insert("value".to_string(), new_value);
+        self.secrets
+            .write_secret(
+                &binding.secret_path.effective_mount(),
+                &binding.secret_path.path,
+                secret_data,
+                &AccessContext::system("aegis-credential-service"),
+            )
+            .await?;
+        if reach.is_some() {
+            binding.metadata.reach = reach;
+            binding.updated_at = Utc::now();
+            self.repo.save(&binding).await?;
+        }
+
+        self.event_bus
+            .publish_credential_event(CredentialEvent::CredentialRotated {
+                binding_id: *binding_id,
+                tenant_id: binding.tenant_id,
+            });
+
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // add_grant
+    // -----------------------------------------------------------------------
+
+    async fn add_grant(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+        target: GrantTarget,
+        granted_by: String,
+    ) -> anyhow::Result<CredentialGrantId> {
+        let mut binding = self
+            .load_for(actor, binding_id, BindingAccess::Manage)
+            .await?;
+
+        let grant_id = binding.add_grant(target.clone(), granted_by.clone());
+        self.repo.save(&binding).await?;
+
+        self.event_bus
+            .publish_credential_event(CredentialEvent::CredentialGranted {
+                binding_id: *binding_id,
+                grant_id,
+                target,
+                granted_by,
+            });
+
+        Ok(grant_id)
+    }
+
+    // -----------------------------------------------------------------------
+    // revoke_grant
+    // -----------------------------------------------------------------------
+
+    async fn revoke_grant(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+        grant_id: &CredentialGrantId,
+    ) -> anyhow::Result<()> {
+        let mut binding = self
+            .load_for(actor, binding_id, BindingAccess::Manage)
+            .await?;
+
+        if !binding.revoke_grant(grant_id) {
+            return Err(anyhow!("Grant not found: {}", grant_id));
+        }
+
+        self.repo.save(&binding).await?;
+
+        self.event_bus
+            .publish_credential_event(CredentialEvent::CredentialGrantRevoked {
+                binding_id: *binding_id,
+                grant_id: *grant_id,
+            });
+
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // revoke_binding
+    // -----------------------------------------------------------------------
+
+    async fn revoke_binding(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<()> {
+        let mut binding = self
+            .load_for(actor, binding_id, BindingAccess::Manage)
+            .await?;
+
+        let tenant_id = binding.tenant_id.clone();
+
+        binding.revoke();
+        self.repo.save(&binding).await?;
+
+        // Delete the secret from OpenBao — ignore NotFound errors (already gone).
+        let _ = self
+            .secrets
+            .delete_secret(
+                &binding.secret_path.effective_mount(),
+                &binding.secret_path.path,
+                &AccessContext::system("aegis-credential-service"),
+            )
+            .await;
+
+        self.repo.delete(binding_id).await?;
+
+        self.event_bus
+            .publish_credential_event(CredentialEvent::CredentialRevoked {
+                binding_id: *binding_id,
+                tenant_id,
+            });
+
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // list_bindings
+    // -----------------------------------------------------------------------
+
+    fn oauth_providers(&self) -> Vec<OAuthProviderListing> {
+        oauth_provider_listing(&self.oauth_providers)
+    }
+
+    async fn list_bindings(
+        &self,
+        tenant_id: &TenantId,
+        owner_user_id: &str,
+    ) -> anyhow::Result<Vec<UserCredentialBinding>> {
+        let mut bindings = self.repo.find_by_owner(tenant_id, owner_user_id).await?;
+        let actor = CredentialActor::User {
+            user_id: owner_user_id.to_string(),
+            tenant_id: tenant_id.clone(),
+        };
+        for binding in self.repo.find_by_tenant(tenant_id).await? {
+            if bindings.iter().any(|have| have.id == binding.id) {
+                continue;
+            }
+            if self
+                .may_access(&actor, &binding, BindingAccess::Read)
+                .await?
+            {
+                bindings.push(binding);
+            }
+        }
+        Ok(bindings)
+    }
+
+    // -----------------------------------------------------------------------
+    // get_binding
+    // -----------------------------------------------------------------------
+
+    async fn get_binding(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<Option<UserCredentialBinding>> {
+        let Some(binding) = self.repo.find_by_id(binding_id).await? else {
+            return Ok(None);
+        };
+        if self
+            .may_access(actor, &binding, BindingAccess::Read)
+            .await?
+        {
+            Ok(Some(binding))
+        } else {
+            Ok(None)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // introspect_binding (ADR-132 (7a) S2)
+    // -----------------------------------------------------------------------
+
+    async fn owner_key_value(
+        &self,
+        owner_user_id: &str,
+        tenant_id: &TenantId,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<OwnerKeyValue> {
+        let Some(binding) = self.repo.find_by_id(binding_id).await? else {
+            return Ok(OwnerKeyValue::NotFound);
+        };
+        // Only the owner, in the owner's own tenant: a team member, an
+        // operator and another person are answered as for no binding.
+        if binding.owner_user_id != owner_user_id || &binding.tenant_id != tenant_id {
+            return Ok(OwnerKeyValue::NotFound);
+        }
+        if !owner_may_read_value(&binding) {
+            return Ok(OwnerKeyValue::NotReadable(Box::new(binding)));
+        }
+        let mut stored = self
+            .secrets
+            .read_secret(
+                &binding.secret_path.effective_mount(),
+                &binding.secret_path.path,
+                &AccessContext::system(owner_user_id),
+            )
+            .await?;
+        let value = stored
+            .remove("value")
+            .ok_or_else(|| anyhow!("credential binding {} holds no value field", binding.id))?;
+        Ok(OwnerKeyValue::Value {
+            binding: Box::new(binding),
+            value,
+        })
+    }
+
+    async fn introspect_binding(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<UserCredentialBinding> {
+        let mut binding = self
+            .load_for(actor, binding_id, BindingAccess::Manage)
+            .await?;
+        if !self.is_remote_server(&binding.provider) {
+            if binding.credential_type == CredentialType::Secret
+                && binding.metadata.service_url.is_some()
+            {
+                return self.introspect_own_server(binding).await;
+            }
+            return Err(CredentialError::NotARemoteServerBinding {
+                binding_id: binding_id.to_string(),
+                provider: binding.provider.to_string(),
+            }
+            .into());
+        }
+        // A server with no grounding tool is never called: the binding is
+        // answered as it is (AEGIS ADR-136 G14c).
+        if !self.has_grounding_tool(&binding.provider) {
+            return Ok(binding);
+        }
+        if binding.status != CredentialStatus::Active {
+            return Err(CredentialError::BindingNotActive {
+                binding_id: binding_id.to_string(),
+                status: format!("{:?}", binding.status).to_lowercase(),
+            }
+            .into());
+        }
+        let token = if binding.credential_type == CredentialType::OAuth2 {
+            self.access_token_for(binding_id).await?
+        } else {
+            let stored = self
+                .secrets
+                .read_secret(
+                    &binding.secret_path.effective_mount(),
+                    &binding.secret_path.path,
+                    &AccessContext::system("aegis-credential-service"),
+                )
+                .await?;
+            stored
+                .get("token")
+                .or_else(|| stored.get("value"))
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "credential binding {} holds no token or value field",
+                        binding.id
+                    )
+                })?
+        };
+        let reach = self
+            .ground_reach(
+                ReachStage::Introspect,
+                &binding.tenant_id,
+                &binding.owner_user_id,
+                &binding.provider,
+                &token,
+            )
+            .await?;
+        binding.metadata.reach = reach;
+        binding.updated_at = Utc::now();
+        self.repo.save(&binding).await?;
+        Ok(binding)
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn oauth_provider_config_debug_does_not_print_a_credential_in_its_urls() {
+        let cfg = OAuthProviderConfig {
+            authorization_url: "https://user:Mk7-authorization-url-marker@idp.example/authorize"
+                .into(),
+            token_url: "https://user:Mk7-oauth-token-url-marker@idp.example/token".into(),
+            client_id: "client".to_string(),
+            client_secret: Some(SensitiveString::new("Mk7-oauth-client-secret-marker")),
+            redirect_uri_allowlist: vec!["https://app.example/cb".to_string()],
+            scopes: Vec::new(),
+            extra_authorization_params: BTreeMap::new(),
+            display_name: None,
+        };
+        let printed = format!("{cfg:?}");
+        for marker in [
+            "Mk7-authorization-url-marker",
+            "Mk7-oauth-token-url-marker",
+            "Mk7-oauth-client-secret-marker",
+        ] {
+            assert!(
+                !printed.contains(marker),
+                "OAuthProviderConfig's Debug printed a credential: {printed}"
+            );
+        }
+        assert!(
+            printed.contains("idp.example"),
+            "Debug lost the host: {printed}"
+        );
+    }
+
+    #[test]
+    fn oauth_token_response_debug_does_not_print_the_tokens() {
+        let response: OAuthTokenResponse = serde_json::from_str(
+            r#"{"access_token":"Mk7-oauth-access-token-marker","token_type":"bearer","expires_in":3600,"refresh_token":"Mk7-oauth-refresh-token-marker","scope":"repo"}"#,
+        )
+        .unwrap();
+        let printed = format!("{response:?}");
+        for marker in [
+            "Mk7-oauth-access-token-marker",
+            "Mk7-oauth-refresh-token-marker",
+        ] {
+            assert!(
+                !printed.contains(marker),
+                "OAuthTokenResponse's Debug printed a token: {printed}"
+            );
+        }
+        assert!(printed.contains("repo"), "Debug lost the scope: {printed}");
+    }
+
+    #[test]
+    fn oauth_initiation_debug_does_not_print_a_credential_in_the_url() {
+        let initiation = OAuthInitiation {
+            authorization_url: "https://user:Mk7-initiation-url-marker@idp.example/authorize?x=1"
+                .into(),
+            state: "state-1".to_string(),
+        };
+        let printed = format!("{initiation:?}");
+        assert!(
+            !printed.contains("Mk7-initiation-url-marker"),
+            "OAuthInitiation's Debug printed a credential: {printed}"
+        );
+    }
+
+    #[test]
+    fn insecure_token_url_error_does_not_print_the_url_credential() {
+        let err =
+            ensure_secure_token_url("http://user:Mk7-insecure-token-url-marker@evil.example/token")
+                .expect_err("an http token URL off localhost is refused");
+        let printed = format!("{err} {err:?}");
+        assert!(
+            !printed.contains("Mk7-insecure-token-url-marker"),
+            "the insecure token URL error printed the URL's credential: {printed}"
+        );
+        assert!(
+            printed.contains("evil.example"),
+            "the error lost the host it refused: {printed}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod context_name_tests {
+    use super::*;
+
+    /// AEGIS ADR-132 Update (13) S11c: a label with surrounding space
+    /// removed; two labels equal, or equal ignoring case, each followed by
+    /// its first eight hex digits; an empty label the digits alone.
+    #[test]
+    fn context_names_tell_equal_labels_and_an_empty_label_apart() {
+        let id = |s: &str| CredentialBindingId(uuid::Uuid::parse_str(s).unwrap());
+        let a = id("aaaaaaaa-0000-4000-8000-000000000001");
+        let b = id("bbbbbbbb-0000-4000-8000-000000000002");
+        let c = id("cccccccc-0000-4000-8000-000000000003");
+        let d = id("dddddddd-0000-4000-8000-000000000004");
+        let e = id("eeeeeeee-0000-4000-8000-000000000005");
+        let f = id("ffffffff-0000-4000-8000-000000000006");
+        let names = context_names(&[
+            (a, " Play2 "),
+            (b, "Play2"),
+            (c, "Work notes"),
+            (d, "work NOTES"),
+            (e, "   "),
+            (f, "Solo"),
+        ]);
+        assert_eq!(
+            names,
+            vec![
+                "Play2 (aaaaaaaa)",
+                "Play2 (bbbbbbbb)",
+                "Work notes (cccccccc)",
+                "work NOTES (dddddddd)",
+                "eeeeeeee",
+                "Solo",
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod execution_token_tests {
+    use super::*;
+    use crate::domain::credential::{CredentialGrant, GrantTarget, OAuthPendingState};
+    use crate::domain::secrets::{DomainDynamicSecret, SecretStore, SecretsError};
+    use std::time::Duration;
+
+    /// No binding: an execution token is kept in the secret store alone.
+    struct NoBindings;
+
+    #[async_trait]
+    impl CredentialBindingRepository for NoBindings {
+        async fn save(&self, _: &UserCredentialBinding) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn find_by_id(
+            &self,
+            _: &CredentialBindingId,
+        ) -> anyhow::Result<Option<UserCredentialBinding>> {
+            Ok(None)
+        }
+        async fn find_by_owner(
+            &self,
+            _: &TenantId,
+            _: &str,
+        ) -> anyhow::Result<Vec<UserCredentialBinding>> {
+            Ok(Vec::new())
+        }
+        async fn find_active_grants_for_target(
+            &self,
+            _: &TenantId,
+            _: &str,
+            _: &CredentialProvider,
+            _: &GrantTarget,
+        ) -> anyhow::Result<Vec<CredentialGrant>> {
+            Ok(Vec::new())
+        }
+        async fn delete(&self, _: &CredentialBindingId) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn save_oauth_state(
+            &self,
+            _: &str,
+            _: &CredentialBindingId,
+            _: &str,
+            _: &str,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn find_oauth_state(&self, _: &str) -> anyhow::Result<Option<OAuthPendingState>> {
+            Ok(None)
+        }
+        async fn delete_oauth_state(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn delete_expired_oauth_states(
+            &self,
+            _: chrono::DateTime<Utc>,
+        ) -> anyhow::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    /// A KV store that keeps, reads and deletes by `engine/path`.
+    #[derive(Default)]
+    struct Kv(std::sync::Mutex<HashMap<String, HashMap<String, SensitiveString>>>);
+
+    #[async_trait]
+    impl SecretStore for Kv {
+        async fn read(
+            &self,
+            engine: &str,
+            path: &str,
+        ) -> Result<HashMap<String, SensitiveString>, SecretsError> {
+            let key = format!("{engine}/{path}");
+            self.0
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .ok_or(SecretsError::SecretNotFound { path: key })
+        }
+        async fn write(
+            &self,
+            engine: &str,
+            path: &str,
+            secret: HashMap<String, SensitiveString>,
+        ) -> Result<(), SecretsError> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(format!("{engine}/{path}"), secret);
+            Ok(())
+        }
+        async fn delete(&self, engine: &str, path: &str) -> Result<(), SecretsError> {
+            self.0.lock().unwrap().remove(&format!("{engine}/{path}"));
+            Ok(())
+        }
+        async fn generate_dynamic(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<DomainDynamicSecret, SecretsError> {
+            Err(SecretsError::DynamicSecretError("not kept".into()))
+        }
+        async fn renew_lease(&self, _: &str, _: Duration) -> Result<Duration, SecretsError> {
+            Err(SecretsError::DynamicSecretError("not kept".into()))
+        }
+        async fn revoke_lease(&self, _: &str) -> Result<(), SecretsError> {
+            Ok(())
+        }
+        async fn transit_sign(&self, _: &str, _: &[u8]) -> Result<String, SecretsError> {
+            Err(SecretsError::TransitError("not kept".into()))
+        }
+        async fn transit_verify(&self, _: &str, _: &[u8], _: &str) -> Result<bool, SecretsError> {
+            Err(SecretsError::TransitError("not kept".into()))
+        }
+        async fn transit_encrypt(&self, _: &str, _: &[u8]) -> Result<String, SecretsError> {
+            Err(SecretsError::TransitError("not kept".into()))
+        }
+        async fn transit_decrypt(&self, _: &str, _: &str) -> Result<Vec<u8>, SecretsError> {
+            Err(SecretsError::TransitError("not kept".into()))
+        }
+    }
+
+    /// AEGIS ADR-147 Update `execution-token-2026-10-17` X3, X4: the child's
+    /// secret is kept in the secret store under its person's path keyed by
+    /// the execution id, read back for that execution and person only, and
+    /// gone once deleted.
+    #[tokio::test]
+    async fn execution_token_is_kept_by_execution_id_read_back_and_deleted() {
+        let kv = Arc::new(Kv::default());
+        let event_bus = Arc::new(EventBus::new(16));
+        let mut events = event_bus.subscribe();
+        let secrets = Arc::new(SecretsManager::from_store(kv.clone(), event_bus.clone()));
+        let service = StandardCredentialManagementService::new(
+            Arc::new(NoBindings),
+            secrets,
+            event_bus,
+            Arc::new(OAuthProviderRegistry::new()),
+        );
+        let tenant = TenantId::consumer();
+        let run = uuid::Uuid::new_v4();
+        let token = ExecutionToken {
+            token_id: "7d1e0c4a-0000-4000-8000-00000000000a".to_string(),
+            secret: SensitiveString::new("child-secret-of-the-run"),
+            user_id: "5a5a5a5a-0000-4000-8000-00000000000b".to_string(),
+        };
+        service
+            .store_execution_token(&tenant, "the-person", run, &token)
+            .await
+            .expect("the child's secret is kept");
+        let keys: Vec<String> = kv.0.lock().unwrap().keys().cloned().collect();
+        let path = execution_token_path(&tenant, "the-person", run);
+        assert_eq!(
+            path.path,
+            format!("users/{}/the-person/executions/{run}", tenant.as_str()),
+            "the child's secret is not kept keyed by the execution id"
+        );
+        assert_eq!(
+            keys,
+            vec![format!("{}/{}", path.effective_mount(), path.path)],
+            "the child's secret is not kept at its path"
+        );
+        let kept = service
+            .execution_token(&tenant, "the-person", run)
+            .await
+            .unwrap()
+            .expect("the run's child is read back");
+        assert_eq!(kept.secret.expose(), "child-secret-of-the-run");
+        assert_eq!(kept.token_id, token.token_id);
+        assert_eq!(kept.user_id, token.user_id);
+        // The secret store's own events name the path, never the secret.
+        let mut seen = 0;
+        while let Ok(event) = events.try_recv() {
+            seen += 1;
+            assert!(
+                !format!("{event:?}").contains("child-secret-of-the-run"),
+                "an event carries the child's secret: {event:?}"
+            );
+        }
+        assert!(seen > 0, "the secret store published no event");
+        assert!(service
+            .execution_token(&tenant, "another-person", run)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(service
+            .execution_token(&tenant, "the-person", uuid::Uuid::new_v4())
+            .await
+            .unwrap()
+            .is_none());
+        service
+            .delete_execution_token(&tenant, "the-person", run)
+            .await
+            .unwrap();
+        assert!(
+            kv.0.lock().unwrap().is_empty(),
+            "the child's secret was not deleted"
+        );
+        assert!(service
+            .execution_token(&tenant, "the-person", run)
+            .await
+            .unwrap()
+            .is_none());
+        // Deleting a child already gone is no failure.
+        service
+            .delete_execution_token(&tenant, "the-person", run)
+            .await
+            .unwrap();
+    }
+}

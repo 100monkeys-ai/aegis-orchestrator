@@ -1,0 +1,486 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! # Tool approval service (AEGIS ADR-126)
+//!
+//! The application half of the approval gate:
+//!
+//! - [`ToolApprovalService::gate`] is called by the tool dispatch path for a
+//!   gated call, after the security context allowed it and before the
+//!   inner-loop judge (D2). It refuses a call with no initiating user, lets a
+//!   call matching the user's "always allow" proceed (an `auto_allowed` row),
+//!   refuses at once a call matching the user's "always deny" (an
+//!   `auto_denied` row; nothing runs), and otherwise stores a `pending` row
+//!   and tells the caller to return `approval_pending`.
+//! - [`ToolApprovalService::decide`] takes the user's answer (D4). "once" and
+//!   "always" run the stored call through an [`ApprovedCallRunner`] (the
+//!   dispatch stages after the gate, as the request's user, with the stored
+//!   arguments) and record its result; "always" also writes an allow policy;
+//!   "deny" runs nothing; "always_deny" runs nothing and writes a deny
+//!   policy. A policy written replaces any standing choice on the same key.
+//! - [`ToolApprovalService::expire_stale`] expires requests pending for
+//!   72 hours; the daemon runs it every ten minutes
+//!   ([`ToolApprovalService::sweep_expired`], run by the `tool-approval-expiry` cluster duty).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+
+use crate::domain::agent::AgentId;
+use crate::domain::events::MCPToolEvent;
+use crate::domain::execution::{ExecutionContexts, ExecutionId, ServerChoice};
+use crate::domain::repository::RepositoryError;
+use crate::domain::tenant::TenantId;
+use crate::domain::tool_approval::{
+    ApprovalContract, ToolApprovalDecision, ToolApprovalId, ToolApprovalPolicy,
+    ToolApprovalPolicyEffect, ToolApprovalPolicyId, ToolApprovalRepository, ToolApprovalRequest,
+    ToolApprovalStatus, PENDING_APPROVAL_TTL_HOURS,
+};
+use crate::infrastructure::event_bus::EventBus;
+
+/// How often the daemon expires stale pending requests (ADR-126 D3).
+pub const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(600);
+
+/// The error code a gated call with no initiating user is refused with
+/// (ADR-126 D1).
+pub const APPROVAL_REQUIRES_USER: &str = "approval_requires_user";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ToolApprovalError {
+    /// The call's execution has no initiating user to ask.
+    #[error("{APPROVAL_REQUIRES_USER}: tool '{0}' requires its user's approval, and this call has no initiating user")]
+    RequiresUser(String),
+    /// No such request or policy for this caller (another user's is answered
+    /// the same way).
+    #[error("not found")]
+    NotFound,
+    /// The request was already answered.
+    #[error("approval request already decided: {0}")]
+    AlreadyDecided(ToolApprovalStatus),
+    /// The request waited 72 hours with no answer; it is never run.
+    #[error("approval request expired")]
+    Expired,
+    #[error("approval store: {0}")]
+    Repository(#[from] RepositoryError),
+}
+
+/// A call the gate is asked about.
+#[derive(Debug, Clone)]
+pub struct GatedCall<'a> {
+    pub tenant_id: &'a TenantId,
+    /// The execution's initiating user, if any.
+    pub user_sub: Option<&'a str>,
+    pub execution_id: ExecutionId,
+    pub agent_id: AgentId,
+    pub tool_name: &'a str,
+    pub arguments: &'a Value,
+    pub security_context_name: &'a str,
+    /// The Zaru conversation the call was made in, from the call's
+    /// `_meta.conversation_id` when its session has no execution record;
+    /// none for a call no conversation started (ADR-126, Update of
+    /// 2026-10-07 (2), clauses 1 and 2).
+    pub conversation_id: Option<&'a str>,
+    /// The profile the call carries: the run's, or a conversation call's
+    /// `_meta.profile`; none for a call on raw bindings (AEGIS ADR-140 D9).
+    /// A standing choice matches only calls carrying the profile it was made
+    /// in, and one made on raw bindings only raw-binding calls.
+    pub profile_id: Option<uuid::Uuid>,
+    /// The conversation's choice of bindings, its `_meta.contexts` as the
+    /// invoke route admitted it (AEGIS ADR-132 S11a), for a call of a
+    /// session with no execution record and no profile; none for a call of
+    /// an execution with a record, for a call on a profile, and for a call
+    /// that carried none (AEGIS ADR-126, Update of 2026-10-14, clause 1).
+    /// The approved re-run acts under it.
+    pub contexts: Option<Value>,
+    /// What the tool declares to the gate: its binding argument and its
+    /// summary's arguments (ADR-126, Update of 2026-10-04, clause 1).
+    pub contract: ApprovalContract,
+}
+
+/// A call's choice of bindings as a stored call keeps it (AEGIS ADR-126,
+/// Update of 2026-10-14, clause 1): the `contexts` object ADR-132 S11a
+/// admits, each server naming `null` or the list of its chosen binding ids
+/// in the person's order (a one-element list means the bare id). Read back
+/// by [`ExecutionContexts::from_value`] it is the same choice.
+pub fn stored_contexts(contexts: &ExecutionContexts) -> Value {
+    Value::Object(
+        contexts
+            .servers()
+            .filter_map(|(server, choice)| {
+                let value = match choice {
+                    ServerChoice::Bindings(ids) => Value::Array(
+                        ids.iter()
+                            .map(|id| Value::String(id.0.to_string()))
+                            .collect(),
+                    ),
+                    ServerChoice::None => Value::Null,
+                    // A server the call named nothing for is left out, so
+                    // the re-run takes the grant path for it as the call did.
+                    ServerChoice::NotGiven => return None,
+                };
+                Some((server.to_string(), value))
+            })
+            .collect(),
+    )
+}
+
+/// What the dispatch path does with a gated call.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GateOutcome {
+    /// An "always allow" policy matched: run the call; its `auto_allowed`
+    /// row is `approval_id`, whose outcome the caller records.
+    Proceed { approval_id: ToolApprovalId },
+    /// Stored as pending: return `result` (`approval_pending`) at once.
+    Pending { result: Value },
+    /// An "always deny" policy matched: return `result` (`auto_denied`) at
+    /// once; the call never runs.
+    Denied { result: Value },
+}
+
+/// Runs a stored call through the dispatch stages after the gate, with the
+/// stored arguments, as the request's user. Implemented by the tool
+/// invocation service.
+#[async_trait]
+pub trait ApprovedCallRunner: Send + Sync {
+    async fn run_approved_call(&self, request: &ToolApprovalRequest) -> Result<Value, String>;
+}
+
+pub struct ToolApprovalService {
+    repo: Arc<dyn ToolApprovalRepository>,
+    event_bus: Arc<EventBus>,
+    /// The remote servers' former names (Carbon Forge ADR-0198, Update of
+    /// 2026-10-21, R3 step 1): a policy stored for a tool by a former name
+    /// of its server answers the call of the server's own tool.
+    former_names: crate::domain::node_config::FormerNames,
+}
+
+impl ToolApprovalService {
+    pub fn new(repo: Arc<dyn ToolApprovalRepository>, event_bus: Arc<EventBus>) -> Self {
+        Self {
+            repo,
+            event_bus,
+            former_names: Default::default(),
+        }
+    }
+
+    /// Wire in the remote servers' former names (Carbon Forge ADR-0198,
+    /// Update of 2026-10-21, R3 step 1).
+    pub fn with_former_names(
+        mut self,
+        former_names: crate::domain::node_config::FormerNames,
+    ) -> Self {
+        self.former_names = former_names;
+        self
+    }
+
+    /// The gate (ADR-126 D2), for a call of a gated tool.
+    pub async fn gate(&self, call: GatedCall<'_>) -> Result<GateOutcome, ToolApprovalError> {
+        let user_sub = call
+            .user_sub
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolApprovalError::RequiresUser(call.tool_name.to_string()))?;
+        let binding_id = call.contract.binding_of(call.arguments);
+        let now = Utc::now();
+        // Carbon Forge ADR-0198, Update of 2026-10-21, R3 step 1: the tool by
+        // its server's own name first, then by each former name of it.
+        let mut policy = None;
+        for tool_name in self.former_names.spellings(call.tool_name) {
+            policy = self
+                .repo
+                .find_active_policy(
+                    call.tenant_id,
+                    user_sub,
+                    &tool_name,
+                    binding_id.as_deref(),
+                    call.profile_id,
+                )
+                .await?;
+            if policy.is_some() {
+                break;
+            }
+        }
+        // AEGIS ADR-139 N9: the schedule whose run made the call, from the
+        // run's record, as the conversation is.
+        let schedule_id = self.repo.schedule_of_run(call.execution_id).await?;
+        let mut request = ToolApprovalRequest {
+            id: ToolApprovalId::new(),
+            tenant_id: call.tenant_id.clone(),
+            user_sub: user_sub.to_string(),
+            execution_id: call.execution_id,
+            agent_id: call.agent_id,
+            tool_name: call.tool_name.to_string(),
+            arguments: call.arguments.clone(),
+            summary: call.contract.summarize(call.tool_name, call.arguments),
+            binding_id,
+            security_context_name: call.security_context_name.to_string(),
+            conversation_id: call.conversation_id.map(str::to_string),
+            schedule_id,
+            schedule_name: None,
+            profile_id: call.profile_id,
+            contexts: call.contexts,
+            policy_id: None,
+            status: ToolApprovalStatus::Pending,
+            created_at: now,
+            decided_at: None,
+            decided_by: None,
+            result: None,
+            error: None,
+        };
+        if let Some(policy) = policy
+            .as_ref()
+            .filter(|p| p.effect == ToolApprovalPolicyEffect::Deny)
+        {
+            request.status = ToolApprovalStatus::AutoDenied;
+            request.policy_id = Some(policy.id);
+            request.decided_at = Some(now);
+            self.repo.insert_request(&request).await?;
+            tracing::info!(
+                approval_id = %request.id,
+                policy_id = %policy.id,
+                tool_name = %request.tool_name,
+                "Gated tool call refused by the user's always-deny policy"
+            );
+            return Ok(GateOutcome::Denied {
+                result: serde_json::json!({
+                    "status": ToolApprovalStatus::AutoDenied.as_str(),
+                    "approval_id": request.id.to_string(),
+                    "summary": request.summary,
+                }),
+            });
+        }
+        if let Some(policy) = policy {
+            request.status = ToolApprovalStatus::AutoAllowed;
+            request.policy_id = Some(policy.id);
+            request.decided_at = Some(now);
+            self.repo.insert_request(&request).await?;
+            tracing::info!(
+                approval_id = %request.id,
+                policy_id = %policy.id,
+                tool_name = %request.tool_name,
+                "Gated tool call allowed by the user's always-allow policy"
+            );
+            return Ok(GateOutcome::Proceed {
+                approval_id: request.id,
+            });
+        }
+        self.repo.insert_request(&request).await?;
+        tracing::info!(
+            approval_id = %request.id,
+            tool_name = %request.tool_name,
+            execution_id = %request.execution_id,
+            "Gated tool call stored pending its user's approval"
+        );
+        self.event_bus
+            .publish_mcp_event(MCPToolEvent::ApprovalRequested {
+                approval_id: request.id,
+                execution_id: request.execution_id,
+                agent_id: request.agent_id,
+                tenant_id: request.tenant_id.clone(),
+                user_sub: request.user_sub.clone(),
+                tool_name: request.tool_name.clone(),
+                summary: request.summary.clone(),
+                requested_at: now,
+            });
+        Ok(GateOutcome::Pending {
+            result: serde_json::json!({
+                "status": "approval_pending",
+                "approval_id": request.id.to_string(),
+                "summary": request.summary,
+            }),
+        })
+    }
+
+    /// Record what an allowed call returned.
+    pub async fn record_outcome(
+        &self,
+        id: ToolApprovalId,
+        outcome: &Result<Value, String>,
+    ) -> Result<(), ToolApprovalError> {
+        match outcome {
+            Ok(value) => self.repo.record_outcome(id, Some(value), None).await?,
+            Err(error) => self.repo.record_outcome(id, None, Some(error)).await?,
+        }
+        Ok(())
+    }
+
+    /// One request, if it is `user_sub`'s in `tenant_id`.
+    pub async fn get_for_user(
+        &self,
+        id: ToolApprovalId,
+        tenant_id: &TenantId,
+        user_sub: &str,
+    ) -> Result<ToolApprovalRequest, ToolApprovalError> {
+        match self.repo.find_request(id).await? {
+            Some(request) if request.belongs_to(tenant_id, user_sub) => Ok(request),
+            _ => Err(ToolApprovalError::NotFound),
+        }
+    }
+
+    pub async fn list_for_user(
+        &self,
+        tenant_id: &TenantId,
+        user_sub: &str,
+        status: Option<ToolApprovalStatus>,
+    ) -> Result<Vec<ToolApprovalRequest>, ToolApprovalError> {
+        Ok(self
+            .repo
+            .list_requests_for_user(tenant_id, user_sub, status)
+            .await?)
+    }
+
+    /// Every user's requests: an operator's read (ADR-126 D4).
+    pub async fn list_all(
+        &self,
+        status: Option<ToolApprovalStatus>,
+    ) -> Result<Vec<ToolApprovalRequest>, ToolApprovalError> {
+        Ok(self.repo.list_requests(status).await?)
+    }
+
+    /// The user's answer (ADR-126 D4). Only the request's own user reaches
+    /// it; anyone else is answered [`ToolApprovalError::NotFound`].
+    pub async fn decide(
+        &self,
+        id: ToolApprovalId,
+        tenant_id: &TenantId,
+        user_sub: &str,
+        decision: ToolApprovalDecision,
+        runner: &dyn ApprovedCallRunner,
+    ) -> Result<ToolApprovalRequest, ToolApprovalError> {
+        let request = self.get_for_user(id, tenant_id, user_sub).await?;
+        let now = Utc::now();
+        match request.status {
+            ToolApprovalStatus::Pending if request.is_stale(now) => {
+                if let Some(expired) = self
+                    .repo
+                    .decide_pending(id, ToolApprovalStatus::Expired, None, now)
+                    .await?
+                {
+                    self.publish_decided(&expired);
+                }
+                return Err(ToolApprovalError::Expired);
+            }
+            ToolApprovalStatus::Pending => {}
+            ToolApprovalStatus::Expired => return Err(ToolApprovalError::Expired),
+            decided => return Err(ToolApprovalError::AlreadyDecided(decided)),
+        }
+
+        // The pending row is claimed before anything runs, so two answers
+        // never both run the call.
+        let Some(mut decided) = self
+            .repo
+            .decide_pending(id, decision.status(), Some(user_sub), now)
+            .await?
+        else {
+            let current = self.get_for_user(id, tenant_id, user_sub).await?;
+            return Err(match current.status {
+                ToolApprovalStatus::Expired => ToolApprovalError::Expired,
+                status => ToolApprovalError::AlreadyDecided(status),
+            });
+        };
+        self.publish_decided(&decided);
+
+        if let Some(effect) = decision.policy_effect() {
+            let policy = ToolApprovalPolicy {
+                id: ToolApprovalPolicyId::new(),
+                tenant_id: decided.tenant_id.clone(),
+                user_sub: decided.user_sub.clone(),
+                tool_name: decided.tool_name.clone(),
+                binding_id: decided.binding_id.clone(),
+                // AEGIS ADR-140 D9: the choice is the profile's the call
+                // carried, or the raw bindings' when it carried none.
+                profile_id: decided.profile_id,
+                effect,
+                created_at: now,
+                created_by: user_sub.to_string(),
+                revoked_at: None,
+            };
+            self.repo.insert_policy(&policy).await?;
+        }
+
+        if decision.runs_the_call() {
+            let outcome = runner.run_approved_call(&decided).await;
+            self.record_outcome(decided.id, &outcome).await?;
+            match outcome {
+                Ok(value) => decided.result = Some(value),
+                Err(error) => decided.error = Some(error),
+            }
+        }
+        Ok(decided)
+    }
+
+    pub async fn list_policies(
+        &self,
+        tenant_id: &TenantId,
+        user_sub: &str,
+    ) -> Result<Vec<ToolApprovalPolicy>, ToolApprovalError> {
+        Ok(self.repo.list_active_policies(tenant_id, user_sub).await?)
+    }
+
+    pub async fn revoke_policy(
+        &self,
+        id: ToolApprovalPolicyId,
+        tenant_id: &TenantId,
+        user_sub: &str,
+    ) -> Result<(), ToolApprovalError> {
+        if self
+            .repo
+            .revoke_policy(id, tenant_id, user_sub, Utc::now())
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(ToolApprovalError::NotFound)
+        }
+    }
+
+    /// Revoke every standing choice the user made in `profile_id`, as
+    /// deleting that profile does (AEGIS ADR-140 D9); how many were revoked.
+    pub async fn revoke_profile_policies(
+        &self,
+        tenant_id: &TenantId,
+        user_sub: &str,
+        profile_id: uuid::Uuid,
+    ) -> Result<u64, ToolApprovalError> {
+        Ok(self
+            .repo
+            .revoke_profile_policies(tenant_id, user_sub, profile_id, Utc::now())
+            .await?)
+    }
+
+    /// Expire every request pending since before `now` minus 72 hours;
+    /// returns how many were expired.
+    pub async fn expire_stale(&self, now: DateTime<Utc>) -> Result<usize, ToolApprovalError> {
+        let cutoff = now - chrono::Duration::hours(PENDING_APPROVAL_TTL_HOURS);
+        let expired = self.repo.expire_pending_before(cutoff, now).await?;
+        for request in &expired {
+            self.publish_decided(request);
+        }
+        Ok(expired.len())
+    }
+
+    /// One expiry sweep: [`Self::expire_stale`] now, as the
+    /// `tool-approval-expiry` cluster duty runs it every
+    /// [`EXPIRY_SWEEP_INTERVAL`] (ADR-152 D2).
+    pub async fn sweep_expired(&self) {
+        match self.expire_stale(Utc::now()).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(expired = n, "Expired stale tool approval requests"),
+            Err(e) => tracing::warn!(error = %e, "Tool approval expiry sweep failed"),
+        }
+    }
+
+    fn publish_decided(&self, request: &ToolApprovalRequest) {
+        self.event_bus
+            .publish_mcp_event(MCPToolEvent::ApprovalDecided {
+                approval_id: request.id,
+                execution_id: request.execution_id,
+                agent_id: request.agent_id,
+                tool_name: request.tool_name.clone(),
+                status: request.status,
+                decided_by: request.decided_by.clone(),
+                decided_at: request.decided_at.unwrap_or_else(Utc::now),
+            });
+    }
+}

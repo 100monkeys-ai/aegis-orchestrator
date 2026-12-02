@@ -1,0 +1,1821 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! Repository Implementations
+//!
+//! This module provides infrastructure implementations of repository abstractions
+//! defined in the domain layer, following the Repository pattern from DDD.
+//!
+//! # Architecture
+//!
+//! - **Layer:** Infrastructure
+//! - **Purpose:** Persist and retrieve domain aggregates
+//! - **Pattern:** Repository (DDD), Adapter (Hexagonal Architecture)
+//!
+//! # Available Implementations
+//!
+//! ## PostgreSQL Repositories
+//!
+//! Production-ready implementations backed by PostgreSQL:
+//! - **PostgresAgentRepository** - Agent manifest persistence
+//! - **PostgresExecutionRepository** - Execution state and history
+//! - **PostgresWorkflowRepository** - Workflow definitions and versions
+//! - **PostgresWorkflowExecutionRepository** - Workflow execution state
+//!
+//! ## In-Memory Repositories
+//!
+//! Lightweight implementations for testing and development:
+//! - **InMemoryAgentRepository** - Thread-safe HashMap-backed storage
+//! - **InMemoryExecutionRepository** - Ephemeral execution tracking
+//! - **InMemoryWorkflowRepository** - Workflow definition cache
+//!
+//! # Usage
+//!
+//! ```ignore
+//! use sqlx::PgPool;
+//! use repositories::PostgresAgentRepository;
+//!
+//! let pool = PgPool::connect(&database_url).await?;
+//! let repo = PostgresAgentRepository::new(pool);
+//!
+//! // Repository implements AgentRepository trait
+//! let agent = repo.find_by_id(agent_id).await?;
+//! ```
+//!
+//! # Design Principles
+//!
+//! 1. **Technology Agnostic**: Domain layer has no knowledge of persistence
+//! 2. **Transactional Consistency**: Operations are atomic where possible
+//! 3. **Error Mapping**: Infrastructure errors mapped to domain RepositoryError
+//! 4. **Connection Pooling**: Efficient database connection management
+
+pub mod former_names_migration;
+pub mod postgres_agent;
+pub mod postgres_api_key;
+pub mod postgres_billing;
+pub use postgres_billing::{BillingRepository, PostgresBillingRepository};
+pub mod postgres_canvas;
+pub mod postgres_credential;
+pub mod postgres_execution;
+pub mod postgres_git_repo;
+pub mod postgres_goal;
+pub mod postgres_host_state;
+pub mod postgres_operator_escalation;
+pub mod postgres_profile;
+pub mod postgres_provider_state;
+pub mod postgres_realm;
+pub mod postgres_schedule;
+pub mod postgres_script;
+pub mod postgres_storage_event;
+pub mod postgres_team;
+pub mod postgres_tenant;
+pub mod postgres_tool_approval;
+pub mod postgres_vault_audit;
+pub mod postgres_volume;
+pub mod postgres_webhook_source;
+pub use postgres_api_key::PostgresApiKeyRepository;
+pub use postgres_canvas::PostgresCanvasSessionRepository;
+pub use postgres_credential::PostgresCredentialBindingRepository;
+pub use postgres_git_repo::PostgresGitRepoBindingRepository;
+pub use postgres_realm::PostgresRealmRepository;
+pub use postgres_script::PostgresScriptRepository;
+pub use postgres_team::{PgMembershipRepository, PgTeamInvitationRepository, PgTeamRepository};
+pub mod postgres_workflow;
+pub mod postgres_workflow_execution;
+
+use crate::domain::agent::AgentStatus;
+use crate::domain::agent::{Agent, AgentId, AgentScope};
+use crate::domain::execution::{Execution, ExecutionId};
+use crate::domain::repository::{AgentListing, StatusFilter, WorkflowListing};
+use crate::domain::repository::{
+    AgentRepository, ExecutionRepository, RepositoryError, StorageEventRepository,
+    WorkflowRepository,
+};
+use crate::domain::tenant::TenantId;
+use crate::domain::workflow::{Workflow, WorkflowId, WorkflowScope, WorkflowStatus};
+use async_trait::async_trait;
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+#[derive(Clone)]
+pub struct InMemoryAgentRepository {
+    agents: Arc<RwLock<HashMap<TenantId, HashMap<AgentId, Agent>>>>,
+}
+
+impl InMemoryAgentRepository {
+    pub fn new() -> Self {
+        Self {
+            agents: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+}
+
+impl Default for InMemoryAgentRepository {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl AgentRepository for InMemoryAgentRepository {
+    async fn save_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        agent: &Agent,
+    ) -> Result<(), RepositoryError> {
+        let mut agents = self.agents.write().unwrap();
+        agents
+            .entry(tenant_id.clone())
+            .or_default()
+            .insert(agent.id, agent.clone());
+        Ok(())
+    }
+
+    async fn find_by_id_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: AgentId,
+    ) -> Result<Option<Agent>, RepositoryError> {
+        let agents = self.agents.read().unwrap();
+        Ok(agents
+            .get(tenant_id)
+            .and_then(|tenant_agents| tenant_agents.get(&id))
+            .cloned())
+    }
+
+    async fn find_by_name_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+    ) -> Result<Option<Agent>, RepositoryError> {
+        // AEGIS ADR-148: the newest live row of the name by `created_at`,
+        // never the greatest version text.
+        let agents = self.agents.read().unwrap();
+        Ok(agents.get(tenant_id).and_then(|tenant_agents| {
+            tenant_agents
+                .values()
+                .filter(|a| a.name == name && a.status != AgentStatus::Archived)
+                .max_by_key(|a| a.created_at)
+                .cloned()
+        }))
+    }
+
+    async fn find_by_name_and_version_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+        version: &str,
+    ) -> Result<Option<Agent>, RepositoryError> {
+        let agents = self.agents.read().unwrap();
+        Ok(agents.get(tenant_id).and_then(|tenant_agents| {
+            tenant_agents
+                .values()
+                .find(|a| a.name == name && a.manifest.metadata.version == version)
+                .cloned()
+        }))
+    }
+
+    async fn list_all_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Vec<Agent>, RepositoryError> {
+        self.list_by_status(AgentListing::Tenant(tenant_id), StatusFilter::Active)
+            .await
+    }
+
+    async fn list_all(&self) -> Result<Vec<Agent>, RepositoryError> {
+        self.list_by_status(AgentListing::All, StatusFilter::Active)
+            .await
+    }
+
+    async fn list_by_name_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+    ) -> Result<Vec<Agent>, RepositoryError> {
+        let agents = self.agents.read().unwrap();
+        let mut rows: Vec<Agent> = agents
+            .get(tenant_id)
+            .into_iter()
+            .flat_map(|tenant_agents| tenant_agents.values())
+            .filter(|a| a.name == name)
+            .cloned()
+            .collect();
+        rows.sort_by_key(|a| Reverse(a.created_at));
+        Ok(rows)
+    }
+
+    async fn list_by_status(
+        &self,
+        listing: AgentListing<'_>,
+        filter: StatusFilter,
+    ) -> Result<Vec<Agent>, RepositoryError> {
+        let agents = self.agents.read().unwrap();
+        let system_tid = TenantId::system();
+        let mut result: Vec<Agent> = Vec::new();
+        for (tid, tenant_agents) in agents.iter() {
+            for a in tenant_agents.values() {
+                let listed = match listing {
+                    AgentListing::All => true,
+                    AgentListing::Tenant(tenant_id) => tid == tenant_id,
+                    AgentListing::Visible(tenant_id) => match &a.scope {
+                        AgentScope::Tenant => tid == tenant_id,
+                        AgentScope::Global => tid == &system_tid,
+                    },
+                };
+                if listed && filter.admits_agent(&a.status) {
+                    result.push(a.clone());
+                }
+            }
+        }
+        result.sort_by(|a, b| a.name.cmp(&b.name).then(b.created_at.cmp(&a.created_at)));
+        Ok(result)
+    }
+
+    async fn delete_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: AgentId,
+    ) -> Result<(), RepositoryError> {
+        let mut agents = self.agents.write().unwrap();
+        if let Some(tenant_agents) = agents.get_mut(tenant_id) {
+            tenant_agents.remove(&id);
+        }
+        Ok(())
+    }
+
+    async fn list_versions_for_tenant(
+        &self,
+        _tenant_id: &TenantId,
+        _agent_id: AgentId,
+    ) -> Result<Vec<crate::domain::repository::AgentVersion>, RepositoryError> {
+        // In-memory repo does not track version history
+        Ok(Vec::new())
+    }
+
+    async fn list_visible_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Vec<Agent>, RepositoryError> {
+        self.list_by_status(AgentListing::Visible(tenant_id), StatusFilter::Active)
+            .await
+    }
+
+    async fn update_scope(
+        &self,
+        id: AgentId,
+        new_scope: AgentScope,
+        new_tenant_id: &TenantId,
+    ) -> Result<(), RepositoryError> {
+        let mut agents = self.agents.write().unwrap();
+        // Find and remove the agent from its current tenant bucket
+        let mut found: Option<Agent> = None;
+        for tenant_agents in agents.values_mut() {
+            if let Some(agent) = tenant_agents.remove(&id) {
+                found = Some(agent);
+                break;
+            }
+        }
+        if let Some(mut agent) = found {
+            agent.scope = new_scope;
+            agent.tenant_id = new_tenant_id.clone();
+            agents
+                .entry(new_tenant_id.clone())
+                .or_default()
+                .insert(id, agent);
+        }
+        Ok(())
+    }
+
+    async fn resolve_by_name(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+    ) -> Result<Option<Agent>, RepositoryError> {
+        let agents = self.agents.read().unwrap();
+        let system_tid = TenantId::system();
+
+        // Priority: tenant-scoped > global
+        let mut tenant_match: Option<Agent> = None;
+        let mut global_match: Option<Agent> = None;
+
+        // AEGIS ADR-148: live rows only, the newest by `created_at`.
+        let newer = |current: &Option<Agent>, agent: &Agent| {
+            current
+                .as_ref()
+                .is_none_or(|c| agent.created_at > c.created_at)
+        };
+        for (tid, tenant_agents) in agents.iter() {
+            for agent in tenant_agents
+                .values()
+                .filter(|a| a.name == name && a.status != AgentStatus::Archived)
+            {
+                match &agent.scope {
+                    AgentScope::Tenant => {
+                        if tid == tenant_id && newer(&tenant_match, agent) {
+                            tenant_match = Some(agent.clone());
+                        }
+                    }
+                    AgentScope::Global => {
+                        if tid == &system_tid && newer(&global_match, agent) {
+                            global_match = Some(agent.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(tenant_match.or(global_match))
+    }
+
+    async fn find_by_id_visible(
+        &self,
+        tenant_id: &TenantId,
+        id: AgentId,
+    ) -> Result<Option<Agent>, RepositoryError> {
+        if let Some(agent) = self.find_by_id_for_tenant(tenant_id, id).await? {
+            return Ok(Some(agent));
+        }
+        let system_tenant = TenantId::system();
+        if tenant_id.as_str() != "aegis-system" {
+            return self.find_by_id_for_tenant(&system_tenant, id).await;
+        }
+        Ok(None)
+    }
+
+    async fn count_active(&self, tenant_id: &TenantId) -> Result<u64, RepositoryError> {
+        let agents = self.agents.read().unwrap();
+        let count = agents
+            .get(tenant_id)
+            .map(|tenant_agents| {
+                tenant_agents
+                    .values()
+                    .filter(|a| matches!(a.status, crate::domain::agent::AgentStatus::Active))
+                    .count() as u64
+            })
+            .unwrap_or(0);
+        Ok(count)
+    }
+}
+
+// AgentLifecycleService implementation for in-memory use
+use crate::application::agent::AgentLifecycleService;
+use crate::domain::agent::AgentManifest;
+
+#[async_trait]
+impl AgentLifecycleService for InMemoryAgentRepository {
+    async fn deploy_agent_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        manifest: AgentManifest,
+        force: bool,
+        scope: AgentScope,
+        _caller_identity: Option<&crate::domain::iam::UserIdentity>,
+    ) -> anyhow::Result<AgentId> {
+        if let Some(existing) = self
+            .find_by_name_for_tenant(tenant_id, &manifest.metadata.name)
+            .await?
+        {
+            let existing_version = &existing.manifest.metadata.version;
+            let incoming_version = &manifest.metadata.version;
+
+            if existing_version == incoming_version {
+                if !force {
+                    anyhow::bail!(
+                        "Agent '{}' version '{}' is already deployed (ID: {}). \
+                         Use --force to overwrite it.",
+                        existing.name,
+                        existing_version,
+                        existing.id.0
+                    );
+                }
+                let mut updated = existing.clone();
+                updated.update_manifest(manifest);
+                self.save_for_tenant(tenant_id, &updated)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to save agent: {e}"))?;
+                return Ok(updated.id);
+            }
+
+            // Different version — update in place (preserve existing scope).
+            let mut updated = existing.clone();
+            updated.update_manifest(manifest);
+            self.save_for_tenant(tenant_id, &updated)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to save agent: {e}"))?;
+            return Ok(updated.id);
+        }
+
+        let mut agent = Agent::new(manifest);
+        agent.scope = scope;
+        agent.tenant_id = tenant_id.clone();
+        let id = agent.id;
+        self.save_for_tenant(tenant_id, &agent)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to save agent: {e}"))?;
+        Ok(id)
+    }
+
+    async fn get_agent_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: AgentId,
+    ) -> anyhow::Result<Agent> {
+        self.find_by_id_for_tenant(tenant_id, id)
+            .await
+            .map_err(|e| anyhow::anyhow!("Repository error: {e}"))?
+            .ok_or_else(|| anyhow::anyhow!("Agent not found"))
+    }
+
+    async fn update_agent_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: AgentId,
+        manifest: AgentManifest,
+    ) -> anyhow::Result<()> {
+        let mut agent = self.get_agent_for_tenant(tenant_id, id).await?;
+        agent.update_manifest(manifest);
+        self.save_for_tenant(tenant_id, &agent)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to update agent: {e}"))
+    }
+
+    async fn delete_agent_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: AgentId,
+    ) -> anyhow::Result<()> {
+        self.delete_for_tenant(tenant_id, id)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to delete agent: {e}"))
+    }
+
+    async fn list_agents_for_tenant(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<Agent>> {
+        self.list_all_for_tenant(tenant_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to list agents: {e}"))
+    }
+
+    async fn list_agents_visible_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+    ) -> anyhow::Result<Vec<Agent>> {
+        self.list_visible_for_tenant(tenant_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to list visible agents: {e}"))
+    }
+
+    async fn lookup_agent_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+    ) -> anyhow::Result<Option<AgentId>> {
+        let agent = self
+            .find_by_name_for_tenant(tenant_id, name)
+            .await
+            .map_err(|e| anyhow::anyhow!("Repository error: {e}"))?;
+        Ok(agent.map(|a| a.id))
+    }
+
+    async fn lookup_agent_visible_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+    ) -> anyhow::Result<Option<AgentId>> {
+        let agent = self
+            .resolve_by_name(tenant_id, name)
+            .await
+            .map_err(|e| anyhow::anyhow!("Repository error: {e}"))?;
+        Ok(agent.map(|a| a.id))
+    }
+
+    async fn lookup_agent_for_tenant_with_version(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+        version: &str,
+    ) -> anyhow::Result<Option<AgentId>> {
+        let agents = self.agents.read().unwrap();
+        let tenant_agents = match agents.get(tenant_id) {
+            Some(m) => m,
+            None => return Ok(None),
+        };
+        Ok(tenant_agents
+            .values()
+            .find(|a| a.name == name && a.manifest.metadata.version == version)
+            .map(|a| a.id))
+    }
+
+    async fn list_versions_for_tenant(
+        &self,
+        _tenant_id: &TenantId,
+        _agent_id: AgentId,
+    ) -> anyhow::Result<Vec<crate::domain::repository::AgentVersion>> {
+        // In-memory repo does not track version history
+        Ok(Vec::new())
+    }
+
+    async fn get_agent_visible(&self, tenant_id: &TenantId, id: AgentId) -> anyhow::Result<Agent> {
+        self.find_by_id_visible(tenant_id, id)
+            .await
+            .map_err(|e| anyhow::anyhow!("Repository error: {e}"))?
+            .ok_or_else(|| anyhow::anyhow!("Agent not found"))
+    }
+}
+
+#[derive(Clone)]
+pub struct InMemoryExecutionRepository {
+    executions: Arc<RwLock<HashMap<TenantId, HashMap<ExecutionId, Execution>>>>,
+}
+
+impl InMemoryExecutionRepository {
+    pub fn new() -> Self {
+        Self {
+            executions: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+}
+
+impl Default for InMemoryExecutionRepository {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl ExecutionRepository for InMemoryExecutionRepository {
+    async fn save_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        execution: &Execution,
+    ) -> Result<(), RepositoryError> {
+        let mut executions = self.executions.write().unwrap();
+        executions
+            .entry(tenant_id.clone())
+            .or_default()
+            .insert(execution.id, execution.clone());
+        Ok(())
+    }
+
+    async fn find_by_id_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+    ) -> Result<Option<Execution>, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        Ok(executions
+            .get(tenant_id)
+            .and_then(|tenant_execs| tenant_execs.get(&id))
+            .cloned())
+    }
+
+    async fn find_by_agent_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        agent_id: AgentId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        let mut results: Vec<Execution> = executions
+            .get(tenant_id)
+            .into_iter()
+            .flat_map(|tenant_execs| tenant_execs.values())
+            .filter(|e| e.agent_id == agent_id)
+            .cloned()
+            .collect();
+        results.sort_by_key(|e| Reverse(e.started_at));
+        Ok(results.into_iter().skip(offset).take(limit).collect())
+    }
+
+    async fn find_by_workflow_for_tenant(
+        &self,
+        _tenant_id: &TenantId,
+        _workflow_id: crate::domain::workflow::WorkflowId,
+        _limit: usize,
+        _offset: usize,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        // In-memory repo does not track workflow-to-execution relationships
+        Ok(Vec::new())
+    }
+
+    async fn find_by_workflow_execution_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        workflow_execution_id: uuid::Uuid,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        let mut steps: Vec<Execution> = executions
+            .get(tenant_id)
+            .into_iter()
+            .flat_map(|tenant_execs| tenant_execs.values())
+            .filter(|e| e.input.workflow_execution_id == Some(workflow_execution_id))
+            .cloned()
+            .collect();
+        steps.sort_by_key(|e| (e.started_at, e.id.0));
+        Ok(steps)
+    }
+
+    async fn find_recent_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        let mut execution_list: Vec<Execution> = executions
+            .get(tenant_id)
+            .map(|tenant_execs| tenant_execs.values().cloned().collect())
+            .unwrap_or_default();
+        // Sort by started_at desc
+        execution_list.sort_by_key(|e| Reverse(e.started_at));
+        Ok(execution_list
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect())
+    }
+
+    async fn list_recent_all_paginated(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        let mut all: Vec<Execution> = executions
+            .values()
+            .flat_map(|tenant_execs| tenant_execs.values().cloned())
+            .collect();
+        all.sort_by_key(|e| Reverse(e.started_at));
+        Ok(all.into_iter().skip(offset).take(limit).collect())
+    }
+
+    async fn delete_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+    ) -> Result<(), RepositoryError> {
+        let mut executions = self.executions.write().unwrap();
+        if let Some(tenant_execs) = executions.get_mut(tenant_id) {
+            tenant_execs.remove(&id);
+        }
+        Ok(())
+    }
+
+    async fn count_by_agent_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        agent_id: AgentId,
+    ) -> Result<i64, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        let count = executions
+            .get(tenant_id)
+            .map(|tenant_execs| {
+                tenant_execs
+                    .values()
+                    .filter(|e| e.agent_id == agent_id)
+                    .count() as i64
+            })
+            .unwrap_or(0);
+        Ok(count)
+    }
+
+    /// Look up an execution by ID across all tenants.
+    ///
+    /// Internal service-to-service use only. Returns the first execution matching
+    /// the given ID regardless of which tenant bucket it lives in.
+    async fn find_by_id_unscoped(
+        &self,
+        id: ExecutionId,
+    ) -> Result<Option<Execution>, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        Ok(executions
+            .values()
+            .flat_map(|tenant_execs| tenant_execs.get(&id))
+            .next()
+            .cloned())
+    }
+
+    async fn take_unfinished_left_by_earlier_process(
+        &self,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        let mut unfinished: Vec<Execution> = executions
+            .values()
+            .flat_map(|tenant_execs| tenant_execs.values())
+            .filter(|e| {
+                matches!(
+                    e.status,
+                    crate::domain::execution::ExecutionStatus::Running
+                        | crate::domain::execution::ExecutionStatus::Pending
+                )
+            })
+            .cloned()
+            .collect();
+        unfinished.sort_by_key(|e| Reverse(e.started_at));
+        Ok(unfinished)
+    }
+
+    async fn count_running(&self, tenant_id: &TenantId) -> Result<u64, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        let count = executions
+            .get(tenant_id)
+            .map(|tenant_execs| {
+                tenant_execs
+                    .values()
+                    .filter(|e| {
+                        matches!(
+                            e.status,
+                            crate::domain::execution::ExecutionStatus::Running
+                                | crate::domain::execution::ExecutionStatus::Pending
+                        )
+                    })
+                    .count() as u64
+            })
+            .unwrap_or(0);
+        Ok(count)
+    }
+}
+
+#[derive(Clone)]
+pub struct InMemoryWorkflowRepository {
+    workflows: Arc<RwLock<HashMap<TenantId, HashMap<WorkflowId, Workflow>>>>,
+}
+
+impl InMemoryWorkflowRepository {
+    pub fn new() -> Self {
+        Self {
+            workflows: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+}
+
+impl Default for InMemoryWorkflowRepository {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl WorkflowRepository for InMemoryWorkflowRepository {
+    async fn save_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        workflow: &Workflow,
+    ) -> Result<(), RepositoryError> {
+        let mut workflows = self.workflows.write().unwrap();
+        workflows
+            .entry(tenant_id.clone())
+            .or_default()
+            .insert(workflow.id, workflow.clone());
+        Ok(())
+    }
+
+    async fn find_by_id_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: WorkflowId,
+    ) -> Result<Option<Workflow>, RepositoryError> {
+        let workflows = self.workflows.read().unwrap();
+        Ok(workflows
+            .get(tenant_id)
+            .and_then(|tenant_workflows| tenant_workflows.get(&id))
+            .cloned())
+    }
+
+    async fn find_by_name_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+    ) -> Result<Option<Workflow>, RepositoryError> {
+        let workflows = self.workflows.read().unwrap();
+        Ok(workflows.get(tenant_id).and_then(|tenant_workflows| {
+            // AEGIS ADR-148: the newest active row of the name by
+            // `created_at`, never the greatest version text.
+            tenant_workflows
+                .values()
+                .filter(|w| w.metadata.name == name && w.status == WorkflowStatus::Active)
+                .max_by_key(|w| w.created_at)
+                .cloned()
+        }))
+    }
+
+    async fn find_by_name_and_version_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+        version: &str,
+    ) -> Result<Option<Workflow>, RepositoryError> {
+        let workflows = self.workflows.read().unwrap();
+        Ok(workflows.get(tenant_id).and_then(|tenant_workflows| {
+            tenant_workflows
+                .values()
+                .find(|w| w.metadata.name == name && w.metadata.version.as_deref() == Some(version))
+                .cloned()
+        }))
+    }
+
+    async fn list_by_name_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+    ) -> Result<Vec<Workflow>, RepositoryError> {
+        let workflows = self.workflows.read().unwrap();
+        let mut results: Vec<Workflow> = workflows
+            .get(tenant_id)
+            .into_iter()
+            .flat_map(|tenant_workflows| tenant_workflows.values())
+            .filter(|w| w.metadata.name == name)
+            .cloned()
+            .collect();
+        results.sort_by_key(|w| Reverse(w.created_at));
+        Ok(results)
+    }
+
+    async fn list_all_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Vec<Workflow>, RepositoryError> {
+        self.list_by_status(WorkflowListing::Tenant(tenant_id), StatusFilter::Active)
+            .await
+    }
+
+    async fn list_all(&self) -> Result<Vec<Workflow>, RepositoryError> {
+        self.list_by_status(WorkflowListing::All, StatusFilter::Active)
+            .await
+    }
+
+    async fn list_by_status(
+        &self,
+        listing: WorkflowListing<'_>,
+        filter: StatusFilter,
+    ) -> Result<Vec<Workflow>, RepositoryError> {
+        let workflows = self.workflows.read().unwrap();
+        let system_tenant = TenantId::system();
+        let mut result: Vec<Workflow> = Vec::new();
+        for (tid, tenant_wfs) in workflows.iter() {
+            for w in tenant_wfs.values() {
+                let listed = match listing {
+                    WorkflowListing::All => true,
+                    WorkflowListing::Global => {
+                        tid == &system_tenant && w.scope == WorkflowScope::Global
+                    }
+                    WorkflowListing::Tenant(tenant_id) => tid == tenant_id,
+                    WorkflowListing::Visible(tenant_id) => {
+                        (tid == tenant_id && w.scope == WorkflowScope::Tenant)
+                            || (tid == &system_tenant && w.scope == WorkflowScope::Global)
+                    }
+                };
+                if listed && filter.admits_workflow(w.status) {
+                    result.push(w.clone());
+                }
+            }
+        }
+        result.sort_by(|a, b| {
+            a.metadata
+                .name
+                .cmp(&b.metadata.name)
+                .then(b.created_at.cmp(&a.created_at))
+        });
+        Ok(result)
+    }
+
+    async fn resolve_by_name(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+    ) -> Result<Option<Workflow>, RepositoryError> {
+        let workflows = self.workflows.read().unwrap();
+        let system_tenant = TenantId::system();
+
+        // Scope priority: tenant=0 (best), global=1 (worst).
+        let scope_priority = |w: &Workflow| -> u8 {
+            match &w.scope {
+                WorkflowScope::Tenant => 0,
+                WorkflowScope::Global => 1,
+            }
+        };
+
+        let mut candidates: Vec<&Workflow> = Vec::new();
+
+        // Tenant scope
+        if let Some(tenant_wfs) = workflows.get(tenant_id) {
+            for w in tenant_wfs.values() {
+                if w.metadata.name == name
+                    && w.scope == WorkflowScope::Tenant
+                    && w.status == WorkflowStatus::Active
+                {
+                    candidates.push(w);
+                }
+            }
+        }
+
+        // Global scope
+        if let Some(global_wfs) = workflows.get(&system_tenant) {
+            for w in global_wfs.values() {
+                if w.metadata.name == name
+                    && w.scope == WorkflowScope::Global
+                    && w.status == WorkflowStatus::Active
+                {
+                    candidates.push(w);
+                }
+            }
+        }
+
+        // Sort by priority (ascending), then the newest by `created_at`
+        // (AEGIS ADR-148), never the greatest version text.
+        candidates.sort_by(|a, b| {
+            scope_priority(a)
+                .cmp(&scope_priority(b))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+
+        Ok(candidates.first().cloned().cloned())
+    }
+
+    async fn resolve_by_name_and_version(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+        version: &str,
+    ) -> Result<Option<Workflow>, RepositoryError> {
+        let workflows = self.workflows.read().unwrap();
+        let system_tenant = TenantId::system();
+
+        // Tenant scope (highest priority)
+        if let Some(tenant_wfs) = workflows.get(tenant_id) {
+            for w in tenant_wfs.values() {
+                if w.metadata.name == name
+                    && w.metadata.version.as_deref() == Some(version)
+                    && w.scope == WorkflowScope::Tenant
+                {
+                    return Ok(Some(w.clone()));
+                }
+            }
+        }
+
+        // Global scope
+        if let Some(global_wfs) = workflows.get(&system_tenant) {
+            for w in global_wfs.values() {
+                if w.metadata.name == name
+                    && w.metadata.version.as_deref() == Some(version)
+                    && w.scope == WorkflowScope::Global
+                {
+                    return Ok(Some(w.clone()));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    async fn list_visible(&self, tenant_id: &TenantId) -> Result<Vec<Workflow>, RepositoryError> {
+        self.list_by_status(WorkflowListing::Visible(tenant_id), StatusFilter::Active)
+            .await
+    }
+
+    async fn list_global(&self) -> Result<Vec<Workflow>, RepositoryError> {
+        self.list_by_status(WorkflowListing::Global, StatusFilter::Active)
+            .await
+    }
+
+    async fn update_scope(
+        &self,
+        id: WorkflowId,
+        new_scope: WorkflowScope,
+        new_tenant_id: &TenantId,
+    ) -> Result<(), RepositoryError> {
+        let mut workflows = self.workflows.write().unwrap();
+
+        // Find the workflow across all tenants
+        let mut found = None;
+        for (tid, tenant_wfs) in workflows.iter() {
+            if let Some(w) = tenant_wfs.get(&id) {
+                found = Some((tid.clone(), w.clone()));
+                break;
+            }
+        }
+
+        let (old_tenant_id, mut workflow) =
+            found.ok_or_else(|| RepositoryError::NotFound(format!("Workflow {id} not found")))?;
+
+        // Remove from old tenant
+        if let Some(tenant_wfs) = workflows.get_mut(&old_tenant_id) {
+            tenant_wfs.remove(&id);
+        }
+
+        // Update scope and tenant
+        workflow.scope = new_scope;
+        workflow.tenant_id = new_tenant_id.clone();
+
+        // Insert under new tenant
+        workflows
+            .entry(new_tenant_id.clone())
+            .or_default()
+            .insert(id, workflow);
+
+        Ok(())
+    }
+
+    async fn find_by_name_visible(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+    ) -> Result<Option<Workflow>, RepositoryError> {
+        if let Some(workflow) = self.find_by_name_for_tenant(tenant_id, name).await? {
+            return Ok(Some(workflow));
+        }
+        let system_tenant = TenantId::system();
+        if tenant_id.as_str() != "aegis-system" {
+            return self.find_by_name_for_tenant(&system_tenant, name).await;
+        }
+        Ok(None)
+    }
+
+    async fn delete_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: WorkflowId,
+    ) -> Result<(), RepositoryError> {
+        let mut workflows = self.workflows.write().unwrap();
+        if let Some(tenant_workflows) = workflows.get_mut(tenant_id) {
+            tenant_workflows.remove(&id);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct InMemoryWorkflowExecutionRepository {
+    executions: Arc<
+        RwLock<
+            HashMap<
+                TenantId,
+                HashMap<
+                    crate::domain::execution::ExecutionId,
+                    crate::domain::workflow::WorkflowExecution,
+                >,
+            >,
+        >,
+    >,
+}
+
+impl InMemoryWorkflowExecutionRepository {
+    pub fn new() -> Self {
+        Self {
+            executions: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+}
+
+impl Default for InMemoryWorkflowExecutionRepository {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl crate::domain::repository::WorkflowExecutionRepository
+    for InMemoryWorkflowExecutionRepository
+{
+    async fn save_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        execution: &crate::domain::workflow::WorkflowExecution,
+    ) -> Result<(), RepositoryError> {
+        let mut executions = self.executions.write().unwrap();
+        let tenant_executions = executions.entry(tenant_id.clone()).or_default();
+        let mut stored = execution.clone();
+        // The starter is set once and never cleared, as the Postgres
+        // repository's COALESCE keeps it (migration 041).
+        if let Some(previous) = tenant_executions.get(&execution.id) {
+            if stored.initiating_user_sub.is_none() {
+                stored.initiating_user_sub = previous.initiating_user_sub.clone();
+            }
+        }
+        tenant_executions.insert(execution.id, stored);
+        Ok(())
+    }
+
+    async fn find_by_id_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: crate::domain::execution::ExecutionId,
+    ) -> Result<Option<crate::domain::workflow::WorkflowExecution>, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        Ok(executions
+            .get(tenant_id)
+            .and_then(|tenant_execs| tenant_execs.get(&id))
+            .cloned())
+    }
+
+    async fn find_tenant_id_by_execution(
+        &self,
+        id: crate::domain::execution::ExecutionId,
+    ) -> Result<Option<TenantId>, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        Ok(executions.iter().find_map(|(tenant_id, tenant_execs)| {
+            tenant_execs.contains_key(&id).then(|| tenant_id.clone())
+        }))
+    }
+
+    async fn find_active_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Vec<crate::domain::workflow::WorkflowExecution>, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        Ok(executions
+            .get(tenant_id)
+            .into_iter()
+            .flat_map(|tenant_execs| tenant_execs.values())
+            .filter(|e| e.status == crate::domain::execution::ExecutionStatus::Running)
+            .cloned()
+            .collect())
+    }
+
+    async fn find_by_workflow_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        workflow_id: crate::domain::workflow::WorkflowId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<crate::domain::workflow::WorkflowExecution>, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        let mut list: Vec<_> = executions
+            .get(tenant_id)
+            .map(|tenant_execs| {
+                tenant_execs
+                    .values()
+                    .filter(|execution| execution.workflow_id == workflow_id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        list.sort_by_key(|e| Reverse(e.started_at));
+        Ok(list.into_iter().skip(offset).take(limit).collect())
+    }
+
+    async fn update_temporal_linkage_for_tenant(
+        &self,
+        _tenant_id: &TenantId,
+        _execution_id: ExecutionId,
+        _temporal_workflow_id: &str,
+        _temporal_run_id: &str,
+    ) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+
+    async fn append_event(
+        &self,
+        _execution_id: ExecutionId,
+        _sequence_number: i64,
+        _event_type: String,
+        _payload: serde_json::Value,
+        _iteration_number: Option<u8>,
+    ) -> Result<(), RepositoryError> {
+        // No-op for in-memory repositories.
+        Ok(())
+    }
+
+    async fn find_events_by_execution(
+        &self,
+        _id: ExecutionId,
+        _limit: usize,
+        _offset: usize,
+    ) -> Result<Vec<crate::domain::workflow::WorkflowExecutionEventRecord>, RepositoryError> {
+        Ok(vec![])
+    }
+
+    async fn count_by_workflow_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        workflow_id: crate::domain::workflow::WorkflowId,
+    ) -> Result<i64, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        let count = executions
+            .get(tenant_id)
+            .map(|tenant_execs| {
+                tenant_execs
+                    .values()
+                    .filter(|e| e.workflow_id == workflow_id)
+                    .count() as i64
+            })
+            .unwrap_or(0);
+        Ok(count)
+    }
+
+    async fn list_paginated_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<crate::domain::workflow::WorkflowExecution>, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        let mut list: Vec<_> = executions
+            .get(tenant_id)
+            .map(|tenant_execs| tenant_execs.values().cloned().collect())
+            .unwrap_or_default();
+        list.sort_by_key(|e| Reverse(e.started_at));
+        Ok(list.into_iter().skip(offset).take(limit).collect())
+    }
+
+    async fn list_paginated_all(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<crate::domain::workflow::WorkflowExecution>, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        let mut list: Vec<crate::domain::workflow::WorkflowExecution> = executions
+            .values()
+            .flat_map(|tenant_execs| tenant_execs.values().cloned())
+            .collect();
+        list.sort_by_key(|e| Reverse(e.started_at));
+        Ok(list.into_iter().skip(offset).take(limit).collect())
+    }
+}
+
+// ============================================================================
+// In-Memory StorageEventRepository (for testing)
+// ============================================================================
+
+#[derive(Clone)]
+pub struct InMemoryStorageEventRepository {
+    events: Arc<RwLock<Vec<crate::domain::events::StorageEvent>>>,
+}
+
+impl InMemoryStorageEventRepository {
+    pub fn new() -> Self {
+        Self {
+            events: Arc::new(RwLock::new(Vec::new())),
+        }
+    }
+}
+
+impl Default for InMemoryStorageEventRepository {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl StorageEventRepository for InMemoryStorageEventRepository {
+    async fn save(
+        &self,
+        event: &crate::domain::events::StorageEvent,
+    ) -> Result<(), RepositoryError> {
+        let mut events = self.events.write().unwrap();
+        events.push(event.clone());
+        Ok(())
+    }
+
+    async fn find_by_execution(
+        &self,
+        execution_id: ExecutionId,
+        limit: Option<usize>,
+    ) -> Result<Vec<crate::domain::events::StorageEvent>, RepositoryError> {
+        let events = self.events.read().unwrap();
+        let mut results: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                use crate::domain::events::StorageEvent;
+                match e {
+                    StorageEvent::FileOpened {
+                        execution_id: eid, ..
+                    } => *eid == Some(execution_id),
+                    StorageEvent::FileRead {
+                        execution_id: eid, ..
+                    } => *eid == Some(execution_id),
+                    StorageEvent::FileWritten {
+                        execution_id: eid, ..
+                    } => *eid == Some(execution_id),
+                    StorageEvent::FileClosed {
+                        execution_id: eid, ..
+                    } => *eid == Some(execution_id),
+                    StorageEvent::DirectoryListed {
+                        execution_id: eid, ..
+                    } => *eid == Some(execution_id),
+                    StorageEvent::FileCreated {
+                        execution_id: eid, ..
+                    } => *eid == Some(execution_id),
+                    StorageEvent::FileDeleted {
+                        execution_id: eid, ..
+                    } => *eid == Some(execution_id),
+                    StorageEvent::PathTraversalBlocked {
+                        execution_id: eid, ..
+                    } => *eid == Some(execution_id),
+                    StorageEvent::FilesystemPolicyViolation {
+                        execution_id: eid, ..
+                    } => *eid == Some(execution_id),
+                    StorageEvent::QuotaExceeded {
+                        execution_id: eid, ..
+                    } => *eid == Some(execution_id),
+                    StorageEvent::UnauthorizedVolumeAccess {
+                        execution_id: eid, ..
+                    } => *eid == Some(execution_id),
+                }
+            })
+            .cloned()
+            .collect();
+
+        // Apply limit if specified
+        if let Some(limit) = limit {
+            results.truncate(limit);
+        }
+
+        Ok(results)
+    }
+
+    async fn find_by_volume(
+        &self,
+        volume_id: crate::domain::volume::VolumeId,
+        limit: Option<usize>,
+    ) -> Result<Vec<crate::domain::events::StorageEvent>, RepositoryError> {
+        let events = self.events.read().unwrap();
+        let mut results: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                use crate::domain::events::StorageEvent;
+                match e {
+                    StorageEvent::FileOpened { volume_id: vid, .. } => *vid == volume_id,
+                    StorageEvent::FileRead { volume_id: vid, .. } => *vid == volume_id,
+                    StorageEvent::FileWritten { volume_id: vid, .. } => *vid == volume_id,
+                    StorageEvent::FileClosed { volume_id: vid, .. } => *vid == volume_id,
+                    StorageEvent::DirectoryListed { volume_id: vid, .. } => *vid == volume_id,
+                    StorageEvent::FileCreated { volume_id: vid, .. } => *vid == volume_id,
+                    StorageEvent::FileDeleted { volume_id: vid, .. } => *vid == volume_id,
+                    StorageEvent::FilesystemPolicyViolation { volume_id: vid, .. } => {
+                        *vid == volume_id
+                    }
+                    StorageEvent::QuotaExceeded { volume_id: vid, .. } => *vid == volume_id,
+                    StorageEvent::UnauthorizedVolumeAccess { volume_id: vid, .. } => {
+                        *vid == volume_id
+                    }
+                    // PathTraversalBlocked doesn't have volume_id
+                    StorageEvent::PathTraversalBlocked { .. } => false,
+                }
+            })
+            .cloned()
+            .collect();
+
+        // Apply limit if specified
+        if let Some(limit) = limit {
+            results.truncate(limit);
+        }
+
+        Ok(results)
+    }
+
+    async fn find_violations(
+        &self,
+        execution_id: Option<ExecutionId>,
+    ) -> Result<Vec<crate::domain::events::StorageEvent>, RepositoryError> {
+        let events = self.events.read().unwrap();
+        let violations: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                use crate::domain::events::StorageEvent;
+                let is_violation = matches!(
+                    e,
+                    StorageEvent::PathTraversalBlocked { .. }
+                        | StorageEvent::FilesystemPolicyViolation { .. }
+                        | StorageEvent::QuotaExceeded { .. }
+                        | StorageEvent::UnauthorizedVolumeAccess { .. }
+                );
+
+                if !is_violation {
+                    return false;
+                }
+
+                // If execution_id filter is specified, only include matching events
+                if let Some(eid) = execution_id {
+                    match e {
+                        StorageEvent::PathTraversalBlocked {
+                            execution_id: e_eid,
+                            ..
+                        } => *e_eid == Some(eid),
+                        StorageEvent::FilesystemPolicyViolation {
+                            execution_id: e_eid,
+                            ..
+                        } => *e_eid == Some(eid),
+                        StorageEvent::QuotaExceeded {
+                            execution_id: e_eid,
+                            ..
+                        } => *e_eid == Some(eid),
+                        StorageEvent::UnauthorizedVolumeAccess {
+                            execution_id: e_eid,
+                            ..
+                        } => *e_eid == Some(eid),
+                        _ => false,
+                    }
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+
+        Ok(violations)
+    }
+}
+
+// ============================================================================
+// In-Memory VolumeRepository (for testing)
+// ============================================================================
+
+#[derive(Clone)]
+pub struct InMemoryVolumeRepository {
+    volumes: Arc<RwLock<HashMap<crate::domain::volume::VolumeId, crate::domain::volume::Volume>>>,
+}
+
+impl InMemoryVolumeRepository {
+    pub fn new() -> Self {
+        Self {
+            volumes: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+}
+
+impl Default for InMemoryVolumeRepository {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl crate::domain::repository::VolumeRepository for InMemoryVolumeRepository {
+    async fn save(&self, volume: &crate::domain::volume::Volume) -> Result<(), RepositoryError> {
+        let mut volumes = self.volumes.write().unwrap();
+        volumes.insert(volume.id, volume.clone());
+        Ok(())
+    }
+
+    async fn find_by_id(
+        &self,
+        id: crate::domain::volume::VolumeId,
+    ) -> Result<Option<crate::domain::volume::Volume>, RepositoryError> {
+        let volumes = self.volumes.read().unwrap();
+        Ok(volumes.get(&id).cloned())
+    }
+
+    async fn find_by_tenant(
+        &self,
+        tenant_id: crate::domain::volume::TenantId,
+    ) -> Result<Vec<crate::domain::volume::Volume>, RepositoryError> {
+        let volumes = self.volumes.read().unwrap();
+        Ok(volumes
+            .values()
+            .filter(|v| v.tenant_id == tenant_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn find_expired(&self) -> Result<Vec<crate::domain::volume::Volume>, RepositoryError> {
+        let volumes = self.volumes.read().unwrap();
+        let now = chrono::Utc::now();
+        Ok(volumes
+            .values()
+            .filter(|v| {
+                // Check if volume has an expiration time and it has passed
+                if let Some(expires_at) = v.expires_at {
+                    expires_at < now
+                } else {
+                    false
+                }
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn find_by_ownership(
+        &self,
+        ownership: &crate::domain::volume::VolumeOwnership,
+    ) -> Result<Vec<crate::domain::volume::Volume>, RepositoryError> {
+        let volumes = self.volumes.read().unwrap();
+        Ok(volumes
+            .values()
+            .filter(|v| v.ownership == *ownership)
+            .cloned()
+            .collect())
+    }
+
+    async fn delete(&self, id: crate::domain::volume::VolumeId) -> Result<(), RepositoryError> {
+        let mut volumes = self.volumes.write().unwrap();
+        volumes.remove(&id);
+        Ok(())
+    }
+
+    async fn find_by_owner(
+        &self,
+        tenant_id: &crate::domain::volume::TenantId,
+        owner_user_id: &str,
+    ) -> Result<Vec<crate::domain::volume::Volume>, RepositoryError> {
+        let volumes = self.volumes.read().unwrap();
+        Ok(volumes
+            .values()
+            .filter(|v| {
+                v.tenant_id == *tenant_id
+                    && v.status != crate::domain::volume::VolumeStatus::Deleted
+                    && matches!(&v.ownership, crate::domain::volume::VolumeOwnership::Persistent { owner } if owner == owner_user_id)
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn count_by_owner(
+        &self,
+        tenant_id: &crate::domain::volume::TenantId,
+        owner_user_id: &str,
+    ) -> Result<u32, RepositoryError> {
+        let volumes = self.volumes.read().unwrap();
+        let count = volumes
+            .values()
+            .filter(|v| {
+                v.tenant_id == *tenant_id
+                    && v.status != crate::domain::volume::VolumeStatus::Deleted
+                    && matches!(&v.ownership, crate::domain::volume::VolumeOwnership::Persistent { owner } if owner == owner_user_id)
+            })
+            .count();
+        Ok(count as u32)
+    }
+
+    async fn sum_allocated_size_by_owner(
+        &self,
+        tenant_id: &crate::domain::volume::TenantId,
+        owner_user_id: &str,
+    ) -> Result<u64, RepositoryError> {
+        let volumes = self.volumes.read().unwrap();
+        let total = volumes
+            .values()
+            .filter(|v| {
+                v.tenant_id == *tenant_id
+                    && v.status != crate::domain::volume::VolumeStatus::Deleted
+                    && matches!(&v.ownership, crate::domain::volume::VolumeOwnership::Persistent { owner } if owner == owner_user_id)
+            })
+            .map(|v| v.size_limit_bytes)
+            .sum();
+        Ok(total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // Bring the trait into scope so trait methods (`save_for_tenant`,
+    // `list_paginated_all`, etc.) can be invoked on the in-memory repo
+    // structs in test bodies. The trait is only needed in test code; the
+    // production `impl` blocks live in sibling files where the trait is
+    // imported directly.
+    use crate::domain::repository::WorkflowExecutionRepository;
+
+    #[tokio::test]
+    async fn test_in_memory_agent_repository_basic() {
+        let repo = InMemoryAgentRepository::new();
+        let tenant = TenantId::consumer();
+
+        // Test with empty repository
+        let all_agents = repo.list_all_for_tenant(&tenant).await.unwrap();
+        assert_eq!(all_agents.len(), 0);
+
+        // Test finding non-existent agent
+        let non_existent_id = AgentId::new();
+        let result = repo
+            .find_by_id_for_tenant(&tenant, non_existent_id)
+            .await
+            .unwrap();
+        assert!(result.is_none());
+
+        // Test finding by non-existent name
+        let result = repo
+            .find_by_name_for_tenant(&tenant, "non-existent")
+            .await
+            .unwrap();
+        assert!(result.is_none());
+
+        // Test deleting non-existent agent (should not error)
+        let delete_result = repo.delete_for_tenant(&tenant, non_existent_id).await;
+        assert!(delete_result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_in_memory_execution_repository_basic() {
+        let repo = InMemoryExecutionRepository::new();
+        let tenant = TenantId::consumer();
+
+        // Test with empty repository
+        let agent_id = AgentId::new();
+        let agent_executions = repo
+            .find_by_agent_for_tenant(&tenant, agent_id, 100, 0)
+            .await
+            .unwrap();
+        assert_eq!(agent_executions.len(), 0);
+
+        // Test finding non-existent execution
+        let execution_id = ExecutionId::new();
+        let result = repo
+            .find_by_id_for_tenant(&tenant, execution_id)
+            .await
+            .unwrap();
+        assert!(result.is_none());
+
+        // Test deleting non-existent execution (should not error)
+        let delete_result = repo.delete_for_tenant(&tenant, execution_id).await;
+        assert!(delete_result.is_ok());
+    }
+
+    fn make_execution(tenant: &TenantId, started_secs: i64) -> Execution {
+        let mut exec = Execution::new(
+            AgentId::new(),
+            crate::domain::execution::ExecutionInput {
+                intent: Some("t".into()),
+                input: serde_json::json!({}),
+                workspace_volume_id: None,
+                workspace_volume_mount_path: None,
+                workspace_remote_path: None,
+                workflow_execution_id: None,
+                attachments: Vec::new(),
+            },
+            5,
+            "aegis-system-operator".into(),
+        );
+        exec.tenant_id = tenant.clone();
+        exec.started_at = chrono::DateTime::from_timestamp(started_secs, 0).unwrap();
+        exec
+    }
+
+    #[tokio::test]
+    async fn list_recent_all_paginated_returns_rows_from_multiple_tenants() {
+        let repo = InMemoryExecutionRepository::new();
+        let t_a = TenantId::new("t-a".to_string()).unwrap();
+        let t_b = TenantId::new("t-b".to_string()).unwrap();
+        let e_a = make_execution(&t_a, 1000);
+        let e_b = make_execution(&t_b, 2000);
+        repo.save_for_tenant(&t_a, &e_a).await.unwrap();
+        repo.save_for_tenant(&t_b, &e_b).await.unwrap();
+
+        let rows = repo.list_recent_all_paginated(100, 0).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        let tenants: Vec<_> = rows.iter().map(|e| e.tenant_id.clone()).collect();
+        assert!(tenants.contains(&t_a));
+        assert!(tenants.contains(&t_b));
+    }
+
+    #[tokio::test]
+    async fn list_recent_all_paginated_orders_newest_first() {
+        let repo = InMemoryExecutionRepository::new();
+        let t_a = TenantId::new("t-a".to_string()).unwrap();
+        let t_b = TenantId::new("t-b".to_string()).unwrap();
+        let older = make_execution(&t_a, 1000);
+        let newer = make_execution(&t_b, 2000);
+        repo.save_for_tenant(&t_a, &older).await.unwrap();
+        repo.save_for_tenant(&t_b, &newer).await.unwrap();
+
+        let rows = repo.list_recent_all_paginated(100, 0).await.unwrap();
+        assert_eq!(rows[0].id, newer.id);
+        assert_eq!(rows[1].id, older.id);
+    }
+
+    #[tokio::test]
+    async fn list_recent_all_paginated_respects_offset_and_limit() {
+        let repo = InMemoryExecutionRepository::new();
+        let t = TenantId::new("t-a".to_string()).unwrap();
+        for i in 0..5 {
+            let e = make_execution(&t, 1000 + i);
+            repo.save_for_tenant(&t, &e).await.unwrap();
+        }
+        let page1 = repo.list_recent_all_paginated(2, 0).await.unwrap();
+        let page2 = repo.list_recent_all_paginated(2, 2).await.unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page2.len(), 2);
+        assert_ne!(page1[0].id, page2[0].id);
+    }
+
+    /// A tenant's executions page by offset, newest first: the rows after
+    /// the first `offset`, at most `limit`, another tenant's never among
+    /// them (row `executions-list-no-offset-2026-10-21`).
+    #[tokio::test]
+    async fn find_recent_for_tenant_answers_the_rows_after_the_offset() {
+        let repo = InMemoryExecutionRepository::new();
+        let t = TenantId::new("t-a".to_string()).unwrap();
+        let other = TenantId::new("t-b".to_string()).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            let e = make_execution(&t, 1000 + i);
+            repo.save_for_tenant(&t, &e).await.unwrap();
+            ids.push(e.id);
+            let o = make_execution(&other, 1000 + i);
+            repo.save_for_tenant(&other, &o).await.unwrap();
+        }
+        ids.reverse();
+        let page = |rows: Vec<Execution>| rows.iter().map(|e| e.id).collect::<Vec<_>>();
+        let second = page(repo.find_recent_for_tenant(&t, 2, 2).await.unwrap());
+        let last = page(repo.find_recent_for_tenant(&t, 2, 4).await.unwrap());
+        let past = page(repo.find_recent_for_tenant(&t, 2, 5).await.unwrap());
+        println!("offset 2: {second:?}; offset 4: {last:?}; offset 5: {past:?}");
+        assert_eq!(second, ids[2..4].to_vec());
+        assert_eq!(last, ids[4..5].to_vec());
+        assert!(past.is_empty());
+    }
+
+    /// One agent's executions page by offset, newest first, another agent's
+    /// never among them.
+    #[tokio::test]
+    async fn find_by_agent_for_tenant_answers_the_rows_after_the_offset() {
+        let repo = InMemoryExecutionRepository::new();
+        let t = TenantId::new("t-a".to_string()).unwrap();
+        let agent = AgentId::new();
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            let mut e = make_execution(&t, 1000 + 2 * i);
+            e.agent_id = agent;
+            repo.save_for_tenant(&t, &e).await.unwrap();
+            ids.push(e.id);
+            let o = make_execution(&t, 1001 + 2 * i);
+            repo.save_for_tenant(&t, &o).await.unwrap();
+        }
+        ids.reverse();
+        let rows = repo
+            .find_by_agent_for_tenant(&t, agent, 2, 1)
+            .await
+            .unwrap();
+        let page: Vec<_> = rows.iter().map(|e| e.id).collect();
+        println!("agent, limit 2, offset 1: {page:?}");
+        assert_eq!(page, ids[1..3].to_vec());
+    }
+
+    fn make_workflow_exec(
+        tenant: &TenantId,
+        started_secs: i64,
+    ) -> crate::domain::workflow::WorkflowExecution {
+        use crate::domain::workflow::{Blackboard, WorkflowExecution, WorkflowId};
+        WorkflowExecution {
+            id: ExecutionId::new(),
+            workflow_id: WorkflowId::new(),
+            tenant_id: tenant.clone(),
+            status: crate::domain::execution::ExecutionStatus::Running,
+            current_state: crate::domain::workflow::StateName::new("start").unwrap(),
+            blackboard: Blackboard::new(),
+            input: serde_json::json!({}),
+            state_outputs: std::collections::HashMap::new(),
+            final_output: None,
+            started_at: chrono::DateTime::from_timestamp(started_secs, 0).unwrap(),
+            last_transition_at: chrono::DateTime::from_timestamp(started_secs, 0).unwrap(),
+            initiating_user_sub: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn list_paginated_all_workflow_executions_aggregates_across_tenants() {
+        let repo = InMemoryWorkflowExecutionRepository::new();
+        let t_a = TenantId::new("t-a".to_string()).unwrap();
+        let t_b = TenantId::new("t-b".to_string()).unwrap();
+        let older = make_workflow_exec(&t_a, 1000);
+        let newer = make_workflow_exec(&t_b, 2000);
+        repo.save_for_tenant(&t_a, &older).await.unwrap();
+        repo.save_for_tenant(&t_b, &newer).await.unwrap();
+
+        let rows = repo.list_paginated_all(100, 0).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, newer.id);
+        assert_eq!(rows[1].id, older.id);
+    }
+
+    #[tokio::test]
+    async fn list_paginated_all_workflow_executions_respects_pagination() {
+        let repo = InMemoryWorkflowExecutionRepository::new();
+        let t = TenantId::new("t-a".to_string()).unwrap();
+        for i in 0..5 {
+            let e = make_workflow_exec(&t, 1000 + i);
+            repo.save_for_tenant(&t, &e).await.unwrap();
+        }
+        let p1 = repo.list_paginated_all(2, 0).await.unwrap();
+        let p2 = repo.list_paginated_all(2, 2).await.unwrap();
+        assert_eq!(p1.len(), 2);
+        assert_eq!(p2.len(), 2);
+        assert_ne!(p1[0].id, p2[0].id);
+    }
+
+    #[tokio::test]
+    async fn test_in_memory_workflow_repository_basic() {
+        let repo = InMemoryWorkflowRepository::new();
+        let tenant = TenantId::consumer();
+
+        // Test with empty repository
+        let all_workflows = repo.list_all_for_tenant(&tenant).await.unwrap();
+        assert_eq!(all_workflows.len(), 0);
+
+        // Test finding non-existent workflow
+        let workflow_id = WorkflowId::new();
+        let result = repo
+            .find_by_id_for_tenant(&tenant, workflow_id)
+            .await
+            .unwrap();
+        assert!(result.is_none());
+
+        // Test finding by non-existent name
+        let result = repo
+            .find_by_name_for_tenant(&tenant, "non-existent")
+            .await
+            .unwrap();
+        assert!(result.is_none());
+    }
+}

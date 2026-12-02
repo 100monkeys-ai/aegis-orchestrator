@@ -1,0 +1,4682 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! # Node Configuration Domain Types
+//!
+//! Represents the runtime configuration of an **Aegis Node** — the machine
+//! running the orchestrator host service. Loaded from `aegis-config.yaml`
+//! at startup and validated before any other subsystem initialises.
+//!
+//! ## Top-Level Sections
+//! | Section | Purpose |
+//! |---------|---------|
+//! | `runtime` | Docker socket path, Firecracker binary (Phase 2) |
+//! | `storage` | SeaweedFS filer endpoints, local volume root |
+//! | `nfs_gateway` | Bind address / port for NFS Server Gateway |
+//! | `llm` | Provider credentials and model aliases |
+//! | `secrets.backend` | Secrets backend connection (ADR-034) |
+//! | `telemetry` | OTLP exporter endpoints |
+//!
+//! See AGENTS.md §Aegis Node, §Aegis Host.
+
+// Node Configuration Types - Implements NODE_CONFIGURATION_SPEC_V1.md
+//
+// Defines the configuration schema for AEGIS Agent Host nodes, including:
+// - Kubernetes-style manifest format (apiVersion/kind/metadata/spec)
+// - Node identity and capabilities
+// - LLM provider configuration (BYOLLM support)
+// - Model alias mapping for provider independence
+// - LLM selection strategies
+// - Network and observability settings
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use tracing::warn;
+
+use crate::domain::cluster::MergedConfig;
+use crate::domain::secrets::{SensitiveString, SensitiveUrl};
+
+/// Top-level Kubernetes-style node configuration manifest
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeConfigManifest {
+    /// API version (must be "100monkeys.ai/v1")
+    #[serde(rename = "apiVersion")]
+    pub api_version: String,
+
+    /// Resource kind (must be "NodeConfig")
+    pub kind: String,
+
+    /// Node metadata (name, labels, version)
+    pub metadata: ManifestMetadata,
+
+    /// Node configuration specification
+    pub spec: NodeConfigSpec,
+}
+
+/// Minimal configuration subset needed to establish database connectivity and
+/// controller contact before the full merged config is available (ADR-060 §4).
+///
+/// Extracted from `NodeConfigManifest` via [`NodeConfigManifest::bootstrap`].
+/// The full effective config is obtained by merging database layers over the
+/// bootstrap seed once the database pool is available.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootstrapConfig {
+    /// Node identifier (from `spec.node.id`).
+    pub node_id: String,
+    /// Node role in the cluster (from `spec.cluster.role`).
+    pub role: NodeRole,
+    /// Database connection settings (required to reach the config layers table).
+    pub database: Option<DatabaseConfig>,
+    /// Controller endpoint for worker/hybrid nodes to reach the controller.
+    pub controller_endpoint: Option<SensitiveUrl>,
+    /// Path to the persistent Ed25519 keypair for node authentication.
+    pub node_keypair_path: PathBuf,
+}
+
+/// Manifest metadata (Kubernetes-style)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestMetadata {
+    /// Human-readable node name (unique identifier)
+    pub name: String,
+
+    /// Optional: Configuration version for tracking
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+
+    /// Optional: Labels for categorization and discovery
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub labels: Option<HashMap<String, String>>,
+}
+
+/// Credentials for pulling container images from a private container registry (ADR-045).
+///
+/// Sourced from `spec.registry_credentials` in `aegis-config.yaml`.
+/// The `registry` field is matched as a **prefix** of the resolved image reference
+/// (e.g. `"ghcr.io"` matches `"ghcr.io/myorg/agent:v1.0"`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryCredentials {
+    /// Registry hostname prefix to match against image references
+    /// (e.g. `"ghcr.io"`, `"registry.example.com:5000"`).
+    pub registry: String,
+    /// Username for HTTP Basic authentication with the Docker registry API.
+    pub username: String,
+    /// Password or personal access token.
+    /// Supports `env:VAR_NAME` syntax for environment variable substitution.
+    pub password: SensitiveString,
+}
+
+/// Node configuration specification (content under spec:)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeConfigSpec {
+    /// Node identity and capabilities
+    pub node: NodeIdentity,
+
+    /// Image tag for AEGIS-owned Docker images (e.g. `"0.1.0-pre-alpha"`).
+    /// Written by `aegis init --tag <TAG>` and updated by `aegis update`.
+    /// Defaults to `env!("CARGO_PKG_VERSION")` when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_tag: Option<String>,
+
+    /// LLM provider configurations
+    #[serde(default)]
+    pub llm_providers: Vec<LLMProviderConfig>,
+
+    /// LLM selection strategy
+    #[serde(default)]
+    pub llm_selection: LLMSelection,
+
+    /// Runtime configuration
+    #[serde(default)]
+    pub runtime: RuntimeConfig,
+
+    /// Network configuration (for edge nodes)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkConfig>,
+
+    /// Observability configuration
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observability: Option<ObservabilityConfig>,
+
+    /// Distributed storage configuration
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageConfig>,
+
+    /// What the approval gate knows of tools the orchestrator does not serve
+    /// itself, such as the SEAL gateway's, keyed by tool name pattern (AEGIS
+    /// ADR-126 D1 and its Update of 2026-10-04 clause 1; ADR-132's Update).
+    /// The orchestrator runs no MCP server of its own: an external tool comes
+    /// through the SEAL gateway (ADR-132 G1, G4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_capabilities: Option<Vec<ToolCapabilityConfig>>,
+
+    /// Built-in dispatchers configurations (e.g. cmd.run) (ADR-040)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builtin_dispatchers: Option<Vec<BuiltinDispatcherConfig>>,
+
+    /// Private container registry credentials for pulling images (ADR-045).
+    /// Each entry covers one registry host prefix.
+    #[serde(default)]
+    pub registry_credentials: Vec<RegistryCredentials>,
+
+    /// Database configuration (PostgreSQL)
+    /// If omitted, the orchestrator uses InMemory repositories (development mode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<DatabaseConfig>,
+
+    /// Temporal workflow engine configuration (ADR-022)
+    /// If omitted, Temporal connection uses defaults (address: "temporal:7233").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temporal: Option<TemporalConfig>,
+
+    /// Cortex (Learning & Memory) gRPC service configuration (ADR-042)
+    /// If omitted, the orchestrator runs in memoryless mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cortex: Option<CortexConfig>,
+
+    /// Secrets management configuration (ADR-034).
+    /// Placed at `spec.secrets` in `aegis-config.yaml`.
+    /// If omitted, the orchestrator uses `MockSecretStore` (dev/test only, logs a warning).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<SecretsConfig>,
+
+    /// SEAL protocol configuration (ADR-035)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seal: Option<SealConfig>,
+
+    /// Cluster configuration (ADR-059)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<ClusterConfig>,
+
+    /// Named security contexts for SEAL (ADR-035)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_contexts: Option<Vec<SecurityContextDefinition>>,
+
+    /// OIDC IAM configuration (ADR-041)
+    /// If omitted, all auth middleware is disabled (pass-through for local development).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iam: Option<IamConfig>,
+
+    /// gRPC authentication configuration (ADR-041)
+    /// If omitted, gRPC endpoints are unauthenticated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc_auth: Option<GrpcAuthConfig>,
+
+    /// External SEAL tooling gateway configuration (ADR-053).
+    /// If omitted, orchestrator does not forward unknown tools to the gateway.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seal_gateway: Option<SealGatewayConfig>,
+
+    /// Whether to deploy vendored built-in agent and workflow templates on startup.
+    /// Includes agent-creator-agent, workflow-generator-planner-agent, judge agents, etc.
+    /// Default: false (disabled). Enable in deployment configs that need agent/workflow generation.
+    #[serde(default)]
+    pub deploy_builtins: bool,
+
+    /// Force re-deployment of all vendored built-in agents and workflows on startup,
+    /// even if they are already registered. Use after a platform upgrade to flush stale
+    /// definitions. Accepts `"true"` or `"env:VAR_NAME"`. Default: disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_deploy_builtins: Option<String>,
+
+    /// Maximum number of executions returned by a single `list_executions` request.
+    /// Protects against excessive memory usage. Defaults to 1000 if not configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_execution_list_limit: Option<usize>,
+
+    /// Stripe billing configuration (SaaS mode only).
+    /// If omitted, billing endpoints return 501 Not Implemented.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing: Option<BillingConfig>,
+
+    /// Zaru consumer product configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zaru: Option<ZaruConfig>,
+
+    /// OAuth 2.0 providers users may connect a credential through (ADR-078,
+    /// AEGIS ADR-125 D2). Each entry becomes one provider of the credential
+    /// service's registry; an absent block leaves the registry empty and
+    /// every initiate answers that the provider is not configured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oauth_providers: Vec<OAuthProviderEntry>,
+
+    /// `spec.goals` (AEGIS ADR-131 D7): the bounds of a goal and the
+    /// thresholds its verdicts are read by. Absent, the record's values.
+    #[serde(default)]
+    pub goals: GoalsConfig,
+
+    /// `spec.vault` (AEGIS ADR-150 V10): which confidential clients may keep
+    /// the secrets of their own sessions in the vault. Absent, none may.
+    #[serde(default)]
+    pub vault: VaultConfig,
+}
+
+/// `spec.vault` (AEGIS ADR-150 V10). Node configuration, never a client id
+/// in code.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultConfig {
+    /// The Keycloak client ids whose service accounts may write, read and
+    /// delete client secrets under their own paths. Absent or empty, none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_secret_clients: Vec<String>,
+}
+
+impl VaultConfig {
+    /// Whether `client_id` is a declared client.
+    pub fn declares_client(&self, client_id: &str) -> bool {
+        !client_id.is_empty() && self.client_secret_clients.iter().any(|c| c == client_id)
+    }
+}
+
+/// One entry of `spec.oauth_providers` (AEGIS ADR-125 D2).
+///
+/// `client_id` and `client_secret` take the `env:VAR_NAME` form, resolved
+/// when the daemon builds its registry; `client_secret` is held as a
+/// [`SensitiveString`] so the configuration prints it redacted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthProviderEntry {
+    /// The provider's name as credential bindings carry it, e.g. `google`.
+    pub provider: String,
+    /// The name a client shows for this provider, e.g. `Google`; absent,
+    /// the provider string (AEGIS ADR-125, Update of 2026-10-04, clause 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// The provider's authorization endpoint; HTTPS. A URL can carry a
+    /// credential, so it prints redacted.
+    pub authorization_url: SensitiveUrl,
+    /// The provider's token endpoint; HTTPS. Prints redacted.
+    pub token_url: SensitiveUrl,
+    /// The OAuth client id, literal or `env:VAR_NAME`.
+    pub client_id: String,
+    /// The OAuth client secret, `env:VAR_NAME`; absent for a public client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<SensitiveString>,
+    /// The exact `redirect_uri` values a flow may use; at least one, each an
+    /// absolute HTTPS URL.
+    pub redirect_uri_allowlist: Vec<String>,
+    /// The scopes requested, sent space-separated as `scope`.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Further authorization-request parameters, e.g. `access_type: offline`
+    /// and `prompt: consent` for Google.
+    #[serde(default)]
+    pub extra_authorization_params: std::collections::BTreeMap<String, String>,
+}
+
+/// The authorization-request parameters the flow itself sets; an entry's
+/// `extra_authorization_params` may not name one.
+pub const OAUTH_FLOW_PARAMETERS: [&str; 7] = [
+    "response_type",
+    "client_id",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+    "redirect_uri",
+    "scope",
+];
+
+impl OAuthProviderEntry {
+    /// Refuse an entry no flow could use safely. Run when the node
+    /// configuration is validated and again when the daemon builds its
+    /// registry, before any `env:` value is resolved.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let p = self.provider.trim();
+        if p.is_empty() {
+            anyhow::bail!("spec.oauth_providers: an entry has an empty provider");
+        }
+        if self.client_id.trim().is_empty() || self.client_id.trim() == "env:" {
+            anyhow::bail!("spec.oauth_providers[{p}]: client_id must not be empty");
+        }
+        if let Some(secret) = &self.client_secret {
+            if secret.expose().trim().is_empty() || secret.expose().trim() == "env:" {
+                anyhow::bail!(
+                    "spec.oauth_providers[{p}]: client_secret must not be empty when present"
+                );
+            }
+        }
+        for (field, value) in [
+            ("authorization_url", &self.authorization_url),
+            ("token_url", &self.token_url),
+        ] {
+            // Read to validate its form; the error does not repeat it.
+            let url = url::Url::parse(value.expose()).map_err(|e| {
+                anyhow::anyhow!("spec.oauth_providers[{p}]: {field} is not a URL: {e}")
+            })?;
+            if url.scheme() != "https" {
+                anyhow::bail!("spec.oauth_providers[{p}]: {field} must be HTTPS");
+            }
+        }
+        if self.redirect_uri_allowlist.is_empty() {
+            anyhow::bail!(
+                "spec.oauth_providers[{p}]: redirect_uri_allowlist must hold at least one URI"
+            );
+        }
+        for entry in &self.redirect_uri_allowlist {
+            let url = url::Url::parse(entry).map_err(|e| {
+                anyhow::anyhow!(
+                    "spec.oauth_providers[{p}]: redirect_uri_allowlist entry {entry} is not a URL: {e}"
+                )
+            })?;
+            if url.scheme() != "https" || url.fragment().is_some() {
+                anyhow::bail!(
+                    "spec.oauth_providers[{p}]: redirect_uri_allowlist entry {entry} must be an HTTPS URL without a fragment"
+                );
+            }
+        }
+        for scope in &self.scopes {
+            if scope.is_empty()
+                || scope
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+            {
+                anyhow::bail!(
+                    "spec.oauth_providers[{p}]: scope {scope:?} must be one non-empty token"
+                );
+            }
+        }
+        for key in self.extra_authorization_params.keys() {
+            if key.is_empty() {
+                anyhow::bail!(
+                    "spec.oauth_providers[{p}]: extra_authorization_params has an empty name"
+                );
+            }
+            if OAUTH_FLOW_PARAMETERS.contains(&key.as_str()) {
+                anyhow::bail!(
+                    "spec.oauth_providers[{p}]: extra_authorization_params may not set {key}, which the flow sets"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeIdentity {
+    /// Unique stable node identifier (UUID recommended)
+    /// Note: Human-readable name is in metadata.name
+    pub id: String,
+
+    /// Node type
+    #[serde(rename = "type")]
+    pub node_type: NodeType,
+
+    /// Geographic region (optional)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+
+    /// Capability tags for execution_targets matching
+    #[serde(default)]
+    pub tags: Vec<String>,
+
+    /// Available compute resources
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<NodeResources>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeType {
+    Edge,
+    Orchestrator,
+    Hybrid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeResources {
+    /// CPU cores available
+    pub cpu_cores: u32,
+
+    /// Memory in GB
+    pub memory_gb: u32,
+
+    /// Disk space in GB
+    pub disk_gb: u32,
+
+    /// Number of GPUs available
+    #[serde(default)]
+    pub gpu_count: u32,
+
+    /// Total VRAM in GB
+    #[serde(default)]
+    pub vram_gb: u32,
+
+    /// GPU available (legacy flag, kept for compatibility but preferred to use count)
+    #[serde(default)]
+    pub gpu: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LLMProviderConfig {
+    /// Unique provider name (e.g., "ollama-local", "openai")
+    pub name: String,
+
+    /// Provider type
+    #[serde(rename = "type")]
+    pub provider_type: String, // "ollama", "openai", "anthropic", "gemini", "openai-compatible"
+
+    /// API endpoint URL
+    pub endpoint: SensitiveUrl,
+
+    /// API key (supports "env:VAR_NAME" for environment variables)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<SensitiveString>,
+
+    /// Request headers sent on every request to this provider, beside
+    /// `Authorization` (AEGIS ADR-124 D3), e.g. `cf-aig-gateway-id`, which
+    /// routes a Workers AI request through a Cloudflare AI Gateway. Sent by
+    /// the `openai` and `openai-compatible` adapters. A header value is
+    /// configuration, not a secret; the key has its own field, so a header
+    /// named `authorization`, in any letter case, is refused by `validate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<BTreeMap<String, String>>,
+
+    /// Whether this provider is active
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// Available models on this provider
+    pub models: Vec<ModelConfig>,
+}
+
+impl LLMProviderConfig {
+    /// Returns `true` when this provider runs inference locally (no external API call).
+    ///
+    /// Local provider types: `"ollama"`, `"openai-compatible"` (e.g. LM Studio, vLLM).
+    /// Cloud provider types: `"openai"`, `"anthropic"`, `"gemini"`.
+    /// Used by `ProviderRegistry::build_alias_map` to implement `LLMSelectionStrategy`.
+    pub fn is_local(&self) -> bool {
+        matches!(self.provider_type.as_str(), "ollama" | "openai-compatible")
+    }
+}
+
+impl ModelConfig {
+    /// True for an image generation model: its capabilities carry
+    /// `image_generation`.
+    pub fn generates_images(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c == crate::domain::vision::IMAGE_GENERATION_CAPABILITY)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelConfig {
+    /// Model alias used in agent manifests (e.g., "default", "fast", "smart")
+    pub alias: String,
+
+    /// Actual model identifier for the provider API
+    pub model: String,
+
+    /// Model capabilities: `chat`, `embedding`, `reasoning`, `vision`,
+    /// `code`, or `image_generation`. An alias with `image_generation` is an
+    /// image generation model, bound to an image provider and never to a
+    /// language model (AEGIS ADR-143 I1).
+    pub capabilities: Vec<String>,
+
+    /// Maximum context window size in tokens
+    pub context_window: u32,
+
+    /// Cost per 1,000 tokens (0.0 for local models)
+    #[serde(default)]
+    pub cost_per_1k_tokens: f64,
+
+    /// Maximum output tokens for this model alias.
+    /// Overrides the `GenerationOptions` default (8192) when set.
+    /// Useful for models like Gemini 2.5 Pro whose thinking mode consumes
+    /// output tokens for internal reasoning before producing visible output.
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
+
+    /// Optional temperature override for this model alias.
+    #[serde(default)]
+    pub temperature: Option<f32>,
+
+    /// Another alias this alias falls back to, tried once after the
+    /// provider's time limit on this alias's own model (a Workers AI 408 with
+    /// code 3046), with the named alias's own `max_output_tokens` and
+    /// `temperature`. Every other failure behaves as it does without it, and
+    /// an alias that names one never reaches `llm_selection.fallback_provider`.
+    /// The per-alias fallback decision of 2026-10-04, after AEGIS ADR-124's
+    /// measured 120 s limit of `smart`. One level only: `validate` refuses a
+    /// name no enabled provider maps, the alias itself, and an alias that
+    /// itself names a fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_alias: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LLMSelection {
+    /// Selection strategy when multiple providers match
+    #[serde(default)]
+    pub strategy: LLMSelectionStrategy,
+
+    /// Default provider name when no preference specified
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_provider: Option<String>,
+
+    /// Fallback provider if primary fails, for an alias whose model entry
+    /// names no `fallback_alias`; resolved to that provider's first model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_provider: Option<String>,
+
+    /// Maximum retry attempts on failure
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+
+    /// Delay between retries in milliseconds
+    #[serde(default = "default_retry_delay")]
+    pub retry_delay_ms: u64,
+
+    /// Overall wall-clock budget in seconds for `generate_chat` / `generate`,
+    /// covering all retries plus a single fallback-provider attempt.
+    /// When this elapses the registry returns `LLMError::Network("upstream
+    /// timeout after Ns")`. Default: 30s.
+    #[serde(default = "default_llm_overall_timeout_secs")]
+    pub llm_overall_timeout_secs: u64,
+
+    /// Bound in seconds on one attempt of a model call (AEGIS ADR-124, the
+    /// measured Update of 2026-10-01). An attempt that has not answered when
+    /// it elapses is abandoned and fails like an HTTP 408: retried, counted
+    /// against `max_retries`, and inside `llm_overall_timeout_secs`. Absent:
+    /// no bound on an attempt. When set, a positive number not above
+    /// `llm_overall_timeout_secs` (checked by `validate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_attempt_timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LLMSelectionStrategy {
+    #[default]
+    PreferLocal,
+    PreferCloud,
+    CostOptimized,
+    LatencyOptimized,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeConfig {
+    /// Path to bootstrap script for agent containers
+    /// Default: "assets/bootstrap.py" (relative to orchestrator binary)
+    #[serde(default = "default_bootstrap_script")]
+    pub bootstrap_script: String,
+
+    /// Default isolation mode for agent execution
+    /// Options: "docker", "firecracker", "inherit", "process"
+    /// Default: "inherit" (uses whatever the parent process provides)
+    #[serde(default = "default_isolation_mode")]
+    pub default_isolation: String,
+
+    /// Path to container runtime socket (for Docker/Podman-based isolation)
+    /// Default: platform-specific container socket path (Unix) or named pipe (Windows)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_socket_path: Option<String>,
+
+    /// Container network to attach agent containers to (e.g., "aegis-network", "bridge")
+    /// If None, uses the runtime's default network behavior
+    /// Supports env:VAR_NAME syntax for environment variable substitution
+    /// Default: None (no explicit network)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_network_mode: Option<String>,
+
+    /// Orchestrator URL for agent containers to call back to
+    /// Used by agent bootstrap scripts to reach the LLM proxy endpoint
+    /// Supports env:VAR_NAME syntax for environment variable substitution
+    /// Default: "http://localhost:8088" (local development)
+    /// Docker deployments should override to "http://aegis-runtime:8088"
+    #[serde(default = "default_orchestrator_url")]
+    pub orchestrator_url: SensitiveUrl,
+
+    /// NFS server hostname/IP for volume mounts (ADR-036)
+    /// Used by the Docker daemon on the host operating system to mount NFS volumes.
+    /// CRITICAL: Must be resolvable from the Host Environment where the Docker daemon runs, NOT the container network.
+    /// Supports env:VAR_NAME syntax for environment variable substitution.
+    /// Examples for local development:
+    /// - "127.0.0.1" (WSL2/Linux Native with exposed port 2049)
+    /// - "host.docker.internal" (Docker Desktop on Mac/Windows)
+    /// - "172.17.0.1" (Docker bridge gateway IP)
+    ///   Examples for production:
+    /// - "192.168.1.10" (example physical host IP address for Firecracker VMs or remote hosts)
+    ///   Default: "127.0.0.1" (covers local native daemon and WSL2 deployments)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nfs_server_host: Option<String>,
+
+    /// NFS server port (ADR-036)
+    /// Default: 2049
+    #[serde(default = "default_nfs_port")]
+    pub nfs_port: u16,
+
+    /// NFS server mountport (ADR-036)
+    /// Default: 2049
+    #[serde(default = "default_nfs_port")]
+    pub nfs_mountport: u16,
+
+    /// Path to the StandardRuntime registry YAML file (ADR-043).
+    /// Resolves language+version pairs to deterministic Docker images.
+    /// Default: "runtime-registry.yaml" (relative to daemon working directory)
+    #[serde(default = "default_runtime_registry_path")]
+    pub runtime_registry_path: String,
+
+    /// Host directory prefix for FUSE mountpoints (ADR-107).
+    /// Each volume gets a FUSE mount at `{fuse_mount_prefix}/{volume_id}`.
+    /// Default: `/tmp/aegis-fuse-mounts`
+    pub fuse_mount_prefix: Option<String>,
+
+    /// gRPC endpoint for the host-side FUSE daemon's FuseMountService (ADR-107).
+    /// When set, the orchestrator delegates FUSE mount/unmount operations to
+    /// this endpoint rather than managing them in-process.
+    /// Supports env:VAR_NAME syntax for environment variable substitution.
+    /// Default: None (FUSE transport disabled; falls back to in-process daemon)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fuse_daemon_endpoint: Option<SensitiveUrl>,
+}
+
+fn default_runtime_registry_path() -> String {
+    "runtime-registry.yaml".to_string()
+}
+
+fn default_nfs_port() -> u16 {
+    2049
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            bootstrap_script: default_bootstrap_script(),
+            default_isolation: default_isolation_mode(),
+            container_socket_path: None,
+            container_network_mode: None,
+            orchestrator_url: default_orchestrator_url(),
+            nfs_server_host: None,
+            nfs_port: default_nfs_port(),
+            nfs_mountport: default_nfs_port(),
+            runtime_registry_path: default_runtime_registry_path(),
+            fuse_mount_prefix: None,
+            fuse_daemon_endpoint: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkConfig {
+    /// Orchestrator endpoint (WebSocket URL for edge nodes)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orchestrator_endpoint: Option<SensitiveUrl>,
+
+    /// Heartbeat interval in seconds
+    #[serde(default = "default_heartbeat")]
+    pub heartbeat_interval_seconds: u64,
+
+    /// TLS certificate configuration
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TlsConfig>,
+
+    /// Network bind address (e.g. "0.0.0.0" or "127.0.0.1")
+    #[serde(default = "default_bind_address")]
+    pub bind_address: String,
+
+    /// Operator-acknowledged opt-out of the security audit 002 §4.27 gate
+    /// that refuses to start when `bind_address` is non-loopback and `tls`
+    /// is unset.
+    ///
+    /// Set `true` only when TLS is terminated UPSTREAM of this pod by a
+    /// trusted-network ingress (e.g. Caddy in the `aegis-zaru-edge` pod) and
+    /// the bound endpoint is therefore only reachable from inside the
+    /// trusted pod-network. The validator emits a `WARN`-level entry on
+    /// every boot so the override is visible in startup logs and audit
+    /// trails. Setting this `true` on a publicly-exposed host is a serious
+    /// security regression.
+    #[serde(default)]
+    pub allow_insecure_bind: bool,
+
+    /// HTTP API port
+    #[serde(default = "default_api_port")]
+    pub port: u16,
+
+    /// gRPC API port
+    #[serde(default = "default_grpc_port")]
+    pub grpc_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TlsConfig {
+    /// Path to TLS certificate
+    pub cert_path: String,
+
+    /// Path to TLS private key
+    pub key_path: String,
+
+    /// Path to CA certificate (optional)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservabilityConfig {
+    /// Logging configuration
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logging: Option<LoggingConfig>,
+
+    /// Metrics configuration
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<MetricsConfig>,
+
+    /// Tracing configuration
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tracing: Option<TracingConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoggingConfig {
+    /// Log level (e.g., "info", "debug", "trace")
+    #[serde(default = "default_log_level")]
+    pub level: String,
+
+    /// Output format ("json" or "text")
+    #[serde(default = "default_log_format")]
+    pub format: String,
+
+    /// Log file path (optional, defaults to stdout)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+
+    /// OTLP collector endpoint.
+    /// E.g. "http://localhost:4317" or "<https://otlp.datadoghq.com>"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub otlp_endpoint: Option<SensitiveUrl>,
+
+    /// OTLP protocol. Defaults to `grpc`.
+    #[serde(default)]
+    pub otlp_protocol: OtlpProtocol,
+
+    /// Static headers to inject into OTLP requests (e.g. for API keys).
+    #[serde(default)]
+    pub otlp_headers: std::collections::BTreeMap<String, SensitiveString>,
+
+    /// Minimum log level to export to OTLP. Defaults to "info".
+    /// Local file/stdout logging retains its own level control.
+    #[serde(default = "default_log_level")]
+    pub min_level: String,
+
+    /// Override the default service name ("aegis-orchestrator").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_name: Option<String>,
+
+    /// Batch processing configuration.
+    #[serde(default)]
+    pub batch: OtlpBatchConfig,
+
+    /// TLS configuration for the OTLP exporter.
+    #[serde(default)]
+    pub tls: OtlpTlsConfig,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: default_log_level(),
+            format: default_log_format(),
+            file: None,
+            otlp_endpoint: None,
+            otlp_protocol: OtlpProtocol::default(),
+            otlp_headers: std::collections::BTreeMap::new(),
+            min_level: default_log_level(),
+            service_name: None,
+            batch: OtlpBatchConfig::default(),
+            tls: OtlpTlsConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum OtlpProtocol {
+    #[default]
+    Grpc,
+    Http,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OtlpBatchConfig {
+    /// Maximum number of log records held in memory before the oldest are dropped.
+    #[serde(default = "default_otlp_queue_size")]
+    pub max_queue_size: usize,
+    /// How often the background exporter flushes the batch (milliseconds).
+    #[serde(default = "default_otlp_scheduled_delay_ms")]
+    pub scheduled_delay_ms: u64,
+    /// Max batch size in log records. Default: 512.
+    #[serde(default = "default_otlp_max_export_batch_size")]
+    pub max_export_batch_size: usize,
+    /// Batch export timeout in milliseconds. Default: 10000.
+    #[serde(default = "default_otlp_export_timeout_ms")]
+    pub export_timeout_ms: u64,
+}
+
+impl Default for OtlpBatchConfig {
+    fn default() -> Self {
+        Self {
+            max_queue_size: default_otlp_queue_size(),
+            scheduled_delay_ms: default_otlp_scheduled_delay_ms(),
+            max_export_batch_size: default_otlp_max_export_batch_size(),
+            export_timeout_ms: default_otlp_export_timeout_ms(),
+        }
+    }
+}
+
+fn default_otlp_queue_size() -> usize {
+    2048
+}
+
+fn default_otlp_scheduled_delay_ms() -> u64 {
+    5000
+}
+
+fn default_otlp_max_export_batch_size() -> usize {
+    512
+}
+
+fn default_otlp_export_timeout_ms() -> u64 {
+    10000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OtlpTlsConfig {
+    /// Verify the collector's TLS certificate. Default: true.
+    #[serde(default = "default_true")]
+    pub verify: bool,
+    /// Path to custom CA certificate PEM file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<PathBuf>,
+}
+
+impl Default for OtlpTlsConfig {
+    fn default() -> Self {
+        Self {
+            verify: true,
+            ca_cert_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricsConfig {
+    /// Enable metrics exposition
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// Metrics endpoint bind address.
+    ///
+    /// Security audit 002 finding 4.37.18: defaults to `127.0.0.1` (loopback)
+    /// to prevent unauthenticated network exposure of the Prometheus scrape
+    /// endpoint. Operators who need to expose metrics off-host MUST set this
+    /// explicitly to a non-loopback address (e.g. `0.0.0.0`) AND front the
+    /// endpoint with an authenticating reverse proxy. The value is consumed
+    /// by `infrastructure::telemetry::init_metrics`.
+    #[serde(default = "default_metrics_bind_address")]
+    pub bind_address: String,
+
+    /// Metrics endpoint port
+    #[serde(default = "default_metrics_port")]
+    pub port: u16,
+
+    /// Metrics path (e.g., "/metrics")
+    #[serde(default = "default_metrics_path")]
+    pub path: String,
+
+    /// The cluster Prometheus the operator graphs are read from (ADR-152),
+    /// e.g. `http://10.121.0.1:9090`; `env:VAR` resolves at use. Absent: the
+    /// metrics endpoint answers that no metrics source is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TracingConfig {
+    /// Enable distributed tracing
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// OpenTelemetry collector endpoint
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub otlp_endpoint: Option<SensitiveUrl>,
+}
+
+/// Storage configuration for distributed agent file systems
+/// Related: ADR-032 Unified Storage via SeaweedFS, ADR-036 NFS Server Gateway
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageConfig {
+    /// Storage backend: "seaweedfs", "local_host", or "opendal_memory"
+    /// Default: "seaweedfs"
+    #[serde(default = "default_storage_backend")]
+    pub backend: String,
+
+    /// NFS Server Gateway port (ADR-036)
+    /// Default: 2049 (standard NFS port)
+    #[serde(default = "default_storage_nfs_port")]
+    pub nfs_port: Option<u16>,
+
+    /// SeaweedFS configuration (required if backend: "seaweedfs")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seaweedfs: Option<SeaweedFSConfig>,
+
+    /// Local host filesystem configuration (used if backend: "local_host")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_host: Option<LocalHostStorageConfig>,
+
+    /// OpenDAL configuration (used if backend: "opendal")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opendal: Option<OpenDalConfig>,
+
+    /// Git repository bindings' steps (`spec.storage.git`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitStorageConfig>,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            backend: default_storage_backend(),
+            nfs_port: default_storage_nfs_port(),
+            seaweedfs: None,
+            local_host: Some(LocalHostStorageConfig::default()),
+            opendal: None,
+            git: None,
+        }
+    }
+}
+
+/// How the git steps of repository bindings run (`spec.storage.git`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GitStorageConfig {
+    /// The container network every git step (clone, fetch, commit, push,
+    /// diff on a volume that is not a host directory) runs on, never the
+    /// agents' network. Supports `env:VAR_NAME`. Absent or empty, a git step
+    /// runs on the step runner's default network, which reaches no git host
+    /// when that is the agents' network (AEGIS ADR-136 G12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_network: Option<String>,
+}
+
+/// SeaweedFS distributed storage configuration
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeaweedFSConfig {
+    /// Filer endpoint URL (e.g., "http://seaweedfs-filer:8888")
+    pub filer_url: SensitiveUrl,
+
+    /// Host mount location for volumes
+    /// Default: platform-specific aegis storage directory
+    #[serde(default = "default_seaweedfs_mount_point")]
+    pub mount_point: String,
+
+    /// Default TTL for ephemeral volumes (hours)
+    /// Default: 24
+    #[serde(default = "default_ttl_hours")]
+    pub default_ttl_hours: u32,
+
+    /// Default size limit for volumes (MB)
+    /// Default: 1000
+    #[serde(default = "default_size_limit_mb")]
+    pub default_size_limit_mb: u64,
+
+    /// Maximum allowed size limit (MB)
+    /// Default: 10000
+    #[serde(default = "default_max_size_limit_mb")]
+    pub max_size_limit_mb: u64,
+
+    /// Garbage collection interval (minutes)
+    /// Default: 60
+    #[serde(default = "default_gc_interval_minutes")]
+    pub gc_interval_minutes: u32,
+
+    /// Optional S3 gateway endpoint
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub s3_endpoint: Option<SensitiveUrl>,
+
+    /// S3 region for gateway
+    /// Default: "us-east-1"
+    #[serde(default = "default_s3_region")]
+    pub s3_region: String,
+}
+
+impl Default for SeaweedFSConfig {
+    fn default() -> Self {
+        Self {
+            filer_url: SensitiveUrl::new("http://localhost:8888"),
+            mount_point: default_seaweedfs_mount_point(),
+            default_ttl_hours: default_ttl_hours(),
+            default_size_limit_mb: default_size_limit_mb(),
+            max_size_limit_mb: default_max_size_limit_mb(),
+            gc_interval_minutes: default_gc_interval_minutes(),
+            s3_endpoint: None,
+            s3_region: default_s3_region(),
+        }
+    }
+}
+
+/// Local host filesystem storage configuration
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalHostStorageConfig {
+    /// Host filesystem mount point
+    /// Default: platform-specific local-host volume directory
+    #[serde(default = "default_local_host_mount_point")]
+    pub mount_point: String,
+}
+
+impl Default for LocalHostStorageConfig {
+    fn default() -> Self {
+        Self {
+            mount_point: default_local_host_mount_point(),
+        }
+    }
+}
+
+/// OpenDAL unified storage configuration
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenDalConfig {
+    /// Scheme provider (e.g. "s3", "gcs", "memory", "fs")
+    pub provider: String,
+
+    /// Configuration options for the provider. Values can use "env:VAR_NAME"
+    /// Provider options. Held as [`SensitiveString`] because they include
+    /// the provider's credentials (e.g. an S3 `secret_access_key`).
+    #[serde(default)]
+    pub options: std::collections::HashMap<String, SensitiveString>,
+}
+
+impl Default for OpenDalConfig {
+    fn default() -> Self {
+        Self {
+            provider: "memory".to_string(),
+            options: std::collections::HashMap::new(),
+        }
+    }
+}
+
+/// Per-tool capability configuration, including operator-level judge optimization flags.
+///
+/// The capabilities of a `BuiltinDispatcherConfig`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilityConfig {
+    /// Tool name exposed to agents (e.g. `"fs.read"`, `"cmd.run"`, `"gmail.send"`)
+    pub name: String,
+
+    /// When `true`, the inner-loop semantic judge (if enabled on the agent manifest via
+    /// `spec.execution.tool_validation`) is skipped for this specific tool call.
+    ///
+    /// Intended for read-only or low-risk tools (e.g. `fs.read`, `fs.list`) where the
+    /// latency cost of spawning a judge child execution is undesirable and the operation
+    /// carries no write-side risk. Defaults to `false` (judge always runs when configured).
+    ///
+    /// **Security note**: This is an operator-level infrastructure opt-out set in the
+    /// node configuration, not an agent-level privilege. Agents cannot influence this flag.
+    #[serde(default)]
+    pub skip_judge: bool,
+
+    /// When `true`, an agent's call of this tool waits for its user's answer
+    /// (approve once, always allow, deny) at the approval gate (AEGIS
+    /// ADR-126 D1): the call returns `approval_pending` and the tool runs
+    /// only on approval. Defaults to `false`.
+    ///
+    /// **Security note**: like `skip_judge`, an operator-level flag of the
+    /// node configuration. An agent manifest cannot clear it, and it cannot
+    /// clear a tool catalogue entry's own mark.
+    #[serde(default)]
+    pub requires_approval: bool,
+
+    /// The argument naming the credential binding a call of this tool acts
+    /// through; the approval gate keys a user's "always allow" on its value
+    /// (AEGIS ADR-126, Update of 2026-10-04, clause 1). For a gateway or MCP
+    /// tool, which has no input contract of its own. Absent: no binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_argument: Option<String>,
+
+    /// The arguments, in order, the approval gate shows its user before an
+    /// answer, each cut at 2,000 characters (the same clause). Absent: the
+    /// tool's name and its arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_summary: Option<Vec<String>>,
+}
+
+impl CapabilityConfig {
+    /// What this entry declares to the approval gate.
+    pub fn approval_contract(&self) -> crate::domain::tool_approval::ApprovalContract {
+        crate::domain::tool_approval::ApprovalContract {
+            binding_argument: self.binding_argument.clone(),
+            approval_summary: self.approval_summary.clone(),
+        }
+    }
+}
+
+/// Built-in tools configured directly inside the Orchestrator via Dispatch Protocol (ADR-040)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuiltinDispatcherConfig {
+    /// Dispatcher name (e.g. "cmd.run")
+    pub name: String,
+
+    /// Description for the LLM
+    pub description: String,
+
+    /// Is this dispatcher active?
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// Capabilities provided by this dispatcher
+    #[serde(default)]
+    pub capabilities: Vec<CapabilityConfig>,
+
+    /// Optional API key for builtins that call external services.
+    /// Supports "env:VAR_NAME" and "secret:path/to/secret" resolution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<SensitiveString>,
+}
+
+/// One entry of `spec.tool_capabilities`: what the approval gate knows of a
+/// tool the orchestrator does not serve itself (a SEAL gateway tool), keyed
+/// by a tool name pattern rather than by a server entry (AEGIS ADR-126 D1 and
+/// its Update of 2026-10-04 clause 1; ADR-132's Update).
+///
+/// `tool_pattern` is an exact tool name, `<prefix>.*` for every tool whose
+/// name starts with `<prefix>.`, or `*` for every tool. An unknown key is
+/// refused when the configuration loads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCapabilityConfig {
+    /// The tools this entry speaks for.
+    pub tool_pattern: String,
+
+    /// When `true`, an agent's call of a matching tool waits for its user's
+    /// answer at the approval gate (ADR-126 D1). Defaults to `false`; it
+    /// cannot clear a mark the tool catalogue or another entry sets.
+    #[serde(default)]
+    pub requires_approval: bool,
+
+    /// The argument naming the credential binding a call acts through; the
+    /// gate keys a user's "always allow" on its value. Absent: no binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_argument: Option<String>,
+
+    /// The arguments, in order, the gate shows its user before an answer.
+    /// Absent: the tool's name and its arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_summary: Option<Vec<String>>,
+}
+
+impl ToolCapabilityConfig {
+    /// Whether `tool_name` is one of the tools this entry speaks for.
+    pub fn matches(&self, tool_name: &str) -> bool {
+        match self.tool_pattern.as_str() {
+            "*" => true,
+            pattern => match pattern.strip_suffix(".*") {
+                Some(prefix) => tool_name
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('.')),
+                None => tool_name == pattern,
+            },
+        }
+    }
+
+    /// What this entry declares to the approval gate.
+    pub fn approval_contract(&self) -> crate::domain::tool_approval::ApprovalContract {
+        crate::domain::tool_approval::ApprovalContract {
+            binding_argument: self.binding_argument.clone(),
+            approval_summary: self.approval_summary.clone(),
+        }
+    }
+}
+
+/// Database configuration.
+///
+/// Defines the PostgreSQL connection used for persistent repositories.
+/// If this section is omitted from the node config, the orchestrator uses
+/// InMemory repositories (suitable for development / testing only).
+///
+/// The `url` field supports the `env:VAR_NAME` credential resolution pattern
+/// (see §Credential Resolution Patterns in NODE_CONFIGURATION_SPEC_V1.md).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseConfig {
+    /// PostgreSQL connection URL.
+    /// Supports `env:VAR_NAME` for environment variable resolution
+    /// and `secret:namespace/mount/path` for secret-backend references (Phase 2).
+    /// Example: `"env:AEGIS_DATABASE_URL"` or `"postgresql://user:pass@host:5432/db"`
+    pub url: SensitiveUrl,
+
+    /// Maximum connection pool size.
+    #[serde(default = "default_db_max_connections")]
+    pub max_connections: u32,
+
+    /// Connection timeout in seconds.
+    #[serde(default = "default_db_connect_timeout_seconds")]
+    pub connect_timeout_seconds: u64,
+}
+
+/// Temporal workflow engine configuration (ADR-022).
+///
+/// Configures the connection to the Temporal server used for durable workflow
+/// execution. If this section is omitted, the orchestrator uses default values.
+///
+/// All string fields support the `env:VAR_NAME` credential resolution pattern.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TemporalConfig {
+    /// Temporal server address (host:port).
+    /// Example: `"temporal:7233"` (Docker), `"localhost:7233"` (local dev)
+    #[serde(default = "default_temporal_address")]
+    pub address: SensitiveUrl,
+
+    /// HTTP endpoint of the Temporal worker service.
+    /// Used for workflow activity callbacks.
+    /// Example: `"http://temporal-worker:3000"`
+    #[serde(default = "default_temporal_worker_http_endpoint")]
+    pub worker_http_endpoint: SensitiveUrl,
+
+    /// Shared HMAC secret for authenticating Temporal event callbacks.
+    /// Supports `env:VAR_NAME` and `secret:` credential resolution patterns.
+    /// If omitted, the `/v1/temporal-events` endpoint is unauthenticated (warns at startup).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_secret: Option<SensitiveString>,
+
+    /// Temporal namespace.
+    #[serde(default = "default_temporal_namespace")]
+    pub namespace: String,
+
+    /// Temporal task queue.
+    #[serde(default = "default_temporal_task_queue")]
+    pub task_queue: String,
+
+    /// Maximum number of connection retries when establishing the Temporal client.
+    /// If omitted, a default of 30 retries is used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_connection_retries: Option<i32>,
+}
+
+impl Default for TemporalConfig {
+    fn default() -> Self {
+        Self {
+            address: default_temporal_address(),
+            worker_http_endpoint: default_temporal_worker_http_endpoint(),
+            worker_secret: None,
+            namespace: default_temporal_namespace(),
+            task_queue: default_temporal_task_queue(),
+            max_connection_retries: None,
+        }
+    }
+}
+
+/// Cortex (Learning & Memory) gRPC service configuration (ADR-042).
+///
+/// Configures the connection to the standalone Cortex service for pattern
+/// storage and semantic search. If this section is omitted (or `grpc_url`
+/// is `None`), the orchestrator runs in **memoryless mode** — no error,
+/// no retry, patterns are simply not stored.
+///
+/// Both fields support the `env:VAR_NAME` credential resolution pattern.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CortexConfig {
+    /// gRPC URL of the Cortex service.
+    /// Example: `"http://cortex:50052"`, `"env:CORTEX_GRPC_URL"`
+    /// If `None`, the orchestrator runs in memoryless mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc_url: Option<SensitiveUrl>,
+
+    /// API key for the 100monkeys Cortex service (Zaru SaaS).
+    /// When set, every outbound Cortex RPC includes `Authorization: Bearer <key>`.
+    /// Omit for self-hosted deployments.
+    /// Example: `"env:CORTEX_API_KEY"`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<SensitiveString>,
+}
+
+/// Top-level secrets configuration wrapper (ADR-034).
+///
+/// Placed at `spec.secrets` in `aegis-config.yaml` and deserialized into
+/// [`NodeConfigSpec::secrets`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretsConfig {
+    /// Secret backend configuration.
+    /// If `None`, the orchestrator uses `MockSecretStore` (dev/test only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<SecretBackendConfig>,
+}
+
+/// Secret backend configuration (ADR-034).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretBackendConfig {
+    /// Backend API address (e.g. "<https://secrets.internal:8200>")
+    pub address: SensitiveUrl,
+
+    /// Authentication method (must be "approle" for orchestrators)
+    #[serde(default = "default_secret_backend_auth_method")]
+    pub auth_method: String,
+
+    /// AppRole authentication credentials
+    pub approle: SecretBackendAppRoleConfig,
+
+    /// Default namespace for this node (e.g. "tenant-acme", "aegis-system")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+
+    /// TLS configuration for communicating with the secret backend
+    #[serde(default)]
+    pub tls: SecretBackendTlsConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretBackendAppRoleConfig {
+    /// The public Role ID assigned to this orchestrator node
+    pub role_id: String,
+
+    /// The environment variable name containing the Secret ID.
+    #[serde(default = "default_secret_backend_secret_id_env_var")]
+    pub secret_id_env_var: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SecretBackendTlsConfig {
+    /// Path to a custom CA certificate PEM file to trust
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_cert: Option<String>,
+
+    /// Path to the client certificate PEM file (for mTLS)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<String>,
+
+    /// Path to the client private key PEM file (for mTLS)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<String>,
+}
+
+fn default_secret_backend_auth_method() -> String {
+    "approle".to_string()
+}
+
+fn default_secret_backend_secret_id_env_var() -> String {
+    "OPENBAO_SECRET_ID".to_string()
+}
+
+/// SEAL protocol configuration (ADR-035 §6)
+///
+/// Defines the RSA key material used by the orchestrator to sign and verify
+/// SecurityTokens (JWTs) during the SEAL attestation handshake.
+///
+/// Signing keys are loaded from PEM files on disk (paths specified by
+/// `private_key_path` and `public_key_path`). The private key material
+/// is read once at startup into process memory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SealConfig {
+    /// Path to RSA private key PEM file (for signing SecurityTokens).
+    pub private_key_path: String,
+    /// Path to RSA public key PEM file (for verifying SecurityTokens).
+    pub public_key_path: String,
+    /// JWT issuer claim (e.g. `"aegis-orchestrator"`).
+    #[serde(default = "default_seal_issuer")]
+    pub issuer: String,
+    /// JWT audience claim(s).
+    #[serde(default = "default_seal_audiences")]
+    pub audiences: Vec<String>,
+    /// SecurityToken TTL in seconds. Default: 3600 (1 hour).
+    #[serde(default = "default_seal_token_ttl")]
+    pub token_ttl_seconds: u64,
+}
+
+impl Default for SealConfig {
+    fn default() -> Self {
+        Self {
+            private_key_path: String::new(),
+            public_key_path: String::new(),
+            issuer: default_seal_issuer(),
+            audiences: default_seal_audiences(),
+            token_ttl_seconds: default_seal_token_ttl(),
+        }
+    }
+}
+
+fn default_node_role() -> NodeRole {
+    NodeRole::default()
+}
+
+/// Cluster configuration (ADR-059).
+///
+/// Defines the node's role in a multi-node cluster (Controller, Worker, Hybrid).
+/// Controllers manage routing and config sync; Workers execute agents and report
+/// heartbeats. Hybrid nodes act as both (single-node default).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterConfig {
+    /// Master switch. false (default) = standalone mode; all other fields ignored.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Node role in the cluster. Default: "hybrid" (single-node backward compat).
+    #[serde(default = "default_node_role")]
+    pub role: NodeRole,
+    /// Controller settings (required for workers)
+    pub controller: Option<ClusterControllerConfig>,
+    /// Controllers and hybrids only: port to bind NodeClusterService on.
+    #[serde(default = "default_cluster_grpc_port")]
+    pub cluster_grpc_port: u16,
+    /// Phase 1: static peer list (empty on workers; listing known controllers for fallback)
+    #[serde(default)]
+    pub peers: Vec<SensitiveUrl>,
+    /// Path to persistent Ed25519 keypair. Generated by `aegis node init`.
+    #[serde(default = "default_keypair_path")]
+    pub node_keypair_path: PathBuf,
+    /// Heartbeat interval in seconds. Default: 30.
+    #[serde(default = "default_heartbeat_interval")]
+    pub heartbeat_interval_secs: u64,
+    /// Re-attest this many seconds before NodeSecurityToken expiry. Default: 120.
+    #[serde(default = "default_token_refresh_margin")]
+    pub token_refresh_margin_secs: u64,
+    /// Stale threshold in seconds for health sweeper (default: 90)
+    #[serde(default)]
+    pub stale_threshold_secs: Option<u64>,
+    /// Sweep interval in seconds for health sweeper (default: 30)
+    #[serde(default)]
+    pub sweep_interval_secs: Option<u64>,
+    /// TLS configuration for NodeClusterService.
+    pub tls: Option<ClusterTlsConfig>,
+    /// ADR-117: edge-mode block. Required when `role = edge`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<EdgeConfig>,
+    /// ADR-117: ingress config for `role = relay-coordinator`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress: Option<RelayIngressConfig>,
+    /// ADR-117 SaaS topology. Set on a Controller pod that sits next to
+    /// a separate Relay Coordinator pod. When present, the core
+    /// orchestrator's `POST /v1/edge/enrollment-tokens` handler calls
+    /// `NodeClusterService.IssueEnrollmentToken` on this endpoint over
+    /// the trusted in-pod network rather than attempting to sign locally
+    /// (only the relay-coordinator AppRole holds the OpenBao policy on
+    /// `transit/sign/edge-enrollment-token`). Format: full base URL,
+    /// e.g. `http://aegis-relay-coordinator:50056`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_coordinator_endpoint: Option<SensitiveUrl>,
+    /// ADR-152: active-active membership (leases, duties, probes).
+    #[serde(default)]
+    pub membership: ClusterMembershipConfig,
+}
+
+/// Active-active membership of a peer node (ADR-152 D1, D2). Applies to an
+/// enabled cluster node with role controller, worker or hybrid and a
+/// database: such a node joins `cluster_nodes` under a new incarnation at
+/// start, renews its lease, holds its singleton duties under leases in
+/// `cluster_duties`, and probes its peers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterMembershipConfig {
+    /// This node's address on the private network (vRack); peers dial its
+    /// NodeClusterService at this address and `cluster_grpc_port`.
+    /// `env:VAR` is read from the environment. Absent: the bind address,
+    /// which must then not be unspecified (0.0.0.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vrack_address: Option<String>,
+    /// How often the node's lease, and each duty it holds, is renewed.
+    #[serde(default = "default_lease_renew_secs")]
+    pub lease_renew_secs: u64,
+    /// How long a renewal lasts, by the database clock. At least twice
+    /// `lease_renew_secs`.
+    #[serde(default = "default_lease_ttl_secs")]
+    pub lease_ttl_secs: u64,
+    /// How often each peer is probed over the private network.
+    #[serde(default = "default_probe_interval_ms")]
+    pub probe_interval_ms: u64,
+    /// Consecutive failed probes, together with an expired lease, after
+    /// which a peer is judged dead.
+    #[serde(default = "default_probe_failures_to_suspect")]
+    pub probe_failures_to_suspect: u32,
+    /// How long a stopping node lets the executions it runs end before it
+    /// ends the rest as failed, `node_drained` (ADR-152 D5.9). Keep it under
+    /// the process's stop grace period, or the stop kills the drain.
+    #[serde(default = "default_drain_timeout_secs")]
+    pub drain_timeout_secs: u64,
+    /// How many executions this node runs before new ones go to the peer
+    /// with the most headroom (ADR-152 D5.3). Absent: this node never
+    /// forwards a new execution and is never chosen for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_executions: Option<u32>,
+    /// On a Relay Coordinator replica: the cluster member it serves, the
+    /// UUID that member's orchestrator joins as (`env:VAR` is read from the
+    /// environment). Each edge stream the replica holds is recorded as that
+    /// member's (ADR-152 D8), so an execution on any member reaches the edge
+    /// through it. Absent: no stream is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_node_id: Option<String>,
+}
+
+fn default_drain_timeout_secs() -> u64 {
+    25
+}
+
+fn default_lease_renew_secs() -> u64 {
+    3
+}
+fn default_lease_ttl_secs() -> u64 {
+    15
+}
+fn default_probe_interval_ms() -> u64 {
+    1000
+}
+fn default_probe_failures_to_suspect() -> u32 {
+    5
+}
+
+impl Default for ClusterMembershipConfig {
+    fn default() -> Self {
+        Self {
+            vrack_address: None,
+            lease_renew_secs: default_lease_renew_secs(),
+            lease_ttl_secs: default_lease_ttl_secs(),
+            probe_interval_ms: default_probe_interval_ms(),
+            probe_failures_to_suspect: default_probe_failures_to_suspect(),
+            drain_timeout_secs: default_drain_timeout_secs(),
+            max_executions: None,
+            member_node_id: None,
+        }
+    }
+}
+
+impl ClusterConfig {
+    /// ADR-117 role-aware validator. Independent of [`NodeConfigManifest::validate`]
+    /// so it can be unit-tested without constructing a full manifest.
+    pub fn validate_roles(&self) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        match self.role {
+            NodeRole::Edge => {
+                if self.edge.is_none() {
+                    anyhow::bail!("cluster.edge block required for role=edge");
+                }
+                if self.controller.is_none() {
+                    anyhow::bail!("cluster.controller.endpoint required for role=edge");
+                }
+                // edge does NOT bind a server.
+                if self.cluster_grpc_port != default_cluster_grpc_port() {
+                    anyhow::bail!(
+                        "cluster.cluster_grpc_port must not be set for role=edge (edge does not bind a server)"
+                    );
+                }
+            }
+            NodeRole::RelayCoordinator if self.ingress.is_none() => {
+                anyhow::bail!(
+                    "cluster.ingress.public_endpoint required for role=relay-coordinator"
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterControllerConfig {
+    /// gRPC endpoint of the cluster controller (required for workers)
+    pub endpoint: SensitiveUrl,
+    /// Secret token for initial node-to-controller authentication (Step 0)
+    pub token: Option<SensitiveString>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum NodeRole {
+    Controller,
+    Worker,
+    #[default]
+    Hybrid,
+    /// ADR-117: User-installed daemon that connects via long-lived ConnectEdge
+    /// stream and is excluded from worker selection.
+    Edge,
+    /// ADR-117: Multi-tenant SaaS deployment of NodeClusterService specialized
+    /// for edge enrollment and routing (e.g. relay.myzaru.com).
+    RelayCoordinator,
+}
+
+/// ADR-117 edge-mode configuration. Required when `cluster.role = edge`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeConfig {
+    /// Tenant id binding written by `aegis edge enroll`. Immutable post-enrollment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment_token_path: Option<PathBuf>,
+    #[serde(default = "default_node_security_token_path")]
+    pub node_security_token_path: PathBuf,
+    #[serde(default = "default_stream_reconnect_backoff")]
+    pub stream_reconnect_backoff_secs: Vec<u64>,
+    #[serde(default)]
+    pub capabilities: EdgeCapabilitiesConfig,
+}
+
+impl Default for EdgeConfig {
+    fn default() -> Self {
+        Self {
+            tenant_id: None,
+            enrollment_token_path: None,
+            node_security_token_path: default_node_security_token_path(),
+            stream_reconnect_backoff_secs: default_stream_reconnect_backoff(),
+            capabilities: EdgeCapabilitiesConfig::default(),
+        }
+    }
+}
+
+fn default_node_security_token_path() -> PathBuf {
+    PathBuf::from("~/.aegis/edge/node.token")
+}
+
+fn default_stream_reconnect_backoff() -> Vec<u64> {
+    vec![1, 2, 5, 15, 60]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EdgeCapabilitiesConfig {
+    /// Detected OS identifier ("linux", "macos", "windows"). Populated by
+    /// `aegis edge enroll` at bootstrap time via host detection
+    /// (`std::env::consts::OS`). Operators may override; advertised to the
+    /// controller in the `EdgeCapabilities` Hello frame.
+    #[serde(default)]
+    pub os: String,
+    /// Detected CPU architecture ("x86_64", "aarch64", …). Populated by
+    /// `aegis edge enroll` at bootstrap time (`std::env::consts::ARCH`).
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub local_tools: Vec<String>,
+    #[serde(default)]
+    pub mount_points: Vec<String>,
+    #[serde(default)]
+    pub custom_labels: std::collections::HashMap<String, String>,
+}
+
+/// ADR-117 ingress configuration — required for `role = relay-coordinator`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayIngressConfig {
+    /// Public endpoint advertised in enrollment tokens via the `cep` claim.
+    pub public_endpoint: SensitiveUrl,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterTlsConfig {
+    /// TLS for NodeClusterService. Strongly recommended in production.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Path to TLS certificate.
+    pub cert_path: String,
+    /// Path to TLS private key.
+    pub key_path: String,
+    /// Path to CA certificate used to verify peer certificates (mTLS).
+    pub ca_cert: String,
+}
+
+/// Declarative security context definition for YAML configuration (ADR-035 §2).
+///
+/// Allows security contexts to be defined in `aegis-config.yaml` and loaded
+/// into the `InMemorySecurityContextRepository` at startup. Each definition
+/// specifies a named permission boundary with capabilities and deny lists.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityContextDefinition {
+    /// Unique context name (e.g. `"research-safe"`, `"coder-unrestricted"`).
+    pub name: String,
+    /// Human-readable description.
+    #[serde(default)]
+    pub description: String,
+    /// Tool capabilities granted by this context.
+    #[serde(default)]
+    pub capabilities: Vec<CapabilityDefinition>,
+    /// Explicit tool deny list (overrides any matching capability).
+    #[serde(default)]
+    pub deny_list: Vec<String>,
+    /// When true, this context may call a person's, a team's, or the
+    /// tenant's own MCP server (AEGIS ADR-137 R9). Absent means false, so a
+    /// context keeps the tools it already had.
+    #[serde(default)]
+    pub own_servers: bool,
+}
+
+/// YAML-serializable capability definition within a `SecurityContextDefinition`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilityDefinition {
+    /// Tool name pattern (e.g. `"fs.*"`, `"web-search.search"`, `"*"`).
+    pub tool_pattern: String,
+    /// Allowed filesystem path prefixes for `fs.*` tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_allowlist: Option<Vec<String>>,
+    /// Allowed shell commands for `cmd.run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_allowlist: Option<Vec<String>>,
+    /// Allowed network domain suffixes for `web.*` tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_allowlist: Option<Vec<String>>,
+    /// Per-capability rate limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimitDefinition>,
+    /// Max response size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_response_size: Option<u64>,
+}
+
+/// YAML-serializable rate limit for a capability definition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RateLimitDefinition {
+    pub calls: u32,
+    pub per_seconds: u32,
+}
+
+/// OIDC IAM configuration (ADR-041 §Node Configuration).
+///
+/// Defines the trusted identity realms, JWKS cache TTL, and custom claim names.
+/// When this section is present in `aegis-config.yaml`, all HTTP and gRPC
+/// auth middleware is enabled. When absent, auth is disabled (local dev mode).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IamConfig {
+    /// All known realms — determines which JWKS endpoints to trust and cache.
+    /// The platform validates JWTs against the realm matching the JWT's "iss" claim.
+    pub realms: Vec<IamRealmConfig>,
+
+    /// JWKS cache TTL in seconds — keys refreshed this often to support key rotation.
+    /// Default: 300 (5 minutes).
+    #[serde(default = "default_jwks_cache_ttl")]
+    pub jwks_cache_ttl_seconds: u64,
+
+    /// Custom claim names for OIDC attribute mappers.
+    #[serde(default)]
+    pub claims: IamClaimsConfig,
+
+    /// Keycloak Admin REST API credentials for tenant provisioning (ADR-097).
+    /// If omitted, automatic tenant provisioning on user signup is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keycloak_admin: Option<KeycloakAdminConfig>,
+
+    /// The operator escalation's bounds (AEGIS ADR-129 D12):
+    /// `spec.iam.operator_escalation`.
+    #[serde(default)]
+    pub operator_escalation: OperatorEscalationConfig,
+}
+
+/// `spec.iam.operator_escalation` (AEGIS ADR-129 D5, D7, D8, D12): how long
+/// an escalation lasts after redemption, how long a minted code stays
+/// redeemable, and how many failed redemptions invalidate it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorEscalationConfig {
+    /// Seconds an escalation lasts from its redemption. Default 1800 (D5).
+    #[serde(default = "default_operator_escalation_ttl")]
+    pub ttl_seconds: u64,
+    /// Seconds a minted code stays redeemable. Default 300 (D7).
+    #[serde(default = "default_operator_escalation_code_validity")]
+    pub code_validity_seconds: u64,
+    /// Failed redemptions that invalidate a code. Default 5 (D8).
+    #[serde(default = "default_operator_escalation_max_failed_attempts")]
+    pub code_max_failed_attempts: u32,
+}
+
+impl Default for OperatorEscalationConfig {
+    fn default() -> Self {
+        Self {
+            ttl_seconds: default_operator_escalation_ttl(),
+            code_validity_seconds: default_operator_escalation_code_validity(),
+            code_max_failed_attempts: default_operator_escalation_max_failed_attempts(),
+        }
+    }
+}
+
+fn default_operator_escalation_ttl() -> u64 {
+    1800
+}
+
+fn default_operator_escalation_code_validity() -> u64 {
+    300
+}
+
+fn default_operator_escalation_max_failed_attempts() -> u32 {
+    5
+}
+
+/// `spec.goals` (AEGIS ADR-131 D7, D5): how many continuations a goal may be
+/// granted, how long it stays open, and the thresholds its judge's verdict
+/// is read by. Node configuration, never a manifest or a prompt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalsConfig {
+    /// Continuations granted at most per goal. Default 3 (D7).
+    #[serde(default = "default_goals_max_continuations")]
+    pub max_continuations: u32,
+    /// Seconds a goal stays open from its creation. Default 1800 (D7).
+    #[serde(default = "default_goals_lifetime_seconds")]
+    pub lifetime_seconds: u64,
+    /// A verdict meets the goal at this score or above... Default 0.85 (D5).
+    #[serde(default = "default_goals_met_min_score")]
+    pub met_min_score: f64,
+    /// ...and at this confidence or above. Default 0.75 (D5).
+    #[serde(default = "default_goals_met_min_confidence")]
+    pub met_min_confidence: f64,
+    /// A verdict not met whose `feasibility` signal scores at or below this
+    /// cannot be met. Default 0.2 (D5).
+    #[serde(default = "default_goals_cannot_be_met_max_feasibility")]
+    pub cannot_be_met_max_feasibility: f64,
+}
+
+impl Default for GoalsConfig {
+    fn default() -> Self {
+        Self {
+            max_continuations: default_goals_max_continuations(),
+            lifetime_seconds: default_goals_lifetime_seconds(),
+            met_min_score: default_goals_met_min_score(),
+            met_min_confidence: default_goals_met_min_confidence(),
+            cannot_be_met_max_feasibility: default_goals_cannot_be_met_max_feasibility(),
+        }
+    }
+}
+
+impl GoalsConfig {
+    /// Refuse bounds no goal could be judged by: a lifetime of zero, or a
+    /// threshold outside 0.0 to 1.0.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.lifetime_seconds == 0 {
+            anyhow::bail!("spec.goals.lifetime_seconds must be above 0");
+        }
+        for (name, value) in [
+            ("met_min_score", self.met_min_score),
+            ("met_min_confidence", self.met_min_confidence),
+            (
+                "cannot_be_met_max_feasibility",
+                self.cannot_be_met_max_feasibility,
+            ),
+        ] {
+            if !(0.0..=1.0).contains(&value) {
+                anyhow::bail!("spec.goals.{name} must be between 0.0 and 1.0, got {value}");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_goals_max_continuations() -> u32 {
+    3
+}
+
+fn default_goals_lifetime_seconds() -> u64 {
+    1800
+}
+
+fn default_goals_met_min_score() -> f64 {
+    0.85
+}
+
+fn default_goals_met_min_confidence() -> f64 {
+    0.75
+}
+
+fn default_goals_cannot_be_met_max_feasibility() -> f64 {
+    0.2
+}
+
+/// Individual realm configuration entry within `spec.iam.realms`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IamRealmConfig {
+    /// Realm identifier: "aegis-system", "zaru-consumer", or "tenant-{slug}"
+    pub slug: String,
+    /// Full issuer URL: `https://auth.example.com/realms/{slug}`
+    pub issuer_url: SensitiveUrl,
+    /// JWKS endpoint: {issuer_url}/protocol/openid-connect/certs
+    pub jwks_uri: SensitiveUrl,
+    /// Expected "aud" claim value for tokens from this realm
+    pub audience: String,
+    /// Realm classification: "system", "consumer", or "tenant"
+    pub kind: String,
+}
+
+/// Custom claim names for OIDC attribute mappers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IamClaimsConfig {
+    /// Custom claim mapper name for ZaruTier. Default: "zaru_tier"
+    #[serde(default = "default_zaru_tier_claim")]
+    pub zaru_tier: String,
+    /// Role attribute name in aegis-system realm. Default: "aegis_role"
+    #[serde(default = "default_aegis_role_claim")]
+    pub aegis_role: String,
+    /// Custom claim mapper name for per-user tenant ID (ADR-097). Default: "tenant_id"
+    #[serde(default = "default_tenant_id_claim")]
+    pub tenant_id: String,
+}
+
+/// Keycloak Admin REST API credentials (ADR-097).
+///
+/// Used by [`crate::application::tenant_provisioning::TenantProvisioningService`]
+/// to stamp `tenant_id` user attributes on newly registered consumer users.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeycloakAdminConfig {
+    /// Keycloak base URL (e.g. `https://auth.aegis.local`). Supports `env:VAR` syntax.
+    pub host: SensitiveUrl,
+    /// Admin username for the `master` realm. Supports `env:VAR` syntax.
+    pub admin_username: String,
+    /// Admin password for the `master` realm. Supports `env:VAR` syntax.
+    pub admin_password: SensitiveString,
+}
+
+impl Default for IamClaimsConfig {
+    fn default() -> Self {
+        Self {
+            zaru_tier: default_zaru_tier_claim(),
+            aegis_role: default_aegis_role_claim(),
+            tenant_id: default_tenant_id_claim(),
+        }
+    }
+}
+
+fn default_jwks_cache_ttl() -> u64 {
+    300
+}
+
+fn default_zaru_tier_claim() -> String {
+    "zaru_tier".to_string()
+}
+
+fn default_aegis_role_claim() -> String {
+    "aegis_role".to_string()
+}
+
+fn default_tenant_id_claim() -> String {
+    "tenant_id".to_string()
+}
+
+/// gRPC authentication configuration (ADR-041 §gRPC Authentication Amendment).
+///
+/// When enabled, a `OIDCAuthInterceptor` is installed on the gRPC server
+/// that validates Bearer JWTs on every call except exempted methods.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrpcAuthConfig {
+    /// Whether gRPC JWT auth is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Methods exempt from token auth (e.g. inner loop bootstrap channel).
+    #[serde(default)]
+    pub exempt_methods: Vec<String>,
+}
+
+/// Standalone SEAL tooling gateway endpoint configuration (ADR-053).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SealGatewayConfig {
+    /// gRPC endpoint URL of the gateway invocation service.
+    /// Example: "https://aegis-seal-gateway:50055". An `https` address is
+    /// dialled over TLS and the gateway's certificate verified; a call that
+    /// would carry a person's credential is never sent to an `http` address
+    /// (AEGIS ADR-132 H8).
+    pub url: SensitiveUrl,
+
+    /// The PEM file of the CA the gateway's TLS certificate is verified
+    /// against (AEGIS ADR-132 H8). Absent: the system's root certificates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<std::path::PathBuf>,
+
+    /// The remote MCP servers the gateway serves, each by the name the
+    /// gateway registers it under (its `spec.mcp_servers[].name`): a tool
+    /// `<name>.<tool>` is called with the acting user's credential for their
+    /// binding whose provider is `<name>`, granted to the calling agent, its
+    /// workflow or all their agents (AEGIS ADR-132 H1, H4). A name is checked
+    /// by the gateway's own rule ([`Self::remote_server_names`]). Empty: no
+    /// remote server, and no person's credential is ever resolved.
+    ///
+    /// Each entry is a bare name or `{name, grounding_tool?, former_names?}`
+    /// (AEGIS ADR-136 G14, G14a): `grounding_tool` names the server's tool a
+    /// person's token is grounded with when it is stored, rotated or
+    /// introspected; a bare name, or an entry without it, means the server
+    /// has none. `former_names` are names the server was known by before
+    /// (Carbon Forge ADR-0198, Update of 2026-10-21, R2 and R3 step 1): a
+    /// tool, a contexts key, a manifest's service, a pattern or a binding's
+    /// provider naming one of them is read as naming the entry, and nothing
+    /// lists or offers a former name ([`FormerNames`]).
+    #[serde(default, skip_serializing_if = "RemoteServers::is_empty")]
+    pub remote_servers: RemoteServers,
+}
+
+/// One remote server as `seal_gateway.remote_servers` names it (AEGIS
+/// ADR-136 G14): its name and, if it has one, the tool a person's token is
+/// grounded with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteServer {
+    /// The name the gateway registers the server under.
+    pub name: String,
+    /// The server's tool a token is grounded with (`cortex.ground` for
+    /// Carbon Forge, `get_me` for GitHub); `None`: no grounding, and a
+    /// binding to the server is stored with no reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grounding_tool: Option<String>,
+    /// The names the server was known by before `name` (Carbon Forge
+    /// ADR-0198, Update of 2026-10-21, R2): each is read as naming this
+    /// server, and none is listed. Empty: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub former_names: Vec<String>,
+}
+
+impl RemoteServer {
+    /// A server with no grounding tool.
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            grounding_tool: None,
+            former_names: Vec::new(),
+        }
+    }
+
+    /// A server whose tokens are grounded with `tool`.
+    pub fn grounded_with(name: impl Into<String>, tool: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            grounding_tool: Some(tool.into()),
+            former_names: Vec::new(),
+        }
+    }
+
+    /// The server, also known by each of `former_names` (Carbon Forge
+    /// ADR-0198, Update of 2026-10-21, R2).
+    pub fn formerly<I, S>(mut self, former_names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.former_names = former_names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Whether `name` is this server's name or one of its former names.
+    pub fn is_named(&self, name: &str) -> bool {
+        self.name == name || self.former_names.iter().any(|former| former == name)
+    }
+}
+
+/// An entry of `seal_gateway.remote_servers` as written: a bare name or
+/// the object form.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RemoteServerEntry {
+    Name(String),
+    Entry(RemoteServer),
+}
+
+/// `seal_gateway.remote_servers` (AEGIS ADR-136 G14a): the remote servers in
+/// the order given, each a bare name or `{name, grounding_tool?}`. It
+/// dereferences to the servers' names, which is all that the acceptance
+/// rule, the start check and the call routing read; the grounding tools are
+/// read by [`RemoteServers::entries`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteServers {
+    names: Vec<String>,
+    grounding_tools: Vec<Option<String>>,
+    former_names: Vec<Vec<String>>,
+}
+
+impl RemoteServers {
+    /// Whether no remote server is named.
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// The servers, each with its grounding tool and former names, in the
+    /// order given.
+    pub fn entries(&self) -> Vec<RemoteServer> {
+        self.names
+            .iter()
+            .zip(&self.grounding_tools)
+            .zip(&self.former_names)
+            .map(|((name, tool), former_names)| RemoteServer {
+                name: name.clone(),
+                grounding_tool: tool.clone(),
+                former_names: former_names.clone(),
+            })
+            .collect()
+    }
+
+    /// Each former name with the name of the server it now names (Carbon
+    /// Forge ADR-0198, Update of 2026-10-21, R3 step 1).
+    pub fn former_names(&self) -> FormerNames {
+        FormerNames::of_servers(&self.entries())
+    }
+}
+
+impl std::ops::Deref for RemoteServers {
+    type Target = [String];
+
+    fn deref(&self) -> &[String] {
+        &self.names
+    }
+}
+
+/// Bare names: servers with no grounding tool.
+impl FromIterator<String> for RemoteServers {
+    fn from_iter<I: IntoIterator<Item = String>>(iter: I) -> Self {
+        iter.into_iter().map(RemoteServer::named).collect()
+    }
+}
+
+impl FromIterator<RemoteServer> for RemoteServers {
+    fn from_iter<I: IntoIterator<Item = RemoteServer>>(iter: I) -> Self {
+        let mut servers = Self::default();
+        for server in iter {
+            servers.names.push(server.name);
+            servers.grounding_tools.push(server.grounding_tool);
+            servers.former_names.push(server.former_names);
+        }
+        servers
+    }
+}
+
+impl<'de> Deserialize<'de> for RemoteServers {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entries = Vec::<RemoteServerEntry>::deserialize(deserializer)?;
+        let servers: Self = entries
+            .into_iter()
+            .map(|entry| match entry {
+                RemoteServerEntry::Name(name) => RemoteServer::named(name),
+                RemoteServerEntry::Entry(server) => server,
+            })
+            .collect();
+        // Carbon Forge ADR-0198, Update of 2026-10-21, R2: a former name
+        // that is also a name in use would make one name mean two servers;
+        // the configuration is refused as it loads.
+        check_former_names(&servers.entries()).map_err(serde::de::Error::custom)?;
+        Ok(servers)
+    }
+}
+
+/// A server with no grounding tool and no former name is written as its
+/// bare name.
+impl Serialize for RemoteServers {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.names.len()))?;
+        for server in self.entries() {
+            if server.grounding_tool.is_none() && server.former_names.is_empty() {
+                seq.serialize_element(&server.name)?;
+            } else {
+                seq.serialize_element(&server)?;
+            }
+        }
+        seq.end()
+    }
+}
+
+/// Whether `name` is one the SEAL gateway could register a server under:
+/// lowercase letters, digits and hyphens, not empty.
+fn is_gateway_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Carbon Forge ADR-0198, Update of 2026-10-21, R2: each former name is a
+/// name the gateway could have registered, is given once, and is no
+/// server's name and no other server's former name, so that every name
+/// reads as exactly one server. The refusal names both entries.
+fn check_former_names(servers: &[RemoteServer]) -> Result<(), String> {
+    for (i, server) in servers.iter().enumerate() {
+        for (j, former) in server.former_names.iter().enumerate() {
+            if !is_gateway_server_name(former) {
+                return Err(format!(
+                    "seal_gateway.remote_servers: '{}' names the former name '{former}', which \
+                     must be lowercase letters, digits and hyphens, the rule of the gateway's \
+                     spec.mcp_servers[].name",
+                    server.name
+                ));
+            }
+            if server.former_names[..j].contains(former) {
+                return Err(format!(
+                    "seal_gateway.remote_servers: '{}' names the former name '{former}' twice",
+                    server.name
+                ));
+            }
+            for (k, other) in servers.iter().enumerate() {
+                if other.name == *former {
+                    return Err(if k == i {
+                        format!(
+                            "seal_gateway.remote_servers: '{}' names its own name as a former name",
+                            server.name
+                        )
+                    } else {
+                        format!(
+                            "seal_gateway.remote_servers: '{}' names the former name '{former}', \
+                             which is the name of the entry '{}'",
+                            server.name, other.name
+                        )
+                    });
+                }
+                if k != i && other.former_names.contains(former) {
+                    return Err(format!(
+                        "seal_gateway.remote_servers: '{}' names the former name '{former}', \
+                         which the entry '{}' also names as a former name",
+                        server.name, other.name
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The remote servers' former names, each with the name of the server it
+/// now names (Carbon Forge ADR-0198, Update of 2026-10-21, R2 and R3 step
+/// 1): every reader of a server's name resolves a former name to the
+/// server's own name before it compares, so a tool `<former>.<tool>`, a
+/// contexts key, a manifest's `spec.contexts[].service` or `spec.tools`
+/// entry, a profile's or an approval policy's tool pattern and a binding's
+/// provider naming a former name are read as naming the server; listings
+/// and refusals name the server's own name. Empty (every configuration
+/// with no `former_names`): every name reads as written, and nothing
+/// changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FormerNames {
+    /// `(former, current)`, in the order the configuration gives them.
+    renames: Vec<(String, String)>,
+}
+
+impl FormerNames {
+    /// The former names of `servers`, each with its server's name.
+    pub fn of_servers(servers: &[RemoteServer]) -> Self {
+        Self {
+            renames: servers
+                .iter()
+                .flat_map(|server| {
+                    server
+                        .former_names
+                        .iter()
+                        .map(|former| (former.clone(), server.name.clone()))
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether no server has a former name.
+    pub fn is_empty(&self) -> bool {
+        self.renames.is_empty()
+    }
+
+    /// The server's own name for `name`: the name it now has when `name` is
+    /// a former name, else `name` as written.
+    pub fn current<'a>(&'a self, name: &'a str) -> &'a str {
+        self.renames
+            .iter()
+            .find(|(former, _)| former == name)
+            .map_or(name, |(_, current)| current.as_str())
+    }
+
+    /// The former names of the server named `current`, in order.
+    pub fn of<'a>(&'a self, current: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.renames
+            .iter()
+            .filter(move |(_, now)| now == current)
+            .map(|(former, _)| former.as_str())
+    }
+
+    /// Every former name, in the order the configuration gives them: what a
+    /// stored row is searched for when the former names are rewritten to
+    /// their servers' own names at the daemon's start.
+    pub fn formers(&self) -> Vec<String> {
+        self.renames
+            .iter()
+            .map(|(former, _)| former.clone())
+            .collect()
+    }
+
+    /// `tool` (or a tool pattern) with its server, the part before its first
+    /// dot, read as the server's own name: `<former>.<rest>` becomes
+    /// `<current>.<rest>`, `<former>.*` becomes `<current>.*`; anything
+    /// else as written.
+    pub fn tool<'a>(&self, tool: &'a str) -> std::borrow::Cow<'a, str> {
+        match tool.split_once('.') {
+            Some((server, rest)) if self.current(server) != server => {
+                std::borrow::Cow::Owned(format!("{}.{rest}", self.current(server)))
+            }
+            _ => std::borrow::Cow::Borrowed(tool),
+        }
+    }
+
+    /// Every spelling of `tool` a stored pattern or policy may name it by:
+    /// `tool` with its server's own name first, then with each of that
+    /// server's former names.
+    pub fn spellings(&self, tool: &str) -> Vec<String> {
+        let tool = self.tool(tool).into_owned();
+        let mut spellings = vec![tool.clone()];
+        if let Some((server, rest)) = tool.split_once('.') {
+            spellings.extend(self.of(server).map(|former| format!("{former}.{rest}")));
+        }
+        spellings
+    }
+
+    /// A `contexts` map (`{"<server>": <choice>}`) with each key read as its
+    /// server's own name. A server named twice, by its name and a former
+    /// name or by two former names, takes the bindings both choices name,
+    /// in order, each once; when either of them is not a choice of bindings
+    /// (`null`, or a value no binding reads from) the two cannot both be
+    /// the server's choice, and the map is refused with the sentence naming
+    /// both keys.
+    pub fn contexts(
+        &self,
+        map: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+        if self.is_empty() {
+            return Ok(map);
+        }
+        fn ids(value: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+            match value {
+                serde_json::Value::String(_) => Some(vec![value.clone()]),
+                serde_json::Value::Array(items)
+                    if !items.is_empty() && items.iter().all(serde_json::Value::is_string) =>
+                {
+                    Some(items.clone())
+                }
+                _ => None,
+            }
+        }
+        let mut resolved = serde_json::Map::with_capacity(map.len());
+        let mut keyed_by: Vec<(String, String)> = Vec::new();
+        for (key, choice) in map {
+            let server = self.current(&key).to_string();
+            let Some((_, first)) = keyed_by.iter().find(|(s, _)| *s == server) else {
+                keyed_by.push((server.clone(), key));
+                resolved.insert(server, choice);
+                continue;
+            };
+            let merged = match (resolved.get(&server).and_then(ids), ids(&choice)) {
+                (Some(mut chosen), Some(more)) => {
+                    for id in more {
+                        if !chosen.contains(&id) {
+                            chosen.push(id);
+                        }
+                    }
+                    chosen
+                }
+                _ => {
+                    return Err(format!(
+                        "contexts chooses for the server '{server}' twice, as '{first}' and as \
+                         '{key}', and one of the two chooses no binding; choose for it once"
+                    ))
+                }
+            };
+            resolved.insert(server, serde_json::Value::Array(merged));
+        }
+        Ok(resolved)
+    }
+
+    /// An execution's recorded choices with each server read by its own
+    /// name, a server recorded under two of its names taking the bindings
+    /// both name; where that cannot be read, the choice under the server's
+    /// own name stands.
+    pub fn execution_contexts(
+        &self,
+        contexts: crate::domain::execution::ExecutionContexts,
+    ) -> crate::domain::execution::ExecutionContexts {
+        use crate::domain::execution::ServerChoice;
+        if self.is_empty() {
+            return contexts;
+        }
+        let value_of = |choice: &ServerChoice| match choice {
+            ServerChoice::NotGiven | ServerChoice::None => serde_json::Value::Null,
+            ServerChoice::Bindings(ids) => serde_json::Value::Array(
+                ids.iter()
+                    .map(|id| serde_json::Value::String(id.0.to_string()))
+                    .collect(),
+            ),
+        };
+        // The server's own name first, so it stands where the two differ.
+        let mut ordered = serde_json::Map::new();
+        let mut former = serde_json::Map::new();
+        for (server, choice) in contexts.servers() {
+            if matches!(choice, ServerChoice::NotGiven) {
+                continue;
+            }
+            if self.current(server) == server {
+                ordered.insert(server.to_string(), value_of(choice));
+            } else {
+                former.insert(server.to_string(), value_of(choice));
+            }
+        }
+        let mut map = ordered.clone();
+        map.extend(former.clone());
+        let resolved = match self.contexts(map) {
+            Ok(resolved) => resolved,
+            Err(_) => {
+                let mut kept = ordered;
+                for (server, choice) in former {
+                    kept.entry(self.current(&server).to_string())
+                        .or_insert(choice);
+                }
+                kept
+            }
+        };
+        crate::domain::execution::ExecutionContexts::from_value(Some(&serde_json::Value::Object(
+            resolved,
+        )))
+    }
+
+    /// `manifest` with each `spec.tools` entry and each
+    /// `spec.contexts[].service` read by its server's own name.
+    pub fn manifest(
+        &self,
+        mut manifest: crate::domain::agent::AgentManifest,
+    ) -> crate::domain::agent::AgentManifest {
+        if self.is_empty() {
+            return manifest;
+        }
+        for tool in &mut manifest.spec.tools {
+            if let std::borrow::Cow::Owned(resolved) = self.tool(tool) {
+                *tool = resolved;
+            }
+        }
+        for context in &mut manifest.spec.contexts {
+            let service = self.current(context.service.trim());
+            if service != context.service.trim() {
+                context.service = service.to_string();
+            }
+        }
+        manifest
+    }
+}
+
+impl SealGatewayConfig {
+    /// `remote_servers`, each checked by the rule the SEAL gateway applies
+    /// to its own `spec.mcp_servers[].name` (`aegis-seal-gateway` `cc0db0f`,
+    /// `src/domain/remote_mcp.rs` 18-27 and `src/infrastructure/config.rs`
+    /// 55-60): lowercase letters, digits and hyphens, not empty, named once.
+    /// A name the gateway could not register is refused here with the
+    /// reason, so the daemon does not start with it, rather than answering
+    /// its tools as missing at the first call.
+    pub fn remote_server_names(&self) -> anyhow::Result<Vec<String>> {
+        let mut names: Vec<String> = Vec::with_capacity(self.remote_servers.len());
+        for name in self.remote_servers.iter() {
+            if !is_gateway_server_name(name) {
+                anyhow::bail!(
+                    "seal_gateway.remote_servers: '{name}' must be lowercase letters, digits and \
+                     hyphens, the rule of the gateway's spec.mcp_servers[].name"
+                );
+            }
+            if names.contains(name) {
+                anyhow::bail!("seal_gateway.remote_servers: '{name}' is named twice");
+            }
+            names.push(name.clone());
+        }
+        check_former_names(&self.remote_servers.entries()).map_err(anyhow::Error::msg)?;
+        Ok(names)
+    }
+
+    /// The remote servers' former names (Carbon Forge ADR-0198, Update of
+    /// 2026-10-21, R3 step 1), each with the name of the server it names.
+    pub fn former_names(&self) -> FormerNames {
+        self.remote_servers.former_names()
+    }
+
+    /// `remote_servers` with each server's grounding tool, the names checked
+    /// as [`Self::remote_server_names`] checks them and each grounding tool
+    /// by its rule (AEGIS ADR-136 G14a): not empty, letters, digits, '.',
+    /// '_' and '-' only.
+    pub fn remote_server_entries(&self) -> anyhow::Result<Vec<RemoteServer>> {
+        self.remote_server_names()?;
+        let entries = self.remote_servers.entries();
+        for entry in &entries {
+            if let Some(tool) = &entry.grounding_tool {
+                let valid = !tool.is_empty()
+                    && tool
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+                if !valid {
+                    anyhow::bail!(
+                        "seal_gateway.remote_servers: '{}' names the grounding tool '{tool}', \
+                         which must be letters, digits, '.', '_' and '-'",
+                        entry.name
+                    );
+                }
+            }
+        }
+        Ok(entries)
+    }
+}
+
+/// Configuration for the Zaru consumer product service.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZaruConfig {
+    /// Base URL for the zaru-client service. Supports `env:VAR_NAME` syntax.
+    pub public_url: SensitiveUrl,
+    /// Shared secret for zaru-client internal endpoints. Supports `env:VAR_NAME` syntax.
+    pub internal_secret: SensitiveString,
+}
+
+/// Stripe billing configuration (SaaS mode only).
+/// If omitted from `NodeConfigSpec`, billing endpoints return 501 Not Implemented.
+///
+/// Price IDs are fetched dynamically from Stripe at runtime via `GET /v1/billing/prices`
+/// rather than being hardcoded in configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BillingConfig {
+    /// Stripe API secret key. Supports `env:VAR_NAME` syntax.
+    pub stripe_secret_key: SensitiveString,
+
+    /// Stripe webhook signing secret. Supports `env:VAR_NAME` syntax.
+    #[serde(default)]
+    pub stripe_webhook_secret: Option<SensitiveString>,
+
+    /// HMAC-SHA256 key used to sign team invitation tokens (ADR-111
+    /// §Invitation Flow). Supports `env:VAR_NAME` syntax. If absent, team
+    /// invitations are disabled and the invitation endpoint returns 501.
+    #[serde(default)]
+    pub invitation_hmac_key: Option<SensitiveString>,
+}
+
+// Default value functions
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_retries() -> u32 {
+    3
+}
+
+fn default_retry_delay() -> u64 {
+    1000
+}
+
+fn default_llm_overall_timeout_secs() -> u64 {
+    30
+}
+
+fn default_heartbeat() -> u64 {
+    30
+}
+
+fn default_log_level() -> String {
+    "info".to_string()
+}
+
+fn default_orchestrator_url() -> SensitiveUrl {
+    SensitiveUrl::new("http://localhost:8088")
+}
+
+fn default_log_format() -> String {
+    "json".to_string()
+}
+
+fn default_metrics_port() -> u16 {
+    9091
+}
+
+/// Default Prometheus metrics bind address.
+///
+/// Security audit 002 finding 4.37.18: defaults to `127.0.0.1` (loopback)
+/// so the metrics endpoint is not unauthenticated-exposed on the public
+/// network unless an operator explicitly opts in.
+fn default_metrics_bind_address() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_metrics_path() -> String {
+    "/metrics".to_string()
+}
+
+/// Default network bind address.
+///
+/// Security audit 002 §4.27: defaults to `127.0.0.1` (loopback). Operators
+/// MUST explicitly opt in to binding on a non-loopback address by setting
+/// `spec.network.bind_address`, AND MUST also configure `spec.network.tls`
+/// when doing so. The startup-time validation in `NodeConfigManifest::validate`
+/// refuses to boot otherwise.
+fn default_bind_address() -> String {
+    "127.0.0.1".to_string()
+}
+
+/// Returns true if the configured bind address is a loopback address. Used
+/// by the startup-time TLS / mTLS validation gates (audit 002 §4.9, §4.27).
+pub fn is_loopback_bind(bind: &str) -> bool {
+    // Accept both bare host strings ("127.0.0.1", "::1", "localhost") and
+    // the documented YAML form. Anything that is not unambiguously loopback
+    // is treated as exposed.
+    if bind.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(addr) = bind.parse::<std::net::IpAddr>() {
+        return addr.is_loopback();
+    }
+    false
+}
+
+fn default_api_port() -> u16 {
+    8088
+}
+
+fn default_grpc_port() -> u16 {
+    50051
+}
+
+fn default_storage_backend() -> String {
+    "local_host".to_string()
+}
+
+fn default_storage_nfs_port() -> Option<u16> {
+    Some(2049) // Standard NFS port (ADR-036)
+}
+
+fn default_seaweedfs_mount_point() -> String {
+    PathBuf::from("/")
+        .join("var")
+        .join("lib")
+        .join("aegis")
+        .join("storage")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn default_local_host_mount_point() -> String {
+    PathBuf::from("/")
+        .join("var")
+        .join("lib")
+        .join("aegis")
+        .join("local-host-volumes")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn default_ttl_hours() -> u32 {
+    24
+}
+
+fn default_size_limit_mb() -> u64 {
+    1000
+}
+
+fn default_max_size_limit_mb() -> u64 {
+    10000
+}
+
+fn default_gc_interval_minutes() -> u32 {
+    60
+}
+
+fn default_s3_region() -> String {
+    "us-east-1".to_string()
+}
+
+fn default_seal_issuer() -> String {
+    "aegis-orchestrator".to_string()
+}
+fn default_seal_audiences() -> Vec<String> {
+    vec!["aegis-agents".to_string()]
+}
+fn default_seal_token_ttl() -> u64 {
+    3600
+}
+fn default_db_max_connections() -> u32 {
+    5
+}
+fn default_db_connect_timeout_seconds() -> u64 {
+    5
+}
+fn default_temporal_address() -> SensitiveUrl {
+    SensitiveUrl::new("temporal:7233")
+}
+fn default_temporal_worker_http_endpoint() -> SensitiveUrl {
+    SensitiveUrl::new("http://localhost:3000")
+}
+fn default_temporal_namespace() -> String {
+    "default".to_string()
+}
+fn default_temporal_task_queue() -> String {
+    "aegis-agents".to_string()
+}
+
+fn default_cluster_grpc_port() -> u16 {
+    50056
+}
+fn default_heartbeat_interval() -> u64 {
+    30
+}
+fn default_token_refresh_margin() -> u64 {
+    120
+}
+fn default_keypair_path() -> PathBuf {
+    PathBuf::from("~/.aegis/node_keypair")
+}
+
+impl Default for LLMSelection {
+    fn default() -> Self {
+        Self {
+            strategy: LLMSelectionStrategy::PreferLocal,
+            default_provider: None,
+            fallback_provider: None,
+            max_retries: 3,
+            retry_delay_ms: 1000,
+            llm_overall_timeout_secs: 30,
+            llm_attempt_timeout_secs: None,
+        }
+    }
+}
+
+impl Default for NodeConfigSpec {
+    fn default() -> Self {
+        Self {
+            node: NodeIdentity {
+                id: uuid::Uuid::new_v4().to_string(),
+                node_type: NodeType::Edge,
+                region: None,
+                tags: vec![],
+                resources: None,
+            },
+            llm_providers: vec![],
+            llm_selection: LLMSelection::default(),
+            runtime: RuntimeConfig::default(),
+            network: None,
+            observability: None,
+            storage: None,
+            tool_capabilities: None,
+            builtin_dispatchers: None,
+            registry_credentials: vec![],
+            database: None,
+            temporal: None,
+            cortex: None,
+            secrets: None,
+            seal: None,
+            cluster: None,
+            security_contexts: None,
+            iam: None,
+            grpc_auth: None,
+            seal_gateway: None,
+            image_tag: None,
+            deploy_builtins: false,
+            force_deploy_builtins: None,
+            max_execution_list_limit: None,
+            billing: None,
+            zaru: None,
+            oauth_providers: Vec::new(),
+            goals: GoalsConfig::default(),
+            vault: VaultConfig::default(),
+        }
+    }
+}
+
+impl Default for NodeConfigManifest {
+    fn default() -> Self {
+        let hostname = hostname::get()
+            .ok()
+            .and_then(|h| h.into_string().ok())
+            .unwrap_or_else(|| "aegis-node".to_string());
+
+        Self {
+            api_version: "100monkeys.ai/v1".to_string(),
+            kind: "NodeConfig".to_string(),
+            metadata: ManifestMetadata {
+                name: hostname,
+                version: Some("1.0.0".to_string()),
+                labels: None,
+            },
+            spec: NodeConfigSpec::default(),
+        }
+    }
+}
+
+impl NodeConfigManifest {
+    /// Load configuration from YAML file
+    pub fn from_yaml_file(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let content = std::fs::read_to_string(path)?;
+        let config = serde_yaml::from_str(&content)?;
+        Ok(config)
+    }
+
+    /// Save configuration to YAML file
+    pub fn to_yaml_file(&self, path: impl AsRef<Path>) -> anyhow::Result<()> {
+        let yaml = serde_yaml::to_string(self)?;
+        std::fs::write(path, yaml)?;
+        Ok(())
+    }
+
+    /// Parse configuration from YAML string
+    pub fn from_yaml_str(yaml: &str) -> anyhow::Result<Self> {
+        let config = serde_yaml::from_str(yaml)?;
+        Ok(config)
+    }
+
+    /// Extract the minimal bootstrap configuration needed to establish database
+    /// connectivity and controller contact (ADR-060 Gap 059-12).
+    ///
+    /// The returned [`BootstrapConfig`] contains only the fields required before
+    /// the full merged configuration is available from the database.
+    pub fn bootstrap(&self) -> BootstrapConfig {
+        let cluster = self.spec.cluster.as_ref();
+        BootstrapConfig {
+            node_id: self.spec.node.id.clone(),
+            role: cluster.map(|c| c.role).unwrap_or_default(),
+            database: self.spec.database.clone(),
+            controller_endpoint: cluster
+                .and_then(|c| c.controller.as_ref())
+                .map(|ctrl| ctrl.endpoint.clone()),
+            node_keypair_path: cluster
+                .map(|c| c.node_keypair_path.clone())
+                .unwrap_or_else(default_keypair_path),
+        }
+    }
+
+    /// Deep-merge a database-backed [`MergedConfig`] overlay over the current
+    /// YAML-derived spec (ADR-060 Gap 059-2).
+    ///
+    /// The merge serialises the current [`NodeConfigSpec`] to JSON, performs a
+    /// recursive merge with `merged.payload` (overlay wins), and deserialises
+    /// back. Fields present only in the YAML seed are preserved; fields present
+    /// in the database overlay take precedence.
+    pub fn apply_merged_overlay(&mut self, merged: &MergedConfig) -> anyhow::Result<()> {
+        let base = serde_json::to_value(&self.spec)?;
+        let overlay = &merged.payload;
+        let merged_value = deep_merge_json(base, overlay.clone());
+        self.spec = serde_json::from_value(merged_value)?;
+        Ok(())
+    }
+
+    /// Discover configuration file using precedence order
+    /// 1. AEGIS_CONFIG_PATH environment variable
+    /// 2. ./aegis-config.yaml (working directory)
+    /// 3. ~/.aegis/config.yaml (user home)
+    /// 4. /etc/aegis/config.yaml (system, Unix) or C:\ProgramData\Aegis\config.yaml (Windows)
+    pub fn discover_config() -> Option<PathBuf> {
+        // 1. Environment variable
+        if let Ok(path) = std::env::var("AEGIS_CONFIG_PATH") {
+            let path = PathBuf::from(path);
+            if path.exists() {
+                return Some(path);
+            }
+        }
+
+        // 2. Working directory
+        let cwd = PathBuf::from("./aegis-config.yaml");
+        if cwd.exists() {
+            return Some(cwd);
+        }
+
+        // 3. User home (~/.aegis/aegis-config.yaml — matches what `aegis init` writes)
+        if let Some(home) = dirs::home_dir() {
+            let user_config = home.join(".aegis").join("aegis-config.yaml");
+            if user_config.exists() {
+                return Some(user_config);
+            }
+        }
+
+        // 4. System config
+        #[cfg(unix)]
+        let system_config = PathBuf::from("/")
+            .join("etc")
+            .join("aegis")
+            .join("aegis-config.yaml");
+        #[cfg(windows)]
+        let system_config = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir())
+            .join("Aegis")
+            .join("aegis-config.yaml");
+
+        if system_config.exists() {
+            return Some(system_config);
+        }
+
+        None
+    }
+
+    /// Load configuration with discovery, fallback to default
+    pub fn load_or_default(cli_path: Option<PathBuf>) -> anyhow::Result<Self> {
+        // 1. Explicit CLI path (Fail if missing/invalid)
+        if let Some(path) = cli_path {
+            tracing::info!("Loading configuration from explicit path: {:?}", path);
+            let mut config = Self::from_yaml_file(&path)
+                .map_err(|e| anyhow::anyhow!("Failed to search/load config at {path:?}: {e}"))?;
+            config.apply_env_overrides();
+            return Ok(config);
+        }
+
+        // 2. Discovery (Env -> Cwd -> Home -> System)
+        if let Some(config_path) = Self::discover_config() {
+            tracing::info!(
+                "Loading configuration from discovered path: {:?}",
+                config_path
+            );
+            let mut config = Self::from_yaml_file(config_path)?;
+            config.apply_env_overrides();
+            Ok(config)
+        } else {
+            tracing::warn!(
+                "No configuration file found in standard locations. Using empty defaults."
+            );
+            let mut config = Self::default();
+            config.apply_env_overrides();
+            Ok(config)
+        }
+    }
+
+    /// Returns true when the node is explicitly configured for production use.
+    pub fn is_production(&self) -> bool {
+        self.metadata
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get("environment"))
+            .map(|value| value.eq_ignore_ascii_case("production"))
+            .unwrap_or(false)
+            || self
+                .spec
+                .node
+                .tags
+                .iter()
+                .any(|tag| tag.eq_ignore_ascii_case("production"))
+    }
+
+    /// Apply environment variable overrides to configuration.
+    ///
+    /// Standard precedence: explicit YAML value > env var override > default.
+    /// Only overrides fields that are still at their default values.
+    pub fn apply_env_overrides(&mut self) {
+        // AEGIS_PORT → spec.network.port (only if network config uses default port)
+        if let Ok(port_str) = std::env::var("AEGIS_PORT") {
+            if let Ok(port) = port_str.parse::<u16>() {
+                let network = self.spec.network.get_or_insert_with(|| NetworkConfig {
+                    bind_address: default_bind_address(),
+                    port: default_api_port(),
+                    grpc_port: default_grpc_port(),
+                    orchestrator_endpoint: None,
+                    heartbeat_interval_seconds: default_heartbeat(),
+                    tls: None,
+                    allow_insecure_bind: false,
+                });
+                if network.port == default_api_port() {
+                    network.port = port;
+                }
+            }
+        }
+
+        // AEGIS_HOST → spec.network.bind_address (only if at default)
+        if let Ok(host) = std::env::var("AEGIS_HOST") {
+            if !host.is_empty() {
+                let network = self.spec.network.get_or_insert_with(|| NetworkConfig {
+                    bind_address: default_bind_address(),
+                    port: default_api_port(),
+                    grpc_port: default_grpc_port(),
+                    orchestrator_endpoint: None,
+                    heartbeat_interval_seconds: default_heartbeat(),
+                    tls: None,
+                    allow_insecure_bind: false,
+                });
+                if network.bind_address == default_bind_address() {
+                    network.bind_address = host;
+                }
+            }
+        }
+
+        // AEGIS_NETWORK_ALLOW_INSECURE_BIND → spec.network.allow_insecure_bind
+        // (only if still at the serde default of `false`). Mirrors the
+        // operator-acknowledged opt-out documented on the YAML field. Used by
+        // dev-stack compose harnesses where the orchestrator binds 0.0.0.0
+        // inside a trusted compose network with no in-pod TLS.
+        if let Ok(raw) = std::env::var("AEGIS_NETWORK_ALLOW_INSECURE_BIND") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let parsed = matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                );
+                if parsed {
+                    let network = self.spec.network.get_or_insert_with(|| NetworkConfig {
+                        bind_address: default_bind_address(),
+                        port: default_api_port(),
+                        grpc_port: default_grpc_port(),
+                        orchestrator_endpoint: None,
+                        heartbeat_interval_seconds: default_heartbeat(),
+                        tls: None,
+                        allow_insecure_bind: false,
+                    });
+                    if !network.allow_insecure_bind {
+                        network.allow_insecure_bind = true;
+                    }
+                }
+            }
+        }
+
+        // AEGIS_LOG_LEVEL → spec.observability.logging.level (only if at default)
+        if let Ok(level) = std::env::var("AEGIS_LOG_LEVEL") {
+            if !level.is_empty() {
+                let obs = self.spec.observability.get_or_insert(ObservabilityConfig {
+                    logging: None,
+                    metrics: None,
+                    tracing: None,
+                });
+                let logging = obs.logging.get_or_insert_with(LoggingConfig::default);
+                if logging.level == default_log_level() {
+                    logging.level = level;
+                }
+            }
+        }
+
+        // AEGIS_OTLP_ENDPOINT
+        if let Ok(endpoint) = std::env::var("AEGIS_OTLP_ENDPOINT") {
+            if !endpoint.is_empty() {
+                let obs = self.spec.observability.get_or_insert(ObservabilityConfig {
+                    logging: None,
+                    metrics: None,
+                    tracing: None,
+                });
+                let logging = obs.logging.get_or_insert_with(LoggingConfig::default);
+                logging.otlp_endpoint = Some(SensitiveUrl::new(endpoint));
+            }
+        }
+
+        // AEGIS_OTLP_PROTOCOL
+        if let Ok(protocol) = std::env::var("AEGIS_OTLP_PROTOCOL") {
+            if !protocol.is_empty() {
+                let obs = self.spec.observability.get_or_insert(ObservabilityConfig {
+                    logging: None,
+                    metrics: None,
+                    tracing: None,
+                });
+                let logging = obs.logging.get_or_insert_with(LoggingConfig::default);
+                logging.otlp_protocol = match protocol.to_lowercase().as_str() {
+                    "http" => OtlpProtocol::Http,
+                    _ => OtlpProtocol::Grpc,
+                };
+            }
+        }
+
+        // AEGIS_OTLP_HEADERS (format: key=value,key=value)
+        if let Ok(headers) = std::env::var("AEGIS_OTLP_HEADERS") {
+            if !headers.is_empty() {
+                let obs = self.spec.observability.get_or_insert(ObservabilityConfig {
+                    logging: None,
+                    metrics: None,
+                    tracing: None,
+                });
+                let logging = obs.logging.get_or_insert_with(LoggingConfig::default);
+                for pair in headers.split(',') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        logging
+                            .otlp_headers
+                            .insert(k.trim().to_string(), SensitiveString::new(v.trim()));
+                    }
+                }
+            }
+        }
+
+        // AEGIS_OTLP_LOG_LEVEL
+        if let Ok(min_level) = std::env::var("AEGIS_OTLP_LOG_LEVEL") {
+            if !min_level.is_empty() {
+                let obs = self.spec.observability.get_or_insert(ObservabilityConfig {
+                    logging: None,
+                    metrics: None,
+                    tracing: None,
+                });
+                let logging = obs.logging.get_or_insert_with(LoggingConfig::default);
+                logging.min_level = min_level;
+            }
+        }
+
+        // AEGIS_OTLP_SERVICE_NAME
+        if let Ok(service_name) = std::env::var("AEGIS_OTLP_SERVICE_NAME") {
+            if !service_name.is_empty() {
+                let obs = self.spec.observability.get_or_insert(ObservabilityConfig {
+                    logging: None,
+                    metrics: None,
+                    tracing: None,
+                });
+                let logging = obs.logging.get_or_insert_with(LoggingConfig::default);
+                logging.service_name = Some(service_name);
+            }
+        }
+
+        // CONTAINER_HOST (Podman) / DOCKER_HOST (Docker) → container_socket_path.
+        // Both use URI format "unix:///path/to/sock"; strip the "unix://" prefix.
+        // Precedence: explicit YAML > CONTAINER_HOST > DOCKER_HOST > auto-detect.
+        if self.spec.runtime.container_socket_path.is_none() {
+            let host_uri = std::env::var("CONTAINER_HOST")
+                .or_else(|_| std::env::var("DOCKER_HOST"))
+                .ok();
+            if let Some(uri) = host_uri {
+                let path = uri.strip_prefix("unix://").unwrap_or(&uri);
+                if !path.is_empty() {
+                    self.spec.runtime.container_socket_path = Some(path.to_string());
+                }
+            }
+        }
+    }
+
+    /// Validate configuration
+    pub fn validate(&self) -> anyhow::Result<()> {
+        // Validate apiVersion
+        if self.api_version != "100monkeys.ai/v1" {
+            anyhow::bail!(
+                "Invalid apiVersion: '{}'. Must be '100monkeys.ai/v1'",
+                self.api_version
+            );
+        }
+
+        // Validate kind
+        if self.kind != "NodeConfig" {
+            anyhow::bail!("Invalid kind: '{}'. Must be 'NodeConfig'", self.kind);
+        }
+
+        // Validate metadata.name
+        if self.metadata.name.is_empty() {
+            anyhow::bail!("metadata.name cannot be empty");
+        }
+
+        // Validate node ID is not empty
+        if self.spec.node.id.is_empty() {
+            anyhow::bail!("spec.node.id cannot be empty");
+        }
+
+        self.spec.goals.validate()?;
+
+        // Validate OAuth providers (AEGIS ADR-125 D2)
+        let mut seen_oauth_providers = std::collections::HashSet::new();
+        for entry in &self.spec.oauth_providers {
+            entry.validate()?;
+            if !seen_oauth_providers.insert(entry.provider.trim()) {
+                anyhow::bail!(
+                    "spec.oauth_providers: provider {} is configured twice",
+                    entry.provider.trim()
+                );
+            }
+        }
+
+        // Validate LLM providers
+        for provider in &self.spec.llm_providers {
+            if provider.name.is_empty() {
+                anyhow::bail!("LLM provider name cannot be empty");
+            }
+
+            if provider.endpoint.expose().is_empty() {
+                anyhow::bail!(
+                    "LLM provider endpoint cannot be empty for: {}",
+                    provider.name
+                );
+            }
+
+            if let Some(name) = provider
+                .headers
+                .iter()
+                .flatten()
+                .map(|(name, _)| name)
+                .find(|name| name.eq_ignore_ascii_case("authorization"))
+            {
+                anyhow::bail!(
+                    "LLM provider '{}' configures a header named '{}': the provider's key is set by api_key, never as a header",
+                    provider.name,
+                    name
+                );
+            }
+
+            if provider.models.is_empty() {
+                anyhow::bail!(
+                    "LLM provider must have at least one model: {}",
+                    provider.name
+                );
+            }
+
+            for model in &provider.models {
+                if model.alias.is_empty() {
+                    anyhow::bail!("Model alias cannot be empty in provider: {}", provider.name);
+                }
+
+                if model.model.is_empty() {
+                    anyhow::bail!(
+                        "Model identifier cannot be empty for alias: {}",
+                        model.alias
+                    );
+                }
+            }
+        }
+
+        // A model entry's fallback_alias names another alias an enabled
+        // provider maps, never the entry's own alias, and never an alias that
+        // itself names a fallback: the registry's fallback is one level.
+        let enabled_models = || {
+            self.spec
+                .llm_providers
+                .iter()
+                .filter(|p| p.enabled)
+                .flat_map(|p| p.models.iter())
+        };
+        let mapped: std::collections::HashSet<&str> =
+            enabled_models().map(|m| m.alias.as_str()).collect();
+        let naming_a_fallback: std::collections::HashSet<&str> = enabled_models()
+            .filter(|m| m.fallback_alias.is_some())
+            .map(|m| m.alias.as_str())
+            .collect();
+        for model in enabled_models() {
+            let Some(fallback) = model.fallback_alias.as_deref() else {
+                continue;
+            };
+            if fallback == model.alias {
+                anyhow::bail!(
+                    "model alias '{}' names itself as its fallback_alias",
+                    model.alias
+                );
+            }
+            if !mapped.contains(fallback) {
+                anyhow::bail!(
+                    "model alias '{}' names fallback_alias '{fallback}', which is not mapped by any enabled provider",
+                    model.alias
+                );
+            }
+            if naming_a_fallback.contains(fallback) {
+                anyhow::bail!(
+                    "model alias '{}' names fallback_alias '{fallback}', which itself names a fallback_alias: a fallback is one level only",
+                    model.alias
+                );
+            }
+        }
+
+        // Validate default/fallback providers exist
+        if let Some(default_provider) = &self.spec.llm_selection.default_provider {
+            if !self
+                .spec
+                .llm_providers
+                .iter()
+                .any(|p| &p.name == default_provider)
+            {
+                anyhow::bail!("Default provider '{default_provider}' not found in llm_providers");
+            }
+        }
+
+        if let Some(fallback_provider) = &self.spec.llm_selection.fallback_provider {
+            if !self
+                .spec
+                .llm_providers
+                .iter()
+                .any(|p| &p.name == fallback_provider)
+            {
+                anyhow::bail!("Fallback provider '{fallback_provider}' not found in llm_providers");
+            }
+        }
+
+        let selection = &self.spec.llm_selection;
+        if let Some(attempt_secs) = selection.llm_attempt_timeout_secs {
+            if attempt_secs == 0 {
+                anyhow::bail!(
+                    "spec.llm_selection.llm_attempt_timeout_secs must be a positive number of seconds, got 0"
+                );
+            }
+            if attempt_secs > selection.llm_overall_timeout_secs {
+                anyhow::bail!(
+                    "spec.llm_selection.llm_attempt_timeout_secs ({attempt_secs}) is above llm_overall_timeout_secs ({}): an attempt is never given longer than the whole call",
+                    selection.llm_overall_timeout_secs
+                );
+            }
+        }
+
+        if let Some(cluster) = &self.spec.cluster {
+            cluster.validate_roles()?;
+        }
+
+        // Security audit 002 §4.27: refuse to start when a non-loopback HTTP
+        // bind has no TLS configured. Loopback (127.0.0.1, ::1, localhost)
+        // remains permissive for local development. Operators terminating TLS
+        // upstream of this pod (Caddy ingress in the trusted pod-network)
+        // can opt out via `spec.network.allow_insecure_bind: true`; doing so
+        // emits a startup WARN every boot for audit-trail visibility.
+        if let Some(network) = &self.spec.network {
+            if !is_loopback_bind(&network.bind_address) && network.tls.is_none() {
+                if network.allow_insecure_bind {
+                    warn!(
+                        bind_address = %network.bind_address,
+                        "spec.network.allow_insecure_bind is set: this pod is bound to a \
+                         non-loopback interface ('{}') without TLS. Operator-acknowledged for \
+                         trusted-network deployments where TLS is terminated upstream (e.g. \
+                         Caddy ingress). DO NOT set this on a publicly-exposed host.",
+                        network.bind_address
+                    );
+                } else {
+                    anyhow::bail!(
+                        "spec.network.bind_address '{}' is non-loopback but spec.network.tls is not configured. \
+                         Bind to '127.0.0.1' for local development, configure TLS to expose externally, \
+                         or set spec.network.allow_insecure_bind: true to acknowledge that TLS is \
+                         terminated upstream of this pod.",
+                        network.bind_address
+                    );
+                }
+            }
+        }
+
+        // Security audit 002 §4.9: when clustering is enabled and the bind
+        // address is non-loopback, mTLS (server cert + client CA bundle) is
+        // mandatory before the controller will accept inter-node RPCs.
+        if let (Some(cluster), Some(network)) = (&self.spec.cluster, &self.spec.network) {
+            if cluster.enabled && !is_loopback_bind(&network.bind_address) {
+                let tls_ok = cluster
+                    .tls
+                    .as_ref()
+                    .map(|t| t.enabled && !t.ca_cert.is_empty())
+                    .unwrap_or(false);
+                if !tls_ok {
+                    anyhow::bail!(
+                        "Cluster mode is enabled with a non-loopback bind ('{}'), \
+                         but spec.cluster.tls.ca_cert is not configured. mTLS with a \
+                         client-CA bundle is required before the cluster gRPC server \
+                         will accept connections.",
+                        network.bind_address
+                    );
+                }
+            }
+        }
+
+        if self.is_production() {
+            if self.spec.database.is_none() {
+                anyhow::bail!("Production nodes must configure spec.database");
+            }
+
+            if self.spec.seal.is_none() {
+                anyhow::bail!("Production nodes must configure spec.seal");
+            }
+
+            if self.spec.iam.is_none() {
+                anyhow::bail!("Production nodes must configure spec.iam");
+            }
+
+            if self
+                .spec
+                .network
+                .as_ref()
+                .and_then(|network| network.tls.as_ref())
+                .is_none()
+            {
+                anyhow::bail!("Production nodes must enable spec.network.tls");
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Resolve a configuration value that may use the `env:VAR_NAME` pattern.
+///
+/// The `env:` prefix is the canonical way to inject secrets and deployment-specific
+/// values into YAML configuration without hardcoding them. See
+/// NODE_CONFIGURATION_SPEC_V1.md §Credential Resolution Patterns.
+///
+/// # Resolution patterns
+///
+/// | Pattern | Example | Behaviour |
+/// |---------|---------|----------|
+/// | `env:VAR` | `env:OPENAI_API_KEY` | Read `$OPENAI_API_KEY` from process env |
+/// | literal | `sk-abcdef...` | Return as-is |
+///
+/// Phase 2 will add `secret:namespace/mount/path` for secret-backend references.
+pub fn resolve_env_value(raw: &str) -> anyhow::Result<String> {
+    if let Some(var_name) = raw.strip_prefix("env:") {
+        std::env::var(var_name).map_err(|_| {
+            anyhow::anyhow!(
+                "Environment variable '{var_name}' not set (referenced via 'env:{var_name}' in config)",
+            )
+        })
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
+/// Resolve an optional configuration value that may use the `env:VAR_NAME` pattern.
+///
+/// Returns `None` if the input is `None` or if the env var is not set.
+pub fn resolve_env_value_optional(raw: &Option<String>) -> Option<String> {
+    raw.as_ref().and_then(|v| resolve_env_value(v).ok())
+}
+
+/// Recursively merge two JSON values. When both are objects the overlay's keys
+/// take precedence; nested objects are merged recursively. For all other types
+/// (arrays, scalars) the overlay value replaces the base.
+fn deep_merge_json(base: serde_json::Value, overlay: serde_json::Value) -> serde_json::Value {
+    match (base, overlay) {
+        (serde_json::Value::Object(mut base_map), serde_json::Value::Object(overlay_map)) => {
+            for (key, overlay_val) in overlay_map {
+                let merged = if let Some(base_val) = base_map.remove(&key) {
+                    deep_merge_json(base_val, overlay_val)
+                } else {
+                    overlay_val
+                };
+                base_map.insert(key, merged);
+            }
+            serde_json::Value::Object(base_map)
+        }
+        // Overlay wins for non-object types
+        (_base, overlay) => overlay,
+    }
+}
+
+fn default_bootstrap_script() -> String {
+    "assets/bootstrap.py".to_string()
+}
+
+fn default_isolation_mode() -> String {
+    "inherit".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_manifest() {
+        let manifest = NodeConfigManifest::default();
+        assert_eq!(manifest.api_version, "100monkeys.ai/v1");
+        assert_eq!(manifest.kind, "NodeConfig");
+        assert!(!manifest.metadata.name.is_empty());
+        assert_eq!(manifest.spec.node.node_type, NodeType::Edge);
+        assert!(manifest.spec.llm_providers.is_empty());
+    }
+
+    #[test]
+    fn test_yaml_roundtrip() {
+        let manifest = NodeConfigManifest {
+            api_version: "100monkeys.ai/v1".to_string(),
+            kind: "NodeConfig".to_string(),
+            metadata: ManifestMetadata {
+                name: "test-node".to_string(),
+                version: Some("1.0.0".to_string()),
+                labels: Some(HashMap::from([(
+                    "environment".to_string(),
+                    "test".to_string(),
+                )])),
+            },
+            spec: NodeConfigSpec {
+                node: NodeIdentity {
+                    id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                    node_type: NodeType::Edge,
+                    region: Some("us-east-1".to_string()),
+                    tags: vec!["production".to_string()],
+                    resources: Some(NodeResources {
+                        cpu_cores: 4,
+                        memory_gb: 16,
+                        disk_gb: 100,
+                        gpu_count: 0,
+                        vram_gb: 0,
+                        gpu: false,
+                    }),
+                },
+                llm_providers: vec![LLMProviderConfig {
+                    name: "ollama".to_string(),
+                    provider_type: "ollama".to_string(),
+                    endpoint: "http://localhost:11434".into(),
+                    api_key: None,
+                    headers: None,
+                    enabled: true,
+                    models: vec![ModelConfig {
+                        alias: "default".to_string(),
+                        model: "llama3.2:latest".to_string(),
+                        capabilities: vec!["chat".to_string(), "reasoning".to_string()],
+                        context_window: 8192,
+                        cost_per_1k_tokens: 0.0,
+                        max_output_tokens: None,
+                        temperature: None,
+                        fallback_alias: None,
+                    }],
+                }],
+                llm_selection: LLMSelection::default(),
+                runtime: RuntimeConfig::default(),
+                network: None,
+                observability: None,
+                storage: None, // Optional storage configuration (ADR-032)
+                database: None,
+                temporal: None,
+                cortex: None,
+                secrets: None,
+                tool_capabilities: None,
+                builtin_dispatchers: None,
+                seal: None,
+                cluster: None,
+                security_contexts: None,
+                registry_credentials: vec![],
+                iam: None,
+                grpc_auth: None,
+                seal_gateway: None,
+                image_tag: None,
+                deploy_builtins: false,
+                force_deploy_builtins: None,
+                max_execution_list_limit: None,
+                billing: None,
+                zaru: None,
+                oauth_providers: Vec::new(),
+                goals: GoalsConfig::default(),
+                vault: VaultConfig::default(),
+            },
+        };
+
+        let yaml = serde_yaml::to_string(&manifest).unwrap();
+        let parsed: NodeConfigManifest = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(parsed.api_version, "100monkeys.ai/v1");
+        assert_eq!(parsed.kind, "NodeConfig");
+        assert_eq!(parsed.metadata.name, "test-node");
+        assert_eq!(parsed.spec.node.id, "550e8400-e29b-41d4-a716-446655440000");
+        assert_eq!(parsed.spec.llm_providers.len(), 1);
+        assert_eq!(parsed.spec.llm_providers[0].name, "ollama");
+    }
+
+    #[test]
+    fn test_discover_config_home_dir() {
+        // Regression test: discover_config() must find `aegis-config.yaml` (with
+        // the `aegis-` prefix) in ~/.aegis/, matching what `aegis init` writes.
+        // Before this fix the home-dir lookup used `config.yaml` (no prefix),
+        // causing `aegis update` to silently fall back to empty defaults and then
+        // fail with "spec.database not configured".
+        use std::fs;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let aegis_dir = tmp.path().join(".aegis");
+        fs::create_dir_all(&aegis_dir).expect("create .aegis dir");
+        let config_file = aegis_dir.join("aegis-config.yaml");
+        fs::write(
+            &config_file,
+            "apiVersion: 100monkeys.ai/v1\nkind: NodeConfig\n",
+        )
+        .expect("write config");
+
+        // Override HOME so discover_config() searches our temp dir.
+        std::env::remove_var("AEGIS_CONFIG_PATH");
+        let old_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", tmp.path());
+
+        let discovered = NodeConfigManifest::discover_config();
+
+        // Restore HOME before any assertions that might panic.
+        match old_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+
+        assert_eq!(
+            discovered.as_deref(),
+            Some(config_file.as_path()),
+            "discover_config() should find ~/.aegis/aegis-config.yaml (the file aegis init writes)",
+        );
+    }
+
+    #[test]
+    fn test_validation() {
+        let mut manifest = NodeConfigManifest::default();
+
+        // Valid default should pass
+        assert!(manifest.validate().is_ok());
+
+        // Invalid apiVersion should fail
+        manifest.api_version = "wrong/v1".to_string();
+        assert!(manifest.validate().is_err());
+        manifest.api_version = "100monkeys.ai/v1".to_string();
+
+        // Invalid kind should fail
+        manifest.kind = "WrongKind".to_string();
+        assert!(manifest.validate().is_err());
+        manifest.kind = "NodeConfig".to_string();
+
+        // Empty metadata.name should fail
+        manifest.metadata.name = "".to_string();
+        assert!(manifest.validate().is_err());
+        manifest.metadata.name = "test-node".to_string();
+
+        // Empty node ID should fail
+        manifest.spec.node.id = "".to_string();
+        assert!(manifest.validate().is_err());
+        manifest.spec.node.id = "test-node-id".to_string();
+
+        // Add invalid provider (no models)
+        manifest.spec.llm_providers.push(LLMProviderConfig {
+            name: "invalid".to_string(),
+            provider_type: "openai".to_string(),
+            endpoint: "https://api.openai.com".into(),
+            api_key: None,
+            headers: None,
+            enabled: true,
+            models: vec![],
+        });
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn test_bootstrap_extracts_minimal_config() {
+        let mut manifest = NodeConfigManifest::default();
+        manifest.spec.node.id = "550e8400-e29b-41d4-a716-446655440000".to_string();
+        manifest.spec.database = Some(DatabaseConfig {
+            url: SensitiveUrl::new("postgresql://localhost/aegis"),
+            max_connections: 5,
+            connect_timeout_seconds: 10,
+        });
+        manifest.spec.cluster = Some(ClusterConfig {
+            enabled: true,
+            role: NodeRole::Worker,
+            controller: Some(ClusterControllerConfig {
+                endpoint: "https://controller:9090".into(),
+                token: None,
+            }),
+            cluster_grpc_port: 9090,
+            peers: vec![],
+            node_keypair_path: PathBuf::from("/etc/aegis/keypair"),
+            heartbeat_interval_secs: 30,
+            token_refresh_margin_secs: 120,
+            stale_threshold_secs: None,
+            sweep_interval_secs: None,
+            tls: None,
+            edge: None,
+            ingress: None,
+            relay_coordinator_endpoint: None,
+            membership: Default::default(),
+        });
+
+        let bootstrap = manifest.bootstrap();
+        assert_eq!(bootstrap.node_id, "550e8400-e29b-41d4-a716-446655440000");
+        assert_eq!(bootstrap.role, NodeRole::Worker);
+        assert!(bootstrap.database.is_some());
+        assert_eq!(
+            bootstrap
+                .controller_endpoint
+                .as_ref()
+                .map(SensitiveUrl::expose),
+            Some("https://controller:9090")
+        );
+        assert_eq!(
+            bootstrap.node_keypair_path,
+            PathBuf::from("/etc/aegis/keypair")
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_defaults_without_cluster() {
+        let manifest = NodeConfigManifest::default();
+        let bootstrap = manifest.bootstrap();
+        assert_eq!(bootstrap.role, NodeRole::Hybrid);
+        assert!(bootstrap.controller_endpoint.is_none());
+        assert!(bootstrap.database.is_none());
+    }
+
+    #[test]
+    fn test_apply_merged_overlay_overrides_values() {
+        let mut manifest = NodeConfigManifest::default();
+        manifest.spec.node.id = "test-node-id".to_string();
+        manifest.spec.runtime.bootstrap_script = "original.py".to_string();
+        manifest.spec.runtime.orchestrator_url = "http://original:8088".into();
+
+        let merged = MergedConfig {
+            payload: serde_json::json!({
+                "runtime": {
+                    "bootstrap_script": "overridden.py"
+                }
+            }),
+            version: "v1-merged".to_string(),
+        };
+
+        manifest.apply_merged_overlay(&merged).unwrap();
+        assert_eq!(manifest.spec.runtime.bootstrap_script, "overridden.py");
+        // Fields not in overlay are preserved
+        assert_eq!(
+            manifest.spec.runtime.orchestrator_url.expose(),
+            "http://original:8088"
+        );
+    }
+
+    #[test]
+    fn test_apply_merged_overlay_preserves_unset_fields() {
+        let mut manifest = NodeConfigManifest::default();
+        manifest.spec.node.id = "test-id".to_string();
+        let original_id = manifest.spec.node.id.clone();
+
+        let merged = MergedConfig {
+            payload: serde_json::json!({
+                "deploy_builtins": true
+            }),
+            version: "v2".to_string(),
+        };
+
+        manifest.apply_merged_overlay(&merged).unwrap();
+        assert!(manifest.spec.deploy_builtins);
+        assert_eq!(manifest.spec.node.id, original_id);
+    }
+
+    // ── ADR-117: NodeRole::Edge / RelayCoordinator + EdgeConfig validator ──
+
+    #[test]
+    fn node_role_edge_serde_kebab_case() {
+        let yaml = serde_yaml::to_string(&NodeRole::Edge).unwrap();
+        assert!(yaml.contains("edge"));
+        let parsed: NodeRole = serde_yaml::from_str("edge\n").unwrap();
+        assert_eq!(parsed, NodeRole::Edge);
+    }
+
+    #[test]
+    fn node_role_relay_coordinator_serde_kebab_case() {
+        let yaml = serde_yaml::to_string(&NodeRole::RelayCoordinator).unwrap();
+        assert!(yaml.contains("relay-coordinator"));
+        let parsed: NodeRole = serde_yaml::from_str("relay-coordinator\n").unwrap();
+        assert_eq!(parsed, NodeRole::RelayCoordinator);
+    }
+
+    #[test]
+    fn cluster_config_edge_role_requires_edge_block_and_controller() {
+        let cfg = ClusterConfig {
+            enabled: true,
+            role: NodeRole::Edge,
+            controller: None,
+            cluster_grpc_port: default_cluster_grpc_port(),
+            peers: vec![],
+            node_keypair_path: default_keypair_path(),
+            heartbeat_interval_secs: default_heartbeat_interval(),
+            token_refresh_margin_secs: default_token_refresh_margin(),
+            stale_threshold_secs: None,
+            sweep_interval_secs: None,
+            tls: None,
+            edge: None,
+            ingress: None,
+            relay_coordinator_endpoint: None,
+            membership: Default::default(),
+        };
+        assert!(cfg.validate_roles().is_err());
+    }
+
+    #[test]
+    fn cluster_config_edge_role_accepts_complete_block() {
+        let cfg = ClusterConfig {
+            enabled: true,
+            role: NodeRole::Edge,
+            controller: Some(ClusterControllerConfig {
+                endpoint: "relay.myzaru.com:443".into(),
+                token: None,
+            }),
+            cluster_grpc_port: default_cluster_grpc_port(),
+            peers: vec![],
+            node_keypair_path: default_keypair_path(),
+            heartbeat_interval_secs: default_heartbeat_interval(),
+            token_refresh_margin_secs: default_token_refresh_margin(),
+            stale_threshold_secs: None,
+            sweep_interval_secs: None,
+            tls: None,
+            edge: Some(EdgeConfig::default()),
+            ingress: None,
+            relay_coordinator_endpoint: None,
+            membership: Default::default(),
+        };
+        assert!(cfg.validate_roles().is_ok());
+    }
+
+    #[test]
+    fn cluster_config_relay_coordinator_requires_ingress() {
+        let cfg = ClusterConfig {
+            enabled: true,
+            role: NodeRole::RelayCoordinator,
+            controller: None,
+            cluster_grpc_port: default_cluster_grpc_port(),
+            peers: vec![],
+            node_keypair_path: default_keypair_path(),
+            heartbeat_interval_secs: default_heartbeat_interval(),
+            token_refresh_margin_secs: default_token_refresh_margin(),
+            stale_threshold_secs: None,
+            sweep_interval_secs: None,
+            tls: None,
+            edge: None,
+            ingress: None,
+            relay_coordinator_endpoint: None,
+            membership: Default::default(),
+        };
+        assert!(cfg.validate_roles().is_err());
+    }
+
+    /// Regression for relay-coordinator startup crash-loop:
+    /// `cli/src/daemon/server.rs` previously hard-required `spec.storage` for
+    /// every role and panicked ~1s after boot when the relay's config — which
+    /// has no `spec.storage` block — was loaded. The fix dispatches the
+    /// RelayCoordinator role to a self-contained boot path that skips storage
+    /// init entirely (the relay brokers gRPC streams and has no FSAL/NFS use).
+    /// This test pins the canonical relay config shape: cluster.role =
+    /// relay-coordinator AND `spec.storage = None`. If a future change re-adds
+    /// a hard storage requirement on this role, this test must be updated
+    /// alongside the fix.
+    #[test]
+    fn relay_coordinator_config_has_no_storage_block() {
+        let yaml = r#"
+apiVersion: 100monkeys.ai/v1
+kind: NodeConfig
+metadata:
+  name: "aegis-relay-coordinator-1"
+  version: "1.0.0"
+spec:
+  node:
+    id: "aegis-relay-coordinator-1"
+    type: "orchestrator"
+  cluster:
+    enabled: true
+    role: "relay-coordinator"
+    cluster_grpc_port: 50056
+    ingress:
+      public_endpoint: "https://relay.myzaru.com"
+"#;
+        let manifest: NodeConfigManifest =
+            serde_yaml::from_str(yaml).expect("relay-coordinator YAML must parse");
+        assert!(
+            manifest.spec.storage.is_none(),
+            "relay-coordinator config must NOT carry a spec.storage block — \
+             the relay has no FSAL/NFS use; requiring it caused a startup panic"
+        );
+        assert_eq!(
+            manifest.spec.cluster.as_ref().map(|c| c.role),
+            Some(NodeRole::RelayCoordinator),
+            "role must round-trip as RelayCoordinator so the daemon dispatches to relay_server::run_relay_coordinator"
+        );
+    }
+
+    /// Complementary positive test: storage remains required for execution-
+    /// hosting roles. A Controller config with no `spec.storage` block parses
+    /// fine (storage is `Option`) but the daemon's volume service init still
+    /// errors when it tries to read `spec.storage`. We pin the latter at the
+    /// shape level: parsing a Controller manifest without `spec.storage`
+    /// produces `spec.storage == None`, which the daemon's non-relay path
+    /// treats as a fatal misconfiguration (preserving the existing safety
+    /// guarantee for Controller / Worker / Hybrid).
+    #[test]
+    fn controller_config_without_storage_block_parses_but_storage_is_none() {
+        let yaml = r#"
+apiVersion: 100monkeys.ai/v1
+kind: NodeConfig
+metadata:
+  name: "aegis-controller-1"
+  version: "1.0.0"
+spec:
+  node:
+    id: "aegis-controller-1"
+    type: "orchestrator"
+  cluster:
+    enabled: true
+    role: "controller"
+    cluster_grpc_port: 50056
+    controller:
+      endpoint: "controller.example.com:50056"
+"#;
+        let manifest: NodeConfigManifest =
+            serde_yaml::from_str(yaml).expect("controller YAML must parse");
+        assert!(manifest.spec.storage.is_none());
+        assert_eq!(
+            manifest.spec.cluster.as_ref().map(|c| c.role),
+            Some(NodeRole::Controller),
+        );
+        // The daemon's non-relay path ungates `spec.storage` and returns an
+        // error if it's absent; this preserves the Controller safety guarantee.
+        // We assert the precondition (storage is None) so a future change that
+        // accidentally defaults `storage` to `Some(...)` will fail this test
+        // and force a deliberate decision.
+    }
+
+    // ── Security audit 002 §4.27 — default bind + TLS gate ────────────────────
+
+    /// Audit 002 §4.27 regression: the default bind address must be the
+    /// loopback (`127.0.0.1`). External exposure requires explicit operator
+    /// opt-in.
+    #[test]
+    fn default_bind_address_is_loopback() {
+        assert_eq!(default_bind_address(), "127.0.0.1");
+        assert!(is_loopback_bind(&default_bind_address()));
+        assert!(is_loopback_bind("127.0.0.1"));
+        assert!(is_loopback_bind("::1"));
+        assert!(is_loopback_bind("localhost"));
+        assert!(!is_loopback_bind("0.0.0.0"));
+        assert!(!is_loopback_bind("10.0.0.1"));
+    }
+
+    /// Audit 002 finding 4.37.18 — regression.
+    ///
+    /// The Prometheus metrics endpoint previously bound `0.0.0.0` with no
+    /// way to override. The fix adds `MetricsConfig::bind_address` defaulting
+    /// to `127.0.0.1`. Pin the default so a future refactor cannot silently
+    /// re-expose the unauthenticated scrape endpoint.
+    #[test]
+    fn default_metrics_bind_address_is_loopback() {
+        assert_eq!(default_metrics_bind_address(), "127.0.0.1");
+        assert!(is_loopback_bind(&default_metrics_bind_address()));
+    }
+
+    /// Audit 002 finding 4.37.18 — regression.
+    ///
+    /// A `MetricsConfig` deserialized with no `bind_address` field MUST
+    /// default to loopback. Operators who need network exposure must set
+    /// the field explicitly.
+    #[test]
+    fn metrics_config_yaml_without_bind_address_defaults_to_loopback() {
+        let yaml = r#"
+enabled: true
+port: 9091
+path: "/metrics"
+"#;
+        let cfg: MetricsConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+        assert_eq!(cfg.bind_address, "127.0.0.1");
+        assert!(is_loopback_bind(&cfg.bind_address));
+    }
+
+    fn manifest_with_network(bind: &str, tls: Option<TlsConfig>) -> NodeConfigManifest {
+        manifest_with_network_full(bind, tls, false)
+    }
+
+    fn manifest_with_network_full(
+        bind: &str,
+        tls: Option<TlsConfig>,
+        allow_insecure_bind: bool,
+    ) -> NodeConfigManifest {
+        let mut manifest = NodeConfigManifest::default();
+        // Required scalar; default leaves empty in test path.
+        manifest.spec.node.id = "550e8400-e29b-41d4-a716-446655440000".to_string();
+        manifest.spec.network = Some(NetworkConfig {
+            orchestrator_endpoint: None,
+            heartbeat_interval_seconds: default_heartbeat(),
+            tls,
+            bind_address: bind.to_string(),
+            port: default_api_port(),
+            grpc_port: default_grpc_port(),
+            allow_insecure_bind,
+        });
+        // Minimal LLM provider so unrelated validate() checks pass.
+        manifest.spec.llm_providers = vec![LLMProviderConfig {
+            name: "ollama".to_string(),
+            provider_type: "ollama".to_string(),
+            endpoint: "http://localhost:11434".into(),
+            api_key: None,
+            headers: None,
+            enabled: true,
+            models: vec![ModelConfig {
+                alias: "default".to_string(),
+                model: "llama3.2:latest".to_string(),
+                capabilities: vec!["chat".to_string()],
+                context_window: 8192,
+                cost_per_1k_tokens: 0.0,
+                max_output_tokens: None,
+                temperature: None,
+                fallback_alias: None,
+            }],
+        }];
+        manifest
+    }
+
+    /// Audit 002 §4.27 regression: a node with `bind_address = 0.0.0.0` and
+    /// no `network.tls` configured must refuse to validate. Prior code
+    /// silently accepted this in non-production environments, leaving bearer
+    /// JWTs and webhook tokens to transit cleartext.
+    #[test]
+    fn validate_rejects_external_bind_without_tls() {
+        let manifest = manifest_with_network("0.0.0.0", None);
+        let err = manifest
+            .validate()
+            .expect_err("non-loopback bind without TLS must fail");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("non-loopback") && msg.contains("terminated upstream"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_loopback_bind_without_tls() {
+        let manifest = manifest_with_network("127.0.0.1", None);
+        manifest
+            .validate()
+            .expect("loopback bind must validate without TLS");
+    }
+
+    #[test]
+    fn validate_accepts_external_bind_with_tls() {
+        let tls = TlsConfig {
+            cert_path: "/etc/aegis/cert.pem".into(),
+            key_path: "/etc/aegis/key.pem".into(),
+            ca_path: None,
+        };
+        let manifest = manifest_with_network("0.0.0.0", Some(tls));
+        manifest
+            .validate()
+            .expect("external bind WITH TLS must validate");
+    }
+
+    /// Audit 002 §4.27 escape-hatch regression: when `allow_insecure_bind` is
+    /// `true`, the validator must accept a non-loopback bind without TLS.
+    /// This is the SaaS topology where Caddy (in the trusted pod-network)
+    /// terminates TLS upstream of the pod. Default behaviour (flag absent or
+    /// `false`) MUST continue to fail closed.
+    #[test]
+    fn validate_accepts_external_bind_without_tls_when_allow_insecure_bind() {
+        let manifest = manifest_with_network_full("0.0.0.0", None, true);
+        manifest
+            .validate()
+            .expect("non-loopback bind without TLS must validate when allow_insecure_bind is true");
+    }
+
+    /// Audit 002 §4.27 default-fail regression: explicit `allow_insecure_bind: false`
+    /// must behave identically to the field being absent — fail closed when bind
+    /// is non-loopback and TLS is unset.
+    #[test]
+    fn validate_rejects_external_bind_without_tls_when_allow_insecure_bind_false() {
+        let manifest = manifest_with_network_full("0.0.0.0", None, false);
+        let err = manifest
+            .validate()
+            .expect_err("explicit allow_insecure_bind=false must keep fail-closed default");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("non-loopback") && msg.contains("terminated upstream"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    /// Audit 002 §4.27 env-override regression: when
+    /// `AEGIS_NETWORK_ALLOW_INSECURE_BIND=true` is set in the environment,
+    /// `apply_env_overrides` MUST flip `spec.network.allow_insecure_bind`
+    /// from its serde default of `false` to `true`. Mirrors the existing
+    /// `AEGIS_HOST`/`AEGIS_PORT` env-var precedents and unblocks dev-stack
+    /// compose harnesses that need a non-loopback bind without in-pod TLS.
+    #[test]
+    fn apply_env_overrides_sets_allow_insecure_bind_from_env() {
+        // The env var is process-global; clear it before and after to keep
+        // parallel tests deterministic. The other env-var-driven tests in
+        // this module follow the same pattern.
+        std::env::set_var("AEGIS_NETWORK_ALLOW_INSECURE_BIND", "true");
+        let mut manifest = manifest_with_network_full("127.0.0.1", None, false);
+        manifest.apply_env_overrides();
+        std::env::remove_var("AEGIS_NETWORK_ALLOW_INSECURE_BIND");
+
+        let net = manifest
+            .spec
+            .network
+            .as_ref()
+            .expect("network section present");
+        assert!(
+            net.allow_insecure_bind,
+            "AEGIS_NETWORK_ALLOW_INSECURE_BIND=true must flip the serde default"
+        );
+    }
+
+    /// Audit 002 §4.27 default-deserialization regression: a YAML manifest
+    /// that omits `allow_insecure_bind` MUST default to `false` so the
+    /// fail-closed gate remains the default for any operator who has not
+    /// explicitly opted out.
+    #[test]
+    fn network_config_yaml_without_allow_insecure_bind_defaults_to_false() {
+        let yaml = r#"
+heartbeat_interval_seconds: 30
+bind_address: "0.0.0.0"
+port: 8088
+grpc_port: 50051
+"#;
+        let cfg: NetworkConfig = serde_yaml::from_str(yaml).expect("yaml parses");
+        assert!(!cfg.allow_insecure_bind);
+    }
+
+    /// Audit 002 §4.9 regression: a non-loopback bind with cluster mode
+    /// enabled but no client-CA bundle (`cluster.tls.ca_cert`) must refuse to
+    /// validate. The cluster gRPC server cannot be allowed to accept
+    /// inter-node RPCs without mTLS when reachable from the network.
+    #[test]
+    fn validate_rejects_cluster_external_bind_without_mtls() {
+        let mut manifest = manifest_with_network(
+            "0.0.0.0",
+            Some(TlsConfig {
+                cert_path: "/etc/aegis/cert.pem".into(),
+                key_path: "/etc/aegis/key.pem".into(),
+                ca_path: None,
+            }),
+        );
+        manifest.spec.cluster = Some(ClusterConfig {
+            enabled: true,
+            role: NodeRole::Hybrid,
+            controller: None,
+            cluster_grpc_port: default_cluster_grpc_port(),
+            peers: vec![],
+            node_keypair_path: default_keypair_path(),
+            heartbeat_interval_secs: default_heartbeat_interval(),
+            token_refresh_margin_secs: default_token_refresh_margin(),
+            stale_threshold_secs: None,
+            sweep_interval_secs: None,
+            tls: None, // ← no mTLS bundle
+            edge: None,
+            ingress: None,
+            relay_coordinator_endpoint: None,
+            membership: Default::default(),
+        });
+        let err = manifest
+            .validate()
+            .expect_err("clustered non-loopback bind without mTLS must fail");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("mTLS") && msg.contains("ca_cert"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_cluster_external_bind_with_mtls() {
+        let mut manifest = manifest_with_network(
+            "0.0.0.0",
+            Some(TlsConfig {
+                cert_path: "/etc/aegis/cert.pem".into(),
+                key_path: "/etc/aegis/key.pem".into(),
+                ca_path: None,
+            }),
+        );
+        manifest.spec.cluster = Some(ClusterConfig {
+            enabled: true,
+            role: NodeRole::Hybrid,
+            controller: None,
+            cluster_grpc_port: default_cluster_grpc_port(),
+            peers: vec![],
+            node_keypair_path: default_keypair_path(),
+            heartbeat_interval_secs: default_heartbeat_interval(),
+            token_refresh_margin_secs: default_token_refresh_margin(),
+            stale_threshold_secs: None,
+            sweep_interval_secs: None,
+            tls: Some(ClusterTlsConfig {
+                enabled: true,
+                cert_path: "/etc/aegis/node.pem".into(),
+                key_path: "/etc/aegis/node.key".into(),
+                ca_cert: "/etc/aegis/cluster-ca.pem".into(),
+            }),
+            edge: None,
+            ingress: None,
+            relay_coordinator_endpoint: None,
+            membership: Default::default(),
+        });
+        manifest
+            .validate()
+            .expect("clustered external bind WITH mTLS must validate");
+    }
+
+    // ── llm_selection.llm_attempt_timeout_secs (AEGIS ADR-124, measured Update of 2026-10-01) ──
+    //
+    // One model call had no bound of its own: a stalled attempt ended only at
+    // the provider's 408 after about 235 s, leaving about 64 s of a 300 s
+    // judgment for the retry. The key bounds each attempt; it must be a
+    // positive number of seconds and not above the overall budget, which it
+    // could never reach.
+
+    fn manifest_with_llm_selection(yaml: &str) -> NodeConfigManifest {
+        let mut manifest = NodeConfigManifest::default();
+        manifest.spec.llm_selection =
+            serde_yaml::from_str(yaml).expect("the llm_selection block parses");
+        manifest
+    }
+
+    #[test]
+    fn llm_attempt_timeout_of_zero_is_refused() {
+        let manifest = manifest_with_llm_selection(
+            "llm_overall_timeout_secs: 300\nllm_attempt_timeout_secs: 0\n",
+        );
+        let err = manifest
+            .validate()
+            .expect_err("an attempt timeout of 0 seconds must be refused");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("llm_attempt_timeout_secs") && msg.contains("positive"),
+            "the refusal must name the key and say it must be positive, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn llm_attempt_timeout_above_the_overall_timeout_is_refused() {
+        let manifest = manifest_with_llm_selection(
+            "llm_overall_timeout_secs: 300\nllm_attempt_timeout_secs: 301\n",
+        );
+        let err = manifest
+            .validate()
+            .expect_err("an attempt timeout above the overall timeout must be refused");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("llm_attempt_timeout_secs")
+                && msg.contains("301")
+                && msg.contains("llm_overall_timeout_secs")
+                && msg.contains("300"),
+            "the refusal must name both keys and both values, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn llm_attempt_timeout_within_the_overall_timeout_is_accepted() {
+        for attempt in ["190", "300"] {
+            let manifest = manifest_with_llm_selection(&format!(
+                "llm_overall_timeout_secs: 300\nllm_attempt_timeout_secs: {attempt}\n"
+            ));
+            manifest
+                .validate()
+                .unwrap_or_else(|e| panic!("attempt timeout {attempt} of 300 must validate: {e}"));
+            let written = serde_yaml::to_value(&manifest.spec.llm_selection).unwrap();
+            assert_eq!(
+                written
+                    .get("llm_attempt_timeout_secs")
+                    .and_then(|v| v.as_u64()),
+                Some(attempt.parse::<u64>().unwrap()),
+                "the key must be read and written back as configured"
+            );
+        }
+    }
+
+    #[test]
+    fn llm_attempt_timeout_absent_is_no_bound() {
+        let manifest = manifest_with_llm_selection("llm_overall_timeout_secs: 300\n");
+        manifest
+            .validate()
+            .expect("a configuration without the key must validate");
+        for selection in [&manifest.spec.llm_selection, &LLMSelection::default()] {
+            let written = serde_yaml::to_value(selection).unwrap();
+            assert!(
+                written.get("llm_attempt_timeout_secs").is_none(),
+                "absent, the key stays absent (no bound): {written:?}"
+            );
+        }
+        assert_eq!(manifest.spec.llm_selection.llm_overall_timeout_secs, 300);
+        assert_eq!(manifest.spec.llm_selection.max_retries, 3);
+    }
+
+    /// A capability entry carries `requires_approval` (AEGIS ADR-126 D1);
+    /// an entry that does not name it is not gated.
+    #[test]
+    fn capability_requires_approval_parses_and_defaults_to_false() {
+        let capabilities: Vec<CapabilityConfig> = serde_yaml::from_str(
+            "- name: aegis.system.info\n  skip_judge: true\n  requires_approval: true\n- name: fs.read\n",
+        )
+        .expect("capability entries parse");
+        assert!(capabilities[0].requires_approval);
+        assert!(capabilities[0].skip_judge);
+        assert!(!capabilities[1].requires_approval);
+    }
+
+    // ── fallback_alias: one other alias, one level ────────────────────────
+    //
+    // A model entry may name another alias as its fallback, used after the
+    // provider's time limit on its own model. The node refuses to start when
+    // the name is not mapped by an enabled provider, names the entry's own
+    // alias, or names an alias that itself names a fallback (one level only).
+
+    /// A manifest whose providers are the block an operator writes.
+    fn manifest_with_providers(providers_yaml: &str) -> NodeConfigManifest {
+        let mut manifest = NodeConfigManifest::default();
+        manifest.spec.node.id = "550e8400-e29b-41d4-a716-446655440000".to_string();
+        manifest.spec.llm_providers =
+            serde_yaml::from_str(providers_yaml).expect("the providers block parses");
+        manifest
+    }
+
+    /// `smart` and `coder` on one enabled provider, with `smart_extra` and
+    /// `coder_extra` as extra lines of each entry; a disabled provider maps
+    /// `spare`.
+    fn fallback_alias_providers(smart_extra: &str, coder_extra: &str) -> String {
+        format!(
+            r#"- name: workers-ai
+  type: openai-compatible
+  endpoint: "https://inference.example/v1"
+  api_key: "env:TEST_KEY"
+  models:
+    - alias: "smart"
+      model: "m-smart"
+      capabilities: ["chat"]
+      context_window: 8192
+      {smart_extra}
+    - alias: "coder"
+      model: "m-coder"
+      capabilities: ["chat"]
+      context_window: 8192
+      {coder_extra}
+- name: off
+  type: openai-compatible
+  endpoint: "https://inference.example/v1"
+  enabled: false
+  models:
+    - alias: "spare"
+      model: "m-spare"
+      capabilities: ["chat"]
+      context_window: 8192
+"#
+        )
+    }
+
+    fn refusal(manifest: &NodeConfigManifest) -> String {
+        manifest
+            .validate()
+            .expect_err("the configuration must be refused")
+            .to_string()
+    }
+
+    #[test]
+    fn fallback_alias_to_a_mapped_alias_validates() {
+        let manifest =
+            manifest_with_providers(&fallback_alias_providers(r#"fallback_alias: "coder""#, ""));
+        manifest
+            .validate()
+            .expect("smart falling back to coder is valid");
+    }
+
+    #[test]
+    fn fallback_alias_unmapped_is_refused() {
+        let manifest =
+            manifest_with_providers(&fallback_alias_providers(r#"fallback_alias: "nobody""#, ""));
+        let msg = refusal(&manifest);
+        assert!(
+            msg.contains("'smart'") && msg.contains("'nobody'") && msg.contains("not mapped"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn fallback_alias_empty_is_refused() {
+        let manifest =
+            manifest_with_providers(&fallback_alias_providers(r#"fallback_alias: """#, ""));
+        let msg = refusal(&manifest);
+        assert!(
+            msg.contains("'smart'") && msg.contains("not mapped"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn fallback_alias_on_a_disabled_provider_is_refused() {
+        let manifest =
+            manifest_with_providers(&fallback_alias_providers(r#"fallback_alias: "spare""#, ""));
+        let msg = refusal(&manifest);
+        assert!(
+            msg.contains("'spare'") && msg.contains("not mapped"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn fallback_alias_naming_itself_is_refused() {
+        let manifest =
+            manifest_with_providers(&fallback_alias_providers(r#"fallback_alias: "smart""#, ""));
+        let msg = refusal(&manifest);
+        assert!(
+            msg.contains("'smart'") && msg.contains("itself"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn fallback_alias_chain_is_refused() {
+        let manifest = manifest_with_providers(&fallback_alias_providers(
+            r#"fallback_alias: "coder""#,
+            r#"fallback_alias: "smart""#,
+        ));
+        let msg = refusal(&manifest);
+        assert!(
+            msg.contains("one level"),
+            "a chain of two must be refused as more than one level, got: {msg}"
+        );
+    }
+
+    /// AEGIS ADR-129 D12: without the block, the record's defaults.
+    #[test]
+    fn operator_escalation_defaults_1800_300_5() {
+        let iam: IamConfig = serde_yaml::from_str("realms: []\n").unwrap();
+        assert_eq!(iam.operator_escalation.ttl_seconds, 1800);
+        assert_eq!(iam.operator_escalation.code_validity_seconds, 300);
+        assert_eq!(iam.operator_escalation.code_max_failed_attempts, 5);
+    }
+
+    /// AEGIS ADR-129 D12: `spec.iam.operator_escalation` sets each bound,
+    /// and a misspelt key is refused rather than ignored.
+    #[test]
+    fn operator_escalation_block_parses() {
+        let iam: IamConfig = serde_yaml::from_str(
+            "realms: []\noperator_escalation:\n  ttl_seconds: 900\n  code_validity_seconds: 120\n  code_max_failed_attempts: 3\n",
+        )
+        .unwrap();
+        assert_eq!(
+            iam.operator_escalation,
+            OperatorEscalationConfig {
+                ttl_seconds: 900,
+                code_validity_seconds: 120,
+                code_max_failed_attempts: 3,
+            }
+        );
+        let misspelt = serde_yaml::from_str::<IamConfig>(
+            "realms: []\noperator_escalation:\n  ttl_secs: 900\n",
+        );
+        assert!(misspelt.is_err(), "a misspelt key was accepted");
+    }
+
+    /// AEGIS ADR-131 D7: without the block, the record's values.
+    #[test]
+    fn goals_default_to_3_1800_085_075_02() {
+        let spec: GoalsConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(spec, GoalsConfig::default());
+        assert_eq!(spec.max_continuations, 3);
+        assert_eq!(spec.lifetime_seconds, 1800);
+        assert_eq!(spec.met_min_score, 0.85);
+        assert_eq!(spec.met_min_confidence, 0.75);
+        assert_eq!(spec.cannot_be_met_max_feasibility, 0.2);
+    }
+
+    /// AEGIS ADR-131 D7 and U8: the block exactly as the deployment writes it
+    /// under `spec` of `podman/pods/core/aegis-config.yaml`
+    /// (`aegis-platform-deployment` 5ee35855, lines 623-628) parses to its
+    /// five values, and a misspelt key is refused rather than ignored.
+    #[test]
+    fn goals_block_as_the_deployment_writes_it_parses() {
+        let block = "\
+goals:
+  max_continuations: 3
+  lifetime_seconds: 1800
+  met_min_score: 0.85
+  met_min_confidence: 0.75
+  cannot_be_met_max_feasibility: 0.2
+";
+        #[derive(Deserialize)]
+        struct Spec {
+            goals: GoalsConfig,
+        }
+        let spec: Spec = serde_yaml::from_str(block).unwrap();
+        assert_eq!(
+            spec.goals,
+            GoalsConfig {
+                max_continuations: 3,
+                lifetime_seconds: 1800,
+                met_min_score: 0.85,
+                met_min_confidence: 0.75,
+                cannot_be_met_max_feasibility: 0.2,
+            }
+        );
+        spec.goals.validate().unwrap();
+        let misspelt = serde_yaml::from_str::<GoalsConfig>("max_rounds: 3\n");
+        assert!(misspelt.is_err(), "a misspelt key was accepted");
+    }
+
+    /// AEGIS ADR-150 V10: `spec.vault.client_secret_clients` parses to its
+    /// list of client ids; an absent block declares none; a misspelt key is
+    /// refused rather than ignored.
+    #[test]
+    fn vault_client_secret_clients_parse() {
+        #[derive(Deserialize)]
+        struct Spec {
+            #[serde(default)]
+            vault: VaultConfig,
+        }
+        let spec: Spec =
+            serde_yaml::from_str("vault:\n  client_secret_clients:\n    - zaru-web\n").unwrap();
+        assert_eq!(
+            spec.vault.client_secret_clients,
+            vec!["zaru-web".to_string()]
+        );
+        assert!(spec.vault.declares_client("zaru-web"));
+        assert!(!spec.vault.declares_client("aegis-temporal-worker"));
+        assert!(!spec.vault.declares_client(""));
+
+        let absent: Spec = serde_yaml::from_str("{}\n").unwrap();
+        assert!(absent.vault.client_secret_clients.is_empty());
+        assert!(!absent.vault.declares_client("zaru-web"));
+
+        let misspelt = serde_yaml::from_str::<VaultConfig>("client_secrets_clients: [zaru-web]\n");
+        assert!(misspelt.is_err(), "a misspelt key was accepted");
+    }
+
+    /// A threshold outside 0.0 to 1.0, or a lifetime of zero, is refused.
+    #[test]
+    fn goals_out_of_range_are_refused() {
+        let goals = GoalsConfig {
+            met_min_score: 1.5,
+            ..Default::default()
+        };
+        assert!(goals.validate().is_err());
+        let goals = GoalsConfig {
+            lifetime_seconds: 0,
+            ..Default::default()
+        };
+        assert!(goals.validate().is_err());
+    }
+
+    /// `seal_gateway.remote_servers` (AEGIS ADR-132 H4) names each remote
+    /// server as the gateway registers it; absent, it reads as none, and a
+    /// configuration without it (production's today) parses unchanged.
+    #[test]
+    fn seal_gateway_remote_servers_are_read_and_default_to_none() {
+        let with: SealGatewayConfig = serde_yaml::from_str(
+            "url: https://aegis-seal-gateway:50055\nremote_servers: [nuclear-notes, notes-2]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            with.remote_server_names().unwrap(),
+            vec!["nuclear-notes".to_string(), "notes-2".to_string()]
+        );
+        let without: SealGatewayConfig =
+            serde_yaml::from_str("url: https://aegis-seal-gateway:50055\n").unwrap();
+        assert!(without.remote_servers.is_empty());
+        assert!(without.remote_server_names().unwrap().is_empty());
+    }
+
+    /// AEGIS ADR-136 G14, G14a: an entry is a bare name (no grounding tool)
+    /// or `{name, grounding_tool?}`, in one list; the list dereferences to
+    /// the names alone, and a bare name is written back as a bare name.
+    #[test]
+    fn seal_gateway_remote_servers_read_bare_names_and_the_object_form() {
+        let parsed = serde_yaml::from_str::<SealGatewayConfig>(
+            "url: https://aegis-seal-gateway:50055\nremote_servers:\n  - name: nuclear-notes\n    grounding_tool: cortex.ground\n  - name: github\n    grounding_tool: get_me\n  - notes-2\n  - name: notes-3\n",
+        );
+        assert!(
+            parsed.is_ok(),
+            "the object form of seal_gateway.remote_servers is refused: {:?}",
+            parsed.as_ref().err()
+        );
+        let config = parsed.unwrap();
+        assert_eq!(
+            config.remote_server_entries().unwrap(),
+            vec![
+                RemoteServer::grounded_with("nuclear-notes", "cortex.ground"),
+                RemoteServer::grounded_with("github", "get_me"),
+                RemoteServer::named("notes-2"),
+                RemoteServer::named("notes-3"),
+            ]
+        );
+        assert_eq!(
+            config.remote_server_names().unwrap(),
+            vec!["nuclear-notes", "github", "notes-2", "notes-3"]
+        );
+        assert_eq!(
+            config.remote_servers.join(", "),
+            "nuclear-notes, github, notes-2, notes-3"
+        );
+        let written = serde_json::to_value(&config.remote_servers).unwrap();
+        println!("written back {written}");
+        assert_eq!(
+            written,
+            serde_json::json!([
+                {"name": "nuclear-notes", "grounding_tool": "cortex.ground"},
+                {"name": "github", "grounding_tool": "get_me"},
+                "notes-2",
+                "notes-3"
+            ])
+        );
+    }
+
+    /// AEGIS ADR-136 G14a: an entry's unknown key, a grounding tool its rule
+    /// refuses, and a name given twice across the two forms are refused with
+    /// the reason.
+    #[test]
+    fn a_remote_server_entry_the_rule_refuses_is_refused() {
+        let unknown = serde_yaml::from_str::<SealGatewayConfig>(
+            "url: https://aegis-seal-gateway:50055\nremote_servers:\n  - name: github\n    tool: get_me\n",
+        );
+        println!("unknown key: {:?}", unknown.as_ref().err());
+        assert!(
+            unknown.is_err(),
+            "an entry with the unknown key 'tool' was read: {:?}",
+            unknown.ok().map(|c| c.remote_servers.entries())
+        );
+        for (yaml, reason) in [
+            (
+                "  - name: github\n    grounding_tool: ''\n",
+                "names the grounding tool ''",
+            ),
+            (
+                "  - name: github\n    grounding_tool: get me\n",
+                "names the grounding tool 'get me'",
+            ),
+            (
+                "  - github\n  - name: github\n    grounding_tool: get_me\n",
+                "'github' is named twice",
+            ),
+        ] {
+            let config: SealGatewayConfig = serde_yaml::from_str(&format!(
+                "url: https://aegis-seal-gateway:50055\nremote_servers:\n{yaml}"
+            ))
+            .expect("the entries parse");
+            let error = match config.remote_server_entries() {
+                Ok(entries) => panic!("{yaml}: read as {entries:?}, not refused"),
+                Err(error) => error.to_string(),
+            };
+            println!("{reason}: {error}");
+            assert!(
+                error.contains("seal_gateway.remote_servers") && error.contains(reason),
+                "{yaml}: {error}"
+            );
+        }
+    }
+
+    /// A name the gateway could not register (its rule: lowercase letters,
+    /// digits and hyphens, once each) is refused with the reason, never
+    /// carried to the first call to be answered as a missing tool. A dot
+    /// matters most: a tool's server is the part before its first dot.
+    #[test]
+    fn a_remote_server_name_the_gateway_could_not_register_is_refused() {
+        for (names, reason) in [
+            (
+                vec!["nuclear.notes"],
+                "lowercase letters, digits and hyphens",
+            ),
+            (
+                vec!["Nuclear-Notes"],
+                "lowercase letters, digits and hyphens",
+            ),
+            (vec![""], "lowercase letters, digits and hyphens"),
+            (vec!["notes", "notes"], "named twice"),
+        ] {
+            let config = SealGatewayConfig {
+                url: SensitiveUrl::new("https://aegis-seal-gateway:50055"),
+                ca_cert_path: None,
+                remote_servers: names.iter().map(|n| n.to_string()).collect(),
+            };
+            let error = config
+                .remote_server_names()
+                .expect_err("the name is refused")
+                .to_string();
+            assert!(
+                error.contains("seal_gateway.remote_servers") && error.contains(reason),
+                "{names:?}: {error}"
+            );
+        }
+    }
+
+    /// ADR-152: a cluster block with no `membership` takes the record's
+    /// defaults; one that names the fields keeps them; a misspelt field is
+    /// refused rather than ignored.
+    #[test]
+    fn cluster_membership_defaults_and_overrides() {
+        let c: ClusterConfig = serde_yaml::from_str("enabled: true\nrole: hybrid\n").unwrap();
+        assert_eq!(c.membership, ClusterMembershipConfig::default());
+        assert_eq!(
+            (
+                c.membership.lease_renew_secs,
+                c.membership.lease_ttl_secs,
+                c.membership.probe_interval_ms,
+                c.membership.probe_failures_to_suspect
+            ),
+            (3, 15, 1000, 5)
+        );
+        let c: ClusterConfig = serde_yaml::from_str(
+            "enabled: true\nmembership:\n  vrack_address: \"env:AEGIS_NODE_IP\"\n  lease_ttl_secs: 20\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.membership.vrack_address.as_deref(),
+            Some("env:AEGIS_NODE_IP")
+        );
+        assert_eq!(c.membership.lease_ttl_secs, 20);
+        assert_eq!(c.membership.lease_renew_secs, 3);
+        assert!(serde_yaml::from_str::<ClusterConfig>(
+            "enabled: true\nmembership:\n  lease_tll_secs: 20\n"
+        )
+        .is_err());
+    }
+}

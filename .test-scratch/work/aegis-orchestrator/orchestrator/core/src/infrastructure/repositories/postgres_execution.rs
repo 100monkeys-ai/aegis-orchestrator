@@ -1,0 +1,1125 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! PostgreSQL Execution Repository
+//!
+//! Provides PostgreSQL-backed persistence for agent execution state and history.
+//!
+//! # Architecture
+//!
+//! - **Layer:** Infrastructure
+//! - **Purpose:** Persist execution state, iterations, and results
+//! - **Integration:** Domain ExecutionRepository → PostgreSQL executions table
+//!
+//! # Schema
+//!
+//! The `executions` table stores:
+//! - Execution metadata (ID, agent ID, status, timestamps)
+//! - Input parameters (JSONB)
+//! - Iteration history (JSONB array with LLM interactions)
+//! - Final output and error messages
+//! - Execution hierarchy (parent/child relationships)
+//!
+//! # Features
+//!
+//! - **Full History Tracking**: All iterations with token usage
+//! - **Status Management**: Lifecycle state (pending → running → completed/failed)
+//! - **Hierarchical Queries**: Support for agent-as-judge recursive execution trees
+//! - **JSONB Indexing**: Efficient queries on structured execution data
+//!
+//! # Usage
+//!
+//! ```ignore
+//! use sqlx::PgPool;
+//! use repositories::PostgresExecutionRepository;
+//!
+//! let pool = PgPool::connect(&database_url).await?;
+//! let repo = PostgresExecutionRepository::new(pool);
+//!
+//! // Save execution state
+//! repo.save(&execution).await?;
+//!
+//! // Query by ID
+//! let execution = repo.find_by_id(execution_id).await?;
+//! ```
+
+use crate::domain::agent::AgentId;
+use crate::domain::cluster_membership::{ExecutionOwnership, NodeProcess};
+use crate::domain::execution::{
+    Execution, ExecutionHierarchy, ExecutionId, ExecutionInput, ExecutionStatus, Iteration,
+};
+use crate::domain::repository::{ExecutionRepository, RepositoryError};
+use crate::domain::tenant::TenantId;
+use anyhow::Result;
+use async_trait::async_trait;
+use sqlx::postgres::PgPool;
+use sqlx::Row;
+
+pub struct PostgresExecutionRepository {
+    pool: PgPool,
+    ownership: Option<std::sync::Arc<ExecutionOwnership>>,
+}
+
+impl PostgresExecutionRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            pool,
+            ownership: None,
+        }
+    }
+
+    /// Claim and fence executions for this process once `ownership` names
+    /// it (ADR-152 D5.1, D5.2); until then, and outside a cluster, writes
+    /// are unconditional.
+    pub fn with_ownership(mut self, ownership: std::sync::Arc<ExecutionOwnership>) -> Self {
+        self.ownership = Some(ownership);
+        self
+    }
+
+    fn owner(&self) -> Option<NodeProcess> {
+        self.ownership.as_ref().and_then(|o| o.process().copied())
+    }
+}
+
+/// The columns and values every save writes; the owner columns follow as
+/// $19 and $20 when this process claims its executions.
+const SAVE_INSERT: &str = r#"
+            INSERT INTO executions (
+                id, tenant_id, agent_id, input, status, iterations,
+                current_iteration, max_iterations, final_output, error_message,
+                container_uid, container_gid,
+                started_at, completed_at, parent_execution_id,
+                security_context_name, initiating_user_sub, timeout_seconds"#;
+
+const SAVE_UPDATE: &str = r#"
+            ON CONFLICT (id) DO UPDATE SET
+                tenant_id = EXCLUDED.tenant_id,
+                status = EXCLUDED.status,
+                iterations = EXCLUDED.iterations,
+                current_iteration = EXCLUDED.current_iteration,
+                final_output = EXCLUDED.final_output,
+                error_message = EXCLUDED.error_message,
+                container_uid = EXCLUDED.container_uid,
+                container_gid = EXCLUDED.container_gid,
+                completed_at = EXCLUDED.completed_at,
+                parent_execution_id = EXCLUDED.parent_execution_id,
+                security_context_name = EXCLUDED.security_context_name,
+                initiating_user_sub = EXCLUDED.initiating_user_sub,
+                timeout_seconds = EXCLUDED.timeout_seconds"#;
+
+/// A save by a process outside a cluster: unconditional, no owner.
+pub fn unowned_save_sql() -> String {
+    format!(
+        "{SAVE_INSERT}\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18){SAVE_UPDATE}"
+    )
+}
+
+/// A save by a cluster node (ADR-152 D5.1, D5.2): the INSERT claims the
+/// execution for the process ($19, $20); the update applies only while that
+/// process still owns it at epoch 0. Claims happen only here, when a process
+/// creates an execution, so an owner's epoch is always 0; adoption
+/// increments it and names the adopter, after which this statement affects
+/// zero rows.
+pub fn owned_save_sql() -> String {
+    format!(
+        "{SAVE_INSERT},\n                owner_node_id, owner_incarnation\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20){SAVE_UPDATE}\n            WHERE executions.owner_node_id = $19\n              AND executions.owner_incarnation = $20\n              AND executions.owner_epoch = 0"
+    )
+}
+
+/// A cancel recorded on an unfinished execution of the tenant (ADR-152
+/// D5.4); the first request's time is kept. Answers the owner.
+pub const REQUEST_CANCEL_SQL: &str = r#"
+            UPDATE executions
+            SET cancel_requested_at = COALESCE(cancel_requested_at, now())
+            WHERE tenant_id = $1 AND id = $2 AND status IN ('pending', 'running')
+            RETURNING owner_node_id
+            "#;
+
+/// The restart pass on a cluster node (ADR-152 D5.6): this node's unfinished
+/// executions an earlier incarnation of it left, taken by the current
+/// incarnation so that its writes ending them apply.
+pub const TAKE_OWN_UNFINISHED_SQL: &str = r#"
+            UPDATE executions
+            SET owner_incarnation = $2
+            WHERE owner_node_id = $1
+              AND owner_incarnation < $2
+              AND owner_epoch = 0
+              AND status IN ('running', 'pending')
+            RETURNING id
+            "#;
+
+#[async_trait]
+impl ExecutionRepository for PostgresExecutionRepository {
+    async fn save_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        execution: &Execution,
+    ) -> Result<(), RepositoryError> {
+        let iterations_json = serde_json::to_value(execution.iterations())
+            .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
+
+        let input_json = serde_json::to_value(&execution.input)
+            .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
+
+        // Extract final output and error from the execution state or last iteration
+        let final_output = execution.iterations().last().and_then(|i| i.output.clone());
+
+        let error_message = execution.error.clone();
+
+        let status_str = match execution.status {
+            ExecutionStatus::Pending => "pending",
+            ExecutionStatus::Running => "running",
+            ExecutionStatus::Completed => "completed",
+            ExecutionStatus::Failed => "failed",
+            ExecutionStatus::Cancelled => "cancelled",
+        };
+
+        // Note: the `executions` table currently has columns such as input, status, iterations,
+        // current_iteration, max_iterations, final_output, error_message, started_at, and completed_at,
+        // but does not have fields for `workflow_execution_id` or `hierarchy`.
+        // If those fields become persisted later, extend the schema and `Execution` mapping here.
+
+        let parent_execution_id = execution.hierarchy.parent_execution_id.map(|id| id.0);
+
+        let owner = self.owner();
+        let sql = if owner.is_some() {
+            owned_save_sql()
+        } else {
+            unowned_save_sql()
+        };
+        let mut query = sqlx::query(&sql)
+            .bind(execution.id.0)
+            .bind(tenant_id.as_str())
+            .bind(execution.agent_id.0)
+            .bind(input_json)
+            .bind(status_str)
+            .bind(iterations_json)
+            .bind(execution.iterations().len() as i32)
+            .bind(execution.max_iterations as i32)
+            .bind(final_output)
+            .bind(error_message)
+            .bind(execution.container_uid as i32)
+            .bind(execution.container_gid as i32)
+            .bind(execution.started_at)
+            .bind(execution.ended_at)
+            .bind(parent_execution_id)
+            .bind(&execution.security_context_name)
+            .bind(&execution.initiating_user_sub)
+            .bind(execution.timeout_seconds.map(|s| s as i64));
+        if let Some(owner) = owner {
+            query = query.bind(owner.node_id.0).bind(owner.incarnation.0);
+        }
+        let result = query
+            .execute(&self.pool)
+            .await
+            .map_err(|e| RepositoryError::Database(format!("Failed to save execution: {e}")))?;
+
+        if owner.is_some() && result.rows_affected() == 0 {
+            if let Some(ownership) = &self.ownership {
+                ownership.fenced(execution.id);
+            }
+            return Err(RepositoryError::Fenced(execution.id.to_string()));
+        }
+
+        Ok(())
+    }
+
+    async fn find_by_id_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+    ) -> Result<Option<Execution>, RepositoryError> {
+        tracing::debug!(
+            target: "execution_lookup",
+            tenant_id = %tenant_id,
+            execution_id = %id,
+            "fetching execution"
+        );
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, agent_id, input, status, iterations, max_iterations,
+                container_uid, container_gid,
+                started_at, completed_at, error_message,
+                parent_execution_id, security_context_name, initiating_user_sub, timeout_seconds
+            FROM executions
+            WHERE tenant_id = $1 AND id = $2
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            tracing::error!(
+                target: "execution_lookup",
+                tenant_id = %tenant_id,
+                execution_id = %id,
+                error = %e,
+                "execution lookup error"
+            );
+            RepositoryError::Database(e.to_string())
+        })?;
+
+        if row.is_none() {
+            tracing::warn!(
+                target: "execution_lookup",
+                tenant_id = %tenant_id,
+                execution_id = %id,
+                "execution not found in tenant scope"
+            );
+        }
+
+        if let Some(row) = row {
+            let id: uuid::Uuid = row.get("id");
+            let agent_id: uuid::Uuid = row.get("agent_id");
+            let status_str: String = row.get("status");
+            let input_val: serde_json::Value = row.get("input");
+            let iterations_val: serde_json::Value = row.get("iterations");
+            let max_iterations: i32 = row.get("max_iterations");
+            let container_uid: i32 = row.get("container_uid");
+            let container_gid: i32 = row.get("container_gid");
+            let started_at: chrono::DateTime<chrono::Utc> = row.get("started_at");
+            let completed_at: Option<chrono::DateTime<chrono::Utc>> = row.get("completed_at");
+            let error_message: Option<String> = row.get("error_message");
+            let parent_execution_id: Option<uuid::Uuid> = row.get("parent_execution_id");
+            let security_context_name: String = row.get("security_context_name");
+            let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let timeout_seconds: Option<i64> = row.get("timeout_seconds");
+
+            let status = match status_str.as_str() {
+                "pending" => Ok(ExecutionStatus::Pending),
+                "running" => Ok(ExecutionStatus::Running),
+                "completed" => Ok(ExecutionStatus::Completed),
+                "failed" => Ok(ExecutionStatus::Failed),
+                "cancelled" => Ok(ExecutionStatus::Cancelled),
+                other => Err(RepositoryError::Serialization(format!(
+                    "Unknown execution status value from database: '{other}'"
+                ))),
+            }?;
+
+            let input: ExecutionInput = serde_json::from_value(input_val).map_err(|e| {
+                RepositoryError::Serialization(format!("Failed to deserialize input: {e}"))
+            })?;
+
+            // There is a weird issue where iterations might be stored as property of Execution,
+            // but Execution struct has explicit `iterations: Vec<Iteration>`.
+            // The `iterations` column is JSONB array.
+            let iterations: Vec<Iteration> =
+                serde_json::from_value(iterations_val).map_err(|e| {
+                    RepositoryError::Serialization(format!("Failed to deserialize iterations: {e}"))
+                })?;
+
+            let max_iterations_u8 = u8::try_from(max_iterations).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid max_iterations value {max_iterations}: expected 0-255"
+                ))
+            })?;
+
+            let hierarchy = match parent_execution_id {
+                None => ExecutionHierarchy::root(ExecutionId(id)),
+                Some(parent_id) => {
+                    // NOTE: Only `parent_execution_id` is persisted, so we cannot
+                    // reliably reconstruct full multi-level ancestry here without
+                    // additional queries. We therefore preserve the direct parent link
+                    // and use a minimal non-zero depth to indicate that this execution
+                    // is at least one level below some root. The true depth and full
+                    // path may be greater and cannot be reconstructed without further
+                    // queries.
+                    ExecutionHierarchy {
+                        parent_execution_id: Some(ExecutionId(parent_id)),
+                        depth: 1,
+                        path: vec![ExecutionId(id)],
+                        swarm_id: None,
+                    }
+                }
+            };
+
+            let container_uid_u32 = u32::try_from(container_uid).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid container_uid value (expected non-negative i32): {container_uid}"
+                ))
+            })?;
+
+            let container_gid_u32 = u32::try_from(container_gid).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid container_gid value (expected non-negative i32): {container_gid}"
+                ))
+            })?;
+
+            Ok(Some(Execution {
+                id: ExecutionId(id),
+                agent_id: AgentId(agent_id),
+                tenant_id: tenant_id.clone(),
+                status,
+                iterations,
+                max_iterations: max_iterations_u8,
+                container_uid: container_uid_u32,
+                container_gid: container_gid_u32,
+                input,
+                started_at,
+                ended_at: completed_at,
+                error: error_message,
+                hierarchy,
+                security_context_name,
+                initiating_user_sub,
+                timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn find_by_agent_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        agent_id: AgentId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, agent_id, input, status, iterations, max_iterations,
+                container_uid, container_gid,
+                started_at, completed_at, error_message, parent_execution_id,
+                security_context_name, initiating_user_sub, timeout_seconds
+            FROM executions
+            WHERE tenant_id = $1 AND agent_id = $2
+            ORDER BY started_at DESC
+            LIMIT $3 OFFSET $4
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(agent_id.0)
+        .bind(limit as i64)
+        .bind(offset as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        let mut executions = Vec::new();
+        for row in rows {
+            // Mapping logic matches `find_by_id`; this loop stays local to the async query path.
+            let id: uuid::Uuid = row.get("id");
+            let agent_id: uuid::Uuid = row.get("agent_id");
+            let status_str: String = row.get("status");
+            let input_val: serde_json::Value = row.get("input");
+            let iterations_val: serde_json::Value = row.get("iterations");
+            let max_iterations: i32 = row.get("max_iterations");
+            let container_uid: i32 = row.get("container_uid");
+            let container_gid: i32 = row.get("container_gid");
+            let started_at: chrono::DateTime<chrono::Utc> = row.get("started_at");
+            let completed_at: Option<chrono::DateTime<chrono::Utc>> = row.get("completed_at");
+            let error_message: Option<String> = row.get("error_message");
+            let parent_execution_id: Option<uuid::Uuid> = row.get("parent_execution_id");
+            let security_context_name: String = row.get("security_context_name");
+            let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let timeout_seconds: Option<i64> = row.get("timeout_seconds");
+
+            let status = match status_str.as_str() {
+                "pending" => Ok(ExecutionStatus::Pending),
+                "running" => Ok(ExecutionStatus::Running),
+                "completed" => Ok(ExecutionStatus::Completed),
+                "failed" => Ok(ExecutionStatus::Failed),
+                "cancelled" => Ok(ExecutionStatus::Cancelled),
+                other => Err(RepositoryError::Serialization(format!(
+                    "Unknown execution status value from database: '{other}'"
+                ))),
+            }?;
+
+            let input: ExecutionInput = serde_json::from_value(input_val).map_err(|e| {
+                RepositoryError::Serialization(format!(
+                    "Failed to deserialize execution input: {e}"
+                ))
+            })?;
+            let iterations: Vec<Iteration> =
+                serde_json::from_value(iterations_val).map_err(|e| {
+                    RepositoryError::Serialization(format!("Failed to deserialize iterations: {e}"))
+                })?;
+
+            let max_iterations_u8 = u8::try_from(max_iterations).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid max_iterations value {max_iterations}: expected 0-255"
+                ))
+            })?;
+
+            let hierarchy = match parent_execution_id {
+                Some(parent_id) => ExecutionHierarchy {
+                    parent_execution_id: Some(ExecutionId(parent_id)),
+                    depth: 1,
+                    path: vec![ExecutionId(id)],
+                    swarm_id: None,
+                },
+                None => ExecutionHierarchy::root(ExecutionId(id)),
+            };
+
+            let container_uid_u32 = u32::try_from(container_uid).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid container_uid value (expected non-negative i32): {container_uid}"
+                ))
+            })?;
+
+            let container_gid_u32 = u32::try_from(container_gid).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid container_gid value (expected non-negative i32): {container_gid}"
+                ))
+            })?;
+
+            executions.push(Execution {
+                id: ExecutionId(id),
+                agent_id: AgentId(agent_id),
+                tenant_id: tenant_id.clone(),
+                status,
+                iterations,
+                max_iterations: max_iterations_u8,
+                container_uid: container_uid_u32,
+                container_gid: container_gid_u32,
+                input,
+                started_at,
+                ended_at: completed_at,
+                error: error_message,
+                hierarchy,
+                security_context_name,
+                initiating_user_sub,
+                timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
+            });
+        }
+
+        Ok(executions)
+    }
+
+    async fn find_by_workflow_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        workflow_id: crate::domain::workflow::WorkflowId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                e.id, e.agent_id, e.input, e.status, e.iterations, e.max_iterations,
+                e.container_uid, e.container_gid,
+                e.started_at, e.completed_at, e.error_message, e.parent_execution_id,
+                e.security_context_name, e.initiating_user_sub, e.timeout_seconds
+            FROM executions e
+            INNER JOIN workflow_executions we ON e.workflow_execution_id = we.id
+            WHERE e.tenant_id = $1 AND we.workflow_id = $2
+            ORDER BY e.started_at DESC
+            LIMIT $3 OFFSET $4
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(workflow_id.0)
+        .bind(limit as i64)
+        .bind(offset as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        let mut executions = Vec::new();
+        for row in rows {
+            let id: uuid::Uuid = row.get("id");
+            let agent_id: uuid::Uuid = row.get("agent_id");
+            let status_str: String = row.get("status");
+            let input_val: serde_json::Value = row.get("input");
+            let iterations_val: serde_json::Value = row.get("iterations");
+            let max_iterations: i32 = row.get("max_iterations");
+            let container_uid: i32 = row.get("container_uid");
+            let container_gid: i32 = row.get("container_gid");
+            let started_at: chrono::DateTime<chrono::Utc> = row.get("started_at");
+            let completed_at: Option<chrono::DateTime<chrono::Utc>> = row.get("completed_at");
+            let error_message: Option<String> = row.get("error_message");
+            let parent_execution_id: Option<uuid::Uuid> = row.get("parent_execution_id");
+            let security_context_name: String = row.get("security_context_name");
+            let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let timeout_seconds: Option<i64> = row.get("timeout_seconds");
+
+            let status = match status_str.as_str() {
+                "pending" => Ok(ExecutionStatus::Pending),
+                "running" => Ok(ExecutionStatus::Running),
+                "completed" => Ok(ExecutionStatus::Completed),
+                "failed" => Ok(ExecutionStatus::Failed),
+                "cancelled" => Ok(ExecutionStatus::Cancelled),
+                other => Err(RepositoryError::Serialization(format!(
+                    "Unknown execution status value from database: '{other}'"
+                ))),
+            }?;
+
+            let input: ExecutionInput = serde_json::from_value(input_val).map_err(|e| {
+                RepositoryError::Serialization(format!(
+                    "Failed to deserialize execution input: {e}"
+                ))
+            })?;
+            let iterations: Vec<Iteration> =
+                serde_json::from_value(iterations_val).map_err(|e| {
+                    RepositoryError::Serialization(format!("Failed to deserialize iterations: {e}"))
+                })?;
+
+            let max_iterations_u8 = u8::try_from(max_iterations).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid max_iterations value {max_iterations}: expected 0-255"
+                ))
+            })?;
+
+            let hierarchy = match parent_execution_id {
+                Some(parent_id) => ExecutionHierarchy {
+                    parent_execution_id: Some(ExecutionId(parent_id)),
+                    depth: 1,
+                    path: vec![ExecutionId(id)],
+                    swarm_id: None,
+                },
+                None => ExecutionHierarchy::root(ExecutionId(id)),
+            };
+
+            let container_uid_u32 = u32::try_from(container_uid).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid container_uid value (expected non-negative i32): {container_uid}"
+                ))
+            })?;
+
+            let container_gid_u32 = u32::try_from(container_gid).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid container_gid value (expected non-negative i32): {container_gid}"
+                ))
+            })?;
+
+            executions.push(Execution {
+                id: ExecutionId(id),
+                agent_id: AgentId(agent_id),
+                tenant_id: tenant_id.clone(),
+                status,
+                iterations,
+                max_iterations: max_iterations_u8,
+                container_uid: container_uid_u32,
+                container_gid: container_gid_u32,
+                input,
+                started_at,
+                ended_at: completed_at,
+                error: error_message,
+                hierarchy,
+                security_context_name,
+                initiating_user_sub,
+                timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
+            });
+        }
+
+        Ok(executions)
+    }
+
+    async fn find_by_workflow_execution_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        workflow_execution_id: uuid::Uuid,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        // The step's workflow execution is in its stored input (the gRPC
+        // ExecuteAgent request's `workflow_execution_id`); the column of the
+        // same name is never written (AEGIS ADR-005 I9, P4 and P5).
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT id FROM executions
+            WHERE tenant_id = $1 AND input->>'workflow_execution_id' = $2
+            ORDER BY started_at ASC, id ASC
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(workflow_execution_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        let mut executions = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(execution) = self
+                .find_by_id_for_tenant(tenant_id, ExecutionId(id))
+                .await?
+            {
+                executions.push(execution);
+            }
+        }
+        Ok(executions)
+    }
+
+    async fn read_steps_of_workflow_execution_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        workflow_execution_id: uuid::Uuid,
+    ) -> Result<Vec<Result<Execution, (ExecutionId, RepositoryError)>>, RepositoryError> {
+        // The same steps as `find_by_workflow_execution_for_tenant`, each row
+        // read on its own: one that cannot be read is its id with the error,
+        // never left out (AEGIS ADR-131 U32a).
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT id FROM executions
+            WHERE tenant_id = $1 AND input->>'workflow_execution_id' = $2
+            ORDER BY started_at ASC, id ASC
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(workflow_execution_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        let mut steps = Vec::with_capacity(ids.len());
+        for id in ids {
+            let id = ExecutionId(id);
+            steps.push(match self.find_by_id_for_tenant(tenant_id, id).await {
+                Ok(Some(execution)) => Ok(execution),
+                Ok(None) => Err((id, RepositoryError::NotFound(format!("execution {id}")))),
+                Err(error) => Err((id, error)),
+            });
+        }
+        Ok(steps)
+    }
+
+    async fn find_recent_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, agent_id, input, status, iterations, max_iterations,
+                container_uid, container_gid,
+                started_at, completed_at, error_message, parent_execution_id,
+                security_context_name, initiating_user_sub, timeout_seconds
+            FROM executions
+            WHERE tenant_id = $1
+            ORDER BY started_at DESC
+            LIMIT $2 OFFSET $3
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(limit as i64)
+        .bind(offset as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        let mut executions = Vec::new();
+        for row in rows {
+            let id: uuid::Uuid = row.get("id");
+            let agent_id: uuid::Uuid = row.get("agent_id");
+            let status_str: String = row.get("status");
+            let input_val: serde_json::Value = row.get("input");
+            let iterations_val: serde_json::Value = row.get("iterations");
+            let max_iterations: i32 = row.get("max_iterations");
+            let container_uid: i32 = row.get("container_uid");
+            let container_gid: i32 = row.get("container_gid");
+            let started_at: chrono::DateTime<chrono::Utc> = row.get("started_at");
+            let completed_at: Option<chrono::DateTime<chrono::Utc>> = row.get("completed_at");
+            let error_message: Option<String> = row.get("error_message");
+            let parent_execution_id: Option<uuid::Uuid> = row.get("parent_execution_id");
+            let security_context_name: String = row.get("security_context_name");
+            let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let timeout_seconds: Option<i64> = row.get("timeout_seconds");
+
+            let status = match status_str.as_str() {
+                "pending" => Ok(ExecutionStatus::Pending),
+                "running" => Ok(ExecutionStatus::Running),
+                "completed" => Ok(ExecutionStatus::Completed),
+                "failed" => Ok(ExecutionStatus::Failed),
+                "cancelled" => Ok(ExecutionStatus::Cancelled),
+                other => Err(RepositoryError::Serialization(format!(
+                    "Unknown execution status value from database: '{other}'"
+                ))),
+            }?;
+
+            let input: ExecutionInput = serde_json::from_value(input_val).map_err(|e| {
+                RepositoryError::Serialization(format!(
+                    "Failed to deserialize execution input: {e}"
+                ))
+            })?;
+            let iterations: Vec<Iteration> =
+                serde_json::from_value(iterations_val).map_err(|e| {
+                    RepositoryError::Serialization(format!("Failed to deserialize iterations: {e}"))
+                })?;
+
+            let max_iterations_u8 = u8::try_from(max_iterations).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid max_iterations value {max_iterations}: expected 0-255"
+                ))
+            })?;
+
+            let hierarchy = match parent_execution_id {
+                Some(parent_id) => ExecutionHierarchy {
+                    parent_execution_id: Some(ExecutionId(parent_id)),
+                    depth: 1,
+                    path: vec![ExecutionId(id)],
+                    swarm_id: None,
+                },
+                None => ExecutionHierarchy::root(ExecutionId(id)),
+            };
+
+            let container_uid_u32 = u32::try_from(container_uid).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid container_uid value (expected non-negative i32): {container_uid}"
+                ))
+            })?;
+
+            let container_gid_u32 = u32::try_from(container_gid).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid container_gid value (expected non-negative i32): {container_gid}"
+                ))
+            })?;
+
+            executions.push(Execution {
+                id: ExecutionId(id),
+                agent_id: AgentId(agent_id),
+                tenant_id: tenant_id.clone(),
+                status,
+                iterations,
+                max_iterations: max_iterations_u8,
+                container_uid: container_uid_u32,
+                container_gid: container_gid_u32,
+                input,
+                started_at,
+                ended_at: completed_at,
+                error: error_message,
+                hierarchy,
+                security_context_name,
+                initiating_user_sub,
+                timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
+            });
+        }
+        Ok(executions)
+    }
+
+    async fn list_recent_all_paginated(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, tenant_id, agent_id, input, status, iterations, max_iterations,
+                container_uid, container_gid,
+                started_at, completed_at, error_message, parent_execution_id,
+                security_context_name, initiating_user_sub, timeout_seconds
+            FROM executions
+            ORDER BY started_at DESC
+            LIMIT $1 OFFSET $2
+            "#,
+        )
+        .bind(limit as i64)
+        .bind(offset as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        let mut executions = Vec::new();
+        for row in rows {
+            let id: uuid::Uuid = row.get("id");
+            let tenant_id_str: String = row.get("tenant_id");
+            let agent_id: uuid::Uuid = row.get("agent_id");
+            let status_str: String = row.get("status");
+            let input_val: serde_json::Value = row.get("input");
+            let iterations_val: serde_json::Value = row.get("iterations");
+            let max_iterations: i32 = row.get("max_iterations");
+            let container_uid: i32 = row.get("container_uid");
+            let container_gid: i32 = row.get("container_gid");
+            let started_at: chrono::DateTime<chrono::Utc> = row.get("started_at");
+            let completed_at: Option<chrono::DateTime<chrono::Utc>> = row.get("completed_at");
+            let error_message: Option<String> = row.get("error_message");
+            let parent_execution_id: Option<uuid::Uuid> = row.get("parent_execution_id");
+            let security_context_name: String = row.get("security_context_name");
+            let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let timeout_seconds: Option<i64> = row.get("timeout_seconds");
+
+            let tenant_id = TenantId::from_string(&tenant_id_str).map_err(|e| {
+                RepositoryError::Serialization(format!("Invalid tenant_id in database: {e}"))
+            })?;
+
+            let status = match status_str.as_str() {
+                "pending" => Ok(ExecutionStatus::Pending),
+                "running" => Ok(ExecutionStatus::Running),
+                "completed" => Ok(ExecutionStatus::Completed),
+                "failed" => Ok(ExecutionStatus::Failed),
+                "cancelled" => Ok(ExecutionStatus::Cancelled),
+                other => Err(RepositoryError::Serialization(format!(
+                    "Unknown execution status value from database: '{other}'"
+                ))),
+            }?;
+
+            let input: ExecutionInput = serde_json::from_value(input_val).map_err(|e| {
+                RepositoryError::Serialization(format!(
+                    "Failed to deserialize execution input: {e}"
+                ))
+            })?;
+            let iterations: Vec<Iteration> =
+                serde_json::from_value(iterations_val).map_err(|e| {
+                    RepositoryError::Serialization(format!("Failed to deserialize iterations: {e}"))
+                })?;
+
+            let max_iterations_u8 = u8::try_from(max_iterations).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid max_iterations value {max_iterations}: expected 0-255"
+                ))
+            })?;
+
+            let hierarchy = match parent_execution_id {
+                Some(parent_id) => ExecutionHierarchy {
+                    parent_execution_id: Some(ExecutionId(parent_id)),
+                    depth: 1,
+                    path: vec![ExecutionId(id)],
+                    swarm_id: None,
+                },
+                None => ExecutionHierarchy::root(ExecutionId(id)),
+            };
+
+            let container_uid_u32 = u32::try_from(container_uid).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid container_uid value (expected non-negative i32): {container_uid}"
+                ))
+            })?;
+
+            let container_gid_u32 = u32::try_from(container_gid).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid container_gid value (expected non-negative i32): {container_gid}"
+                ))
+            })?;
+
+            executions.push(Execution {
+                id: ExecutionId(id),
+                agent_id: AgentId(agent_id),
+                tenant_id,
+                status,
+                iterations,
+                max_iterations: max_iterations_u8,
+                container_uid: container_uid_u32,
+                container_gid: container_gid_u32,
+                input,
+                started_at,
+                ended_at: completed_at,
+                error: error_message,
+                hierarchy,
+                security_context_name,
+                initiating_user_sub,
+                timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
+            });
+        }
+        Ok(executions)
+    }
+
+    async fn delete_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query("DELETE FROM executions WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant_id.as_str())
+            .bind(id.0)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn count_by_agent_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        agent_id: AgentId,
+    ) -> Result<i64, RepositoryError> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM executions WHERE tenant_id = $1 AND agent_id = $2",
+        )
+        .bind(tenant_id.as_str())
+        .bind(agent_id.0)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        Ok(count)
+    }
+
+    /// Look up an execution by ID without a tenant filter.
+    ///
+    /// Internal service-to-service use only. The caller holds a trusted orchestrator-
+    /// provisioned ExecutionId and must use execution.tenant_id for all downstream
+    /// tenant-scoped operations.
+    async fn find_by_id_unscoped(
+        &self,
+        id: ExecutionId,
+    ) -> Result<Option<Execution>, RepositoryError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, tenant_id, agent_id, input, status, iterations, max_iterations,
+                container_uid, container_gid,
+                started_at, completed_at, error_message,
+                parent_execution_id, security_context_name, initiating_user_sub, timeout_seconds
+            FROM executions
+            WHERE id = $1
+            "#,
+        )
+        .bind(id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        if let Some(row) = row {
+            let id: uuid::Uuid = row.get("id");
+            let tenant_id_str: String = row.get("tenant_id");
+            let agent_id: uuid::Uuid = row.get("agent_id");
+            let status_str: String = row.get("status");
+            let input_val: serde_json::Value = row.get("input");
+            let iterations_val: serde_json::Value = row.get("iterations");
+            let max_iterations: i32 = row.get("max_iterations");
+            let container_uid: i32 = row.get("container_uid");
+            let container_gid: i32 = row.get("container_gid");
+            let started_at: chrono::DateTime<chrono::Utc> = row.get("started_at");
+            let completed_at: Option<chrono::DateTime<chrono::Utc>> = row.get("completed_at");
+            let error_message: Option<String> = row.get("error_message");
+            let parent_execution_id: Option<uuid::Uuid> = row.get("parent_execution_id");
+            let security_context_name: String = row.get("security_context_name");
+            let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let timeout_seconds: Option<i64> = row.get("timeout_seconds");
+
+            let tenant_id = TenantId::from_string(&tenant_id_str).map_err(|e| {
+                RepositoryError::Serialization(format!("Invalid tenant_id in database: {e}"))
+            })?;
+
+            let status = match status_str.as_str() {
+                "pending" => Ok(ExecutionStatus::Pending),
+                "running" => Ok(ExecutionStatus::Running),
+                "completed" => Ok(ExecutionStatus::Completed),
+                "failed" => Ok(ExecutionStatus::Failed),
+                "cancelled" => Ok(ExecutionStatus::Cancelled),
+                other => Err(RepositoryError::Serialization(format!(
+                    "Unknown execution status value from database: '{other}'"
+                ))),
+            }?;
+
+            let input: ExecutionInput = serde_json::from_value(input_val).map_err(|e| {
+                RepositoryError::Serialization(format!("Failed to deserialize input: {e}"))
+            })?;
+
+            let iterations: Vec<Iteration> =
+                serde_json::from_value(iterations_val).map_err(|e| {
+                    RepositoryError::Serialization(format!("Failed to deserialize iterations: {e}"))
+                })?;
+
+            let max_iterations_u8 = u8::try_from(max_iterations).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid max_iterations value {max_iterations}: expected 0-255"
+                ))
+            })?;
+
+            let hierarchy = match parent_execution_id {
+                None => ExecutionHierarchy::root(ExecutionId(id)),
+                Some(parent_id) => ExecutionHierarchy {
+                    parent_execution_id: Some(ExecutionId(parent_id)),
+                    depth: 1,
+                    path: vec![ExecutionId(id)],
+                    swarm_id: None,
+                },
+            };
+
+            let container_uid_u32 = u32::try_from(container_uid).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid container_uid value (expected non-negative i32): {container_uid}"
+                ))
+            })?;
+
+            let container_gid_u32 = u32::try_from(container_gid).map_err(|_| {
+                RepositoryError::Serialization(format!(
+                    "Invalid container_gid value (expected non-negative i32): {container_gid}"
+                ))
+            })?;
+
+            Ok(Some(Execution {
+                id: ExecutionId(id),
+                agent_id: AgentId(agent_id),
+                tenant_id,
+                status,
+                iterations,
+                max_iterations: max_iterations_u8,
+                container_uid: container_uid_u32,
+                container_gid: container_gid_u32,
+                input,
+                started_at,
+                ended_at: completed_at,
+                error: error_message,
+                hierarchy,
+                security_context_name,
+                initiating_user_sub,
+                timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn count_running(&self, tenant_id: &TenantId) -> Result<u64, RepositoryError> {
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*) FROM executions
+            WHERE tenant_id = $1 AND status IN ('running', 'pending')
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        Ok(count.max(0) as u64)
+    }
+
+    async fn request_cancel(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+    ) -> Result<Option<Option<crate::domain::cluster::NodeId>>, RepositoryError> {
+        let owner: Option<Option<uuid::Uuid>> = sqlx::query_scalar(REQUEST_CANCEL_SQL)
+            .bind(tenant_id.as_str())
+            .bind(id.0)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        Ok(owner.map(|o| o.map(crate::domain::cluster::NodeId)))
+    }
+
+    async fn cancel_requested(&self, id: ExecutionId) -> Result<bool, RepositoryError> {
+        let requested: Option<bool> = sqlx::query_scalar(
+            "SELECT cancel_requested_at IS NOT NULL FROM executions WHERE id = $1",
+        )
+        .bind(id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        Ok(requested.unwrap_or(false))
+    }
+
+    async fn take_unfinished_left_by_earlier_process(
+        &self,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        let ids: Vec<uuid::Uuid> = match self.owner() {
+            Some(owner) => sqlx::query_scalar(TAKE_OWN_UNFINISHED_SQL)
+                .bind(owner.node_id.0)
+                .bind(owner.incarnation.0)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| RepositoryError::Database(e.to_string()))?,
+            None => sqlx::query_scalar(
+                r#"
+                SELECT id FROM executions
+                WHERE status IN ('running', 'pending')
+                ORDER BY started_at DESC
+                "#,
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| RepositoryError::Database(e.to_string()))?,
+        };
+
+        let mut executions = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(execution) = self.find_by_id_unscoped(ExecutionId(id)).await? {
+                executions.push(execution);
+            }
+        }
+        Ok(executions)
+    }
+}

@@ -1,0 +1,2242 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! Temporal Event Listener
+//!
+//! Infrastructure component that receives workflow events from the Temporal TypeScript worker
+//! and publishes them to the domain event bus.
+//!
+//! # DDD Pattern: Anti-Corruption Layer + Infrastructure Service
+//!
+//! - **Layer:** Infrastructure
+//! - **Responsibility:** Translate external Temporal events to domain events
+//! - **Collaborators:**
+//!   - EventBus: Publishes domain events to subscribers
+//!   - Domain: WorkflowEvent types
+//!
+//! # Event Flow
+//!
+//! ```text
+//! Temporal Worker (TypeScript)
+//!   |
+//!   | HTTP POST /temporal-events
+//!   v
+//! TemporalEventListener
+//!   |
+//!   | Parse & validate payload
+//!   v
+//! TemporalEventMapper (ACL)
+//!   |
+//!   | Map to domain WorkflowEvent
+//!   v
+//! EventBus::publish_workflow_event()
+//!   |
+//!   v
+//! All Subscribers (Cortex, Audit Trail, Metrics, etc.)
+//! ```
+//!
+//! # Event Payload Contract
+//!
+//! The Temporal worker sends JSON POST requests with this structure:
+//!
+//! ```json
+//! {
+//!   "event_type": "WorkflowExecutionStarted|WorkflowStateEntered|WorkflowStateExited|...",
+//!   "execution_id": "uuid",
+//!   "workflow_id": "uuid (optional)",
+//!   "state_name": "string (optional)",
+//!   "output": "string (optional)",
+//!   "error": "string (optional)",
+//!   "timestamp": "RFC3339"
+//! }
+//! ```
+//!
+//! # Architecture
+//!
+//! - **Layer:** Infrastructure Layer
+//! - **Purpose:** Implements internal responsibilities for temporal event listener
+
+use crate::application::complete_workflow_execution::{
+    CompleteWorkflowExecutionRequest, CompleteWorkflowExecutionUseCase, CompletionStatus,
+    StandardCompleteWorkflowExecutionUseCase,
+};
+use crate::domain::events::{ContainerRunEvent, ContainerRunFailureReason, WorkflowEvent};
+use crate::domain::execution::{ExecutionId, ExecutionStatus};
+use crate::domain::repository::WorkflowExecutionRepository;
+use crate::domain::shared_kernel::VolumeId;
+use crate::domain::tenant::TenantId;
+use crate::domain::workflow::{ExecutionLanguage, StateName, WorkflowId};
+use crate::infrastructure::event_bus::EventBus;
+use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use uuid::Uuid;
+
+const EVENT_TYPE_REFINEMENT_APPLIED: &str = "RefinementApplied";
+const EVENT_TYPE_CONTAINER_RUN_STARTED: &str = "ContainerRunStarted";
+const EVENT_TYPE_CONTAINER_RUN_COMPLETED: &str = "ContainerRunCompleted";
+const EVENT_TYPE_CONTAINER_RUN_FAILED: &str = "ContainerRunFailed";
+
+/// Canonical file name used to store validation feedback artifacts produced by refinement
+/// workflows.
+///
+/// This is consumed by the `RefinementApplied` event handler, which expects any validation
+/// feedback generated during a refinement iteration to be written under this name within the
+/// associated artifact set or storage location.
+const VALIDATION_FEEDBACK_FILE_NAME: &str = "validation_feedback";
+
+/// External event payload from Temporal worker
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct TemporalEventPayload {
+    /// Event type (WorkflowExecutionStarted, StateEntered, etc.)
+    pub event_type: String,
+
+    /// Execution ID (always present)
+    pub execution_id: String,
+
+    /// Temporal correlator / sequence number
+    pub temporal_sequence_number: i64,
+
+    /// Workflow ID (optional)
+    pub workflow_id: Option<String>,
+
+    /// State name (optional, for StateEntered/StateExited events)
+    pub state_name: Option<String>,
+
+    /// State output or final blackboard snapshot (optional).
+    /// Populated from `WorkflowExecutionCompleted` events; stored on `WorkflowExecution` for audit.
+    pub output: Option<serde_json::Value>,
+
+    /// Error message (optional, for failure events)
+    pub error: Option<String>,
+
+    /// Iteration number (optional, for iteration events)
+    pub iteration_number: Option<u8>,
+
+    /// Final blackboard state (optional, for completion events)
+    pub final_blackboard: Option<serde_json::Value>,
+
+    /// Structured output produced by applying the workflow's output_template (optional, for completion events)
+    #[serde(default)]
+    pub final_output: Option<serde_json::Value>,
+
+    /// Artifacts produced (optional)
+    pub artifacts: Option<Vec<String>>,
+
+    /// Agent ID (optional)
+    pub agent_id: Option<String>,
+
+    /// Code diff / reasoning (optional, for refinement)
+    pub code_diff: Option<serde_json::Value>,
+
+    /// Parent execution ID for subworkflow events (ADR-065)
+    #[serde(default)]
+    pub parent_execution_id: Option<String>,
+
+    /// Child execution ID for subworkflow events (ADR-065)
+    #[serde(default)]
+    pub child_execution_id: Option<String>,
+
+    /// Child workflow ID for subworkflow events (ADR-065)
+    #[serde(default)]
+    pub child_workflow_id: Option<String>,
+
+    /// Subworkflow mode: "blocking" or "fire_and_forget" (ADR-065)
+    #[serde(default)]
+    pub mode: Option<String>,
+
+    /// Result key for SubworkflowCompleted events (ADR-065)
+    #[serde(default)]
+    pub result_key: Option<String>,
+
+    /// Parent state name for SubworkflowTriggered events (ADR-065)
+    #[serde(default)]
+    pub parent_state_name: Option<String>,
+
+    /// Step name / label for ContainerRun events
+    #[serde(default)]
+    pub name: Option<String>,
+
+    /// Container image for ContainerRunStarted events
+    #[serde(default)]
+    pub image: Option<String>,
+
+    /// Container exit code for ContainerRunCompleted/ContainerRunFailed events
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+
+    /// Duration in milliseconds for ContainerRun events
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+
+    /// Stderr output captured from container (ContainerRunFailed events)
+    #[serde(default)]
+    pub stderr: Option<String>,
+
+    /// Number of steps for ParallelContainerRun started events
+    #[serde(default)]
+    pub step_count: Option<u32>,
+
+    /// Completion strategy label (e.g. "all_succeed") for parallel events
+    #[serde(default)]
+    pub completion: Option<String>,
+
+    /// Number of succeeded steps (ParallelContainerRun aggregated events)
+    #[serde(default)]
+    pub succeeded: Option<u32>,
+
+    /// Number of failed steps (ParallelContainerRun aggregated events)
+    #[serde(default)]
+    pub failed: Option<u32>,
+
+    /// Tenant ID (IntentExecutionPipeline events — ADR-087)
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+
+    /// Inner workflow execution ID (IntentExecutionPipeline events — ADR-087)
+    #[serde(default)]
+    pub workflow_execution_id: Option<String>,
+
+    /// Intent text (IntentExecutionPipelineStarted — ADR-087)
+    #[serde(default)]
+    pub intent: Option<String>,
+
+    /// Execution language string (IntentExecutionPipelineStarted — ADR-087)
+    #[serde(default)]
+    pub language: Option<String>,
+
+    /// Workspace volume ID (IntentExecutionPipelineStarted — ADR-087)
+    #[serde(default)]
+    pub workspace_volume_id: Option<String>,
+
+    /// Final result text (IntentExecutionPipelineCompleted — ADR-087)
+    #[serde(default)]
+    pub final_result: Option<String>,
+
+    /// Whether an existing agent was reused (IntentExecutionPipelineCompleted — ADR-087)
+    #[serde(default)]
+    pub reused_existing_agent: Option<bool>,
+
+    /// Similarity score of the reused agent (IntentExecutionPipelineCompleted — ADR-087)
+    #[serde(default)]
+    pub agent_similarity_score: Option<f32>,
+
+    /// FSM state name where the pipeline failed (IntentExecutionPipelineFailed — ADR-087)
+    #[serde(default)]
+    pub failed_at_state: Option<String>,
+
+    /// The state's visit limit (WorkflowStateVisitLimitExceeded)
+    #[serde(default)]
+    pub max_visits: Option<u32>,
+
+    /// The state's visits before the refused one (WorkflowStateVisitLimitExceeded)
+    #[serde(default)]
+    pub actual_visits: Option<u32>,
+
+    /// The gate's question, rendered against the blackboard (HumanInputRequested)
+    #[serde(default)]
+    pub prompt: Option<String>,
+
+    /// The response the gate answers on timeout (HumanInputRequested)
+    #[serde(default)]
+    pub default_response: Option<String>,
+
+    /// The words the gate takes, in the order the gate gives them; empty for
+    /// a gate that takes any answer (HumanInputRequested)
+    #[serde(default)]
+    pub responses: Vec<String>,
+
+    /// When the gate stops waiting, as an RFC 3339 time (HumanInputRequested)
+    #[serde(default)]
+    pub expires_at: Option<String>,
+
+    /// Event timestamp
+    pub timestamp: String,
+}
+
+/// Temporal Event Mapper (Anti-Corruption Layer)
+///
+/// Translates external Temporal event payloads to domain WorkflowEvent objects.
+/// Ensures domain logic is not polluted by external event structure.
+pub struct TemporalEventMapper;
+
+impl TemporalEventMapper {
+    /// Map external Temporal event to domain WorkflowEvent
+    ///
+    /// # Errors
+    ///
+    /// - Invalid execution_id (not valid UUID)
+    /// - Unknown event_type
+    /// - Missing required fields for event type
+    /// - Invalid timestamp format
+    pub fn to_domain_event(payload: &TemporalEventPayload) -> Result<WorkflowEvent> {
+        // Parse execution ID
+        let execution_id = ExecutionId(
+            Uuid::parse_str(&payload.execution_id)
+                .context("Invalid execution_id format (expected UUID)")?,
+        );
+
+        // Parse timestamp
+        let timestamp = DateTime::parse_from_rfc3339(&payload.timestamp)
+            .context("Invalid timestamp format (expected RFC3339)")?
+            .with_timezone(&Utc);
+
+        // Parse workflow ID (optional)
+        let workflow_id = match &payload.workflow_id {
+            Some(id_str) => match Uuid::parse_str(id_str) {
+                Ok(uuid) => WorkflowId(uuid),
+                Err(err) => {
+                    tracing::warn!(
+                        workflow_id = %id_str,
+                        error = %err,
+                        "TemporalEventMapper: invalid workflow_id encountered; falling back to nil UUID"
+                    );
+                    WorkflowId(Uuid::nil())
+                }
+            },
+            None => WorkflowId(Uuid::nil()),
+        };
+
+        // Map event type to domain event
+        match payload.event_type.as_str() {
+            "WorkflowExecutionStarted" => Ok(WorkflowEvent::WorkflowExecutionStarted {
+                execution_id,
+                workflow_id,
+                started_at: timestamp,
+            }),
+
+            "WorkflowStateEntered" => {
+                let state_name = payload
+                    .state_name
+                    .clone()
+                    .ok_or_else(|| anyhow!("state_name required for WorkflowStateEntered event"))?;
+
+                // Record state transition metric (ADR-058, BC-3).
+                // The entered event does not carry the previous state, so we record
+                // "unknown" as `from_kind` and the entered state as `to_kind`.
+                metrics::counter!(
+                    "aegis_workflow_state_transitions_total",
+                    "from_kind" => "unknown",
+                    "to_kind" => state_name.clone(),
+                )
+                .increment(1);
+
+                Ok(WorkflowEvent::WorkflowStateEntered {
+                    execution_id,
+                    state_name,
+                    entered_at: timestamp,
+                })
+            }
+
+            "WorkflowStateExited" => {
+                let state_name = payload
+                    .state_name
+                    .clone()
+                    .ok_or_else(|| anyhow!("state_name required for WorkflowStateExited event"))?;
+
+                let output = payload
+                    .output
+                    .clone()
+                    .ok_or_else(|| anyhow!("output required for WorkflowStateExited event"))?;
+                // A Human state's output names who answered its gate.
+                let answered_by = output
+                    .get("answered_by")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+
+                Ok(WorkflowEvent::WorkflowStateExited {
+                    execution_id,
+                    state_name,
+                    output,
+                    answered_by,
+                    exited_at: timestamp,
+                })
+            }
+
+            "WorkflowIterationStarted" => {
+                let iteration_number = payload.iteration_number.ok_or_else(|| {
+                    anyhow!("iteration_number required for WorkflowIterationStarted event")
+                })?;
+
+                Ok(WorkflowEvent::WorkflowIterationStarted {
+                    execution_id,
+                    iteration_number,
+                    started_at: timestamp,
+                })
+            }
+
+            "WorkflowIterationCompleted" => {
+                let iteration_number = payload.iteration_number.ok_or_else(|| {
+                    anyhow!("iteration_number required for WorkflowIterationCompleted event")
+                })?;
+
+                let output = payload.output.clone().ok_or_else(|| {
+                    anyhow!("output required for WorkflowIterationCompleted event")
+                })?;
+
+                Ok(WorkflowEvent::WorkflowIterationCompleted {
+                    execution_id,
+                    iteration_number,
+                    output,
+                    completed_at: timestamp,
+                })
+            }
+
+            "WorkflowIterationFailed" => {
+                let iteration_number = payload.iteration_number.ok_or_else(|| {
+                    anyhow!("iteration_number required for WorkflowIterationFailed event")
+                })?;
+
+                let error = payload
+                    .error
+                    .clone()
+                    .ok_or_else(|| anyhow!("error required for WorkflowIterationFailed event"))?;
+
+                Ok(WorkflowEvent::WorkflowIterationFailed {
+                    execution_id,
+                    iteration_number,
+                    error,
+                    failed_at: timestamp,
+                })
+            }
+
+            "WorkflowExecutionCompleted" => Ok(WorkflowEvent::WorkflowExecutionCompleted {
+                execution_id,
+                final_blackboard: payload
+                    .final_blackboard
+                    .clone()
+                    .unwrap_or(serde_json::json!({})),
+                artifacts: payload.artifacts.as_ref().map(|v| serde_json::json!(v)),
+                completed_at: timestamp,
+            }),
+
+            "WorkflowExecutionFailed" => {
+                let reason = payload
+                    .error
+                    .clone()
+                    .ok_or_else(|| anyhow!("error required for WorkflowExecutionFailed event"))?;
+
+                Ok(WorkflowEvent::WorkflowExecutionFailed {
+                    execution_id,
+                    reason,
+                    failed_at: timestamp,
+                })
+            }
+
+            // A state entered more often than its `max_state_visits` ends the
+            // run: the worker returns `failed` after this event, and before the
+            // worker of `temporal-visit-limit-terminal` it sent no
+            // WorkflowExecutionFailed, so this event is the execution's failure.
+            "WorkflowStateVisitLimitExceeded" => {
+                let state_name = payload.state_name.clone().ok_or_else(|| {
+                    anyhow!("state_name required for WorkflowStateVisitLimitExceeded event")
+                })?;
+                let max_visits = payload.max_visits.ok_or_else(|| {
+                    anyhow!("max_visits required for WorkflowStateVisitLimitExceeded event")
+                })?;
+                let mut reason = format!(
+                    "State \"{state_name}\" exceeded max_state_visits limit of {max_visits}"
+                );
+                if let Some(actual_visits) = payload.actual_visits {
+                    reason.push_str(&format!(" ({actual_visits} visits)"));
+                }
+
+                Ok(WorkflowEvent::WorkflowExecutionFailed {
+                    execution_id,
+                    reason,
+                    failed_at: timestamp,
+                })
+            }
+
+            "WorkflowExecutionCancelled" => Ok(WorkflowEvent::WorkflowExecutionCancelled {
+                execution_id,
+                cancelled_at: timestamp,
+            }),
+
+            "SubworkflowTriggered" => {
+                let parent_execution_id = ExecutionId(Uuid::parse_str(&payload.execution_id)?);
+                let child_execution_id = ExecutionId(Uuid::parse_str(
+                    payload.child_execution_id.as_deref().ok_or_else(|| {
+                        anyhow!("SubworkflowTriggered missing child_execution_id")
+                    })?,
+                )?);
+                let child_workflow_id = WorkflowId(Uuid::parse_str(
+                    payload
+                        .child_workflow_id
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("SubworkflowTriggered missing child_workflow_id"))?,
+                )?);
+                let mode = payload
+                    .mode
+                    .clone()
+                    .unwrap_or_else(|| "blocking".to_string());
+                let parent_state_name = payload
+                    .parent_state_name
+                    .clone()
+                    .or_else(|| payload.state_name.clone())
+                    .unwrap_or_default();
+
+                Ok(WorkflowEvent::SubworkflowTriggered {
+                    parent_execution_id,
+                    child_execution_id,
+                    child_workflow_id,
+                    mode,
+                    parent_state_name,
+                    triggered_at: timestamp,
+                })
+            }
+
+            "SubworkflowCompleted" => {
+                let parent_execution_id = ExecutionId(Uuid::parse_str(&payload.execution_id)?);
+                let child_execution_id = ExecutionId(Uuid::parse_str(
+                    payload.child_execution_id.as_deref().ok_or_else(|| {
+                        anyhow!("SubworkflowCompleted missing child_execution_id")
+                    })?,
+                )?);
+                let result_key = payload.result_key.clone().unwrap_or_default();
+
+                Ok(WorkflowEvent::SubworkflowCompleted {
+                    parent_execution_id,
+                    child_execution_id,
+                    result_key,
+                    completed_at: timestamp,
+                })
+            }
+
+            "SubworkflowFailed" => {
+                let parent_execution_id = ExecutionId(Uuid::parse_str(&payload.execution_id)?);
+                let child_execution_id = ExecutionId(Uuid::parse_str(
+                    payload
+                        .child_execution_id
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("SubworkflowFailed missing child_execution_id"))?,
+                )?);
+                let reason = payload
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Unknown child workflow failure".to_string());
+
+                Ok(WorkflowEvent::SubworkflowFailed {
+                    parent_execution_id,
+                    child_execution_id,
+                    reason,
+                    failed_at: timestamp,
+                })
+            }
+
+            "IntentExecutionPipelineStarted" => {
+                let pipeline_execution_id = execution_id;
+                let workflow_execution_id = ExecutionId(Uuid::parse_str(
+                    payload.workflow_execution_id.as_deref().ok_or_else(|| {
+                        anyhow!("IntentExecutionPipelineStarted missing workflow_execution_id")
+                    })?,
+                )?);
+                let intent = payload
+                    .intent
+                    .clone()
+                    .ok_or_else(|| anyhow!("IntentExecutionPipelineStarted missing intent"))?;
+                let language: ExecutionLanguage = payload
+                    .language
+                    .as_deref()
+                    .map(|l| serde_json::from_value(serde_json::json!(l)).unwrap_or_default())
+                    .unwrap_or_default();
+                let workspace_volume_id =
+                    VolumeId::from_string(payload.workspace_volume_id.as_deref().ok_or_else(
+                        || anyhow!("IntentExecutionPipelineStarted missing workspace_volume_id"),
+                    )?)
+                    .context("IntentExecutionPipelineStarted: invalid workspace_volume_id UUID")?;
+
+                Ok(WorkflowEvent::IntentExecutionPipelineStarted {
+                    pipeline_execution_id,
+                    workflow_execution_id,
+                    intent,
+                    language,
+                    workspace_volume_id,
+                    started_at: timestamp,
+                })
+            }
+
+            "IntentExecutionPipelineCompleted" => {
+                let pipeline_execution_id = execution_id;
+                let workflow_execution_id = ExecutionId(Uuid::parse_str(
+                    payload.workflow_execution_id.as_deref().ok_or_else(|| {
+                        anyhow!("IntentExecutionPipelineCompleted missing workflow_execution_id")
+                    })?,
+                )?);
+                let tenant_id =
+                    TenantId::from_string(payload.tenant_id.as_deref().ok_or_else(|| {
+                        anyhow!("IntentExecutionPipelineCompleted missing tenant_id")
+                    })?)
+                    .context("IntentExecutionPipelineCompleted: invalid tenant_id")?;
+                let final_result = payload.final_result.clone().unwrap_or_default();
+                let duration_ms = payload.duration_ms.unwrap_or(0);
+                let reused_existing_agent = payload.reused_existing_agent.unwrap_or(false);
+                let agent_similarity_score = payload.agent_similarity_score;
+
+                Ok(WorkflowEvent::IntentExecutionPipelineCompleted {
+                    pipeline_execution_id,
+                    workflow_execution_id,
+                    tenant_id,
+                    final_result,
+                    duration_ms,
+                    reused_existing_agent,
+                    agent_similarity_score,
+                    completed_at: timestamp,
+                })
+            }
+
+            "IntentExecutionPipelineFailed" => {
+                let pipeline_execution_id = execution_id;
+                let workflow_execution_id = ExecutionId(Uuid::parse_str(
+                    payload.workflow_execution_id.as_deref().ok_or_else(|| {
+                        anyhow!("IntentExecutionPipelineFailed missing workflow_execution_id")
+                    })?,
+                )?);
+                let failed_at_state = payload
+                    .failed_at_state
+                    .clone()
+                    .or_else(|| payload.state_name.clone())
+                    .unwrap_or_default();
+                let reason = payload
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Unknown pipeline failure".to_string());
+
+                Ok(WorkflowEvent::IntentExecutionPipelineFailed {
+                    pipeline_execution_id,
+                    workflow_execution_id,
+                    failed_at_state,
+                    reason,
+                    failed_at: timestamp,
+                })
+            }
+
+            "HumanInputRequested" => {
+                let prompt = payload
+                    .prompt
+                    .clone()
+                    .ok_or_else(|| anyhow!("prompt required for HumanInputRequested event"))?;
+
+                let expires_at = payload
+                    .expires_at
+                    .as_deref()
+                    .map(|text| {
+                        DateTime::parse_from_rfc3339(text)
+                            .map(|time| time.with_timezone(&Utc))
+                            .with_context(|| {
+                                format!("expires_at of HumanInputRequested is not an RFC 3339 time: {text}")
+                            })
+                    })
+                    .transpose()?;
+
+                Ok(WorkflowEvent::WorkflowHumanInputRequested {
+                    execution_id,
+                    state_name: payload.state_name.clone(),
+                    prompt,
+                    default_response: payload.default_response.clone(),
+                    responses: payload.responses.clone(),
+                    expires_at,
+                    requested_at: timestamp,
+                })
+            }
+
+            _ => Err(anyhow!("Unknown event_type: {}", payload.event_type)),
+        }
+    }
+}
+
+/// Temporal Event Listener Service
+///
+/// Application service that receives Temporal events and publishes to event bus.
+pub struct TemporalEventListener {
+    event_bus: Arc<EventBus>,
+    execution_repository: Arc<dyn WorkflowExecutionRepository>,
+    /// Releases a run's execution token on its terminal event (AEGIS
+    /// ADR-147 Update `execution-token-2026-10-17` X4); unset, the token's
+    /// expiry ends it.
+    execution_tokens: std::sync::OnceLock<Arc<dyn crate::domain::execution_token::ExecutionTokens>>,
+}
+
+impl TemporalEventListener {
+    pub fn new(
+        event_bus: Arc<EventBus>,
+        execution_repository: Arc<dyn WorkflowExecutionRepository>,
+    ) -> Self {
+        Self {
+            event_bus,
+            execution_repository,
+            execution_tokens: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Release a run's execution token through `tokens` on its terminal
+    /// event (X4). Wired once at startup, after the tool invocation service
+    /// exists.
+    pub fn set_execution_tokens(
+        &self,
+        tokens: Arc<dyn crate::domain::execution_token::ExecutionTokens>,
+    ) {
+        // OnceLock silently ignores a second set; the service is wired once at startup.
+        let _ = self.execution_tokens.set(tokens);
+    }
+
+    /// Persist an execution-scoped event to the repository and publish it to the event bus.
+    ///
+    /// This helper encapsulates the two-step pattern used for all execution events:
+    /// 1. Serialise the raw payload and append it to the event log via the repository.
+    /// 2. Publish the mapped domain event to the in-process event bus for subscribers.
+    ///
+    /// # Arguments
+    ///
+    /// * `execution_id` - The execution this event belongs to.
+    /// * `temporal_sequence_number` - The Temporal sequence number for ordering.
+    /// * `event_type` - The string event type name.
+    /// * `raw_payload` - The original Temporal payload to persist as JSON.
+    /// * `iteration_number` - Optional iteration number associated with this event.
+    /// * `domain_event` - The mapped domain event to publish after persistence.
+    async fn persist_and_publish_execution_event(
+        &self,
+        execution_id: ExecutionId,
+        temporal_sequence_number: i64,
+        event_type: String,
+        raw_payload: &TemporalEventPayload,
+        iteration_number: Option<u8>,
+        domain_event: crate::domain::events::ExecutionEvent,
+    ) -> Result<()> {
+        let serialized_payload = serde_json::to_value(raw_payload)
+            .context("Failed to serialize TemporalEventPayload for persistence")?;
+
+        self.execution_repository
+            .append_event(
+                execution_id,
+                temporal_sequence_number,
+                event_type,
+                serialized_payload,
+                iteration_number,
+            )
+            .await
+            .context("Failed to persist execution event")?;
+
+        self.event_bus.publish_execution_event(domain_event);
+        Ok(())
+    }
+
+    async fn persist_workflow_event(
+        &self,
+        execution_id: ExecutionId,
+        temporal_sequence_number: i64,
+        event_type: String,
+        raw_payload: &TemporalEventPayload,
+        iteration_number: Option<u8>,
+    ) -> Result<()> {
+        self.execution_repository
+            .append_event(
+                execution_id,
+                temporal_sequence_number,
+                event_type,
+                serde_json::to_value(raw_payload)?,
+                iteration_number,
+            )
+            .await
+            .context("Failed to persist execution event")?;
+
+        Ok(())
+    }
+
+    async fn reconcile_terminal_workflow_event(
+        &self,
+        execution_id: ExecutionId,
+        payload: &TemporalEventPayload,
+        domain_event: &WorkflowEvent,
+    ) -> Result<()> {
+        let tenant_id = self
+            .execution_repository
+            .find_tenant_id_by_execution(execution_id)
+            .await
+            .context("Failed to resolve workflow execution tenant")?
+            .ok_or_else(|| anyhow!("Workflow execution not found: {}", execution_id.0))?;
+
+        // A run ends once: after WorkflowStateVisitLimitExceeded the worker of
+        // `temporal-visit-limit-terminal` also sends WorkflowExecutionFailed,
+        // and a cancel may have ended the record first. A terminal event for an
+        // execution already terminal changes nothing.
+        let current = self
+            .execution_repository
+            .find_by_id_for_tenant(&tenant_id, execution_id)
+            .await
+            .context("Failed to load workflow execution")?
+            .ok_or_else(|| anyhow!("Workflow execution not found: {}", execution_id.0))?;
+        // AEGIS ADR-147 Update `execution-token-2026-10-17` X4: the run's
+        // end revokes its execution token (`tokens.revoke_execution`, with
+        // the binding that minted it) and deletes its secret, whichever
+        // terminal event comes first; a run that holds none has nothing to
+        // release.
+        if let (Some(tokens), Some(_)) = (
+            self.execution_tokens.get(),
+            current.input.get(crate::domain::run_tree::TREES_INPUT_KEY),
+        ) {
+            tokens
+                .release_for_run(
+                    &tenant_id,
+                    current.initiating_user_sub.as_deref(),
+                    execution_id.0,
+                    &crate::domain::execution::ExecutionContexts::from_value(
+                        current
+                            .input
+                            .get(crate::domain::execution::CONTEXTS_INPUT_KEY),
+                    ),
+                )
+                .await;
+        }
+        if matches!(
+            current.status,
+            ExecutionStatus::Completed | ExecutionStatus::Failed | ExecutionStatus::Cancelled
+        ) {
+            tracing::info!(
+                execution_id = %execution_id.0,
+                status = ?current.status,
+                event_type = %payload.event_type,
+                "Workflow execution already terminal; terminal event changes nothing"
+            );
+            return Ok(());
+        }
+
+        let completion_request = match domain_event {
+            WorkflowEvent::WorkflowExecutionCompleted { .. } => CompleteWorkflowExecutionRequest {
+                execution_id: execution_id.to_string(),
+                status: CompletionStatus::Success,
+                final_blackboard: payload.final_blackboard.clone(),
+                final_output: payload.final_output.clone(),
+                error_reason: None,
+                artifacts: payload
+                    .artifacts
+                    .as_ref()
+                    .map(|artifacts| serde_json::json!(artifacts)),
+                final_state: payload.state_name.clone(),
+            },
+            WorkflowEvent::WorkflowExecutionFailed { reason, .. } => {
+                CompleteWorkflowExecutionRequest {
+                    execution_id: execution_id.to_string(),
+                    status: CompletionStatus::Failed,
+                    final_blackboard: payload.final_blackboard.clone(),
+                    final_output: payload.final_output.clone(),
+                    error_reason: Some(reason.clone()),
+                    artifacts: None,
+                    final_state: payload.state_name.clone(),
+                }
+            }
+            WorkflowEvent::WorkflowExecutionCancelled { .. } => CompleteWorkflowExecutionRequest {
+                execution_id: execution_id.to_string(),
+                status: CompletionStatus::Cancelled,
+                final_blackboard: payload.final_blackboard.clone(),
+                final_output: None,
+                error_reason: None,
+                artifacts: None,
+                final_state: payload.state_name.clone(),
+            },
+            _ => unreachable!("non-terminal workflow event passed to terminal reconciler"),
+        };
+
+        StandardCompleteWorkflowExecutionUseCase::new(
+            self.execution_repository.clone(),
+            self.event_bus.clone(),
+        )
+        .complete_execution_for_tenant(&tenant_id, completion_request)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Move a running workflow execution to the state the worker entered, so
+    /// the row's `current_state` and `last_transition_at` follow the FSM as
+    /// ADR-015's engine saves them on every transition. The worker's terminal
+    /// events name no state, so the row ends at the last state entered. An
+    /// execution already terminal is left alone: a late event changes nothing.
+    async fn record_state_entered(
+        &self,
+        execution_id: ExecutionId,
+        state_name: &str,
+    ) -> Result<()> {
+        let tenant_id = self
+            .execution_repository
+            .find_tenant_id_by_execution(execution_id)
+            .await
+            .context("Failed to resolve workflow execution tenant")?
+            .ok_or_else(|| anyhow!("Workflow execution not found: {}", execution_id.0))?;
+        let mut execution = self
+            .execution_repository
+            .find_by_id_for_tenant(&tenant_id, execution_id)
+            .await
+            .context("Failed to load workflow execution")?
+            .ok_or_else(|| anyhow!("Workflow execution not found: {}", execution_id.0))?;
+        if matches!(
+            execution.status,
+            ExecutionStatus::Completed | ExecutionStatus::Failed | ExecutionStatus::Cancelled
+        ) {
+            tracing::info!(
+                execution_id = %execution_id.0,
+                status = ?execution.status,
+                state_name = %state_name,
+                "Workflow execution already terminal; state entered changes nothing"
+            );
+            return Ok(());
+        }
+        let state = StateName::new(state_name)
+            .context("Invalid state_name in WorkflowStateEntered event")?;
+        execution.transition_to(state);
+        self.execution_repository
+            .save_for_tenant(&tenant_id, &execution)
+            .await
+            .context("Failed to persist the state entered")?;
+        Ok(())
+    }
+
+    /// Process incoming event from Temporal worker
+    ///
+    /// # Arguments
+    ///
+    /// * `payload` - Raw event payload from Temporal worker
+    ///
+    /// # Returns
+    ///
+    /// Parsed domain event ID (execution_id) on success
+    ///
+    /// # Errors
+    ///
+    /// - Invalid event format
+    /// - Unrecognized event type
+    /// - Missing required fields
+    pub async fn handle_event(&self, payload: TemporalEventPayload) -> Result<String> {
+        // Special case for RefinementApplied execution event
+        if payload.event_type == EVENT_TYPE_REFINEMENT_APPLIED {
+            let execution_id = ExecutionId(uuid::Uuid::parse_str(&payload.execution_id)?);
+            let agent_id_str = payload
+                .agent_id
+                .clone()
+                .ok_or_else(|| anyhow!("RefinementApplied event requires agent_id"))?;
+            let agent_id = crate::domain::agent::AgentId(
+                uuid::Uuid::parse_str(&agent_id_str)
+                    .context("Failed to parse agent_id as UUID for RefinementApplied event")?,
+            );
+            let iteration_number = payload
+                .iteration_number
+                .ok_or_else(|| anyhow!("Missing iteration_number for RefinementApplied event"))?;
+
+            let diff_val = payload
+                .code_diff
+                .clone()
+                .ok_or_else(|| anyhow!("Missing code_diff for RefinementApplied event"))?;
+            let diff_str = match diff_val {
+                serde_json::Value::String(s) => s,
+                other => {
+                    return Err(anyhow!(
+                        "Invalid code_diff format for RefinementApplied event: expected string, got {other}"
+                    ));
+                }
+            };
+
+            let code_diff = crate::domain::execution::CodeDiff {
+                // NOTE: RefinementApplied code diffs are persisted under the canonical
+                // validation feedback artifact path. The file_path here is intentionally
+                // set to VALIDATION_FEEDBACK_FILE_NAME to indicate where in the workspace
+                // this diff content should be stored/loaded.
+                file_path: VALIDATION_FEEDBACK_FILE_NAME.to_string(),
+                diff: diff_str,
+            };
+
+            let applied_at = DateTime::parse_from_rfc3339(&payload.timestamp)
+                .context("Failed to parse timestamp as RFC3339 for RefinementApplied event")?
+                .with_timezone(&Utc);
+
+            let domain_event = crate::domain::events::ExecutionEvent::RefinementApplied {
+                execution_id,
+                agent_id,
+                iteration_number,
+                code_diff,
+                applied_at,
+                cortex_pattern_id: None,
+                cortex_pattern_category: None,
+                cortex_success_score: None,
+                cortex_solution_approach: None,
+                constructed: None,
+            };
+
+            self.persist_and_publish_execution_event(
+                execution_id,
+                payload.temporal_sequence_number,
+                payload.event_type.clone(),
+                &payload,
+                Some(iteration_number),
+                domain_event,
+            )
+            .await?;
+
+            return Ok(payload.execution_id.clone());
+        }
+
+        // Special case for ContainerRun events — these belong to ContainerRunEvent, not
+        // WorkflowEvent, so they bypass the TemporalEventMapper entirely and are published
+        // directly to the event bus via publish_container_run_event.
+        if matches!(
+            payload.event_type.as_str(),
+            EVENT_TYPE_CONTAINER_RUN_STARTED
+                | EVENT_TYPE_CONTAINER_RUN_COMPLETED
+                | EVENT_TYPE_CONTAINER_RUN_FAILED
+        ) {
+            let execution_id = ExecutionId(
+                Uuid::parse_str(&payload.execution_id)
+                    .context("Invalid execution_id for ContainerRun event")?,
+            );
+            let timestamp = DateTime::parse_from_rfc3339(&payload.timestamp)
+                .context("Invalid timestamp for ContainerRun event")?
+                .with_timezone(&Utc);
+            let state_name = payload.state_name.clone().unwrap_or_default();
+
+            let container_event = match payload.event_type.as_str() {
+                EVENT_TYPE_CONTAINER_RUN_STARTED => ContainerRunEvent::ContainerRunStarted {
+                    execution_id,
+                    state_name,
+                    step_name: payload.name.clone().unwrap_or_default(),
+                    image: payload.image.clone().unwrap_or_default(),
+                    command: vec![],
+                    started_at: timestamp,
+                },
+                EVENT_TYPE_CONTAINER_RUN_COMPLETED => ContainerRunEvent::ContainerRunCompleted {
+                    execution_id,
+                    state_name,
+                    step_name: payload.name.clone().unwrap_or_default(),
+                    exit_code: payload.exit_code.unwrap_or(0),
+                    stdout_bytes: 0,
+                    stderr_bytes: 0,
+                    duration_ms: payload.duration_ms.unwrap_or(0),
+                    completed_at: timestamp,
+                },
+                EVENT_TYPE_CONTAINER_RUN_FAILED => {
+                    let reason = match payload.exit_code {
+                        Some(code) => ContainerRunFailureReason::NonZeroExitCode { code },
+                        None => ContainerRunFailureReason::ResourceExhausted {
+                            detail: payload
+                                .error
+                                .clone()
+                                .or_else(|| payload.stderr.clone())
+                                .unwrap_or_default(),
+                        },
+                    };
+                    ContainerRunEvent::ContainerRunFailed {
+                        execution_id,
+                        state_name,
+                        step_name: payload.name.clone().unwrap_or_default(),
+                        reason,
+                        failed_at: timestamp,
+                    }
+                }
+                _ => unreachable!(),
+            };
+
+            self.event_bus.publish_container_run_event(container_event);
+            return Ok(payload.execution_id.clone());
+        }
+
+        // Step 1: Map external event to domain event (ACL)
+        let domain_event = TemporalEventMapper::to_domain_event(&payload)
+            .context("Failed to map Temporal event to domain event")?;
+
+        // All remaining workflow events are execution-scoped and carry an execution_id.
+        let execution_id_obj = match &domain_event {
+            WorkflowEvent::WorkflowExecutionStarted { execution_id, .. }
+            | WorkflowEvent::WorkflowStateEntered { execution_id, .. }
+            | WorkflowEvent::WorkflowHumanInputRequested { execution_id, .. }
+            | WorkflowEvent::WorkflowStateExited { execution_id, .. }
+            | WorkflowEvent::WorkflowIterationStarted { execution_id, .. }
+            | WorkflowEvent::WorkflowIterationCompleted { execution_id, .. }
+            | WorkflowEvent::WorkflowIterationFailed { execution_id, .. }
+            | WorkflowEvent::WorkflowExecutionCompleted { execution_id, .. }
+            | WorkflowEvent::WorkflowExecutionFailed { execution_id, .. }
+            | WorkflowEvent::WorkflowExecutionCancelled { execution_id, .. } => *execution_id,
+            WorkflowEvent::SubworkflowTriggered {
+                parent_execution_id,
+                ..
+            }
+            | WorkflowEvent::SubworkflowCompleted {
+                parent_execution_id,
+                ..
+            }
+            | WorkflowEvent::SubworkflowFailed {
+                parent_execution_id,
+                ..
+            } => *parent_execution_id,
+            WorkflowEvent::IntentExecutionPipelineStarted {
+                pipeline_execution_id,
+                ..
+            }
+            | WorkflowEvent::IntentExecutionPipelineCompleted {
+                pipeline_execution_id,
+                ..
+            }
+            | WorkflowEvent::IntentExecutionPipelineFailed {
+                pipeline_execution_id,
+                ..
+            } => *pipeline_execution_id,
+            WorkflowEvent::WorkflowRegistered { .. }
+            | WorkflowEvent::WorkflowScopeChanged { .. }
+            | WorkflowEvent::WorkflowRemoved { .. } => {
+                return Err(anyhow!(
+                    "WorkflowRegistered/WorkflowScopeChanged/WorkflowRemoved event unexpectedly \
+                     reached execution-scoped handling; this variant should be handled by \
+                     TemporalEventMapper::to_domain_event"
+                ));
+            }
+        };
+
+        // Step 2: Persist event to the repository for event sourcing
+        self.persist_workflow_event(
+            execution_id_obj,
+            payload.temporal_sequence_number,
+            payload.event_type.clone(),
+            &payload,
+            payload.iteration_number,
+        )
+        .await?;
+
+        // Step 3: Reconcile terminal state before publishing, otherwise publish directly.
+        match &domain_event {
+            WorkflowEvent::WorkflowExecutionCompleted { .. }
+            | WorkflowEvent::WorkflowExecutionFailed { .. }
+            | WorkflowEvent::WorkflowExecutionCancelled { .. } => {
+                self.reconcile_terminal_workflow_event(execution_id_obj, &payload, &domain_event)
+                    .await?;
+            }
+            WorkflowEvent::WorkflowStateEntered { state_name, .. } => {
+                self.record_state_entered(execution_id_obj, state_name)
+                    .await?;
+                self.event_bus.publish_workflow_event(domain_event.clone());
+            }
+            _ => self.event_bus.publish_workflow_event(domain_event.clone()),
+        }
+
+        // Step 4: Return execution ID for response
+        Ok(execution_id_obj.0.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::events::{ExecutionEvent, WorkflowEvent};
+    use crate::domain::execution::ExecutionId;
+    use crate::domain::repository::{RepositoryError, WorkflowExecutionRepository};
+    use crate::domain::tenant::TenantId;
+    use crate::domain::workflow::{
+        StateKind, StateName, TransitionCondition, TransitionRule, Workflow, WorkflowExecution,
+        WorkflowMetadata, WorkflowSpec, WorkflowState,
+    };
+    use crate::infrastructure::event_bus::DomainEvent;
+    use crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository;
+    use async_trait::async_trait;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_map_workflow_execution_started() {
+        let payload = TemporalEventPayload {
+            event_type: "WorkflowExecutionStarted".to_string(),
+            execution_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            temporal_sequence_number: 1,
+            workflow_id: Some("123e4567-e89b-12d3-a456-426614174000".to_string()),
+            state_name: None,
+            output: None,
+            error: None,
+            iteration_number: None,
+            final_blackboard: None,
+            artifacts: None,
+            agent_id: None,
+            code_diff: None,
+            parent_execution_id: None,
+            child_execution_id: None,
+            child_workflow_id: None,
+            mode: None,
+            result_key: None,
+            parent_state_name: None,
+            timestamp: "2026-02-19T12:00:00Z".to_string(),
+            ..Default::default()
+        };
+
+        let event = TemporalEventMapper::to_domain_event(&payload).unwrap();
+        assert!(
+            matches!(event, WorkflowEvent::WorkflowExecutionStarted { .. }),
+            "Expected WorkflowExecutionStarted, got {event:?}"
+        );
+        let WorkflowEvent::WorkflowExecutionStarted { execution_id, .. } = event else {
+            return;
+        };
+        assert_eq!(
+            execution_id.0.to_string(),
+            "550e8400-e29b-41d4-a716-446655440000"
+        );
+    }
+
+    #[test]
+    fn test_map_invalid_execution_id() {
+        let payload = TemporalEventPayload {
+            event_type: "WorkflowExecutionStarted".to_string(),
+            execution_id: "not-a-uuid".to_string(),
+            temporal_sequence_number: 2,
+            workflow_id: None,
+            state_name: None,
+            output: None,
+            error: None,
+            iteration_number: None,
+            final_blackboard: None,
+            artifacts: None,
+            agent_id: None,
+            code_diff: None,
+            parent_execution_id: None,
+            child_execution_id: None,
+            child_workflow_id: None,
+            mode: None,
+            result_key: None,
+            parent_state_name: None,
+            timestamp: "2026-02-19T12:00:00Z".to_string(),
+            ..Default::default()
+        };
+
+        let result = TemporalEventMapper::to_domain_event(&payload);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_map_unknown_event_type() {
+        let payload = TemporalEventPayload {
+            event_type: "UnknownEvent".to_string(),
+            execution_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            temporal_sequence_number: 3,
+            workflow_id: None,
+            state_name: None,
+            output: None,
+            error: None,
+            iteration_number: None,
+            final_blackboard: None,
+            artifacts: None,
+            agent_id: None,
+            code_diff: None,
+            parent_execution_id: None,
+            child_execution_id: None,
+            child_workflow_id: None,
+            mode: None,
+            result_key: None,
+            parent_state_name: None,
+            timestamp: "2026-02-19T12:00:00Z".to_string(),
+            ..Default::default()
+        };
+
+        let result = TemporalEventMapper::to_domain_event(&payload);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_map_state_entered_requires_state_name() {
+        let payload = TemporalEventPayload {
+            event_type: "WorkflowStateEntered".to_string(),
+            execution_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            temporal_sequence_number: 10,
+            workflow_id: None,
+            state_name: None,
+            output: None,
+            error: None,
+            iteration_number: None,
+            final_blackboard: None,
+            artifacts: None,
+            agent_id: None,
+            code_diff: None,
+            parent_execution_id: None,
+            child_execution_id: None,
+            child_workflow_id: None,
+            mode: None,
+            result_key: None,
+            parent_state_name: None,
+            timestamp: "2026-02-19T12:00:00Z".to_string(),
+            ..Default::default()
+        };
+
+        let err = TemporalEventMapper::to_domain_event(&payload).unwrap_err();
+        assert!(err.to_string().contains("state_name required"));
+    }
+
+    #[test]
+    fn test_map_state_exited_requires_output() {
+        let payload = TemporalEventPayload {
+            event_type: "WorkflowStateExited".to_string(),
+            execution_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            temporal_sequence_number: 11,
+            workflow_id: None,
+            state_name: Some("BUILD".to_string()),
+            output: None,
+            error: None,
+            iteration_number: None,
+            final_blackboard: None,
+            artifacts: None,
+            agent_id: None,
+            code_diff: None,
+            parent_execution_id: None,
+            child_execution_id: None,
+            child_workflow_id: None,
+            mode: None,
+            result_key: None,
+            parent_state_name: None,
+            timestamp: "2026-02-19T12:00:00Z".to_string(),
+            ..Default::default()
+        };
+
+        let err = TemporalEventMapper::to_domain_event(&payload).unwrap_err();
+        assert!(err.to_string().contains("output required"));
+    }
+
+    /// Regression: IntentExecutionPipelineCompleted must carry a non-empty tenant_id so
+    /// the zaru_intent_pipeline_agent_cache_hits_total metric label is meaningful.
+    #[test]
+    fn test_map_intent_execution_pipeline_completed_carries_tenant_id() {
+        let pipeline_exec_id = "550e8400-e29b-41d4-a716-446655440001";
+        let workflow_exec_id = "550e8400-e29b-41d4-a716-446655440002";
+
+        let payload = TemporalEventPayload {
+            event_type: "IntentExecutionPipelineCompleted".to_string(),
+            execution_id: pipeline_exec_id.to_string(),
+            temporal_sequence_number: 42,
+            timestamp: "2026-04-06T10:00:00Z".to_string(),
+            workflow_execution_id: Some(workflow_exec_id.to_string()),
+            tenant_id: Some("acme-corp".to_string()),
+            final_result: Some("print('hello')".to_string()),
+            duration_ms: Some(1234),
+            reused_existing_agent: Some(true),
+            agent_similarity_score: Some(0.95),
+            ..Default::default()
+        };
+
+        let event = TemporalEventMapper::to_domain_event(&payload).unwrap();
+        let WorkflowEvent::IntentExecutionPipelineCompleted {
+            pipeline_execution_id,
+            workflow_execution_id,
+            tenant_id,
+            final_result,
+            duration_ms,
+            reused_existing_agent,
+            agent_similarity_score,
+            ..
+        } = event
+        else {
+            panic!("Expected IntentExecutionPipelineCompleted, got a different variant");
+        };
+
+        assert_eq!(pipeline_execution_id.0.to_string(), pipeline_exec_id);
+        assert_eq!(workflow_execution_id.0.to_string(), workflow_exec_id);
+        assert_eq!(tenant_id.as_str(), "acme-corp");
+        assert!(
+            !tenant_id.as_str().is_empty(),
+            "tenant_id must not be empty"
+        );
+        assert_eq!(final_result, "print('hello')");
+        assert_eq!(duration_ms, 1234);
+        assert!(reused_existing_agent);
+        assert_eq!(agent_similarity_score, Some(0.95));
+    }
+
+    /// Regression: IntentExecutionPipelineCompleted without tenant_id must fail mapping.
+    #[test]
+    fn test_map_intent_execution_pipeline_completed_requires_tenant_id() {
+        let payload = TemporalEventPayload {
+            event_type: "IntentExecutionPipelineCompleted".to_string(),
+            execution_id: "550e8400-e29b-41d4-a716-446655440001".to_string(),
+            temporal_sequence_number: 43,
+            timestamp: "2026-04-06T10:00:00Z".to_string(),
+            workflow_execution_id: Some("550e8400-e29b-41d4-a716-446655440002".to_string()),
+            tenant_id: None,
+            ..Default::default()
+        };
+
+        let err = TemporalEventMapper::to_domain_event(&payload).unwrap_err();
+        assert!(
+            err.to_string().contains("tenant_id"),
+            "Error should mention missing tenant_id, got: {err}"
+        );
+    }
+
+    struct FailingAppendRepo;
+
+    #[async_trait]
+    impl WorkflowExecutionRepository for FailingAppendRepo {
+        async fn find_tenant_id_by_execution(
+            &self,
+            _id: ExecutionId,
+        ) -> Result<Option<TenantId>, RepositoryError> {
+            Ok(None)
+        }
+
+        async fn save_for_tenant(
+            &self,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _execution: &crate::domain::workflow::WorkflowExecution,
+        ) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+
+        async fn find_by_id_for_tenant(
+            &self,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _id: ExecutionId,
+        ) -> Result<Option<crate::domain::workflow::WorkflowExecution>, RepositoryError> {
+            Ok(None)
+        }
+
+        async fn find_active_for_tenant(
+            &self,
+            _tenant_id: &crate::domain::tenant::TenantId,
+        ) -> Result<Vec<crate::domain::workflow::WorkflowExecution>, RepositoryError> {
+            Ok(vec![])
+        }
+
+        async fn find_by_workflow_for_tenant(
+            &self,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _workflow_id: crate::domain::workflow::WorkflowId,
+            _limit: usize,
+            _offset: usize,
+        ) -> Result<Vec<crate::domain::workflow::WorkflowExecution>, RepositoryError> {
+            Ok(vec![])
+        }
+
+        async fn update_temporal_linkage_for_tenant(
+            &self,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _execution_id: ExecutionId,
+            _temporal_workflow_id: &str,
+            _temporal_run_id: &str,
+        ) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+
+        async fn append_event(
+            &self,
+            _execution_id: ExecutionId,
+            _sequence_number: i64,
+            _event_type: String,
+            _payload: serde_json::Value,
+            _iteration_number: Option<u8>,
+        ) -> Result<(), RepositoryError> {
+            Err(RepositoryError::Database("append failed".to_string()))
+        }
+
+        async fn find_events_by_execution(
+            &self,
+            _id: ExecutionId,
+            _limit: usize,
+            _offset: usize,
+        ) -> Result<Vec<crate::domain::workflow::WorkflowExecutionEventRecord>, RepositoryError>
+        {
+            Ok(vec![])
+        }
+
+        async fn count_by_workflow_for_tenant(
+            &self,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _workflow_id: crate::domain::workflow::WorkflowId,
+        ) -> Result<i64, RepositoryError> {
+            Ok(0)
+        }
+
+        async fn list_paginated_for_tenant(
+            &self,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _limit: usize,
+            _offset: usize,
+        ) -> Result<Vec<crate::domain::workflow::WorkflowExecution>, RepositoryError> {
+            Ok(vec![])
+        }
+
+        async fn list_paginated_all(
+            &self,
+            _limit: usize,
+            _offset: usize,
+        ) -> Result<Vec<crate::domain::workflow::WorkflowExecution>, RepositoryError> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handle_event_persists_and_publishes_workflow_event() {
+        let event_bus = Arc::new(EventBus::new(16));
+        let repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        let listener = TemporalEventListener::new(event_bus.clone(), repo);
+        let mut receiver = event_bus.subscribe();
+
+        let payload = TemporalEventPayload {
+            event_type: "WorkflowExecutionStarted".to_string(),
+            execution_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            temporal_sequence_number: 99,
+            workflow_id: Some("123e4567-e89b-12d3-a456-426614174000".to_string()),
+            state_name: None,
+            output: None,
+            error: None,
+            iteration_number: None,
+            final_blackboard: None,
+            artifacts: None,
+            agent_id: None,
+            code_diff: None,
+            parent_execution_id: None,
+            child_execution_id: None,
+            child_workflow_id: None,
+            mode: None,
+            result_key: None,
+            parent_state_name: None,
+            timestamp: "2026-02-19T12:00:00Z".to_string(),
+            ..Default::default()
+        };
+
+        let result_id = listener.handle_event(payload).await.unwrap();
+        assert_eq!(result_id, "550e8400-e29b-41d4-a716-446655440000");
+
+        match receiver.recv().await.unwrap() {
+            DomainEvent::Workflow(WorkflowEvent::WorkflowExecutionStarted {
+                execution_id, ..
+            }) => {
+                assert_eq!(execution_id.0.to_string(), result_id);
+            }
+            other => panic!("expected workflow event, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handle_event_refinement_applied_publishes_execution_event() {
+        let event_bus = Arc::new(EventBus::new(16));
+        let repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        let listener = TemporalEventListener::new(event_bus.clone(), repo);
+        let mut receiver = event_bus.subscribe();
+
+        let payload = TemporalEventPayload {
+            event_type: "RefinementApplied".to_string(),
+            execution_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            temporal_sequence_number: 5,
+            workflow_id: None,
+            state_name: None,
+            output: None,
+            error: None,
+            iteration_number: Some(2),
+            final_blackboard: None,
+            artifacts: None,
+            agent_id: Some("123e4567-e89b-12d3-a456-426614174000".to_string()),
+            code_diff: Some(serde_json::json!("updated prompt")),
+            parent_execution_id: None,
+            child_execution_id: None,
+            child_workflow_id: None,
+            mode: None,
+            result_key: None,
+            parent_state_name: None,
+            timestamp: "2026-02-19T12:00:00Z".to_string(),
+            ..Default::default()
+        };
+
+        let result_id = listener.handle_event(payload).await.unwrap();
+        assert_eq!(result_id, "550e8400-e29b-41d4-a716-446655440000");
+
+        match receiver.recv().await.unwrap() {
+            DomainEvent::Execution(ExecutionEvent::RefinementApplied {
+                execution_id,
+                iteration_number,
+                ..
+            }) => {
+                assert_eq!(execution_id.0.to_string(), result_id);
+                assert_eq!(iteration_number, 2);
+            }
+            other => panic!("expected execution refinement event, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handle_event_does_not_publish_when_append_fails() {
+        let event_bus = Arc::new(EventBus::new(16));
+        let listener = TemporalEventListener::new(event_bus.clone(), Arc::new(FailingAppendRepo));
+        let mut receiver = event_bus.subscribe();
+
+        let payload = TemporalEventPayload {
+            event_type: "WorkflowExecutionStarted".to_string(),
+            execution_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            temporal_sequence_number: 12,
+            workflow_id: Some("123e4567-e89b-12d3-a456-426614174000".to_string()),
+            state_name: None,
+            output: None,
+            error: None,
+            iteration_number: None,
+            final_blackboard: None,
+            artifacts: None,
+            agent_id: None,
+            code_diff: None,
+            parent_execution_id: None,
+            child_execution_id: None,
+            child_workflow_id: None,
+            mode: None,
+            result_key: None,
+            parent_state_name: None,
+            timestamp: "2026-02-19T12:00:00Z".to_string(),
+            ..Default::default()
+        };
+
+        let err = listener.handle_event(payload).await.unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Failed to persist execution event"));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    fn build_test_workflow(name: &str) -> Workflow {
+        let mut states = HashMap::new();
+        states.insert(
+            StateName::new("START").unwrap(),
+            WorkflowState {
+                kind: StateKind::System {
+                    command: "echo start".to_string(),
+                    env: HashMap::new(),
+                    workdir: None,
+                },
+                transitions: vec![TransitionRule {
+                    condition: TransitionCondition::Always,
+                    target: StateName::new("END").unwrap(),
+                    feedback: None,
+                }],
+                timeout: None,
+                max_state_visits: None,
+            },
+        );
+        states.insert(
+            StateName::new("END").unwrap(),
+            WorkflowState {
+                kind: StateKind::System {
+                    command: "echo end".to_string(),
+                    env: HashMap::new(),
+                    workdir: None,
+                },
+                transitions: vec![],
+                timeout: None,
+                max_state_visits: None,
+            },
+        );
+
+        Workflow::new(
+            WorkflowMetadata {
+                name: name.to_string(),
+                version: Some("1.0.0".to_string()),
+                description: None,
+                labels: HashMap::new(),
+                annotations: HashMap::new(),
+                input_schema: None,
+                output_schema: None,
+                output_template: None,
+            },
+            WorkflowSpec {
+                initial_state: StateName::new("START").unwrap(),
+                context: HashMap::new(),
+                states,
+                storage: Default::default(),
+                max_total_transitions: None,
+                default_schedule: None,
+                repositories: None,
+            },
+        )
+        .unwrap()
+    }
+
+    /// One release: the tenant, the person, the run and its Carbon Forge
+    /// choice.
+    type Release = (TenantId, Option<String>, uuid::Uuid, String);
+
+    /// Records each release of a run's execution token.
+    #[derive(Default)]
+    struct RecordingTokens {
+        released: std::sync::Mutex<Vec<Release>>,
+    }
+
+    #[async_trait]
+    impl crate::domain::execution_token::ExecutionTokens for RecordingTokens {
+        async fn mint_for_run(
+            &self,
+            _: &TenantId,
+            _: Option<&str>,
+            _: uuid::Uuid,
+            _: &str,
+            _: &crate::domain::execution::ExecutionContexts,
+            _: &crate::domain::run_tree::RunTree,
+            _: &[&'static str],
+        ) -> Result<(), crate::domain::run_tree::RunTreeError> {
+            Ok(())
+        }
+
+        async fn release_for_run(
+            &self,
+            tenant_id: &TenantId,
+            person: Option<&str>,
+            run: uuid::Uuid,
+            contexts: &crate::domain::execution::ExecutionContexts,
+        ) {
+            self.released.lock().unwrap().push((
+                tenant_id.clone(),
+                person.map(str::to_string),
+                run,
+                format!("{:?}", contexts.server("nuclear-notes")),
+            ));
+        }
+    }
+
+    /// AEGIS ADR-147 Update `execution-token-2026-10-17` X4: a run's
+    /// terminal event releases its execution token, as its person, with its
+    /// own `contexts`; a second terminal event of a run already ended
+    /// releases again (finding nothing), and a run naming no tree releases
+    /// nothing.
+    #[tokio::test]
+    async fn execution_token_released_on_the_terminal_event_of_a_run_naming_a_tree() {
+        let tenant_id = TenantId::from_string("tenant-blue").unwrap();
+        let workflow = build_test_workflow("listener-token");
+        let run = ExecutionId::new();
+        let mut execution = WorkflowExecution::new(
+            &workflow,
+            run,
+            json!({
+                "task": "ship",
+                "trees": [{ "workspace": "w", "path": "code/x", "revision": 1 }],
+                "contexts": { "nuclear-notes": "4f6b1c1e-2d3a-4b5c-8d7e-9f0a1b2c3d4e" }
+            }),
+        );
+        execution.initiating_user_sub = Some("the-person".to_string());
+        let treeless = ExecutionId::new();
+        let mut plain = WorkflowExecution::new(&workflow, treeless, json!({ "task": "ship" }));
+        plain.initiating_user_sub = Some("the-person".to_string());
+        let repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        repo.save_for_tenant(&tenant_id, &execution).await.unwrap();
+        repo.save_for_tenant(&tenant_id, &plain).await.unwrap();
+
+        let listener = TemporalEventListener::new(Arc::new(EventBus::new(16)), repo.clone());
+        let tokens = Arc::new(RecordingTokens::default());
+        listener.set_execution_tokens(tokens.clone());
+        let terminal = |id: ExecutionId, event_type: &str| TemporalEventPayload {
+            event_type: event_type.to_string(),
+            execution_id: id.to_string(),
+            temporal_sequence_number: 100,
+            workflow_id: Some(workflow.id.to_string()),
+            error: Some("it failed".to_string()),
+            timestamp: "2026-10-17T12:00:00Z".to_string(),
+            ..Default::default()
+        };
+        listener
+            .handle_event(terminal(run, "WorkflowExecutionCompleted"))
+            .await
+            .unwrap();
+        listener
+            .handle_event(terminal(run, "WorkflowExecutionFailed"))
+            .await
+            .unwrap();
+        listener
+            .handle_event(terminal(treeless, "WorkflowExecutionCompleted"))
+            .await
+            .unwrap();
+        let released = tokens.released.lock().unwrap().clone();
+        assert_eq!(
+            released.len(),
+            2,
+            "X4: the run's terminal events did not release its execution token: {released:?}"
+        );
+        for (tenant, person, released_run, contexts) in released {
+            assert_eq!(tenant, tenant_id);
+            assert_eq!(person.as_deref(), Some("the-person"));
+            assert_eq!(released_run, run.0);
+            assert!(contexts.contains("4f6b1c1e"), "{contexts}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handle_terminal_event_updates_persisted_status_for_non_local_tenant() {
+        let tenant_id = TenantId::from_string("tenant-blue").unwrap();
+        let workflow = build_test_workflow("listener-complete");
+        let execution_id = ExecutionId::new();
+        let execution = WorkflowExecution::new(&workflow, execution_id, json!({"task": "ship"}));
+        let repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        repo.save_for_tenant(&tenant_id, &execution).await.unwrap();
+
+        let event_bus = Arc::new(EventBus::new(16));
+        let listener = TemporalEventListener::new(event_bus.clone(), repo.clone());
+        let mut receiver = event_bus.subscribe();
+
+        let payload = TemporalEventPayload {
+            event_type: "WorkflowExecutionCompleted".to_string(),
+            execution_id: execution_id.to_string(),
+            temporal_sequence_number: 100,
+            workflow_id: Some(workflow.id.to_string()),
+            state_name: None,
+            output: None,
+            error: None,
+            iteration_number: None,
+            final_blackboard: Some(json!({"result": "done"})),
+            artifacts: Some(vec!["report.md".to_string()]),
+            agent_id: None,
+            code_diff: None,
+            parent_execution_id: None,
+            child_execution_id: None,
+            child_workflow_id: None,
+            mode: None,
+            result_key: None,
+            parent_state_name: None,
+            timestamp: "2026-02-19T12:00:00Z".to_string(),
+            ..Default::default()
+        };
+
+        listener.handle_event(payload).await.unwrap();
+
+        let saved = repo
+            .find_by_id_for_tenant(&tenant_id, execution_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.status,
+            crate::domain::execution::ExecutionStatus::Completed
+        );
+        assert_eq!(saved.blackboard.get("result"), Some(&json!("done")));
+        // Verify the execution is not visible under a different tenant's scope
+        let other_tenant = TenantId::from_string("tenant-red").unwrap();
+        assert!(
+            repo.find_by_id_for_tenant(&other_tenant, execution_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "cross-tenant lookup should return None for an execution owned by a different tenant"
+        );
+
+        match receiver.recv().await.unwrap() {
+            DomainEvent::Workflow(WorkflowEvent::WorkflowExecutionCompleted {
+                execution_id: published_id,
+                final_blackboard,
+                artifacts,
+                ..
+            }) => {
+                assert_eq!(published_id, execution_id);
+                assert_eq!(final_blackboard.get("result"), Some(&json!("done")));
+                assert_eq!(artifacts, Some(json!(["report.md"])));
+            }
+            other => panic!("expected workflow completion event, got {other:?}"),
+        }
+    }
+
+    /// The worker's payload for a state over its `max_state_visits`, as
+    /// `aegis-workflow.ts` emits it (8a9b9c1, lines 269-299).
+    fn visit_limit_payload(execution_id: ExecutionId, workflow: &Workflow) -> TemporalEventPayload {
+        serde_json::from_value(json!({
+            "event_type": "WorkflowStateVisitLimitExceeded",
+            "execution_id": execution_id.to_string(),
+            "temporal_sequence_number": 41,
+            "workflow_id": workflow.id.to_string(),
+            "timestamp": "2026-10-01T22:55:24.939Z",
+            "state_name": "END",
+            "max_visits": 2,
+            "actual_visits": 2
+        }))
+        .expect("the worker's visit-limit payload deserializes")
+    }
+
+    async fn running_execution(
+        tenant_id: &TenantId,
+    ) -> (
+        Workflow,
+        ExecutionId,
+        Arc<InMemoryWorkflowExecutionRepository>,
+    ) {
+        let workflow = build_test_workflow("listener-visit-limit");
+        let execution_id = ExecutionId::new();
+        let execution = WorkflowExecution::new(&workflow, execution_id, json!({"task": "loop"}));
+        let repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        repo.save_for_tenant(tenant_id, &execution).await.unwrap();
+        (workflow, execution_id, repo)
+    }
+
+    /// A state over its visit limit ends the workflow execution: the worker
+    /// returns without WorkflowExecutionFailed (8a9b9c1), so the
+    /// WorkflowStateVisitLimitExceeded event is the execution's failure, with
+    /// the state and the limit in its reason.
+    #[tokio::test]
+    async fn visit_limit_exceeded_event_fails_the_workflow_execution() {
+        let tenant_id = TenantId::from_string("tenant-blue").unwrap();
+        let (workflow, execution_id, repo) = running_execution(&tenant_id).await;
+        let event_bus = Arc::new(EventBus::new(16));
+        let listener = TemporalEventListener::new(event_bus.clone(), repo.clone());
+        let mut receiver = event_bus.subscribe();
+
+        listener
+            .handle_event(visit_limit_payload(execution_id, &workflow))
+            .await
+            .expect("the visit-limit event is handled");
+
+        let saved = repo
+            .find_by_id_for_tenant(&tenant_id, execution_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.status,
+            crate::domain::execution::ExecutionStatus::Failed
+        );
+        assert_eq!(saved.current_state.as_str(), "END");
+
+        match receiver.recv().await.unwrap() {
+            DomainEvent::Workflow(WorkflowEvent::WorkflowExecutionFailed {
+                execution_id: published_id,
+                reason,
+                ..
+            }) => {
+                assert_eq!(published_id, execution_id);
+                assert_eq!(
+                    reason,
+                    "State \"END\" exceeded max_state_visits limit of 2 (2 visits)"
+                );
+            }
+            other => panic!("expected workflow failure event, got {other:?}"),
+        }
+    }
+
+    /// A worker that also emits WorkflowExecutionFailed after the visit-limit
+    /// event (the peer `temporal-visit-limit-terminal`'s worker): the second
+    /// terminal event changes nothing and is not an error.
+    #[tokio::test]
+    async fn workflow_execution_failed_after_the_visit_limit_changes_nothing() {
+        let tenant_id = TenantId::from_string("tenant-blue").unwrap();
+        let (workflow, execution_id, repo) = running_execution(&tenant_id).await;
+        let event_bus = Arc::new(EventBus::new(16));
+        let listener = TemporalEventListener::new(event_bus.clone(), repo.clone());
+
+        listener
+            .handle_event(visit_limit_payload(execution_id, &workflow))
+            .await
+            .expect("the visit-limit event is handled");
+        let after_limit = repo
+            .find_by_id_for_tenant(&tenant_id, execution_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut receiver = event_bus.subscribe();
+
+        let failed = TemporalEventPayload {
+            event_type: "WorkflowExecutionFailed".to_string(),
+            execution_id: execution_id.to_string(),
+            temporal_sequence_number: 42,
+            workflow_id: Some(workflow.id.to_string()),
+            state_name: Some("START".to_string()),
+            error: Some("State \"END\" exceeded max_state_visits limit of 2".to_string()),
+            final_blackboard: Some(json!({"late": true})),
+            timestamp: "2026-10-01T22:55:25Z".to_string(),
+            ..Default::default()
+        };
+        listener
+            .handle_event(failed)
+            .await
+            .expect("a terminal event after the visit limit is not an error");
+
+        let saved = repo
+            .find_by_id_for_tenant(&tenant_id, execution_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.status,
+            crate::domain::execution::ExecutionStatus::Failed
+        );
+        assert_eq!(saved.current_state, after_limit.current_state);
+        assert_eq!(saved.blackboard.get("late"), None);
+        assert!(
+            receiver.try_recv().is_err(),
+            "no second terminal event is published"
+        );
+    }
+
+    /// One event as the worker emits it (`aegis-temporal-worker` `ad1ba6c`,
+    /// `src/workflows/aegis-workflow.ts`, `emit`): the common fields and the
+    /// event's own extra fields, nothing else.
+    fn worker_payload(
+        execution_id: ExecutionId,
+        workflow: &Workflow,
+        sequence: i64,
+        event_type: &str,
+        extra: serde_json::Value,
+    ) -> TemporalEventPayload {
+        let mut body = json!({
+            "event_type": event_type,
+            "execution_id": execution_id.to_string(),
+            "temporal_sequence_number": sequence,
+            "workflow_id": workflow.id.to_string(),
+            "timestamp": "2026-10-04T06:00:00.000Z",
+        });
+        for (key, value) in extra.as_object().expect("extra fields are an object") {
+            body[key] = value.clone();
+        }
+        serde_json::from_value(body).expect("the worker's payload deserializes")
+    }
+
+    /// AEGIS operations/known-defects-7: `aegis.execute.wait` answered the
+    /// initial state and `last_transition_at` equal to `started_at` for a
+    /// completed execution, because no state the worker entered reached the
+    /// row. Each WorkflowStateEntered moves the row (ADR-015, the engine's
+    /// step 5), and the terminal event, which names no state, leaves it at the
+    /// last state entered.
+    #[tokio::test]
+    async fn a_completed_execution_reports_the_last_state_the_worker_entered() {
+        let tenant_id = TenantId::from_string("tenant-blue").unwrap();
+        let (workflow, execution_id, repo) = running_execution(&tenant_id).await;
+        let started_at = repo
+            .find_by_id_for_tenant(&tenant_id, execution_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .started_at;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let listener = TemporalEventListener::new(Arc::new(EventBus::new(16)), repo.clone());
+
+        for (sequence, event_type, extra) in [
+            (0, "WorkflowExecutionStarted", json!({})),
+            (1, "WorkflowStateEntered", json!({"state_name": "START"})),
+            (
+                2,
+                "WorkflowStateExited",
+                json!({"state_name": "START", "output": {"status": "success"}}),
+            ),
+            (3, "WorkflowStateEntered", json!({"state_name": "END"})),
+            (
+                4,
+                "WorkflowStateExited",
+                json!({"state_name": "END", "output": {"status": "success"}}),
+            ),
+            (
+                5,
+                "WorkflowExecutionCompleted",
+                json!({"final_blackboard": {"END": {"status": "success"}}}),
+            ),
+        ] {
+            listener
+                .handle_event(worker_payload(
+                    execution_id,
+                    &workflow,
+                    sequence,
+                    event_type,
+                    extra,
+                ))
+                .await
+                .unwrap_or_else(|e| panic!("{event_type} is handled: {e}"));
+        }
+
+        let saved = repo
+            .find_by_id_for_tenant(&tenant_id, execution_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.status,
+            crate::domain::execution::ExecutionStatus::Completed
+        );
+        assert_eq!(saved.current_state.as_str(), "END");
+        assert!(
+            saved.last_transition_at > started_at,
+            "last_transition_at {} is after started_at {started_at}",
+            saved.last_transition_at
+        );
+    }
+
+    /// A running execution reports the state it is in.
+    #[tokio::test]
+    async fn a_state_entered_moves_a_running_execution() {
+        let tenant_id = TenantId::from_string("tenant-blue").unwrap();
+        let (workflow, execution_id, repo) = running_execution(&tenant_id).await;
+        let listener = TemporalEventListener::new(Arc::new(EventBus::new(16)), repo.clone());
+
+        listener
+            .handle_event(worker_payload(
+                execution_id,
+                &workflow,
+                3,
+                "WorkflowStateEntered",
+                json!({"state_name": "END"}),
+            ))
+            .await
+            .expect("the state entered is handled");
+
+        let saved = repo
+            .find_by_id_for_tenant(&tenant_id, execution_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.status,
+            crate::domain::execution::ExecutionStatus::Running
+        );
+        assert_eq!(saved.current_state.as_str(), "END");
+    }
+
+    /// A row already finished is left alone: a WorkflowStateEntered that
+    /// arrives after the terminal event changes neither its state nor its
+    /// time, and is still recorded and published.
+    #[tokio::test]
+    async fn a_state_entered_after_the_end_leaves_a_finished_execution_alone() {
+        let tenant_id = TenantId::from_string("tenant-blue").unwrap();
+        let (workflow, execution_id, repo) = running_execution(&tenant_id).await;
+        let event_bus = Arc::new(EventBus::new(16));
+        let listener = TemporalEventListener::new(event_bus.clone(), repo.clone());
+        listener
+            .handle_event(worker_payload(
+                execution_id,
+                &workflow,
+                5,
+                "WorkflowExecutionCompleted",
+                json!({"final_blackboard": {}}),
+            ))
+            .await
+            .expect("the completion is handled");
+        let finished = repo
+            .find_by_id_for_tenant(&tenant_id, execution_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut receiver = event_bus.subscribe();
+
+        listener
+            .handle_event(worker_payload(
+                execution_id,
+                &workflow,
+                6,
+                "WorkflowStateEntered",
+                json!({"state_name": "END"}),
+            ))
+            .await
+            .expect("a late state entered is not an error");
+
+        let saved = repo
+            .find_by_id_for_tenant(&tenant_id, execution_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.current_state, finished.current_state);
+        assert_eq!(saved.last_transition_at, finished.last_transition_at);
+        assert!(matches!(
+            receiver.recv().await.unwrap(),
+            DomainEvent::Workflow(WorkflowEvent::WorkflowStateEntered { .. })
+        ));
+    }
+
+    /// A Human state's exit carries who answered inside its `output`, beside
+    /// `response`, `feedback` and `timeout`; the mapped event names them in
+    /// `answered_by` and keeps the output whole.
+    #[test]
+    fn a_gate_exit_names_who_answered() {
+        let workflow = build_test_workflow("listener-gate-answerer");
+        let execution_id = ExecutionId::new();
+        let output = json!({
+            "response": "yes",
+            "timeout": false,
+            "answered_by": "person-sub",
+        });
+        let payload = worker_payload(
+            execution_id,
+            &workflow,
+            9,
+            "WorkflowStateExited",
+            json!({"state_name": "AWAIT_APPROVAL", "output": output}),
+        );
+
+        let event = TemporalEventMapper::to_domain_event(&payload).unwrap();
+        let WorkflowEvent::WorkflowStateExited {
+            output: mapped_output,
+            answered_by,
+            ..
+        } = event
+        else {
+            panic!("expected WorkflowStateExited, got {event:?}");
+        };
+        assert_eq!(answered_by.as_deref(), Some("person-sub"));
+        assert_eq!(mapped_output, output);
+    }
+
+    /// A state's exit that names no answerer maps to `answered_by: None`.
+    #[test]
+    fn a_state_exit_without_an_answerer_names_none() {
+        let workflow = build_test_workflow("listener-no-answerer");
+        let payload = worker_payload(
+            ExecutionId::new(),
+            &workflow,
+            9,
+            "WorkflowStateExited",
+            json!({"state_name": "AWAIT_APPROVAL", "output": {"response": "yes", "timeout": false}}),
+        );
+
+        let event = TemporalEventMapper::to_domain_event(&payload).unwrap();
+        let WorkflowEvent::WorkflowStateExited { answered_by, .. } = event else {
+            panic!("expected WorkflowStateExited, got {event:?}");
+        };
+        assert_eq!(answered_by, None);
+    }
+
+    /// The worker's Human state emits HumanInputRequested with the gate's
+    /// rendered prompt and its default response (`aegis-temporal-worker`
+    /// `bdc865ab`, `src/workflows/aegis-workflow.ts` 1052-1062). The mapper
+    /// answered "Unknown event_type" for it, the route answered 400 and the
+    /// run failed at its first gate.
+    #[test]
+    fn a_human_input_request_maps_to_the_gate_event() {
+        let workflow = build_test_workflow("listener-human-gate");
+        let execution_id = ExecutionId::new();
+        let payload = worker_payload(
+            execution_id,
+            &workflow,
+            7,
+            "HumanInputRequested",
+            json!({
+                "prompt": "Approve the requirements for the add command?",
+                "default_response": "reject",
+                "responses": ["yes", "no"],
+                "expires_at": "2026-10-04T07:00:00.000Z",
+            }),
+        );
+
+        let event = TemporalEventMapper::to_domain_event(&payload).unwrap();
+        let WorkflowEvent::WorkflowHumanInputRequested {
+            execution_id: mapped_id,
+            state_name,
+            prompt,
+            default_response,
+            responses,
+            expires_at,
+            requested_at,
+        } = event
+        else {
+            panic!("expected WorkflowHumanInputRequested, got {event:?}");
+        };
+        assert_eq!(mapped_id, execution_id);
+        assert_eq!(state_name, None);
+        assert_eq!(prompt, "Approve the requirements for the add command?");
+        assert_eq!(default_response.as_deref(), Some("reject"));
+        assert_eq!(responses, vec!["yes".to_string(), "no".to_string()]);
+        assert_eq!(
+            expires_at.map(|time| time.to_rfc3339()).as_deref(),
+            Some("2026-10-04T07:00:00+00:00")
+        );
+        assert_eq!(requested_at.to_rfc3339(), "2026-10-04T06:00:00+00:00");
+    }
+
+    #[test]
+    fn a_human_input_request_without_a_prompt_is_refused() {
+        let workflow = build_test_workflow("listener-human-gate");
+        let payload = worker_payload(
+            ExecutionId::new(),
+            &workflow,
+            7,
+            "HumanInputRequested",
+            json!({ "default_response": "reject" }),
+        );
+
+        let err = TemporalEventMapper::to_domain_event(&payload).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("prompt required for HumanInputRequested event"),
+            "unexpected refusal: {err}"
+        );
+    }
+}

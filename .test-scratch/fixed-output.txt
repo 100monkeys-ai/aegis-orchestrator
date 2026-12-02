@@ -1,0 +1,13 @@
+warning: function `agent` is never used
+   --> orchestrator/core/src/application/tool_invocation_service/gateway_wire_tests.rs:307:4
+    |
+307 | fn agent(tools: &[&str]) -> Agent {
+    |    ^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2204 filtered out; finished in 0.24s
+

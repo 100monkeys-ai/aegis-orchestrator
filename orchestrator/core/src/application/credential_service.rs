@@ -948,6 +948,26 @@ pub trait ToolCredentialSource: Send + Sync {
     /// The headers and dial URL for a person's, team's, or tenant's own MCP
     /// server, or `Ok(None)` when the caller may not use one. The secret
     /// JSON is not in the headers. The default answers none.
+    async fn owns_mcp_binding(
+        &self,
+        _tenant_id: &TenantId,
+        _user_id: &str,
+        _server: &str,
+        _chosen: CredentialBindingId,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn owns_mcp_binding(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+        server: &str,
+        chosen: CredentialBindingId,
+    ) -> anyhow::Result<bool> {
+        Ok(self.find_own_mcp_binding(tenant_id, user_id, server, Some(chosen)).await?.is_some())
+    }
+
     async fn own_mcp_handover(
         &self,
         _tenant_id: &TenantId,
@@ -1342,42 +1362,7 @@ impl ToolCredentialSource for StandardCredentialManagementService {
         chosen: Option<CredentialBindingId>,
     ) -> anyhow::Result<Option<crate::domain::own_mcp::OwnMcpHandover>> {
         use crate::domain::own_mcp::{substitute, OwnMcpHandover};
-        let mut bindings = self.repo.find_by_owner(tenant_id, user_id).await?;
-        for extra in self.repo.find_by_tenant(tenant_id).await? {
-            if !bindings.iter().any(|have| have.id == extra.id) {
-                bindings.push(extra);
-            }
-        }
-        let registered = self
-            .remote_grounding
-            .get()
-            .map(|handle| {
-                handle
-                    .servers
-                    .iter()
-                    .map(|server| server.name.clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let mut usable = Vec::new();
-        for binding in bindings {
-            if binding.provider.as_str() != server
-                || binding.credential_type != CredentialType::Secret
-                || binding.metadata.service_url.is_none()
-                || registered.iter().any(|name| name == server)
-            {
-                continue;
-            }
-            if self.may_use_on_call(user_id, &binding).await? {
-                usable.push(binding);
-            }
-        }
-        usable.sort_by_key(|binding| std::cmp::Reverse((binding.created_at, binding.id.0)));
-        let binding = match chosen {
-            Some(id) => usable.into_iter().find(|binding| binding.id == id),
-            None => usable.into_iter().next(),
-        };
-        let Some(binding) = binding else {
+        let Some(binding) = self.find_own_mcp_binding(tenant_id, user_id, server, chosen).await? else {
             return Ok(None);
         };
         let url = binding.metadata.service_url.clone().unwrap_or_default();
