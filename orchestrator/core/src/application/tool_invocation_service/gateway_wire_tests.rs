@@ -88,6 +88,10 @@ struct StubGateway {
     /// `server_url`) is recorded and refused with this `seal-refusal-code`
     /// and sentence, as the gateway answers R6: a server limiting requests.
     refuse_own_listings: Option<(&'static str, String)>,
+    /// When set, a listing of one server the platform registers (a bound
+    /// server with no `server_url`) is recorded and refused with this
+    /// `seal-refusal-code` and sentence: GitHub's server failing, say.
+    refuse_registered_listings: Option<(&'static str, String)>,
     received: Arc<StdMutex<Received>>,
 }
 
@@ -100,6 +104,7 @@ impl StubGateway {
             tools_for_credential: HashMap::new(),
             hang_bound_listings: None,
             refuse_own_listings: None,
+            refuse_registered_listings: None,
             received: Arc::new(StdMutex::new(Received::default())),
         }
     }
@@ -108,6 +113,13 @@ impl StubGateway {
     /// server; `listed` is notified once each such listing is received.
     fn hanging_bound_listings(mut self, listed: Arc<tokio::sync::Notify>) -> Self {
         self.hang_bound_listings = Some(listed);
+        self
+    }
+
+    /// The same stub, refusing every listing of one registered server with
+    /// `code` and `message`, as the gateway answers when that server fails.
+    fn refusing_registered_listings(mut self, code: &'static str, message: &str) -> Self {
+        self.refuse_registered_listings = Some((code, message.to_string()));
         self
     }
 
@@ -195,6 +207,16 @@ impl GrpcGatewayInvocationService for StubGateway {
         }
         if let Some((code, message)) = &self.refuse_own_listings {
             if listing.bound_servers.len() == 1 && !listing.bound_servers[0].server_url.is_empty() {
+                self.received.lock().unwrap().lists.push(listing);
+                let mut status = tonic::Status::new(tonic::Code::Unavailable, message.clone());
+                status
+                    .metadata_mut()
+                    .insert(super::gateway::REFUSAL_CODE_METADATA, code.parse().unwrap());
+                return Err(status);
+            }
+        }
+        if let Some((code, message)) = &self.refuse_registered_listings {
+            if listing.bound_servers.len() == 1 && listing.bound_servers[0].server_url.is_empty() {
                 self.received.lock().unwrap().lists.push(listing);
                 let mut status = tonic::Status::new(tonic::Code::Unavailable, message.clone());
                 status
@@ -5730,5 +5752,124 @@ async fn an_admitted_own_server_is_listed_and_an_unadmitted_one_is_not() {
         own_server_listings(&stub).len(),
         2,
         "the unadmitted profile dialled the server"
+    );
+}
+
+/// Zaru `tools-vanish-until-reselect` (conversation 1083b539, 2026-11-30
+/// 21:19:03Z; nuclear-vm-1 at 21:18:53Z: "the acting user's credential for a
+/// remote tool server could not be resolved; its tools are not listed
+/// server=github error=... status code 403"): a chosen binding of a server
+/// the platform registers whose credential cannot be read is answered in
+/// the conversation's listing as `unlisted`, with its binding and the
+/// reason, never only left out. A listing that silently lacks GitHub's
+/// tools while GitHub is connected and chosen reads to the companion as
+/// "no GitHub tool is listed to me", and the person reselects the context
+/// to get them back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chosen_registered_servers_unreadable_credential_is_answered_unlisted_with_its_reason() {
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let h = remote_harness(&url, &tls, &vault, vec!["*"]).await;
+    let chosen = vault
+        .bind(
+            &h.tenant,
+            USER,
+            SERVER,
+            CredentialType::Secret,
+            &[("value", CHOSEN)],
+            &[],
+        )
+        .await;
+    // The vault no longer answers the binding's value: OpenBao refusing
+    // every read while the orchestrator's token is expired.
+    let path = vault.bindings.0.read().await[&chosen].secret_path.clone();
+    vault
+        .secrets
+        .delete_secret(
+            &path.effective_mount(),
+            &path.path,
+            &AccessContext::system("wire-test"),
+        )
+        .await
+        .unwrap();
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), &["*"])
+        .await;
+
+    let answered = h
+        .listing_with_meta(
+            &token,
+            Some(meta_choosing(json!(chosen.0.to_string()))),
+            "unreadable",
+        )
+        .await
+        .expect("the conversation's listing answers though a credential was unreadable");
+    assert!(
+        names(&answered.tools).is_empty(),
+        "a tool of a server whose credential was unreadable was answered: {:?}",
+        names(&answered.tools)
+    );
+    assert_eq!(
+        answered.unlisted,
+        vec![super::UnlistedServer {
+            server: SERVER.to_string(),
+            binding_id: chosen.0.to_string(),
+            code: "UPSTREAM_UNAVAILABLE".to_string(),
+            message: format!(
+                "Your '{SERVER}' credential could not be read just now, so its tools could not be listed. Ask again in a moment."
+            ),
+        }],
+        "the chosen server's unreadable credential was not answered with its reason"
+    );
+}
+
+/// The same for a registered server the gateway cannot list (the server
+/// failing or limiting requests): `unlisted` with the gateway's code and
+/// sentence, as a person's own server is answered (AEGIS ADR-137 R6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chosen_registered_server_the_gateway_cannot_list_is_answered_unlisted_with_its_reason() {
+    let failing = "The 'notes' server did not answer its tool listing.";
+    let stub = StubGateway::new(vec![], remote_result())
+        .refusing_registered_listings("UPSTREAM_UNAVAILABLE", failing);
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let h = remote_harness(&url, &tls, &vault, vec!["*"]).await;
+    let chosen = vault
+        .bind(
+            &h.tenant,
+            USER,
+            SERVER,
+            CredentialType::Secret,
+            &[("value", CHOSEN)],
+            &[],
+        )
+        .await;
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), &["*"])
+        .await;
+
+    let answered = h
+        .listing_with_meta(
+            &token,
+            Some(meta_choosing(json!(chosen.0.to_string()))),
+            "refused",
+        )
+        .await
+        .expect("the conversation's listing answers though the gateway refused one server");
+    assert!(
+        names(&answered.tools).is_empty(),
+        "a tool of a server that could not be listed was answered: {:?}",
+        names(&answered.tools)
+    );
+    assert_eq!(
+        answered.unlisted,
+        vec![super::UnlistedServer {
+            server: SERVER.to_string(),
+            binding_id: chosen.0.to_string(),
+            code: "UPSTREAM_UNAVAILABLE".to_string(),
+            message: failing.to_string(),
+        }],
+        "the chosen server's failed listing was not answered with its reason"
     );
 }
