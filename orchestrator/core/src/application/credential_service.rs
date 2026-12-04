@@ -538,6 +538,16 @@ pub struct StoreOwnMcpServer {
     pub secret: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
+/// The settings an own MCP server is dialled with: its name, label,
+/// address and template.
+#[derive(Clone, Copy)]
+struct OwnServerSettings<'a> {
+    name: &'a str,
+    label: &'a str,
+    url: &'a str,
+    template: Option<&'a crate::domain::own_mcp::CredentialTemplate>,
+}
+
 /// What [`CredentialManagementService::update_own_mcp_server`] changes on
 /// an own MCP server (AEGIS ADR-137 R1, R2; ADR-158 R14, R15). A field left
 /// `None` keeps its stored value. The token or the secret JSON is not here:
@@ -2722,10 +2732,7 @@ impl StandardCredentialManagementService {
     async fn check_own_credential(
         &self,
         stage: crate::domain::own_mcp::OwnMcpStage,
-        name: &str,
-        label: &str,
-        url: &str,
-        template: Option<&crate::domain::own_mcp::CredentialTemplate>,
+        server: OwnServerSettings<'_>,
         value: &SensitiveString,
         reserved: &[String],
     ) -> Result<
@@ -2736,6 +2743,12 @@ impl StandardCredentialManagementService {
         crate::domain::own_mcp::OwnMcpRefusal,
     > {
         use crate::domain::own_mcp::{prepare_own_mcp, OwnMcpRefusal, TEMPLATE_NEEDS_SECRET};
+        let OwnServerSettings {
+            name,
+            label,
+            url,
+            template,
+        } = server;
         let secret = match template {
             None => None,
             Some(_) => {
@@ -3537,10 +3550,12 @@ impl CredentialManagementService for StandardCredentialManagementService {
             let (prepared, tools) = self
                 .check_own_credential(
                     OwnMcpStage::Edit,
-                    &name,
-                    &label,
-                    &url,
-                    template.as_ref(),
+                    OwnServerSettings {
+                        name: &name,
+                        label: &label,
+                        url: &url,
+                        template: template.as_ref(),
+                    },
                     &value,
                     &reserved,
                 )
@@ -3595,10 +3610,12 @@ impl CredentialManagementService for StandardCredentialManagementService {
         let (_, tools) = self
             .check_own_credential(
                 OwnMcpStage::List,
-                binding.provider.as_str(),
-                &binding.metadata.label,
-                binding.metadata.service_url.as_deref().unwrap_or_default(),
-                binding.metadata.credential_template.as_ref(),
+                OwnServerSettings {
+                    name: binding.provider.as_str(),
+                    label: &binding.metadata.label,
+                    url: binding.metadata.service_url.as_deref().unwrap_or_default(),
+                    template: binding.metadata.credential_template.as_ref(),
+                },
                 &value,
                 &[],
             )
@@ -4188,10 +4205,12 @@ impl CredentialManagementService for StandardCredentialManagementService {
             let (prepared, tools) = self
                 .check_own_credential(
                     crate::domain::own_mcp::OwnMcpStage::Replace,
-                    binding.provider.as_str(),
-                    &binding.metadata.label,
-                    binding.metadata.service_url.as_deref().unwrap_or_default(),
-                    binding.metadata.credential_template.as_ref(),
+                    OwnServerSettings {
+                        name: binding.provider.as_str(),
+                        label: &binding.metadata.label,
+                        url: binding.metadata.service_url.as_deref().unwrap_or_default(),
+                        template: binding.metadata.credential_template.as_ref(),
+                    },
                     &new_value,
                     &[],
                 )
