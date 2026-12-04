@@ -449,16 +449,19 @@ impl ToolInvocationService {
                     .and_then(|execution| execution.input.profile()),
             )
             .await;
-        tools.extend(
-            self.listed_own_mcp_tools(
+        // A run's listing has no channel for a server it could not list;
+        // the failure is logged where it happens and the call of that
+        // server's tool answers its own refusal.
+        let (own_tools, _unlisted) = self
+            .listed_own_mcp_tools(
                 tenant_id,
                 person,
                 &security_context,
                 &contexts_as_choices(&contexts_of_run),
                 own_families.as_deref(),
             )
-            .await,
-        );
+            .await;
+        tools.extend(own_tools);
         let mut tools: Vec<_> = tools
             .into_iter()
             .filter(|tool| {
@@ -1544,17 +1547,18 @@ impl ToolInvocationService {
             .await?;
         // AEGIS ADR-137 R8, R9: each own-server binding the conversation
         // named, one listing per binding, and only a server this context
-        // and the profile admit.
-        listed.extend(
-            self.listed_own_mcp_tools(
+        // and the profile admit. R6: one that cannot be listed is answered
+        // with its reason.
+        let (own_tools, unlisted) = self
+            .listed_own_mcp_tools(
                 &session.tenant_id,
                 session.user_id.as_deref(),
                 &session.security_context,
                 &choices,
                 own_families.as_deref(),
             )
-            .await,
-        );
+            .await;
+        listed.extend(own_tools);
         // AEGIS ADR-140 D7: and only those the profile admits.
         if let Some(profile) = profile {
             self.narrow_by_profile(
@@ -1567,7 +1571,7 @@ impl ToolInvocationService {
         }
         Ok(ContextToolListing {
             tools: listed,
-            unlisted: Vec::new(),
+            unlisted,
         })
     }
 
@@ -1594,6 +1598,9 @@ impl ToolInvocationService {
     /// R8). A context that does not admit own servers, a profile that does
     /// not name the server, and another person's personal binding list
     /// nothing and are not dialled. The secret JSON is not on the request.
+    /// Each binding whose tools could not be listed, its binding unreadable
+    /// or its listing refused, is answered in the second list with its
+    /// reason (R6), and logged.
     async fn listed_own_mcp_tools(
         &self,
         tenant_id: &TenantId,
@@ -1601,17 +1608,21 @@ impl ToolInvocationService {
         security_context: &crate::domain::security_context::SecurityContext,
         choices: &serde_json::Map<String, Value>,
         admitted_families: Option<&[String]>,
-    ) -> Vec<crate::infrastructure::tool_router::ToolMetadata> {
+    ) -> (
+        Vec<crate::infrastructure::tool_router::ToolMetadata>,
+        Vec<UnlistedServer>,
+    ) {
         if !self.admits_own_servers(&security_context.name) {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let (Some(user_id), Some(source)) = (user_id, self.tool_credentials.as_ref()) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         if self.seal_gateway_url.is_none() || !self.gateway_channel_is_confidential() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let mut listed = Vec::new();
+        let mut unlisted = Vec::new();
         for (server, choice) in choices {
             if self.remote_tool_servers.iter().any(|name| name == server)
                 || crate::infrastructure::tool_router::is_builtin_family(server)
@@ -1636,6 +1647,11 @@ impl ToolInvocationService {
                             error = %e,
                             "an own server's binding could not be read; its tools are not listed"
                         );
+                        unlisted.push(unlisted_server(
+                            server,
+                            &id,
+                            &SealSessionError::InternalError(e.to_string()),
+                        ));
                         continue;
                     }
                 };
@@ -1673,6 +1689,7 @@ impl ToolInvocationService {
                             error = %e,
                             "SEAL gateway tool enumeration of an own server failed; its tools are not listed"
                         );
+                        unlisted.push(unlisted_server(server, &id, &e));
                         continue;
                     }
                 };
@@ -1687,7 +1704,7 @@ impl ToolInvocationService {
                 }
             }
         }
-        listed
+        (listed, unlisted)
     }
 
     /// The tools of each remote server `choices` names with a binding,
@@ -2278,6 +2295,33 @@ fn parse_gateway_result(result_json: &str) -> Result<serde_json::Value, SealSess
 /// retry"; the server's own error, as invalid arguments with its text; an
 /// upstream or rate limit, as the upstream's failure. A failure with no code
 /// is internal: its detail goes to the operator's log only.
+/// `server`'s binding `binding` as unlisted, by `error`: an upstream refusal
+/// carries the gateway's own sentence for the person's server (AEGIS ADR-137
+/// R6: "The '<server>' server is limiting requests.", or the generic upstream
+/// sentence), every other failure the code and caller-facing sentence of its
+/// refusal, an internal failure's detail never.
+fn unlisted_server(
+    server: &str,
+    binding: &crate::domain::credential::CredentialBindingId,
+    error: &SealSessionError,
+) -> UnlistedServer {
+    let (code, message) = match error {
+        SealSessionError::UpstreamUnavailable(sentence) => {
+            ("UPSTREAM_UNAVAILABLE".to_string(), sentence.clone())
+        }
+        other => {
+            let refusal = other.refusal();
+            (refusal.code.to_string(), refusal.message)
+        }
+    };
+    UnlistedServer {
+        server: server.to_string(),
+        binding_id: binding.0.to_string(),
+        code,
+        message,
+    }
+}
+
 pub(super) fn gateway_refusal(
     rpc: &str,
     tool_name: &str,
