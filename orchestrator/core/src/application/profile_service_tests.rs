@@ -803,6 +803,8 @@ async fn deleting_a_profile_revokes_its_standing_choices() {
 /// tools until the person chose the binding by hand.
 #[tokio::test]
 async fn a_team_profile_names_and_runs_the_persons_own_personal_binding() {
+    use super::RunProfiles;
+
     let h = harness().await;
     let owner = person(OWNER);
     let team = TenantId::from_realm_slug("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
