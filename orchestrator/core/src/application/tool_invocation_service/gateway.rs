@@ -2284,17 +2284,6 @@ fn parse_gateway_result(result_json: &str) -> Result<serde_json::Value, SealSess
     serde_json::from_str(result_json).map_err(|e| SealSessionError::InternalError(e.to_string()))
 }
 
-/// What the caller is answered for a gateway RPC that failed with `status`
-/// (AEGIS ADR-132 H5; ADR-035 R5 and its rows for the gateway). A refusal
-/// carries its R5 code in [`REFUSAL_CODE_METADATA`] and its caller-facing
-/// text as the message, and is answered by that code's row, never as a tool
-/// that does not exist. What an agent's inner loop sees (ADR-035 R7) is the
-/// `shown` error of each: a refusal the agent cannot cure by retrying (no
-/// binding, a refused credential, a tool the server does not have) is shown
-/// as a not-found, which the loop feeds back as "not available, do not
-/// retry"; the server's own error, as invalid arguments with its text; an
-/// upstream or rate limit, as the upstream's failure. A failure with no code
-/// is internal: its detail goes to the operator's log only.
 /// `server`'s binding `binding` as unlisted, by `error`: an upstream refusal
 /// carries the gateway's own sentence for the person's server (AEGIS ADR-137
 /// R6: "The '`server`' server is limiting requests.", or the generic upstream
@@ -2322,6 +2311,17 @@ fn unlisted_server(
     }
 }
 
+/// What the caller is answered for a gateway RPC that failed with `status`
+/// (AEGIS ADR-132 H5; ADR-035 R5 and its rows for the gateway). A refusal
+/// carries its R5 code in [`REFUSAL_CODE_METADATA`] and its caller-facing
+/// text as the message, and is answered by that code's row, never as a tool
+/// that does not exist. What an agent's inner loop sees (ADR-035 R7) is the
+/// `shown` error of each: a refusal the agent cannot cure by retrying (no
+/// binding, a refused credential, a tool the server does not have) is shown
+/// as a not-found, which the loop feeds back as "not available, do not
+/// retry"; the server's own error, as invalid arguments with its text; an
+/// upstream or rate limit, as the upstream's failure. A failure with no code
+/// is internal: its detail goes to the operator's log only.
 pub(super) fn gateway_refusal(
     rpc: &str,
     tool_name: &str,
