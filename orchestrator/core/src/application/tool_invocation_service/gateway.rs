@@ -112,6 +112,31 @@ const GATEWAY_LIST_TOOLS_TIMEOUT: Duration = Duration::from_secs(5);
 /// caller invoked a gateway-routed tool and we cannot silently drop the call.
 const GATEWAY_INVOKE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A conversation's listing of its chosen contexts' tools (AEGIS ADR-132
+/// S8, ADR-137 R8): the tools, and each chosen own server whose tools could
+/// not be listed for this request with the reason (ADR-137 R6). An own
+/// server that cannot be listed is answered, never left out silently: a
+/// listing that merely lacked its tools reads to the caller as "no such
+/// tools", and the companion then tells the person the server is not
+/// connected.
+#[derive(Debug, Clone, Default)]
+pub struct ContextToolListing {
+    pub tools: Vec<crate::infrastructure::tool_router::ToolMetadata>,
+    pub unlisted: Vec<UnlistedServer>,
+}
+
+/// One chosen own-server binding whose tools could not be listed: the
+/// server's name, the binding chosen, and the refusal's stable code and
+/// caller-facing sentence (the gateway's R6 sentence where it gave one,
+/// else the fixed sentence of the failure's class).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UnlistedServer {
+    pub server: String,
+    pub binding_id: String,
+    pub code: String,
+    pub message: String,
+}
+
 impl ToolInvocationService {
     /// Put the operator token in `request`'s `authorization` metadata, as
     /// `Bearer <token>`. Without configured credentials the request goes
@@ -1444,7 +1469,7 @@ impl ToolInvocationService {
         &self,
         envelope: &(impl EnvelopeVerifier + Send + Sync),
         meta: Option<&Value>,
-    ) -> Result<Vec<crate::infrastructure::tool_router::ToolMetadata>, SealSessionError> {
+    ) -> Result<ContextToolListing, SealSessionError> {
         let mut session = self
             .seal_session_repo
             .find_active_by_security_token(envelope.security_token())
@@ -1540,7 +1565,10 @@ impl ToolInvocationService {
             )
             .await;
         }
-        Ok(listed)
+        Ok(ContextToolListing {
+            tools: listed,
+            unlisted: Vec::new(),
+        })
     }
 
     /// The families a profile admits, when a profile is in effect. `None`
