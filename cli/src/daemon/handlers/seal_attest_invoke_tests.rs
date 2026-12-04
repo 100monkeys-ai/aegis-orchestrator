@@ -167,7 +167,7 @@ async fn attest_binding_binds_the_authenticated_subject_whatever_the_body() {
             ("names no user", json!({})),
             ("names someone else", json!({"user_id": SOMEONE_ELSE})),
         ] {
-            let binding = attest_binding(no_lookup(), Some(&caller), &mcp_body("k", extra))
+            let binding = attest_binding(no_lookup(), Some(&caller), None, &mcp_body("k", extra))
                 .await
                 .unwrap_or_else(|e| panic!("{who} attests: {e:?}"));
             assert_eq!(
@@ -497,7 +497,7 @@ async fn attest_through(
     let key = SigningKey::from_bytes(&[42u8; 32]);
     let request = mcp_body(&STANDARD.encode(key.verifying_key().as_bytes()), json!({}));
     let caller = key_caller().await;
-    let binding = attest_binding(no_lookup(), Some(&caller), &request)
+    let binding = attest_binding(no_lookup(), Some(&caller), None, &request)
         .await
         .expect("the key attests");
     // The route's mapping of the body and the binding (`attest_seal_handler`).
@@ -1755,7 +1755,7 @@ async fn attest_as(caller: &AttestCaller, body: Value) -> Attested {
     let attestation = AttestationServiceImpl::new(contexts, sessions.clone(), issuer);
     let request: HttpAttestationRequest =
         serde_json::from_value(body).expect("the caller's body parses");
-    let binding = attest_binding(no_lookup(), Some(caller), &request)
+    let binding = attest_binding(no_lookup(), Some(caller), None, &request)
         .await
         .expect("the caller is bound");
     let result = attestation

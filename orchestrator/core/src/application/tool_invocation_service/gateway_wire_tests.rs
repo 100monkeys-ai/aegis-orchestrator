@@ -605,6 +605,9 @@ struct Setup {
     contexts: Option<Value>,
     /// Whether the SEAL middleware keeps a nonce store (replay protection).
     replay_protection: bool,
+    /// The tenant the sessions and executions act in; `USER`'s personal
+    /// tenant when none.
+    tenant: Option<TenantId>,
 }
 
 impl Setup {
@@ -622,12 +625,16 @@ impl Setup {
             agent_contexts: Vec::new(),
             contexts: None,
             replay_protection: false,
+            tenant: None,
         }
     }
 }
 
 async fn harness(setup: Setup) -> Harness {
-    let tenant = TenantId::for_consumer_user(USER).unwrap();
+    let tenant = setup
+        .tenant
+        .clone()
+        .unwrap_or_else(|| TenantId::for_consumer_user(USER).unwrap());
     let agent = agent_with_contexts(&setup.agent_tools, &setup.agent_contexts);
     let agent_id = agent.id;
     let workflow_executions =
@@ -5217,6 +5224,113 @@ async fn an_own_server_of_another_account_is_neither_listed_nor_called() {
     assert!(
         own_server_listings(&stub).is_empty(),
         "another account's server was listed through the gateway"
+    );
+}
+
+/// AEGIS ADR-158 R14, Zaru ADR-0085 W3 and W4: a conversation in a team
+/// workspace acts in the team's tenant, and the person's personal own
+/// server, kept in their personal tenant, is still theirs there: the
+/// conversation lists it and the invoke route calls it. Another member's
+/// personal server, chosen by its binding, is not listed, and no call or
+/// listing carries its credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_team_conversation_lists_and_calls_the_persons_own_personal_server_and_no_other_members()
+{
+    use crate::domain::own_mcp::OwnMcpListing;
+
+    let team_tenant = crate::domain::team::TeamSlug::new(crate::domain::team::TeamId::new())
+        .to_tenant_id()
+        .unwrap();
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let listing: Arc<dyn OwnMcpListing> = Arc::new(OneToolListing);
+    assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        tenant: Some(team_tenant.clone()),
+        ..Setup::gateway(&url)
+    })
+    .await;
+    h.service.admit_own_servers(CONTEXT);
+    let personal = TenantId::for_consumer_user(USER).unwrap();
+    let own = store_acme(&vault, &personal, USER, "whoami").await;
+    let others = store_acme(
+        &vault,
+        &TenantId::for_consumer_user("user-2").unwrap(),
+        "user-2",
+        "theirs",
+    )
+    .await;
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), PLAN_PATTERNS)
+        .await;
+    let meta = |id: &CredentialBindingId| Some(json!({ "contexts": { "acme": id.0.to_string() } }));
+
+    let listed = h
+        .list_with_meta(&token, meta(&own.id), "team-own")
+        .await
+        .expect("the team conversation lists");
+    assert_eq!(
+        names(&listed),
+        vec!["acme.whoami"],
+        "the person's personal server was not listed in the team conversation"
+    );
+    if let Err(e) = h
+        .route_with_meta(&token, "acme.whoami", meta(&own.id))
+        .await
+    {
+        panic!(
+            "the person's personal server was refused in the team conversation: {} {}",
+            e.refusal().code,
+            e.refusal().message
+        );
+    }
+    let sent = stub.received.lock().unwrap().tools.clone();
+    assert_eq!(sent.len(), 1, "the call was dialled once");
+    assert_eq!(sent[0].server_url, "https://mcp.example.com/mcp");
+    assert_eq!(
+        sent[0].tenant_id,
+        team_tenant.as_str(),
+        "the call did not act in the team's tenant"
+    );
+
+    let dialled = own_server_listings(&stub).len();
+    let listed = h
+        .list_with_meta(&token, meta(&others.id), "team-other")
+        .await
+        .expect("the team conversation lists");
+    assert!(
+        !names(&listed).iter().any(|name| name.starts_with("acme.")),
+        "another member's personal server was listed: {:?}",
+        names(&listed)
+    );
+    // Naming the other member's binding never reaches it: the call is
+    // refused, or runs with the person's own binding, never with theirs.
+    let _ = h
+        .service
+        .invoke_tool_with_meta(
+            &RouteEnvelope {
+                token: token.clone().into(),
+                tool: "acme.theirs".to_string(),
+                args: json!({ "query": "q", "_own_mcp_binding": others.id.0.to_string() }),
+                nonce: uuid::Uuid::new_v4().to_string(),
+            },
+            meta(&others.id).as_ref(),
+        )
+        .await;
+    assert!(
+        stub.received.lock().unwrap().tools.iter().all(|call| call
+            .credential_headers
+            .iter()
+            .all(|header| !(header.name == "X-Own" && header.value == "theirs"))),
+        "another member's personal server was called with their credential"
+    );
+    assert_eq!(
+        own_server_listings(&stub).len(),
+        dialled,
+        "another member's personal server was listed through the gateway"
     );
 }
 
