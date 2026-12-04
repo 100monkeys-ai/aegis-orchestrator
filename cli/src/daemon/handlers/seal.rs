@@ -16,7 +16,7 @@ use aegis_orchestrator_core::domain::iam::{IdentityKind, RealmKind, UserIdentity
 use aegis_orchestrator_core::domain::shared_kernel::ExecutionId;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::presentation::tenant_middleware::{
-    consumer_team_switch, TeamSwitchRefusal, TenantMiddlewareState,
+    consumer_team_tenant, TenantMiddlewareState,
 };
 
 use aegis_orchestrator_core::domain::operator_escalation::OperatorEscalation;
@@ -458,19 +458,21 @@ pub(crate) struct AttestBinding {
 
 /// The team tenant a consumer's or tenant user's request acts in when it
 /// names one in `X-Tenant-Id` (AEGIS ADR-111; Zaru ADR-0085 W3): the tenant
-/// middleware's own decision, [`consumer_team_switch`], since this route and
+/// middleware's own decision, [`consumer_team_tenant`], since this route and
 /// `/v1/seal/tools` are exempt from that middleware. An Active member of the
-/// team acts in its tenant and the switch is audited; any other value is
-/// refused as the middleware refuses it, never attested in the caller's own
-/// tenant. `Ok(None)` with no header, no authenticated caller (refused
-/// later), a key holding an operator escalation (bound to its home tenant,
-/// ADR-129 D14), or a service account or operator (who name a tenant in the
-/// body, ADR-100).
+/// team acts in its tenant and the switch is audited; any other value, and a
+/// suspended colony, is refused as the middleware refuses it (the same
+/// status and body), never attested in the caller's own tenant. `Ok(None)`
+/// with no header, no authenticated caller (refused later), a key holding an
+/// operator escalation (bound to its home tenant, ADR-129 D14), or a service
+/// account or operator (who name a tenant in the body, ADR-100).
 pub(crate) async fn attest_team_tenant(
     switch: &TenantMiddlewareState,
     caller: Option<&AttestCaller>,
+    method: &axum::http::Method,
+    path: &str,
     headers: &HeaderMap,
-) -> Result<Option<TenantId>, TeamSwitchRefusal> {
+) -> Result<Option<TenantId>, axum::response::Response> {
     let Some(caller) = caller.filter(|caller| caller.escalation.is_none()) else {
         return Ok(None);
     };
@@ -479,11 +481,13 @@ pub(crate) async fn attest_team_tenant(
     };
     match caller.identity.identity_kind {
         IdentityKind::ConsumerUser { .. } | IdentityKind::TenantUser { .. } => {
-            consumer_team_switch(
+            consumer_team_tenant(
                 switch,
                 &caller.identity,
                 &identity_tenant(&caller.identity),
                 requested,
+                method,
+                path,
             )
             .await
             .map(Some)
@@ -626,12 +630,18 @@ pub(crate) async fn attest_seal_handler(
         None => (None, AttestingCredential::ApiKey { profile: None }),
     };
 
-    let acting =
-        match attest_team_tenant(&state.tenant_middleware_state(), caller.as_ref(), &headers).await
-        {
-            Ok(acting) => acting,
-            Err(refusal) => return refusal.into_response(),
-        };
+    let acting = match attest_team_tenant(
+        &state.tenant_middleware_state(),
+        caller.as_ref(),
+        &axum::http::Method::POST,
+        "/v1/seal/attest",
+        &headers,
+    )
+    .await
+    {
+        Ok(acting) => acting,
+        Err(refusal) => return refusal.into_response(),
+    };
 
     let lookup = |exec_id: ExecutionId| {
         let svc = state.execution_service.clone();
@@ -1112,22 +1122,22 @@ pub(crate) async fn list_seal_tools_handler(
                 tenant_id: None,
                 task_summary: None,
             };
-            let acting =
-                match attest_team_tenant(&state.tenant_middleware_state(), Some(&caller), &headers)
-                    .await
-                {
-                    Ok(acting) => acting,
-                    Err(refusal) => return refusal.into_response(),
-                };
-            let no_execution = |_: ExecutionId| async { Err::<TenantId, ()>(()) };
-            let person = match attest_binding(
-                no_execution,
+            let acting = match attest_team_tenant(
+                &state.tenant_middleware_state(),
                 Some(&caller),
-                acting.as_ref(),
-                &request,
+                &axum::http::Method::GET,
+                "/v1/seal/tools",
+                &headers,
             )
             .await
             {
+                Ok(acting) => acting,
+                Err(refusal) => return refusal.into_response(),
+            };
+            let no_execution = |_: ExecutionId| async { Err::<TenantId, ()>(()) };
+            let binding =
+                attest_binding(no_execution, Some(&caller), acting.as_ref(), &request).await;
+            let person = match binding {
                 Ok(binding) => listing_person(&binding, security_context),
                 Err(err) => Err(err.message()),
             };

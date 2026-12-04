@@ -3501,6 +3501,105 @@ async fn inside_an_execution_the_records_choice_governs_and_meta_is_ignored() {
     );
 }
 
+/// AEGIS ADR-158 R14, Zaru ADR-0085 W4: in a team-workspace conversation
+/// (a SEAL session acting in the team's tenant), the person's own binding of
+/// a server the platform registers (GitHub, Carbon Forge), kept in their
+/// personal tenant, is theirs: the conversation's listing lists it with its
+/// credential and the invoke route calls it with that credential, in the
+/// team's tenant. Another member's personal binding, chosen by its id, is
+/// neither listed nor sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_team_conversation_lists_and_calls_the_persons_own_registered_server_binding() {
+    const THEIRS: &str = "Mk-another-members-token";
+    let team_tenant = crate::domain::team::TeamSlug::new(crate::domain::team::TeamId::new())
+        .to_tenant_id()
+        .unwrap();
+    let stub = StubGateway::new(vec![listed("ext.lookup", "workflow")], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        remote_servers: vec![SERVER.to_string()],
+        tenant: Some(team_tenant.clone()),
+        ..Setup::gateway(&url)
+    })
+    .await;
+    let own = vault
+        .bind(
+            &TenantId::for_consumer_user(USER).unwrap(),
+            USER,
+            SERVER,
+            CredentialType::Secret,
+            &[("value", CHOSEN)],
+            &[],
+        )
+        .await;
+    let theirs = vault
+        .bind(
+            &TenantId::for_consumer_user("user-2").unwrap(),
+            "user-2",
+            SERVER,
+            CredentialType::Secret,
+            &[("value", THEIRS)],
+            &[],
+        )
+        .await;
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), &["*"])
+        .await;
+    let meta = |id: CredentialBindingId| Some(meta_choosing(json!(id.0.to_string())));
+
+    let listed = h
+        .list_with_meta(&token, meta(own), "team-registered")
+        .await
+        .expect("the team conversation lists");
+    assert_eq!(
+        names(&listed),
+        vec![format!("{SERVER}.lookup")],
+        "the person's own binding was not listed in the team conversation"
+    );
+    h.route_with_meta(&token, &format!("{SERVER}.pages.read"), meta(own))
+        .await
+        .expect("the person's own binding is called in the team conversation");
+    {
+        let received = stub.received.lock().unwrap();
+        assert_eq!(received.tools.len(), 1, "the call was dialled once");
+        assert_eq!(received.tools[0].credential.as_ref().unwrap().value, CHOSEN);
+        assert_eq!(received.tools[0].tenant_id, team_tenant.as_str());
+    }
+
+    let listed = h
+        .list_with_meta(&token, meta(theirs), "team-theirs")
+        .await
+        .expect("the team conversation lists");
+    assert!(
+        names(&listed).is_empty(),
+        "another member's binding was listed: {:?}",
+        names(&listed)
+    );
+    let _ = h
+        .route_with_meta(&token, &format!("{SERVER}.pages.read"), meta(theirs))
+        .await;
+    let received = stub.received.lock().unwrap();
+    let sent: Vec<&str> = received
+        .tools
+        .iter()
+        .filter_map(|call| call.credential.as_ref().map(|c| c.value.as_str()))
+        .chain(
+            received
+                .lists
+                .iter()
+                .flat_map(|list| list.bound_servers.iter())
+                .filter_map(|b| b.credential.as_ref().map(|c| c.value.as_str())),
+        )
+        .collect();
+    assert!(
+        !sent.contains(&THEIRS),
+        "another member's credential was sent: {sent:?}"
+    );
+}
+
 /// S7: `_meta` never reaches the remote server: the call's arguments go to
 /// the gateway exactly as the model wrote them, with no `_meta` and no
 /// `contexts` added.

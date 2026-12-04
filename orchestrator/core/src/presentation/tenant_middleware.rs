@@ -194,11 +194,9 @@ impl IntoResponse for TeamSwitchRefusal {
 /// from `base_tenant`. Anything else is refused, never served in the
 /// caller's own tenant.
 ///
-/// The one decision for every route that honours the header: this
-/// middleware, and `/v1/seal/attest` and `/v1/seal/tools`, which are exempt
-/// from it and resolve the caller themselves. The colony suspension gate is
-/// the middleware's own and is not part of the switch.
-pub async fn consumer_team_switch(
+/// Read only through [`consumer_team_tenant`], which adds the colony
+/// suspension gate.
+async fn consumer_team_switch(
     state: &TenantMiddlewareState,
     identity: &UserIdentity,
     base_tenant: &TenantId,
@@ -251,6 +249,31 @@ pub async fn consumer_team_switch(
             Err(TeamSwitchRefusal::Internal)
         }
     }
+}
+
+/// The tenant a consumer or tenant user acts in when their request to
+/// `method` `path` names `requested` in `X-Tenant-Id`: the ADR-111 switch
+/// ([`consumer_team_switch`]) into a team they are an Active member of, then
+/// the colony suspension gate on that team ([`suspension_gate`], 402 for a
+/// suspended colony outside the recovery allowlist). `Err` is the answer the
+/// request gets, never a fallback to the caller's own tenant.
+///
+/// The one decision for every route that honours the header: this
+/// middleware, and `/v1/seal/attest` and `/v1/seal/tools`, which are exempt
+/// from it and resolve the caller themselves.
+pub async fn consumer_team_tenant(
+    state: &TenantMiddlewareState,
+    identity: &UserIdentity,
+    base_tenant: &TenantId,
+    requested: &str,
+    method: &Method,
+    path: &str,
+) -> Result<TenantId, Response> {
+    let target_tenant = consumer_team_switch(state, identity, base_tenant, requested)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let _ = (method, path);
+    Ok(target_tenant)
 }
 
 /// TenantContext middleware.
@@ -367,7 +390,9 @@ pub async fn tenant_context_middleware(
             }
             IdentityKind::ConsumerUser { .. } | IdentityKind::TenantUser { .. } => {
                 // ADR-111: consumer team-switch.
-                match consumer_team_switch(&state, &id, &base_tenant, &header_val).await {
+                match consumer_team_tenant(&state, &id, &base_tenant, &header_val, &method, &path)
+                    .await
+                {
                     Ok(target_tenant) => {
                         if let Some(gate) =
                             suspension_gate(&state, &method, &path, &target_tenant).await
@@ -378,7 +403,7 @@ pub async fn tenant_context_middleware(
                         request.extensions_mut().insert(target_tenant);
                         return next.run(request).await;
                     }
-                    Err(refusal) => return refusal.into_response(),
+                    Err(refusal) => return refusal,
                 }
             }
             IdentityKind::Operator { .. } => {

@@ -24,7 +24,7 @@ use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier}
 use aegis_orchestrator_core::domain::repository::RepositoryError;
 use aegis_orchestrator_core::domain::team::{
     Membership, MembershipRepository, MembershipRole, MembershipStatus, Team, TeamEvent, TeamId,
-    TeamRepository, TeamSlug,
+    TeamRepository, TeamSlug, TeamStatus,
 };
 use aegis_orchestrator_core::domain::tenancy::TenantTier;
 use aegis_orchestrator_core::domain::tenant::TenantId;
@@ -116,9 +116,11 @@ impl MembershipRepository for Memberships {
     }
 }
 
-/// One team, `MEMBER` its active member; `OUTSIDER` belongs to none.
+/// One team, `MEMBER` its active member, and a suspended colony `MEMBER`
+/// also belongs to; `OUTSIDER` belongs to none.
 struct World {
     team: Team,
+    suspended: Team,
     switch: TenantMiddlewareState,
     teams: Arc<dyn TeamRepository>,
     memberships: Arc<dyn MembershipRepository>,
@@ -127,13 +129,14 @@ struct World {
 fn world() -> World {
     let team =
         Team::provision("Platform".into(), MEMBER.into(), TenantTier::Business).expect("a team");
-    let teams: Arc<dyn TeamRepository> = Arc::new(Teams(vec![team.clone()]));
-    let memberships: Arc<dyn MembershipRepository> =
-        Arc::new(Memberships(vec![Membership::new_active(
-            team.id,
-            MEMBER.into(),
-            MembershipRole::Member,
-        )]));
+    let mut suspended =
+        Team::provision("Lapsed".into(), MEMBER.into(), TenantTier::Business).expect("a team");
+    suspended.status = TeamStatus::Suspended;
+    let teams: Arc<dyn TeamRepository> = Arc::new(Teams(vec![team.clone(), suspended.clone()]));
+    let memberships: Arc<dyn MembershipRepository> = Arc::new(Memberships(vec![
+        Membership::new_active(team.id, MEMBER.into(), MembershipRole::Member),
+        Membership::new_active(suspended.id, MEMBER.into(), MembershipRole::Member),
+    ]));
     World {
         switch: TenantMiddlewareState {
             team_repo: Some(teams.clone()),
@@ -141,6 +144,7 @@ fn world() -> World {
             event_bus: Arc::new(EventBus::new(16)),
         },
         team,
+        suspended,
         teams,
         memberships,
     }
@@ -199,7 +203,15 @@ async fn attested_tenant(
     caller: &AttestCaller,
     headers: &HeaderMap,
 ) -> Result<TenantId, (u16, Value)> {
-    let acting = match attest_team_tenant(&world.switch, Some(caller), headers).await {
+    let acting = match attest_team_tenant(
+        &world.switch,
+        Some(caller),
+        &axum::http::Method::POST,
+        "/v1/seal/attest",
+        headers,
+    )
+    .await
+    {
         Ok(acting) => acting,
         Err(refusal) => {
             let response = refusal.into_response();
@@ -311,6 +323,25 @@ async fn a_non_member_or_a_value_that_is_not_a_team_is_refused_as_the_middleware
             "{who}: the attest route did not answer as the tenant middleware"
         );
     }
+}
+
+/// ADR-111: a member naming a suspended colony is refused 402 exactly as
+/// the middleware's suspension gate refuses them (the same status and body),
+/// and never attested in the colony or in their own tenant.
+#[tokio::test]
+async fn a_member_naming_a_suspended_team_is_refused_as_the_middleware_refuses_it() {
+    let world = world();
+    let slug = world.suspended.slug.as_str().to_string();
+    let (status, body) = match attested_tenant(&world, &caller(MEMBER), &naming(&slug)).await {
+        Err(answer) => answer,
+        Ok(tenant) => panic!("a member of a suspended colony was attested in {tenant}"),
+    };
+    assert_eq!(status, 402, "{body}");
+    assert_eq!(
+        (status, body),
+        middleware_answer(&world, MEMBER, &slug).await,
+        "the attest route did not answer as the middleware's suspension gate"
+    );
 }
 
 /// With no header, the turn of a personal-workspace conversation is attested
