@@ -4911,8 +4911,59 @@ async fn an_answered_bound_listing_still_adds_the_bound_servers_tools() {
     assert_carbon_forge_was_listed(&stub);
 }
 
-/// AEGIS ADR-137 R8: a call of a person's own server, in a context that
-/// admits own servers, with no binding, is refused and nothing is dialled.
+/// A `zaru-*` context's patterns as a plan grants them: no `<name>.*` of
+/// any person's own server, so only `own_servers` can admit one.
+const PLAN_PATTERNS: &[&str] = &["web.search", "github.*"];
+
+/// An own server's store check, answered as a reachable server with one tool.
+struct OneToolListing;
+
+#[async_trait::async_trait]
+impl crate::domain::own_mcp::OwnMcpListing for OneToolListing {
+    async fn list_own_server(
+        &self,
+        _: &crate::domain::own_mcp::OwnMcpListRequest,
+    ) -> Result<u32, crate::domain::own_mcp::OwnMcpListFailure> {
+        Ok(1)
+    }
+}
+
+/// `owner`'s personal own server `acme` at `https://mcp.example.com/mcp`,
+/// stored through the route's service. Its template puts the secret's
+/// `token` in `X-Own`, which the stub gateway lists as `acme.<token>`.
+async fn store_acme(
+    vault: &Vault,
+    tenant: &TenantId,
+    owner: &str,
+    token: &str,
+) -> UserCredentialBinding {
+    use crate::application::credential_service::{CredentialManagementService, StoreOwnMcpServer};
+    let template = serde_json::from_value(json!({
+        "apply": [{"header": "X-Own", "value": "{{token}}"}]
+    }))
+    .unwrap();
+    let mut secret = serde_json::Map::new();
+    secret.insert("token".to_string(), json!(token));
+    vault
+        .service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            owner_user_id: owner.to_string(),
+            tenant_id: tenant.clone(),
+            name: "acme".to_string(),
+            label: format!("{owner}'s Acme"),
+            url: "https://mcp.example.com/mcp".to_string(),
+            scope: crate::domain::credential::CredentialScope::Personal,
+            token: None,
+            template: Some(template),
+            secret: Some(secret),
+        })
+        .await
+        .expect("the own server is stored")
+}
+
+/// AEGIS ADR-137 R8: a conversation's call of a person's own server through
+/// the invoke route, in a context that admits own servers, with no binding,
+/// is refused and nothing is dialled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_own_server_with_no_binding_is_refused_and_nothing_is_sent() {
     let stub = StubGateway::new(vec![], remote_result());
@@ -4925,9 +4976,12 @@ async fn an_own_server_with_no_binding_is_refused_and_nothing_is_sent() {
     })
     .await;
     h.service.admit_own_servers(CONTEXT);
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), PLAN_PATTERNS)
+        .await;
 
     let err = h
-        .call(h.execution, "linear.search")
+        .route_with_meta(&token, "linear.search", None)
         .await
         .expect_err("no binding");
     let refusal = err.refusal();
@@ -4942,26 +4996,18 @@ async fn an_own_server_with_no_binding_is_refused_and_nothing_is_sent() {
     );
 }
 
-/// AEGIS ADR-158 R15: a templated server's call carries the substituted
-/// headers and the dial URL, and not the secret JSON.
+/// AEGIS ADR-158 R15: a templated server's call through the invoke route
+/// carries the substituted headers and the dial URL, and not the secret JSON.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_templated_own_server_hands_headers_and_not_the_secret_json() {
     use crate::application::credential_service::{CredentialManagementService, StoreOwnMcpServer};
     use crate::domain::credential::CredentialScope;
-    use crate::domain::own_mcp::{OwnMcpListFailure, OwnMcpListRequest, OwnMcpListing};
-
-    struct FixedList;
-    #[async_trait::async_trait]
-    impl OwnMcpListing for FixedList {
-        async fn list_own_server(&self, _: &OwnMcpListRequest) -> Result<u32, OwnMcpListFailure> {
-            Ok(1)
-        }
-    }
+    use crate::domain::own_mcp::OwnMcpListing;
 
     let stub = StubGateway::new(vec![listed("acme.search", "mcp")], remote_result());
     let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
     let vault = Vault::new("https://token.example.test/token");
-    let listing: Arc<dyn OwnMcpListing> = Arc::new(FixedList);
+    let listing: Arc<dyn OwnMcpListing> = Arc::new(OneToolListing);
     assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
     let h = harness(Setup {
         ca: Some(tls.ca_path.clone()),
@@ -4991,8 +5037,11 @@ async fn a_templated_own_server_hands_headers_and_not_the_secret_json() {
         })
         .await
         .expect("stored");
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), PLAN_PATTERNS)
+        .await;
 
-    h.call(h.execution, "acme.search")
+    h.route_with_meta(&token, "acme.search", None)
         .await
         .expect("the call reaches the gateway");
     let sent = stub.received.lock().unwrap().tools.clone();
@@ -5009,6 +5058,127 @@ async fn a_templated_own_server_hands_headers_and_not_the_secret_json() {
     ));
     assert!(!request.arguments_json.contains("_own_mcp_binding"));
     assert!(!request.arguments_json.contains("sekret-value"));
+}
+
+/// Issue 471, AEGIS ADR-137 R8, R9: in a conversation whose context is a
+/// plan's (no `<name>.*` for the person's server), the tool the listing
+/// offers from the person's own server is the tool the invoke route runs.
+/// The same context without `own_servers` refuses it `TOOL_NOT_ALLOWED` and
+/// dials nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_server_tool_the_conversation_lists_is_called_through_the_invoke_route() {
+    use crate::domain::own_mcp::OwnMcpListing;
+
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let listing: Arc<dyn OwnMcpListing> = Arc::new(OneToolListing);
+    assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        ..Setup::gateway(&url)
+    })
+    .await;
+    let owner = store_acme(&vault, &h.tenant, USER, "whoami").await;
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), PLAN_PATTERNS)
+        .await;
+    let meta = || Some(json!({ "contexts": { "acme": owner.id.0.to_string() } }));
+
+    let unadmitted = h
+        .route_with_meta(&token, "acme.whoami", meta())
+        .await
+        .expect_err("a context without own_servers refuses the call");
+    assert_eq!(unadmitted.refusal().code, "TOOL_NOT_ALLOWED");
+    assert!(
+        stub.received.lock().unwrap().tools.is_empty(),
+        "a context without own_servers dialled the server"
+    );
+
+    h.service.admit_own_servers(CONTEXT);
+    let listed = h
+        .list_with_meta(&token, meta(), "own-471")
+        .await
+        .expect("the conversation lists");
+    assert_eq!(names(&listed), vec!["acme.whoami"]);
+    if let Err(e) = h.route_with_meta(&token, "acme.whoami", meta()).await {
+        panic!(
+            "the listed tool was refused: {} {}",
+            e.refusal().code,
+            e.refusal().message
+        );
+    }
+    let sent = stub.received.lock().unwrap().tools.clone();
+    assert_eq!(sent.len(), 1, "the call was dialled once");
+    assert_eq!(sent[0].server, "acme");
+    assert_eq!(sent[0].tool, "whoami");
+    assert_eq!(sent[0].server_url, "https://mcp.example.com/mcp");
+}
+
+/// AEGIS ADR-137 R8, R9: admission never reaches another account's server.
+/// With only `user-2`'s `acme` stored, the person's call of `acme.*` through
+/// the invoke route, naming that binding in `_meta.contexts` and in
+/// `_own_mcp_binding`, is refused `CREDENTIAL_BINDING_REQUIRED`, the listing
+/// offers none of its tools, and nothing is dialled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_server_of_another_account_is_neither_listed_nor_called() {
+    use crate::domain::own_mcp::OwnMcpListing;
+
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let listing: Arc<dyn OwnMcpListing> = Arc::new(OneToolListing);
+    assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        ..Setup::gateway(&url)
+    })
+    .await;
+    h.service.admit_own_servers(CONTEXT);
+    let other = store_acme(&vault, &h.tenant, "user-2", "whoami").await;
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), PLAN_PATTERNS)
+        .await;
+    let meta = json!({ "contexts": { "acme": other.id.0.to_string() } });
+
+    let listed = h
+        .list_with_meta(&token, Some(meta.clone()), "own-other")
+        .await
+        .expect("the conversation lists");
+    assert!(
+        !names(&listed).iter().any(|name| name.starts_with("acme.")),
+        "another account's server was listed: {:?}",
+        names(&listed)
+    );
+    let err = h
+        .service
+        .invoke_tool_with_meta(
+            &RouteEnvelope {
+                token: token.clone().into(),
+                tool: "acme.whoami".to_string(),
+                args: json!({ "query": "q", "_own_mcp_binding": other.id.0.to_string() }),
+                nonce: uuid::Uuid::new_v4().to_string(),
+            },
+            Some(&meta),
+        )
+        .await
+        .expect_err("another account's server is not called");
+    let refusal = err.refusal();
+    assert_eq!(refusal.code, "CREDENTIAL_BINDING_REQUIRED");
+    assert_eq!(
+        refusal.message,
+        crate::domain::own_mcp::binding_required_sentence("acme")
+    );
+    assert!(
+        stub.received.lock().unwrap().tools.is_empty(),
+        "another account's server was dialled"
+    );
+    assert!(
+        own_server_listings(&stub).is_empty(),
+        "another account's server was listed through the gateway"
+    );
 }
 
 /// A profile whose bindings name `acme` and whose families do not.
