@@ -782,8 +782,10 @@ fn payload_meta(payload: &serde_json::Value) -> Option<serde_json::Value> {
 /// payload is `tools/list` with `params._meta.contexts`, verified as
 /// `/v1/seal/invoke` verifies a call; answers the tools of each remote server
 /// the conversation chose a binding for, listed with that binding, as
-/// `{"protocol": "seal/v1", "tools": [...]}`, or a refusal in the invoke
-/// route's shape.
+/// `{"protocol": "seal/v1", "tools": [...], "unlisted": [...]}`, or a refusal
+/// in the invoke route's shape. `unlisted` names each chosen own server whose
+/// tools could not be listed, `{server, binding_id, code, message}` (AEGIS
+/// ADR-137 R6, R8), so the caller can say why they are absent.
 pub(crate) async fn context_tools_seal_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<HttpSealEnvelope>,
@@ -812,11 +814,12 @@ pub(crate) async fn context_tools_seal_handler(
         .list_context_tools(&envelope, meta.as_ref())
         .await
     {
-        Ok(tools) => (
+        Ok(listing) => (
             StatusCode::OK,
             Json(serde_json::json!({
                 "protocol": "seal/v1",
-                "tools": tools,
+                "tools": listing.tools,
+                "unlisted": listing.unlisted,
             })),
         )
             .into_response(),

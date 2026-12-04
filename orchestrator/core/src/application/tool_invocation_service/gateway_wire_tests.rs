@@ -84,6 +84,10 @@ struct StubGateway {
     /// enumeration of the person's remote servers outlasts the
     /// orchestrator's best-effort listing timeout.
     hang_bound_listings: Option<Arc<tokio::sync::Notify>>,
+    /// When set, a listing of one person's own server (a bound server with a
+    /// `server_url`) is recorded and refused with this `seal-refusal-code`
+    /// and sentence, as the gateway answers R6: a server limiting requests.
+    refuse_own_listings: Option<(&'static str, String)>,
     received: Arc<StdMutex<Received>>,
 }
 
@@ -95,6 +99,7 @@ impl StubGateway {
             grounding_json: String::new(),
             tools_for_credential: HashMap::new(),
             hang_bound_listings: None,
+            refuse_own_listings: None,
             received: Arc::new(StdMutex::new(Received::default())),
         }
     }
@@ -103,6 +108,13 @@ impl StubGateway {
     /// server; `listed` is notified once each such listing is received.
     fn hanging_bound_listings(mut self, listed: Arc<tokio::sync::Notify>) -> Self {
         self.hang_bound_listings = Some(listed);
+        self
+    }
+
+    /// The same stub, refusing every listing of a person's own server with
+    /// `code` and `message` (AEGIS ADR-137 R6).
+    fn refusing_own_listings(mut self, code: &'static str, message: &str) -> Self {
+        self.refuse_own_listings = Some((code, message.to_string()));
         self
     }
 
@@ -179,6 +191,16 @@ impl GrpcGatewayInvocationService for StubGateway {
                 self.received.lock().unwrap().lists.push(listing);
                 listed.notify_one();
                 return std::future::pending().await;
+            }
+        }
+        if let Some((code, message)) = &self.refuse_own_listings {
+            if listing.bound_servers.len() == 1 && !listing.bound_servers[0].server_url.is_empty() {
+                self.received.lock().unwrap().lists.push(listing);
+                let mut status = tonic::Status::new(tonic::Code::Unavailable, message.clone());
+                status
+                    .metadata_mut()
+                    .insert(super::gateway::REFUSAL_CODE_METADATA, code.parse().unwrap());
+                return Err(status);
             }
         }
         let mut tools = self.tools.clone();
@@ -3248,6 +3270,19 @@ impl Harness {
         meta: Option<Value>,
         nonce: &str,
     ) -> Result<Vec<crate::infrastructure::tool_router::ToolMetadata>, SealSessionError> {
+        self.listing_with_meta(token, meta, nonce)
+            .await
+            .map(|listing| listing.tools)
+    }
+
+    /// One `tools/list` through the context-tools route, answered whole:
+    /// the tools and the chosen own servers that could not be listed.
+    async fn listing_with_meta(
+        &self,
+        token: &str,
+        meta: Option<Value>,
+        nonce: &str,
+    ) -> Result<super::ContextToolListing, SealSessionError> {
         self.service
             .list_context_tools(
                 &RouteEnvelope {
@@ -5182,6 +5217,64 @@ async fn an_own_server_of_another_account_is_neither_listed_nor_called() {
     assert!(
         own_server_listings(&stub).is_empty(),
         "another account's server was listed through the gateway"
+    );
+}
+
+/// AEGIS ADR-137 R6, R8 (own-server-tools-intermittent, Zaru conversation
+/// 488bf740 at 2026-12-04 05:55:40Z): a chosen own server the gateway cannot
+/// list (the server limiting requests) is answered in the conversation's
+/// listing as `unlisted`, with its binding, the code and the gateway's
+/// sentence, never only left out: a listing that silently lacks its tools
+/// reads to the companion as a server that is not connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chosen_own_server_that_cannot_be_listed_is_answered_unlisted_with_its_reason() {
+    use crate::domain::own_mcp::OwnMcpListing;
+
+    let limiting = "The 'acme' server is limiting requests, retry after 30s.";
+    let stub = StubGateway::new(vec![], remote_result())
+        .refusing_own_listings("RATE_LIMIT_EXCEEDED", limiting);
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let listing: Arc<dyn OwnMcpListing> = Arc::new(OneToolListing);
+    assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        ..Setup::gateway(&url)
+    })
+    .await;
+    h.service.admit_own_servers(CONTEXT);
+    let owner = store_acme(&vault, &h.tenant, USER, "whoami").await;
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), PLAN_PATTERNS)
+        .await;
+    let meta = json!({ "contexts": { "acme": owner.id.0.to_string() } });
+
+    let answered = h
+        .listing_with_meta(&token, Some(meta), "own-unlisted")
+        .await
+        .expect("the conversation's listing answers though one server failed");
+    assert_eq!(
+        own_server_listings(&stub).len(),
+        1,
+        "the chosen own server was not dialled once"
+    );
+    assert!(
+        !names(&answered.tools)
+            .iter()
+            .any(|name| name.starts_with("acme.")),
+        "a tool of a server that could not be listed was answered: {:?}",
+        names(&answered.tools)
+    );
+    assert_eq!(
+        answered.unlisted,
+        vec![super::UnlistedServer {
+            server: "acme".to_string(),
+            binding_id: owner.id.0.to_string(),
+            code: "UPSTREAM_UNAVAILABLE".to_string(),
+            message: limiting.to_string(),
+        }],
+        "the chosen own server's failed listing was not answered with its reason"
     );
 }
 
