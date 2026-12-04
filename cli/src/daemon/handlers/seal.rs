@@ -16,7 +16,7 @@ use aegis_orchestrator_core::domain::iam::{IdentityKind, RealmKind, UserIdentity
 use aegis_orchestrator_core::domain::shared_kernel::ExecutionId;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::presentation::tenant_middleware::{
-    TeamSwitchRefusal, TenantMiddlewareState,
+    consumer_team_switch, TeamSwitchRefusal, TenantMiddlewareState,
 };
 
 use aegis_orchestrator_core::domain::operator_escalation::OperatorEscalation;
@@ -471,9 +471,25 @@ pub(crate) async fn attest_team_tenant(
     caller: Option<&AttestCaller>,
     headers: &HeaderMap,
 ) -> Result<Option<TenantId>, TeamSwitchRefusal> {
-    // The route does not read the header yet.
-    let _ = (switch, caller, headers);
-    Ok(None)
+    let Some(caller) = caller.filter(|caller| caller.escalation.is_none()) else {
+        return Ok(None);
+    };
+    let Some(requested) = headers.get("x-tenant-id").and_then(|v| v.to_str().ok()) else {
+        return Ok(None);
+    };
+    match caller.identity.identity_kind {
+        IdentityKind::ConsumerUser { .. } | IdentityKind::TenantUser { .. } => {
+            consumer_team_switch(
+                switch,
+                &caller.identity,
+                &identity_tenant(&caller.identity),
+                requested,
+            )
+            .await
+            .map(Some)
+        }
+        IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. } => Ok(None),
+    }
 }
 
 /// Resolve what the session is attested as (AEGIS ADR-129 D14). An escalated

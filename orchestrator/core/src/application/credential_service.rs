@@ -1405,6 +1405,23 @@ impl ToolCredentialSource for StandardCredentialManagementService {
                 bindings.push(extra);
             }
         }
+        // ADR-158 R14: a personal binding is the caller's own, whatever
+        // tenant the call acts in (Zaru ADR-0085 W4). In a team tenant the
+        // person's personal servers, kept in their personal tenant (ADR-097),
+        // are theirs as well: only their own, only personal scope.
+        if let Ok(personal) = TenantId::for_consumer_user(user_id) {
+            if &personal != tenant_id {
+                for own in self.repo.find_by_owner(&personal, user_id).await? {
+                    if own.scope == CredentialScope::Personal
+                        && own.owner_user_id == user_id
+                        && own.tenant_id == personal
+                        && !bindings.iter().any(|have| have.id == own.id)
+                    {
+                        bindings.push(own);
+                    }
+                }
+            }
+        }
         let registered = self
             .remote_grounding
             .get()
