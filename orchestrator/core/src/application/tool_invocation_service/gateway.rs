@@ -445,14 +445,7 @@ impl ToolInvocationService {
                     || own_family.is_some_and(|family| {
                         filled_contexts.iter().any(|service| service == family)
                     });
-                let permitted = security_context.permits_tool_name(&tool.name)
-                    || (own_family.is_some()
-                        && self.admits_own_servers(&security_context.name)
-                        && !security_context
-                            .deny_list
-                            .iter()
-                            .any(|denied| denied == &tool.name));
-                declared && permitted
+                declared && self.permits_tool(&security_context, &tool.name)
             })
             .collect();
         // AEGIS ADR-140 D7: a run on a profile is offered only what the
@@ -1659,11 +1652,7 @@ impl ToolInvocationService {
                     if self.own_server_family(&item.name) != Some(server.as_str()) {
                         continue;
                     }
-                    if security_context
-                        .deny_list
-                        .iter()
-                        .any(|denied| denied == &item.name)
-                    {
+                    if !self.permits_tool(security_context, &item.name) {
                         continue;
                     }
                     listed.push(Self::gateway_tool_metadata(item));
