@@ -176,3 +176,20 @@ pub(crate) struct AppState {
         Arc<aegis_orchestrator_core::application::profile_service::ProfileService>,
     >,
 }
+
+impl AppState {
+    /// What the ADR-111 team switch reads: the team and membership
+    /// repositories and the event bus its audit event is published on. The
+    /// tenant middleware is built with it, and so are the SEAL routes it
+    /// does not cover (`/v1/seal/attest`, `/v1/seal/tools`), so every route
+    /// honours `X-Tenant-Id` by the same decision.
+    pub(crate) fn tenant_middleware_state(
+        &self,
+    ) -> aegis_orchestrator_core::presentation::tenant_middleware::TenantMiddlewareState {
+        aegis_orchestrator_core::presentation::tenant_middleware::TenantMiddlewareState {
+            team_repo: self.team_repo.clone(),
+            membership_repo: self.membership_repo.clone(),
+            event_bus: self.event_bus.clone(),
+        }
+    }
+}

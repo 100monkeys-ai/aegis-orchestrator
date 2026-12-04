@@ -109,7 +109,8 @@ async fn a_malformed_execution_id_is_answered_400_invalid_request_not_a_tenant_f
             let mut request = body();
             request.execution_id = Some(malformed.to_string());
             request.tenant_id = Some(named.as_str().to_string());
-            let resolved = resolve_attest_tenant(no_lookup(), Some(&identity), &request).await;
+            let resolved =
+                resolve_attest_tenant(no_lookup(), Some(&identity), None, &request).await;
             let err = match resolved {
                 Ok(tenant) => panic!(
                     "{who}: execution_id {malformed:?} fell through to tenant {}",
@@ -138,7 +139,7 @@ async fn an_empty_execution_id_is_read_as_absent() {
     let identity = consumer("user-alpha");
     let mut request = body();
     request.execution_id = Some(String::new());
-    let tenant = resolve_attest_tenant(no_lookup(), Some(&identity), &request)
+    let tenant = resolve_attest_tenant(no_lookup(), Some(&identity), None, &request)
         .await
         .unwrap_or_else(|e| panic!("refused: {}", e.message()));
     assert_eq!(tenant, TenantId::for_consumer_user("user-alpha").unwrap());
