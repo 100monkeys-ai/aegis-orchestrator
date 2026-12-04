@@ -129,6 +129,9 @@ struct HeldBindings(Mutex<Vec<UserCredentialBinding>>);
 
 #[async_trait]
 impl ProfileBindingSource for HeldBindings {
+    /// As the credential service answers: the person's bindings in the
+    /// tenant and, in a team's, their personal ones too (AEGIS ADR-158 R14;
+    /// Zaru ADR-0085 W4, W5).
     async fn owner_bindings(
         &self,
         tenant_id: &TenantId,
@@ -139,7 +142,12 @@ impl ProfileBindingSource for HeldBindings {
             .lock()
             .unwrap()
             .iter()
-            .filter(|b| b.owner_user_id == user_sub && &b.tenant_id == tenant_id)
+            .filter(|b| {
+                b.owner_user_id == user_sub
+                    && (&b.tenant_id == tenant_id
+                        || (b.scope == CredentialScope::Personal
+                            && b.tenant_id == tenant_of(user_sub)))
+            })
             .cloned()
             .collect())
     }
@@ -782,5 +790,66 @@ async fn deleting_a_profile_revokes_its_standing_choices() {
         left.iter().map(|p| p.profile_id).collect::<Vec<_>>(),
         vec![None],
         "the profile's choice was not revoked, or the raw-binding choice went with it"
+    );
+}
+
+/// Arc `tools-vanish-until-reselect`, defect C: in a team workspace the
+/// vault lists the person's personal bindings beside the team's (Zaru
+/// ADR-0085 W5), and a team-tenant session resolves them (AEGIS ADR-158
+/// R14, PR 476). A profile made in the team, naming the person's personal
+/// GitHub, was refused as naming a binding not theirs, and a profile naming
+/// one ran without it: every binding check of a profile read the person's
+/// bindings in the team tenant only, so the conversation lost GitHub's
+/// tools until the person chose the binding by hand.
+#[tokio::test]
+async fn a_team_profile_names_and_runs_the_persons_own_personal_binding() {
+    let h = harness().await;
+    let owner = person(OWNER);
+    let team = TenantId::from_realm_slug("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let made = h
+        .service
+        .create(
+            &owner,
+            &team,
+            draft(json!({
+                "name": "Team work",
+                "bindings": [id_of(&h.b.github)],
+                "tools": ["github.*"],
+            })),
+        )
+        .await
+        .expect("a team profile naming the person's personal GitHub is made");
+    let contexts = h
+        .service
+        .contexts_of(&team, Some(OWNER), made.profile.id.0)
+        .await
+        .expect("the owner's team profile is read");
+    assert_eq!(
+        Value::Object(contexts),
+        json!({ "github": [id_of(&h.b.github)] }),
+        "the personal binding the team profile names was not run"
+    );
+    let admission = h
+        .service
+        .admission_of(&team, Some(OWNER), made.profile.id.0)
+        .await
+        .expect("admission read");
+    assert!(admission.governs("github.create_issue"), "the profile does not govern GitHub");
+    let theirs = h
+        .service
+        .create(
+            &owner,
+            &team,
+            draft(json!({
+                "name": "Theirs",
+                "bindings": [id_of(&h.b.others)],
+                "tools": [],
+            })),
+        )
+        .await;
+    assert_eq!(
+        refused(theirs),
+        format!("'{}' is not an active connection of yours.", id_of(&h.b.others)),
+        "another person's personal binding was named"
     );
 }
