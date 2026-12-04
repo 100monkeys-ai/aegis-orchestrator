@@ -15,6 +15,8 @@
 //! | `POST /v1/credentials/calendars` | ConsumerUser \| TenantUser | `CredentialCreate` |
 //! | `GET /v1/credentials/{id}` | ConsumerUser \| TenantUser \| Operator | `CredentialRead` |
 //! | `DELETE /v1/credentials/{id}` | ConsumerUser \| TenantUser \| Operator | `CredentialDelete` |
+//! | `PATCH /v1/credentials/{id}` (own MCP server) | ConsumerUser \| TenantUser \| Operator | `CredentialRotate` |
+//! | `GET /v1/credentials/{id}/tools` (own MCP server) | ConsumerUser \| TenantUser \| Operator | `CredentialRead` |
 //! | `POST /v1/credentials/{id}/rotate` | ConsumerUser \| TenantUser \| Operator | `CredentialRotate` |
 //! | `POST /v1/credentials/{id}/introspect` | ConsumerUser \| TenantUser \| Operator | `CredentialRead` |
 //! | `GET /v1/credentials/{id}/grants` | ConsumerUser \| TenantUser \| Operator | `CredentialRead` |
@@ -69,7 +71,14 @@ use std::sync::Arc;
 // ============================================================================
 
 /// Require that the caller is a `ConsumerUser` or `TenantUser` AND holds the
-/// given `scope`. Returns `(user_id, tenant_id)` on success.
+/// given `scope`. Returns `(user_id, tenant_id)` on success, the tenant being
+/// the one the tenant middleware resolved for this request (ADR-111): the
+/// team's tenant when the person sent `X-Tenant-Id` of a team they are an
+/// active member of, else their own. Without it a person working in a
+/// team's workspace was always answered in their own tenant, so a
+/// Tenant-scope MCP server was refused even to the tenant's administrator
+/// (AEGIS ADR-158 R14). Who may act at which scope is still decided by the
+/// service, against that tenant.
 ///
 /// The `_scope` parameter documents intent; per-scope enforcement is enforced
 /// by the token-issuance layer. The identity kind check is the hard gate here.
@@ -86,9 +95,14 @@ fn require_credential_scope(
             .into_response()
     })?;
 
+    let effective = extensions.get::<TenantId>().cloned();
     match &identity.identity_kind {
-        IdentityKind::ConsumerUser { tenant_id, .. } => {
-            Ok((identity.sub.clone(), tenant_id.clone()))
+        IdentityKind::ConsumerUser { tenant_id, .. } => Ok((
+            identity.sub.clone(),
+            effective.unwrap_or_else(|| tenant_id.clone()),
+        )),
+        IdentityKind::TenantUser { .. } if effective.is_some() => {
+            Ok((identity.sub.clone(), effective.expect("checked above")))
         }
         IdentityKind::TenantUser { tenant_slug } => {
             let tenant_id = TenantId::from_realm_slug(tenant_slug).map_err(|_| {
@@ -154,6 +168,11 @@ fn credential_actor(
 /// gateway could not be reached; 422 `not_a_remote_server_binding` for an
 /// introspection of a binding that is not to a remote server.
 fn reach_refusal(e: &anyhow::Error) -> Option<Response> {
+    if let Some(refusal) =
+        e.downcast_ref::<aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal>()
+    {
+        return Some(own_mcp_refusal_answer(refusal));
+    }
     let error = e.downcast_ref::<CredentialError>()?;
     let message = error.to_string();
     let (status, body) = match error {
@@ -193,8 +212,11 @@ pub(crate) fn credentials_by_id_router(state: CredentialsByIdState) -> Router {
     Router::new()
         .route(
             "/v1/credentials/{id}",
-            get(get_credential_handler).delete(revoke_credential_handler),
+            get(get_credential_handler)
+                .delete(revoke_credential_handler)
+                .patch(update_own_mcp_server_handler),
         )
+        .route("/v1/credentials/{id}/tools", get(own_mcp_tools_handler))
         .route(
             "/v1/credentials/{id}/rotate",
             post(rotate_credential_handler),
@@ -864,26 +886,9 @@ pub(crate) async fn store_own_mcp_server_handler(
                 .into_response();
         }
     };
-    let scope = match payload.scope.as_str() {
-        "personal" => CredentialScope::Personal,
-        "tenant" => CredentialScope::Tenant,
-        "team" => match payload.team_id {
-            Some(team_id) => CredentialScope::Team { team_id },
-            None => {
-                return (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(json!({"message": "A server for a team names that team."})),
-                )
-                    .into_response();
-            }
-        },
-        _ => {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({"message": "The server's scope must be personal, team, or tenant."})),
-            )
-                .into_response();
-        }
+    let scope = match own_mcp_scope(&payload.scope, payload.team_id) {
+        Ok(scope) => scope,
+        Err(answer) => return answer,
     };
     let svc = match &state.credential_service {
         Some(s) => s.clone(),
@@ -933,16 +938,197 @@ pub(crate) async fn store_own_mcp_server_handler(
             .await;
             (StatusCode::CREATED, Json(own_mcp_binding_body(&binding))).into_response()
         }
-        Err(refusal) => {
-            use aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal;
-            let status = match &refusal {
-                OwnMcpRefusal::Forbidden => StatusCode::FORBIDDEN,
-                OwnMcpRefusal::GatewayUnreachable(_) => StatusCode::BAD_GATEWAY,
-                OwnMcpRefusal::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
-                OwnMcpRefusal::NotFound => StatusCode::NOT_FOUND,
-            };
-            (status, Json(json!({"message": refusal.sentence()}))).into_response()
+        Err(refusal) => own_mcp_refusal_answer(&refusal),
+    }
+}
+
+/// The scope an own server's body names (ADR-158 R14), or the 422 that
+/// refuses it.
+#[allow(clippy::result_large_err)]
+fn own_mcp_scope(scope: &str, team_id: Option<uuid::Uuid>) -> Result<CredentialScope, Response> {
+    match scope {
+        "personal" => Ok(CredentialScope::Personal),
+        "tenant" => Ok(CredentialScope::Tenant),
+        "team" => match team_id {
+            Some(team_id) => Ok(CredentialScope::Team { team_id }),
+            None => Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"message": "A server for a team names that team."})),
+            )
+                .into_response()),
+        },
+        _ => Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"message": "The server's scope must be personal, team, or tenant."})),
+        )
+            .into_response()),
+    }
+}
+
+/// The answer of an own server's refusal: 422, 403, 502 or 503 with its
+/// sentence as `message`; a binding the caller may not reach is answered as
+/// the other by-id routes answer one that does not exist.
+fn own_mcp_refusal_answer(
+    refusal: &aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal,
+) -> Response {
+    use aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal;
+    let status = match refusal {
+        OwnMcpRefusal::Forbidden => StatusCode::FORBIDDEN,
+        OwnMcpRefusal::GatewayUnreachable(_) => StatusCode::BAD_GATEWAY,
+        OwnMcpRefusal::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        OwnMcpRefusal::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        OwnMcpRefusal::NotFound => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "Credential binding not found"})),
+            )
+                .into_response();
         }
+    };
+    (status, Json(json!({"message": refusal.sentence()}))).into_response()
+}
+
+/// The body `PATCH /v1/credentials/{id}` accepts for an own MCP server: the
+/// settings to change; a field left out keeps its stored value. `team_id`
+/// goes with `scope: team`. The token and the secret JSON are replaced
+/// through `/rotate`, never here.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateOwnMcpRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    team_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    credential_template: Option<aegis_orchestrator_core::domain::own_mcp::CredentialTemplate>,
+}
+
+/// `PATCH /v1/credentials/{id}` — edit an own MCP server's settings (AEGIS
+/// ADR-137 R1, R2, R7; ADR-158 R14, R15). 200 with the binding as the store
+/// answers it; a refusal as the store's, with nothing changed.
+pub(crate) async fn update_own_mcp_server_handler(
+    State(state): State<CredentialsByIdState>,
+    Path(id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let (actor, sub) = match credential_actor(request.extensions()) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let binding_id = match parse_binding_id(&id) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let body = match axum::body::to_bytes(request.into_body(), 1024 * 64).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "Invalid request body"})),
+            )
+                .into_response();
+        }
+    };
+    let payload: UpdateOwnMcpRequest = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("Invalid JSON: {e}")})),
+            )
+                .into_response();
+        }
+    };
+    let scope = match payload.scope.as_deref() {
+        None => None,
+        Some(scope) => match own_mcp_scope(scope, payload.team_id) {
+            Ok(scope) => Some(scope),
+            Err(answer) => return answer,
+        },
+    };
+    let svc = match &state.credential_service {
+        Some(s) => s.clone(),
+        None => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "Credential service not configured"})),
+            )
+                .into_response();
+        }
+    };
+    match svc
+        .update_own_mcp_server(
+            &actor,
+            &binding_id,
+            aegis_orchestrator_core::application::credential_service::UpdateOwnMcpServer {
+                name: payload.name,
+                label: payload.label,
+                url: payload.url,
+                scope,
+                template: payload.credential_template,
+            },
+        )
+        .await
+    {
+        Ok(binding) => {
+            append_after_act(
+                state.audit.as_ref(),
+                VaultAuditRow::binding(
+                    sub,
+                    VaultAction::BindingStored,
+                    binding.id,
+                    &lifecycle_state(actor_caller(&actor), Some(&binding)),
+                ),
+            )
+            .await;
+            (StatusCode::OK, Json(own_mcp_binding_body(&binding))).into_response()
+        }
+        Err(refusal) => own_mcp_refusal_answer(&refusal),
+    }
+}
+
+/// `GET /v1/credentials/{id}/tools` — the tools an own MCP server lists now,
+/// by name and description, through the gateway with the stored credential
+/// (AEGIS ADR-137 R6, R7). Nothing is kept; the credential is not answered.
+pub(crate) async fn own_mcp_tools_handler(
+    State(state): State<CredentialsByIdState>,
+    Path(id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let (actor, _sub) = match credential_actor(request.extensions()) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let binding_id = match parse_binding_id(&id) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let svc = match &state.credential_service {
+        Some(s) => s.clone(),
+        None => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "Credential service not configured"})),
+            )
+                .into_response();
+        }
+    };
+    match svc.own_mcp_tools(&actor, &binding_id).await {
+        Ok(tools) => {
+            let count = tools.len();
+            (
+                StatusCode::OK,
+                Json(json!({"tools": tools, "count": count})),
+            )
+                .into_response()
+        }
+        Err(refusal) => own_mcp_refusal_answer(&refusal),
     }
 }
 

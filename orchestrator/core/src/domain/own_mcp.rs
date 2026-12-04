@@ -84,6 +84,9 @@ pub enum OwnMcpRefusal {
     /// No such binding, or one the caller may not reach: answered exactly
     /// as the other by-id routes answer a binding that does not exist.
     NotFound,
+    /// The binding store or the secret store could not be read or
+    /// written. 503. Nothing changed.
+    Unavailable,
 }
 
 impl OwnMcpRefusal {
@@ -93,6 +96,7 @@ impl OwnMcpRefusal {
             Self::Forbidden => FORBIDDEN.to_string(),
             Self::GatewayUnreachable(stage) => gateway_unreachable(*stage),
             Self::NotFound => NOT_FOUND.to_string(),
+            Self::Unavailable => UNAVAILABLE.to_string(),
         }
     }
 }
@@ -108,6 +112,8 @@ impl std::error::Error for OwnMcpRefusal {}
 pub const FORBIDDEN: &str = "Only a tenant administrator, or an administrator of that team, can add a server for a team or a tenant.";
 
 pub const NOT_FOUND: &str = "Credential binding not found";
+
+pub const UNAVAILABLE: &str = "The vault could not be read right now. Try again in a moment.";
 
 /// An edit of a binding that is not an own MCP server.
 pub const NOT_AN_OWN_SERVER: &str =
@@ -157,6 +163,12 @@ pub fn listing_refused(stage: OwnMcpStage, host: &str, code: &str, text: &str) -
 
 pub fn listing_empty(stage: OwnMcpStage, host: &str) -> String {
     format!("{}: {host} lists no tools for this token.", stage.lead())
+}
+
+/// A template places `{{key}}` and the secret JSON holds no `key`: the
+/// sentence names the placeholder as the template wrote it.
+pub fn missing_key_refusal(key: &str) -> String {
+    format!("The template places '{{{{{key}}}}}', and the secret has no such key.")
 }
 
 /// One placement of a credential template (ADR-158 R15). Exactly one of
@@ -424,9 +436,7 @@ fn apply_pattern(
                 ));
             }
             let Some(value) = secret.get(key) else {
-                return Err(OwnMcpRefusal::Unprocessable(
-                    "The template places '{{key}}', and the secret has no such key.".to_string(),
-                ));
+                return Err(OwnMcpRefusal::Unprocessable(missing_key_refusal(key)));
             };
             out.push_str(value);
             i += 2 + end + 2;

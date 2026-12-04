@@ -538,6 +538,21 @@ pub struct StoreOwnMcpServer {
     pub secret: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
+/// What [`CredentialManagementService::update_own_mcp_server`] changes on
+/// an own MCP server (AEGIS ADR-137 R1, R2; ADR-158 R14, R15). A field left
+/// `None` keeps its stored value. The token or the secret JSON is not here:
+/// it is replaced through `rotate_credential`, and kept as stored.
+#[derive(Debug, Default)]
+pub struct UpdateOwnMcpServer {
+    pub name: Option<String>,
+    pub label: Option<String>,
+    pub url: Option<String>,
+    pub scope: Option<CredentialScope>,
+    /// A new template for a templated server; it must place keys the
+    /// stored secret JSON holds.
+    pub template: Option<crate::domain::own_mcp::CredentialTemplate>,
+}
+
 /// Command object for [`CredentialManagementService::create_imap_mailbox`]
 /// (AEGIS ADR-125 D1).
 #[derive(Debug)]
@@ -677,6 +692,34 @@ pub trait CredentialManagementService: Send + Sync {
         cmd: StoreOwnMcpServer,
     ) -> Result<UserCredentialBinding, crate::domain::own_mcp::OwnMcpRefusal>;
 
+    /// Edit an own MCP server's settings: its name, label, address, scope
+    /// and template (AEGIS ADR-137 R1, R2, R7; ADR-158 R14, R15). `actor`
+    /// must be able to manage the binding; anyone else is answered
+    /// [`OwnMcpRefusal::NotFound`](crate::domain::own_mcp::OwnMcpRefusal),
+    /// as for a binding that does not exist. The settings are checked as a
+    /// store checks them, with R2's refusals; a widened scope is refused
+    /// [`Forbidden`](crate::domain::own_mcp::OwnMcpRefusal) to anyone who
+    /// may not store at that scope (R14). A change of what the gateway dials
+    /// (the name, the address or the template) lists the server's tools with
+    /// the stored credential first (R7), and nothing is saved when the
+    /// listing is refused.
+    async fn update_own_mcp_server(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+        cmd: UpdateOwnMcpServer,
+    ) -> Result<UserCredentialBinding, crate::domain::own_mcp::OwnMcpRefusal>;
+
+    /// The tools an own MCP server lists now, through the gateway's
+    /// `ListTools` with the binding's stored credential (ADR-137 R6, R7),
+    /// named as the platform calls them (`<name>.<tool>`). Nothing is kept.
+    /// `actor` must be able to read the binding.
+    async fn own_mcp_tools(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+    ) -> Result<Vec<crate::domain::own_mcp::OwnMcpTool>, crate::domain::own_mcp::OwnMcpRefusal>;
+
     /// Create an `imap` mailbox binding (AEGIS ADR-125 D1) after an IMAP
     /// session (LOGIN, SELECT INBOX, LOGOUT) and an SMTP session (EHLO,
     /// AUTH, QUIT) both succeed with the supplied settings and password.
@@ -736,6 +779,10 @@ pub trait CredentialManagementService: Send + Sync {
     /// Rotate the underlying secret value in OpenBao for an existing binding.
     ///
     /// The [`CredentialBindingId`] is stable; only the stored secret value changes.
+    /// An own MCP server's new token, or its new secret JSON placed by its
+    /// template, lists the server's tools first (AEGIS ADR-137 R7, as a
+    /// store); a refusal is an [`OwnMcpRefusal`](crate::domain::own_mcp::OwnMcpRefusal)
+    /// and the stored value is kept.
     async fn rotate_credential(
         &self,
         actor: &CredentialActor,
@@ -2531,6 +2578,194 @@ impl StandardCredentialManagementService {
         Ok(binding)
     }
 
+    /// Whether `binding` is a person's, team's or tenant's own MCP server
+    /// (AEGIS ADR-137 R1): a `secret` with `metadata.service_url`, whose
+    /// provider is no remote server of this node.
+    fn is_own_server(&self, binding: &UserCredentialBinding) -> bool {
+        binding.credential_type == CredentialType::Secret
+            && binding.metadata.service_url.is_some()
+            && !self.is_remote_server(&binding.provider)
+    }
+
+    /// The names an own server may not take (ADR-137 R2): the builtin tool
+    /// families, `imap`, and this node's remote servers.
+    fn reserved_own_names(&self) -> Vec<String> {
+        let mut reserved = crate::infrastructure::tool_router::builtin_families();
+        reserved.push("imap".to_string());
+        if let Some(handle) = self.remote_grounding.get() {
+            for server in &handle.servers {
+                reserved.push(server.name.clone());
+            }
+        }
+        reserved
+    }
+
+    /// Whether `actor` may hold a binding at `scope` in `tenant_id`
+    /// (ADR-158 R14): anyone at personal; an owner or admin of the team at
+    /// team; an owner or admin of the team anchored at the tenant at
+    /// tenant. An operator who may write manages any binding (ADR-073).
+    async fn may_hold_scope(
+        &self,
+        actor: &CredentialActor,
+        scope: &CredentialScope,
+        tenant_id: &TenantId,
+    ) -> Result<(), crate::domain::own_mcp::OwnMcpRefusal> {
+        use crate::domain::own_mcp::OwnMcpRefusal;
+        let user_id = match actor {
+            CredentialActor::Operator { may_write } => {
+                return if *may_write {
+                    Ok(())
+                } else {
+                    Err(OwnMcpRefusal::Forbidden)
+                };
+            }
+            CredentialActor::User { user_id, .. } => user_id,
+        };
+        let allowed = match scope {
+            CredentialScope::Personal => true,
+            CredentialScope::Team { team_id } => self
+                .manages_team(user_id, *team_id)
+                .await
+                .map_err(|_| OwnMcpRefusal::Forbidden)?,
+            CredentialScope::Tenant => self
+                .manages_tenant(user_id, tenant_id)
+                .await
+                .map_err(|_| OwnMcpRefusal::Forbidden)?,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(OwnMcpRefusal::Forbidden)
+        }
+    }
+
+    /// List an own server's tools through the gateway (ADR-137 R6, R7):
+    /// a refusal, an empty listing and an unreachable gateway are each
+    /// `stage`'s refusal, with the sentence naming `host`.
+    async fn list_own_tools(
+        &self,
+        stage: crate::domain::own_mcp::OwnMcpStage,
+        server: &str,
+        dial_url: String,
+        headers: Vec<(String, String)>,
+        host: &str,
+    ) -> Result<Vec<crate::domain::own_mcp::OwnMcpTool>, crate::domain::own_mcp::OwnMcpRefusal>
+    {
+        use crate::domain::own_mcp::{
+            listing_empty, listing_refused, OwnMcpListFailure, OwnMcpListRequest, OwnMcpRefusal,
+        };
+        let listing = self
+            .own_mcp_listing
+            .get()
+            .and_then(|weak| weak.upgrade())
+            .ok_or(OwnMcpRefusal::GatewayUnreachable(stage))?;
+        match listing
+            .list_own_server(&OwnMcpListRequest {
+                server: server.to_string(),
+                server_url: dial_url,
+                headers,
+            })
+            .await
+        {
+            Ok(tools) if tools.is_empty() => {
+                Err(OwnMcpRefusal::Unprocessable(listing_empty(stage, host)))
+            }
+            Ok(tools) => Ok(tools),
+            Err(OwnMcpListFailure::Refused { code, text }) => Err(OwnMcpRefusal::Unprocessable(
+                listing_refused(stage, host, &code, &text),
+            )),
+            Err(OwnMcpListFailure::Unreachable) => Err(OwnMcpRefusal::GatewayUnreachable(stage)),
+        }
+    }
+
+    /// The reach a listing of `tool_count` tools at `host` records
+    /// (ADR-137 R7).
+    fn server_reach(host: String, tool_count: u32) -> BindingReach {
+        BindingReach {
+            kind: ReachKind::Server,
+            instance_slug: None,
+            instance_id: None,
+            workspace_id: None,
+            login: None,
+            host: Some(host),
+            tool_count: Some(tool_count),
+            grounded_at: Utc::now(),
+        }
+    }
+
+    /// `binding`'s stored OpenBao field `value`: the token, or the secret
+    /// JSON of a templated server.
+    async fn stored_own_value(
+        &self,
+        binding: &UserCredentialBinding,
+    ) -> Result<SensitiveString, crate::domain::own_mcp::OwnMcpRefusal> {
+        use crate::domain::own_mcp::OwnMcpRefusal;
+        let stored = self
+            .secrets
+            .read_secret(
+                &binding.secret_path.effective_mount(),
+                &binding.secret_path.path,
+                &AccessContext::system("aegis-credential-service"),
+            )
+            .await
+            .map_err(|_| OwnMcpRefusal::Unavailable)?;
+        stored
+            .get("value")
+            .cloned()
+            .ok_or(OwnMcpRefusal::Unavailable)
+    }
+
+    /// Check `value` as `binding`'s new token, or new secret JSON when it
+    /// has a template, as a store checks it (ADR-137 R2, ADR-158 R15), and
+    /// list the server's tools with it (R7): the tools it lists, else the
+    /// refusal of `stage`.
+    async fn check_own_credential(
+        &self,
+        stage: crate::domain::own_mcp::OwnMcpStage,
+        name: &str,
+        label: &str,
+        url: &str,
+        template: Option<&crate::domain::own_mcp::CredentialTemplate>,
+        value: &SensitiveString,
+        reserved: &[String],
+    ) -> Result<
+        (
+            crate::domain::own_mcp::PreparedOwnMcp,
+            Vec<crate::domain::own_mcp::OwnMcpTool>,
+        ),
+        crate::domain::own_mcp::OwnMcpRefusal,
+    > {
+        use crate::domain::own_mcp::{prepare_own_mcp, OwnMcpRefusal, TEMPLATE_NEEDS_SECRET};
+        let secret = match template {
+            None => None,
+            Some(_) => {
+                let parsed: serde_json::Value = serde_json::from_str(value.expose())
+                    .map_err(|_| OwnMcpRefusal::Unprocessable(TEMPLATE_NEEDS_SECRET.to_string()))?;
+                match parsed {
+                    serde_json::Value::Object(map) => Some(map),
+                    _ => {
+                        return Err(OwnMcpRefusal::Unprocessable(
+                            TEMPLATE_NEEDS_SECRET.to_string(),
+                        ))
+                    }
+                }
+            }
+        };
+        let token = template.is_none().then(|| value.expose());
+        let prepared =
+            prepare_own_mcp(name, label, url, token, template, secret.as_ref(), reserved)?;
+        let tools = self
+            .list_own_tools(
+                stage,
+                &prepared.name,
+                prepared.dial_url(),
+                prepared.headers.clone(),
+                &prepared.host,
+            )
+            .await?;
+        Ok((prepared, tools))
+    }
+
     /// Whether `provider` names a remote server of this node.
     fn is_remote_server(&self, provider: &CredentialProvider) -> bool {
         self.remote_server(provider).is_some()
@@ -3153,10 +3388,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
         &self,
         cmd: StoreOwnMcpServer,
     ) -> Result<UserCredentialBinding, crate::domain::own_mcp::OwnMcpRefusal> {
-        use crate::domain::own_mcp::{
-            listing_empty, listing_refused, prepare_own_mcp, OwnMcpListFailure, OwnMcpListRequest,
-            OwnMcpRefusal, OwnMcpStage,
-        };
+        use crate::domain::own_mcp::{prepare_own_mcp, OwnMcpRefusal, OwnMcpStage};
         let StoreOwnMcpServer {
             owner_user_id,
             tenant_id,
@@ -3169,35 +3401,17 @@ impl CredentialManagementService for StandardCredentialManagementService {
             secret,
         } = cmd;
 
-        match &scope {
-            CredentialScope::Personal => {}
-            CredentialScope::Team { team_id } => {
-                let allowed = self
-                    .manages_team(&owner_user_id, *team_id)
-                    .await
-                    .map_err(|_| OwnMcpRefusal::Forbidden)?;
-                if !allowed {
-                    return Err(OwnMcpRefusal::Forbidden);
-                }
-            }
-            CredentialScope::Tenant => {
-                let allowed = self
-                    .manages_tenant(&owner_user_id, &tenant_id)
-                    .await
-                    .map_err(|_| OwnMcpRefusal::Forbidden)?;
-                if !allowed {
-                    return Err(OwnMcpRefusal::Forbidden);
-                }
-            }
-        }
+        self.may_hold_scope(
+            &CredentialActor::User {
+                user_id: owner_user_id.clone(),
+                tenant_id: tenant_id.clone(),
+            },
+            &scope,
+            &tenant_id,
+        )
+        .await?;
 
-        let mut reserved = crate::infrastructure::tool_router::builtin_families();
-        reserved.push("imap".to_string());
-        if let Some(handle) = self.remote_grounding.get() {
-            for server in &handle.servers {
-                reserved.push(server.name.clone());
-            }
-        }
+        let reserved = self.reserved_own_names();
         let prepared = prepare_own_mcp(
             &name,
             &label,
@@ -3208,39 +3422,16 @@ impl CredentialManagementService for StandardCredentialManagementService {
             &reserved,
         )?;
 
-        let listing = self
-            .own_mcp_listing
-            .get()
-            .and_then(|weak| weak.upgrade())
-            .ok_or(OwnMcpRefusal::GatewayUnreachable(OwnMcpStage::Store))?;
-        let tool_count = match listing
-            .list_own_server(&OwnMcpListRequest {
-                server: prepared.name.clone(),
-                server_url: prepared.dial_url(),
-                headers: prepared.headers.clone(),
-            })
-            .await
-            .map(|tools| tools.len() as u32)
-        {
-            Ok(0) => {
-                return Err(OwnMcpRefusal::Unprocessable(listing_empty(
-                    OwnMcpStage::Store,
-                    &prepared.host,
-                )));
-            }
-            Ok(count) => count,
-            Err(OwnMcpListFailure::Refused { code, text }) => {
-                return Err(OwnMcpRefusal::Unprocessable(listing_refused(
-                    OwnMcpStage::Store,
-                    &prepared.host,
-                    &code,
-                    &text,
-                )));
-            }
-            Err(OwnMcpListFailure::Unreachable) => {
-                return Err(OwnMcpRefusal::GatewayUnreachable(OwnMcpStage::Store))
-            }
-        };
+        let tool_count = self
+            .list_own_tools(
+                OwnMcpStage::Store,
+                &prepared.name,
+                prepared.dial_url(),
+                prepared.headers.clone(),
+                &prepared.host,
+            )
+            .await?
+            .len() as u32;
 
         let binding_id = CredentialBindingId::new();
         let secret_path = user_credential_path(&tenant_id, &owner_user_id, &binding_id);
@@ -3303,6 +3494,116 @@ impl CredentialManagementService for StandardCredentialManagementService {
                 credential_type: CredentialType::Secret,
             });
         Ok(binding)
+    }
+
+    async fn update_own_mcp_server(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+        cmd: UpdateOwnMcpServer,
+    ) -> Result<UserCredentialBinding, crate::domain::own_mcp::OwnMcpRefusal> {
+        use crate::domain::own_mcp::{
+            prepare_own_mcp, OwnMcpRefusal, OwnMcpStage, NOT_AN_OWN_SERVER,
+        };
+        let mut binding = self
+            .load_for(actor, binding_id, BindingAccess::Manage)
+            .await
+            .map_err(|_| OwnMcpRefusal::NotFound)?;
+        if !self.is_own_server(&binding) {
+            return Err(OwnMcpRefusal::Unprocessable(NOT_AN_OWN_SERVER.to_string()));
+        }
+        let stored_url = binding.metadata.service_url.clone().unwrap_or_default();
+        let name = cmd
+            .name
+            .unwrap_or_else(|| binding.provider.as_str().to_string());
+        let label = cmd.label.unwrap_or_else(|| binding.metadata.label.clone());
+        let url = cmd.url.unwrap_or_else(|| stored_url.clone());
+        let scope = cmd.scope.unwrap_or_else(|| binding.scope.clone());
+        let template = cmd
+            .template
+            .or_else(|| binding.metadata.credential_template.clone());
+
+        if scope != binding.scope {
+            self.may_hold_scope(actor, &scope, &binding.tenant_id)
+                .await?;
+        }
+
+        let reserved = self.reserved_own_names();
+        let dials_anew = name != binding.provider.as_str()
+            || url != stored_url
+            || template != binding.metadata.credential_template;
+        let (prepared, reach) = if dials_anew {
+            let value = self.stored_own_value(&binding).await?;
+            let (prepared, tools) = self
+                .check_own_credential(
+                    OwnMcpStage::Edit,
+                    &name,
+                    &label,
+                    &url,
+                    template.as_ref(),
+                    &value,
+                    &reserved,
+                )
+                .await?;
+            let reach = Self::server_reach(prepared.host.clone(), tools.len() as u32);
+            (prepared, Some(reach))
+        } else {
+            // Nothing the gateway dials changed: R2's checks of the name,
+            // the label and the address, and no dial. The stand-in token
+            // only satisfies the token rule; nothing is stored from it.
+            let prepared = prepare_own_mcp(
+                &name,
+                &label,
+                &url,
+                Some("unchanged"),
+                None,
+                None,
+                &reserved,
+            )?;
+            (prepared, binding.metadata.reach.clone())
+        };
+
+        binding.provider = CredentialProvider::new(prepared.name);
+        binding.metadata.label = prepared.label;
+        binding.metadata.service_url = Some(prepared.url);
+        binding.metadata.credential_template = template;
+        binding.metadata.reach = reach;
+        binding.scope = scope;
+        binding.updated_at = Utc::now();
+        self.repo
+            .save(&binding)
+            .await
+            .map_err(|_| OwnMcpRefusal::Unavailable)?;
+        Ok(binding)
+    }
+
+    async fn own_mcp_tools(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+    ) -> Result<Vec<crate::domain::own_mcp::OwnMcpTool>, crate::domain::own_mcp::OwnMcpRefusal>
+    {
+        use crate::domain::own_mcp::{OwnMcpRefusal, OwnMcpStage, NOT_AN_OWN_SERVER};
+        let binding = self
+            .load_for(actor, binding_id, BindingAccess::Read)
+            .await
+            .map_err(|_| OwnMcpRefusal::NotFound)?;
+        if !self.is_own_server(&binding) {
+            return Err(OwnMcpRefusal::Unprocessable(NOT_AN_OWN_SERVER.to_string()));
+        }
+        let value = self.stored_own_value(&binding).await?;
+        let (_, tools) = self
+            .check_own_credential(
+                OwnMcpStage::List,
+                binding.provider.as_str(),
+                &binding.metadata.label,
+                binding.metadata.service_url.as_deref().unwrap_or_default(),
+                binding.metadata.credential_template.as_ref(),
+                &value,
+                &[],
+            )
+            .await?;
+        Ok(tools)
     }
 
     // -----------------------------------------------------------------------
@@ -3879,6 +4180,43 @@ impl CredentialManagementService for StandardCredentialManagementService {
         let mut binding = self
             .load_for(actor, binding_id, BindingAccess::Manage)
             .await?;
+
+        // An own MCP server's new token, or new secret JSON, lists the
+        // server's tools before it is written, by the same rule as a store
+        // (ADR-137 R7, ADR-158 R15); the stored value is kept on a refusal.
+        if self.is_own_server(&binding) {
+            let (prepared, tools) = self
+                .check_own_credential(
+                    crate::domain::own_mcp::OwnMcpStage::Replace,
+                    binding.provider.as_str(),
+                    &binding.metadata.label,
+                    binding.metadata.service_url.as_deref().unwrap_or_default(),
+                    binding.metadata.credential_template.as_ref(),
+                    &new_value,
+                    &[],
+                )
+                .await?;
+            let reach = Self::server_reach(prepared.host, tools.len() as u32);
+            let mut secret_data = HashMap::new();
+            secret_data.insert("value".to_string(), new_value);
+            self.secrets
+                .write_secret(
+                    &binding.secret_path.effective_mount(),
+                    &binding.secret_path.path,
+                    secret_data,
+                    &AccessContext::system("aegis-credential-service"),
+                )
+                .await?;
+            binding.metadata.reach = Some(reach);
+            binding.updated_at = Utc::now();
+            self.repo.save(&binding).await?;
+            self.event_bus
+                .publish_credential_event(CredentialEvent::CredentialRotated {
+                    binding_id: *binding_id,
+                    tenant_id: binding.tenant_id,
+                });
+            return Ok(());
+        }
 
         // A rotated remote server's token is grounded before its secret is
         // written, by the same rule as a store (ADR-132 (7a) S2; B4).
