@@ -47,7 +47,9 @@ use uuid::Uuid;
 use crate::application::credential_service::{
     is_calendar_binding, is_mailbox_binding, CredentialManagementService,
 };
-use crate::domain::credential::{CredentialBindingId, CredentialStatus, UserCredentialBinding};
+use crate::domain::credential::{
+    CredentialBindingId, CredentialScope, CredentialStatus, UserCredentialBinding,
+};
 use crate::domain::git_repo::{GitRepoBindingId, GitRepoBindingRepository};
 use crate::domain::iam::UserIdentity;
 use crate::domain::node_config::ToolCapabilityConfig;
@@ -87,7 +89,10 @@ impl From<RepositoryError> for ProfileError {
     }
 }
 
-/// The owner's credential bindings, active or not.
+/// The owner's credential bindings, active or not: theirs in the tenant
+/// and, in any other tenant (a team's), their personal ones in their
+/// personal tenant, which are theirs whatever tenant they act in (AEGIS
+/// ADR-158 R14; Zaru ADR-0085 W4, W5).
 #[async_trait]
 pub trait ProfileBindingSource: Send + Sync {
     async fn owner_bindings(
@@ -104,8 +109,30 @@ impl ProfileBindingSource for Arc<dyn CredentialManagementService> {
         tenant_id: &TenantId,
         user_sub: &str,
     ) -> anyhow::Result<Vec<UserCredentialBinding>> {
-        self.list_bindings(tenant_id, user_sub).await
+        let mut bindings = self.list_bindings(tenant_id, user_sub).await?;
+        let Ok(personal) = TenantId::for_consumer_user(user_sub) else {
+            return Ok(bindings);
+        };
+        if &personal != tenant_id {
+            for binding in self.list_bindings(&personal, user_sub).await? {
+                if is_own_personal(&binding, user_sub)
+                    && !bindings.iter().any(|have| have.id == binding.id)
+                {
+                    bindings.push(binding);
+                }
+            }
+        }
+        Ok(bindings)
     }
+}
+
+/// Whether `binding` is `user_sub`'s personal binding in their personal
+/// tenant (ADR-097), theirs in any tenant they act in (ADR-158 R14).
+fn is_own_personal(binding: &UserCredentialBinding, user_sub: &str) -> bool {
+    binding.owner_user_id == user_sub
+        && binding.scope == CredentialScope::Personal
+        && TenantId::for_consumer_user(user_sub)
+            .is_ok_and(|personal| binding.tenant_id == personal)
 }
 
 /// What a run's dispatch reads of its profile at a call (AEGIS ADR-140 D2,
@@ -416,7 +443,9 @@ impl ProfileService {
             .map_err(|e| ProfileError::Repository(format!("binding lookup failed: {e}")))?;
         Ok(bindings
             .into_iter()
-            .filter(|b| b.owner_user_id == sub && &b.tenant_id == tenant)
+            .filter(|b| {
+                (b.owner_user_id == sub && &b.tenant_id == tenant) || is_own_personal(b, sub)
+            })
             .collect())
     }
 

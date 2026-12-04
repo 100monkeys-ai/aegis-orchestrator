@@ -85,7 +85,11 @@ impl OpenBaoSecretStore {
 
         let renewal_client = shared_client.clone();
         let renewal_config = config.clone();
-        tokio::spawn(Self::token_renewal_loop(renewal_client, renewal_config, granted));
+        tokio::spawn(Self::token_renewal_loop(
+            renewal_client,
+            renewal_config,
+            granted,
+        ));
 
         Ok(Self {
             client: shared_client,
@@ -172,7 +176,10 @@ impl OpenBaoSecretStore {
                 }
             },
             Err(build_err) => {
-                warn!("Failed to rebuild OpenBao client for re-auth: {}", build_err);
+                warn!(
+                    "Failed to rebuild OpenBao client for re-auth: {}",
+                    build_err
+                );
                 REAUTH_RETRY_LEASE
             }
         }
@@ -243,8 +250,26 @@ pub(crate) enum TokenUpkeep {
 
 /// The renewal loop's next step for a token holding `lease` now, whose
 /// login granted `granted`.
-pub(crate) fn token_upkeep(_lease: Duration, _granted: Duration) -> TokenUpkeep {
-    TokenUpkeep::RenewAfter(MAX_RENEW_INTERVAL)
+///
+/// The token is renewed when half its lease is left, at most every
+/// [`MAX_RENEW_INTERVAL`], so a renewal always reaches OpenBao while the
+/// token is alive. A renewal extends the lease by the token's time to live,
+/// but never past its maximum lifetime: once a renewal answers less than
+/// half of what the login granted, renewing cannot keep it alive and the
+/// loop logs in again while the token still has that half-lease left. A
+/// lease of zero is a token that does not expire.
+///
+/// A fixed 30-minute renewal (the loop before this one) let the token reach
+/// its maximum lifetime one second after a renewal, and every secret read
+/// was refused 403 until the next tick, up to 30 minutes later.
+pub(crate) fn token_upkeep(lease: Duration, granted: Duration) -> TokenUpkeep {
+    if lease.is_zero() {
+        return TokenUpkeep::RenewAfter(MAX_RENEW_INTERVAL);
+    }
+    if lease < granted / 2 {
+        return TokenUpkeep::ReauthenticateNow;
+    }
+    TokenUpkeep::RenewAfter((lease / 2).min(MAX_RENEW_INTERVAL))
 }
 
 #[async_trait]
@@ -1204,8 +1229,7 @@ mod token_upkeep_tests {
     fn the_token_is_never_expired_when_its_maximum_lifetime_is_reached() {
         let (dead, first) = dead_time(3600, 4 * 3600, 24 * 3600 * 1000);
         assert_eq!(
-            dead,
-            0,
+            dead, 0,
             "the token was expired for {dead} ms of the day, first at {first:?} ms"
         );
     }

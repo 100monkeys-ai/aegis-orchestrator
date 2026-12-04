@@ -6,8 +6,10 @@ use crate::domain::execution::{ContextChoice, ServerChoice};
 use crate::domain::seal_session::{CallerAnswer, InternalFailure};
 use crate::domain::secrets::{SensitiveString, SensitiveUrl};
 use crate::infrastructure::seal_gateway_proto::{
-    ActingIdentity, CredentialKind, InvokeToolRequest, ResolvedCredential, ToolSummary,
+    ActingIdentity, BoundServer, CredentialKind, InvokeToolRequest, ResolvedCredential,
+    ToolSummary,
 };
+use crate::infrastructure::tool_router::ToolMetadata;
 use std::time::Duration;
 
 /// Who a call to the SEAL gateway acts for (AEGIS ADR-132 H4, H6): the
@@ -125,8 +127,13 @@ pub struct ContextToolListing {
     pub unlisted: Vec<UnlistedServer>,
 }
 
-/// One chosen own-server binding whose tools could not be listed: the
-/// server's name, the binding chosen, and the refusal's stable code and
+/// The chosen remote servers' tools, and each chosen binding whose tools
+/// could not be listed.
+type RemoteListing = (Vec<ToolMetadata>, Vec<UnlistedServer>);
+
+/// One chosen binding whose tools could not be listed, of a person's own
+/// server or of one the platform registers: the server's name, the binding
+/// chosen, and the refusal's stable code and
 /// caller-facing sentence (the gateway's R6 sentence where it gave one,
 /// else the fixed sentence of the failure's class).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -423,7 +430,7 @@ impl ToolInvocationService {
             let listing = ListToolsRequest {
                 tenant_id: tenant_id.as_str().to_string(),
                 acting: Some(acting.to_proto()),
-                bound_servers: self.bound_servers(tenant_id, &acting, run).await,
+                bound_servers: self.bound_servers(tenant_id, &acting, run).await.0,
             };
             match self
                 .list_gateway_tools(listing, GATEWAY_LIST_TOOLS_TIMEOUT)
@@ -435,7 +442,7 @@ impl ToolInvocationService {
                     "SEAL gateway tool enumeration for an agent's run failed; proceeding with built-in tools only"
                 ),
             }
-            tools.extend(self.listed_per_binding(tenant_id, &acting, run).await);
+            tools.extend(self.listed_per_binding(tenant_id, &acting, run).await.0);
         }
         let person = execution
             .as_ref()
@@ -624,15 +631,16 @@ impl ToolInvocationService {
         tenant_id: &TenantId,
         acting: &GatewayActing,
         run: Option<crate::domain::execution::ExecutionId>,
-    ) -> Vec<crate::infrastructure::tool_router::ToolMetadata> {
+    ) -> RemoteListing {
         let (Some(user_id), Some(source)) = (acting.user_id.as_deref(), &self.tool_credentials)
         else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         if !self.gateway_channel_is_confidential() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let mut tools = Vec::new();
+        let mut unlisted = Vec::new();
         for server in &self.remote_tool_servers {
             let ServerChoice::Bindings(chosen) = acting.contexts.server(server) else {
                 continue;
@@ -644,6 +652,8 @@ impl ToolInvocationService {
                 Ok(named) => named,
                 Err(e) => {
                     tracing::warn!(server = %server, error = %e, "the chosen contexts of a remote server could not be named; its tools are not listed");
+                    let error = credential_unreadable(server);
+                    unlisted.extend(chosen.iter().map(|id| unlisted_server(server, id, &error)));
                     continue;
                 }
             };
@@ -653,7 +663,7 @@ impl ToolInvocationService {
                     tracing::warn!(server = %server, binding = %binding_digits(id), "a chosen binding is not an active credential of the person's for the server; its tools are not listed");
                     continue;
                 };
-                let Some(bound) = self
+                let bound = match self
                     .bound_server(
                         tenant_id,
                         user_id,
@@ -663,8 +673,13 @@ impl ToolInvocationService {
                         run,
                     )
                     .await
-                else {
-                    continue;
+                {
+                    Ok(Some(bound)) => bound,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        unlisted.push(unlisted_server(server, id, &e));
+                        continue;
+                    }
                 };
                 let listing = ListToolsRequest {
                     tenant_id: tenant_id.as_str().to_string(),
@@ -678,6 +693,7 @@ impl ToolInvocationService {
                     Ok(listed) => listed,
                     Err(e) => {
                         tracing::warn!(server = %server, error = %e, "SEAL gateway tool enumeration for one chosen context failed; its tools are not listed");
+                        unlisted.push(unlisted_server(server, id, &e));
                         continue;
                     }
                 };
@@ -704,7 +720,7 @@ impl ToolInvocationService {
                 }
             }
         }
-        tools
+        (tools, unlisted)
     }
 
     /// `tool` with S11d's required `_context`: a string whose `enum` is the
@@ -772,18 +788,20 @@ impl ToolInvocationService {
     /// request (ADR-132 Update (13) S11d, S11k,
     /// [`Self::listed_per_binding`]). None for a run with no person, and
     /// none over a plaintext channel (H8): a credential is never sent there,
-    /// and the reason is logged.
+    /// and the reason is logged. Beside them, each chosen binding whose
+    /// credential could not be read, with the reason (AEGIS ADR-137 R6 as
+    /// the context listing tells it for every chosen server).
     async fn bound_servers(
         &self,
         tenant_id: &TenantId,
         acting: &GatewayActing,
         run: Option<crate::domain::execution::ExecutionId>,
-    ) -> Vec<crate::infrastructure::seal_gateway_proto::BoundServer> {
+    ) -> (Vec<BoundServer>, Vec<UnlistedServer>) {
         let (Some(user_id), Some(_)) = (acting.user_id.as_deref(), &self.tool_credentials) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         if self.remote_tool_servers.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         if !self.gateway_channel_is_confidential() {
             tracing::error!(
@@ -791,27 +809,34 @@ impl ToolInvocationService {
                  gateway over a plaintext channel; none was sent and no remote server's tools \
                  are listed. Configure seal_gateway.url as an https address"
             );
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let mut bound = Vec::new();
+        let mut unlisted = Vec::new();
         for server in &self.remote_tool_servers {
             let Some(context) = acting.contexts.server(server).single() else {
                 continue;
             };
-            if let Some(server) = self
+            match self
                 .bound_server(tenant_id, user_id, acting, server, context, run)
                 .await
             {
-                bound.push(server);
+                Ok(Some(server)) => bound.push(server),
+                Ok(None) => {}
+                Err(e) => {
+                    if let ContextChoice::Binding(id) = context {
+                        unlisted.push(unlisted_server(server, &id, &e));
+                    }
+                }
             }
         }
-        bound
+        (bound, unlisted)
     }
 
     /// `server` bound with the acting person's credential as `context`
-    /// selects it, or `None` when it resolves none (the reason logged when
-    /// it is a failure). Inside the run `run`, the value is read for the run
-    /// and its use recorded (AEGIS ADR-150 V5).
+    /// selects it, `None` when it resolves none, or the failure to read it
+    /// (logged here) as the caller is told it. Inside the run `run`, the
+    /// value is read for the run and its use recorded (AEGIS ADR-150 V5).
     async fn bound_server(
         &self,
         tenant_id: &TenantId,
@@ -820,8 +845,10 @@ impl ToolInvocationService {
         server: &str,
         context: ContextChoice,
         run: Option<crate::domain::execution::ExecutionId>,
-    ) -> Option<crate::infrastructure::seal_gateway_proto::BoundServer> {
-        let source = self.tool_credentials.as_ref()?;
+    ) -> Result<Option<crate::infrastructure::seal_gateway_proto::BoundServer>, SealSessionError> {
+        let Some(source) = self.tool_credentials.as_ref() else {
+            return Ok(None);
+        };
         let actor = ToolCallActor {
             tenant_id,
             user_id,
@@ -838,7 +865,7 @@ impl ToolInvocationService {
             None => source.tool_server_credential(&actor, server).await,
         };
         match resolved {
-            Ok(Some(credential)) => Some(crate::infrastructure::seal_gateway_proto::BoundServer {
+            Ok(Some(credential)) => Ok(Some(crate::infrastructure::seal_gateway_proto::BoundServer {
                 server: server.to_string(),
                 credential: Some(ResolvedCredential {
                     kind: CredentialKind::BearerToken as i32,
@@ -848,15 +875,15 @@ impl ToolInvocationService {
                 // the gateway already knows the server, and no header template ran.
                 server_url: String::new(),
                 credential_headers: Vec::new(),
-            }),
-            Ok(None) => None,
+            })),
+            Ok(None) => Ok(None),
             Err(e) => {
                 tracing::warn!(
                     server = %server,
                     error = %e,
                     "the acting user's credential for a remote tool server could not be resolved; its tools are not listed"
                 );
-                None
+                Err(credential_unreadable(server))
             }
         }
     }
@@ -1536,8 +1563,8 @@ impl ToolInvocationService {
         let own_families = self
             .profile_own_families(&session.tenant_id, session.user_id.as_deref(), profile)
             .await;
-        let mut listed = self
-            .listed_remote_tools(
+        let (mut listed, mut unlisted) = self
+            .listed_remote_tools_reporting(
                 &session.tenant_id,
                 session.user_id.clone(),
                 session.agent_id,
@@ -1549,7 +1576,7 @@ impl ToolInvocationService {
         // named, one listing per binding, and only a server this context
         // and the profile admit. R6: one that cannot be listed is answered
         // with its reason.
-        let (own_tools, unlisted) = self
+        let (own_tools, own_unlisted) = self
             .listed_own_mcp_tools(
                 &session.tenant_id,
                 session.user_id.as_deref(),
@@ -1559,6 +1586,7 @@ impl ToolInvocationService {
             )
             .await;
         listed.extend(own_tools);
+        unlisted.extend(own_unlisted);
         // AEGIS ADR-140 D7: and only those the profile admits.
         if let Some(profile) = profile {
             self.narrow_by_profile(
@@ -1721,6 +1749,27 @@ impl ToolInvocationService {
         security_context: &crate::domain::security_context::SecurityContext,
         choices: &serde_json::Map<String, Value>,
     ) -> Result<Vec<crate::infrastructure::tool_router::ToolMetadata>, SealSessionError> {
+        let (listed, _unlisted) = self
+            .listed_remote_tools_reporting(tenant_id, user_id, agent_id, security_context, choices)
+            .await?;
+        Ok(listed)
+    }
+
+    /// [`Self::listed_remote_tools`], and beside the tools each chosen
+    /// binding whose tools could not be listed, with the reason: its
+    /// credential unreadable, or the gateway's enumeration of its server
+    /// refused, failed or timed out (AEGIS ADR-137 R6, R8, told for every
+    /// chosen server, the platform's own as well as a person's). Each chosen
+    /// server is listed by its own request, all at once, so one slow or
+    /// failing server neither delays nor hides another.
+    async fn listed_remote_tools_reporting(
+        &self,
+        tenant_id: &TenantId,
+        user_id: Option<String>,
+        agent_id: AgentId,
+        security_context: &crate::domain::security_context::SecurityContext,
+        choices: &serde_json::Map<String, Value>,
+    ) -> Result<RemoteListing, SealSessionError> {
         // Every server the node knows: the bindings the call chose, else none.
         let mut every_server = serde_json::Map::new();
         for server in &self.remote_tool_servers {
@@ -1740,7 +1789,7 @@ impl ToolInvocationService {
             .filter(|server| contexts.is_filled(server))
             .collect();
         if chosen.is_empty() || self.seal_gateway_url.is_none() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let acting = GatewayActing {
             user_id,
@@ -1749,31 +1798,61 @@ impl ToolInvocationService {
             contexts,
             has_execution_record: false,
         };
-        let bound_servers = self.bound_servers(tenant_id, &acting, None).await;
-        let mut listed = Vec::new();
-        if !bound_servers.is_empty() {
-            // Best effort, as the listing timeout documents: a slow or failing
-            // enumeration leaves the bound servers' tools out of this list and
-            // never fails the person's whole tool list.
-            let servers: Vec<String> = bound_servers.iter().map(|b| b.server.clone()).collect();
+        let (bound_servers, mut unlisted) = self.bound_servers(tenant_id, &acting, None).await;
+        let proto_acting = acting.to_proto();
+        let listings = bound_servers.into_iter().map(|bound| {
+            let server = bound.server.clone();
             let listing = ListToolsRequest {
                 tenant_id: tenant_id.as_str().to_string(),
-                acting: Some(acting.to_proto()),
-                bound_servers,
+                acting: Some(proto_acting.clone()),
+                bound_servers: vec![bound],
             };
-            match self
-                .list_gateway_tools(listing, GATEWAY_LIST_TOOLS_TIMEOUT)
-                .await
-            {
-                Ok(tools) => listed.extend(tools.into_iter().map(Self::gateway_tool_metadata)),
-                Err(e) => tracing::warn!(
-                    servers = %servers.join(","),
-                    error = %e,
-                    "SEAL gateway tool enumeration of the chosen remote servers failed; proceeding with built-in tools only"
-                ),
+            async move {
+                let answer = self
+                    .list_gateway_tools(listing, GATEWAY_LIST_TOOLS_TIMEOUT)
+                    .await;
+                (server, answer)
+            }
+        });
+        let mut listed = Vec::new();
+        for (server, answer) in futures::future::join_all(listings).await {
+            // The gateway leaves out a registered server it could not list
+            // and answers the rest (its reason in its own log), so a listing
+            // holding none of the server's tools is a failure to list it.
+            let failure = match answer {
+                Ok(tools) => {
+                    let before = listed.len();
+                    listed.extend(
+                        tools
+                            .into_iter()
+                            .filter(|tool| {
+                                self.remote_tool_of(&tool.name)
+                                    .is_some_and(|(of, _)| of == server)
+                            })
+                            .map(Self::gateway_tool_metadata),
+                    );
+                    if listed.len() > before {
+                        continue;
+                    }
+                    SealSessionError::UpstreamUnavailable(format!(
+                        "The '{server}' server listed no tools just now. Ask again in a moment."
+                    ))
+                }
+                Err(e) => e,
+            };
+            tracing::warn!(
+                server = %server,
+                error = %failure,
+                "SEAL gateway tool enumeration of a chosen remote server failed; its tools are not listed"
+            );
+            if let Some(ContextChoice::Binding(id)) = acting.contexts.server(&server).single() {
+                unlisted.push(unlisted_server(&server, &id, &failure));
             }
         }
-        listed.extend(self.listed_per_binding(tenant_id, &acting, None).await);
+        let (per_binding, per_binding_unlisted) =
+            self.listed_per_binding(tenant_id, &acting, None).await;
+        listed.extend(per_binding);
+        unlisted.extend(per_binding_unlisted);
         let listed: Vec<_> = listed
             .into_iter()
             .filter(|tool| {
@@ -1782,7 +1861,7 @@ impl ToolInvocationService {
                     && security_context.permits_tool_name(&tool.name)
             })
             .collect();
-        Ok(listed)
+        Ok((listed, unlisted))
     }
 
     /// The workflow whose run `execution_id` is a state of, if any.
@@ -2282,6 +2361,15 @@ fn parse_gateway_result(result_json: &str) -> Result<serde_json::Value, SealSess
         return Ok(serde_json::json!({}));
     }
     serde_json::from_str(result_json).map_err(|e| SealSessionError::InternalError(e.to_string()))
+}
+
+/// What a chosen binding of `server` whose credential could not be read
+/// is told: the vault did not answer its value just now, so its tools are
+/// not listed this time; nothing the person can change.
+fn credential_unreadable(server: &str) -> SealSessionError {
+    SealSessionError::UpstreamUnavailable(format!(
+        "Your '{server}' credential could not be read just now, so its tools could not be listed. Ask again in a moment."
+    ))
 }
 
 /// `server`'s binding `binding` as unlisted, by `error`: an upstream refusal
