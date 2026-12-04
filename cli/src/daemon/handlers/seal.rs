@@ -16,7 +16,7 @@ use aegis_orchestrator_core::domain::iam::{IdentityKind, RealmKind, UserIdentity
 use aegis_orchestrator_core::domain::shared_kernel::ExecutionId;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::presentation::tenant_middleware::{
-    consumer_team_tenant, TenantMiddlewareState,
+    consumer_team_tenant, TeamTenantRefusal, TenantMiddlewareState,
 };
 
 use aegis_orchestrator_core::domain::operator_escalation::OperatorEscalation;
@@ -472,7 +472,7 @@ pub(crate) async fn attest_team_tenant(
     method: &axum::http::Method,
     path: &str,
     headers: &HeaderMap,
-) -> Result<Option<TenantId>, axum::response::Response> {
+) -> Result<Option<TenantId>, TeamTenantRefusal> {
     let Some(caller) = caller.filter(|caller| caller.escalation.is_none()) else {
         return Ok(None);
     };
