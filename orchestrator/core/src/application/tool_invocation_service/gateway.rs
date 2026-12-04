@@ -2586,8 +2586,9 @@ impl crate::domain::own_mcp::OwnMcpListing for ToolInvocationService {
     async fn list_own_server(
         &self,
         request: &crate::domain::own_mcp::OwnMcpListRequest,
-    ) -> Result<u32, crate::domain::own_mcp::OwnMcpListFailure> {
-        use crate::domain::own_mcp::OwnMcpListFailure;
+    ) -> Result<Vec<crate::domain::own_mcp::OwnMcpTool>, crate::domain::own_mcp::OwnMcpListFailure>
+    {
+        use crate::domain::own_mcp::{OwnMcpListFailure, OwnMcpTool};
         use crate::infrastructure::seal_gateway_proto::{BoundServer, Header, ListToolsRequest};
         if !self.gateway_channel_is_confidential() {
             return Err(OwnMcpListFailure::Unreachable);
@@ -2621,7 +2622,13 @@ impl crate::domain::own_mcp::OwnMcpListing for ToolInvocationService {
             .list_gateway_tools(listing, GATEWAY_LIST_TOOLS_TIMEOUT)
             .await
         {
-            Ok(tools) => Ok(tools.len() as u32),
+            Ok(tools) => Ok(tools
+                .into_iter()
+                .map(|tool| OwnMcpTool {
+                    name: tool.name,
+                    description: tool.description,
+                })
+                .collect()),
             Err(_) => Err(OwnMcpListFailure::Unreachable),
         }
     }

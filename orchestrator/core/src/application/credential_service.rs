@@ -2481,6 +2481,7 @@ impl StandardCredentialManagementService {
                 headers: handover.headers,
             })
             .await
+            .map(|tools| tools.len() as u32)
         {
             Ok(0) => {
                 return Err(CredentialError::ReachRefused {
@@ -3154,7 +3155,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
     ) -> Result<UserCredentialBinding, crate::domain::own_mcp::OwnMcpRefusal> {
         use crate::domain::own_mcp::{
             listing_empty, listing_refused, prepare_own_mcp, OwnMcpListFailure, OwnMcpListRequest,
-            OwnMcpRefusal,
+            OwnMcpRefusal, OwnMcpStage,
         };
         let StoreOwnMcpServer {
             owner_user_id,
@@ -3211,7 +3212,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
             .own_mcp_listing
             .get()
             .and_then(|weak| weak.upgrade())
-            .ok_or(OwnMcpRefusal::GatewayUnreachable)?;
+            .ok_or(OwnMcpRefusal::GatewayUnreachable(OwnMcpStage::Store))?;
         let tool_count = match listing
             .list_own_server(&OwnMcpListRequest {
                 server: prepared.name.clone(),
@@ -3219,19 +3220,26 @@ impl CredentialManagementService for StandardCredentialManagementService {
                 headers: prepared.headers.clone(),
             })
             .await
+            .map(|tools| tools.len() as u32)
         {
             Ok(0) => {
-                return Err(OwnMcpRefusal::Unprocessable(listing_empty(&prepared.host)));
+                return Err(OwnMcpRefusal::Unprocessable(listing_empty(
+                    OwnMcpStage::Store,
+                    &prepared.host,
+                )));
             }
             Ok(count) => count,
             Err(OwnMcpListFailure::Refused { code, text }) => {
                 return Err(OwnMcpRefusal::Unprocessable(listing_refused(
+                    OwnMcpStage::Store,
                     &prepared.host,
                     &code,
                     &text,
                 )));
             }
-            Err(OwnMcpListFailure::Unreachable) => return Err(OwnMcpRefusal::GatewayUnreachable),
+            Err(OwnMcpListFailure::Unreachable) => {
+                return Err(OwnMcpRefusal::GatewayUnreachable(OwnMcpStage::Store))
+            }
         };
 
         let binding_id = CredentialBindingId::new();
@@ -3246,7 +3254,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
                 &AccessContext::system("aegis-credential-service"),
             )
             .await
-            .map_err(|_| OwnMcpRefusal::GatewayUnreachable)?;
+            .map_err(|_| OwnMcpRefusal::GatewayUnreachable(OwnMcpStage::Store))?;
 
         let now = Utc::now();
         let provider = CredentialProvider::new(prepared.name.clone());
@@ -3284,7 +3292,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
             updated_at: now,
         };
         if self.repo.save(&binding).await.is_err() {
-            return Err(OwnMcpRefusal::GatewayUnreachable);
+            return Err(OwnMcpRefusal::GatewayUnreachable(OwnMcpStage::Store));
         }
         self.event_bus
             .publish_credential_event(CredentialEvent::CredentialCreated {

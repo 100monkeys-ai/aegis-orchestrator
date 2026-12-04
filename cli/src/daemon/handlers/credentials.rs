@@ -937,8 +937,9 @@ pub(crate) async fn store_own_mcp_server_handler(
             use aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal;
             let status = match &refusal {
                 OwnMcpRefusal::Forbidden => StatusCode::FORBIDDEN,
-                OwnMcpRefusal::GatewayUnreachable => StatusCode::BAD_GATEWAY,
+                OwnMcpRefusal::GatewayUnreachable(_) => StatusCode::BAD_GATEWAY,
                 OwnMcpRefusal::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
+                OwnMcpRefusal::NotFound => StatusCode::NOT_FOUND,
             };
             (status, Json(json!({"message": refusal.sentence()}))).into_response()
         }
@@ -5055,5 +5056,598 @@ mod vault_value_route_tests {
         )
         .await;
         assert_eq!(status, 200, "the GET route was lost in the merge");
+    }
+}
+
+#[cfg(test)]
+mod own_mcp_route_tests {
+    //! An own MCP server's routes (AEGIS ADR-137 R1, R2, R7; ADR-158 R14,
+    //! R15), driven through the daemon's real authentication stack and its
+    //! tenant middleware, against the real
+    //! `StandardCredentialManagementService` with in-memory binding,
+    //! membership and team stores and a stand-in for the gateway's listing.
+    //! A person working in a team's workspace sends that workspace as
+    //! `X-Tenant-Id` (ADR-111), and the routes act in its tenant.
+
+    use super::tests::{InMemoryBindings, InMemoryMemberships};
+    use super::{
+        credentials_api_keys_router, credentials_by_id_router, CredentialsApiKeysState,
+        CredentialsByIdState,
+    };
+    use crate::daemon::handlers::test_support::{consumer, identity_provider, serve_with_teams};
+    use aegis_orchestrator_core::application::credential_service::{
+        CredentialManagementService, OAuthProviderRegistry, StandardCredentialManagementService,
+        StoreApiKeyCommand,
+    };
+    use aegis_orchestrator_core::domain::credential::{
+        CredentialBindingId, CredentialBindingRepository, CredentialProvider, CredentialScope,
+        CredentialType,
+    };
+    use aegis_orchestrator_core::domain::own_mcp::{
+        OwnMcpListFailure, OwnMcpListRequest, OwnMcpListing, OwnMcpTool, FORBIDDEN, URL_REFUSAL,
+    };
+    use aegis_orchestrator_core::domain::repository::RepositoryError;
+    use aegis_orchestrator_core::domain::secrets::SensitiveString;
+    use aegis_orchestrator_core::domain::team::{
+        Membership, MembershipRepository, MembershipRole, Team, TeamId, TeamRepository, TeamSlug,
+    };
+    use aegis_orchestrator_core::domain::tenancy::TenantTier;
+    use aegis_orchestrator_core::domain::tenant::TenantId;
+    use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+    use aegis_orchestrator_core::infrastructure::repositories::postgres_vault_audit::InMemoryVaultAuditSink;
+    use aegis_orchestrator_core::infrastructure::secrets_manager::{
+        SecretsManager, TestSecretStore,
+    };
+    use reqwest::Method;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    const ADMIN: &str = "own-mcp-route-admin";
+    const MEMBER: &str = "own-mcp-route-member";
+    const OUTSIDER: &str = "own-mcp-route-outsider";
+    const SCOPES: &str =
+        "credential:read credential:create credential:delete credential:rotate credential:grant";
+    const URL: &str = "https://mcp.example.com/mcp";
+
+    struct InMemoryTeams(Vec<Team>);
+
+    #[async_trait::async_trait]
+    impl TeamRepository for InMemoryTeams {
+        async fn save(&self, _: &Team) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+        async fn find_by_id(&self, id: &TeamId) -> Result<Option<Team>, RepositoryError> {
+            Ok(self.0.iter().find(|t| &t.id == id).cloned())
+        }
+        async fn find_by_slug(&self, slug: &TeamSlug) -> Result<Option<Team>, RepositoryError> {
+            Ok(self.0.iter().find(|t| &t.slug == slug).cloned())
+        }
+        async fn find_by_owner(&self, owner: &str) -> Result<Vec<Team>, RepositoryError> {
+            Ok(self
+                .0
+                .iter()
+                .filter(|t| t.owner_user_id == owner)
+                .cloned()
+                .collect())
+        }
+        async fn find_by_tenant_id(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<Team>, RepositoryError> {
+            Ok(self.0.iter().find(|t| &t.tenant_id == tenant_id).cloned())
+        }
+        async fn delete(&self, _: &TeamId) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+    }
+
+    /// The gateway's listing: answers `answer` and keeps each request.
+    struct Listing {
+        answer: Mutex<Result<Vec<OwnMcpTool>, OwnMcpListFailure>>,
+        seen: Mutex<Vec<OwnMcpListRequest>>,
+    }
+
+    fn tools(count: usize) -> Vec<OwnMcpTool> {
+        (0..count)
+            .map(|n| OwnMcpTool {
+                name: format!("acme.tool-{n}"),
+                description: format!("Tool {n}"),
+            })
+            .collect()
+    }
+
+    #[async_trait::async_trait]
+    impl OwnMcpListing for Listing {
+        async fn list_own_server(
+            &self,
+            request: &OwnMcpListRequest,
+        ) -> Result<Vec<OwnMcpTool>, OwnMcpListFailure> {
+            self.seen.lock().unwrap().push(request.clone());
+            self.answer.lock().unwrap().clone()
+        }
+    }
+
+    struct Vault {
+        base: String,
+        bindings: Arc<InMemoryBindings>,
+        service: Arc<StandardCredentialManagementService>,
+        listing: Arc<Listing>,
+        /// Holds the listing the service keeps only weakly.
+        _listing: Arc<dyn OwnMcpListing>,
+        team: Team,
+    }
+
+    /// One team, `ADMIN` its admin and `MEMBER` a member; `OUTSIDER`
+    /// belongs to no team.
+    async fn vault() -> Vault {
+        let team =
+            Team::provision("Platform".into(), ADMIN.into(), TenantTier::Pro).expect("a team");
+        let memberships = Arc::new(InMemoryMemberships::default());
+        for (user, role) in [
+            (ADMIN, MembershipRole::Admin),
+            (MEMBER, MembershipRole::Member),
+        ] {
+            memberships
+                .save(&Membership::new_active(team.id, user.into(), role))
+                .await
+                .expect("seed membership");
+        }
+        let teams: Arc<dyn TeamRepository> = Arc::new(InMemoryTeams(vec![team.clone()]));
+        let bindings = Arc::new(InMemoryBindings::default());
+        let event_bus = Arc::new(EventBus::new(16));
+        let service = Arc::new(
+            StandardCredentialManagementService::new(
+                bindings.clone(),
+                Arc::new(SecretsManager::from_store(
+                    Arc::new(TestSecretStore::new()),
+                    event_bus.clone(),
+                )),
+                event_bus,
+                Arc::new(OAuthProviderRegistry::new()),
+            )
+            .with_membership_repo(memberships.clone())
+            .with_team_repo(teams.clone()),
+        );
+        let listing = Arc::new(Listing {
+            answer: Mutex::new(Ok(tools(2))),
+            seen: Mutex::new(Vec::new()),
+        });
+        let listing_dyn: Arc<dyn OwnMcpListing> = listing.clone();
+        assert!(service.set_own_mcp_listing(Arc::downgrade(&listing_dyn)));
+        let audit = Arc::new(InMemoryVaultAuditSink::new());
+        let dyn_service = service.clone() as Arc<dyn CredentialManagementService>;
+        let router = credentials_by_id_router(CredentialsByIdState {
+            credential_service: Some(dyn_service.clone()),
+            audit: audit.clone(),
+        })
+        .merge(credentials_api_keys_router(CredentialsApiKeysState {
+            credential_service: Some(dyn_service),
+            audit,
+        }));
+        let rows = vec![
+            ("admin-token", consumer(ADMIN), SCOPES),
+            ("member-token", consumer(MEMBER), SCOPES),
+            ("outsider-token", consumer(OUTSIDER), SCOPES),
+        ];
+        let base = serve_with_teams(
+            router,
+            Some(identity_provider(&rows)),
+            Some(memberships as Arc<dyn MembershipRepository>),
+            Some(teams),
+        )
+        .await;
+        Vault {
+            base,
+            bindings,
+            service,
+            listing,
+            _listing: listing_dyn,
+            team,
+        }
+    }
+
+    /// One request as `token`, in the workspace `tenant` when given.
+    async fn call(
+        vault: &Vault,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        token: &str,
+        tenant: Option<&str>,
+    ) -> (u16, Value) {
+        let mut req = reqwest::Client::new()
+            .request(method, format!("{}{path}", vault.base))
+            .bearer_auth(token);
+        if let Some(tenant) = tenant {
+            req = req.header("X-Tenant-Id", tenant);
+        }
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        let resp = req.send().await.expect("loopback request");
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    fn workspace(vault: &Vault) -> String {
+        vault.team.slug.as_str().to_string()
+    }
+
+    /// `token` adds `name` with a token at `URL`, scoped `scope`.
+    async fn add(
+        vault: &Vault,
+        token: &str,
+        tenant: Option<&str>,
+        name: &str,
+        scope: &str,
+    ) -> (u16, Value) {
+        call(
+            vault,
+            Method::POST,
+            "/v1/credentials/mcp-servers",
+            Some(json!({
+                "name": name, "label": "Notes", "url": URL, "scope": scope, "token": "sekret"
+            })),
+            token,
+            tenant,
+        )
+        .await
+    }
+
+    async fn added(vault: &Vault, token: &str, tenant: Option<&str>, name: &str) -> String {
+        let (status, body) = add(vault, token, tenant, name, "personal").await;
+        assert_eq!(status, 201, "the server was not added: {body}");
+        body["id"].as_str().expect("an id").to_string()
+    }
+
+    async fn row(
+        vault: &Vault,
+        id: &str,
+    ) -> aegis_orchestrator_core::domain::credential::UserCredentialBinding {
+        vault
+            .bindings
+            .find_by_id(&CredentialBindingId(uuid::Uuid::parse_str(id).unwrap()))
+            .await
+            .unwrap()
+            .expect("the binding is stored")
+    }
+
+    // ---------------------------------------------------------------- (c)
+
+    #[tokio::test]
+    async fn a_tenant_administrator_in_the_team_workspace_stores_a_tenant_server() {
+        let vault = vault().await;
+        let ws = workspace(&vault);
+        let (status, body) = add(&vault, "admin-token", Some(&ws), "tenant-notes", "tenant").await;
+        assert_eq!(
+            status, 201,
+            "a tenant administrator sending the team's workspace was refused: {body}"
+        );
+        let stored = row(&vault, body["id"].as_str().unwrap()).await;
+        assert_eq!(stored.scope, CredentialScope::Tenant);
+        assert_eq!(
+            stored.tenant_id, vault.team.tenant_id,
+            "the tenant server was not stored in the workspace's tenant"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_member_who_does_not_administer_the_tenant_is_refused_and_nothing_is_stored() {
+        let vault = vault().await;
+        let ws = workspace(&vault);
+        let (status, body) = add(&vault, "member-token", Some(&ws), "tenant-notes", "tenant").await;
+        assert_eq!(status, 403, "{body}");
+        assert_eq!(body["message"], FORBIDDEN);
+        let (status, _) = add(&vault, "admin-token", None, "tenant-notes", "tenant").await;
+        assert_eq!(
+            status, 403,
+            "an administrator outside the team's workspace stored a tenant server in their own tenant"
+        );
+        assert!(vault
+            .bindings
+            .find_by_tenant(&vault.team.tenant_id)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    // ---------------------------------------------------------------- (a)
+
+    #[tokio::test]
+    async fn an_own_servers_settings_are_edited_and_a_new_address_is_listed_before_it_is_saved() {
+        let vault = vault().await;
+        let id = added(&vault, "admin-token", None, "acme").await;
+        let listed = vault.listing.seen.lock().unwrap().len();
+
+        let (status, body) = call(
+            &vault,
+            Method::PATCH,
+            &format!("/v1/credentials/{id}"),
+            Some(json!({"label": "Renamed"})),
+            "admin-token",
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "the label was not edited: {body}");
+        assert_eq!(body["metadata"]["label"], "Renamed");
+        assert_eq!(
+            vault.listing.seen.lock().unwrap().len(),
+            listed,
+            "a label edit dialled the server"
+        );
+
+        *vault.listing.answer.lock().unwrap() = Ok(tools(4));
+        let (status, body) = call(
+            &vault,
+            Method::PATCH,
+            &format!("/v1/credentials/{id}"),
+            Some(json!({"name": "acme-two", "url": "https://other.example.com/mcp"})),
+            "admin-token",
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "the address was not edited: {body}");
+        assert_eq!(body["name"], "acme-two");
+        assert_eq!(
+            body["metadata"]["service_url"],
+            "https://other.example.com/mcp"
+        );
+        assert_eq!(body["metadata"]["reach"]["host"], "other.example.com");
+        assert_eq!(body["metadata"]["reach"]["tool_count"], 4);
+        let seen = vault.listing.seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(seen.server_url, "https://other.example.com/mcp");
+        assert_eq!(seen.server, "acme-two");
+        assert_eq!(
+            seen.headers,
+            vec![("Authorization".to_string(), "Bearer sekret".to_string())],
+            "the new address was not listed with the stored token"
+        );
+        let stored = row(&vault, &id).await;
+        assert_eq!(stored.provider.as_str(), "acme-two");
+        assert_eq!(stored.metadata.label, "Renamed");
+    }
+
+    #[tokio::test]
+    async fn an_edit_is_refused_as_the_add_is_and_the_server_is_unchanged() {
+        let vault = vault().await;
+        let id = added(&vault, "admin-token", None, "acme").await;
+        let path = format!("/v1/credentials/{id}");
+        let cases = [
+            (
+                json!({"url": "http://mcp.example.com/mcp"}),
+                URL_REFUSAL.to_string(),
+            ),
+            (
+                json!({"url": "https://10.0.0.1:8443/mcp"}),
+                URL_REFUSAL.to_string(),
+            ),
+            (
+                json!({"name": "aegis"}),
+                "'aegis' is already the name of a tool family on this platform; choose another."
+                    .to_string(),
+            ),
+            (
+                json!({"label": "  "}),
+                "Give the server a label you will recognise in the context list.".to_string(),
+            ),
+        ];
+        for (body, sentence) in cases {
+            let (status, answer) = call(
+                &vault,
+                Method::PATCH,
+                &path,
+                Some(body.clone()),
+                "admin-token",
+                None,
+            )
+            .await;
+            assert_eq!(status, 422, "{body} answered {status} {answer}");
+            assert_eq!(answer["message"], sentence.as_str(), "{body}");
+        }
+
+        *vault.listing.answer.lock().unwrap() = Err(OwnMcpListFailure::Refused {
+            code: "CREDENTIAL_REJECTED".to_string(),
+            text: "401 Unauthorized".to_string(),
+        });
+        let (status, answer) = call(
+            &vault,
+            Method::PATCH,
+            &path,
+            Some(json!({"url": "https://other.example.com/mcp"})),
+            "admin-token",
+            None,
+        )
+        .await;
+        assert_eq!(status, 422, "{answer}");
+        assert_eq!(
+            answer["message"],
+            "The server's settings were not saved: listing its tools at other.example.com was refused (CREDENTIAL_REJECTED): 401 Unauthorized"
+        );
+
+        let stored = row(&vault, &id).await;
+        assert_eq!(stored.provider.as_str(), "acme");
+        assert_eq!(stored.metadata.label, "Notes");
+        assert_eq!(stored.metadata.service_url.as_deref(), Some(URL));
+    }
+
+    #[tokio::test]
+    async fn only_an_administrator_widens_a_server_to_the_tenant() {
+        let vault = vault().await;
+        let ws = workspace(&vault);
+        let mine = added(&vault, "member-token", Some(&ws), "member-notes").await;
+        let (status, answer) = call(
+            &vault,
+            Method::PATCH,
+            &format!("/v1/credentials/{mine}"),
+            Some(json!({"scope": "tenant"})),
+            "member-token",
+            Some(&ws),
+        )
+        .await;
+        assert_eq!(status, 403, "{answer}");
+        assert_eq!(answer["message"], FORBIDDEN);
+        assert_eq!(row(&vault, &mine).await.scope, CredentialScope::Personal);
+
+        let admins = added(&vault, "admin-token", Some(&ws), "admin-notes").await;
+        let (status, answer) = call(
+            &vault,
+            Method::PATCH,
+            &format!("/v1/credentials/{admins}"),
+            Some(json!({"scope": "tenant"})),
+            "admin-token",
+            Some(&ws),
+        )
+        .await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["scope"], "tenant");
+        assert_eq!(row(&vault, &admins).await.scope, CredentialScope::Tenant);
+    }
+
+    #[tokio::test]
+    async fn another_persons_server_is_answered_as_missing() {
+        let vault = vault().await;
+        let id = added(&vault, "admin-token", None, "acme").await;
+        let missing = uuid::Uuid::new_v4();
+        for (method, suffix, body) in [
+            (Method::PATCH, "", Some(json!({"label": "Mine now"}))),
+            (Method::GET, "/tools", None),
+        ] {
+            let (status, answer) = call(
+                &vault,
+                method.clone(),
+                &format!("/v1/credentials/{id}{suffix}"),
+                body.clone(),
+                "outsider-token",
+                None,
+            )
+            .await;
+            let (m_status, m_answer) = call(
+                &vault,
+                method.clone(),
+                &format!("/v1/credentials/{missing}{suffix}"),
+                body,
+                "outsider-token",
+                None,
+            )
+            .await;
+            assert_eq!(status, 404, "{method} {suffix}: {answer}");
+            assert_eq!((status, answer), (m_status, m_answer), "{method} {suffix}");
+        }
+        assert_eq!(row(&vault, &id).await.metadata.label, "Notes");
+    }
+
+    #[tokio::test]
+    async fn a_binding_that_is_not_an_own_server_is_not_edited_here() {
+        let vault = vault().await;
+        let id = vault
+            .service
+            .store_api_key(StoreApiKeyCommand {
+                owner_user_id: ADMIN.into(),
+                tenant_id: TenantId::for_consumer_user(ADMIN).unwrap(),
+                provider: CredentialProvider::new("openai"),
+                label: "key".into(),
+                scope: CredentialScope::Personal,
+                api_key_value: SensitiveString::new("sk-x"),
+                credential_type: CredentialType::Secret,
+            })
+            .await
+            .expect("stored");
+        let (status, answer) = call(
+            &vault,
+            Method::PATCH,
+            &format!("/v1/credentials/{}", id.0),
+            Some(json!({"label": "x"})),
+            "admin-token",
+            None,
+        )
+        .await;
+        assert_eq!(status, 422, "{answer}");
+        assert_eq!(
+            answer["message"],
+            "This credential is not an MCP server of your own; only an MCP server's settings are edited here."
+        );
+    }
+
+    // ---------------------------------------------------------------- (b)
+
+    #[tokio::test]
+    async fn a_servers_tools_are_listed_by_name_through_the_gateway() {
+        let vault = vault().await;
+        let id = added(&vault, "admin-token", None, "acme").await;
+        *vault.listing.answer.lock().unwrap() = Ok(tools(3));
+        let (status, body) = call(
+            &vault,
+            Method::GET,
+            &format!("/v1/credentials/{id}/tools"),
+            None,
+            "admin-token",
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body,
+            json!({
+                "tools": [
+                    {"name": "acme.tool-0", "description": "Tool 0"},
+                    {"name": "acme.tool-1", "description": "Tool 1"},
+                    {"name": "acme.tool-2", "description": "Tool 2"}
+                ],
+                "count": 3
+            })
+        );
+        let seen = vault.listing.seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(seen.server_url, URL);
+        assert_eq!(
+            seen.headers,
+            vec![("Authorization".to_string(), "Bearer sekret".to_string())]
+        );
+        assert!(!body.to_string().contains("sekret"));
+
+        *vault.listing.answer.lock().unwrap() = Err(OwnMcpListFailure::Refused {
+            code: "CREDENTIAL_REJECTED".to_string(),
+            text: "401 Unauthorized".to_string(),
+        });
+        let (status, body) = call(
+            &vault,
+            Method::GET,
+            &format!("/v1/credentials/{id}/tools"),
+            None,
+            "admin-token",
+            None,
+        )
+        .await;
+        assert_eq!(status, 422, "{body}");
+        assert_eq!(
+            body["message"],
+            "The server's tools were not listed: listing its tools at mcp.example.com was refused (CREDENTIAL_REJECTED): 401 Unauthorized"
+        );
+    }
+
+    // ---------------------------------------------------------------- (d)
+
+    #[tokio::test]
+    async fn a_replacement_the_server_refuses_answers_422_with_its_sentence() {
+        let vault = vault().await;
+        let id = added(&vault, "admin-token", None, "acme").await;
+        *vault.listing.answer.lock().unwrap() = Err(OwnMcpListFailure::Refused {
+            code: "CREDENTIAL_REJECTED".to_string(),
+            text: "401 Unauthorized".to_string(),
+        });
+        let (status, body) = call(
+            &vault,
+            Method::POST,
+            &format!("/v1/credentials/{id}/rotate"),
+            Some(json!({"value": "wrong"})),
+            "admin-token",
+            None,
+        )
+        .await;
+        assert_eq!(status, 422, "a token the server refused was kept: {body}");
+        assert_eq!(
+            body["message"],
+            "The credential was not replaced: listing its tools at mcp.example.com was refused (CREDENTIAL_REJECTED): 401 Unauthorized"
+        );
     }
 }

@@ -4923,8 +4923,12 @@ impl crate::domain::own_mcp::OwnMcpListing for OneToolListing {
     async fn list_own_server(
         &self,
         _: &crate::domain::own_mcp::OwnMcpListRequest,
-    ) -> Result<u32, crate::domain::own_mcp::OwnMcpListFailure> {
-        Ok(1)
+    ) -> Result<Vec<crate::domain::own_mcp::OwnMcpTool>, crate::domain::own_mcp::OwnMcpListFailure>
+    {
+        Ok(vec![crate::domain::own_mcp::OwnMcpTool {
+            name: "acme.read".to_string(),
+            description: String::new(),
+        }])
     }
 }
 
@@ -5249,13 +5253,19 @@ fn own_server_listings(stub: &StubGateway) -> Vec<PbListToolsRequest> {
 async fn an_admitted_own_server_is_listed_and_an_unadmitted_one_is_not() {
     use crate::application::credential_service::{CredentialManagementService, StoreOwnMcpServer};
     use crate::domain::credential::CredentialScope;
-    use crate::domain::own_mcp::{OwnMcpListFailure, OwnMcpListRequest, OwnMcpListing};
+    use crate::domain::own_mcp::{OwnMcpListFailure, OwnMcpListRequest, OwnMcpListing, OwnMcpTool};
 
     struct FixedList;
     #[async_trait::async_trait]
     impl OwnMcpListing for FixedList {
-        async fn list_own_server(&self, _: &OwnMcpListRequest) -> Result<u32, OwnMcpListFailure> {
-            Ok(1)
+        async fn list_own_server(
+            &self,
+            _: &OwnMcpListRequest,
+        ) -> Result<Vec<OwnMcpTool>, OwnMcpListFailure> {
+            Ok(vec![OwnMcpTool {
+                name: "acme.read".to_string(),
+                description: String::new(),
+            }])
         }
     }
 
