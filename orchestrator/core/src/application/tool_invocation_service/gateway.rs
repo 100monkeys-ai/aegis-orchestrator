@@ -2297,7 +2297,7 @@ fn parse_gateway_result(result_json: &str) -> Result<serde_json::Value, SealSess
 /// is internal: its detail goes to the operator's log only.
 /// `server`'s binding `binding` as unlisted, by `error`: an upstream refusal
 /// carries the gateway's own sentence for the person's server (AEGIS ADR-137
-/// R6: "The '<server>' server is limiting requests.", or the generic upstream
+/// R6: "The '`server`' server is limiting requests.", or the generic upstream
 /// sentence), every other failure the code and caller-facing sentence of its
 /// refusal, an internal failure's detail never.
 fn unlisted_server(
