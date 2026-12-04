@@ -1399,27 +1399,10 @@ impl ToolCredentialSource for StandardCredentialManagementService {
         chosen: Option<CredentialBindingId>,
     ) -> anyhow::Result<Option<crate::domain::own_mcp::OwnMcpHandover>> {
         use crate::domain::own_mcp::{substitute, OwnMcpHandover};
-        let mut bindings = self.repo.find_by_owner(tenant_id, user_id).await?;
+        let mut bindings = self.own_bindings_in(tenant_id, user_id).await?;
         for extra in self.repo.find_by_tenant(tenant_id).await? {
             if !bindings.iter().any(|have| have.id == extra.id) {
                 bindings.push(extra);
-            }
-        }
-        // ADR-158 R14: a personal binding is the caller's own, whatever
-        // tenant the call acts in (Zaru ADR-0085 W4). In a team tenant the
-        // person's personal servers, kept in their personal tenant (ADR-097),
-        // are theirs as well: only their own, only personal scope.
-        if let Ok(personal) = TenantId::for_consumer_user(user_id) {
-            if &personal != tenant_id {
-                for own in self.repo.find_by_owner(&personal, user_id).await? {
-                    if own.scope == CredentialScope::Personal
-                        && own.owner_user_id == user_id
-                        && own.tenant_id == personal
-                        && !bindings.iter().any(|have| have.id == own.id)
-                    {
-                        bindings.push(own);
-                    }
-                }
             }
         }
         let registered = self
@@ -1513,14 +1496,11 @@ impl ToolCredentialSource for StandardCredentialManagementService {
     ) -> anyhow::Result<Option<SensitiveString>> {
         let provider = CredentialProvider::new(server);
         let mut own: Vec<UserCredentialBinding> = self
-            .repo
-            .find_by_owner(tenant_id, user_id)
+            .own_bindings_in(tenant_id, user_id)
             .await?
             .into_iter()
             .filter(|binding| {
                 self.same_server(&binding.provider, &provider)
-                    && binding.owner_user_id == user_id
-                    && &binding.tenant_id == tenant_id
                     && binding.status == CredentialStatus::Active
             })
             .collect();
@@ -1631,8 +1611,7 @@ impl ToolMailboxSource for StandardCredentialManagementService {
         };
         let settings = match &binding.metadata.mailbox {
             Some(settings)
-                if binding.owner_user_id == actor.user_id
-                    && &binding.tenant_id == actor.tenant_id
+                if Self::is_own_in(&binding, actor.tenant_id, actor.user_id)
                     && is_mailbox_binding(&binding)
                     && binding.status == CredentialStatus::Active =>
             {
@@ -1695,8 +1674,7 @@ impl ToolCalendarSource for StandardCredentialManagementService {
         };
         let settings = match &binding.metadata.calendar {
             Some(settings)
-                if binding.owner_user_id == actor.user_id
-                    && &binding.tenant_id == actor.tenant_id
+                if Self::is_own_in(&binding, actor.tenant_id, actor.user_id)
                     && is_calendar_binding(&binding)
                     && binding.status == CredentialStatus::Active =>
             {
@@ -1753,6 +1731,42 @@ impl ToolCalendarSource for StandardCredentialManagementService {
 }
 
 impl StandardCredentialManagementService {
+    /// Whether `binding` is `user_id`'s own for a call acting in
+    /// `tenant_id`: theirs in that tenant, or their personal binding in their
+    /// personal tenant (ADR-097), which is theirs whatever tenant the call
+    /// acts in (ADR-158 R14; Zaru ADR-0085 W4). Never another person's.
+    /// The one decision every lookup of a person's own binding reads, by
+    /// listing ([`Self::own_bindings_in`]) or by id.
+    fn is_own_in(binding: &UserCredentialBinding, tenant_id: &TenantId, user_id: &str) -> bool {
+        binding.owner_user_id == user_id
+            && (&binding.tenant_id == tenant_id
+                || (binding.scope == CredentialScope::Personal
+                    && TenantId::for_consumer_user(user_id)
+                        .is_ok_and(|personal| binding.tenant_id == personal)))
+    }
+
+    /// `user_id`'s own bindings for a call acting in `tenant_id`, as
+    /// [`Self::is_own_in`] decides: theirs in the tenant and, in any other
+    /// tenant (a team's), their personal bindings in their personal tenant.
+    async fn own_bindings_in(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+    ) -> anyhow::Result<Vec<UserCredentialBinding>> {
+        let mut own = self.repo.find_by_owner(tenant_id, user_id).await?;
+        if let Ok(personal) = TenantId::for_consumer_user(user_id) {
+            if &personal != tenant_id {
+                for binding in self.repo.find_by_owner(&personal, user_id).await? {
+                    if !own.iter().any(|have| have.id == binding.id) {
+                        own.push(binding);
+                    }
+                }
+            }
+        }
+        own.retain(|binding| Self::is_own_in(binding, tenant_id, user_id));
+        Ok(own)
+    }
+
     /// The person's own Active calendar accounts in the tenant
     /// ([`is_calendar_binding`]), oldest first, named as contexts in one
     /// pool (AEGIS ADR-138 K5a; ADR-132 Update (13) S11c).
@@ -1762,15 +1776,11 @@ impl StandardCredentialManagementService {
         user_id: &str,
     ) -> anyhow::Result<Vec<ContextBinding>> {
         let mut active: Vec<UserCredentialBinding> = self
-            .repo
-            .find_by_owner(tenant_id, user_id)
+            .own_bindings_in(tenant_id, user_id)
             .await?
             .into_iter()
             .filter(|binding| {
-                is_calendar_binding(binding)
-                    && binding.owner_user_id == user_id
-                    && &binding.tenant_id == tenant_id
-                    && binding.status == CredentialStatus::Active
+                is_calendar_binding(binding) && binding.status == CredentialStatus::Active
             })
             .collect();
         Ok(Self::named_contexts(&mut active))
@@ -1787,8 +1797,7 @@ impl StandardCredentialManagementService {
         user_id: &str,
     ) -> anyhow::Result<Vec<ContextBinding>> {
         let mut active: Vec<UserCredentialBinding> = self
-            .repo
-            .find_by_owner(tenant_id, user_id)
+            .own_bindings_in(tenant_id, user_id)
             .await?
             .into_iter()
             .filter(|binding| {
@@ -1797,8 +1806,6 @@ impl StandardCredentialManagementService {
                 (binding.provider == CredentialProvider::imap()
                     || (binding.credential_type == CredentialType::OAuth2
                         && binding.metadata.mailbox.is_some()))
-                    && binding.owner_user_id == user_id
-                    && &binding.tenant_id == tenant_id
                     && binding.status == CredentialStatus::Active
             })
             .collect();
@@ -1833,14 +1840,11 @@ impl StandardCredentialManagementService {
         provider: &CredentialProvider,
     ) -> anyhow::Result<Vec<ContextBinding>> {
         let mut active: Vec<UserCredentialBinding> = self
-            .repo
-            .find_by_owner(tenant_id, user_id)
+            .own_bindings_in(tenant_id, user_id)
             .await?
             .into_iter()
             .filter(|binding| {
                 self.same_server(&binding.provider, provider)
-                    && binding.owner_user_id == user_id
-                    && &binding.tenant_id == tenant_id
                     && binding.status == CredentialStatus::Active
             })
             .collect();
@@ -1971,8 +1975,7 @@ impl StandardCredentialManagementService {
             crate::domain::execution::ContextChoice::Binding(id) => {
                 match self.repo.find_by_id(&id).await? {
                     Some(binding)
-                        if binding.owner_user_id == actor.user_id
-                            && &binding.tenant_id == actor.tenant_id
+                        if Self::is_own_in(&binding, actor.tenant_id, actor.user_id)
                             && self.same_server(&binding.provider, &provider)
                             && binding.status == CredentialStatus::Active =>
                     {

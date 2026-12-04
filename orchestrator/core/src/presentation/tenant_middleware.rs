@@ -272,7 +272,9 @@ pub async fn consumer_team_tenant(
     let target_tenant = consumer_team_switch(state, identity, base_tenant, requested)
         .await
         .map_err(IntoResponse::into_response)?;
-    let _ = (method, path);
+    if let Some(gate) = suspension_gate(state, method, path, &target_tenant).await {
+        return Err(gate);
+    }
     Ok(target_tenant)
 }
 
@@ -394,11 +396,6 @@ pub async fn tenant_context_middleware(
                     .await
                 {
                     Ok(target_tenant) => {
-                        if let Some(gate) =
-                            suspension_gate(&state, &method, &path, &target_tenant).await
-                        {
-                            return gate;
-                        }
                         let mut request = request;
                         request.extensions_mut().insert(target_tenant);
                         return next.run(request).await;
