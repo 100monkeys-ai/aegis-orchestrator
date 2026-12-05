@@ -14,6 +14,7 @@ pub mod fleet;
 pub mod group;
 pub mod grpc;
 pub mod handshake;
+pub mod host_apply;
 pub mod host_detection;
 pub mod keys;
 pub mod logout;
@@ -60,6 +61,9 @@ pub enum EdgeCommand {
     /// OS-level service unit management (install/uninstall/status/restart/logs).
     #[command(subcommand)]
     Service(service::ServiceCommand),
+    /// Apply a host state from standard input (run on a spoke by its hub).
+    #[command(hide = true)]
+    HostApply(host_apply::HostApplyArgs),
 }
 
 pub async fn run(args: EdgeArgs, output: OutputFormat) -> anyhow::Result<()> {
@@ -75,5 +79,6 @@ pub async fn run(args: EdgeArgs, output: OutputFormat) -> anyhow::Result<()> {
         EdgeCommand::Keys(c) => keys::run(c).await,
         EdgeCommand::Token(c) => token::run(c).await,
         EdgeCommand::Service(c) => service::run(c).await,
+        EdgeCommand::HostApply(a) => host_apply::run(a).await,
     }
 }

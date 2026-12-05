@@ -148,6 +148,9 @@ fn edge_state(fleet_registry: FleetRegistry) -> EdgeApiState {
             edge_repo.clone(),
             group_repo,
             conn_registry.clone(),
+            Arc::new(
+                aegis_orchestrator_core::domain::edge_spoke::InMemorySpokeRepository::default(),
+            ),
         )),
         fleet_dispatcher: Arc::new(FleetDispatcher::new(
             dispatch_service.clone(),

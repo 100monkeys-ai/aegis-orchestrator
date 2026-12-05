@@ -15,9 +15,12 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::application::edge::fleet::dispatcher::FleetInvocation;
+use crate::application::edge::fleet::resolver::ResolvedHost;
 use crate::application::edge::fleet::{EdgeFleetResolver, FleetDispatcher, FleetEvent};
 use crate::domain::cluster::FleetCommandId;
 use crate::domain::edge_fleet::{FleetDispatchPolicy, FleetMode};
+use crate::domain::edge_spoke::{Spoke, SSH_HOST_APPLY};
+use crate::domain::shared_kernel::NodeId;
 use std::collections::BTreeMap;
 
 use crate::domain::host_state::{
@@ -196,9 +199,12 @@ impl HostStateService {
     }
 
     /// Plan (`check`) or apply the active version of `name` over its target,
-    /// one edge at a time, stopping at the first edge that fails.
-    /// `principal` is who the run is for, carried in the inner SEAL envelope
-    /// the edge checks (D12).
+    /// one host at a time, stopping at the first host that fails. The
+    /// target's daemons run `host.apply` themselves; each of its spokes is
+    /// reached through its hub, which runs `ssh.host.apply` with the spoke's
+    /// SSH private key, read from the tenant's store for this run alone
+    /// (ADR-157 D10). `principal` is who the run is for, carried in the
+    /// inner SEAL envelope the edge checks (D12).
     pub async fn run(
         &self,
         tenant: &TenantId,
@@ -208,20 +214,103 @@ impl HostStateService {
     ) -> Result<HostStateRun, HostStateError> {
         let state = self.get(tenant, name).await?;
         let spec = &state.manifest.spec;
-        let secrets = self.read_secrets(tenant, spec).await?;
-        let fleet = self
-            .invoke_fleet(
-                tenant,
-                &spec.target,
-                "host.apply",
-                serde_json::json!({ "state": spec.apply_state(&secrets), "check": check }),
-                spec.security_context(),
-                FleetMode::Sequential,
-                principal,
-            )
-            .await?;
-        let hosts = fleet
-            .hosts
+        let mut secrets = self.read_secrets(tenant, spec).await?;
+        let targets = self
+            .resolver
+            .resolve_hosts(tenant, &spec.target)
+            .await
+            .map_err(|e| HostStateError::NoTargets(e.to_string()))?;
+        let state_arg = spec.apply_state(&secrets);
+        let daemons: Vec<NodeId> = targets
+            .iter()
+            .filter_map(|t| match t {
+                ResolvedHost::Daemon(id) => Some(*id),
+                ResolvedHost::Spoke(_) => None,
+            })
+            .collect();
+        let spokes: Vec<Spoke> = targets
+            .into_iter()
+            .filter_map(|t| match t {
+                ResolvedHost::Spoke(s) => Some(*s),
+                ResolvedHost::Daemon(_) => None,
+            })
+            .collect();
+
+        let mut fleet_command_id = None;
+        let mut hosts = Vec::new();
+        let mut skipped = Vec::new();
+        if !daemons.is_empty() {
+            let fleet = self
+                .dispatch_fleet(
+                    tenant,
+                    daemons,
+                    "host.apply",
+                    serde_json::json!({ "state": state_arg, "check": check }),
+                    spec.security_context(),
+                    FleetMode::Sequential,
+                    principal,
+                )
+                .await?;
+            fleet_command_id.get_or_insert(fleet.fleet_command_id);
+            hosts.extend(fleet.hosts);
+            skipped.extend(fleet.skipped);
+        }
+        for spoke in spokes {
+            if hosts.iter().any(|h: &HostRun| !h.ok) {
+                skipped.push((
+                    spoke.id.to_string(),
+                    "not reached: an earlier host failed".into(),
+                ));
+                continue;
+            }
+            let key_name = format!("ssh_key:{}", spoke.name);
+            let key = match self
+                .read_secret(tenant, &key_name, &spoke.ssh_key_ref())
+                .await
+            {
+                Ok(k) => k,
+                Err(e) => {
+                    hosts.push(HostRun {
+                        node_id: spoke.id.to_string(),
+                        ok: false,
+                        report: None,
+                        error: Some(e.to_string()),
+                    });
+                    continue;
+                }
+            };
+            let args = serde_json::json!({
+                "state": state_arg,
+                "check": check,
+                "spoke": spoke_access(&spoke, &key),
+            });
+            secrets.insert(key_name, key);
+            let fleet = self
+                .dispatch_fleet(
+                    tenant,
+                    vec![spoke.hub],
+                    SSH_HOST_APPLY,
+                    args,
+                    spec.security_context(),
+                    FleetMode::Sequential,
+                    principal,
+                )
+                .await?;
+            fleet_command_id.get_or_insert(fleet.fleet_command_id);
+            // The host is the spoke; its hub is named in the report's
+            // `ssh_session`.
+            hosts.extend(fleet.hosts.into_iter().map(|h| HostRun {
+                node_id: spoke.id.to_string(),
+                ..h
+            }));
+            skipped.extend(
+                fleet
+                    .skipped
+                    .into_iter()
+                    .map(|(_, why)| (spoke.id.to_string(), why)),
+            );
+        }
+        let hosts = hosts
             .into_iter()
             .map(|h| HostRun {
                 report: h.report.map(|r| redact_secrets(&r, &secrets)),
@@ -237,9 +326,9 @@ impl HostStateService {
         Ok(summarise(
             &state,
             check,
-            fleet.fleet_command_id,
+            fleet_command_id.unwrap_or_default(),
             hosts,
-            fleet.skipped,
+            skipped,
         ))
     }
 
@@ -332,41 +421,58 @@ impl HostStateService {
         if refs.is_empty() {
             return Ok(values);
         }
-        let Some(store) = &self.secrets else {
+        if self.secrets.is_none() {
             return Err(HostStateError::Unavailable(
                 "this state names secrets, and this orchestrator has no secret store".into(),
             ));
-        };
+        }
         for (name, reference) in refs {
-            let path = host_state_secret_path(tenant, &reference.path);
-            let fields = store
-                .read_secret(
-                    &path.effective_mount(),
-                    &path.path,
-                    &AccessContext::system("aegis-host-state-service"),
-                )
-                .await
-                .map_err(|e| {
-                    HostStateError::Unavailable(format!(
-                        "secret {name} (host-states/{}#{}) could not be read: {}",
-                        reference.path,
-                        reference.field,
-                        match e {
-                            crate::domain::secrets::SecretsError::SecretNotFound { .. } =>
-                                "it does not exist".to_string(),
-                            _ => "the secret store refused or failed".to_string(),
-                        }
-                    ))
-                })?;
-            let Some(value) = fields.get(&reference.field) else {
-                return Err(HostStateError::Unavailable(format!(
-                    "secret {name}: host-states/{} has no field {}",
-                    reference.path, reference.field
-                )));
-            };
-            values.insert(name, value.expose().to_string());
+            let value = self.read_secret(tenant, &name, &reference).await?;
+            values.insert(name, value);
         }
         Ok(values)
+    }
+
+    /// The value of `reference` in the tenant's own store, read for this
+    /// run. `name` is how errors name it; no error carries a value.
+    async fn read_secret(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        reference: &crate::domain::host_state::SecretRef,
+    ) -> Result<String, HostStateError> {
+        let Some(store) = &self.secrets else {
+            return Err(HostStateError::Unavailable(format!(
+                "{name} names a secret, and this orchestrator has no secret store"
+            )));
+        };
+        let path = host_state_secret_path(tenant, &reference.path);
+        let fields = store
+            .read_secret(
+                &path.effective_mount(),
+                &path.path,
+                &AccessContext::system("aegis-host-state-service"),
+            )
+            .await
+            .map_err(|e| {
+                HostStateError::Unavailable(format!(
+                    "secret {name} (host-states/{}#{}) could not be read: {}",
+                    reference.path,
+                    reference.field,
+                    match e {
+                        crate::domain::secrets::SecretsError::SecretNotFound { .. } =>
+                            "it does not exist".to_string(),
+                        _ => "the secret store refused or failed".to_string(),
+                    }
+                ))
+            })?;
+        let Some(value) = fields.get(&reference.field) else {
+            return Err(HostStateError::Unavailable(format!(
+                "secret {name}: host-states/{} has no field {}",
+                reference.path, reference.field
+            )));
+        };
+        Ok(value.expose().to_string())
     }
 
     /// Run `tool` with `args` on the edges `target` names, under `context`,
@@ -391,6 +497,22 @@ impl HostStateService {
         if resolved.is_empty() {
             return Err(HostStateError::NoTargets(format!("{target:?}")));
         }
+        self.dispatch_fleet(tenant, resolved, tool, args, context, mode, principal)
+            .await
+    }
+
+    /// Run `tool` with `args` on the `resolved` edges of `tenant`.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_fleet(
+        &self,
+        tenant: &TenantId,
+        resolved: Vec<NodeId>,
+        tool: &str,
+        args: Value,
+        context: &str,
+        mode: FleetMode,
+        principal: &HostStatePrincipal,
+    ) -> Result<FleetRun, HostStateError> {
         let args = crate::application::edge::json_value_to_prost_struct(args)
             .map_err(|e| HostStateError::Invalid(vec![e.to_string()]))?;
         let inv = FleetInvocation {
@@ -449,6 +571,21 @@ impl HostStateService {
             skipped,
         })
     }
+}
+
+/// What a hub needs to reach `spoke`: its address, user, pinned host key,
+/// and the private key read for this run. Sent only inside the sealed
+/// command to the hub, which holds the key in memory for the session.
+pub fn spoke_access(spoke: &Spoke, private_key: &str) -> Value {
+    serde_json::json!({
+        "id": spoke.id.to_string(),
+        "name": spoke.name,
+        "address": spoke.address,
+        "port": spoke.port,
+        "user": spoke.user,
+        "host_key": spoke.host_key.to_line(),
+        "private_key": private_key,
+    })
 }
 
 /// The inner envelope for `principal`: a bearer's token, or the
@@ -544,5 +681,381 @@ mod tests {
             crate::application::edge::prost_struct_to_json(attested.payload.as_ref().unwrap());
         assert_eq!(json["attestation"]["principal"], "user-1");
         assert_eq!(json["attestation"]["via"], "seal_session");
+    }
+
+    // ── ADR-157 D10: a host state applied on a spoke through its hub ──
+
+    use crate::application::edge::dispatch_to_edge::DispatchToEdgeService;
+    use crate::application::edge::fleet::FleetRegistry;
+    use crate::domain::cluster::NodePeerStatus;
+    use crate::domain::edge::{
+        EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeGroup,
+        EdgeGroupId, EdgeGroupRepoError, EdgeGroupRepository,
+    };
+    use crate::domain::edge_spoke::{InMemorySpokeRepository, SpokeRegistration, SpokeRepository};
+    use crate::domain::host_state::{HostStateManifest, HostStateStatus};
+    use crate::infrastructure::aegis_cluster_proto::{edge_command, EdgeCommand, EdgeResult};
+    use crate::infrastructure::edge::EdgeConnectionRegistry;
+    use std::collections::HashMap;
+
+    const KEY_MARKER: &str = "Mk7-spoke-private-key-marker";
+    const HOST_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIazEu89wgQZ4bqs3d63QSMzYVa0MuJ2e2gKTKqu+UUO";
+
+    #[derive(Default)]
+    struct Edges(parking_lot::Mutex<Vec<EdgeDaemon>>);
+
+    #[async_trait::async_trait]
+    impl EdgeDaemonRepository for Edges {
+        async fn upsert(&self, e: &EdgeDaemon) -> anyhow::Result<()> {
+            self.0.lock().push(e.clone());
+            Ok(())
+        }
+        async fn get(&self, id: &NodeId) -> anyhow::Result<Option<EdgeDaemon>> {
+            Ok(self.0.lock().iter().find(|e| &e.node_id == id).cloned())
+        }
+        async fn list_by_tenant(&self, t: &TenantId) -> anyhow::Result<Vec<EdgeDaemon>> {
+            Ok(self
+                .0
+                .lock()
+                .iter()
+                .filter(|e| &e.tenant_id == t)
+                .cloned()
+                .collect())
+        }
+        async fn list_all(&self) -> anyhow::Result<Vec<EdgeDaemon>> {
+            Ok(self.0.lock().clone())
+        }
+        async fn update_status(&self, _: &NodeId, _: NodePeerStatus) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn record_heartbeat(&self, _: &NodeId) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn update_tags(&self, _: &NodeId, _: &[String]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn update_display_name(&self, _: &NodeId, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn update_capabilities(
+            &self,
+            _: &NodeId,
+            _: &EdgeCapabilities,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn delete(&self, _: &NodeId) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct NoGroups;
+
+    #[async_trait::async_trait]
+    impl EdgeGroupRepository for NoGroups {
+        async fn create(&self, _: &EdgeGroup) -> Result<(), EdgeGroupRepoError> {
+            Ok(())
+        }
+        async fn get(&self, _: &EdgeGroupId) -> Result<Option<EdgeGroup>, EdgeGroupRepoError> {
+            Ok(None)
+        }
+        async fn list_by_tenant(&self, _: &TenantId) -> Result<Vec<EdgeGroup>, EdgeGroupRepoError> {
+            Ok(vec![])
+        }
+        async fn list_all(&self) -> Result<Vec<EdgeGroup>, EdgeGroupRepoError> {
+            Ok(vec![])
+        }
+        async fn update(&self, _: &EdgeGroup) -> Result<(), EdgeGroupRepoError> {
+            Ok(())
+        }
+        async fn delete(&self, _: &EdgeGroupId) -> Result<(), EdgeGroupRepoError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct States(parking_lot::Mutex<Vec<HostState>>);
+
+    #[async_trait::async_trait]
+    impl HostStateRepository for States {
+        async fn save_version(
+            &self,
+            tenant: &TenantId,
+            yaml: &str,
+            manifest: &HostStateManifest,
+            by: &str,
+        ) -> Result<HostState, RepositoryError> {
+            let state = HostState {
+                id: uuid::Uuid::new_v4(),
+                tenant_id: tenant.clone(),
+                name: manifest.metadata.name.clone(),
+                version: 1,
+                status: HostStateStatus::Active,
+                manifest_yaml: yaml.to_string(),
+                manifest: manifest.clone(),
+                created_by: by.to_string(),
+                created_at: chrono::Utc::now(),
+            };
+            self.0.lock().push(state.clone());
+            Ok(state)
+        }
+        async fn get_active(
+            &self,
+            tenant: &TenantId,
+            name: &str,
+        ) -> Result<Option<HostState>, RepositoryError> {
+            Ok(self
+                .0
+                .lock()
+                .iter()
+                .find(|s| &s.tenant_id == tenant && s.name == name)
+                .cloned())
+        }
+        async fn list_active(&self, _: &TenantId) -> Result<Vec<HostState>, RepositoryError> {
+            Ok(self.0.lock().clone())
+        }
+        async fn archive(&self, _: &TenantId, _: &str) -> Result<bool, RepositoryError> {
+            Ok(false)
+        }
+    }
+
+    fn hub_edge(tenant: &TenantId, tools: &[&str]) -> EdgeDaemon {
+        EdgeDaemon {
+            node_id: NodeId::new(),
+            tenant_id: tenant.clone(),
+            public_key: vec![0; 32],
+            capabilities: EdgeCapabilities {
+                local_tools: tools.iter().map(|t| t.to_string()).collect(),
+                ..EdgeCapabilities::default()
+            },
+            status: NodePeerStatus::Active,
+            connection: EdgeConnectionState::Disconnected {
+                since: chrono::Utc::now(),
+            },
+            last_heartbeat_at: None,
+            enrolled_at: chrono::Utc::now(),
+            display_name: "hub".into(),
+        }
+    }
+
+    struct World {
+        service: HostStateService,
+        registry: EdgeConnectionRegistry,
+        spokes: Arc<InMemorySpokeRepository>,
+        edges: Arc<Edges>,
+    }
+
+    fn world() -> World {
+        let edges = Arc::new(Edges::default());
+        let spokes = Arc::new(InMemorySpokeRepository::default());
+        let registry = EdgeConnectionRegistry::new();
+        let resolver = Arc::new(EdgeFleetResolver::new(
+            edges.clone(),
+            Arc::new(NoGroups),
+            registry.clone(),
+            spokes.clone(),
+        ));
+        let dispatch = Arc::new(DispatchToEdgeService::new(edges.clone(), registry.clone()));
+        let dispatcher = Arc::new(FleetDispatcher::new(dispatch, FleetRegistry::new()));
+        let secrets = Arc::new(SecretsManager::from_store(
+            Arc::new(crate::infrastructure::secrets_manager::TestSecretStore::new()),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+        ));
+        World {
+            service: HostStateService::new(
+                Arc::new(States::default()),
+                resolver,
+                dispatcher,
+                Some(secrets),
+            ),
+            registry,
+            spokes,
+            edges,
+        }
+    }
+
+    async fn register_spoke(w: &World, tenant: &TenantId, hub: NodeId) -> Spoke {
+        let spoke = SpokeRegistration {
+            name: "appliance-1".into(),
+            hub: hub.to_string(),
+            address: "10.121.0.9".into(),
+            port: Some(2222),
+            user: "aegis".into(),
+            host_key: HOST_KEY.into(),
+            ssh_key: "ssh/appliance-1#private_key".into(),
+            tags: vec!["appliance".into()],
+            labels: HashMap::new(),
+        }
+        .validate(tenant, "user-1")
+        .unwrap();
+        w.spokes.create(&spoke).await.unwrap();
+        spoke
+    }
+
+    fn manifest(target: &str) -> String {
+        format!(
+            "apiVersion: 100monkeys.ai/v1\nkind: HostState\nmetadata: {{ name: motd }}\nspec:\n  target: {target}\n  resources:\n    - {{ id: motd, kind: file, path: /etc/motd, content: \"hi\\n\" }}\n"
+        )
+    }
+
+    fn principal() -> HostStatePrincipal {
+        HostStatePrincipal::Attested {
+            principal: "user-1".into(),
+            via: "seal_session",
+            reference: "exec-1".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_state_targeting_a_spoke_is_applied_by_its_hub_with_the_key_read_for_the_run() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let hub = hub_edge(&tenant, &[crate::domain::edge_spoke::SSH_HUB_CAPABILITY]);
+        let hub_id = hub.node_id;
+        w.edges.upsert(&hub).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<EdgeCommand>(4);
+        let _guard = w.registry.register(hub_id, tx);
+        let spoke = register_spoke(&w, &tenant, hub_id).await;
+        w.service
+            .put_secret(
+                &tenant,
+                "ssh/appliance-1",
+                [("private_key".to_string(), KEY_MARKER.to_string())].into(),
+            )
+            .await
+            .unwrap();
+        w.service
+            .register(
+                &tenant,
+                &manifest(&format!("{{ Node: {} }}", spoke.id)),
+                "user-1",
+            )
+            .await
+            .unwrap();
+
+        // The hub: answers with a report that (wrongly) echoes the key, to
+        // show the orchestrator scrubs it from the run's record.
+        let pending = w.registry.pending().clone();
+        let hub_side = tokio::spawn(async move {
+            let Some(EdgeCommand {
+                command: Some(edge_command::Command::InvokeTool(inv)),
+            }) = rx.recv().await
+            else {
+                panic!("the hub was sent no InvokeTool");
+            };
+            let args = crate::application::edge::prost_struct_to_json(inv.args.as_ref().unwrap());
+            let report = serde_json::json!({
+                "changed": 1, "failed": 0,
+                "resources": [{ "id": "motd", "status": "changed", "diff": format!("key {KEY_MARKER}") }],
+                "ssh_session": { "spoke": args["spoke"]["name"], "user": args["spoke"]["user"] },
+            });
+            pending.complete(
+                &uuid::Uuid::parse_str(&inv.command_id).unwrap(),
+                EdgeResult {
+                    ok: true,
+                    exit_code: 0,
+                    stdout: vec![],
+                    stderr: vec![],
+                    structured_result: crate::application::edge::json_value_to_prost_struct(report)
+                        .ok(),
+                    error_kind: String::new(),
+                    error_message: String::new(),
+                },
+            );
+            (inv.tool_name, inv.security_context_name, args)
+        });
+
+        let run = w
+            .service
+            .run(&tenant, "motd", false, &principal())
+            .await
+            .unwrap();
+        let (tool, context, args) = hub_side.await.unwrap();
+        assert_eq!(tool, "ssh.host.apply");
+        assert_eq!(context, "host-admin");
+        assert_eq!(args["spoke"]["address"], "10.121.0.9");
+        assert_eq!(args["spoke"]["port"], 2222.0);
+        assert_eq!(args["spoke"]["user"], "aegis");
+        assert_eq!(args["spoke"]["host_key"], HOST_KEY);
+        assert_eq!(
+            args["spoke"]["private_key"], KEY_MARKER,
+            "the hub is sent the key read for this run"
+        );
+        assert_eq!(args["state"]["resources"][0]["id"], "motd");
+
+        assert_eq!(run.hosts.len(), 1);
+        assert_eq!(
+            run.hosts[0].node_id,
+            spoke.id.to_string(),
+            "the host is the spoke"
+        );
+        assert!(run.hosts[0].ok);
+        assert_eq!(run.changed_hosts, 1);
+        let record = serde_json::to_string(&run).unwrap();
+        assert!(
+            !record.contains(KEY_MARKER),
+            "the spoke's key appears in the run's record: {record}"
+        );
+        assert!(record.contains("ssh_session"), "{record}");
+    }
+
+    #[tokio::test]
+    async fn a_spoke_is_reached_only_through_a_hub_of_its_own_tenant() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let other = TenantId::new("t-0b7d1c2e-0000-4000-8000-000000000001").unwrap();
+        let w = world();
+        // Another tenant's hub, connected and declaring ssh-hub.
+        let foreign_hub = hub_edge(&other, &[crate::domain::edge_spoke::SSH_HUB_CAPABILITY]);
+        w.edges.upsert(&foreign_hub).await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel::<EdgeCommand>(4);
+        let _g1 = w.registry.register(foreign_hub.node_id, tx);
+        // This tenant's own edge, connected, that does not declare ssh-hub.
+        let plain = hub_edge(&tenant, &[]);
+        w.edges.upsert(&plain).await.unwrap();
+        let (tx, _rx2) = tokio::sync::mpsc::channel::<EdgeCommand>(4);
+        let _g2 = w.registry.register(plain.node_id, tx);
+
+        let via_foreign = register_spoke(&w, &tenant, foreign_hub.node_id).await;
+        let resolver = &w.service.resolver;
+        assert!(
+            resolver
+                .resolve_hosts(
+                    &tenant,
+                    &crate::domain::edge::EdgeTarget::Node(via_foreign.id)
+                )
+                .await
+                .is_err(),
+            "a spoke whose hub is another tenant's edge is unreachable"
+        );
+        // The other tenant cannot name this tenant's spoke at all.
+        assert!(resolver
+            .resolve_hosts(
+                &other,
+                &crate::domain::edge::EdgeTarget::Node(via_foreign.id)
+            )
+            .await
+            .is_err());
+        let hosts = resolver
+            .resolve_hosts(&tenant, &crate::domain::edge::EdgeTarget::All)
+            .await
+            .unwrap();
+        assert!(
+            hosts.iter().all(|h| matches!(h, ResolvedHost::Daemon(_))),
+            "the tenant's spokes are not reached through a foreign hub: {hosts:?}"
+        );
+
+        // A hub of this tenant that does not declare ssh-hub reaches no spoke.
+        let w2 = world();
+        w2.edges.upsert(&plain).await.unwrap();
+        let (tx, _rx3) = tokio::sync::mpsc::channel::<EdgeCommand>(4);
+        let _g3 = w2.registry.register(plain.node_id, tx);
+        let s = register_spoke(&w2, &tenant, plain.node_id).await;
+        assert!(w2
+            .service
+            .resolver
+            .resolve_hosts(&tenant, &crate::domain::edge::EdgeTarget::Node(s.id))
+            .await
+            .is_err());
     }
 }
