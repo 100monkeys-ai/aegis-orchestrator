@@ -262,13 +262,21 @@ pub trait SpokeRepository: Send + Sync {
     async fn list_by_tenant(&self, tenant: &TenantId) -> Result<Vec<Spoke>, SpokeRepoError>;
     /// True when a spoke was removed.
     async fn delete(&self, tenant: &TenantId, id: &NodeId) -> Result<bool, SpokeRepoError>;
-    /// Record the daemon a spoke runs, once its hub has enrolled it.
+    /// Record the daemon a spoke runs, once its hub has enrolled it. A
+    /// daemon is run by one spoke: naming it on a second is
+    /// [`SpokeRepoError::Exists`].
     async fn set_daemon(
         &self,
         tenant: &TenantId,
         id: &NodeId,
         daemon: &NodeId,
     ) -> Result<(), SpokeRepoError>;
+    /// The tenant's spoke that runs `daemon`, if one does.
+    async fn find_by_daemon(
+        &self,
+        tenant: &TenantId,
+        daemon: &NodeId,
+    ) -> Result<Option<Spoke>, SpokeRepoError>;
 }
 
 /// A tenant's spokes in memory, for tests.
@@ -281,10 +289,10 @@ pub struct InMemorySpokeRepository {
 impl SpokeRepository for InMemorySpokeRepository {
     async fn create(&self, spoke: &Spoke) -> Result<(), SpokeRepoError> {
         let mut spokes = self.spokes.lock();
-        if spokes
-            .iter()
-            .any(|s| s.tenant_id == spoke.tenant_id && s.name == spoke.name)
-        {
+        if spokes.iter().any(|s| {
+            (s.tenant_id == spoke.tenant_id && s.name == spoke.name)
+                || (spoke.daemon.is_some() && s.daemon == spoke.daemon)
+        }) {
             return Err(SpokeRepoError::Exists);
         }
         spokes.push(spoke.clone());
@@ -319,12 +327,31 @@ impl SpokeRepository for InMemorySpokeRepository {
         id: &NodeId,
         daemon: &NodeId,
     ) -> Result<(), SpokeRepoError> {
-        for s in self.spokes.lock().iter_mut() {
+        let mut spokes = self.spokes.lock();
+        if spokes
+            .iter()
+            .any(|s| s.daemon.as_ref() == Some(daemon) && &s.id != id)
+        {
+            return Err(SpokeRepoError::Exists);
+        }
+        for s in spokes.iter_mut() {
             if &s.tenant_id == tenant && &s.id == id {
                 s.daemon = Some(*daemon);
             }
         }
         Ok(())
+    }
+    async fn find_by_daemon(
+        &self,
+        tenant: &TenantId,
+        daemon: &NodeId,
+    ) -> Result<Option<Spoke>, SpokeRepoError> {
+        Ok(self
+            .spokes
+            .lock()
+            .iter()
+            .find(|s| &s.tenant_id == tenant && s.daemon.as_ref() == Some(daemon))
+            .cloned())
     }
 }
 

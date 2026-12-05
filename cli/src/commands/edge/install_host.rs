@@ -11,8 +11,12 @@
 //! - a host with no `node.token` under `/var/lib/aegis-edge/state` is
 //!   enrolled with the token on standard input (never in arguments a
 //!   process list shows); an enrolled host ignores its input;
+//! - with `--ssh-hub`, the configuration declares the `ssh-hub` capability
+//!   (`spec.cluster.edge.capabilities.ssh_hub`), so the host comes up a hub;
+//!   without it, a declaration already there is left as it is;
 //! - the configuration declares the `host-admin` security context, the one
-//!   context on a managed host (`host.*` and `cmd.run`);
+//!   context on a managed host: `host.*` and `cmd.run`, and `ssh.*` exactly
+//!   when the configuration declares `ssh-hub`;
 //! - the root unit `aegis-edge.service` is written, enabled, and restarted
 //!   when anything above changed.
 //!
@@ -41,6 +45,9 @@ pub struct InstallHostArgs {
     pub binary: PathBuf,
     #[arg(long, default_value = DEFAULT_UNIT)]
     pub unit: PathBuf,
+    /// Declare the ssh-hub capability in this host's configuration.
+    #[arg(long)]
+    pub ssh_hub: bool,
 }
 
 /// The root unit a managed host runs its daemon under.
@@ -73,30 +80,76 @@ pub fn install_binary(from: &Path, to: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Declare `host-admin` as the configuration's one security context, unless
-/// it is already declared. True when it changed the file.
-pub fn declare_host_admin(config: &Path) -> Result<bool> {
+fn read_config(config: &Path) -> Result<serde_yaml::Value> {
     let text =
         std::fs::read_to_string(config).with_context(|| format!("read {}", config.display()))?;
-    let mut doc: serde_yaml::Value = serde_yaml::from_str(&text)?;
+    Ok(serde_yaml::from_str(&text)?)
+}
+
+/// True when the configuration declares the `ssh-hub` capability.
+fn declares_ssh_hub(doc: &serde_yaml::Value) -> bool {
+    doc.get("spec")
+        .and_then(|v| v.get("cluster"))
+        .and_then(|v| v.get("edge"))
+        .and_then(|v| v.get("capabilities"))
+        .and_then(|v| v.get("ssh_hub"))
+        .and_then(serde_yaml::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The child mapping `key` of `map`, made a mapping when it is not one.
+fn child<'a>(map: &'a mut serde_yaml::Mapping, key: &str) -> &'a mut serde_yaml::Mapping {
+    let value = map
+        .entry(key.into())
+        .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
+    if !value.is_mapping() {
+        *value = serde_yaml::Value::Mapping(Default::default());
+    }
+    value.as_mapping_mut().expect("made a mapping above")
+}
+
+/// Declare the `ssh-hub` capability in the configuration, unless it is
+/// already declared. True when it changed the file.
+pub fn declare_ssh_hub(config: &Path) -> Result<bool> {
+    let mut doc = read_config(config)?;
+    if declares_ssh_hub(&doc) {
+        return Ok(false);
+    }
     let spec = doc
         .get_mut("spec")
         .and_then(serde_yaml::Value::as_mapping_mut)
         .context("the configuration has no spec")?;
-    let declared = spec
-        .get("security_contexts")
-        .and_then(serde_yaml::Value::as_sequence)
-        .is_some_and(|cs| {
-            cs.iter()
-                .any(|c| c.get("name").and_then(serde_yaml::Value::as_str) == Some("host-admin"))
-        });
-    if declared {
+    child(child(child(spec, "cluster"), "edge"), "capabilities")
+        .insert("ssh_hub".into(), true.into());
+    std::fs::write(config, serde_yaml::to_string(&doc)?)?;
+    Ok(true)
+}
+
+/// The `host-admin` context a managed host runs under: `host.*` and
+/// `cmd.run`, and `ssh.*` on a hub alone.
+fn host_admin(hub: bool) -> serde_yaml::Value {
+    let text = if hub {
+        "- name: host-admin\n  description: \"Host state on a managed AEGIS hub: host.*, cmd.run and ssh.*\"\n  capabilities:\n    - tool_pattern: \"host.*\"\n    - tool_pattern: \"cmd.run\"\n    - tool_pattern: \"ssh.*\"\n  deny_list: []\n"
+    } else {
+        "- name: host-admin\n  description: \"Host state on a managed AEGIS host: host.* and cmd.run\"\n  capabilities:\n    - tool_pattern: \"host.*\"\n    - tool_pattern: \"cmd.run\"\n  deny_list: []\n"
+    };
+    serde_yaml::from_str(text).expect("a fixed context")
+}
+
+/// Declare `host-admin` as the configuration's one security context, with
+/// `ssh.*` exactly when the configuration declares `ssh-hub`, unless it is
+/// already so declared. True when it changed the file.
+pub fn declare_host_admin(config: &Path) -> Result<bool> {
+    let mut doc = read_config(config)?;
+    let wanted = host_admin(declares_ssh_hub(&doc));
+    let spec = doc
+        .get_mut("spec")
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .context("the configuration has no spec")?;
+    if spec.get("security_contexts") == Some(&wanted) {
         return Ok(false);
     }
-    let host_admin: serde_yaml::Value = serde_yaml::from_str(
-        "- name: host-admin\n  description: \"Host state on a managed AEGIS host: host.* and cmd.run\"\n  capabilities:\n    - tool_pattern: \"host.*\"\n    - tool_pattern: \"cmd.run\"\n  deny_list: []\n",
-    )?;
-    spec.insert("security_contexts".into(), host_admin);
+    spec.insert("security_contexts".into(), wanted);
     std::fs::write(config, serde_yaml::to_string(&doc)?)?;
     Ok(true)
 }
@@ -153,7 +206,9 @@ pub async fn run(args: InstallHostArgs) -> Result<()> {
         .context("enroll")?;
         true
     };
-    let declared = declare_host_admin(&args.state_dir.join("aegis-config.yaml"))?;
+    let config = args.state_dir.join("aegis-config.yaml");
+    let hub_declared = args.ssh_hub && declare_ssh_hub(&config)?;
+    let declared = declare_host_admin(&config)? || hub_declared;
 
     let unit = unit_text(&args.binary, &args.state_dir);
     let unit_changed = std::fs::read_to_string(&args.unit).ok().as_deref() != Some(unit.as_str());
@@ -176,6 +231,7 @@ pub async fn run(args: InstallHostArgs) -> Result<()> {
             "installed": installed,
             "enrolled": enrolled,
             "host_admin_declared": declared,
+            "ssh_hub": declares_ssh_hub(&read_config(&config)?),
             "restarted": restarted,
         })
     );
@@ -217,6 +273,74 @@ mod tests {
             "{text}"
         );
         assert!(!declare_host_admin(&config).unwrap(), "declared once");
+    }
+
+    const ENROLLED: &str = "apiVersion: 100monkeys.ai/v1\nkind: NodeConfig\nspec:\n  cluster:\n    role: edge\n    edge:\n      tenant_id: t-1\n  security_contexts:\n    - name: zaru-free\n      capabilities:\n        - tool_pattern: \"*\"\n";
+
+    /// The tool patterns the configuration's `host-admin` context allows.
+    fn host_admin_patterns(config: &Path) -> Vec<String> {
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(config).unwrap()).unwrap();
+        let contexts = doc["spec"]["security_contexts"].as_sequence().unwrap();
+        assert_eq!(contexts.len(), 1, "host-admin is the one context");
+        assert_eq!(contexts[0]["name"].as_str(), Some("host-admin"));
+        contexts[0]["capabilities"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|c| c["tool_pattern"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_host_installed_as_a_hub_declares_ssh_hub_and_its_context_allows_ssh() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("aegis-config.yaml");
+        std::fs::write(&config, ENROLLED).unwrap();
+        assert!(declare_ssh_hub(&config).unwrap());
+        assert!(declare_host_admin(&config).unwrap());
+        assert_eq!(
+            host_admin_patterns(&config),
+            vec!["host.*", "cmd.run", "ssh.*"]
+        );
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let edge = &doc["spec"]["cluster"]["edge"];
+        let capabilities: aegis_orchestrator_core::domain::node_config::EdgeCapabilitiesConfig =
+            serde_yaml::from_value(edge["capabilities"].clone()).unwrap();
+        assert!(capabilities.ssh_hub, "the daemon reads itself a hub");
+        assert_eq!(edge["tenant_id"].as_str(), Some("t-1"), "enrollment kept");
+        assert!(!declare_ssh_hub(&config).unwrap(), "declared once");
+        assert!(!declare_host_admin(&config).unwrap(), "declared once");
+    }
+
+    #[test]
+    fn a_host_that_is_not_a_hub_gets_no_ssh_in_its_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("aegis-config.yaml");
+        std::fs::write(&config, ENROLLED).unwrap();
+        assert!(declare_host_admin(&config).unwrap());
+        assert_eq!(host_admin_patterns(&config), vec!["host.*", "cmd.run"]);
+    }
+
+    #[test]
+    fn a_release_on_a_hub_keeps_it_a_hub_and_adds_ssh_where_it_was_missing() {
+        // A hub whose host-admin was declared before it was a hub, as the
+        // first hub's is after its one manual act sets `ssh_hub`.
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("aegis-config.yaml");
+        std::fs::write(&config, ENROLLED).unwrap();
+        assert!(declare_host_admin(&config).unwrap());
+        let mut doc: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        doc["spec"]["cluster"]["edge"]["capabilities"] =
+            serde_yaml::from_str("ssh_hub: true").unwrap();
+        std::fs::write(&config, serde_yaml::to_string(&doc).unwrap()).unwrap();
+        assert!(declare_host_admin(&config).unwrap());
+        assert_eq!(
+            host_admin_patterns(&config),
+            vec!["host.*", "cmd.run", "ssh.*"]
+        );
     }
 
     #[test]

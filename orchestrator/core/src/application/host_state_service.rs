@@ -20,7 +20,9 @@ use crate::application::edge::fleet::{EdgeFleetResolver, FleetDispatcher, FleetE
 use crate::domain::cluster::FleetCommandId;
 use crate::domain::edge::EdgeTarget;
 use crate::domain::edge_fleet::{FleetDispatchPolicy, FleetMode};
-use crate::domain::edge_spoke::{DaemonRelease, Spoke, SSH_EDGE_INSTALL, SSH_HOST_APPLY};
+use crate::domain::edge_spoke::{
+    DaemonRelease, Spoke, SpokeRepoError, SSH_EDGE_INSTALL, SSH_HOST_APPLY,
+};
 use crate::domain::shared_kernel::NodeId;
 use std::collections::BTreeMap;
 
@@ -358,23 +360,28 @@ impl HostStateService {
         if !problems.is_empty() {
             return Err(HostStateError::Invalid(problems));
         }
-        let all = self
-            .resolver
-            .spokes()
-            .list_by_tenant(tenant)
-            .await
-            .map_err(|e| HostStateError::Unavailable(e.to_string()))?;
-        let by_daemon = |id: &NodeId| all.iter().find(|s| s.daemon.as_ref() == Some(id)).cloned();
+        let spokes = self.resolver.spokes();
+        let unavailable = |e: SpokeRepoError| HostStateError::Unavailable(e.to_string());
+        let no_entry = |id: &NodeId| {
+            format!(
+                "{id} has no spoke entry: a daemon is replaced only by a different edge over \
+                 SSH, so register its host as a spoke of another hub"
+            )
+        };
         let mut hosts: Vec<Result<Spoke, String>> = Vec::new();
         match target {
             // A named host is released even while its daemon is down: that
             // is when a release is most needed.
-            EdgeTarget::Node(id) => match all.iter().find(|s| &s.id == id).cloned().or_else(|| by_daemon(id)) {
-                Some(s) => hosts.push(Ok(s)),
-                None => hosts.push(Err(format!(
-                    "{id} has no spoke entry: a daemon is replaced only by a different edge over SSH, so register its host as a spoke of another hub"
-                ))),
-            },
+            EdgeTarget::Node(id) => {
+                let named = match spokes.get(tenant, id).await.map_err(unavailable)? {
+                    Some(s) => Some(s),
+                    None => spokes
+                        .find_by_daemon(tenant, id)
+                        .await
+                        .map_err(unavailable)?,
+                };
+                hosts.push(named.ok_or_else(|| no_entry(id)));
+            }
             _ => {
                 for host in self
                     .resolver
@@ -384,9 +391,13 @@ impl HostStateService {
                 {
                     match host {
                         ResolvedHost::Spoke(s) => hosts.push(Ok(*s)),
-                        ResolvedHost::Daemon(id) => hosts.push(by_daemon(&id).ok_or_else(|| {
-                            format!("{id} has no spoke entry: a daemon is replaced only by a different edge over SSH, so register its host as a spoke of another hub")
-                        })),
+                        ResolvedHost::Daemon(id) => hosts.push(
+                            spokes
+                                .find_by_daemon(tenant, &id)
+                                .await
+                                .map_err(unavailable)?
+                                .ok_or_else(|| no_entry(&id)),
+                        ),
                     }
                 }
             }
@@ -429,14 +440,17 @@ impl HostStateService {
 
     /// Bootstrap a spoke: its hub installs `release` there and enrolls it
     /// with `enrollment_token`, issued for this tenant for this run alone,
-    /// and the spoke is recorded as running the daemon it enrolled. D1's
-    /// one manual act per host is the first hub's alone.
+    /// and the spoke is recorded as running the daemon it enrolled. With
+    /// `ssh_hub` the spoke comes up a hub, its configuration declaring
+    /// `ssh-hub` and its context allowing `ssh.*`. D1's one manual act per
+    /// host is the first hub's alone.
     pub async fn bootstrap_spoke(
         &self,
         tenant: &TenantId,
         spoke_id: &NodeId,
         release: &DaemonRelease,
         enrollment_token: &crate::domain::secrets::SensitiveString,
+        ssh_hub: bool,
         principal: &HostStatePrincipal,
     ) -> Result<HostRun, HostStateError> {
         let problems = release.problems();
@@ -458,6 +472,7 @@ impl HostStateService {
                 serde_json::json!({
                     "release": release,
                     "enrollment_token": enrollment_token.expose(),
+                    "ssh_hub": ssh_hub,
                 }),
                 principal,
             )
@@ -1467,7 +1482,7 @@ mod tests {
 
         let host = w
             .service
-            .bootstrap_spoke(&tenant, &spoke.id, &release(), &token, &principal())
+            .bootstrap_spoke(&tenant, &spoke.id, &release(), &token, true, &principal())
             .await
             .unwrap();
 
@@ -1480,5 +1495,9 @@ mod tests {
         drop(_guard);
         let sent = seen.await.unwrap();
         assert_eq!(sent[0].1["enrollment_token"], "Mk7-enrollment-token-marker");
+        assert_eq!(
+            sent[0].1["ssh_hub"], true,
+            "the spoke is bootstrapped a hub"
+        );
     }
 }

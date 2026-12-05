@@ -768,9 +768,19 @@ async fn ssh_edge_install(is_hub: bool, hub: &str, args: &serde_json::Value) -> 
         Ok(b) => b,
         Err(e) => return error_result("release_refused", format!("ssh.edge.install: {e}")),
     };
-    let report =
-        crate::daemon::edge_hub::install_on_spoke(hub, &spoke, &bytes, sha256, token.as_ref())
-            .await;
+    let ssh_hub = args
+        .get("ssh_hub")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let report = crate::daemon::edge_hub::install_on_spoke(
+        hub,
+        &spoke,
+        &bytes,
+        sha256,
+        token.as_ref(),
+        ssh_hub,
+    )
+    .await;
     let ok = report.get("failed").and_then(|v| v.as_u64()) == Some(0);
     structured(report, ok)
 }

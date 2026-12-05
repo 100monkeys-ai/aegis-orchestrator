@@ -314,10 +314,12 @@ enum Operation<'a> {
     /// standard input.
     Apply { state: &'a Value, check: bool },
     /// Install the shipped release as the spoke's edge daemon: `aegis edge
-    /// install-host`, an enrollment token (or nothing) on standard input.
+    /// install-host`, an enrollment token (or nothing) on standard input,
+    /// with `--ssh-hub` when the spoke is to come up a hub.
     Install {
         sha256: &'a str,
         token: Option<&'a SensitiveString>,
+        ssh_hub: bool,
     },
 }
 
@@ -360,16 +362,23 @@ pub async fn apply_on_spoke(
 
 /// Install `release` (its bytes, whose SHA-256 is `sha256`) as `spoke`'s edge
 /// daemon from hub `hub`, enrolling it with `token` when the spoke is not
-/// yet enrolled (bootstrap). The report carries `install`, the spoke's own
-/// account of what changed and its node id, and `ssh_session`.
+/// yet enrolled (bootstrap), and declaring it a hub with `ssh_hub`. The
+/// report carries `install`, the spoke's own account of what changed and its
+/// node id, and `ssh_session`.
 pub async fn install_on_spoke(
     hub: &str,
     spoke: &SpokeAccess,
     release: &[u8],
     sha256: &str,
     token: Option<&SensitiveString>,
+    ssh_hub: bool,
 ) -> Value {
-    on_spoke(hub, spoke, release, Operation::Install { sha256, token }).await
+    let op = Operation::Install {
+        sha256,
+        token,
+        ssh_hub,
+    };
+    on_spoke(hub, spoke, release, op).await
 }
 
 async fn on_spoke(hub: &str, spoke: &SpokeAccess, payload: &[u8], op: Operation<'_>) -> Value {
@@ -497,7 +506,11 @@ async fn ship_and_run(
                 )
             })
         }
-        Operation::Install { sha256, token } => {
+        Operation::Install {
+            sha256,
+            token,
+            ssh_hub,
+        } => {
             // What arrived is what was released.
             let sum = exec(handle, session, &format!("sha256sum {dir}/aegis"), None).await?;
             let arrived = String::from_utf8_lossy(&sum.stdout)
@@ -517,7 +530,10 @@ async fn ship_and_run(
             let ran = exec(
                 handle,
                 session,
-                &format!("{sudo}{dir}/aegis --log-level error edge install-host"),
+                &format!(
+                    "{sudo}{dir}/aegis --log-level error edge install-host{}",
+                    if *ssh_hub { " --ssh-hub" } else { "" }
+                ),
                 Some(input.as_bytes()),
             )
             .await?;
@@ -854,12 +870,13 @@ mod tests {
         );
     }
 
-    /// A stand-in release: records its standard input to `seen`, then
-    /// answers `edge install-host` as the real command does, after a line of
-    /// log noise.
+    /// A stand-in release: records its standard input to `seen` and its
+    /// arguments beside it, then answers `edge install-host` as the real
+    /// command does, after a line of log noise.
     fn release(seen: &Path) -> Vec<u8> {
         format!(
-            "#!/bin/sh\ncat > {}\ncase \"$*\" in \"--log-level error edge install-host\") ;; *) exit 9 ;; esac\n\
+            "#!/bin/sh\ncat > {0}\necho \"$*\" > {0}.args\n\
+             case \"$*\" in \"--log-level error edge install-host\"|\"--log-level error edge install-host --ssh-hub\") ;; *) exit 9 ;; esac\n\
              echo starting\n\
              echo '{{\"node_id\":\"node-new\",\"installed\":true,\"enrolled\":true,\"host_admin_declared\":true,\"restarted\":true}}'\n",
             seen.display()
@@ -882,7 +899,8 @@ mod tests {
         let token = SensitiveString::new("Mk7-enrollment-token-marker".to_string());
         let spoke = access(port, &public_line(&host), &client);
 
-        let report = install_on_spoke("hub-1", &spoke, &bytes, &sha(&bytes), Some(&token)).await;
+        let report =
+            install_on_spoke("hub-1", &spoke, &bytes, &sha(&bytes), Some(&token), false).await;
 
         assert_eq!(report["failed"], 0, "{report}");
         assert_eq!(report["install"]["node_id"], "node-new", "{report}");
@@ -903,6 +921,35 @@ mod tests {
         let last = commands.last().unwrap()["command"].as_str().unwrap();
         assert!(last.starts_with("rm -rf /tmp/aegis-hub."), "{last}");
         assert!(!Path::new(last.strip_prefix("rm -rf ").unwrap()).exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("stdin-seen.args"))
+                .unwrap()
+                .trim(),
+            "--log-level error edge install-host",
+            "a spoke not bootstrapped as a hub is not declared one"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hub_bootstraps_another_hub_declaring_it_one() {
+        let (host, client) = (key(1), key(2));
+        let (port, _ran) = test_spoke::start(host.clone(), client.public_key().clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("stdin-seen");
+        let bytes = release(&seen);
+        let token = SensitiveString::new("enrollment-token".to_string());
+        let spoke = access(port, &public_line(&host), &client);
+
+        let report =
+            install_on_spoke("hub-1", &spoke, &bytes, &sha(&bytes), Some(&token), true).await;
+
+        assert_eq!(report["failed"], 0, "{report}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("stdin-seen.args"))
+                .unwrap()
+                .trim(),
+            "--log-level error edge install-host --ssh-hub"
+        );
     }
 
     #[tokio::test]
@@ -913,7 +960,7 @@ mod tests {
         let bytes = release(&dir.path().join("seen"));
         let spoke = access(port, &public_line(&host), &client);
 
-        let report = install_on_spoke("hub-1", &spoke, &bytes, &sha(b"another"), None).await;
+        let report = install_on_spoke("hub-1", &spoke, &bytes, &sha(b"another"), None, false).await;
 
         assert_eq!(report["failed"], 1, "{report}");
         assert!(report.to_string().contains("not the release's"), "{report}");

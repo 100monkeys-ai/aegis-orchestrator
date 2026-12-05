@@ -2134,6 +2134,10 @@ async fn delete_spoke(
 #[serde(deny_unknown_fields)]
 struct BootstrapBody {
     release: crate::domain::edge_spoke::DaemonRelease,
+    /// Bootstrap the spoke as a hub: its configuration declares `ssh-hub`
+    /// and its `host-admin` context allows `ssh.*`.
+    #[serde(default)]
+    ssh_hub: bool,
 }
 
 /// ADR-157 D10: the spoke's hub installs the release there and enrolls it
@@ -2160,6 +2164,7 @@ async fn bootstrap_spoke(
             &spoke,
             &body.release,
             &issued.token,
+            body.ssh_hub,
             &crate::application::host_state_service::HostStatePrincipal::Bearer(
                 crate::domain::secrets::SensitiveString::new(token),
             ),

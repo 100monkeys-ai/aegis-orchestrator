@@ -88,6 +88,12 @@ impl ManageSpokesService {
                     "daemon {daemon} is not one of this tenant's edges"
                 )]));
             }
+            if let Some(other) = self.spokes.find_by_daemon(tenant, daemon).await? {
+                return Err(SpokeError::Invalid(vec![format!(
+                    "daemon {daemon} already runs on spoke {}",
+                    other.name
+                )]));
+            }
         }
         match self.spokes.create(&spoke).await {
             Ok(()) => Ok(spoke),

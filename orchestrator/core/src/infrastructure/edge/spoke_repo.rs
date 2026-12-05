@@ -112,14 +112,36 @@ impl SpokeRepository for PgSpokeRepository {
         id: &NodeId,
         daemon: &NodeId,
     ) -> Result<(), SpokeRepoError> {
-        sqlx::query("UPDATE edge_spokes SET daemon_node_id = $3 WHERE tenant_id = $1 AND id = $2")
-            .bind(tenant.as_str())
-            .bind(id.0)
-            .bind(daemon.0)
-            .execute(&self.pool)
-            .await
-            .map_err(other)?;
-        Ok(())
+        let res = sqlx::query(
+            "UPDATE edge_spokes SET daemon_node_id = $3 WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant.as_str())
+        .bind(id.0)
+        .bind(daemon.0)
+        .execute(&self.pool)
+        .await;
+        match res {
+            Ok(_) => Ok(()),
+            Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23505") => {
+                Err(SpokeRepoError::Exists)
+            }
+            Err(e) => Err(other(e)),
+        }
+    }
+
+    async fn find_by_daemon(
+        &self,
+        tenant: &TenantId,
+        daemon: &NodeId,
+    ) -> Result<Option<Spoke>, SpokeRepoError> {
+        let row =
+            sqlx::query("SELECT * FROM edge_spokes WHERE tenant_id = $1 AND daemon_node_id = $2")
+                .bind(tenant.as_str())
+                .bind(daemon.0)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(other)?;
+        row.as_ref().map(row_to_spoke).transpose()
     }
 
     async fn delete(&self, tenant: &TenantId, id: &NodeId) -> Result<bool, SpokeRepoError> {
