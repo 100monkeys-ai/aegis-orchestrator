@@ -631,6 +631,87 @@ pub(crate) fn daemon_remote_grounding(
     Ok(())
 }
 
+/// The edge enrollment-token issuer (ADR-117 §C): a gRPC client of the
+/// co-located Relay Coordinator when `cluster.relay_coordinator_endpoint` is
+/// set, otherwise the local signer. One per process, shared by the
+/// `/v1/edge` routes and the `aegis.edge.spoke.bootstrap` tool.
+fn edge_enrollment_token_issuer(
+    config: &NodeConfigManifest,
+    secrets_manager: &Arc<aegis_orchestrator_core::infrastructure::secrets_manager::SecretsManager>,
+) -> Arc<
+    dyn aegis_orchestrator_core::application::edge::issue_enrollment_token::EnrollmentTokenIssuer,
+> {
+    use aegis_orchestrator_core::application::edge::issue_enrollment_token::{
+        IssueEnrollmentToken, RelayGrpcEnrollmentTokenIssuer, EDGE_ENROLLMENT_SIGNING_KEY,
+    };
+    use aegis_orchestrator_core::domain::node_config::NodeRole;
+
+    // ADR-117 SaaS topology: signing capability for
+    // `transit/sign/edge-enrollment-token` is held ONLY by the
+    // `relay-coordinator` AppRole. The Controller pod does not
+    // have the OpenBao policy and MUST proxy enrollment-token
+    // requests to a co-located Relay Coordinator over the
+    // trusted in-pod network.
+    let cluster_role = config
+        .spec
+        .cluster
+        .as_ref()
+        .map(|c| c.role)
+        .unwrap_or(NodeRole::Hybrid);
+    let relay_endpoint = config
+        .spec
+        .cluster
+        .as_ref()
+        .and_then(|c| c.relay_coordinator_endpoint.as_ref())
+        .map(|endpoint| endpoint.expose().to_string());
+
+    let cluster_endpoint = config
+        .spec
+        .network
+        .as_ref()
+        .map(|n| format!("{}:{}", n.bind_address, n.grpc_port))
+        .unwrap_or_else(|| "0.0.0.0:50051".to_string());
+    let issuer_url = config
+        .spec
+        .zaru
+        .as_ref()
+        .and_then(|z| resolve_env_value(z.public_url.expose()).ok())
+        .unwrap_or_else(|| "aegis-controller".to_string());
+
+    // The dispatch is keyed strictly on the presence of
+    // `cluster.relay_coordinator_endpoint`. When set, this
+    // process MUST proxy — it does not hold the OpenBao policy.
+    // When unset (OSS single-process, or relay-coordinator
+    // itself), sign locally with the canonical key name.
+    match relay_endpoint {
+        Some(endpoint) => {
+            tracing::info!(
+                role = ?cluster_role,
+                relay = %SensitiveUrl::new(endpoint.as_str()),
+                "edge enrollment-token issuer: gRPC to relay-coordinator"
+            );
+            Arc::new(
+                RelayGrpcEnrollmentTokenIssuer::connect_lazy(endpoint).expect(
+                    "construct RelayGrpcEnrollmentTokenIssuer from configured \
+                     relay_coordinator_endpoint",
+                ),
+            )
+        }
+        None => {
+            tracing::info!(
+                role = ?cluster_role,
+                "edge enrollment-token issuer: local signer"
+            );
+            Arc::new(IssueEnrollmentToken::new(
+                secrets_manager.secret_store(),
+                issuer_url,
+                cluster_endpoint,
+                EDGE_ENROLLMENT_SIGNING_KEY.to_string(),
+            ))
+        }
+    }
+}
+
 pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()> {
     // Write PID file
     let pid = std::process::id();
@@ -2365,6 +2446,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // `/v1/edge/*` REST surface (constructed below) — we collect them here
     // and reuse them in the `EdgeApiState` bundle so there is exactly one
     // EdgeConnectionRegistry / FleetRegistry per process.
+    // ADR-117 §C: one enrollment-token issuer, for the `/v1/edge` routes and
+    // the hub-and-spoke tools (ADR-157 D10), built with the edge components.
+    let enrollment_token_issuer = db_pool
+        .as_ref()
+        .map(|_| edge_enrollment_token_issuer(&config, &secrets_manager));
     let edge_components: Option<EdgeComponentsBundle> = if let Some(ref pool) = db_pool {
         use aegis_orchestrator_core::application::edge::dispatch_to_edge::DispatchToEdgeService;
         use aegis_orchestrator_core::application::edge::fleet::dispatcher::FleetDispatcher;
@@ -2408,6 +2494,19 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             fleet_dispatcher.clone(),
             fleet_cancel.clone(),
         );
+        // ADR-157 D10: the hub-and-spoke tools use the spokes and the
+        // enrollment-token issuer the `/v1/edge` routes use.
+        tool_invocation_service_builder =
+            tool_invocation_service_builder.with_spoke_service(Arc::new(
+                aegis_orchestrator_core::application::edge::manage_spokes::ManageSpokesService::new(
+                    edge_repo.clone(),
+                    resolver.spokes().clone(),
+                ),
+            ));
+        if let Some(issuer) = enrollment_token_issuer.clone() {
+            tool_invocation_service_builder =
+                tool_invocation_service_builder.with_enrollment_token_issuer(issuer);
+        }
         Some((
             edge_repo,
             group_repo,
@@ -3153,9 +3252,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
 
     // ADR-117 §F: assemble the `/v1/edge/*` REST surface from the edge
     // components built above (one EdgeConnectionRegistry per process). The
-    // operator-facing services (IssueEnrollmentToken, ManageGroups, ManageTags,
-    // RevokeEdge) are local to this bundle and not shared with the
-    // tool-invocation service.
+    // enrollment-token issuer is shared with the tool-invocation service; the
+    // group, tag and revoke services are local to this bundle.
     let edge_api_state: Option<aegis_orchestrator_core::api::rest::edge::EdgeApiState> =
         edge_components.as_ref().map(
             |(
@@ -3167,79 +3265,13 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 fleet_dispatcher,
                 fleet_cancel,
             )| {
-                use aegis_orchestrator_core::application::edge::issue_enrollment_token::{
-                    EnrollmentTokenIssuer, IssueEnrollmentToken, RelayGrpcEnrollmentTokenIssuer,
-                    EDGE_ENROLLMENT_SIGNING_KEY,
-                };
                 use aegis_orchestrator_core::application::edge::manage_groups::ManageGroupsService;
                 use aegis_orchestrator_core::application::edge::manage_tags::ManageTagsService;
                 use aegis_orchestrator_core::application::edge::revoke_edge::RevokeEdgeService;
-                use aegis_orchestrator_core::domain::node_config::NodeRole;
 
-                // ADR-117 SaaS topology: signing capability for
-                // `transit/sign/edge-enrollment-token` is held ONLY by the
-                // `relay-coordinator` AppRole. The Controller pod does not
-                // have the OpenBao policy and MUST proxy enrollment-token
-                // requests to a co-located Relay Coordinator over the
-                // trusted in-pod network.
-                let cluster_role = config
-                    .spec
-                    .cluster
-                    .as_ref()
-                    .map(|c| c.role)
-                    .unwrap_or(NodeRole::Hybrid);
-                let relay_endpoint = config
-                    .spec
-                    .cluster
-                    .as_ref()
-                    .and_then(|c| c.relay_coordinator_endpoint.as_ref())
-                    .map(|endpoint| endpoint.expose().to_string());
-
-                let cluster_endpoint = config
-                    .spec
-                    .network
-                    .as_ref()
-                    .map(|n| format!("{}:{}", n.bind_address, n.grpc_port))
-                    .unwrap_or_else(|| "0.0.0.0:50051".to_string());
-                let issuer_url = config
-                    .spec
-                    .zaru
-                    .as_ref()
-                    .and_then(|z| resolve_env_value(z.public_url.expose()).ok())
-                    .unwrap_or_else(|| "aegis-controller".to_string());
-
-                // The dispatch is keyed strictly on the presence of
-                // `cluster.relay_coordinator_endpoint`. When set, this
-                // process MUST proxy — it does not hold the OpenBao policy.
-                // When unset (OSS single-process, or relay-coordinator
-                // itself), sign locally with the canonical key name.
-                let issue_token: Arc<dyn EnrollmentTokenIssuer> = match relay_endpoint {
-                    Some(endpoint) => {
-                        tracing::info!(
-                            role = ?cluster_role,
-                            relay = %SensitiveUrl::new(endpoint.as_str()),
-                            "edge enrollment-token issuer: gRPC to relay-coordinator"
-                        );
-                        Arc::new(
-                            RelayGrpcEnrollmentTokenIssuer::connect_lazy(endpoint).expect(
-                                "construct RelayGrpcEnrollmentTokenIssuer from configured \
-                                 relay_coordinator_endpoint",
-                            ),
-                        )
-                    }
-                    None => {
-                        tracing::info!(
-                            role = ?cluster_role,
-                            "edge enrollment-token issuer: local signer"
-                        );
-                        Arc::new(IssueEnrollmentToken::new(
-                            secrets_manager.secret_store(),
-                            issuer_url,
-                            cluster_endpoint,
-                            EDGE_ENROLLMENT_SIGNING_KEY.to_string(),
-                        ))
-                    }
-                };
+                let issue_token = enrollment_token_issuer
+                    .clone()
+                    .expect("the issuer is built whenever the edge components are");
                 let group_service = Arc::new(ManageGroupsService::new(group_repo.clone()));
                 let tag_service = Arc::new(ManageTagsService::new(edge_repo.clone()));
                 let revoke_service = Arc::new(RevokeEdgeService::new(

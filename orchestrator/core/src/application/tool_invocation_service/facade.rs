@@ -243,6 +243,8 @@ impl ToolInvocationService {
             schedule_service: None,
             host_state_service: None,
             provider_state_service: None,
+            spoke_service: None,
+            enrollment_token_issuer: None,
             image_generation: None,
             own_server_contexts: std::sync::Mutex::new(std::collections::HashSet::new()),
             node_wide_families: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -3385,6 +3387,20 @@ impl ToolInvocationService {
         if super::host_states::HOST_STATE_TOOLS.contains(&tool_name) {
             return Some(
                 self.invoke_aegis_host_state_tool(
+                    tool_name,
+                    args,
+                    execution_id,
+                    caller_identity,
+                    tenant_scope,
+                )
+                .await,
+            );
+        }
+        // AEGIS ADR-157 D10: the tenant's spokes, daemon release and
+        // bootstrap through a hub.
+        if super::edge_spokes::EDGE_SPOKE_TOOLS.contains(&tool_name) {
+            return Some(
+                self.invoke_aegis_edge_spoke_tool(
                     tool_name,
                     args,
                     execution_id,

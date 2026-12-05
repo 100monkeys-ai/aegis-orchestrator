@@ -254,6 +254,12 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.host_state.plan", "Plans a HostState by name: each target edge reports, per resource, what it would change, and changes nothing.").skip_judge(),
     BuiltinToolDefinition::new("aegis.host_state.apply", "Applies a HostState by name: each target edge, one at a time, converges to it and reports per resource ok, changed or failed. Stops at the first edge that fails."),
     BuiltinToolDefinition::new("aegis.host_state.archive", "Archives a HostState by name; its history is kept."),
+    BuiltinToolDefinition::new("aegis.edge.spoke.register", "Registers a spoke: a host one of your hub edges reaches over SSH, with its address, SSH user, pinned host key and the path#field of its SSH private key in your host-state secrets. The hub must be one of your edges declaring ssh-hub."),
+    BuiltinToolDefinition::new("aegis.edge.spoke.list", "Lists your spokes: each with its hub, address, user, pinned host key, key path and the daemon it runs.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.edge.spoke.get", "Returns one of your spokes by spoke_id.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.edge.spoke.delete", "Removes one of your spokes by spoke_id. The host itself is not touched."),
+    BuiltinToolDefinition::new("aegis.edge.spoke.bootstrap", "Bootstraps a spoke by spoke_id: its hub installs the edge daemon release (an https url and its sha256) there and enrolls it in your workspace, as a hub when ssh_hub is true. Waits for your approval.").requires_approval(),
+    BuiltinToolDefinition::new("aegis.edge.daemon.release", "Installs an edge daemon release (an https url and its sha256) on every host the target names, one at a time, each by a hub that is not the daemon being replaced; stops at the first failure. Waits for your approval.").requires_approval(),
     BuiltinToolDefinition::new("aegis.schedule.runs", "Lists a schedule's runs by schedule_id, newest first: each time it fired, its outcome and the execution it started.").skip_judge(),
     BuiltinToolDefinition::new("aegis.execute.intent", "Starts the intent-to-execution pipeline: discovers or generates an agent, writes code, executes in a container, and returns the formatted result."),
     BuiltinToolDefinition::new("aegis.execute.status", "Returns the current status of an intent-to-execution pipeline run.").skip_judge(),
@@ -499,6 +505,30 @@ impl ToolRouter {
                 "type": "object",
                 "properties": { "name": { "type": "string", "description": "The HostState's name." } },
                 "required": ["name"]
+            }),
+            "aegis.edge.spoke.register" => Self::schema_aegis_edge_spoke_register(),
+            "aegis.edge.spoke.list" => json!({ "type": "object", "properties": {} }),
+            "aegis.edge.spoke.get" | "aegis.edge.spoke.delete" => json!({
+                "type": "object",
+                "properties": { "spoke_id": { "type": "string", "description": "The spoke's id." } },
+                "required": ["spoke_id"]
+            }),
+            "aegis.edge.spoke.bootstrap" => json!({
+                "type": "object",
+                "properties": {
+                    "spoke_id": { "type": "string", "description": "The spoke to bootstrap." },
+                    "release": Self::schema_daemon_release(),
+                    "ssh_hub": { "type": "boolean", "description": "Bootstrap the spoke as a hub: its configuration declares ssh-hub and its host-admin context allows ssh.*. Default false." }
+                },
+                "required": ["spoke_id", "release"]
+            }),
+            "aegis.edge.daemon.release" => json!({
+                "type": "object",
+                "properties": {
+                    "target": { "type": "object", "description": "The hosts: { \"Node\": \"<node or spoke id>\" }, { \"Group\": \"<group id>\" }, { \"Selector\": { \"tags\": [...] } } or \"All\". A daemon host is reached through the spoke entry that names its daemon." },
+                    "release": Self::schema_daemon_release()
+                },
+                "required": ["target", "release"]
             }),
             "aegis.schedule.get"
             | "aegis.schedule.pause"
@@ -2563,6 +2593,37 @@ impl ToolRouter {
     }
 
     /// JSON schema for the `aegis.edge.fleet.invoke` builtin tool.
+    /// A daemon release: an https URL and the SHA-256 of what it serves.
+    fn schema_daemon_release() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "url": { "type": "string", "description": "An https URL serving the aegis executable." },
+                "sha256": { "type": "string", "description": "Its SHA-256, 64 hex digits; checked on the hub and again on the host." }
+            },
+            "required": ["url", "sha256"]
+        })
+    }
+
+    fn schema_aegis_edge_spoke_register() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "A name unique among your spokes." },
+                "hub": { "type": "string", "description": "The node id of the hub edge that reaches it; one of your edges declaring ssh-hub." },
+                "address": { "type": "string", "description": "Its address, as the hub reaches it." },
+                "port": { "type": "integer", "description": "Its SSH port. Default 22." },
+                "user": { "type": "string", "description": "The SSH user." },
+                "host_key": { "type": "string", "description": "Its pinned SSH host key, as an authorized_keys line (ssh-ed25519 AAAA...). A host presenting any other key is refused." },
+                "ssh_key": { "type": "string", "description": "path#field of its SSH private key in your host-state secrets; never the key itself." },
+                "tags": { "type": "array", "items": { "type": "string" }, "description": "Tags a target selector matches." },
+                "labels": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Labels a target selector matches." },
+                "daemon": { "type": "string", "description": "The node id of the edge daemon this host runs, when it runs one; never its hub." }
+            },
+            "required": ["name", "hub", "address", "user", "host_key", "ssh_key"]
+        })
+    }
+
     fn schema_aegis_edge_fleet_invoke() -> Value {
         json!({
             "type": "object",
@@ -3306,6 +3367,9 @@ mod tests {
         "aegis.host_state.list",
         "aegis.host_state.validate",
         "aegis.host_state.plan",
+        // ADR-157 D10: a tenant's spokes, read only.
+        "aegis.edge.spoke.list",
+        "aegis.edge.spoke.get",
     ];
 
     /// Pre-consolidation `EDGE_EXECUTOR_TOOLS` membership (frozen).
@@ -3741,6 +3805,8 @@ mod tests {
                     | "aegis.git.land"
                     | "aegis.tree.land"
                     | "aegis.archive.push"
+                    | "aegis.edge.spoke.bootstrap"
+                    | "aegis.edge.daemon.release"
             );
             assert_eq!(
                 plain.requires_approval(def.name),

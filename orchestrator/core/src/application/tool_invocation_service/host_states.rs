@@ -275,6 +275,7 @@ impl ToolInvocationService {
         let gate_tool: Option<&'static str> = match action {
             "host_state_apply" => Some("aegis.host_state.apply"),
             "edge_fleet_invoke" => Some("aegis.edge.fleet.invoke"),
+            "edge_daemon_release" => Some(super::edge_spokes::DAEMON_RELEASE_TOOL),
             _ => None,
         };
         let Some(tool) = gate_tool else {
@@ -392,6 +393,36 @@ impl ToolInvocationService {
                             "hosts": f.hosts,
                             "skipped": f.skipped,
                         }),
+                        sentence: None,
+                    },
+                    Err(e) => HostActionAnswer::refused(e.to_string()),
+                }
+            }
+            "edge_daemon_release" => {
+                let target: crate::domain::edge::EdgeTarget =
+                    match arg_json(args, "target").map(serde_json::from_value) {
+                        Some(Ok(t)) => t,
+                        _ => return HostActionAnswer::refused(
+                            "`target` must be an edge target: a node, a group, a selector or All",
+                        ),
+                    };
+                let (Some(url), Some(sha256)) = (
+                    args.get("url").and_then(Value::as_str),
+                    args.get("sha256").and_then(Value::as_str),
+                ) else {
+                    return HostActionAnswer::refused("`url` and `sha256` are required");
+                };
+                let release = crate::domain::edge_spoke::DaemonRelease {
+                    url: url.trim().to_string(),
+                    sha256: sha256.trim().to_string(),
+                };
+                match service
+                    .release_daemons(tenant, &target, &release, principal)
+                    .await
+                {
+                    Ok(r) => HostActionAnswer {
+                        ok: r.failed_hosts == 0,
+                        result: serde_json::to_value(&r).unwrap_or(Value::Null),
                         sentence: None,
                     },
                     Err(e) => HostActionAnswer::refused(e.to_string()),
@@ -739,6 +770,7 @@ mod host_action_tests {
             ("host_state_plan", false),
             ("host_state_apply", true),
             ("edge_fleet_invoke", true),
+            ("edge_daemon_release", true),
             ("http_check", false),
             ("tool_call", true),
             ("provider_state_plan", false),
