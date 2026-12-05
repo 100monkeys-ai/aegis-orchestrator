@@ -883,6 +883,7 @@ pub(crate) async fn context_tools_seal_handler(
                 "protocol": "seal/v1",
                 "tools": listing.tools,
                 "unlisted": listing.unlisted,
+                "stale": listing.stale,
             })),
         )
             .into_response(),

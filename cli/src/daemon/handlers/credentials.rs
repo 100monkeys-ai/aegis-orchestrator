@@ -976,6 +976,19 @@ fn own_mcp_refusal_answer(
         OwnMcpRefusal::Forbidden => StatusCode::FORBIDDEN,
         OwnMcpRefusal::GatewayUnreachable(_) => StatusCode::BAD_GATEWAY,
         OwnMcpRefusal::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        // AEGIS ADR-137 R6, R7 (own-servers-antifragile (c)): the gateway's
+        // code travels with the sentence to the vault.
+        OwnMcpRefusal::ListingRefused { code, .. } => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error": "binding_reach_unknown",
+                    "code": code,
+                    "message": refusal.sentence(),
+                })),
+            )
+                .into_response();
+        }
         OwnMcpRefusal::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         OwnMcpRefusal::NotFound => {
             return (
@@ -5834,6 +5847,41 @@ mod own_mcp_route_tests {
         assert_eq!(
             body["message"],
             "The credential was not replaced: listing its tools at mcp.example.com was refused (CREDENTIAL_REJECTED): 401 Unauthorized"
+        );
+    }
+}
+
+#[cfg(test)]
+mod own_mcp_listing_refusal_tests {
+    //! own-servers-antifragile (c), AEGIS ADR-137 R6, R7: the vault's
+    //! listing of an own server (its tools, Check reach, the store and edit
+    //! checks) answers the gateway's refusal with the gateway's code beside
+    //! its sentence; it was answered as an unreachable gateway, 502, with
+    //! no code, whatever the server said.
+
+    use super::own_mcp_refusal_answer;
+    use aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal;
+    use axum::http::StatusCode;
+
+    #[tokio::test]
+    async fn a_listing_the_gateway_refused_is_answered_422_with_its_code_and_sentence() {
+        let sentence = "The 'acme' server is limiting requests, retry after 30s.";
+        let answer = own_mcp_refusal_answer(&OwnMcpRefusal::ListingRefused {
+            sentence: sentence.to_string(),
+            code: "RATE_LIMIT_EXCEEDED".to_string(),
+        });
+        assert_eq!(answer.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(answer.into_body(), 1024 * 64)
+            .await
+            .expect("the body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "binding_reach_unknown",
+                "code": "RATE_LIMIT_EXCEEDED",
+                "message": sentence,
+            })
         );
     }
 }

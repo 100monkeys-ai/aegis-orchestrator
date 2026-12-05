@@ -5658,6 +5658,196 @@ async fn a_server_that_asked_to_wait_is_not_dialled_again_before_then() {
     }
 }
 
+/// own-servers-antifragile (b), AEGIS ADR-137 R6: a listing of a chosen
+/// own server that fails after a good one is answered from that listing,
+/// marked stale with its age and the gateway's code and sentence, so a
+/// server's blip neither hides its tools nor goes untold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_listing_after_a_good_one_answers_the_last_good_listing_marked_stale() {
+    let (stub, h, owner, token, _tls) =
+        own_server_harness(StubGateway::new(vec![], remote_result())).await;
+    h.service
+        .set_own_listing_fresh_for(chrono::Duration::zero());
+    let meta = json!({ "contexts": { "acme": owner.id.0.to_string() } });
+
+    let good = h
+        .listing_with_meta(&token, Some(meta.clone()), "own-stale-1")
+        .await
+        .expect("the good listing");
+    assert!(good.stale.is_empty(), "{:?}", good.stale);
+    let failing = "The 'acme' server did not answer its tool listing.";
+    stub.refuse_own_listings_now(Some(("UPSTREAM_UNAVAILABLE", failing, None)));
+    let blipped = h
+        .listing_with_meta(&token, Some(meta), "own-stale-2")
+        .await
+        .expect("the listing after the blip");
+
+    assert_eq!(
+        own_server_listings(&stub).len(),
+        2,
+        "the server was not dialled again"
+    );
+    assert_eq!(
+        names(&blipped.tools)
+            .into_iter()
+            .filter(|n| n.starts_with("acme."))
+            .collect::<Vec<_>>(),
+        names(&good.tools)
+            .into_iter()
+            .filter(|n| n.starts_with("acme."))
+            .collect::<Vec<_>>(),
+        "the last good listing did not stand in"
+    );
+    assert!(blipped.unlisted.is_empty(), "{:?}", blipped.unlisted);
+    assert_eq!(blipped.stale.len(), 1, "{:?}", blipped.stale);
+    let stale = &blipped.stale[0];
+    assert_eq!(stale.server, "acme");
+    assert_eq!(stale.binding_id, owner.id.0.to_string());
+    assert_eq!(stale.code, "UPSTREAM_UNAVAILABLE");
+    assert_eq!(stale.message, failing);
+    assert!(stale.age_seconds < 60, "{stale:?}");
+}
+
+/// own-servers-antifragile (d): an agent's run whose chosen own server
+/// could not be listed is answered that server unlisted, with the gateway's
+/// code and sentence, for the run to tell; the run listing dropped it
+/// (`let (own_tools, _unlisted)`) and the inner loop swallowed any error
+/// (`unwrap_or_default`), so the run only saw its tools vanish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_runs_failed_own_server_listing_is_answered_unlisted_for_the_run() {
+    use crate::domain::own_mcp::OwnMcpListing;
+    let limiting = "The 'acme' server is limiting requests, retry after 45s.";
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let listing: Arc<dyn OwnMcpListing> = Arc::new(OneToolListing);
+    assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        agent_contexts: vec![("acme", false)],
+        ..Setup::gateway(&url)
+    })
+    .await;
+    h.service.admit_own_servers(CONTEXT);
+    let owner = store_acme(&vault, &h.tenant, USER, "whoami").await;
+    h.choose("acme", owner.id);
+    stub.refuse_own_listings_now(Some(("RATE_LIMIT_EXCEEDED", limiting, Some(45))));
+
+    let run = h
+        .service
+        .agent_run_listing(&h.tenant, h.agent_id, h.execution, CONTEXT)
+        .await
+        .expect("the run lists");
+
+    assert!(
+        !names(&run.tools).iter().any(|n| n.starts_with("acme.")),
+        "{:?}",
+        names(&run.tools)
+    );
+    let unlisted: Vec<_> = run
+        .unlisted
+        .iter()
+        .map(|u| {
+            (
+                u.server.as_str(),
+                u.code.as_str(),
+                u.message.as_str(),
+                u.retry_after_seconds,
+            )
+        })
+        .collect();
+    assert_eq!(
+        unlisted,
+        vec![("acme", "RATE_LIMIT_EXCEEDED", limiting, Some(45))],
+        "the run's failed own-server listing was not answered"
+    );
+}
+
+/// own-servers-antifragile (e), AEGIS ADR-137 R10: renaming an own server
+/// carries each "Always allow" (and "Always deny") made on its tools to the
+/// tools' new names; they stayed keyed to `<old>.<tool>`, so every tool of
+/// the renamed server asked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renaming_an_own_server_carries_its_standing_choices_to_the_new_tool_names() {
+    use crate::application::credential_service::{
+        CredentialActor, CredentialManagementService, UpdateOwnMcpServer,
+    };
+    use crate::domain::own_mcp::OwnMcpListing;
+    use crate::domain::tool_approval::{
+        ToolApprovalPolicy, ToolApprovalPolicyEffect, ToolApprovalPolicyId, ToolApprovalRepository,
+    };
+    use crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository;
+
+    let vault = Vault::new("https://token.example.test/token");
+    let listing: Arc<dyn OwnMcpListing> = Arc::new(OneToolListing);
+    assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let policies = Arc::new(InMemoryToolApprovalRepository::new());
+    assert!(vault.service.set_approval_policies(policies.clone()));
+    let tenant = TenantId::for_consumer_user(USER).unwrap();
+    let owner = store_acme(&vault, &tenant, USER, "whoami").await;
+    let policy = |tool: &str, binding: Option<String>| ToolApprovalPolicy {
+        id: ToolApprovalPolicyId::new(),
+        tenant_id: tenant.clone(),
+        user_sub: USER.to_string(),
+        tool_name: tool.to_string(),
+        binding_id: binding,
+        profile_id: None,
+        effect: ToolApprovalPolicyEffect::Allow,
+        created_at: chrono::Utc::now(),
+        created_by: USER.to_string(),
+        revoked_at: None,
+    };
+    let bound = Some(owner.id.0.to_string());
+    policies
+        .insert_policy(&policy("acme.read", bound.clone()))
+        .await
+        .unwrap();
+    // Another binding's choice on a tool of the same name is not its to move.
+    policies
+        .insert_policy(&policy("acme.read", Some(uuid::Uuid::new_v4().to_string())))
+        .await
+        .unwrap();
+
+    vault
+        .service
+        .update_own_mcp_server(
+            &CredentialActor::User {
+                user_id: USER.to_string(),
+                tenant_id: tenant.clone(),
+            },
+            &owner.id,
+            UpdateOwnMcpServer {
+                name: Some("acme-hub".to_string()),
+                label: None,
+                url: None,
+                scope: None,
+                template: None,
+            },
+        )
+        .await
+        .expect("the rename is saved");
+
+    let mut kept: Vec<(String, Option<String>)> = policies
+        .list_active_policies(&tenant, USER)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.tool_name, p.binding_id))
+        .collect();
+    kept.sort();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(
+        kept.contains(&("acme-hub.read".to_string(), bound)),
+        "the standing choice did not follow the rename: {kept:?}"
+    );
+    assert!(
+        kept.iter().any(|(tool, binding)| tool == "acme.read"
+            && binding.as_deref() != Some(&owner.id.0.to_string())),
+        "another binding's choice was moved: {kept:?}"
+    );
+}
+
 /// own-servers-antifragile (c): the vault's listing of an own server
 /// (`GET /v1/credentials/{id}/tools`, Check reach, the store and edit
 /// checks, all through `OwnMcpListing`) keeps the gateway's R6 code and
@@ -5999,6 +6189,7 @@ async fn a_chosen_registered_servers_unreadable_credential_is_answered_unlisted_
             message: format!(
                 "Your '{SERVER}' credential could not be read just now, so its tools could not be listed. Ask again in a moment."
             ),
+            retry_after_seconds: None,
         }],
         "the chosen server's unreadable credential was not answered with its reason"
     );
@@ -6049,6 +6240,7 @@ async fn a_chosen_registered_server_the_gateway_cannot_list_is_answered_unlisted
             binding_id: chosen.0.to_string(),
             code: "UPSTREAM_UNAVAILABLE".to_string(),
             message: failing.to_string(),
+            retry_after_seconds: None,
         }],
         "the chosen server's failed listing was not answered with its reason"
     );

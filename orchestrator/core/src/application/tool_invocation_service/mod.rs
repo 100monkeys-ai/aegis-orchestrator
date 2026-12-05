@@ -22,6 +22,7 @@ mod host_states;
 mod mail_tools_tests;
 #[cfg(test)]
 mod operator_escalation_tests;
+mod own_listings;
 mod repository_args;
 mod runtime;
 mod schedules;
@@ -35,7 +36,7 @@ mod trees;
 mod workflows;
 
 pub use facade::{GeneratedImageFile, ImageGenerateAnswer, ImageGenerateError, ImageGenerateStep};
-pub use gateway::{ContextToolListing, UnlistedServer};
+pub use gateway::{ContextToolListing, StaleListing, UnlistedServer};
 pub use schedules::{schedule_run_view, schedule_view};
 
 use anyhow::Result;
@@ -242,6 +243,9 @@ pub struct ToolInvocationService {
     /// Tool families the gateway lists with no bound server. They are the
     /// node's tools, not a person's own server.
     node_wide_families: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The last good listing of each own-server binding, in this process's
+    /// memory only (own-servers-antifragile (b); [`own_listings`]).
+    own_listings: own_listings::OwnListingMemory,
 }
 
 impl ToolInvocationService {
