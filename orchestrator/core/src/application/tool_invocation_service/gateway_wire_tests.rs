@@ -5980,6 +5980,10 @@ async fn an_admitted_own_server_is_listed_and_an_unadmitted_one_is_not() {
         ..Setup::gateway(&url)
     })
     .await;
+    // This test counts dials: each listing reaches the server, none is
+    // answered from the last good one (own-servers-antifragile (b)).
+    h.service
+        .set_own_listing_fresh_for(chrono::Duration::zero());
     let template: crate::domain::own_mcp::CredentialTemplate = serde_json::from_value(json!({
         "apply": [{"header": "X-Own", "value": "{{token}}"}]
     }))
