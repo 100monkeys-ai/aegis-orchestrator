@@ -418,6 +418,12 @@ impl ToolInputContract {
             | "aegis.host_state.plan"
             | "aegis.host_state.apply"
             | "aegis.host_state.archive" => &["name"],
+            "aegis.edge.spoke.register" => {
+                &["name", "hub", "address", "user", "host_key", "ssh_key"]
+            }
+            "aegis.edge.spoke.get" | "aegis.edge.spoke.delete" => &["spoke_id"],
+            "aegis.edge.spoke.bootstrap" => &["spoke_id", "release"],
+            "aegis.edge.daemon.release" => &["target", "release"],
             "aegis.schedule.get"
             | "aegis.schedule.update"
             | "aegis.schedule.pause"

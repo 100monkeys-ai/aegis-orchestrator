@@ -1127,7 +1127,8 @@ impl AegisRuntime for AegisRuntimeService {
     }
 
     /// A workflow's host and fleet actions (AEGIS ADR-157 D4):
-    /// host_state_plan, host_state_apply, edge_fleet_invoke and http_check,
+    /// host_state_plan, host_state_apply, edge_fleet_invoke,
+    /// edge_daemon_release and http_check,
     /// run through the tool invocation service in the run's tenant and
     /// attested as the run. A refusal is answered in `sentence`.
     async fn run_host_action(
