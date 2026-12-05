@@ -77,6 +77,11 @@ impl OwnMcpStage {
 pub enum OwnMcpRefusal {
     /// 422 with [`Self::sentence`].
     Unprocessable(String),
+    /// The gateway refused the server's listing with an ADR-137 R6 `code`
+    /// (`CREDENTIAL_REJECTED`, `RATE_LIMIT_EXCEEDED`, ...): 422 with the
+    /// sentence and the code, which the vault and chat keep
+    /// (own-servers-antifragile (c)).
+    ListingRefused { sentence: String, code: String },
     /// 403. Nothing is stored.
     Forbidden,
     /// The gateway could not be reached. 502. Nothing is stored.
@@ -92,7 +97,9 @@ pub enum OwnMcpRefusal {
 impl OwnMcpRefusal {
     pub fn sentence(&self) -> String {
         match self {
-            Self::Unprocessable(sentence) => sentence.clone(),
+            Self::Unprocessable(sentence) | Self::ListingRefused { sentence, .. } => {
+                sentence.clone()
+            }
             Self::Forbidden => FORBIDDEN.to_string(),
             Self::GatewayUnreachable(stage) => gateway_unreachable(*stage),
             Self::NotFound => NOT_FOUND.to_string(),

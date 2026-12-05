@@ -473,6 +473,18 @@ pub trait ToolApprovalRepository: Send + Sync {
         user_sub: &str,
     ) -> Result<Vec<ToolApprovalPolicy>, RepositoryError>;
 
+    /// Every unrevoked policy on `binding_id` whose tool is `<from>.<tool>`
+    /// now names `<to>.<tool>`, whoever made it and in whichever tenant: an
+    /// own server renamed from `from` to `to` keeps the standing choices
+    /// made on it (AEGIS ADR-137 R10; own-servers-antifragile (e)). The
+    /// number renamed.
+    async fn rename_binding_policies(
+        &self,
+        binding_id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<u64, RepositoryError>;
+
     /// Revoke the user's policy; `false` when the user has no such unrevoked
     /// policy.
     async fn revoke_policy(

@@ -246,6 +246,7 @@ impl ToolInvocationService {
             image_generation: None,
             own_server_contexts: std::sync::Mutex::new(std::collections::HashSet::new()),
             node_wide_families: std::sync::Mutex::new(std::collections::HashSet::new()),
+            own_listings: Default::default(),
         }
     }
 
@@ -255,6 +256,13 @@ impl ToolInvocationService {
         if let Ok(mut names) = self.own_server_contexts.lock() {
             names.insert(name.to_string());
         }
+    }
+
+    /// How long a good own-server listing answers without a dial; tests
+    /// set zero to reach the server on each listing.
+    #[cfg(test)]
+    pub(crate) fn set_own_listing_fresh_for(&self, fresh_for: chrono::Duration) {
+        self.own_listings.set_fresh_for(fresh_for);
     }
 
     pub fn set_own_server_contexts(&self, names: impl IntoIterator<Item = impl Into<String>>) {
