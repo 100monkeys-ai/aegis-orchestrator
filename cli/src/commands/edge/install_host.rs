@@ -46,7 +46,7 @@ pub struct InstallHostArgs {
 /// The root unit a managed host runs its daemon under.
 pub fn unit_text(binary: &Path, state_dir: &Path) -> String {
     format!(
-        "[Unit]\nDescription=AEGIS edge daemon (ADR-157)\nWants=network-online.target\n\
+        "[Unit]\nDescription=AEGIS edge daemon\nWants=network-online.target\n\
          After=network-online.target\n\n[Service]\nExecStart={} edge daemon --state-dir {}\n\
          Restart=always\nRestartSec=5\nEnvironment=RUST_LOG=info\n\n[Install]\n\
          WantedBy=multi-user.target\n",
