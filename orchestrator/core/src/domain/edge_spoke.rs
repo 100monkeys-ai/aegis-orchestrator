@@ -59,8 +59,39 @@ pub struct Spoke {
     pub ssh_key: String,
     pub tags: Vec<String>,
     pub labels: HashMap<String, String>,
+    /// The enrolled edge daemon this host runs, when it runs one: set when
+    /// its hub bootstraps it, or at registration for a daemon host whose
+    /// daemon a different hub replaces. Never its hub (ADR-157 D10, D6).
+    #[serde(default)]
+    pub daemon: Option<NodeId>,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
+}
+
+/// The hub's tool that installs a release as a spoke's edge daemon,
+/// enrolling it when it is not yet enrolled.
+pub const SSH_EDGE_INSTALL: &str = "ssh.edge.install";
+
+/// A release of the edge daemon: where its executable is, and its SHA-256,
+/// which the hub and the spoke both check before it is installed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonRelease {
+    pub url: String,
+    pub sha256: String,
+}
+
+impl DaemonRelease {
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.url.starts_with("https://") {
+            out.push("release.url must be https".to_string());
+        }
+        if self.sha256.len() != 64 || !self.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+            out.push("release.sha256 must be 64 hex digits".to_string());
+        }
+        out
+    }
 }
 
 impl Spoke {
@@ -102,6 +133,10 @@ pub struct SpokeRegistration {
     pub tags: Vec<String>,
     #[serde(default)]
     pub labels: HashMap<String, String>,
+    /// The enrolled daemon this host already runs, so a different hub can
+    /// replace it.
+    #[serde(default)]
+    pub daemon: Option<String>,
 }
 
 impl SpokeRegistration {
@@ -174,6 +209,21 @@ impl SpokeRegistration {
                 problems.push(format!("tag {tag:?} must be 1 to 64 characters"));
             }
         }
+        let daemon = match self.daemon.as_deref().map(NodeId::from_string) {
+            None => None,
+            Some(Ok(d)) => Some(d),
+            Some(Err(_)) => {
+                problems.push(format!("daemon {:?} is not an edge id", self.daemon));
+                None
+            }
+        };
+        if daemon.is_some() && daemon == hub {
+            problems.push(
+                "a spoke's daemon cannot be its own hub: a daemon is never the executor of its \
+                 own replacement"
+                    .into(),
+            );
+        }
         match (hub, host_key) {
             (Some(hub), Some(host_key)) if problems.is_empty() => Ok(Spoke {
                 id: NodeId::new(),
@@ -187,6 +237,7 @@ impl SpokeRegistration {
                 ssh_key: self.ssh_key,
                 tags: self.tags,
                 labels: self.labels,
+                daemon,
                 created_by: actor.to_string(),
                 created_at: Utc::now(),
             }),
@@ -211,6 +262,13 @@ pub trait SpokeRepository: Send + Sync {
     async fn list_by_tenant(&self, tenant: &TenantId) -> Result<Vec<Spoke>, SpokeRepoError>;
     /// True when a spoke was removed.
     async fn delete(&self, tenant: &TenantId, id: &NodeId) -> Result<bool, SpokeRepoError>;
+    /// Record the daemon a spoke runs, once its hub has enrolled it.
+    async fn set_daemon(
+        &self,
+        tenant: &TenantId,
+        id: &NodeId,
+        daemon: &NodeId,
+    ) -> Result<(), SpokeRepoError>;
 }
 
 /// A tenant's spokes in memory, for tests.
@@ -255,6 +313,19 @@ impl SpokeRepository for InMemorySpokeRepository {
         spokes.retain(|s| !(&s.tenant_id == tenant && &s.id == id));
         Ok(spokes.len() != before)
     }
+    async fn set_daemon(
+        &self,
+        tenant: &TenantId,
+        id: &NodeId,
+        daemon: &NodeId,
+    ) -> Result<(), SpokeRepoError> {
+        for s in self.spokes.lock().iter_mut() {
+            if &s.tenant_id == tenant && &s.id == id {
+                s.daemon = Some(*daemon);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -275,6 +346,7 @@ mod tests {
             ssh_key: "ssh/appliance-1#private_key".into(),
             tags: vec!["appliance".into()],
             labels: HashMap::new(),
+            daemon: None,
         }
     }
 
@@ -315,6 +387,21 @@ mod tests {
         .unwrap_err();
         assert!(
             problems.iter().any(|p| p.contains("ssh_key")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_spoke_whose_daemon_is_its_hub_is_refused() {
+        let r = registration();
+        let problems = SpokeRegistration {
+            daemon: Some(r.hub.clone()),
+            ..r
+        }
+        .validate(&tenant(), "user-1")
+        .unwrap_err();
+        assert!(
+            problems.iter().any(|p| p.contains("own replacement")),
             "{problems:?}"
         );
     }

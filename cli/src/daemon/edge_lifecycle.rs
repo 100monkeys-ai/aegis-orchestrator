@@ -647,6 +647,9 @@ async fn handle_invoke_tool(
     if inv.tool_name == "ssh.host.apply" {
         return ssh_host_apply(cfg.ssh_hub, node_id_str, &args_json).await;
     }
+    if inv.tool_name == "ssh.edge.install" {
+        return ssh_edge_install(cfg.ssh_hub, node_id_str, &args_json).await;
+    }
     if inv.tool_name == "cmd.run" {
         return run_local_cmd(session, tx, node_id_str, stream_id, inv, &args_json).await;
     }
@@ -712,6 +715,62 @@ async fn ssh_host_apply(is_hub: bool, hub: &str, args: &serde_json::Value) -> Ed
         }
     };
     let report = crate::daemon::edge_hub::apply_on_spoke(hub, &spoke, &payload, state, check).await;
+    let ok = report.get("failed").and_then(|v| v.as_u64()) == Some(0);
+    structured(report, ok)
+}
+
+/// ADR-157 D10: install a release as a spoke's edge daemon from this hub,
+/// enrolling it when `enrollment_token` is given (bootstrap) or replacing
+/// the daemon it runs (release). A daemon is never the executor of its own
+/// replacement: this hub refuses a spoke whose daemon is itself.
+async fn ssh_edge_install(is_hub: bool, hub: &str, args: &serde_json::Value) -> EdgeResult {
+    if !is_hub {
+        return error_result(
+            "not_a_hub",
+            "ssh.edge.install: this edge's configuration does not declare the ssh-hub capability",
+        );
+    }
+    let spoke = match args
+        .get("spoke")
+        .ok_or_else(|| "missing required arg 'spoke'".to_string())
+        .and_then(crate::daemon::edge_hub::SpokeAccess::from_args)
+    {
+        Ok(s) => s,
+        Err(e) => return error_result("envelope_invalid", format!("ssh.edge.install: {e}")),
+    };
+    if spoke.daemon.as_deref() == Some(hub) {
+        return error_result(
+            "self_replacement",
+            format!(
+                "ssh.edge.install: spoke {} runs this hub's own daemon; a daemon is never the \
+                 executor of its own replacement",
+                spoke.name
+            ),
+        );
+    }
+    let release = args.get("release");
+    let (Some(url), Some(sha256)) = (
+        release.and_then(|r| r.get("url")).and_then(|v| v.as_str()),
+        release
+            .and_then(|r| r.get("sha256"))
+            .and_then(|v| v.as_str()),
+    ) else {
+        return error_result(
+            "envelope_invalid",
+            "ssh.edge.install: release.url and release.sha256 are required",
+        );
+    };
+    let token = args
+        .get("enrollment_token")
+        .and_then(|v| v.as_str())
+        .map(|t| SensitiveString::new(t.to_string()));
+    let bytes = match crate::daemon::edge_hub::fetch_release(url, sha256).await {
+        Ok(b) => b,
+        Err(e) => return error_result("release_refused", format!("ssh.edge.install: {e}")),
+    };
+    let report =
+        crate::daemon::edge_hub::install_on_spoke(hub, &spoke, &bytes, sha256, token.as_ref())
+            .await;
     let ok = report.get("failed").and_then(|v| v.as_u64()) == Some(0);
     structured(report, ok)
 }
@@ -1182,6 +1241,27 @@ mod tests {
             res.is_err(),
             "fs.delete is outside the test context's capabilities"
         );
+    }
+
+    #[tokio::test]
+    async fn a_hub_refuses_to_replace_its_own_daemon() {
+        let r = ssh_edge_install(
+            true,
+            "node-hub",
+            &serde_json::json!({
+                "spoke": {
+                    "name": "self", "address": "127.0.0.1", "user": "root",
+                    "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIazEu89wgQZ4bqs3d63QSMzYVa0MuJ2e2gKTKqu+UUO",
+                    "private_key": "unused", "daemon": "node-hub",
+                },
+                "release": { "url": "https://example.invalid/aegis", "sha256": "00" },
+            }),
+        )
+        .await;
+        assert!(!r.ok);
+        assert_eq!(r.error_kind, "self_replacement", "{}", r.error_message);
+        let not_hub = ssh_edge_install(false, "node-hub", &serde_json::json!({})).await;
+        assert_eq!(not_hub.error_kind, "not_a_hub");
     }
 
     #[tokio::test]

@@ -59,6 +59,8 @@ pub struct SpokeAccess {
     pub user: String,
     pub host_key: PublicKey,
     pub private_key: SensitiveString,
+    /// The enrolled daemon this host runs, when it runs one.
+    pub daemon: Option<String>,
 }
 
 impl std::fmt::Debug for SpokeAccess {
@@ -103,6 +105,7 @@ impl SpokeAccess {
             user,
             host_key,
             private_key: SensitiveString::new(s("private_key")?),
+            daemon: s("daemon").ok().filter(|d| !d.is_empty()),
         })
     }
 }
@@ -305,6 +308,33 @@ async fn connect(
     Ok(handle)
 }
 
+/// What a session does on a spoke, with an executable it ships there.
+enum Operation<'a> {
+    /// `host.apply`'s resources: `aegis edge host-apply`, the state on
+    /// standard input.
+    Apply { state: &'a Value, check: bool },
+    /// Install the shipped release as the spoke's edge daemon: `aegis edge
+    /// install-host`, an enrollment token (or nothing) on standard input.
+    Install {
+        sha256: &'a str,
+        token: Option<&'a SensitiveString>,
+    },
+}
+
+/// The architecture an ELF executable was built for, as `uname -m` names
+/// it; `None` for anything else (a script has no architecture).
+fn elf_arch(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.get(..4) != Some(b"\x7fELF") {
+        return None;
+    }
+    match bytes.get(18..20).map(|m| u16::from_le_bytes([m[0], m[1]])) {
+        Some(0x3e) => Some("x86_64"),
+        Some(0xb7) => Some("aarch64"),
+        Some(0xf3) => Some("riscv64"),
+        _ => Some("unknown"),
+    }
+}
+
 /// Apply `state` (or plan it, with `check`) on `spoke` from hub `hub`,
 /// shipping `payload` (the hub's own executable) for the apply and removing
 /// it after. The report is `host.apply`'s, with the session's record as
@@ -316,6 +346,33 @@ pub async fn apply_on_spoke(
     state: &Value,
     check: bool,
 ) -> Value {
+    let bytes = match tokio::fs::read(payload).await {
+        Ok(b) => b,
+        Err(e) => {
+            return refused(
+                format!("read this hub's executable {}: {e}", payload.display()),
+                Value::Null,
+            )
+        }
+    };
+    on_spoke(hub, spoke, &bytes, Operation::Apply { state, check }).await
+}
+
+/// Install `release` (its bytes, whose SHA-256 is `sha256`) as `spoke`'s edge
+/// daemon from hub `hub`, enrolling it with `token` when the spoke is not
+/// yet enrolled (bootstrap). The report carries `install`, the spoke's own
+/// account of what changed and its node id, and `ssh_session`.
+pub async fn install_on_spoke(
+    hub: &str,
+    spoke: &SpokeAccess,
+    release: &[u8],
+    sha256: &str,
+    token: Option<&SensitiveString>,
+) -> Value {
+    on_spoke(hub, spoke, release, Operation::Install { sha256, token }).await
+}
+
+async fn on_spoke(hub: &str, spoke: &SpokeAccess, payload: &[u8], op: Operation<'_>) -> Value {
     let presented = Arc::new(Mutex::new(None));
     let mut session = Session {
         hub: hub.to_string(),
@@ -333,7 +390,7 @@ pub async fn apply_on_spoke(
             return refused(e, record);
         }
     };
-    let result = run_apply(&handle, &mut session, spoke, payload, state, check).await;
+    let result = run_on(&handle, &mut session, spoke, payload, &op).await;
     let _ = handle
         .disconnect(russh::Disconnect::ByApplication, "", "en")
         .await;
@@ -349,23 +406,25 @@ pub async fn apply_on_spoke(
     }
 }
 
-async fn run_apply(
+async fn run_on(
     handle: &client::Handle<Pinned>,
     session: &mut Session,
     spoke: &SpokeAccess,
-    payload: &Path,
-    state: &Value,
-    check: bool,
+    payload: &[u8],
+    op: &Operation<'_>,
 ) -> Result<Value, String> {
     let arch = exec(handle, session, "uname -m", None).await?;
     let theirs = String::from_utf8_lossy(&arch.stdout).trim().to_string();
-    if !ok_status(&arch) || theirs != std::env::consts::ARCH {
-        return Err(format!(
-            "spoke {} is {theirs:?} and this hub is {}: the hub ships its own executable, so the \
-             spoke must be the same architecture",
-            spoke.name,
-            std::env::consts::ARCH
-        ));
+    if !ok_status(&arch) {
+        return Err(format!("uname failed on spoke {}", spoke.name));
+    }
+    if let Some(built_for) = elf_arch(payload) {
+        if built_for != theirs {
+            return Err(format!(
+                "spoke {} is {theirs:?} and the executable is built for {built_for:?}",
+                spoke.name
+            ));
+        }
     }
     let made = exec(
         handle,
@@ -377,10 +436,10 @@ async fn run_apply(
     let dir = safe_tmpdir(&String::from_utf8_lossy(&made.stdout))
         .filter(|_| ok_status(&made))
         .ok_or_else(|| format!("could not make a private directory: {}", tail(&made.stderr)))?;
-    let applied = ship_and_apply(handle, session, spoke, payload, &dir, state, check).await;
-    // Removed whatever happened: nothing of the apply stays on the spoke.
+    let done = ship_and_run(handle, session, spoke, payload, &dir, op).await;
+    // Removed whatever happened: nothing shipped stays on the spoke.
     let removed = exec(handle, session, &format!("rm -rf {dir}"), None).await;
-    let report = applied?;
+    let report = done?;
     match removed {
         Ok(o) if ok_status(&o) => Ok(report),
         Ok(o) => Err(format!("{dir} was not removed: {}", tail(&o.stderr))),
@@ -388,23 +447,27 @@ async fn run_apply(
     }
 }
 
-async fn ship_and_apply(
+/// The last non-empty line of `stdout` as JSON: the report a command
+/// prints last, after anything a logger wrote.
+fn last_json(stdout: &[u8]) -> Option<Value> {
+    let text = String::from_utf8_lossy(stdout);
+    let last = text.lines().rev().find(|l| !l.trim().is_empty())?;
+    serde_json::from_str(last).ok()
+}
+
+async fn ship_and_run(
     handle: &client::Handle<Pinned>,
     session: &mut Session,
     spoke: &SpokeAccess,
-    payload: &Path,
+    payload: &[u8],
     dir: &str,
-    state: &Value,
-    check: bool,
+    op: &Operation<'_>,
 ) -> Result<Value, String> {
-    let bytes = tokio::fs::read(payload)
-        .await
-        .map_err(|e| format!("read this hub's executable {}: {e}", payload.display()))?;
     let shipped = exec(
         handle,
         session,
         &format!("cat > {dir}/aegis && chmod 700 {dir}/aegis"),
-        Some(&bytes),
+        Some(payload),
     )
     .await?;
     if !ok_status(&shipped) {
@@ -414,31 +477,107 @@ async fn ship_and_apply(
         ));
     }
     let sudo = if spoke.user == "root" { "" } else { "sudo -n " };
-    let flag = if check { " --check" } else { "" };
-    let input = serde_json::to_vec(state).map_err(|e| e.to_string())?;
-    let ran = exec(
-        handle,
-        session,
-        &format!("{sudo}{dir}/aegis --log-level error edge host-apply{flag}"),
-        Some(&input),
-    )
-    .await?;
-    // The report is the last line; anything a logger wrote before it is not.
-    let stdout = String::from_utf8_lossy(&ran.stdout);
-    let last = stdout
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("");
-    let report: Value = serde_json::from_str(last).map_err(|_| {
-        format!(
-            "host-apply on spoke {} answered no report (exit {:?}): {}",
-            spoke.name,
-            ran.exit_status,
-            tail(&ran.stderr)
-        )
-    })?;
-    Ok(report)
+    match op {
+        Operation::Apply { state, check } => {
+            let flag = if *check { " --check" } else { "" };
+            let input = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+            let ran = exec(
+                handle,
+                session,
+                &format!("{sudo}{dir}/aegis --log-level error edge host-apply{flag}"),
+                Some(&input),
+            )
+            .await?;
+            last_json(&ran.stdout).ok_or_else(|| {
+                format!(
+                    "host-apply on spoke {} answered no report (exit {:?}): {}",
+                    spoke.name,
+                    ran.exit_status,
+                    tail(&ran.stderr)
+                )
+            })
+        }
+        Operation::Install { sha256, token } => {
+            // What arrived is what was released.
+            let sum = exec(handle, session, &format!("sha256sum {dir}/aegis"), None).await?;
+            let arrived = String::from_utf8_lossy(&sum.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            if !ok_status(&sum) || !arrived.eq_ignore_ascii_case(sha256) {
+                return Err(format!(
+                    "the executable on spoke {} has SHA-256 {arrived:?}, not the release's {sha256}",
+                    spoke.name
+                ));
+            }
+            let input = token
+                .map(|t| format!("{}\n", t.expose()))
+                .unwrap_or_default();
+            let ran = exec(
+                handle,
+                session,
+                &format!("{sudo}{dir}/aegis --log-level error edge install-host"),
+                Some(input.as_bytes()),
+            )
+            .await?;
+            let install = last_json(&ran.stdout)
+                .filter(|_| ok_status(&ran))
+                .ok_or_else(|| {
+                    format!(
+                        "install-host on spoke {} failed (exit {:?}): {}",
+                        spoke.name,
+                        ran.exit_status,
+                        tail(&ran.stderr)
+                    )
+                })?;
+            let changed = ["installed", "enrolled", "host_admin_declared", "restarted"]
+                .iter()
+                .any(|k| install[k] == true);
+            Ok(json!({
+                "changed": u8::from(changed),
+                "failed": 0,
+                "resources": [{
+                    "id": "edge-daemon",
+                    "kind": "edge_daemon",
+                    "status": if changed { "changed" } else { "ok" },
+                    "diff": format!("release {sha256}"),
+                }],
+                "install": install,
+            }))
+        }
+    }
+}
+
+/// Fetch a release's executable and check it is the release: its SHA-256
+/// must be `sha256`. Nothing is shipped otherwise.
+pub async fn fetch_release(url: &str, sha256: &str) -> Result<Vec<u8>, String> {
+    if !url.starts_with("https://") {
+        return Err(format!("release url {url:?} must be https"));
+    }
+    let resp = reqwest::get(url)
+        .await
+        .map_err(|e| format!("fetch {url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("fetch {url}: {}", resp.status()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("fetch {url}: {e}"))?
+        .to_vec();
+    verify_release(bytes, sha256).map_err(|e| format!("the release at {url} {e}"))
+}
+
+/// `bytes` when their SHA-256 is `sha256`.
+pub fn verify_release(bytes: Vec<u8>, sha256: &str) -> Result<Vec<u8>, String> {
+    use sha2::{Digest, Sha256};
+    let got = hex::encode(Sha256::digest(&bytes));
+    if got.eq_ignore_ascii_case(sha256) {
+        Ok(bytes)
+    } else {
+        Err(format!("has SHA-256 {got}, not {sha256}; refused"))
+    }
 }
 
 #[cfg(test)]
@@ -713,6 +852,77 @@ mod tests {
             ran.lock().await.is_empty(),
             "a command ran on an unverified host"
         );
+    }
+
+    /// A stand-in release: records its standard input to `seen`, then
+    /// answers `edge install-host` as the real command does, after a line of
+    /// log noise.
+    fn release(seen: &Path) -> Vec<u8> {
+        format!(
+            "#!/bin/sh\ncat > {}\ncase \"$*\" in \"--log-level error edge install-host\") ;; *) exit 9 ;; esac\n\
+             echo starting\n\
+             echo '{{\"node_id\":\"node-new\",\"installed\":true,\"enrolled\":true,\"host_admin_declared\":true,\"restarted\":true}}'\n",
+            seen.display()
+        )
+        .into_bytes()
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    #[tokio::test]
+    async fn a_hub_bootstraps_a_spoke_with_the_token_on_standard_input_only() {
+        let (host, client) = (key(1), key(2));
+        let (port, _ran) = test_spoke::start(host.clone(), client.public_key().clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("stdin-seen");
+        let bytes = release(&seen);
+        let token = SensitiveString::new("Mk7-enrollment-token-marker".to_string());
+        let spoke = access(port, &public_line(&host), &client);
+
+        let report = install_on_spoke("hub-1", &spoke, &bytes, &sha(&bytes), Some(&token)).await;
+
+        assert_eq!(report["failed"], 0, "{report}");
+        assert_eq!(report["install"]["node_id"], "node-new", "{report}");
+        assert_eq!(report["install"]["enrolled"], true);
+        assert_eq!(
+            std::fs::read_to_string(&seen).unwrap().trim(),
+            "Mk7-enrollment-token-marker",
+            "the token reached the spoke on standard input"
+        );
+        assert!(
+            !report.to_string().contains("Mk7-enrollment-token-marker"),
+            "the token is in the record: {report}"
+        );
+        let commands = report["ssh_session"]["commands"].as_array().unwrap();
+        assert!(commands
+            .iter()
+            .any(|c| c["command"].as_str().unwrap().starts_with("sha256sum ")));
+        let last = commands.last().unwrap()["command"].as_str().unwrap();
+        assert!(last.starts_with("rm -rf /tmp/aegis-hub."), "{last}");
+        assert!(!Path::new(last.strip_prefix("rm -rf ").unwrap()).exists());
+    }
+
+    #[tokio::test]
+    async fn an_executable_that_is_not_the_release_is_not_installed() {
+        let (host, client) = (key(1), key(2));
+        let (port, ran) = test_spoke::start(host.clone(), client.public_key().clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = release(&dir.path().join("seen"));
+        let spoke = access(port, &public_line(&host), &client);
+
+        let report = install_on_spoke("hub-1", &spoke, &bytes, &sha(b"another"), None).await;
+
+        assert_eq!(report["failed"], 1, "{report}");
+        assert!(report.to_string().contains("not the release's"), "{report}");
+        assert!(
+            !ran.lock().await.iter().any(|c| c.contains("install-host")),
+            "install-host ran"
+        );
+        assert!(verify_release(bytes.clone(), &sha(&bytes)).is_ok());
+        assert!(verify_release(bytes, &sha(b"another")).is_err());
     }
 
     #[test]

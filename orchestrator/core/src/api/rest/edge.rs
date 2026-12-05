@@ -108,6 +108,8 @@ pub fn router(state: EdgeApiState) -> Router {
         )
         .route("/v1/edge/spokes", get(list_spokes).post(create_spoke))
         .route("/v1/edge/spokes/{id}", get(get_spoke).delete(delete_spoke))
+        .route("/v1/edge/spokes/{id}/bootstrap", post(bootstrap_spoke))
+        .route("/v1/edge/daemon-releases", post(release_daemons))
         .route("/v1/edge/fleet/preview", post(fleet_preview))
         .route("/v1/edge/fleet/invoke", post(fleet_invoke))
         .route("/v1/edge/fleet/{id}/cancel", post(fleet_cancel))
@@ -2039,6 +2041,7 @@ struct SpokeView {
     ssh_key: String,
     tags: Vec<String>,
     labels: std::collections::HashMap<String, String>,
+    daemon: Option<String>,
     created_by: String,
     created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -2055,6 +2058,7 @@ fn spoke_view(s: &crate::domain::edge_spoke::Spoke) -> SpokeView {
         ssh_key: s.ssh_key.clone(),
         tags: s.tags.clone(),
         labels: s.labels.clone(),
+        daemon: s.daemon.map(|d| d.to_string()),
         created_by: s.created_by.clone(),
         created_at: s.created_at,
     }
@@ -2124,6 +2128,76 @@ async fn delete_spoke(
         .await
         .map_err(spoke_error)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BootstrapBody {
+    release: crate::domain::edge_spoke::DaemonRelease,
+}
+
+/// ADR-157 D10: the spoke's hub installs the release there and enrolls it
+/// in this tenant, with a token issued for this request alone.
+async fn bootstrap_spoke(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    identity: Option<Extension<UserIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<BootstrapBody>,
+) -> Result<Json<crate::application::host_state_service::HostRun>, ApiError> {
+    let token =
+        bearer(&headers).ok_or_else(|| ApiError::unauthorized("a bearer token is required"))?;
+    let spoke = spoke_id(&id)?;
+    let issued = s
+        .issue_token
+        .issue(&tenant, &actor(&identity), Some(&token))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let host = host_states(&s)?
+        .bootstrap_spoke(
+            &tenant,
+            &spoke,
+            &body.release,
+            &issued.token,
+            &crate::application::host_state_service::HostStatePrincipal::Bearer(
+                crate::domain::secrets::SensitiveString::new(token),
+            ),
+        )
+        .await
+        .map_err(host_state_error)?;
+    Ok(Json(host))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseBody {
+    target: EdgeTarget,
+    release: crate::domain::edge_spoke::DaemonRelease,
+}
+
+/// ADR-157 D10: replace the edge daemon of every host the target names, each
+/// by a different edge over SSH.
+async fn release_daemons(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    headers: HeaderMap,
+    Json(body): Json<ReleaseBody>,
+) -> Result<Json<crate::application::host_state_service::HubRun>, ApiError> {
+    let token =
+        bearer(&headers).ok_or_else(|| ApiError::unauthorized("a bearer token is required"))?;
+    let run = host_states(&s)?
+        .release_daemons(
+            &tenant,
+            &body.target,
+            &body.release,
+            &crate::application::host_state_service::HostStatePrincipal::Bearer(
+                crate::domain::secrets::SensitiveString::new(token),
+            ),
+        )
+        .await
+        .map_err(host_state_error)?;
+    Ok(Json(run))
 }
 
 async fn create_host_state(
