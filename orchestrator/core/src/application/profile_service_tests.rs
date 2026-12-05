@@ -836,7 +836,10 @@ async fn a_team_profile_names_and_runs_the_persons_own_personal_binding() {
         .admission_of(&team, Some(OWNER), made.profile.id.0)
         .await
         .expect("admission read");
-    assert!(admission.governs("github.create_issue"), "the profile does not govern GitHub");
+    assert!(
+        admission.governs("github.create_issue"),
+        "the profile does not govern GitHub"
+    );
     let theirs = h
         .service
         .create(
@@ -851,7 +854,10 @@ async fn a_team_profile_names_and_runs_the_persons_own_personal_binding() {
         .await;
     assert_eq!(
         refused(theirs),
-        format!("'{}' is not an active connection of yours.", id_of(&h.b.others)),
+        format!(
+            "'{}' is not an active connection of yours.",
+            id_of(&h.b.others)
+        ),
         "another person's personal binding was named"
     );
 }

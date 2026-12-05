@@ -131,8 +131,7 @@ impl ProfileBindingSource for Arc<dyn CredentialManagementService> {
 fn is_own_personal(binding: &UserCredentialBinding, user_sub: &str) -> bool {
     binding.owner_user_id == user_sub
         && binding.scope == CredentialScope::Personal
-        && TenantId::for_consumer_user(user_sub)
-            .is_ok_and(|personal| binding.tenant_id == personal)
+        && TenantId::for_consumer_user(user_sub).is_ok_and(|personal| binding.tenant_id == personal)
 }
 
 /// What a run's dispatch reads of its profile at a call (AEGIS ADR-140 D2,

@@ -6,8 +6,7 @@ use crate::domain::execution::{ContextChoice, ServerChoice};
 use crate::domain::seal_session::{CallerAnswer, InternalFailure};
 use crate::domain::secrets::{SensitiveString, SensitiveUrl};
 use crate::infrastructure::seal_gateway_proto::{
-    ActingIdentity, BoundServer, CredentialKind, InvokeToolRequest, ResolvedCredential,
-    ToolSummary,
+    ActingIdentity, BoundServer, CredentialKind, InvokeToolRequest, ResolvedCredential, ToolSummary,
 };
 use crate::infrastructure::tool_router::ToolMetadata;
 use std::time::Duration;
@@ -845,7 +844,8 @@ impl ToolInvocationService {
         server: &str,
         context: ContextChoice,
         run: Option<crate::domain::execution::ExecutionId>,
-    ) -> Result<Option<crate::infrastructure::seal_gateway_proto::BoundServer>, SealSessionError> {
+    ) -> Result<Option<crate::infrastructure::seal_gateway_proto::BoundServer>, SealSessionError>
+    {
         let Some(source) = self.tool_credentials.as_ref() else {
             return Ok(None);
         };
@@ -865,17 +865,19 @@ impl ToolInvocationService {
             None => source.tool_server_credential(&actor, server).await,
         };
         match resolved {
-            Ok(Some(credential)) => Ok(Some(crate::infrastructure::seal_gateway_proto::BoundServer {
-                server: server.to_string(),
-                credential: Some(ResolvedCredential {
-                    kind: CredentialKind::BearerToken as i32,
-                    value: credential.expose().to_string(),
-                }),
-                // aegis-proto #34 added these. Empty is the pre-hand-off call:
-                // the gateway already knows the server, and no header template ran.
-                server_url: String::new(),
-                credential_headers: Vec::new(),
-            })),
+            Ok(Some(credential)) => Ok(Some(
+                crate::infrastructure::seal_gateway_proto::BoundServer {
+                    server: server.to_string(),
+                    credential: Some(ResolvedCredential {
+                        kind: CredentialKind::BearerToken as i32,
+                        value: credential.expose().to_string(),
+                    }),
+                    // aegis-proto #34 added these. Empty is the pre-hand-off call:
+                    // the gateway already knows the server, and no header template ran.
+                    server_url: String::new(),
+                    credential_headers: Vec::new(),
+                },
+            )),
             Ok(None) => Ok(None),
             Err(e) => {
                 tracing::warn!(
