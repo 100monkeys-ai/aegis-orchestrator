@@ -1751,7 +1751,24 @@ impl ToolInvocationService {
                     .await
                 {
                     Ok(Some(handover)) => handover,
-                    Ok(None) => continue,
+                    Ok(None) => {
+                        // AEGIS ADR-137 R6, R8: told, never only left out
+                        // (Zaru conversations 028bd229, 0811e115).
+                        tracing::warn!(
+                            server = %server,
+                            binding_id = %id.0,
+                            tenant_id = %tenant_id.as_str(),
+                            "a chosen own server's binding is not one this session may use in its tenant; its tools are not listed"
+                        );
+                        answer.unlisted.push(UnlistedServer {
+                            server: server.clone(),
+                            binding_id: id.0.to_string(),
+                            code: CONNECTION_NOT_USABLE_HERE.to_string(),
+                            message: connection_not_usable_sentence(server, tenant_id),
+                            retry_after_seconds: None,
+                        });
+                        continue;
+                    }
                     Err(e) => {
                         tracing::warn!(
                             server = %server,
@@ -2531,6 +2548,20 @@ fn credential_unreadable(server: &str) -> SealSessionError {
     SealSessionError::UpstreamUnavailable(format!(
         "Your '{server}' credential could not be read just now, so its tools could not be listed. Ask again in a moment."
     ))
+}
+
+/// The code of a chosen own server whose binding this session may not use
+/// in its tenant (AEGIS ADR-137 R6, R8).
+const CONNECTION_NOT_USABLE_HERE: &str = "CONNECTION_NOT_USABLE_HERE";
+
+/// The sentence of [`CONNECTION_NOT_USABLE_HERE`]: the server, the tenant the
+/// session acts in, and the two reasons the binding is not usable there,
+/// neither of which a retry changes.
+fn connection_not_usable_sentence(server: &str, tenant_id: &TenantId) -> String {
+    format!(
+        "The connection chosen for '{server}' is not one this session may use in tenant {}: it is stored in another workspace, or it holds no usable credential. Asking again will not change this.",
+        tenant_id.as_str()
+    )
 }
 
 /// `server`'s binding `binding` as unlisted, by `error`: an upstream refusal
