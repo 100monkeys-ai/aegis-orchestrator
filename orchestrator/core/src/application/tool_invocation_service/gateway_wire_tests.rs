@@ -5782,17 +5782,16 @@ async fn a_chosen_registered_servers_unreadable_credential_is_answered_unlisted_
         )
         .await;
     // The vault no longer answers the binding's value: OpenBao refusing
-    // every read while the orchestrator's token is expired.
-    let path = vault.bindings.0.read().await[&chosen].secret_path.clone();
-    vault
-        .secrets
-        .delete_secret(
-            &path.effective_mount(),
-            &path.path,
-            &AccessContext::system("wire-test"),
-        )
-        .await
-        .unwrap();
+    // every read while the orchestrator's token is expired. The test store
+    // keeps a deleted value, so the binding is pointed at a path holding
+    // none, which the store refuses as OpenBao refused the expired token.
+    if let Some(binding) = vault.bindings.0.write().await.get_mut(&chosen) {
+        binding.secret_path = SecretPath::for_tenant(
+            h.tenant.clone(),
+            "kv",
+            format!("users/{}/{USER}/credentials/unreadable", h.tenant.as_str()),
+        );
+    }
     let token = h
         .session_for(AgentId::new(), ExecutionId::new(), &["*"])
         .await;
