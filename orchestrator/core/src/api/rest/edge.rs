@@ -106,6 +106,8 @@ pub fn router(state: EdgeApiState) -> Router {
             "/v1/edge/groups/{id}",
             get(get_group).patch(patch_group).delete(delete_group),
         )
+        .route("/v1/edge/spokes", get(list_spokes).post(create_spoke))
+        .route("/v1/edge/spokes/{id}", get(get_spoke).delete(delete_spoke))
         .route("/v1/edge/fleet/preview", post(fleet_preview))
         .route("/v1/edge/fleet/invoke", post(fleet_invoke))
         .route("/v1/edge/fleet/{id}/cancel", post(fleet_cancel))
@@ -909,6 +911,7 @@ mod tests {
             edge_repo.clone(),
             group_repo.clone(),
             conn_registry.clone(),
+            Arc::new(crate::domain::edge_spoke::InMemorySpokeRepository::default()),
         ));
         let dispatch_service = Arc::new(DispatchToEdgeService::new(
             edge_repo.clone(),
@@ -1270,6 +1273,7 @@ mod tests {
             edge_repo.clone(),
             group_repo.clone(),
             conn_registry.clone(),
+            Arc::new(crate::domain::edge_spoke::InMemorySpokeRepository::default()),
         ));
         let dispatch_service = Arc::new(DispatchToEdgeService::new(
             edge_repo.clone(),
@@ -1541,6 +1545,93 @@ mod tests {
             v[0].get("connected").and_then(|x| x.as_bool()),
             Some(true),
             "registered ConnectEdge stream MUST surface as connected:true"
+        );
+    }
+
+    // ── Spokes (ADR-157 D10) ───────────────────────────────────────────
+
+    async fn post_spoke(
+        app: Router,
+        tenant: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/edge/spokes")
+            .header("X-Tenant-Id", tenant)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn a_spoke_is_registered_only_with_a_pinned_host_key_and_its_own_tenants_hub() {
+        let tenant = TenantId::new("t-consumer").unwrap();
+        let other = TenantId::new("t-other").unwrap();
+        let repo = Arc::new(InMemoryEdgeRepo::new());
+        let hub = NodeId::new();
+        let mut hub_edge = seed_edge(hub, &tenant, "hub-1");
+        hub_edge.capabilities.local_tools = vec!["ssh-hub".into()];
+        repo.seed(hub_edge).await;
+        let plain = NodeId::new();
+        repo.seed(seed_edge(plain, &tenant, "plain")).await;
+        let foreign = NodeId::new();
+        let mut foreign_edge = seed_edge(foreign, &other, "foreign-hub");
+        foreign_edge.capabilities.local_tools = vec!["ssh-hub".into()];
+        repo.seed(foreign_edge).await;
+        let app = router_with_repo(repo);
+        let body = |hub: NodeId, host_key: &str| {
+            serde_json::json!({
+                "name": "appliance-1",
+                "hub": hub.to_string(),
+                "address": "10.121.0.9",
+                "user": "aegis",
+                "host_key": host_key,
+                "ssh_key": "ssh/appliance-1#private_key",
+                "tags": ["appliance"],
+            })
+        };
+        const KEY: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIazEu89wgQZ4bqs3d63QSMzYVa0MuJ2e2gKTKqu+UUO";
+
+        let (status, v) = post_spoke(app.clone(), "t-consumer", body(hub, "")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "unpinned: {v}");
+        assert!(v.to_string().contains("host_key is required"), "{v}");
+
+        let (status, v) = post_spoke(app.clone(), "t-consumer", body(plain, KEY)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "not a hub: {v}");
+        assert!(v.to_string().contains("ssh-hub"), "{v}");
+
+        let (status, v) = post_spoke(app.clone(), "t-consumer", body(foreign, KEY)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "another tenant's hub: {v}");
+
+        let (status, v) = post_spoke(app.clone(), "t-consumer", body(hub, KEY)).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["host_key"], KEY);
+        assert_eq!(v["hub"], hub.to_string());
+        assert_eq!(v["port"], 22);
+
+        let req = HttpRequest::builder()
+            .method("GET")
+            .uri("/v1/edge/spokes")
+            .header("X-Tenant-Id", "t-other")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let listed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            listed,
+            serde_json::json!([]),
+            "another tenant sees no spoke"
         );
     }
 
@@ -1930,6 +2021,109 @@ async fn list_host_states(
         .await
         .map_err(host_state_error)?;
     Ok(Json(list.iter().map(host_state_view).collect()))
+}
+
+// ── Spokes (ADR-157 D10) ───────────────────────────────────────────────
+
+/// A spoke as the API shows it. Its SSH key is named by its store path; the
+/// key itself is never read here.
+#[derive(Debug, Serialize)]
+struct SpokeView {
+    id: String,
+    name: String,
+    hub: String,
+    address: String,
+    port: u16,
+    user: String,
+    host_key: String,
+    ssh_key: String,
+    tags: Vec<String>,
+    labels: std::collections::HashMap<String, String>,
+    created_by: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+fn spoke_view(s: &crate::domain::edge_spoke::Spoke) -> SpokeView {
+    SpokeView {
+        id: s.id.to_string(),
+        name: s.name.clone(),
+        hub: s.hub.to_string(),
+        address: s.address.clone(),
+        port: s.port,
+        user: s.user.clone(),
+        host_key: s.host_key.to_line(),
+        ssh_key: s.ssh_key.clone(),
+        tags: s.tags.clone(),
+        labels: s.labels.clone(),
+        created_by: s.created_by.clone(),
+        created_at: s.created_at,
+    }
+}
+
+fn spokes(s: &EdgeApiState) -> crate::application::edge::manage_spokes::ManageSpokesService {
+    crate::application::edge::manage_spokes::ManageSpokesService::new(
+        s.edge_repo.clone(),
+        s.resolver.spokes().clone(),
+    )
+}
+
+fn spoke_error(e: crate::application::edge::manage_spokes::SpokeError) -> ApiError {
+    use crate::application::edge::manage_spokes::SpokeError as E;
+    match e {
+        E::Invalid(_) => ApiError::bad_request(e.to_string()),
+        E::NotFound(_) => ApiError::not_found(e.to_string()),
+        E::Exists(_) => ApiError::conflict(e.to_string()),
+        E::Repository(_) => ApiError::internal(e.to_string()),
+    }
+}
+
+fn spoke_id(id: &str) -> Result<NodeId, ApiError> {
+    NodeId::from_string(id).map_err(|_| ApiError::bad_request(format!("{id:?} is not a spoke id")))
+}
+
+async fn create_spoke(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    identity: Option<Extension<UserIdentity>>,
+    Json(body): Json<crate::domain::edge_spoke::SpokeRegistration>,
+) -> Result<Json<SpokeView>, ApiError> {
+    let spoke = spokes(&s)
+        .register(&tenant, body, &actor(&identity))
+        .await
+        .map_err(spoke_error)?;
+    Ok(Json(spoke_view(&spoke)))
+}
+
+async fn list_spokes(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+) -> Result<Json<Vec<SpokeView>>, ApiError> {
+    let list = spokes(&s).list(&tenant).await.map_err(spoke_error)?;
+    Ok(Json(list.iter().map(spoke_view).collect()))
+}
+
+async fn get_spoke(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+) -> Result<Json<SpokeView>, ApiError> {
+    let spoke = spokes(&s)
+        .get(&tenant, &spoke_id(&id)?)
+        .await
+        .map_err(spoke_error)?;
+    Ok(Json(spoke_view(&spoke)))
+}
+
+async fn delete_spoke(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    spokes(&s)
+        .delete(&tenant, &spoke_id(&id)?)
+        .await
+        .map_err(spoke_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn create_host_state(

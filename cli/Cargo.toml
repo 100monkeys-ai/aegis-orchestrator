@@ -90,6 +90,9 @@ tonic = { workspace = true }
 prost = { workspace = true }
 prost-types = "0.14"
 parking_lot = { workspace = true }
+# ADR-157 D10: a hub edge reaches its spokes over SSH, with the key held in
+# memory and the host key pinned.
+russh = { version = "0.66", default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "cipher-aes-ctr", "kex-ecdh", "key-ecdsa", "key-rsa"] }
 
 # Stripe billing (optional at runtime — feature-gated by STRIPE_SECRET_KEY env)
 stripe = { package = "async-stripe", version = "=1.0.0-rc.5", features = ["rustls-tls-webpki-roots", "rustls-aws-lc-rs"] }

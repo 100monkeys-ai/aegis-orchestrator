@@ -58,6 +58,7 @@ pub mod discovery;
 pub mod dispatch;
 pub mod edge;
 pub mod edge_fleet;
+pub mod edge_spoke;
 pub mod env_guard;
 pub mod events;
 pub mod execution;
