@@ -78,14 +78,18 @@ impl OpenBaoSecretStore {
     /// Creates a new `OpenBaoSecretStore`, authenticates via AppRole, and spawns the renewal loop.
     pub async fn new(config: SecretBackendConfig) -> Result<Self, SecretsError> {
         let unauthenticated = Self::build_client(&config)?;
-        let authenticated = Self::authenticate(unauthenticated, &config).await?;
+        let (authenticated, granted) = Self::authenticate(unauthenticated, &config).await?;
 
         let config = Arc::new(config);
         let shared_client = Arc::new(RwLock::new(authenticated));
 
         let renewal_client = shared_client.clone();
         let renewal_config = config.clone();
-        tokio::spawn(Self::token_renewal_loop(renewal_client, renewal_config));
+        tokio::spawn(Self::token_renewal_loop(
+            renewal_client,
+            renewal_config,
+            granted,
+        ));
 
         Ok(Self {
             client: shared_client,
@@ -111,11 +115,13 @@ impl OpenBaoSecretStore {
         VaultClient::new(settings).map_err(|e| SecretsError::ConfigError(e.to_string()))
     }
 
-    /// Perform AppRole authentication and return the authenticated client.
+    /// Perform AppRole authentication and return the authenticated client
+    /// with the lease its token was granted (zero for a token that does not
+    /// expire).
     async fn authenticate(
         mut client: VaultClient,
         config: &SecretBackendConfig,
-    ) -> Result<VaultClient, SecretsError> {
+    ) -> Result<(VaultClient, Duration), SecretsError> {
         if config.auth_method != "approle" {
             return Err(SecretsError::ConfigError(format!(
                 "Unsupported auth method: {}",
@@ -139,54 +145,131 @@ impl OpenBaoSecretStore {
             vaultrs::auth::approle::login(&client, "approle", &role_id, &secret_id).await?;
 
         client.set_token(&auth_response.client_token);
-        info!("Successfully authenticated with OpenBao AppRole");
-        Ok(client)
+        info!(
+            lease_secs = auth_response.lease_duration,
+            "Successfully authenticated with OpenBao AppRole"
+        );
+        Ok((client, Duration::from_secs(auth_response.lease_duration)))
     }
 
-    /// Background loop: renew the token every 30 minutes.
-    /// On renewal failure, re-authenticates from scratch so that subsequent
-    /// secret operations are not permanently broken by an expired token.
+    /// Authenticate again into `client_write`, answering the new token's
+    /// granted lease, or, when the login fails, [`REAUTH_RETRY_LEASE`] so the
+    /// loop tries again soon.
+    async fn reauthenticate(
+        client_write: &mut VaultClient,
+        config: &SecretBackendConfig,
+    ) -> Duration {
+        match Self::build_client(config) {
+            Ok(new_client) => match Self::authenticate(new_client, config).await {
+                Ok((authenticated, granted)) => {
+                    *client_write = authenticated;
+                    info!("OpenBao re-authentication succeeded");
+                    granted
+                }
+                Err(re_auth_err) => {
+                    warn!(
+                        "OpenBao re-authentication failed: {}. \
+                        Subsequent secret operations will fail until the token is valid.",
+                        re_auth_err
+                    );
+                    REAUTH_RETRY_LEASE
+                }
+            },
+            Err(build_err) => {
+                warn!(
+                    "Failed to rebuild OpenBao client for re-auth: {}",
+                    build_err
+                );
+                REAUTH_RETRY_LEASE
+            }
+        }
+    }
+
+    /// Background loop keeping the token alive by [`token_upkeep`]: renewed
+    /// before its lease ends, and replaced by a new login before it reaches
+    /// its maximum lifetime. A renewal that fails re-authenticates from
+    /// scratch.
     async fn token_renewal_loop(
         client: Arc<RwLock<VaultClient>>,
         config: Arc<SecretBackendConfig>,
+        mut granted: Duration,
     ) {
-        let mut interval = tokio::time::interval(Duration::from_secs(1800));
+        let mut lease = granted;
         loop {
-            interval.tick().await;
-
-            let mut client_write = client.write().await;
-            match vaultrs::token::renew_self(&*client_write, None).await {
-                Ok(_) => debug!("Successfully renewed OpenBao token"),
-                Err(renew_err) => {
-                    warn!(
-                        "OpenBao token renewal failed ({}); attempting re-authentication...",
-                        renew_err
-                    );
-                    match Self::build_client(&config) {
-                        Ok(new_client) => match Self::authenticate(new_client, &config).await {
-                            Ok(authenticated) => {
-                                *client_write = authenticated;
-                                info!("OpenBao re-authentication succeeded after renewal failure");
-                            }
-                            Err(re_auth_err) => {
-                                warn!(
-                                        "OpenBao re-authentication failed: {}. \
-                                        Subsequent secret operations will fail until the token is valid.",
-                                        re_auth_err
-                                    );
-                            }
-                        },
-                        Err(build_err) => {
-                            warn!(
-                                "Failed to rebuild OpenBao client for re-auth: {}",
-                                build_err
+            match token_upkeep(lease, granted) {
+                TokenUpkeep::RenewAfter(wait) => {
+                    tokio::time::sleep(wait).await;
+                    let mut client_write = client.write().await;
+                    match vaultrs::token::renew_self(&*client_write, None).await {
+                        Ok(auth) => {
+                            lease = Duration::from_secs(auth.lease_duration);
+                            debug!(
+                                lease_secs = auth.lease_duration,
+                                "Successfully renewed OpenBao token"
                             );
                         }
+                        Err(renew_err) => {
+                            warn!(
+                                "OpenBao token renewal failed ({}); attempting re-authentication...",
+                                renew_err
+                            );
+                            granted = Self::reauthenticate(&mut client_write, &config).await;
+                            lease = granted;
+                        }
                     }
+                }
+                TokenUpkeep::ReauthenticateNow => {
+                    let mut client_write = client.write().await;
+                    info!(
+                        lease_secs = lease.as_secs(),
+                        "OpenBao token nears its maximum lifetime; logging in again before it expires"
+                    );
+                    granted = Self::reauthenticate(&mut client_write, &config).await;
+                    lease = granted;
                 }
             }
         }
     }
+}
+
+/// The longest the renewal loop waits between two renewals.
+const MAX_RENEW_INTERVAL: Duration = Duration::from_secs(1800);
+
+/// The lease the loop assumes after a failed login, so it tries again in
+/// half of it.
+const REAUTH_RETRY_LEASE: Duration = Duration::from_secs(120);
+
+/// What the token renewal loop does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenUpkeep {
+    /// Wait this long, then renew the token.
+    RenewAfter(Duration),
+    /// Log in again now: renewing can no longer keep the token alive.
+    ReauthenticateNow,
+}
+
+/// The renewal loop's next step for a token holding `lease` now, whose
+/// login granted `granted`.
+///
+/// The token is renewed when half its lease is left, at most every
+/// [`MAX_RENEW_INTERVAL`], so a renewal always reaches OpenBao while the
+/// token is alive. A renewal extends the lease by the token's time to live,
+/// but never past its maximum lifetime: once a renewal answers less than
+/// half of what the login granted, renewing cannot keep it alive and the
+/// loop logs in again while the token still has that half-lease left. A
+/// lease of zero is a token that does not expire.
+///
+/// A fixed 30-minute renewal (the loop before this one) let the token reach
+/// its maximum lifetime one second after a renewal, and every secret read
+/// was refused 403 until the next tick, up to 30 minutes later.
+pub(crate) fn token_upkeep(lease: Duration, granted: Duration) -> TokenUpkeep {
+    if lease.is_zero() {
+        return TokenUpkeep::RenewAfter(MAX_RENEW_INTERVAL);
+    }
+    if lease < granted / 2 {
+        return TokenUpkeep::ReauthenticateNow;
+    }
+    TokenUpkeep::RenewAfter((lease / 2).min(MAX_RENEW_INTERVAL))
 }
 
 #[async_trait]
@@ -1044,6 +1127,141 @@ impl SecretsManager {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod token_upkeep_tests {
+    use super::*;
+
+    /// An OpenBao AppRole token as the server keeps it, in milliseconds: a
+    /// renewal extends it by `ttl` from its arrival, never past `max_ttl`
+    /// from its login; from its expiry on, every call, a renewal included,
+    /// is refused 403.
+    struct SimulatedToken {
+        ttl: u64,
+        max_ttl: u64,
+        issued_at: u64,
+        expires_at: u64,
+    }
+
+    impl SimulatedToken {
+        fn login(now: u64, ttl: u64, max_ttl: u64) -> Self {
+            Self {
+                ttl,
+                max_ttl,
+                issued_at: now,
+                expires_at: now + ttl.min(max_ttl),
+            }
+        }
+
+        fn renew(&mut self, now: u64) -> Option<u64> {
+            if now >= self.expires_at {
+                return None;
+            }
+            self.expires_at = (now + self.ttl).min(self.issued_at + self.max_ttl);
+            Some(self.expires_at - now)
+        }
+    }
+
+    /// A renewal reaches OpenBao this long after the loop wakes.
+    const RENEW_RTT_MS: u64 = 50;
+    /// A login completes this long after it starts (about half a second in
+    /// production's logs).
+    const LOGIN_MS: u64 = 500;
+
+    /// Runs the renewal loop's policy for `horizon_ms` against a token of
+    /// `ttl_s` and `max_ttl_s` seconds, and answers how many milliseconds a
+    /// secret read would have met an expired token, and the first of them.
+    fn dead_time(ttl_s: u64, max_ttl_s: u64, horizon_ms: u64) -> (u64, Option<u64>) {
+        let (ttl, max_ttl) = (ttl_s * 1000, max_ttl_s * 1000);
+        let mut now = LOGIN_MS;
+        let mut token = SimulatedToken::login(now, ttl, max_ttl);
+        let mut granted = Duration::from_millis(ttl.min(max_ttl));
+        let mut lease = granted;
+        let (mut dead, mut first) = (0u64, None);
+        let mut count_dead = |from: u64, to: u64, expires_at: u64| {
+            let start = from.max(expires_at);
+            if to > start {
+                dead += to - start;
+                first.get_or_insert(start);
+            }
+        };
+        while now < horizon_ms {
+            match token_upkeep(lease, granted) {
+                TokenUpkeep::RenewAfter(wait) => {
+                    let arrives = now + (wait.as_millis() as u64).max(1) + RENEW_RTT_MS;
+                    count_dead(now, arrives, token.expires_at);
+                    now = arrives;
+                    match token.renew(now) {
+                        Some(left) => lease = Duration::from_millis(left),
+                        None => {
+                            count_dead(now, now + LOGIN_MS, token.expires_at);
+                            now += LOGIN_MS;
+                            token = SimulatedToken::login(now, ttl, max_ttl);
+                            granted = Duration::from_millis(ttl.min(max_ttl));
+                            lease = granted;
+                        }
+                    }
+                }
+                TokenUpkeep::ReauthenticateNow => {
+                    count_dead(now, now + LOGIN_MS, token.expires_at);
+                    now += LOGIN_MS;
+                    token = SimulatedToken::login(now, ttl, max_ttl);
+                    granted = Duration::from_millis(ttl.min(max_ttl));
+                    lease = granted;
+                }
+            }
+        }
+        (dead, first)
+    }
+
+    /// Production, nuclear-vm-1, 2026-11-30 and 2026-12-01: every renewal
+    /// on the 30-minute tick succeeded until the token reached its maximum
+    /// lifetime one second after a renewal; the next renewal, 30 minutes
+    /// later, was refused 403 and only then did the loop log in again
+    /// (17:11:37, 21:41:37, 02:11:37, 06:41:37, ...). Every secret read in
+    /// between was refused "permission denied", so every remote server's
+    /// credential was unreadable and its tools left the chat's listing
+    /// (Zaru `tools-vanish-until-reselect`). No second of the horizon may
+    /// find the token expired.
+    #[test]
+    fn the_token_is_never_expired_when_its_maximum_lifetime_is_reached() {
+        let (dead, first) = dead_time(3600, 4 * 3600, 24 * 3600 * 1000);
+        assert_eq!(
+            dead, 0,
+            "the token was expired for {dead} ms of the day, first at {first:?} ms"
+        );
+    }
+
+    /// A token whose time to live is its maximum lifetime is never renewed
+    /// past it either.
+    #[test]
+    fn a_token_that_cannot_be_extended_is_replaced_before_it_expires() {
+        let (dead, first) = dead_time(1800, 1800, 24 * 3600 * 1000);
+        assert_eq!(dead, 0, "expired for {dead} ms, first at {first:?} ms");
+    }
+
+    /// A short-lived token is renewed often enough, and the loop never
+    /// logs in again while renewing still extends it.
+    #[test]
+    fn a_short_token_is_renewed_in_time_without_a_login_storm() {
+        let (dead, first) = dead_time(120, 3600, 6 * 3600 * 1000);
+        assert_eq!(dead, 0, "expired for {dead} ms, first at {first:?} ms");
+        assert_eq!(
+            token_upkeep(Duration::from_secs(120), Duration::from_secs(120)),
+            TokenUpkeep::RenewAfter(Duration::from_secs(60))
+        );
+    }
+
+    /// A token that does not expire (lease 0) is renewed on the longest
+    /// interval and never logged in again for its lease.
+    #[test]
+    fn a_token_without_a_lease_is_renewed_on_the_longest_interval() {
+        assert_eq!(
+            token_upkeep(Duration::ZERO, Duration::ZERO),
+            TokenUpkeep::RenewAfter(MAX_RENEW_INTERVAL)
+        );
     }
 }
 
