@@ -76,6 +76,25 @@ impl ManageSpokesService {
                 hub.node_id, hub.display_name
             )]));
         }
+        if let Some(daemon) = &spoke.daemon {
+            let ours = self
+                .edges
+                .get(daemon)
+                .await
+                .map_err(|e| SpokeError::Repository(e.to_string()))?
+                .is_some_and(|e| &e.tenant_id == tenant);
+            if !ours {
+                return Err(SpokeError::Invalid(vec![format!(
+                    "daemon {daemon} is not one of this tenant's edges"
+                )]));
+            }
+            if let Some(other) = self.spokes.find_by_daemon(tenant, daemon).await? {
+                return Err(SpokeError::Invalid(vec![format!(
+                    "daemon {daemon} already runs on spoke {}",
+                    other.name
+                )]));
+            }
+        }
         match self.spokes.create(&spoke).await {
             Ok(()) => Ok(spoke),
             Err(SpokeRepoError::Exists) => Err(SpokeError::Exists(name)),

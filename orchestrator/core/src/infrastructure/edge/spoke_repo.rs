@@ -42,6 +42,10 @@ fn row_to_spoke(row: &sqlx::postgres::PgRow) -> Result<Spoke, SpokeRepoError> {
         ssh_key: row.try_get("ssh_key").map_err(other)?,
         tags: row.try_get("tags").map_err(other)?,
         labels: serde_json::from_value(labels).map_err(other)?,
+        daemon: row
+            .try_get::<Option<Uuid>, _>("daemon_node_id")
+            .map_err(other)?
+            .map(NodeId),
         created_by: row.try_get("created_by").map_err(other)?,
         created_at: row.try_get("created_at").map_err(other)?,
     })
@@ -54,8 +58,8 @@ impl SpokeRepository for PgSpokeRepository {
             r#"
             INSERT INTO edge_spokes (
                 id, tenant_id, name, hub_node_id, address, port, ssh_user,
-                host_key, ssh_key, tags, labels, created_by, created_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                host_key, ssh_key, tags, labels, created_by, created_at, daemon_node_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
             "#,
         )
         .bind(spoke.id.0)
@@ -71,6 +75,7 @@ impl SpokeRepository for PgSpokeRepository {
         .bind(serde_json::to_value(&spoke.labels).map_err(other)?)
         .bind(&spoke.created_by)
         .bind(spoke.created_at)
+        .bind(spoke.daemon.map(|d| d.0))
         .execute(&self.pool)
         .await;
         match res {
@@ -99,6 +104,44 @@ impl SpokeRepository for PgSpokeRepository {
             .await
             .map_err(other)?;
         rows.iter().map(row_to_spoke).collect()
+    }
+
+    async fn set_daemon(
+        &self,
+        tenant: &TenantId,
+        id: &NodeId,
+        daemon: &NodeId,
+    ) -> Result<(), SpokeRepoError> {
+        let res = sqlx::query(
+            "UPDATE edge_spokes SET daemon_node_id = $3 WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant.as_str())
+        .bind(id.0)
+        .bind(daemon.0)
+        .execute(&self.pool)
+        .await;
+        match res {
+            Ok(_) => Ok(()),
+            Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23505") => {
+                Err(SpokeRepoError::Exists)
+            }
+            Err(e) => Err(other(e)),
+        }
+    }
+
+    async fn find_by_daemon(
+        &self,
+        tenant: &TenantId,
+        daemon: &NodeId,
+    ) -> Result<Option<Spoke>, SpokeRepoError> {
+        let row =
+            sqlx::query("SELECT * FROM edge_spokes WHERE tenant_id = $1 AND daemon_node_id = $2")
+                .bind(tenant.as_str())
+                .bind(daemon.0)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(other)?;
+        row.as_ref().map(row_to_spoke).transpose()
     }
 
     async fn delete(&self, tenant: &TenantId, id: &NodeId) -> Result<bool, SpokeRepoError> {
