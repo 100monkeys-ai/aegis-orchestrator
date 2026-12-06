@@ -197,7 +197,7 @@ impl ToolInvocationService {
                     ISSUE_ENROLLMENT_TOKEN_METHOD,
                 );
                 let issued = issuer
-                    .issue(tenant, &actor, EnrollmentCaller::Unauthenticated)
+                    .issue(tenant, &actor, EnrollmentCaller::Attested(&attestation))
                     .await
                     .map_err(|e| {
                         format!("no enrollment token could be issued for this call: {e}")
@@ -214,8 +214,16 @@ impl ToolInvocationService {
                     .bootstrap_spoke(tenant, &id, &release, &issued.token, ssh_hub, &principal)
                     .await
                     .map_err(|e| e.to_string())?;
-                let record = serde_json::to_value(host).map_err(|e| e.to_string())?;
-                let _ = &attestation;
+                let mut record = serde_json::to_value(host).map_err(|e| e.to_string())?;
+                // The run's record names the attestation the token was
+                // issued on; the token itself never appears.
+                record["enrollment_attestation"] = json!({
+                    "principal": attestation.principal,
+                    "via": attestation.via,
+                    "reference": attestation.reference,
+                    "tenant": attestation.tenant,
+                    "nonce": attestation.nonce,
+                });
                 Ok(record)
             }
             DAEMON_RELEASE_TOOL => {

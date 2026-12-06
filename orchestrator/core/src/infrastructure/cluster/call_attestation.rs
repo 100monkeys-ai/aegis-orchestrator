@@ -239,9 +239,59 @@ pub async fn admit(
     method: &str,
     issued_to: &str,
 ) -> Result<Admission, AttestationRefusal> {
-    // Red: not yet built; every request takes the IAM path.
-    let _ = (verifier, keys, metadata, method, issued_to);
-    Ok(Admission::Bearer)
+    let Some(raw) = metadata.get_bin(ATTESTATION_METADATA_KEY) else {
+        return if metadata.get("authorization").is_some() {
+            Ok(Admission::Bearer)
+        } else {
+            Err(AttestationRefusal::Unattested)
+        };
+    };
+    let bytes = raw.to_bytes().map_err(|_| AttestationRefusal::Malformed)?;
+    let envelope =
+        SealNodeEnvelope::decode(&bytes[..]).map_err(|_| AttestationRefusal::Malformed)?;
+    let token = verifier.open(&envelope, keys).await?;
+    if token.tenant_id.is_some() {
+        return Err(AttestationRefusal::NotTheOrchestrator);
+    }
+    let claims: CallAttestation =
+        serde_json::from_slice(&envelope.payload).map_err(|_| AttestationRefusal::Claims)?;
+    if hex::decode(&claims.nonce).ok().as_deref() != Some(&envelope.nonce[..]) {
+        return Err(AttestationRefusal::NonceMismatch);
+    }
+    if claims.method != method {
+        return Err(AttestationRefusal::WrongMethod {
+            attested: claims.method,
+            method: method.to_string(),
+        });
+    }
+    if Utc::now().timestamp_millis() >= claims.expires_at_ms {
+        return Err(AttestationRefusal::Expired);
+    }
+    if claims.expires_at_ms - envelope.issued_at_ms > MAX_LIFETIME.num_milliseconds() {
+        return Err(AttestationRefusal::TooLong);
+    }
+    let tenant = TenantId::from_string(&claims.tenant)
+        .map_err(|_| AttestationRefusal::BadTenant(claims.tenant.clone()))?;
+    if let Some(named) = metadata.get("x-aegis-tenant") {
+        let named = named.to_str().unwrap_or_default();
+        if named != tenant.as_str() {
+            return Err(AttestationRefusal::TenantMismatch {
+                attested: tenant.as_str().to_string(),
+                named: named.to_string(),
+            });
+        }
+    }
+    if claims.principal != issued_to {
+        return Err(AttestationRefusal::PrincipalMismatch {
+            principal: claims.principal,
+            issued_to: issued_to.to_string(),
+        });
+    }
+    Ok(Admission::Attested(VerifiedAttestation {
+        node_id: token.node_id,
+        tenant,
+        claims,
+    }))
 }
 
 #[cfg(test)]

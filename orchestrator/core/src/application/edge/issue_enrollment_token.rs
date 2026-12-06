@@ -288,9 +288,23 @@ impl RelayGrpcEnrollmentTokenIssuer {
                     .map_err(|e| anyhow::anyhow!("invalid bearer token for metadata: {e}"))?;
                 req.metadata_mut().insert("authorization", value);
             }
-            // Red: not yet built; the attestation is not sent.
-            EnrollmentCaller::Attested(_) => {
-                let _ = &self.attestor;
+            EnrollmentCaller::Attested(attestation) => {
+                if attestation.tenant != tenant_id.as_str()
+                    || attestation.principal != issued_to_sub
+                {
+                    anyhow::bail!(
+                        "the attestation is for {} in {}, not {issued_to_sub} in {}",
+                        attestation.principal,
+                        attestation.tenant,
+                        tenant_id.as_str()
+                    );
+                }
+                let attestor = self.attestor.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "this node cannot attest the call to the relay: it has no SEAL signing key (it has not joined the cluster)"
+                    )
+                })?;
+                attestor.attach(attestation, req.metadata_mut()).await?;
             }
             EnrollmentCaller::Unauthenticated => {}
         }
