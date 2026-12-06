@@ -218,8 +218,7 @@ impl HostStateService {
         if on_own_host {
             return Err(HostStateError::OwnHost(format!(
                 "{what} targets {own}, the host of the node running this step; a step that rolls \
-                 a host is never run from that host (ADR-157 D6, Placement): run it from another \
-                 member"
+                 a host is never run from that host: run it from another member"
             )));
         }
         Ok(())
@@ -1778,7 +1777,7 @@ mod tests {
         assert!(matches!(refused, HostStateError::OwnHost(_)), "{refused}");
         let sentence = refused.to_string();
         assert!(
-            sentence.contains(&own_id.to_string()) && sentence.contains("D6"),
+            sentence.contains(&own_id.to_string()) && sentence.contains("never run from that host"),
             "the reason names the host and the rule: {sentence}"
         );
 

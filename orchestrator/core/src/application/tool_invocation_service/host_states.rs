@@ -205,7 +205,10 @@ const HOST_ACTION_OUTCOME: &str = "host_action_outcome";
 const HOST_ACTION_GATE_TOOLS: [(&str, &str); 3] = [
     ("host_state_apply", "aegis.host_state.apply"),
     ("edge_fleet_invoke", "aegis.edge.fleet.invoke"),
-    ("edge_daemon_release", super::edge_spokes::DAEMON_RELEASE_TOOL),
+    (
+        "edge_daemon_release",
+        super::edge_spokes::DAEMON_RELEASE_TOOL,
+    ),
 ];
 
 fn host_action_gate_tool(action: &str) -> Option<&'static str> {

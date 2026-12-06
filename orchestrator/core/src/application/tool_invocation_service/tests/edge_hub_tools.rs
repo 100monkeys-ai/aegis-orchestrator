@@ -776,7 +776,7 @@ async fn a_workflow_step_on_this_nodes_own_host_is_refused_for_placement_before_
     assert!(!answer.ok);
     let sentence = answer.sentence.clone().unwrap_or_default();
     assert!(
-        sentence.contains(&own_id.to_string()) && sentence.contains("D6"),
+        sentence.contains(&own_id.to_string()) && sentence.contains("never run from that host"),
         "the reason names the host and the rule: {sentence}"
     );
     assert!(

@@ -2638,7 +2638,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 });
             Some(Arc::new(match own_host {
                 Some(edge) => {
-                    tracing::info!(host_edge = %edge, "Host actions on this node's own host are refused (ADR-157 D6)");
+                    tracing::info!(host_edge = %edge, "Host actions on this node's own host are refused");
                     service.with_own_host(edge)
                 }
                 None => service,
