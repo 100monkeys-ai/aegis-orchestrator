@@ -3683,10 +3683,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
             &binding.owner_user_id,
             &binding.tenant_id,
         );
-        let mut family = crate::domain::own_mcp::own_family(
-            &name,
-            &crate::domain::own_mcp::short_id(&owner),
-        );
+        let mut family =
+            crate::domain::own_mcp::own_family(&name, &crate::domain::own_mcp::short_id(&owner));
         if family != binding.provider.as_str() {
             prepare_own_mcp(
                 &name,
@@ -3744,8 +3742,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
             (prepared, binding.metadata.reach.clone())
         };
 
-        let renamed_from = (family != binding.provider.as_str())
-            .then(|| binding.provider.as_str().to_string());
+        let renamed_from =
+            (family != binding.provider.as_str()).then(|| binding.provider.as_str().to_string());
         binding.provider = CredentialProvider::new(family);
         binding.metadata.label = prepared.label;
         binding.metadata.service_url = Some(prepared.url);

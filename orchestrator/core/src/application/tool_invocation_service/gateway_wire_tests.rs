@@ -5158,12 +5158,21 @@ async fn store_acme(
         })
         .await
         .expect("the own server is stored");
+    kept_at_acme(vault, stored, owner).await
+}
+
+/// `stored`, the server named `acme` that `owner` stored, kept at the family
+/// `acme` (see [`store_acme`]), after checking the store gave it its scope's.
+async fn kept_at_acme(
+    vault: &Vault,
+    mut stored: UserCredentialBinding,
+    owner: &str,
+) -> UserCredentialBinding {
     assert_eq!(
         stored.provider.as_str(),
         crate::domain::own_mcp::own_family("acme", &crate::domain::own_mcp::short_id(owner)),
         "the store did not give the server its scope's family"
     );
-    let mut stored = stored;
     stored.provider = crate::domain::credential::CredentialProvider::new("acme");
     crate::domain::credential::CredentialBindingRepository::save(vault.bindings.as_ref(), &stored)
         .await
@@ -5232,7 +5241,7 @@ async fn a_templated_own_server_hands_headers_and_not_the_secret_json() {
     .unwrap();
     let mut secret = serde_json::Map::new();
     secret.insert("token".to_string(), json!("sekret-value"));
-    vault
+    let stored = vault
         .service
         .store_own_mcp_server(StoreOwnMcpServer {
             owner_user_id: USER.to_string(),
@@ -5247,6 +5256,7 @@ async fn a_templated_own_server_hands_headers_and_not_the_secret_json() {
         })
         .await
         .expect("stored");
+    kept_at_acme(&vault, stored, USER).await;
     let token = h
         .session_for(AgentId::new(), ExecutionId::new(), PLAN_PATTERNS)
         .await;
@@ -6104,6 +6114,7 @@ async fn an_admitted_own_server_is_listed_and_an_unadmitted_one_is_not() {
         })
         .await
         .expect("the owner's server is stored");
+    let owner = kept_at_acme(&vault, owner, USER).await;
     let mut other_secret = serde_json::Map::new();
     other_secret.insert("token".to_string(), json!("other-secret"));
     let other = vault
@@ -6121,6 +6132,7 @@ async fn an_admitted_own_server_is_listed_and_an_unadmitted_one_is_not() {
         })
         .await
         .expect("the other person's server is stored");
+    let other = kept_at_acme(&vault, other, "user-2").await;
     h.choose("acme", owner.id);
 
     let names = |tools: Vec<crate::infrastructure::tool_router::ToolMetadata>| {

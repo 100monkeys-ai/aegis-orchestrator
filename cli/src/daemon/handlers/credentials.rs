@@ -1186,9 +1186,9 @@ fn own_mcp_binding_body(
     // id), as the model calls them.
     body.insert(
         "name".to_string(),
-        serde_json::Value::String(
-            aegis_orchestrator_core::domain::own_mcp::binding_own_name(binding),
-        ),
+        serde_json::Value::String(aegis_orchestrator_core::domain::own_mcp::binding_own_name(
+            binding,
+        )),
     );
     body.insert(
         "family".to_string(),
