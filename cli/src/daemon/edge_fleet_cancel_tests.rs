@@ -18,7 +18,7 @@ use aegis_orchestrator_core::application::edge::fleet::{
     CancelFleetService, EdgeFleetResolver, FleetCommandHandle, FleetDispatcher, FleetRegistry,
 };
 use aegis_orchestrator_core::application::edge::issue_enrollment_token::{
-    EnrollmentTokenIssuer, IssuedEnrollmentToken,
+    EnrollmentCaller, EnrollmentTokenIssuer, IssuedEnrollmentToken,
 };
 use aegis_orchestrator_core::application::edge::manage_groups::ManageGroupsService;
 use aegis_orchestrator_core::application::edge::manage_tags::ManageTagsService;
@@ -121,7 +121,7 @@ impl EnrollmentTokenIssuer for NoTokens {
         &self,
         _tenant_id: &TenantId,
         _issued_to_sub: &str,
-        _bearer_token: Option<&str>,
+        _caller: EnrollmentCaller<'_>,
     ) -> anyhow::Result<IssuedEnrollmentToken> {
         anyhow::bail!("enrollment is not exercised by these tests")
     }
