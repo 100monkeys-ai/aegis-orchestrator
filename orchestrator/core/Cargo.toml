@@ -137,7 +137,7 @@ tower = { version = "0.4", features = ["util"] }
 # TLS tests (tool_invocation_service/gateway_wire_tests.rs).
 rcgen = "0.14"
 # Captures the log lines a test asserts a secret value never reaches.
-tracing-subscriber = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [build-dependencies]
 tonic-prost-build = "0.14"
