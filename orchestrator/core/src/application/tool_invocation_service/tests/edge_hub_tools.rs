@@ -205,6 +205,15 @@ struct World {
 }
 
 fn world() -> World {
+    world_with(None, None)
+}
+
+/// The world, on a node whose own host runs the edge daemon `own` (ADR-157
+/// D6), with the approval gate `approvals` when given (ADR-126).
+fn world_with(
+    own: Option<NodeId>,
+    approvals: Option<Arc<crate::application::tool_approval_service::ToolApprovalService>>,
+) -> World {
     let edges = Arc::new(Edges::default());
     let spokes = Arc::new(InMemorySpokeRepository::default());
     let registry = EdgeConnectionRegistry::new();
@@ -222,12 +231,11 @@ fn world() -> World {
             Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
         ),
     );
-    let host_states = Arc::new(HostStateService::new(
-        Arc::new(NoStates),
-        resolver,
-        dispatcher,
-        Some(secrets),
-    ));
+    let host_states = HostStateService::new(Arc::new(NoStates), resolver, dispatcher, Some(secrets));
+    let host_states = Arc::new(match own {
+        Some(node) => host_states.with_own_host(node),
+        None => host_states,
+    });
     let runs = Arc::new(InMemoryWorkflowExecutionRepository::new());
     let issuer = Arc::new(Issuer::default());
     let agent = test_agent_with_tools(&[]);
@@ -267,6 +275,10 @@ fn world() -> World {
     )))
     .with_enrollment_token_issuer(issuer.clone())
     .with_workflow_execution_repo(runs.clone());
+    let service = match approvals {
+        Some(approvals) => service.with_tool_approvals(approvals),
+        None => service,
+    };
     World {
         service,
         host_states,
@@ -721,4 +733,140 @@ async fn the_tools_are_listed_and_release_and_bootstrap_wait_for_approval() {
             "{tool}: the schema and the argument check agree"
         );
     }
+}
+
+fn approvals() -> Arc<crate::application::tool_approval_service::ToolApprovalService> {
+    Arc::new(
+        crate::application::tool_approval_service::ToolApprovalService::new(
+            Arc::new(
+                crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository::new(),
+            ),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+        ),
+    )
+}
+
+/// ADR-157 D6, Placement: a workflow's step that would act on the host of
+/// the node running it is refused before the gate, with the reason and a
+/// `placement_refused` answer the worker re-places the step on; nothing
+/// reaches the host and no person is asked.
+#[tokio::test]
+async fn a_workflow_step_on_this_nodes_own_host_is_refused_for_placement_before_the_gate() {
+    let a = tenant(ALICE);
+    let mut own = edge(&a, &[]);
+    let own_id = own.node_id;
+    own.display_name = "own-host".into();
+    let gate = approvals();
+    let w = world_with(Some(own_id), Some(gate.clone()));
+    w.edges.upsert(&own).await.unwrap();
+    let (guard, seen) = hub(&w, own_id, installed);
+    let run = run_of(&w, ALICE).await;
+    let args = json!({
+        "target": format!("{{\"Node\":\"{own_id}\"}}"),
+        "tool": "cmd.run",
+        "args": "{\"command\":\"systemctl restart aegis-core\"}",
+    })
+    .to_string();
+
+    let answer = w
+        .service
+        .run_host_action(&a, run, "edge_fleet_invoke", &args)
+        .await;
+    assert!(!answer.ok);
+    let sentence = answer.sentence.clone().unwrap_or_default();
+    assert!(
+        sentence.contains(&own_id.to_string()) && sentence.contains("D6"),
+        "the reason names the host and the rule: {sentence}"
+    );
+    assert!(
+        answer.result.get("placement_refused").is_some(),
+        "the worker reads a placement refusal: {}",
+        answer.result
+    );
+    assert!(
+        gate.list_all(None).await.unwrap().is_empty(),
+        "no person was asked"
+    );
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty(), "nothing reached the host");
+}
+
+/// The approval wait is the workflow's, not the call's (ADR-126 D2): a
+/// gated host action answers its pending approval at once; the run reads
+/// the outcome by `host_action_outcome`; once the person approves, the
+/// orchestrator runs the step as the run's own (its arguments, its
+/// placement), and the outcome is the step's result.
+#[tokio::test]
+async fn a_gated_host_action_answers_pending_at_once_and_runs_as_the_run_once_approved() {
+    let a = tenant(ALICE);
+    let gate = approvals();
+    let w = world_with(None, Some(gate.clone()));
+    let hub_a = edge(&a, &[SSH_HUB_CAPABILITY]);
+    let member = edge(&a, &[]);
+    w.edges.upsert(&hub_a).await.unwrap();
+    w.edges.upsert(&member).await.unwrap();
+    let mut entry = registration("member-1", hub_a.node_id);
+    entry["daemon"] = json!(member.node_id.to_string());
+    call(&w, ALICE, "aegis.edge.spoke.register", entry).await;
+    store_key(&w, ALICE, "member-1").await;
+    let (guard, seen) = hub(&w, hub_a.node_id, installed);
+    let run = run_of(&w, ALICE).await;
+    let args = json!({
+        "target": format!("{{\"Node\":\"{}\"}}", member.node_id),
+        "url": "https://releases.example/aegis-x86_64",
+        "sha256": SHA,
+    })
+    .to_string();
+
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        w.service
+            .run_host_action(&a, run, "edge_daemon_release", &args),
+    )
+    .await
+    .expect("a gated host action answers at once, not when its person answers");
+    assert!(!answer.ok);
+    let approval_id = answer.result["approval_pending"]["approval_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no pending approval in {}", answer.result))
+        .to_string();
+    let outcome_args = json!({ "approval_id": approval_id }).to_string();
+
+    let waiting = w
+        .service
+        .run_host_action(&a, run, "host_action_outcome", &outcome_args)
+        .await;
+    assert_eq!(
+        waiting.result["approval_pending"]["approval_id"], approval_id,
+        "still waiting: {}",
+        waiting.result
+    );
+    let foreign = w
+        .service
+        .run_host_action(&tenant(BOB), run, "host_action_outcome", &outcome_args)
+        .await;
+    assert!(!foreign.ok);
+    assert!(foreign.result.get("approval_pending").is_none());
+
+    gate.decide(
+        crate::domain::tool_approval::ToolApprovalId::from_string(&approval_id).unwrap(),
+        &a,
+        ALICE,
+        crate::domain::tool_approval::ToolApprovalDecision::Once,
+        &w.service,
+    )
+    .await
+    .unwrap();
+
+    let outcome = w
+        .service
+        .run_host_action(&a, run, "host_action_outcome", &outcome_args)
+        .await;
+    assert!(outcome.ok, "{:?} {}", outcome.sentence, outcome.result);
+    assert_eq!(outcome.result["failed_hosts"], 0, "{}", outcome.result);
+    drop(guard);
+    let sent = seen.await.unwrap();
+    assert_eq!(sent.len(), 1, "released once, on approval");
+    assert_eq!(sent[0].0, "ssh.edge.install");
+    assert_eq!(sent[0].2["spoke"]["daemon"], member.node_id.to_string());
 }
