@@ -536,12 +536,22 @@ async fn a_team_or_tenant_server_is_stored_only_by_an_owner_or_admin() {
         .expect("the tenant admin stores it");
     assert!(matches!(tenant_binding.scope, CredentialScope::Tenant));
     assert!(service
-        .own_mcp_handover(&outsider, "own-mcp-outsider", "tenant-notes", None)
+        .own_mcp_handover(
+            &outsider,
+            "own-mcp-outsider",
+            &family(alice_tenant.as_str(), "tenant-notes"),
+            None,
+        )
         .await
         .unwrap()
         .is_none());
     let bob_handover = service
-        .own_mcp_handover(&alice_tenant, BOB, "tenant-notes", None)
+        .own_mcp_handover(
+            &alice_tenant,
+            BOB,
+            &family(alice_tenant.as_str(), "tenant-notes"),
+            None,
+        )
         .await
         .unwrap();
     assert!(bob_handover.is_some(), "a member of the tenant may call it");
