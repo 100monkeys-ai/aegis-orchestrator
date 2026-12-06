@@ -155,6 +155,29 @@ This sets `spec.cluster.edge.capabilities.ssh_hub: true` in
 host is installed, released and bootstrapped through a hub, with no manual
 step.
 
+### Hub rings: hubs that heal their own ring
+
+A tenant may declare an ordered **hub ring** over its hubs
+(`POST /v1/edge/rings` with `name`, `members` in ring order, and optional
+`grace_seconds` and `hold_seconds`, default 120 and 600). Each member is
+reached by the member before it, the first by the last.
+
+- **Trust first.** A ring is declared only when every member is already a
+  spoke of every other member's hub: one spoke entry per (hub, member), each
+  with `daemon` set to the member, its pinned host key, and the hub's key path.
+  Authorize each hub's public key on every member with a `HostState`. Healing
+  only chooses among these entries; it never pins or adds a key.
+- **Healing.** A member whose hub has been down past the grace is reached by
+  its nearest live predecessor; when the declared hub has been back past the
+  hold, it reaches the member again. No member is ever its own hub.
+- **Evidence.** `GET /v1/edge/rings/{id}` shows each member's live state and
+  the hub that reaches it now; `GET /v1/edge/rings/{id}/moves` lists every
+  re-home and restore, each sealed in the ring's digest chain and written to
+  the audit log.
+- **Releases and bootstraps** of a ring member go through the hub that reaches
+  it now. A release over a target replaces live daemons and lists the others
+  as skipped; name a host alone to release it while its daemon is down.
+
 ## Documentation
 
 | Resource | Link |

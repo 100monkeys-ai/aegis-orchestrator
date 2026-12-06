@@ -5,7 +5,9 @@
 //! A spoke is registered only with a hub that is one of the tenant's own
 //! edges and whose configuration declares `ssh-hub`, and only with a pinned
 //! host key: a tenant's hubs reach only that tenant's spokes, and no spoke
-//! is ever reached on a host key it was not registered with.
+//! is ever reached on a host key it was not registered with. A daemon host
+//! may be a spoke of several hubs, once per hub and always with the same
+//! pinned host key (ADR-157 Update R2, migration 072).
 
 use std::sync::Arc;
 
@@ -88,9 +90,17 @@ impl ManageSpokesService {
                     "daemon {daemon} is not one of this tenant's edges"
                 )]));
             }
-            if let Some(other) = self.spokes.find_by_daemon(tenant, daemon).await? {
+            let entries = self.spokes.list_by_daemon(tenant, daemon).await?;
+            if let Some(other) = entries.iter().find(|s| s.hub == spoke.hub) {
                 return Err(SpokeError::Invalid(vec![format!(
-                    "daemon {daemon} already runs on spoke {}",
+                    "hub {} already reaches daemon {daemon} through spoke {}",
+                    spoke.hub, other.name
+                )]));
+            }
+            if let Some(other) = entries.iter().find(|s| s.host_key != spoke.host_key) {
+                return Err(SpokeError::Invalid(vec![format!(
+                    "daemon {daemon}'s host is pinned with another host key on spoke {}; a host \
+                     has one host key",
                     other.name
                 )]));
             }
