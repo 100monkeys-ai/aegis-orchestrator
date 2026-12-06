@@ -177,6 +177,58 @@ impl HostActionAnswer {
             sentence: Some(sentence.into()),
         }
     }
+
+    /// The answer as an approval request records its outcome.
+    fn to_value(&self) -> Value {
+        json!({ "result": self.result, "ok": self.ok, "sentence": self.sentence })
+    }
+
+    /// An answer read back from an approval request's recorded outcome.
+    fn from_value(v: &Value) -> Self {
+        Self {
+            ok: v.get("ok").and_then(Value::as_bool).unwrap_or(false),
+            sentence: v
+                .get("sentence")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            result: v.get("result").cloned().unwrap_or(Value::Null),
+        }
+    }
+}
+
+/// The internal action by which a run reads its gated host action's
+/// outcome (ADR-126 D4); a workflow never names it.
+const HOST_ACTION_OUTCOME: &str = "host_action_outcome";
+
+/// The changing host actions and the tool each waits at the approval gate
+/// as, so a person's "always allow" for that tool lets their deploys run.
+const HOST_ACTION_GATE_TOOLS: [(&str, &str); 3] = [
+    ("host_state_apply", "aegis.host_state.apply"),
+    ("edge_fleet_invoke", "aegis.edge.fleet.invoke"),
+    ("edge_daemon_release", super::edge_spokes::DAEMON_RELEASE_TOOL),
+];
+
+fn host_action_gate_tool(action: &str) -> Option<&'static str> {
+    HOST_ACTION_GATE_TOOLS
+        .iter()
+        .find(|(name, _)| *name == action)
+        .map(|(_, tool)| *tool)
+}
+
+/// A gated host action waiting for its person: the approval the run waits
+/// on, read again by [`HOST_ACTION_OUTCOME`].
+fn awaiting_approval(approval_id: &str, tool: &str) -> HostActionAnswer {
+    HostActionAnswer {
+        ok: false,
+        result: json!({ "approval_pending": { "approval_id": approval_id, "tool": tool } }),
+        sentence: Some(format!(
+            "{tool} waits for the run's person to answer approval {approval_id}"
+        )),
+    }
+}
+
+fn not_approved(status: crate::domain::tool_approval::ToolApprovalStatus) -> String {
+    format!("approval request {}; nothing was changed", status.as_str())
 }
 
 /// A rendered argument: a template renders to a string, so a JSON-shaped
@@ -270,48 +322,225 @@ impl ToolInvocationService {
             via: "workflow_run",
             reference: run.to_string(),
         };
+        // The run reads a gated step's outcome here while its person has
+        // not answered (ADR-126 D2: the call answers at once).
+        if action == HOST_ACTION_OUTCOME {
+            return self.host_action_outcome(tenant, run, &person, &args).await;
+        }
+        // ADR-157 D6, Placement: a step that would act on this node's own
+        // host is refused before any person is asked; the worker places it
+        // on another member.
+        if let Some(refused) = self.host_action_placement(tenant, action, &args).await {
+            return refused;
+        }
         // A changing action waits at the approval gate as the tool it is,
         // so a person's "always allow" for it lets their deploys run alone.
-        let gate_tool: Option<&'static str> = match action {
-            "host_state_apply" => Some("aegis.host_state.apply"),
-            "edge_fleet_invoke" => Some("aegis.edge.fleet.invoke"),
-            "edge_daemon_release" => Some(super::edge_spokes::DAEMON_RELEASE_TOOL),
-            _ => None,
-        };
-        let Some(tool) = gate_tool else {
+        let Some(tool) = host_action_gate_tool(action) else {
             return self
                 .host_action_now(tenant, action, &args, &principal)
                 .await;
         };
-        let gated = self
-            .land_at_gate(
-                tenant,
-                crate::domain::execution::ExecutionId(run),
-                &person,
-                tool,
-                Value::Object(args.clone()),
-                || async {
-                    let a = self
-                        .host_action_now(tenant, action, &args, &principal)
-                        .await;
-                    Ok(json!({ "result": a.result, "ok": a.ok, "sentence": a.sentence }))
-                },
-            )
-            .await;
-        match gated {
-            Ok(super::storage::GatedLanding::Landed(v)) => HostActionAnswer {
-                ok: v.get("ok").and_then(Value::as_bool).unwrap_or(false),
-                sentence: v
-                    .get("sentence")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                result: v.get("result").cloned().unwrap_or(Value::Null),
-            },
-            Ok(super::storage::GatedLanding::NotApproved(sentence)) => HostActionAnswer::refused(
-                sentence.replace("nothing was landed", "nothing was changed"),
-            ),
-            Err(e) => HostActionAnswer::refused(e.to_string()),
+        self.host_action_at_gate(
+            tenant,
+            crate::domain::execution::ExecutionId(run),
+            &person,
+            tool,
+            action,
+            &args,
+            &principal,
+        )
+        .await
+    }
+
+    /// A changing host action at the approval gate (ADR-126 D2): run at once
+    /// when the node has no gate, the tool is not gated, or the person's
+    /// standing choice allows it; refused on their standing denial; else
+    /// stored as pending and answered at once with its approval id, which
+    /// the run waits on by [`HOST_ACTION_OUTCOME`]. The run's wait for its
+    /// person is the workflow's, never this call's.
+    #[allow(clippy::too_many_arguments)]
+    async fn host_action_at_gate(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        execution: crate::domain::execution::ExecutionId,
+        person: &str,
+        tool: &str,
+        action: &str,
+        args: &serde_json::Map<String, Value>,
+        principal: &HostStatePrincipal,
+    ) -> HostActionAnswer {
+        use crate::application::tool_approval_service::{GateOutcome, GatedCall};
+        use crate::domain::tool_approval::ToolApprovalStatus;
+
+        let outcome = match &self.tool_approval_service {
+            Some(approvals) if self.tool_router.requires_approval(tool) => {
+                let arguments = Value::Object(args.clone());
+                match approvals
+                    .gate(GatedCall {
+                        tenant_id: tenant,
+                        user_sub: Some(person).filter(|p| !p.is_empty()),
+                        execution_id: execution,
+                        agent_id: crate::domain::agent::AgentId(uuid::Uuid::nil()),
+                        tool_name: tool,
+                        arguments: &arguments,
+                        security_context_name: super::storage::LANDING_SECURITY_CONTEXT,
+                        conversation_id: None,
+                        profile_id: None,
+                        contexts: None,
+                        contract: self.tool_router.approval_contract(tool),
+                    })
+                    .await
+                {
+                    Ok(outcome) => Some(outcome),
+                    Err(e) => return HostActionAnswer::refused(e.to_string()),
+                }
+            }
+            _ => None,
+        };
+        match outcome {
+            None => self.host_action_now(tenant, action, args, principal).await,
+            Some(GateOutcome::Proceed { approval_id }) => {
+                let answer = self.host_action_now(tenant, action, args, principal).await;
+                if let Some(approvals) = &self.tool_approval_service {
+                    if let Err(e) = approvals
+                        .record_outcome(approval_id, &Ok(answer.to_value()))
+                        .await
+                    {
+                        tracing::warn!(approval_id = %approval_id, error = %e, "Failed to record the outcome of an auto-allowed host action");
+                    }
+                }
+                answer
+            }
+            Some(GateOutcome::Denied { .. }) => {
+                HostActionAnswer::refused(not_approved(ToolApprovalStatus::AutoDenied))
+            }
+            Some(GateOutcome::Pending { result }) => {
+                match result.get("approval_id").and_then(Value::as_str) {
+                    Some(approval_id) => awaiting_approval(approval_id, tool),
+                    None => HostActionAnswer::refused("the approval gate answered no approval id"),
+                }
+            }
         }
+    }
+
+    /// The outcome of the run's gated host action `approval_id` (ADR-126
+    /// D4): still pending, running on its approval, its result once run, or
+    /// the refusal of a denied or expired request. Only the run's own
+    /// request, read as its person, is answered.
+    async fn host_action_outcome(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        run: uuid::Uuid,
+        person: &str,
+        args: &serde_json::Map<String, Value>,
+    ) -> HostActionAnswer {
+        use crate::domain::tool_approval::{ToolApprovalId, ToolApprovalStatus};
+
+        let Some(approvals) = self.tool_approval_service.as_ref() else {
+            return HostActionAnswer::refused("the approval gate is not configured on this node");
+        };
+        let Some(approval_id) = args
+            .get("approval_id")
+            .and_then(Value::as_str)
+            .and_then(|id| ToolApprovalId::from_string(id).ok())
+        else {
+            return HostActionAnswer::refused("`approval_id` is required");
+        };
+        let request = match approvals.get_for_user(approval_id, tenant, person).await {
+            Ok(request) if request.execution_id.0 == run => request,
+            Ok(_) => {
+                return HostActionAnswer::refused(format!(
+                    "approval {approval_id} is not this run's"
+                ))
+            }
+            Err(e) => return HostActionAnswer::refused(e.to_string()),
+        };
+        match request.status {
+            ToolApprovalStatus::Pending => {
+                awaiting_approval(&approval_id.to_string(), &request.tool_name)
+            }
+            ToolApprovalStatus::ApprovedOnce
+            | ToolApprovalStatus::ApprovedAlways
+            | ToolApprovalStatus::AutoAllowed => match (request.result, request.error) {
+                (Some(result), _) => HostActionAnswer::from_value(&result),
+                (None, Some(error)) => HostActionAnswer::refused(error),
+                (None, None) => HostActionAnswer {
+                    ok: false,
+                    result: json!({ "approval_running": {
+                        "approval_id": approval_id.to_string(),
+                        "tool": request.tool_name,
+                    } }),
+                    sentence: Some(format!(
+                        "approval {approval_id} was answered; its call is running"
+                    )),
+                },
+            },
+            status => HostActionAnswer::refused(not_approved(status)),
+        }
+    }
+
+    /// ADR-157 D6, Placement: the refusal of a host-state apply or a fleet
+    /// invoke that would act on this node's own host, as the worker reads
+    /// it to place the step on another member; none for any other step.
+    async fn host_action_placement(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        action: &str,
+        args: &serde_json::Map<String, Value>,
+    ) -> Option<HostActionAnswer> {
+        let service = self.host_state_service.as_ref()?;
+        let checked = match action {
+            "host_state_apply" => match args.get("name").and_then(Value::as_str) {
+                Some(name) => service.check_apply_placement(tenant, name).await,
+                None => Ok(()),
+            },
+            "edge_fleet_invoke" => match arg_json(args, "target")
+                .map(serde_json::from_value::<crate::domain::edge::EdgeTarget>)
+            {
+                Some(Ok(target)) => service.check_fleet_placement(tenant, &target).await,
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        };
+        let refusal = checked.err()?.to_string();
+        Some(HostActionAnswer {
+            ok: false,
+            result: json!({ "placement_refused": { "sentence": refusal } }),
+            sentence: Some(refusal),
+        })
+    }
+
+    /// A workflow's own gated host action, run on its person's approval
+    /// (ADR-126 D4) as that run's step: its arguments as the run gave them
+    /// (a deploy's `vars` included), attested as the run (ADR-157 D12), and
+    /// under its placement (D6). None for any other stored call.
+    pub(super) async fn workflow_host_action_on_approval(
+        &self,
+        request: &crate::domain::tool_approval::ToolApprovalRequest,
+    ) -> Option<Result<Value, String>> {
+        let action = HOST_ACTION_GATE_TOOLS
+            .iter()
+            .find(|(_, tool)| *tool == request.tool_name)
+            .map(|(action, _)| *action)?;
+        let execution = self
+            .workflow_execution_repo
+            .as_ref()?
+            .find_by_id_for_tenant(&request.tenant_id, request.execution_id)
+            .await
+            .ok()??;
+        if execution.initiating_user_sub.as_deref() != Some(request.user_sub.as_str()) {
+            return None;
+        }
+        let args = request.arguments.as_object()?.clone();
+        let principal = HostStatePrincipal::Attested {
+            principal: request.user_sub.clone(),
+            via: "workflow_run",
+            reference: request.execution_id.0.to_string(),
+        };
+        let answer = self
+            .host_action_now(&request.tenant_id, action, &args, &principal)
+            .await;
+        Some(Ok(answer.to_value()))
     }
 
     /// Run a host action at once: the gate, when it applies, has passed.
@@ -325,6 +554,11 @@ impl ToolInvocationService {
         let Some(service) = self.host_state_service.as_ref() else {
             return HostActionAnswer::refused(NO_HOST_STATES);
         };
+        // ADR-157 D6: checked again here, for a step run on its approval on
+        // whichever node took the answer, and before `vars` set a version.
+        if let Some(refused) = self.host_action_placement(tenant, action, args).await {
+            return refused;
+        }
         match action {
             "host_state_plan" | "host_state_apply" => {
                 let Some(name) = args.get("name").and_then(Value::as_str) else {

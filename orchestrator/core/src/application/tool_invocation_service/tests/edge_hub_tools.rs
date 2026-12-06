@@ -231,7 +231,8 @@ fn world_with(
             Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
         ),
     );
-    let host_states = HostStateService::new(Arc::new(NoStates), resolver, dispatcher, Some(secrets));
+    let host_states =
+        HostStateService::new(Arc::new(NoStates), resolver, dispatcher, Some(secrets));
     let host_states = Arc::new(match own {
         Some(node) => host_states.with_own_host(node),
         None => host_states,

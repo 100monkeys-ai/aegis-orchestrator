@@ -166,12 +166,62 @@ impl HostStateService {
     }
 
     /// ADR-157 D6, Placement: refuses, with the reason, when applying `name`
-    /// would act on this node's own host. Changes nothing.
+    /// would act on this node's own host. Changes nothing. A state that
+    /// cannot be read or resolved is not refused here: its run reports that.
     pub async fn check_apply_placement(
         &self,
-        _tenant: &TenantId,
-        _name: &str,
+        tenant: &TenantId,
+        name: &str,
     ) -> Result<(), HostStateError> {
+        if self.own_host.is_none() {
+            return Ok(());
+        }
+        let Ok(state) = self.get(tenant, name).await else {
+            return Ok(());
+        };
+        let Ok(targets) = self
+            .resolver
+            .resolve_hosts(tenant, &state.manifest.spec.target)
+            .await
+        else {
+            return Ok(());
+        };
+        self.refuse_own_host(&format!("host state {name}"), &targets)
+    }
+
+    /// ADR-157 D6, Placement: refuses, with the reason, when a fleet invoke
+    /// over `target` would act on this node's own host. Changes nothing.
+    pub async fn check_fleet_placement(
+        &self,
+        tenant: &TenantId,
+        target: &EdgeTarget,
+    ) -> Result<(), HostStateError> {
+        if self.own_host.is_none() {
+            return Ok(());
+        }
+        let Ok(targets) = self.resolver.resolve_hosts(tenant, target).await else {
+            return Ok(());
+        };
+        self.refuse_own_host("the fleet invoke", &targets)
+    }
+
+    /// The refusal of a step whose resolved `targets` include this node's
+    /// own host: a daemon host, or a spoke whose daemon it is.
+    fn refuse_own_host(&self, what: &str, targets: &[ResolvedHost]) -> Result<(), HostStateError> {
+        let Some(own) = self.own_host else {
+            return Ok(());
+        };
+        let on_own_host = targets.iter().any(|t| match t {
+            ResolvedHost::Daemon(id) => *id == own,
+            ResolvedHost::Spoke(spoke) => spoke.daemon == Some(own),
+        });
+        if on_own_host {
+            return Err(HostStateError::OwnHost(format!(
+                "{what} targets {own}, the host of the node running this step; a step that rolls \
+                 a host is never run from that host (ADR-157 D6, Placement): run it from another \
+                 member"
+            )));
+        }
         Ok(())
     }
 
@@ -258,6 +308,9 @@ impl HostStateService {
             .resolve_hosts(tenant, &spec.target)
             .await
             .map_err(|e| HostStateError::NoTargets(e.to_string()))?;
+        if !check {
+            self.refuse_own_host(&format!("host state {name}"), &targets)?;
+        }
         let state_arg = spec.apply_state(&secrets);
         let daemons: Vec<NodeId> = targets
             .iter()
@@ -1675,6 +1728,8 @@ mod tests {
                     "changed": 1, "failed": 0,
                     "resources": [{ "id": "motd", "status": "changed", "diff": "" }],
                 });
+                let structured_result =
+                    crate::application::edge::json_value_to_prost_struct(report).ok();
                 pending.complete(
                     &uuid::Uuid::parse_str(&inv.command_id).unwrap(),
                     EdgeResult {
@@ -1682,10 +1737,7 @@ mod tests {
                         exit_code: 0,
                         stdout: vec![],
                         stderr: vec![],
-                        structured_result: crate::application::edge::json_value_to_prost_struct(
-                            report,
-                        )
-                        .ok(),
+                        structured_result,
                         error_kind: String::new(),
                         error_message: String::new(),
                     },
@@ -1697,7 +1749,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_apply_targeting_this_nodes_own_host_is_refused_with_the_reason_and_nothing_is_sent() {
+    async fn an_apply_of_this_nodes_own_host_is_refused_and_nothing_is_sent() {
         let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
         let World {
             service,

@@ -2611,8 +2611,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     let host_state_service: Option<
         Arc<aegis_orchestrator_core::application::host_state_service::HostStateService>,
     > = match (db_pool.as_ref(), edge_components.as_ref()) {
-        (Some(pool), Some((_, _, _, _, resolver, fleet_dispatcher, _))) => Some(Arc::new(
-            aegis_orchestrator_core::application::host_state_service::HostStateService::new(
+        (Some(pool), Some((_, _, _, _, resolver, fleet_dispatcher, _))) => {
+            let service = aegis_orchestrator_core::application::host_state_service::HostStateService::new(
                 Arc::new(
                     aegis_orchestrator_core::infrastructure::repositories::postgres_host_state::PgHostStateRepository::new(
                         pool.clone(),
@@ -2621,8 +2621,29 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 resolver.clone(),
                 fleet_dispatcher.clone(),
                 Some(secrets_manager.clone()),
-            ),
-        )),
+            );
+            // ADR-157 D6, Placement: the edge daemon on this node's own host,
+            // whose applies this node refuses.
+            let own_host = config
+                .spec
+                .cluster
+                .as_ref()
+                .and_then(|c| {
+                    aegis_orchestrator_core::domain::node_config::resolve_env_value_optional(
+                        &c.membership.host_edge,
+                    )
+                })
+                .and_then(|id| {
+                    aegis_orchestrator_core::domain::shared_kernel::NodeId::from_string(&id).ok()
+                });
+            Some(Arc::new(match own_host {
+                Some(edge) => {
+                    tracing::info!(host_edge = %edge, "Host actions on this node's own host are refused (ADR-157 D6)");
+                    service.with_own_host(edge)
+                }
+                None => service,
+            }))
+        }
         _ => None,
     };
 
