@@ -14,8 +14,11 @@
 //! invisible to another, cannot be removed by it, and cannot be resolved
 //! through the other tenant's hub, while its own tenant's hub resolves it;
 //! a spoke's name is unique within its tenant only; and the daemon a spoke
-//! runs (migration 071) is recorded, looked up within its tenant alone, and
-//! named by one spoke at most.
+//! runs (migration 071) is recorded and looked up within its tenant alone;
+//! a daemon host is a spoke of several hubs, once per hub, and never of
+//! itself (migration 072); and a hub ring (ADR-157 Update R1 to R6) is
+//! declared only with trust provisioned ahead, heals past its grace,
+//! restores past its hold, and keeps each move sealed and audited.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,17 +26,22 @@ use std::sync::Arc;
 use aegis_orchestrator_core::application::edge::fleet::resolver::{
     EdgeFleetResolver, ResolvedHost,
 };
+use aegis_orchestrator_core::application::edge::manage_rings::{ManageRingsService, RingError};
 use aegis_orchestrator_core::application::edge::manage_spokes::{ManageSpokesService, SpokeError};
 use aegis_orchestrator_core::domain::cluster::NodePeerStatus;
 use aegis_orchestrator_core::domain::edge::{
     EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeTarget,
+};
+use aegis_orchestrator_core::domain::edge_ring::{
+    HubRingDeclaration, HubRingRepository, MoveReason, RingRepoError,
 };
 use aegis_orchestrator_core::domain::edge_spoke::{
     SpokeRegistration, SpokeRepoError, SpokeRepository, SSH_HUB_CAPABILITY,
 };
 use aegis_orchestrator_core::domain::shared_kernel::{NodeId, TenantId};
 use aegis_orchestrator_core::infrastructure::edge::{
-    EdgeConnectionRegistry, PgEdgeDaemonRepository, PgEdgeGroupRepository, PgSpokeRepository,
+    EdgeConnectionRegistry, PgEdgeDaemonRepository, PgEdgeGroupRepository, PgHubRingRepository,
+    PgSpokeRepository,
 };
 use chrono::Utc;
 use sqlx::migrate::Migrator;
@@ -180,12 +188,12 @@ async fn the_spoke_migrations_are_applied() {
         return;
     };
     let applied: Vec<i64> = sqlx::query_scalar(
-        "SELECT version FROM _sqlx_migrations WHERE version IN (70, 71) ORDER BY version",
+        "SELECT version FROM _sqlx_migrations WHERE version IN (70, 71, 72) ORDER BY version",
     )
     .fetch_all(&db.pool)
     .await
     .unwrap();
-    assert_eq!(applied, vec![70, 71]);
+    assert_eq!(applied, vec![70, 71, 72]);
     let columns: Vec<String> = sqlx::query(
         "SELECT column_name FROM information_schema.columns
          WHERE table_name = 'edge_spokes' ORDER BY column_name",
@@ -348,69 +356,219 @@ async fn a_spoke_name_is_unique_within_its_tenant_only() {
 }
 
 #[tokio::test]
-async fn the_daemon_a_spoke_runs_is_recorded_looked_up_in_its_tenant_and_named_once() {
+async fn a_daemon_host_is_a_spoke_of_several_hubs_once_per_hub_and_never_of_itself() {
     let Some(db) = TestDb::create().await else {
         return;
     };
     let (a, b) = (tenant("a"), tenant("b"));
-    let hub_a = edge(&db, &a, true).await;
+    let hub_1 = edge(&db, &a, true).await;
+    let hub_2 = edge(&db, &a, true).await;
     let member = edge(&db, &a, false).await;
     let spokes = service(&db);
-    let mut registration_1 = registration("member-1", hub_a);
-    registration_1.daemon = Some(member.to_string());
-    let first = spokes.register(&a, registration_1, "user-a").await.unwrap();
+    let via = |name: &str, hub: NodeId| {
+        let mut r = registration(name, hub);
+        r.daemon = Some(member.to_string());
+        r
+    };
+    let first = spokes.register(&a, via("member-via-1", hub_1), "user-a").await.unwrap();
+    // Migration 072: the same daemon through a second hub is a second route.
+    let second = spokes.register(&a, via("member-via-2", hub_2), "user-a").await.unwrap();
 
     let repo = PgSpokeRepository::new(db.pool.clone());
+    let routes = repo.list_by_daemon(&a, &member).await.unwrap();
     assert_eq!(
-        repo.get(&a, &first.id).await.unwrap().unwrap().daemon,
-        Some(member)
+        routes.iter().map(|s| s.id).collect::<Vec<_>>(),
+        vec![first.id, second.id],
+        "one entry per hub, by name"
     );
-    let found = repo.find_by_daemon(&a, &member).await.unwrap();
-    assert_eq!(found.map(|s| s.id), Some(first.id));
     assert!(
-        repo.find_by_daemon(&b, &member).await.unwrap().is_none(),
+        repo.list_by_daemon(&b, &member).await.unwrap().is_empty(),
         "another tenant finds no spoke by this tenant's daemon"
     );
 
-    // A second spoke naming the same daemon is refused, by the service and
-    // by the store beneath it.
-    let mut registration_2 = registration("member-2", hub_a);
-    registration_2.daemon = Some(member.to_string());
-    let again = spokes.register(&a, registration_2, "user-a").await;
+    // The same (hub, daemon) twice is refused, by the service and by the store.
+    let again = spokes.register(&a, via("member-via-1-again", hub_1), "user-a").await;
     assert!(matches!(again, Err(SpokeError::Invalid(_))), "{again:?}");
-    let second = spokes
-        .register(&a, registration("member-2", hub_a), "user-a")
-        .await
-        .unwrap();
-    let mut duplicate = second.clone();
+    let mut duplicate = first.clone();
     duplicate.id = NodeId::new();
-    duplicate.name = "member-3".into();
-    duplicate.daemon = Some(member);
+    duplicate.name = "member-via-1-copy".into();
     assert!(matches!(
         repo.create(&duplicate).await,
         Err(SpokeRepoError::Exists)
     ));
+
+    // A hub is never a spoke of itself, whatever writes the row.
+    let mut own = first.clone();
+    own.id = NodeId::new();
+    own.name = "hub-1-of-itself".into();
+    own.daemon = Some(hub_1);
+    assert!(repo.create(&own).await.is_err(), "the store refuses a hub as its own daemon");
+
+    // Bootstrap records the daemon it enrolled; a second entry of the same
+    // hub cannot name it.
+    let plain = spokes.register(&a, registration("new-host", hub_1), "user-a").await.unwrap();
+    let enrolled = NodeId::new();
+    repo.set_daemon(&a, &plain.id, &enrolled).await.unwrap();
+    assert_eq!(
+        repo.list_by_daemon(&a, &enrolled).await.unwrap().iter().map(|s| s.id).collect::<Vec<_>>(),
+        vec![plain.id]
+    );
+    let other = spokes.register(&a, registration("other-host", hub_1), "user-a").await.unwrap();
     assert!(matches!(
-        repo.set_daemon(&a, &second.id, &member).await,
+        repo.set_daemon(&a, &other.id, &enrolled).await,
         Err(SpokeRepoError::Exists)
     ));
-
-    // Bootstrap records the daemon it enrolled on the spoke it bootstrapped.
-    let enrolled = NodeId::new();
-    repo.set_daemon(&a, &second.id, &enrolled).await.unwrap();
-    assert_eq!(
-        repo.find_by_daemon(&a, &enrolled)
-            .await
-            .unwrap()
-            .map(|s| s.id),
-        Some(second.id)
-    );
     // Another tenant cannot set a daemon on this tenant's spoke.
-    let stray = NodeId::new();
-    repo.set_daemon(&b, &second.id, &stray).await.unwrap();
-    assert_eq!(
-        repo.get(&a, &second.id).await.unwrap().unwrap().daemon,
-        Some(enrolled)
+    repo.set_daemon(&b, &other.id, &NodeId::new()).await.unwrap();
+    assert_eq!(repo.get(&a, &other.id).await.unwrap().unwrap().daemon, None);
+    db.remove().await;
+}
+
+/// The platform's ring in miniature: four hubs of one tenant, each a spoke
+/// of every other (R2), declared in order.
+async fn ring_of_four(db: &TestDb, t: &TenantId) -> [NodeId; 4] {
+    let ids = [
+        edge(db, t, true).await,
+        edge(db, t, true).await,
+        edge(db, t, true).await,
+        edge(db, t, true).await,
+    ];
+    let spokes = service(db);
+    for m in &ids {
+        for h in ids.iter().filter(|h| *h != m) {
+            let mut r = registration(&format!("{m}-via-{h}"), *h);
+            r.daemon = Some(m.to_string());
+            r.ssh_key = "edge-hub/key#private_key".into();
+            spokes.register(t, r, "user-a").await.unwrap();
+        }
+    }
+    ids
+}
+
+fn rings(db: &TestDb, registry: &EdgeConnectionRegistry) -> ManageRingsService {
+    ManageRingsService::new(
+        Arc::new(PgEdgeDaemonRepository::new(db.pool.clone())),
+        Arc::new(PgSpokeRepository::new(db.pool.clone())),
+        Arc::new(PgHubRingRepository::new(db.pool.clone())),
+        registry.clone(),
+    )
+}
+
+fn declaration(ids: &[NodeId]) -> HubRingDeclaration {
+    HubRingDeclaration {
+        name: "platform".into(),
+        members: ids.iter().map(|m| m.to_string()).collect(),
+        grace_seconds: Some(60),
+        hold_seconds: Some(300),
+    }
+}
+
+#[tokio::test]
+async fn a_ring_is_declared_only_with_trust_provisioned_ahead_and_heals_with_sealed_audited_moves() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let (a, b) = (tenant("a"), tenant("b"));
+    let ids = ring_of_four(&db, &a).await;
+    let registry = EdgeConnectionRegistry::new();
+    let service = rings(&db, &registry);
+
+    // Missing trust is refused with its reason: a fifth hub nobody pins.
+    let stranger = edge(&db, &a, true).await;
+    let mut five = ids.to_vec();
+    five.push(stranger);
+    let refused = service.declare(&a, declaration(&five), "user-a").await;
+    assert!(
+        matches!(&refused, Err(RingError::Invalid(p)) if p.iter().any(|p| p.contains("is not a spoke of hub"))),
+        "{refused:?}"
     );
+    // Another tenant cannot declare a ring over these edges.
+    let foreign = service.declare(&b, declaration(&ids), "user-b").await;
+    assert!(matches!(foreign, Err(RingError::Invalid(_))), "{foreign:?}");
+
+    let declared = service.declare(&a, declaration(&ids), "user-a").await.unwrap();
+    let ring = declared.ring.id;
+    let spokes_before: i64 = sqlx::query_scalar("SELECT count(*) FROM edge_spokes")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+
+    // Every member but the first is connected; past the grace, the second
+    // member re-homes from the first to the last.
+    let mut guards = Vec::new();
+    for m in &ids[1..] {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        guards.push((registry.register(*m, tx), _rx));
+    }
+    let t0 = Utc::now();
+    assert!(service.heal_once(t0).await.unwrap().is_empty());
+    assert!(service
+        .heal_once(t0 + chrono::Duration::seconds(30))
+        .await
+        .unwrap()
+        .is_empty());
+    let moved = service
+        .heal_once(t0 + chrono::Duration::seconds(61))
+        .await
+        .unwrap();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!((moved[0].member, moved[0].from, moved[0].to), (ids[1], Some(ids[0]), Some(ids[3])));
+    assert_eq!(moved[0].reason, MoveReason::Rehome);
+
+    // The route to the re-homed member is the effective hub's entry.
+    let resolver = resolver(&db, &registry).with_rings(Arc::new(PgHubRingRepository::new(db.pool.clone())));
+    let route = resolver.route_for_daemon(&a, &ids[1]).await.unwrap().unwrap();
+    assert_eq!(route.hub, ids[3]);
+
+    // The first member returns; past the hold the declared ring is restored.
+    let (tx, _rx0) = tokio::sync::mpsc::channel(1);
+    let _back = registry.register(ids[0], tx);
+    assert!(service
+        .heal_once(t0 + chrono::Duration::seconds(100))
+        .await
+        .unwrap()
+        .is_empty());
+    let restored = service
+        .heal_once(t0 + chrono::Duration::seconds(401))
+        .await
+        .unwrap();
+    assert_eq!(restored.len(), 1, "{restored:?}");
+    assert_eq!(restored[0].reason, MoveReason::Restore);
+    assert_eq!(restored[0].to, Some(ids[0]));
+    let route = resolver.route_for_daemon(&a, &ids[1]).await.unwrap().unwrap();
+    assert_eq!(route.hub, ids[0]);
+
+    // Each move is kept in the ring's digest chain and in the audit log.
+    let moves = service.moves(&a, &ring).await.unwrap();
+    assert_eq!(moves.len(), 2);
+    assert!(moves.iter().all(|m| m.verifies()), "{moves:?}");
+    assert_eq!(moves[0].prev_digest, "");
+    assert_eq!(moves[1].prev_digest, moves[0].digest);
+    assert!(moves.iter().all(|m| m.spoke_id.is_some()), "each names the entry used");
+    let audited: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM admin_audit_log WHERE target_resource LIKE 'edge-ring:%' ORDER BY created_at",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, vec!["edge.ring.rehome", "edge.ring.restore"]);
+    assert!(service.moves(&b, &ring).await.is_err(), "another tenant reads no moves");
+
+    // Healing added no spoke, no pin and no key.
+    let spokes_after: i64 = sqlx::query_scalar("SELECT count(*) FROM edge_spokes")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(spokes_before, spokes_after);
+
+    // A step over a stale revision is dropped: a second process's step.
+    let state = PgHubRingRepository::new(db.pool.clone()).get(&a, &ring).await.unwrap().unwrap();
+    let repo = PgHubRingRepository::new(db.pool.clone());
+    repo.record_step(&state.ring, state.revision, &state.health, &[]).await.unwrap();
+    assert!(matches!(
+        repo.record_step(&state.ring, state.revision, &state.health, &[]).await,
+        Err(RingRepoError::Stale)
+    ));
+    drop(guards);
     db.remove().await;
 }

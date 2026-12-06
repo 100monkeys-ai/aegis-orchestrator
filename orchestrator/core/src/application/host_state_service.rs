@@ -93,6 +93,9 @@ pub struct HostRun {
 pub struct HubRun {
     pub hosts: Vec<HostRun>,
     pub failed_hosts: usize,
+    /// Hosts the target named that were not run, each with its reason.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -345,10 +348,12 @@ impl HostStateService {
 
     /// Install `release` as the edge daemon of every host `target` names,
     /// one at a time, stopping at the first failure (ADR-157 D10). Each host
-    /// is reached as a spoke of a hub that is not itself: a daemon host is
-    /// named by the spoke entry whose `daemon` it is, and a daemon is never
-    /// the executor of its own replacement. The run record names each
-    /// host's executor in its `ssh_session`.
+    /// is reached as a spoke of a hub that is not itself: a daemon host
+    /// through the spoke entry of the hub that reaches it now (for a hub
+    /// ring member, the ring's effective hub, Update R3), and a daemon is
+    /// never the executor of its own replacement. Over a target, only live
+    /// daemons are replaced; a named host is released even while down. The
+    /// run record names each host's executor in its `ssh_session`.
     pub async fn release_daemons(
         &self,
         tenant: &TenantId,
@@ -369,16 +374,17 @@ impl HostStateService {
             )
         };
         let mut hosts: Vec<Result<Spoke, String>> = Vec::new();
+        let mut skipped: Vec<(String, String)> = Vec::new();
         match target {
             // A named host is released even while its daemon is down: that
             // is when a release is most needed.
             EdgeTarget::Node(id) => {
                 let named = match spokes.get(tenant, id).await.map_err(unavailable)? {
-                    Some(s) => Some(s),
-                    None => spokes
-                        .find_by_daemon(tenant, id)
-                        .await
-                        .map_err(unavailable)?,
+                    Some(s) => match s.daemon {
+                        Some(d) => self.route(tenant, &d).await?.or(Some(s)),
+                        None => Some(s),
+                    },
+                    None => self.route(tenant, id).await?,
                 };
                 hosts.push(named.ok_or_else(|| no_entry(id)));
             }
@@ -390,20 +396,35 @@ impl HostStateService {
                     .map_err(|e| HostStateError::NoTargets(e.to_string()))?
                 {
                     match host {
+                        // A release over a target replaces live daemons: a
+                        // host whose daemon is down is released by naming
+                        // it alone.
+                        ResolvedHost::Spoke(s)
+                            if s.daemon.is_some_and(|d| !self.resolver.registry().is_connected(&d)) =>
+                        {
+                            let d = s.daemon.unwrap_or(s.id);
+                            skipped.push((
+                                d.to_string(),
+                                format!(
+                                    "daemon {d} is not connected: a release over a target replaces \
+                                     live daemons; name it alone to release it while it is down"
+                                ),
+                            ));
+                        }
                         ResolvedHost::Spoke(s) => hosts.push(Ok(*s)),
-                        ResolvedHost::Daemon(id) => hosts.push(
-                            spokes
-                                .find_by_daemon(tenant, &id)
-                                .await
-                                .map_err(unavailable)?
-                                .ok_or_else(|| no_entry(&id)),
-                        ),
+                        ResolvedHost::Daemon(id) => {
+                            hosts.push(self.route(tenant, &id).await?.ok_or_else(|| no_entry(&id)))
+                        }
                     }
                 }
             }
         }
-        let mut run = HubRun::default();
+        let mut run = HubRun {
+            skipped,
+            ..HubRun::default()
+        };
         let mut seen = std::collections::HashSet::new();
+        let mut released = std::collections::HashSet::new();
         for host in hosts {
             if run.hosts.iter().any(|h| !h.ok) {
                 break;
@@ -420,7 +441,7 @@ impl HostStateService {
                     continue;
                 }
             };
-            if !seen.insert(spoke.id) {
+            if !seen.insert(spoke.id) || spoke.daemon.is_some_and(|d| !released.insert(d)) {
                 continue;
             }
             let host = self
@@ -464,6 +485,12 @@ impl HostStateService {
             .await
             .map_err(|e| HostStateError::Unavailable(e.to_string()))?
             .ok_or_else(|| HostStateError::NotFound(format!("spoke {spoke_id}")))?;
+        // A host that already runs a daemon is reached through the hub that
+        // reaches it now (a ring's effective hub), not only the entry named.
+        let spoke = match spoke.daemon {
+            Some(d) => self.route(tenant, &d).await?.unwrap_or(spoke),
+            None => spoke,
+        };
         let mut host = self
             .on_hub(
                 tenant,
@@ -501,6 +528,15 @@ impl HostStateService {
                 .map_err(|e| HostStateError::Unavailable(e.to_string()))?;
         }
         Ok(host)
+    }
+
+    /// The spoke entry through which `daemon`'s host is reached now
+    /// (ADR-157 Update R3): the ring's effective hub for a ring member.
+    async fn route(&self, tenant: &TenantId, daemon: &NodeId) -> Result<Option<Spoke>, HostStateError> {
+        self.resolver
+            .route_for_daemon(tenant, daemon)
+            .await
+            .map_err(|e| HostStateError::Unavailable(e.to_string()))
     }
 
     /// Run a hub tool for `spoke` on its hub: `extra` and the spoke's access
@@ -1091,18 +1127,23 @@ mod tests {
         registry: EdgeConnectionRegistry,
         spokes: Arc<InMemorySpokeRepository>,
         edges: Arc<Edges>,
+        rings: Arc<crate::domain::edge_ring::InMemoryHubRingRepository>,
     }
 
     fn world() -> World {
         let edges = Arc::new(Edges::default());
         let spokes = Arc::new(InMemorySpokeRepository::default());
         let registry = EdgeConnectionRegistry::new();
-        let resolver = Arc::new(EdgeFleetResolver::new(
-            edges.clone(),
-            Arc::new(NoGroups),
-            registry.clone(),
-            spokes.clone(),
-        ));
+        let rings = Arc::new(crate::domain::edge_ring::InMemoryHubRingRepository::default());
+        let resolver = Arc::new(
+            EdgeFleetResolver::new(
+                edges.clone(),
+                Arc::new(NoGroups),
+                registry.clone(),
+                spokes.clone(),
+            )
+            .with_rings(rings.clone()),
+        );
         let dispatch = Arc::new(DispatchToEdgeService::new(edges.clone(), registry.clone()));
         let dispatcher = Arc::new(FleetDispatcher::new(dispatch, FleetRegistry::new()));
         let secrets = Arc::new(SecretsManager::from_store(
@@ -1119,6 +1160,7 @@ mod tests {
             registry,
             spokes,
             edges,
+            rings,
         }
     }
 
@@ -1453,6 +1495,79 @@ mod tests {
         assert_eq!(sent[0].0, "ssh.edge.install");
         assert_eq!(sent[0].1["release"]["sha256"], SHA);
         assert_eq!(sent[0].1["spoke"]["daemon"], member.node_id.to_string());
+    }
+
+    #[tokio::test]
+    async fn with_one_ring_hub_stopped_a_release_replaces_every_live_daemon_through_another_hub() {
+        use crate::domain::edge_ring::{HubRingDeclaration, HubRingRepository};
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let e = hub_edge(&tenant, &[crate::domain::edge_spoke::SSH_HUB_CAPABILITY]);
+            ids.push(e.node_id);
+            w.edges.upsert(&e).await.unwrap();
+        }
+        let (a, b, c) = (ids[0], ids[1], ids[2]);
+        // R2: every member is a spoke of every other member's hub.
+        for m in [a, b, c] {
+            for h in [a, b, c].into_iter().filter(|h| *h != m) {
+                let s = register_spoke_named(&w, &tenant, h, &format!("{m}-via-{h}")).await;
+                w.spokes.set_daemon(&tenant, &s.id, &m).await.unwrap();
+            }
+        }
+        w.service
+            .put_secret(
+                &tenant,
+                "ssh/appliance-1",
+                [("private_key".to_string(), KEY_MARKER.to_string())].into(),
+            )
+            .await
+            .unwrap();
+        let ring = HubRingDeclaration {
+            name: "platform".into(),
+            members: vec![a.to_string(), b.to_string(), c.to_string()],
+            ..Default::default()
+        }
+        .validate(&tenant, "user-1")
+        .unwrap();
+        w.rings
+            .create(&ring, &ring.initial_health(chrono::Utc::now()))
+            .await
+            .unwrap();
+
+        // Hub a is stopped, still within the ring's grace: b, whose declared
+        // hub is a, is reached through its nearest live predecessor, c.
+        let reply = |_: &str, args: &Value| {
+            serde_json::json!({
+                "changed": 1, "failed": 0, "resources": [],
+                "ssh_session": { "spoke": args["spoke"]["name"] },
+            })
+        };
+        let (gb, seen_b) = fake_hub(&w, b, reply);
+        let (gc, seen_c) = fake_hub(&w, c, reply);
+        let run = w
+            .service
+            .release_daemons(&tenant, &EdgeTarget::All, &release(), &principal())
+            .await
+            .unwrap();
+        assert_eq!(run.failed_hosts, 0, "{run:?}");
+        assert_eq!(run.hosts.len(), 2, "{run:?}");
+        assert_eq!(run.skipped.len(), 1, "{run:?}");
+        assert_eq!(run.skipped[0].0, a.to_string(), "the stopped hub's daemon is not live");
+        drop((gb, gc));
+        let by_b = seen_b.await.unwrap();
+        let by_c = seen_c.await.unwrap();
+        assert_eq!(by_c.len(), 1, "{by_c:?}");
+        assert_eq!(by_c[0].1["spoke"]["daemon"], b.to_string(), "c replaces b");
+        assert_eq!(by_b.len(), 1, "{by_b:?}");
+        assert_eq!(by_b[0].1["spoke"]["daemon"], c.to_string(), "b replaces c");
+        for (hub, sent) in [(b, &by_b), (c, &by_c)] {
+            assert!(
+                sent.iter().all(|(_, args)| args["spoke"]["daemon"] != hub.to_string()),
+                "no daemon replaces itself"
+            );
+        }
     }
 
     #[tokio::test]

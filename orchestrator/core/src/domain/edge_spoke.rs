@@ -61,7 +61,10 @@ pub struct Spoke {
     pub labels: HashMap<String, String>,
     /// The enrolled edge daemon this host runs, when it runs one: set when
     /// its hub bootstraps it, or at registration for a daemon host whose
-    /// daemon a different hub replaces. Never its hub (ADR-157 D10, D6).
+    /// daemon a different hub replaces. Never its hub (ADR-157 D10, D6). A
+    /// daemon host may be a spoke of several hubs, one entry per (hub,
+    /// daemon), so a hub ring can heal through them (Update R2, migration
+    /// 072).
     #[serde(default)]
     pub daemon: Option<NodeId>,
     pub created_by: String,
@@ -262,21 +265,21 @@ pub trait SpokeRepository: Send + Sync {
     async fn list_by_tenant(&self, tenant: &TenantId) -> Result<Vec<Spoke>, SpokeRepoError>;
     /// True when a spoke was removed.
     async fn delete(&self, tenant: &TenantId, id: &NodeId) -> Result<bool, SpokeRepoError>;
-    /// Record the daemon a spoke runs, once its hub has enrolled it. A
-    /// daemon is run by one spoke: naming it on a second is
-    /// [`SpokeRepoError::Exists`].
+    /// Record the daemon a spoke runs, once its hub has enrolled it. A hub
+    /// reaches a daemon through one entry: naming it on a second entry of
+    /// the same hub is [`SpokeRepoError::Exists`].
     async fn set_daemon(
         &self,
         tenant: &TenantId,
         id: &NodeId,
         daemon: &NodeId,
     ) -> Result<(), SpokeRepoError>;
-    /// The tenant's spoke that runs `daemon`, if one does.
-    async fn find_by_daemon(
+    /// The tenant's spoke entries that reach `daemon`, one per hub, by name.
+    async fn list_by_daemon(
         &self,
         tenant: &TenantId,
         daemon: &NodeId,
-    ) -> Result<Option<Spoke>, SpokeRepoError>;
+    ) -> Result<Vec<Spoke>, SpokeRepoError>;
 }
 
 /// A tenant's spokes in memory, for tests.
@@ -291,7 +294,7 @@ impl SpokeRepository for InMemorySpokeRepository {
         let mut spokes = self.spokes.lock();
         if spokes.iter().any(|s| {
             (s.tenant_id == spoke.tenant_id && s.name == spoke.name)
-                || (spoke.daemon.is_some() && s.daemon == spoke.daemon)
+                || (spoke.daemon.is_some() && s.daemon == spoke.daemon && s.hub == spoke.hub)
         }) {
             return Err(SpokeRepoError::Exists);
         }
@@ -328,9 +331,10 @@ impl SpokeRepository for InMemorySpokeRepository {
         daemon: &NodeId,
     ) -> Result<(), SpokeRepoError> {
         let mut spokes = self.spokes.lock();
+        let hub = spokes.iter().find(|s| &s.id == id).map(|s| s.hub);
         if spokes
             .iter()
-            .any(|s| s.daemon.as_ref() == Some(daemon) && &s.id != id)
+            .any(|s| s.daemon.as_ref() == Some(daemon) && &s.id != id && Some(s.hub) == hub)
         {
             return Err(SpokeRepoError::Exists);
         }
@@ -341,17 +345,20 @@ impl SpokeRepository for InMemorySpokeRepository {
         }
         Ok(())
     }
-    async fn find_by_daemon(
+    async fn list_by_daemon(
         &self,
         tenant: &TenantId,
         daemon: &NodeId,
-    ) -> Result<Option<Spoke>, SpokeRepoError> {
-        Ok(self
+    ) -> Result<Vec<Spoke>, SpokeRepoError> {
+        let mut out: Vec<Spoke> = self
             .spokes
             .lock()
             .iter()
-            .find(|s| &s.tenant_id == tenant && s.daemon.as_ref() == Some(daemon))
-            .cloned())
+            .filter(|s| &s.tenant_id == tenant && s.daemon.as_ref() == Some(daemon))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
     }
 }
 

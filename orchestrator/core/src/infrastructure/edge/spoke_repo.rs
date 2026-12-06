@@ -1,6 +1,6 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! Postgres-backed [`SpokeRepository`] (ADR-157 D10, migration 070).
+//! Postgres-backed [`SpokeRepository`] (ADR-157 D10, migrations 070, 071 and 072).
 
 use async_trait::async_trait;
 use sqlx::postgres::PgPool;
@@ -83,6 +83,9 @@ impl SpokeRepository for PgSpokeRepository {
             Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23505") => {
                 Err(SpokeRepoError::Exists)
             }
+            Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23514") => Err(other(
+                anyhow::anyhow!("a spoke's daemon is never its own hub"),
+            )),
             Err(e) => Err(other(e)),
         }
     }
@@ -129,19 +132,20 @@ impl SpokeRepository for PgSpokeRepository {
         }
     }
 
-    async fn find_by_daemon(
+    async fn list_by_daemon(
         &self,
         tenant: &TenantId,
         daemon: &NodeId,
-    ) -> Result<Option<Spoke>, SpokeRepoError> {
-        let row =
-            sqlx::query("SELECT * FROM edge_spokes WHERE tenant_id = $1 AND daemon_node_id = $2")
-                .bind(tenant.as_str())
-                .bind(daemon.0)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(other)?;
-        row.as_ref().map(row_to_spoke).transpose()
+    ) -> Result<Vec<Spoke>, SpokeRepoError> {
+        let rows = sqlx::query(
+            "SELECT * FROM edge_spokes WHERE tenant_id = $1 AND daemon_node_id = $2 ORDER BY name",
+        )
+        .bind(tenant.as_str())
+        .bind(daemon.0)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(other)?;
+        rows.iter().map(row_to_spoke).collect()
     }
 
     async fn delete(&self, tenant: &TenantId, id: &NodeId) -> Result<bool, SpokeRepoError> {
