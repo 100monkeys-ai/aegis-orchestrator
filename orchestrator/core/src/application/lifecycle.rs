@@ -186,7 +186,15 @@ impl StandardAgentLifecycleService {
 /// [`TwoTriesRefusal`](crate::domain::supervisor::TwoTriesRefusal) as the
 /// error (AEGIS ADR-141, Update of 2026-10-21, clause 12). The built-ins are
 /// the system tenant's rows, where the exemption list holds.
+///
+/// Every agent that may retry, the built-ins included, is also refused when
+/// its bound cannot hold a later try at all, the later try's clock being
+/// derived from the bound (CORRECTION hub-and-spoke-3-C9,
+/// [`LaterTryRefusal`](crate::domain::supervisor::LaterTryRefusal)).
 fn refuse_a_bound_under_two_tries(tenant_id: &TenantId, manifest: &AgentManifest) -> Result<()> {
+    if let Some(refusal) = crate::domain::supervisor::later_try_refusal(manifest) {
+        return Err(refusal.into());
+    }
     match crate::domain::supervisor::two_tries_refusal(manifest, tenant_id.is_system()) {
         Some(refusal) => Err(refusal.into()),
         None => Ok(()),

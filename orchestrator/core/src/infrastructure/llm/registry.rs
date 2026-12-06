@@ -5,8 +5,9 @@
 //! `ProviderRegistry` resolves model aliases (e.g. `"default"`, `"fast"`,
 //! `"smart"`) to real `LLMProvider` adapters at runtime based on node config.
 //! Includes retry-with-exponential-backoff and one-level fallback: an alias's
-//! own `fallback_alias` after the provider's time limit, else the node-wide
-//! `fallback_provider`.
+//! own `fallback_alias` after the provider's time limit or an empty
+//! generation, else the node-wide `fallback_provider`. An empty generation
+//! is never sent to the same model again.
 
 use crate::domain::llm::{
     ChatMessage, ChatResponse, GenerationOptions, GenerationResponse, LLMError, LLMProvider,
@@ -224,6 +225,10 @@ pub enum PrimaryFailure {
     TimeLimit,
     /// Any other error, which never reaches the fallback alias (ADR-130 D2).
     Error,
+    /// Returned no text and no tool call: the alias fails over to its
+    /// fallback alias at once, never sending the request to the same model
+    /// again.
+    EmptyGeneration,
     /// The provider's rate limit or unavailability outlasted the call's
     /// retries and ended the try, which is not counted (AEGIS ADR-141,
     /// Update of 2026-10-15 `upstream-rate-limit-spends-no-try`, clause 2,
@@ -402,6 +407,7 @@ impl ModelCallFailure {
         let primary = match report.primary {
             PrimaryFailure::Silent { secs } => format!("gave no answer within {secs} s"),
             PrimaryFailure::TimeLimit => "was ended by the provider at its time limit".to_string(),
+            PrimaryFailure::EmptyGeneration => "returned no text and no tool call".to_string(),
             PrimaryFailure::Error | PrimaryFailure::EndedTheTryUpstream => "failed".to_string(),
         };
         let outcome = match &fallback.outcome {
@@ -469,6 +475,9 @@ enum PrimaryEnd {
     TimeLimit(LLMError, tokio::time::Instant),
     /// The last failed retry of another retryable error.
     Exhausted(LLMError),
+    /// The model returned no text and no tool call: the same request is not
+    /// sent to it again; the alias fails over to its next model.
+    Empty(LLMError),
     /// A bounded call's attempt window ran out with no answer, ended by
     /// the shortest of its bounds.
     Elapsed {
@@ -638,6 +647,18 @@ fn empty_generation_fault(
         )),
         _ => None,
     }
+}
+
+/// An empty generation on an alias with no other model to fail over to:
+/// the error says so, so the failure is not read as a retry budget spent.
+fn only_model_note(empty: LLMError, alias: &str, model: &str) -> LLMError {
+    with_fallback_note(
+        empty,
+        &format!(
+            "alias '{alias}' has only one model ('{model}') and names no fallback_alias, \
+             so there is no other model to fail over to"
+        ),
+    )
 }
 
 impl ProviderRegistry {
@@ -1170,19 +1191,27 @@ impl ProviderRegistry {
                     Err(_) => return PrimaryEnd::Elapsed { end: w.end },
                 },
                 None => attempt_call.await,
-            }
-            .and_then(|response| {
-                match empty_generation_fault(
-                    &response,
+            };
+            // An empty generation is the model's, not the moment's: the same
+            // request is not sent to the same model again; the alias fails
+            // over to its next model.
+            if let Ok(response) = &outcome {
+                if let Some(fault) = empty_generation_fault(
+                    response,
                     alias,
                     model_name,
                     attempt + 1,
                     self.max_retries,
                 ) {
-                    Some(fault) => Err(fault),
-                    None => Ok(response),
+                    warn!(
+                        "LLM empty generation; not sent again to this model: alias='{}', model='{}', attempt={}, reason='no text and no tool call'",
+                        alias,
+                        model_name,
+                        attempt + 1
+                    );
+                    return PrimaryEnd::Empty(fault);
                 }
-            });
+            }
             match outcome {
                 Ok(response) => {
                     info!(
@@ -1366,10 +1395,26 @@ impl ProviderRegistry {
             // different model, is tried as after the last retry. An alias
             // naming its own fallback alias goes there after the time limit
             // only, and never to the node-wide fallback.
+            let mut empty = false;
             let (time_limit, last_error) = match end {
                 PrimaryEnd::Answer(r) => return Ok(r),
                 PrimaryEnd::NonRetryable(e) => return Err(e),
                 PrimaryEnd::TimeLimit(t, _) => (Some(t), None),
+                // An empty generation fails over to the alias's own
+                // fallback alias, else to the node-wide fallback.
+                PrimaryEnd::Empty(e) => {
+                    if let Some(own) = self.alias_fallbacks.get(alias) {
+                        info!(
+                            "LLM empty generation; failing over: alias='{}', model='{}', fallback_alias='{}', fallback_model='{}'",
+                            alias, model_name, own.alias, own.model
+                        );
+                        return self
+                            .chat_on_fallback_alias(alias, own, e, messages, tools, options)
+                            .await;
+                    }
+                    empty = true;
+                    (None, Some(e))
+                }
                 PrimaryEnd::Exhausted(e) if sent.load(std::sync::atomic::Ordering::Relaxed) > 0 => {
                     (None, Some(e))
                 }
@@ -1393,7 +1438,15 @@ impl ProviderRegistry {
                 };
             }
             if let Some((fallback_model, fallback)) = &self.fallback_provider {
-                info!("Trying fallback provider (model='{}')", fallback_model);
+                let reason = if empty {
+                    "empty generation"
+                } else {
+                    "retries spent"
+                };
+                info!(
+                    "Trying fallback provider: alias='{}', model='{}', reason='{}'",
+                    alias, fallback_model, reason
+                );
                 let attempt_call = self.bounded_attempt(
                     alias,
                     fallback_model,
@@ -1425,9 +1478,14 @@ impl ProviderRegistry {
                     }),
                 };
             }
-            Err(time_limit
+            let error = time_limit
                 .or(last_error)
-                .unwrap_or_else(|| LLMError::Provider("Unknown error".into())))
+                .unwrap_or_else(|| LLMError::Provider("Unknown error".into()));
+            Err(if empty {
+                only_model_note(error, alias, model_name)
+            } else {
+                error
+            })
         };
 
         // A bounded call is ended by its attempt windows and its retries'
@@ -1563,8 +1621,17 @@ impl ProviderRegistry {
                 Some(bound),
             )
             .await;
-        let primary_error = match end {
+        let (primary_error, primary) = match end {
             PrimaryEnd::Answer(r) => return Ok(r),
+            // An empty generation goes to the fallback alias at once, as a
+            // silent primary does.
+            PrimaryEnd::Empty(e) => {
+                info!(
+                    "LLM empty generation; failing over: alias='{}', model='{}', fallback_alias='{}', fallback_model='{}'",
+                    alias, model_name, own.alias, own.model
+                );
+                (e, PrimaryFailure::EmptyGeneration)
+            }
             PrimaryEnd::NonRetryable(e) | PrimaryEnd::Exhausted(e) => {
                 return Err(ModelCallFailure {
                     error: e,
@@ -1607,17 +1674,21 @@ impl ProviderRegistry {
                     ),
                 });
             }
-            PrimaryEnd::Elapsed { .. } => llm_timeout_error(alias, llm_timeout),
+            PrimaryEnd::Elapsed { .. } => {
+                warn!(
+                    "LLM silent primary: alias='{}', model='{}', no answer within the agent's {}s",
+                    alias,
+                    model_name,
+                    llm_timeout.as_secs()
+                );
+                (
+                    llm_timeout_error(alias, llm_timeout),
+                    PrimaryFailure::Silent {
+                        secs: llm_timeout.as_secs(),
+                    },
+                )
+            }
         };
-        let primary = PrimaryFailure::Silent {
-            secs: llm_timeout.as_secs(),
-        };
-        warn!(
-            "LLM silent primary: alias='{}', model='{}', no answer within the agent's {}s",
-            alias,
-            model_name,
-            llm_timeout.as_secs()
-        );
 
         let bound = self
             .llm_attempt_timeout_secs
@@ -2451,8 +2522,11 @@ mod tests {
     //
     // A generation with no text and no tool call came back as a successful
     // final answer, and the empty string went to the judge as the iteration's
-    // output. It is a provider fault: retried inside `max_retries`, and an
-    // error that says so once the retries are spent.
+    // output. It is a provider fault. It is the model's, not the moment's:
+    // the same request is never sent to the same model again; the alias fails
+    // over to its next model, and an alias with no other model says so
+    // (CORRECTION hub-and-spoke-3-C9, execution a1571b52: `smart` sent its
+    // empty generation three times and the try ended).
 
     fn empty_response() -> ChatResponse {
         ChatResponse::FinalText(GenerationResponse {
@@ -2465,30 +2539,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_generation_is_retried() {
+    async fn empty_generation_is_not_sent_to_the_same_model_again() {
         let primary = MockProvider::with_responses(vec![Ok(empty_response()), Ok(ok_response())]);
-        let registry = make_registry(primary.clone() as Arc<dyn LLMProvider>, None, 30);
+        let fallback = MockProvider::with_responses(vec![Ok(ok_response())]);
+        let registry = make_registry(
+            primary.clone() as Arc<dyn LLMProvider>,
+            Some(fallback.clone() as Arc<dyn LLMProvider>),
+            30,
+        );
         let res = registry
             .generate_chat("default", &[], &[], &GenerationOptions::default())
             .await;
         assert_eq!(
             primary.call_count(),
-            2,
-            "an empty generation must be retried, not returned as the answer"
+            1,
+            "an empty generation must not be sent to the same model again"
         );
+        assert_eq!(fallback.call_count(), 1, "the next model answers");
         match res {
             Ok(ChatResponse::FinalText(r)) => assert_eq!(r.text, "ok"),
-            other => panic!("expected the retried answer, got {other:?}"),
+            other => panic!("expected the next model's answer, got {other:?}"),
         }
     }
 
     #[tokio::test]
-    async fn empty_generation_after_retries_is_an_error_that_says_so() {
-        let primary = MockProvider::with_responses(vec![
-            Ok(empty_response()),
-            Ok(empty_response()),
-            Ok(empty_response()),
-        ]);
+    async fn empty_generation_everywhere_is_an_error_that_says_so() {
+        let primary = MockProvider::with_responses(vec![Ok(empty_response())]);
         let fallback = MockProvider::with_responses(vec![Ok(empty_response())]);
         let registry = make_registry(
             primary.clone() as Arc<dyn LLMProvider>,
@@ -2498,7 +2574,7 @@ mod tests {
         let res = registry
             .generate_chat("default", &[], &[], &GenerationOptions::default())
             .await;
-        assert_eq!(primary.call_count(), 3, "every retry is spent");
+        assert_eq!(primary.call_count(), 1, "the empty model is asked once");
         assert_eq!(fallback.call_count(), 1, "the fallback is tried once");
         match res {
             Err(LLMError::Provider(msg)) => assert!(
@@ -2507,6 +2583,147 @@ mod tests {
             ),
             other => panic!("an empty generation must end as a provider error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn empty_generation_on_an_alias_with_one_model_says_so() {
+        let primary = MockProvider::with_responses(vec![Ok(empty_response()), Ok(ok_response())]);
+        let registry = make_registry(primary.clone() as Arc<dyn LLMProvider>, None, 30);
+        let res = registry
+            .generate_chat("default", &[], &[], &GenerationOptions::default())
+            .await;
+        assert_eq!(primary.call_count(), 1, "the empty model is asked once");
+        match res {
+            Err(LLMError::Provider(msg)) => {
+                assert!(msg.contains("empty generation"), "got: {msg}");
+                assert!(
+                    msg.contains("alias 'default' has only one model ('test-model')")
+                        && msg.contains("no other model to fail over to"),
+                    "the error must say the alias has no other model, got: {msg}"
+                );
+            }
+            other => panic!("expected a provider error, got {other:?}"),
+        }
+    }
+
+    const EMPTY_ANSWER_BODY: &str = r#"{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":0,"total_tokens":1}}"#;
+
+    /// The reproduction of execution a1571b52: `smart` returns an empty
+    /// generation; it is asked once, and its fallback alias `coder`, next in
+    /// the alias's configuration, answers inside the agent's try.
+    #[tokio::test]
+    async fn empty_generation_inside_a_try_fails_over_to_the_fallback_alias() {
+        let mut smart = mockito::Server::new_async().await;
+        let smart_mock = smart
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(EMPTY_ANSWER_BODY)
+            .expect(1)
+            .create_async()
+            .await;
+        let mut coder = mockito::Server::new_async().await;
+        let coder_mock = coder
+            .mock("POST", "/chat/completions")
+            .match_body(body_of("m-coder", 4321, 0.5))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(FALLBACK_ANSWER_BODY)
+            .expect(1)
+            .create_async()
+            .await;
+        let manifest = alias_fallback_manifest(
+            &alias_fallback_providers(
+                &smart.url(),
+                &coder.url(),
+                None,
+                r#"fallback_alias: "coder""#,
+            ),
+            ALIAS_FALLBACK_SELECTION,
+        );
+        let registry = alias_fallback_registry(&manifest);
+
+        let res = registry
+            .generate_chat_within(
+                "smart",
+                &[],
+                &[],
+                &GenerationOptions::default(),
+                std::time::Duration::from_secs(30),
+                Some(std::time::Duration::from_secs(300)),
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            )
+            .await;
+
+        smart_mock.assert_async().await;
+        coder_mock.assert_async().await;
+        match res {
+            Ok(ChatResponse::FinalText(r)) => assert_eq!(r.text, "fallback answer"),
+            other => panic!("the fallback alias's answer must be returned, got {other:?}"),
+        }
+    }
+
+    /// Both models empty: the failure names the primary's empty generation
+    /// and the fallback's, and reads as an empty generation to a person.
+    #[tokio::test]
+    async fn empty_generation_on_both_models_of_an_alias_is_reported_as_such() {
+        let mut smart = mockito::Server::new_async().await;
+        let smart_mock = smart
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(EMPTY_ANSWER_BODY)
+            .expect(1)
+            .create_async()
+            .await;
+        let mut coder = mockito::Server::new_async().await;
+        let coder_mock = coder
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(EMPTY_ANSWER_BODY)
+            .expect(1)
+            .create_async()
+            .await;
+        let manifest = alias_fallback_manifest(
+            &alias_fallback_providers(
+                &smart.url(),
+                &coder.url(),
+                None,
+                r#"fallback_alias: "coder""#,
+            ),
+            ALIAS_FALLBACK_SELECTION,
+        );
+        let registry = alias_fallback_registry(&manifest);
+
+        let res = registry
+            .generate_chat_within(
+                "smart",
+                &[],
+                &[],
+                &GenerationOptions::default(),
+                std::time::Duration::from_secs(30),
+                Some(std::time::Duration::from_secs(300)),
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            )
+            .await;
+
+        smart_mock.assert_async().await;
+        coder_mock.assert_async().await;
+        let failure = res.expect_err("both models were empty");
+        let message = failure.error.to_string();
+        assert!(
+            message.contains("model 'm-smart' on alias 'smart' returned no text")
+                && message.contains("the fallback model 'm-coder' was tried once and failed"),
+            "the error names both models, got: {message}"
+        );
+        assert_eq!(
+            failure.client_sentence(),
+            "The model on alias 'smart' (m-smart) returned no text and no tool call; \
+             its fallback 'coder' (m-coder) was tried and returned an error."
+        );
     }
 
     #[tokio::test]
