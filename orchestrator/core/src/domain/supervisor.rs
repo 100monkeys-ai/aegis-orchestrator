@@ -225,7 +225,10 @@ fn later_try_needs_of(iteration: Duration, judges: Duration) -> Duration {
     )
 }
 
-/// [`later_try_clock_of`] for an agent's execution strategy.
+/// The clock of a later try of an agent with this execution strategy,
+/// starting with `left` of the execution's bound: its `iteration_timeout`
+/// and its judges' time keep their configured proportion of `left`, never
+/// more than its `iteration_timeout`; `None` under [`LATER_TRY_FLOOR`].
 pub fn later_try_clock(
     execution: &crate::domain::agent::ExecutionStrategy,
     left: Duration,
@@ -237,7 +240,8 @@ pub fn later_try_clock(
     )
 }
 
-/// [`later_try_needs_of`] for an agent's execution strategy.
+/// The least time left under the bound in which a later try of an agent
+/// with this execution strategy runs ([`later_try_clock`]).
 pub fn later_try_needs(execution: &crate::domain::agent::ExecutionStrategy) -> Duration {
     later_try_needs_of(iteration_timeout(execution), judges_timeout(execution))
 }
