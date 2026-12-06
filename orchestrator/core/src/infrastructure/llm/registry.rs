@@ -2451,8 +2451,11 @@ mod tests {
     //
     // A generation with no text and no tool call came back as a successful
     // final answer, and the empty string went to the judge as the iteration's
-    // output. It is a provider fault: retried inside `max_retries`, and an
-    // error that says so once the retries are spent.
+    // output. It is a provider fault. It is the model's, not the moment's:
+    // the same request is never sent to the same model again; the alias fails
+    // over to its next model, and an alias with no other model says so
+    // (CORRECTION hub-and-spoke-3-C9, execution a1571b52: `smart` sent its
+    // empty generation three times and the try ended).
 
     fn empty_response() -> ChatResponse {
         ChatResponse::FinalText(GenerationResponse {
@@ -2465,30 +2468,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_generation_is_retried() {
+    async fn empty_generation_is_not_sent_to_the_same_model_again() {
         let primary = MockProvider::with_responses(vec![Ok(empty_response()), Ok(ok_response())]);
-        let registry = make_registry(primary.clone() as Arc<dyn LLMProvider>, None, 30);
+        let fallback = MockProvider::with_responses(vec![Ok(ok_response())]);
+        let registry = make_registry(
+            primary.clone() as Arc<dyn LLMProvider>,
+            Some(fallback.clone() as Arc<dyn LLMProvider>),
+            30,
+        );
         let res = registry
             .generate_chat("default", &[], &[], &GenerationOptions::default())
             .await;
         assert_eq!(
             primary.call_count(),
-            2,
-            "an empty generation must be retried, not returned as the answer"
+            1,
+            "an empty generation must not be sent to the same model again"
         );
+        assert_eq!(fallback.call_count(), 1, "the next model answers");
         match res {
             Ok(ChatResponse::FinalText(r)) => assert_eq!(r.text, "ok"),
-            other => panic!("expected the retried answer, got {other:?}"),
+            other => panic!("expected the next model's answer, got {other:?}"),
         }
     }
 
     #[tokio::test]
-    async fn empty_generation_after_retries_is_an_error_that_says_so() {
-        let primary = MockProvider::with_responses(vec![
-            Ok(empty_response()),
-            Ok(empty_response()),
-            Ok(empty_response()),
-        ]);
+    async fn empty_generation_everywhere_is_an_error_that_says_so() {
+        let primary = MockProvider::with_responses(vec![Ok(empty_response())]);
         let fallback = MockProvider::with_responses(vec![Ok(empty_response())]);
         let registry = make_registry(
             primary.clone() as Arc<dyn LLMProvider>,
@@ -2498,7 +2503,7 @@ mod tests {
         let res = registry
             .generate_chat("default", &[], &[], &GenerationOptions::default())
             .await;
-        assert_eq!(primary.call_count(), 3, "every retry is spent");
+        assert_eq!(primary.call_count(), 1, "the empty model is asked once");
         assert_eq!(fallback.call_count(), 1, "the fallback is tried once");
         match res {
             Err(LLMError::Provider(msg)) => assert!(
@@ -2507,6 +2512,137 @@ mod tests {
             ),
             other => panic!("an empty generation must end as a provider error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn empty_generation_on_an_alias_with_one_model_says_so() {
+        let primary = MockProvider::with_responses(vec![Ok(empty_response()), Ok(ok_response())]);
+        let registry = make_registry(primary.clone() as Arc<dyn LLMProvider>, None, 30);
+        let res = registry
+            .generate_chat("default", &[], &[], &GenerationOptions::default())
+            .await;
+        assert_eq!(primary.call_count(), 1, "the empty model is asked once");
+        match res {
+            Err(LLMError::Provider(msg)) => {
+                assert!(msg.contains("empty generation"), "got: {msg}");
+                assert!(
+                    msg.contains("alias 'default' has only one model ('test-model')")
+                        && msg.contains("no other model to fail over to"),
+                    "the error must say the alias has no other model, got: {msg}"
+                );
+            }
+            other => panic!("expected a provider error, got {other:?}"),
+        }
+    }
+
+    const EMPTY_ANSWER_BODY: &str = r#"{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":0,"total_tokens":1}}"#;
+
+    /// The reproduction of execution a1571b52: `smart` returns an empty
+    /// generation; it is asked once, and its fallback alias `coder`, next in
+    /// the alias's configuration, answers inside the agent's try.
+    #[tokio::test]
+    async fn empty_generation_inside_a_try_fails_over_to_the_fallback_alias() {
+        let mut smart = mockito::Server::new_async().await;
+        let smart_mock = smart
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(EMPTY_ANSWER_BODY)
+            .expect(1)
+            .create_async()
+            .await;
+        let mut coder = mockito::Server::new_async().await;
+        let coder_mock = coder
+            .mock("POST", "/chat/completions")
+            .match_body(body_of("m-coder", 4321, 0.5))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(FALLBACK_ANSWER_BODY)
+            .expect(1)
+            .create_async()
+            .await;
+        let manifest = alias_fallback_manifest(
+            &alias_fallback_providers(&smart.url(), &coder.url(), None, r#"fallback_alias: "coder""#),
+            ALIAS_FALLBACK_SELECTION,
+        );
+        let registry = alias_fallback_registry(&manifest);
+
+        let res = registry
+            .generate_chat_within(
+                "smart",
+                &[],
+                &[],
+                &GenerationOptions::default(),
+                std::time::Duration::from_secs(30),
+                Some(std::time::Duration::from_secs(300)),
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            )
+            .await;
+
+        smart_mock.assert_async().await;
+        coder_mock.assert_async().await;
+        match res {
+            Ok(ChatResponse::FinalText(r)) => assert_eq!(r.text, "fallback answer"),
+            other => panic!("the fallback alias's answer must be returned, got {other:?}"),
+        }
+    }
+
+    /// Both models empty: the failure names the primary's empty generation
+    /// and the fallback's, and reads as an empty generation to a person.
+    #[tokio::test]
+    async fn empty_generation_on_both_models_of_an_alias_is_reported_as_such() {
+        let mut smart = mockito::Server::new_async().await;
+        let smart_mock = smart
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(EMPTY_ANSWER_BODY)
+            .expect(1)
+            .create_async()
+            .await;
+        let mut coder = mockito::Server::new_async().await;
+        let coder_mock = coder
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(EMPTY_ANSWER_BODY)
+            .expect(1)
+            .create_async()
+            .await;
+        let manifest = alias_fallback_manifest(
+            &alias_fallback_providers(&smart.url(), &coder.url(), None, r#"fallback_alias: "coder""#),
+            ALIAS_FALLBACK_SELECTION,
+        );
+        let registry = alias_fallback_registry(&manifest);
+
+        let res = registry
+            .generate_chat_within(
+                "smart",
+                &[],
+                &[],
+                &GenerationOptions::default(),
+                std::time::Duration::from_secs(30),
+                Some(std::time::Duration::from_secs(300)),
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            )
+            .await;
+
+        smart_mock.assert_async().await;
+        coder_mock.assert_async().await;
+        let failure = res.expect_err("both models were empty");
+        let message = failure.error.to_string();
+        assert!(
+            message.contains("model 'm-smart' on alias 'smart' returned no text")
+                && message.contains("the fallback model 'm-coder' was tried once and failed"),
+            "the error names both models, got: {message}"
+        );
+        assert_eq!(
+            failure.client_sentence(),
+            "The model on alias 'smart' (m-smart) returned no text and no tool call; \
+             its fallback 'coder' (m-coder) was tried and returned an error."
+        );
     }
 
     #[tokio::test]

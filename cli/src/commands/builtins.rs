@@ -1129,6 +1129,29 @@ mod tests {
         );
     }
 
+    /// CORRECTION hub-and-spoke-3-C9: every built-in that may retry has a
+    /// bound that holds a later try, its clock derived from what is left;
+    /// none is exempt.
+    #[test]
+    fn every_builtin_agent_bound_holds_a_later_try() {
+        use aegis_orchestrator_core::domain::agent::AgentManifest;
+        use aegis_orchestrator_core::domain::supervisor::later_try_refusal;
+
+        let refused: Vec<String> = BUILTIN_AGENTS
+            .iter()
+            .filter_map(|(name, yaml)| {
+                let manifest: AgentManifest = serde_yaml::from_str(yaml)
+                    .unwrap_or_else(|e| panic!("builtin agent '{name}' does not parse: {e}"));
+                later_try_refusal(&manifest).map(|refusal| refusal.to_string())
+            })
+            .collect();
+        assert!(
+            refused.is_empty(),
+            "built-in agents whose bound holds no retry:\n{}",
+            refused.join("\n")
+        );
+    }
+
     /// The coder edits an existing file and never rewrites it: on run
     /// `6b8987b3` CODE rewrote the whole README with `fs.write`, turning
     /// every CRLF line into LF and joining its new sentence to the last line.

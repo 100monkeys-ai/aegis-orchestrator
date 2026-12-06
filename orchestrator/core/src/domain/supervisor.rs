@@ -182,6 +182,42 @@ pub fn whole_try(execution: &crate::domain::agent::ExecutionStrategy) -> Duratio
     iteration_timeout(execution) + judges_timeout(execution)
 }
 
+/// Stand-in until the derived clock lands (red first).
+pub const LATER_TRY_REFUSAL_CODE: &str = "execution-bound/later-try";
+
+/// Stand-in until the derived clock lands (red first).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaterTryRefusal {
+    pub name: String,
+    pub bound: u64,
+    pub need: u64,
+    pub later_try: u64,
+}
+
+impl std::fmt::Display for LaterTryRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.name)
+    }
+}
+
+/// Stand-in until the derived clock lands (red first).
+pub fn later_try_refusal(_manifest: &crate::domain::agent::AgentManifest) -> Option<LaterTryRefusal> {
+    None
+}
+
+/// Stand-in until the derived clock lands (red first).
+pub fn later_try_clock(
+    _execution: &crate::domain::agent::ExecutionStrategy,
+    _left: Duration,
+) -> Option<Duration> {
+    None
+}
+
+/// Stand-in until the derived clock lands (red first).
+pub fn later_try_needs(execution: &crate::domain::agent::ExecutionStrategy) -> Duration {
+    whole_try(execution)
+}
+
 /// The execution bound under which an agent fits two whole tries, the wait
 /// after a failed first try between them and [`TRY_START_ALLOWANCE`]:
 /// `2 x (iteration_timeout + its judges' timeout_seconds) +
@@ -3398,6 +3434,55 @@ spec:
         assert_eq!(
             two_tries_refusal(&manifest("iterative"), false).map(|refusal| refusal.need),
             Some(1245)
+        );
+    }
+    /// CORRECTION hub-and-spoke-3-C9: the bound and a later try's budget are
+    /// consistent at configuration time. An agent that may retry, built-in or
+    /// not, is refused when its bound cannot hold a later try even after a
+    /// first try that ended at once; the generator's 600 s bound holds one.
+    #[test]
+    fn a_bound_that_cannot_hold_a_later_try_is_refused_with_the_reason() {
+        let manifest = |mode: &str, timeout: &str| -> crate::domain::agent::AgentManifest {
+            serde_yaml::from_str(&format!(
+                r#"apiVersion: 100monkeys.ai/v1
+kind: Agent
+metadata:
+  name: creator
+  version: "1.0.0"
+spec:
+  runtime:
+    language: python
+    version: "3.11"
+  task:
+    instruction: Generate an agent.
+  execution:
+    mode: {mode}
+    max_retries: 4
+    validation:
+      - type: semantic
+        judge_agent: agent-generator-judge
+        criteria: The manifest is valid.
+        timeout_seconds: 600
+  security:
+    resources:
+      timeout: "{timeout}"
+"#
+            ))
+            .expect("the manifest parses")
+        };
+        assert_eq!(later_try_refusal(&manifest("iterative", "600s")), None);
+        assert_eq!(later_try_refusal(&manifest("one-shot", "100s")), None);
+        let refusal = later_try_refusal(&manifest("iterative", "100s")).expect("refused");
+        assert_eq!(
+            (refusal.bound, refusal.later_try, refusal.need),
+            (100, 160, 205)
+        );
+        assert_eq!(
+            refusal.to_string(),
+            "Agent 'creator' is refused (execution-bound/later-try): resources.timeout 100 s \
+             cannot hold a retry: a later try needs 160 s left, after the wait after a failed \
+             try and the start, 205 s in all. Set resources.timeout to 205s or more, or \
+             max_retries to 1."
         );
     }
 }
