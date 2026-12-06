@@ -2140,6 +2140,19 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .await;
     }
 
+    // AEGIS ADR-137, Update of 2026-12-05, N6: once, every stored name of an
+    // own server's tools is rewritten to its scope-suffixed family, one log
+    // line per table naming how many were rewritten and how many left.
+    if let Some(pool) = db_pool.as_ref() {
+        let remote_servers = config
+            .spec
+            .seal_gateway
+            .as_ref()
+            .and_then(|gateway| gateway.remote_server_names().ok())
+            .unwrap_or_default();
+        crate::daemon::own_server_scope_suffix::run_at_start(pool, &remote_servers).await;
+    }
+
     // AEGIS ADR-141, Update of 2026-10-21, clause 13: with the schema
     // migrations applied, the data step `two_tries_bound_floor` raises every
     // stored agent bound under two whole tries, once (recorded in

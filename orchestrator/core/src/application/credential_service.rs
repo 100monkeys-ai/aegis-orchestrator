@@ -542,7 +542,11 @@ pub struct StoreOwnMcpServer {
 /// address and template.
 #[derive(Clone, Copy)]
 struct OwnServerSettings<'a> {
+    /// The name the person gave it.
     name: &'a str,
+    /// Its tool family: the name and its scope's short id (ADR-137 Update
+    /// 2026-12-05 N1), the server the gateway lists under.
+    family: &'a str,
     label: &'a str,
     url: &'a str,
     template: Option<&'a crate::domain::own_mcp::CredentialTemplate>,
@@ -1440,6 +1444,7 @@ impl ToolCredentialSource for StandardCredentialManagementService {
         let url = binding.metadata.service_url.clone().unwrap_or_default();
         let template = binding.metadata.credential_template.clone();
         let binding_id = binding.id;
+        let label = binding.metadata.label.clone();
         let Some(value) = self.binding_secret(binding, ValueReader::Platform).await? else {
             return Ok(None);
         };
@@ -1483,6 +1488,7 @@ impl ToolCredentialSource for StandardCredentialManagementService {
         };
         Ok(Some(OwnMcpHandover {
             binding_id,
+            label,
             server_url,
             headers,
         }))
@@ -2663,6 +2669,55 @@ impl StandardCredentialManagementService {
     /// Whether `binding` is a person's, team's or tenant's own MCP server
     /// (AEGIS ADR-137 R1): a `secret` with `metadata.service_url`, whose
     /// provider is no remote server of this node.
+    /// The tool family `name` takes in `scope` (AEGIS ADR-137 Update
+    /// 2026-12-05 N1), refused when another scope's servers carry the same
+    /// short id (N2) or this scope already has a server of that name (N3),
+    /// `except` the binding being edited.
+    async fn own_family_for(
+        &self,
+        name: &str,
+        scope: &CredentialScope,
+        owner_user_id: &str,
+        tenant_id: &TenantId,
+        except: Option<&CredentialBindingId>,
+    ) -> Result<String, crate::domain::own_mcp::OwnMcpRefusal> {
+        use crate::domain::own_mcp::{
+            duplicate_name_refusal, own_family, scope_owner_id, short_id, short_id_clash_refusal,
+            OwnMcpRefusal, FAMILY_SEPARATOR,
+        };
+        let owner = scope_owner_id(scope, owner_user_id, tenant_id);
+        let short = short_id(&owner);
+        let family = own_family(name, &short);
+        let others = self
+            .repo
+            .find_by_provider_suffix(&format!("{FAMILY_SEPARATOR}{short}"))
+            .await
+            .map_err(|_| OwnMcpRefusal::Unavailable)?;
+        for other in others {
+            if Some(&other.id) == except
+                || other.status != CredentialStatus::Active
+                || !self.is_own_server(&other)
+            {
+                continue;
+            }
+            let other_owner = scope_owner_id(&other.scope, &other.owner_user_id, &other.tenant_id);
+            if short_id(&other_owner) != short {
+                // Its name merely ends like this short id.
+                continue;
+            }
+            if other_owner != owner {
+                return Err(OwnMcpRefusal::Unprocessable(short_id_clash_refusal(&short)));
+            }
+            if other.provider.as_str() == family {
+                return Err(OwnMcpRefusal::Unprocessable(duplicate_name_refusal(
+                    name,
+                    &other.metadata.label,
+                )));
+            }
+        }
+        Ok(family)
+    }
+
     fn is_own_server(&self, binding: &UserCredentialBinding) -> bool {
         binding.credential_type == CredentialType::Secret
             && binding.metadata.service_url.is_some()
@@ -2818,6 +2873,7 @@ impl StandardCredentialManagementService {
         use crate::domain::own_mcp::{prepare_own_mcp, OwnMcpRefusal, TEMPLATE_NEEDS_SECRET};
         let OwnServerSettings {
             name,
+            family,
             label,
             url,
             template,
@@ -2843,7 +2899,7 @@ impl StandardCredentialManagementService {
         let tools = self
             .list_own_tools(
                 stage,
-                &prepared.name,
+                family,
                 prepared.dial_url(),
                 prepared.headers.clone(),
                 &prepared.host,
@@ -3508,10 +3564,15 @@ impl CredentialManagementService for StandardCredentialManagementService {
             &reserved,
         )?;
 
+        // N1 to N3: the family it takes in its scope, or the refusal.
+        let family = self
+            .own_family_for(&prepared.name, &scope, &owner_user_id, &tenant_id, None)
+            .await?;
+
         let tool_count = self
             .list_own_tools(
                 OwnMcpStage::Store,
-                &prepared.name,
+                &family,
                 prepared.dial_url(),
                 prepared.headers.clone(),
                 &prepared.host,
@@ -3534,7 +3595,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
             .map_err(|_| OwnMcpRefusal::GatewayUnreachable(OwnMcpStage::Store))?;
 
         let now = Utc::now();
-        let provider = CredentialProvider::new(prepared.name.clone());
+        let provider = CredentialProvider::new(family);
         let binding = UserCredentialBinding {
             id: binding_id,
             owner_user_id: owner_user_id.clone(),
@@ -3601,7 +3662,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
         let stored_url = binding.metadata.service_url.clone().unwrap_or_default();
         let name = cmd
             .name
-            .unwrap_or_else(|| binding.provider.as_str().to_string());
+            .unwrap_or_else(|| crate::domain::own_mcp::binding_own_name(&binding));
         let label = cmd.label.unwrap_or_else(|| binding.metadata.label.clone());
         let url = cmd.url.unwrap_or_else(|| stored_url.clone());
         let scope = cmd.scope.unwrap_or_else(|| binding.scope.clone());
@@ -3615,7 +3676,36 @@ impl CredentialManagementService for StandardCredentialManagementService {
         }
 
         let reserved = self.reserved_own_names();
-        let dials_anew = name != binding.provider.as_str()
+        // N1 to N3: a new name or scope is a new family, checked as a store
+        // checks it. A label alone changes no family and dials nothing (N5).
+        let owner = crate::domain::own_mcp::scope_owner_id(
+            &scope,
+            &binding.owner_user_id,
+            &binding.tenant_id,
+        );
+        let mut family =
+            crate::domain::own_mcp::own_family(&name, &crate::domain::own_mcp::short_id(&owner));
+        if family != binding.provider.as_str() {
+            prepare_own_mcp(
+                &name,
+                &label,
+                &url,
+                Some("unchanged"),
+                None,
+                None,
+                &reserved,
+            )?;
+            family = self
+                .own_family_for(
+                    &name,
+                    &scope,
+                    &binding.owner_user_id,
+                    &binding.tenant_id,
+                    Some(&binding.id),
+                )
+                .await?;
+        }
+        let dials_anew = family != binding.provider.as_str()
             || url != stored_url
             || template != binding.metadata.credential_template;
         let (prepared, reach) = if dials_anew {
@@ -3625,6 +3715,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
                     OwnMcpStage::Edit,
                     OwnServerSettings {
                         name: &name,
+                        family: &family,
                         label: &label,
                         url: &url,
                         template: template.as_ref(),
@@ -3651,9 +3742,9 @@ impl CredentialManagementService for StandardCredentialManagementService {
             (prepared, binding.metadata.reach.clone())
         };
 
-        let renamed_from = (prepared.name != binding.provider.as_str())
-            .then(|| binding.provider.as_str().to_string());
-        binding.provider = CredentialProvider::new(prepared.name);
+        let renamed_from =
+            (family != binding.provider.as_str()).then(|| binding.provider.as_str().to_string());
+        binding.provider = CredentialProvider::new(family);
         binding.metadata.label = prepared.label;
         binding.metadata.service_url = Some(prepared.url);
         binding.metadata.credential_template = template;
@@ -3689,7 +3780,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
             .check_own_credential(
                 OwnMcpStage::List,
                 OwnServerSettings {
-                    name: binding.provider.as_str(),
+                    name: &crate::domain::own_mcp::binding_own_name(&binding),
+                    family: binding.provider.as_str(),
                     label: &binding.metadata.label,
                     url: binding.metadata.service_url.as_deref().unwrap_or_default(),
                     template: binding.metadata.credential_template.as_ref(),
@@ -4284,7 +4376,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
                 .check_own_credential(
                     crate::domain::own_mcp::OwnMcpStage::Replace,
                     OwnServerSettings {
-                        name: binding.provider.as_str(),
+                        name: &crate::domain::own_mcp::binding_own_name(&binding),
+                        family: binding.provider.as_str(),
                         label: &binding.metadata.label,
                         url: binding.metadata.service_url.as_deref().unwrap_or_default(),
                         template: binding.metadata.credential_template.as_ref(),
