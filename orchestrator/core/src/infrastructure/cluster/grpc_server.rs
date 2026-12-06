@@ -38,7 +38,6 @@ use crate::application::cluster::membership::NodeMembership;
 use crate::application::edge::connect_edge::ConnectEdgeService;
 use crate::application::edge::issue_enrollment_token::IssueEnrollmentToken;
 use crate::application::edge::rotate_edge_key::RotateEdgeKeyService;
-use crate::infrastructure::cluster::call_attestation;
 use crate::domain::cluster_membership::NodeIncarnation;
 use crate::infrastructure::aegis_cluster_proto::{
     EdgeCommand, EdgeEvent, IssueEnrollmentTokenRequest, IssueEnrollmentTokenResponse,
@@ -47,6 +46,7 @@ use crate::infrastructure::aegis_cluster_proto::{
 use crate::infrastructure::aegis_cluster_proto::{
     FenceInner, FenceRequest, FenceResponse, ProbeInner, ProbeRequest, ProbeResponse,
 };
+use crate::infrastructure::cluster::call_attestation;
 use crate::infrastructure::cluster::node_envelope::{
     ClusterNodeKeys, EnvelopeError, NodeEnvelopeVerifier,
 };

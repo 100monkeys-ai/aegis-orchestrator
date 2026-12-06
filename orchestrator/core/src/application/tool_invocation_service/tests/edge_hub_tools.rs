@@ -13,9 +13,6 @@ use crate::application::edge::fleet::{EdgeFleetResolver, FleetDispatcher, FleetR
 use crate::application::edge::issue_enrollment_token::{
     EnrollmentCaller, EnrollmentTokenIssuer, IssuedEnrollmentToken,
 };
-use crate::infrastructure::cluster::call_attestation::{
-    CallAttestation, ISSUE_ENROLLMENT_TOKEN_METHOD, MAX_LIFETIME,
-};
 use crate::application::edge::manage_spokes::ManageSpokesService;
 use crate::application::host_state_service::HostStateService;
 use crate::domain::cluster::NodePeerStatus;
@@ -30,6 +27,9 @@ use crate::domain::repository::RepositoryError;
 use crate::domain::shared_kernel::NodeId;
 use crate::domain::workflow::{Blackboard, StateName, WorkflowExecution, WorkflowId};
 use crate::infrastructure::aegis_cluster_proto::{edge_command, EdgeCommand, EdgeResult};
+use crate::infrastructure::cluster::call_attestation::{
+    CallAttestation, ISSUE_ENROLLMENT_TOKEN_METHOD, MAX_LIFETIME,
+};
 use crate::infrastructure::edge::EdgeConnectionRegistry;
 use serde_json::json;
 
@@ -555,7 +555,11 @@ async fn a_bootstrap_through_the_tool_enrolls_in_the_callers_tenant() {
             .daemon,
         Some(NodeId::from_string(ENROLLED).unwrap())
     );
-    assert_eq!(w.issuer.tenants(), vec![a], "issued for Alice's tenant only");
+    assert_eq!(
+        w.issuer.tenants(),
+        vec![a],
+        "issued for Alice's tenant only"
+    );
     drop(guard);
     let sent = seen.await.unwrap();
     assert_eq!(sent.len(), 1);
@@ -614,7 +618,10 @@ async fn a_bootstrap_through_the_tool_hands_the_issuer_an_attestation_for_the_ca
     assert_eq!(attestation.nonce.len(), 32, "16 random bytes in hex");
 
     // The run's record names the attestation, never the token.
-    assert_eq!(host["enrollment_attestation"]["nonce"], attestation.nonce.as_str());
+    assert_eq!(
+        host["enrollment_attestation"]["nonce"],
+        attestation.nonce.as_str()
+    );
     assert_eq!(host["enrollment_attestation"]["tenant"], a.as_str());
     assert_eq!(host["enrollment_attestation"]["principal"], ALICE);
     assert!(!host.to_string().contains(TOKEN_MARKER), "{host}");

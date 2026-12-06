@@ -214,7 +214,7 @@ impl ToolInvocationService {
                     .bootstrap_spoke(tenant, &id, &release, &issued.token, ssh_hub, &principal)
                     .await
                     .map_err(|e| e.to_string())?;
-                let mut record = serde_json::to_value(host).map_err(|e| e.to_string())?;
+                let record = serde_json::to_value(host).map_err(|e| e.to_string())?;
                 let _ = &attestation;
                 Ok(record)
             }

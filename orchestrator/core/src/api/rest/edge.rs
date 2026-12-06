@@ -1091,8 +1091,11 @@ mod tests {
                     EnrollmentCaller::Bearer(token) => Some(token.to_string()),
                     _ => None,
                 };
-                *self.captured.lock().unwrap() =
-                    Some((tenant.as_str().to_string(), issued_to_sub.to_string(), bearer));
+                *self.captured.lock().unwrap() = Some((
+                    tenant.as_str().to_string(),
+                    issued_to_sub.to_string(),
+                    bearer,
+                ));
                 Ok(IssuedEnrollmentToken {
                     token: "stub-token".into(),
                     expires_at: chrono::Utc::now(),

@@ -59,7 +59,8 @@ pub trait EnrollmentTokenIssuer: Send + Sync {
 }
 
 /// Who asks for an enrollment token, as the relay coordinator is shown.
-#[derive(Debug, Clone, Copy)]
+/// Its `Debug` never prints a bearer token.
+#[derive(Clone, Copy)]
 pub enum EnrollmentCaller<'a> {
     /// A REST caller, with their own bearer token.
     Bearer(&'a str),
@@ -69,6 +70,16 @@ pub enum EnrollmentCaller<'a> {
     /// A caller that presented nothing. A local signer issues; the relay
     /// refuses.
     Unauthenticated,
+}
+
+impl std::fmt::Debug for EnrollmentCaller<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bearer(_) => f.write_str("Bearer([REDACTED])"),
+            Self::Attested(a) => f.debug_tuple("Attested").field(a).finish(),
+            Self::Unauthenticated => f.write_str("Unauthenticated"),
+        }
+    }
 }
 
 /// Output of [`EnrollmentTokenIssuer::issue`].

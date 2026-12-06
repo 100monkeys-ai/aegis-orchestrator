@@ -423,7 +423,10 @@ mod tests {
         metadata
     }
 
-    async fn admit_for(f: &Fixture, metadata: &MetadataMap) -> Result<Admission, AttestationRefusal> {
+    async fn admit_for(
+        f: &Fixture,
+        metadata: &MetadataMap,
+    ) -> Result<Admission, AttestationRefusal> {
         admit(
             &f.verifier,
             &f.keys,
@@ -584,7 +587,9 @@ mod tests {
         let status = tonic::Status::from(refused.unwrap_err());
         assert_eq!(status.code(), tonic::Code::Unauthenticated);
         assert!(
-            status.message().contains("neither a bearer token nor a SEAL attestation"),
+            status
+                .message()
+                .contains("neither a bearer token nor a SEAL attestation"),
             "{}",
             status.message()
         );
@@ -601,7 +606,8 @@ mod tests {
         ));
     }
 
-    fn relay_issuer() -> crate::application::edge::issue_enrollment_token::RelayGrpcEnrollmentTokenIssuer {
+    fn relay_issuer(
+    ) -> crate::application::edge::issue_enrollment_token::RelayGrpcEnrollmentTokenIssuer {
         crate::application::edge::issue_enrollment_token::RelayGrpcEnrollmentTokenIssuer::from_channel(
             tonic::transport::Endpoint::from_static("http://127.0.0.1:9").connect_lazy(),
         )
@@ -623,7 +629,10 @@ mod tests {
             tenant().as_str()
         );
         let f = Fixture {
-            orchestrator: attestor(NodeId(uuid::Uuid::new_v4()), &SigningKey::from_bytes(&[1u8; 32])),
+            orchestrator: attestor(
+                NodeId(uuid::Uuid::new_v4()),
+                &SigningKey::from_bytes(&[1u8; 32]),
+            ),
             ..f
         };
         match admit_for(&f, request.metadata()).await {
