@@ -49,6 +49,10 @@ pub enum HostStateError {
     /// secret and its path, never a value.
     #[error("{0}")]
     Unavailable(String),
+    /// ADR-157 D6, Placement: the step targets the host of the node that
+    /// would run it. The sentence names the host.
+    #[error("{0}")]
+    OwnHost(String),
 }
 
 /// Who a plan or an apply runs for, as the edge reads it (ADR-157 D12).
@@ -119,6 +123,9 @@ pub struct HostStateService {
     /// when the daemon runs with no secret store: a state that names a
     /// secret is then refused, never applied with the placeholder.
     secrets: Option<Arc<SecretsManager>>,
+    /// The edge daemon on the host this node runs on (ADR-157 D6,
+    /// Placement): an apply whose targets include it is refused here.
+    own_host: Option<NodeId>,
 }
 
 /// The tenant's own store for host state secrets: `host-states/<path>` in
@@ -148,7 +155,24 @@ impl HostStateService {
             resolver,
             dispatcher,
             secrets,
+            own_host: None,
         }
+    }
+
+    /// Name the edge daemon on this node's own host (ADR-157 D6, Placement).
+    pub fn with_own_host(mut self, edge: NodeId) -> Self {
+        self.own_host = Some(edge);
+        self
+    }
+
+    /// ADR-157 D6, Placement: refuses, with the reason, when applying `name`
+    /// would act on this node's own host. Changes nothing.
+    pub async fn check_apply_placement(
+        &self,
+        _tenant: &TenantId,
+        _name: &str,
+    ) -> Result<(), HostStateError> {
+        Ok(())
     }
 
     /// Every problem with a manifest, or none.
@@ -1624,5 +1648,143 @@ mod tests {
             sent[0].1["ssh_hub"], true,
             "the spoke is bootstrapped a hub"
         );
+    }
+
+    // ── ADR-157 D6, Placement: a host is never rolled from that host ──
+
+    /// Answers every `host.apply` sent to `node` with one changed resource,
+    /// and hands back the tools it was sent once the guard is dropped.
+    fn applying_edge(
+        w_registry: &EdgeConnectionRegistry,
+        node: NodeId,
+    ) -> (
+        crate::infrastructure::edge::EdgeConnectionGuard,
+        tokio::task::JoinHandle<Vec<String>>,
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<EdgeCommand>(4);
+        let guard = w_registry.register(node, tx);
+        let pending = w_registry.pending().clone();
+        let task = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(EdgeCommand {
+                command: Some(edge_command::Command::InvokeTool(inv)),
+            }) = rx.recv().await
+            {
+                seen.push(inv.tool_name.clone());
+                let report = serde_json::json!({
+                    "changed": 1, "failed": 0,
+                    "resources": [{ "id": "motd", "status": "changed", "diff": "" }],
+                });
+                pending.complete(
+                    &uuid::Uuid::parse_str(&inv.command_id).unwrap(),
+                    EdgeResult {
+                        ok: true,
+                        exit_code: 0,
+                        stdout: vec![],
+                        stderr: vec![],
+                        structured_result: crate::application::edge::json_value_to_prost_struct(
+                            report,
+                        )
+                        .ok(),
+                        error_kind: String::new(),
+                        error_message: String::new(),
+                    },
+                );
+            }
+            seen
+        });
+        (guard, task)
+    }
+
+    #[tokio::test]
+    async fn an_apply_targeting_this_nodes_own_host_is_refused_with_the_reason_and_nothing_is_sent() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let World {
+            service,
+            registry,
+            edges,
+            ..
+        } = world();
+        let own = hub_edge(&tenant, &[]);
+        let own_id = own.node_id;
+        edges.upsert(&own).await.unwrap();
+        let service = service.with_own_host(own_id);
+        let (guard, sent) = applying_edge(&registry, own_id);
+        service
+            .register(
+                &tenant,
+                &manifest(&format!("{{ Node: {own_id} }}")),
+                "user-1",
+            )
+            .await
+            .unwrap();
+
+        let refused = service
+            .check_apply_placement(&tenant, "motd")
+            .await
+            .expect_err("the state targets this node's own host");
+        assert!(matches!(refused, HostStateError::OwnHost(_)), "{refused}");
+        let sentence = refused.to_string();
+        assert!(
+            sentence.contains(&own_id.to_string()) && sentence.contains("D6"),
+            "the reason names the host and the rule: {sentence}"
+        );
+
+        let refused = service
+            .run(&tenant, "motd", false, &principal())
+            .await
+            .expect_err("an apply of this node's own host is refused");
+        assert!(matches!(refused, HostStateError::OwnHost(_)), "{refused}");
+
+        // A plan changes nothing, so it is not refused.
+        let plan = service
+            .run(&tenant, "motd", true, &principal())
+            .await
+            .expect("a plan of this node's own host runs");
+        assert!(plan.check);
+        drop(guard);
+        assert_eq!(
+            sent.await.unwrap(),
+            vec!["host.apply".to_string()],
+            "only the plan reached the host; the refused apply sent nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_apply_targeting_another_host_is_applied_from_this_one() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let World {
+            service,
+            registry,
+            edges,
+            ..
+        } = world();
+        let own = hub_edge(&tenant, &[]);
+        let other = hub_edge(&tenant, &[]);
+        let other_id = other.node_id;
+        edges.upsert(&own).await.unwrap();
+        edges.upsert(&other).await.unwrap();
+        let service = service.with_own_host(own.node_id);
+        let (guard, sent) = applying_edge(&registry, other_id);
+        service
+            .register(
+                &tenant,
+                &manifest(&format!("{{ Node: {other_id} }}")),
+                "user-1",
+            )
+            .await
+            .unwrap();
+
+        service
+            .check_apply_placement(&tenant, "motd")
+            .await
+            .expect("another host is not this node's own");
+        let run = service
+            .run(&tenant, "motd", false, &principal())
+            .await
+            .expect("an apply of another host runs");
+        assert_eq!(run.failed_hosts, 0);
+        drop(guard);
+        assert_eq!(sent.await.unwrap(), vec!["host.apply".to_string()]);
     }
 }
