@@ -1783,6 +1783,7 @@ impl ToolInvocationService {
                         continue;
                     }
                 };
+                let label = handover.label.clone();
                 let key = ListingKey {
                     binding_id: id.0.to_string(),
                     server: server.clone(),
@@ -1895,13 +1896,20 @@ impl ToolInvocationService {
                         }
                     }
                 };
-                for item in tools {
+                for mut item in tools {
                     if self.own_server_family(&item.name) != Some(server.as_str()) {
                         continue;
                     }
                     if !self.permits_tool(security_context, &item.name) {
                         continue;
                     }
+                    // ADR-137 Update 2026-12-05 N4: the model reads the
+                    // server's label and its full name with each tool.
+                    item.description = crate::domain::own_mcp::own_tool_description(
+                        &label,
+                        server,
+                        &item.description,
+                    );
                     answer.tools.push(Self::gateway_tool_metadata(item));
                 }
             }

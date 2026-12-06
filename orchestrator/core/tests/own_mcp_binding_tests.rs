@@ -847,7 +847,10 @@ async fn a_duplicate_name_in_one_scope_is_refused_at_rename() {
         )
         .await
         .expect_err("the rename onto stripe-live was kept");
-    assert_eq!(err.sentence(), duplicate_name_refusal("stripe-live", "Live"));
+    assert_eq!(
+        err.sentence(),
+        duplicate_name_refusal("stripe-live", "Live")
+    );
     let kept = vault
         .bindings
         .find_by_id(&test.id)

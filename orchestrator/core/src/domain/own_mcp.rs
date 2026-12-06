@@ -598,7 +598,10 @@ mod tests {
     #[test]
     fn a_scopes_short_id_is_its_owner_ids_first_eight_hex_characters() {
         assert_eq!(short_id("d7f81700-35d3-49b6-b237-c391ccc19035"), "d7f81700");
-        assert_eq!(short_id("t-465fa94f-36a6-464b-b82d-88f2bc07b03e"), "465fa94f");
+        assert_eq!(
+            short_id("t-465fa94f-36a6-464b-b82d-88f2bc07b03e"),
+            "465fa94f"
+        );
         assert_eq!(short_id("u-d7f8170035d349b6b237c391ccc19035"), "d7f81700");
         assert_eq!(short_id("D7F81700-35d3"), "d7f81700");
         // A slug has no hex prefix: its short id is fixed, and as long.
@@ -625,8 +628,14 @@ mod tests {
             own_family("stripe", &short_id(&personal)),
             "stripe-d7f81700"
         );
-        assert_eq!(own_family("stripe-live", &short_id(&team_owner)), "stripe-live-465fa94f");
-        assert_eq!(own_name_of("stripe-live-465fa94f", "465fa94f"), "stripe-live");
+        assert_eq!(
+            own_family("stripe-live", &short_id(&team_owner)),
+            "stripe-live-465fa94f"
+        );
+        assert_eq!(
+            own_name_of("stripe-live-465fa94f", "465fa94f"),
+            "stripe-live"
+        );
     }
 
     #[test]

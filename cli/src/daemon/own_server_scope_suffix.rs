@@ -88,8 +88,12 @@ pub type Families = HashMap<String, Renamed>;
 /// `<old>.<rest>` as `<new>.<rest>`, and `<old>` alone as `<new>`; `None`
 /// when `name` is not one of `old`'s.
 pub fn tool_name(name: &str, old: &str, new: &str) -> Option<String> {
-    let _ = (name, old, new);
-    None
+    if name == old {
+        return Some(new.to_string());
+    }
+    name.strip_prefix(old)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .map(|rest| format!("{new}.{rest}"))
 }
 
 /// The server a tool name or pattern names: before its first dot.
@@ -116,8 +120,68 @@ fn chosen_ids(choice: &Value) -> Vec<String> {
 /// an own server's former family with no binding the step renamed (left as
 /// they were).
 pub fn contexts(contexts: &Value, families: &Families) -> (Option<Value>, u64) {
-    let _ = (contexts, families);
-    (None, 0)
+    let Some(map) = contexts.as_object() else {
+        return (None, 0);
+    };
+    let olds: HashSet<&str> = families.values().map(|r| r.old.as_str()).collect();
+    let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut kept: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut moved = false;
+    let mut left = 0;
+    for (server, choice) in map {
+        let ids = chosen_ids(choice);
+        let mut staying = Vec::new();
+        for id in &ids {
+            match families.get(id).filter(|r| &r.old == server) {
+                Some(renamed) => {
+                    moved = true;
+                    let list = out.entry(renamed.new.clone()).or_default();
+                    if !list.iter().any(|v| v.as_str() == Some(id.as_str())) {
+                        list.push(Value::String(id.clone()));
+                    }
+                }
+                None => staying.push(id.clone()),
+            }
+        }
+        if staying.len() == ids.len() {
+            if olds.contains(server.as_str()) && !ids.is_empty() {
+                left += 1;
+            }
+            kept.insert(server.clone(), choice.clone());
+        } else if !staying.is_empty() {
+            kept.insert(
+                server.clone(),
+                Value::Array(staying.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+    if !moved {
+        return (None, left);
+    }
+    for (family, ids) in out {
+        match kept.get_mut(&family) {
+            Some(Value::Array(existing)) => {
+                for id in ids {
+                    if !existing.contains(&id) {
+                        existing.push(id);
+                    }
+                }
+            }
+            Some(existing @ Value::String(_)) => {
+                let mut list = vec![existing.clone()];
+                for id in ids {
+                    if !list.contains(&id) {
+                        list.push(id);
+                    }
+                }
+                *existing = Value::Array(list);
+            }
+            _ => {
+                kept.insert(family, Value::Array(ids));
+            }
+        }
+    }
+    (Some(Value::Object(kept)), left)
 }
 
 /// A profile's patterns with each one naming a former family of the
@@ -130,8 +194,37 @@ pub fn tools(
     renames: &[(String, String)],
     olds: &HashSet<String>,
 ) -> (Option<Value>, u64) {
-    let _ = (tools, renames, olds);
-    (None, 0)
+    let Some(items) = tools.as_array() else {
+        return (None, 0);
+    };
+    let mut out = Vec::with_capacity(items.len());
+    let mut changed = false;
+    let mut left = 0;
+    for item in items {
+        let Some(pattern) = item.as_str() else {
+            out.push(item.clone());
+            continue;
+        };
+        let rewritten: Vec<String> = renames
+            .iter()
+            .filter_map(|(old, new)| tool_name(pattern, old, new))
+            .collect();
+        if rewritten.is_empty() {
+            if olds.contains(family_of(pattern)) {
+                left += 1;
+            }
+            out.push(item.clone());
+            continue;
+        }
+        changed = true;
+        for name in rewritten {
+            let value = Value::String(name);
+            if !out.contains(&value) {
+                out.push(value);
+            }
+        }
+    }
+    (changed.then_some(Value::Array(out)), left)
 }
 
 /// The scope a stored row names.
@@ -266,10 +359,11 @@ pub async fn run(pool: &PgPool, remote_servers: &[String]) -> Result<Option<Outc
         .fetch_all(&mut *tx)
         .await
         .context("read the profiles")?;
-    let bound = sqlx::query("SELECT profile_id, binding_id FROM profile_bindings ORDER BY position")
-        .fetch_all(&mut *tx)
-        .await
-        .context("read the profiles' bindings")?;
+    let bound =
+        sqlx::query("SELECT profile_id, binding_id FROM profile_bindings ORDER BY position")
+            .fetch_all(&mut *tx)
+            .await
+            .context("read the profiles' bindings")?;
     let mut bindings_of: HashMap<uuid::Uuid, Vec<String>> = HashMap::new();
     for row in bound {
         let profile: uuid::Uuid = row.try_get("profile_id").context("profile_id")?;
@@ -466,7 +560,10 @@ mod tests {
             tool_name("stripe", "stripe", "stripe-d7f81700").as_deref(),
             Some("stripe-d7f81700")
         );
-        assert_eq!(tool_name("stripe-live.x", "stripe", "stripe-d7f81700"), None);
+        assert_eq!(
+            tool_name("stripe-live.x", "stripe", "stripe-d7f81700"),
+            None
+        );
     }
 
     #[test]
@@ -474,7 +571,10 @@ mod tests {
         let families: Families = HashMap::from([
             ("b1".to_string(), renamed("stripe", "stripe-d7f81700", "u")),
             ("b2".to_string(), renamed("stripe", "stripe-465fa94f", "u")),
-            ("b3".to_string(), renamed("stripe-live", "stripe-live-d7f81700", "u")),
+            (
+                "b3".to_string(),
+                renamed("stripe-live", "stripe-live-d7f81700", "u"),
+            ),
         ]);
         let stored = json!({
             "stripe": ["b1", "b2"],
@@ -505,14 +605,21 @@ mod tests {
         let olds: HashSet<String> = ["stripe".to_string(), "stripe-live".to_string()].into();
         let renames = vec![
             ("stripe".to_string(), "stripe-d7f81700".to_string()),
-            ("stripe-live".to_string(), "stripe-live-d7f81700".to_string()),
+            (
+                "stripe-live".to_string(),
+                "stripe-live-d7f81700".to_string(),
+            ),
         ];
         let stored = json!(["stripe.*", "stripe-live.create_charge", "mail.send"]);
         let (rewritten, left) = tools(&stored, &renames, &olds);
         assert_eq!(left, 0);
         assert_eq!(
             rewritten.unwrap(),
-            json!(["stripe-d7f81700.*", "stripe-live-d7f81700.create_charge", "mail.send"])
+            json!([
+                "stripe-d7f81700.*",
+                "stripe-live-d7f81700.create_charge",
+                "mail.send"
+            ])
         );
         let (none, left) = tools(&json!(["stripe.*"]), &[], &olds);
         assert_eq!((none, left), (None, 1));

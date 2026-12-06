@@ -1181,8 +1181,17 @@ fn own_mcp_binding_body(
         "id".to_string(),
         serde_json::Value::String(binding.id.to_string()),
     );
+    // AEGIS ADR-137 Update 2026-12-05 N1: `name` is the name the person
+    // gave it; `family` prefixes its tools (the name and its scope's short
+    // id), as the model calls them.
     body.insert(
         "name".to_string(),
+        serde_json::Value::String(
+            aegis_orchestrator_core::domain::own_mcp::binding_own_name(binding),
+        ),
+    );
+    body.insert(
+        "family".to_string(),
         serde_json::Value::String(binding.provider.as_str().to_string()),
     );
     body.insert(
@@ -5670,7 +5679,11 @@ mod own_mcp_route_tests {
         );
 
         let stored = row(&vault, &id).await;
-        assert!(stored.provider.as_str().starts_with("acme-"), "{}", stored.provider.as_str());
+        assert!(
+            stored.provider.as_str().starts_with("acme-"),
+            "{}",
+            stored.provider.as_str()
+        );
         assert_eq!(stored.metadata.label, "Notes");
         assert_eq!(stored.metadata.service_url.as_deref(), Some(URL));
     }
