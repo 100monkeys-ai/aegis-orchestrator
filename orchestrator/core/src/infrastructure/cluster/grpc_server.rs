@@ -38,6 +38,7 @@ use crate::application::cluster::membership::NodeMembership;
 use crate::application::edge::connect_edge::ConnectEdgeService;
 use crate::application::edge::issue_enrollment_token::IssueEnrollmentToken;
 use crate::application::edge::rotate_edge_key::RotateEdgeKeyService;
+use crate::infrastructure::cluster::call_attestation;
 use crate::domain::cluster_membership::NodeIncarnation;
 use crate::infrastructure::aegis_cluster_proto::{
     EdgeCommand, EdgeEvent, IssueEnrollmentTokenRequest, IssueEnrollmentTokenResponse,
@@ -1043,30 +1044,73 @@ impl NodeClusterService for NodeClusterServiceHandler {
     /// ADR-117: SaaS deployment mints edge enrollment tokens here.
     ///
     /// Auth is per-handler (the cluster gRPC server has no global
-    /// interceptor): the bearer JWT is read from the `authorization`
-    /// metadata key and the tenant slug from `x-aegis-tenant`, both via
-    /// `validate_grpc_request`. The Relay Coordinator is the sole holder
-    /// of the OpenBao policy `transit/sign/edge-enrollment-token`; on any
-    /// other deployment the use-case is absent and the RPC returns
-    /// FailedPrecondition.
+    /// interceptor), deny by default (ADR-157 D12):
+    ///
+    /// * a request carrying the orchestrator's SEAL attestation
+    ///   (`x-aegis-seal-attestation-bin`) is issued in the attested tenant,
+    ///   to the attested principal, only if the attestation opens and holds
+    ///   (see [`call_attestation::admit`]); it is then the request's only
+    ///   credential;
+    /// * otherwise a bearer JWT in `authorization`, with the tenant in
+    ///   `x-aegis-tenant`, is validated by `validate_grpc_request`;
+    /// * a request with neither is refused as unattested.
+    ///
+    /// Every refusal is logged with its reason; every issuance on an
+    /// attestation records its principal, session or run, tenant and nonce.
+    /// The Relay Coordinator is the sole holder of the OpenBao policy
+    /// `transit/sign/edge-enrollment-token`; on any other deployment the
+    /// use-case is absent and the RPC returns FailedPrecondition.
     async fn issue_enrollment_token(
         &self,
         request: Request<IssueEnrollmentTokenRequest>,
     ) -> Result<Response<IssueEnrollmentTokenResponse>, Status> {
-        let interceptor = self.grpc_auth.as_ref().ok_or_else(|| {
-            Status::failed_precondition(
-                "IssueEnrollmentToken requires grpc_auth on the cluster server",
-            )
-        })?;
-        let (_identity, tenant, _scope) = validate_grpc_request(
-            interceptor,
-            &request,
-            "/aegis.cluster.v1.NodeClusterService/IssueEnrollmentToken",
+        const METHOD: &str = call_attestation::ISSUE_ENROLLMENT_TOKEN_METHOD;
+        let admission = call_attestation::admit(
+            &self.envelope_verifier,
+            &call_attestation::OrchestratorNodeKeys(self.cluster_repo.clone()),
+            request.metadata(),
+            METHOD,
+            &request.get_ref().issued_to,
         )
-        .await?
-        .ok_or_else(|| {
-            Status::unauthenticated("IssueEnrollmentToken cannot be marked exempt from auth")
+        .await
+        .map_err(|refusal| {
+            tracing::warn!(
+                method = METHOD,
+                issued_to = %request.get_ref().issued_to,
+                reason = %refusal,
+                "IssueEnrollmentToken refused"
+            );
+            Status::from(refusal)
         })?;
+
+        let (tenant, attested) = match admission {
+            call_attestation::Admission::Attested(verified) => {
+                (verified.tenant.clone(), Some(verified))
+            }
+            call_attestation::Admission::Bearer => {
+                let interceptor = self.grpc_auth.as_ref().ok_or_else(|| {
+                    Status::failed_precondition(
+                        "IssueEnrollmentToken with a bearer token requires grpc_auth on the cluster server",
+                    )
+                })?;
+                let (_identity, tenant, _scope) =
+                    validate_grpc_request(interceptor, &request, METHOD)
+                        .await
+                        .inspect_err(|status| {
+                            tracing::warn!(
+                                method = METHOD,
+                                reason = %status.message(),
+                                "IssueEnrollmentToken refused"
+                            )
+                        })?
+                        .ok_or_else(|| {
+                            Status::unauthenticated(
+                                "IssueEnrollmentToken cannot be marked exempt from auth",
+                            )
+                        })?;
+                (tenant, None)
+            }
+        };
 
         let signer = self
             .issue_enrollment_token_use_case
@@ -1083,6 +1127,20 @@ impl NodeClusterService for NodeClusterServiceHandler {
             .issue(&tenant, &inner.issued_to)
             .await
             .map_err(|e| Status::internal(format!("issue enrollment token: {e}")))?;
+
+        // ADR-157 D12 R4: the audit trail of an issuance on an attestation.
+        if let Some(verified) = attested {
+            tracing::info!(
+                audit = "edge_enrollment_token_issued",
+                attested_by = %verified.node_id,
+                principal = %verified.claims.principal,
+                via = %verified.claims.via,
+                reference = %verified.claims.reference,
+                tenant = %verified.tenant,
+                nonce = %verified.claims.nonce,
+                "enrollment token issued on the orchestrator's SEAL attestation"
+            );
+        }
 
         // Sent to the operator who asked for the token; the generated type
         // holds Strings.

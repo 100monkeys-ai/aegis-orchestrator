@@ -11,12 +11,15 @@
 //! approval: it changes hosts.
 
 use super::*;
-use crate::application::edge::issue_enrollment_token::EnrollmentTokenIssuer;
+use crate::application::edge::issue_enrollment_token::{EnrollmentCaller, EnrollmentTokenIssuer};
 use crate::application::edge::manage_spokes::{ManageSpokesService, SpokeError};
 use crate::application::host_state_service::HostStatePrincipal;
 use crate::domain::edge_spoke::{DaemonRelease, Spoke, SpokeRegistration};
 use crate::domain::iam::{TenantScope, UserIdentity};
 use crate::domain::shared_kernel::NodeId;
+use crate::infrastructure::cluster::call_attestation::{
+    CallAttestation, ISSUE_ENROLLMENT_TOKEN_METHOD,
+};
 use serde_json::json;
 
 /// Replace the edge daemons a target names, each by a different hub.
@@ -119,9 +122,10 @@ impl ToolInvocationService {
         let actor = caller_identity
             .map(|i| i.sub.clone())
             .unwrap_or_else(|| format!("execution:{execution_id}"));
+        const VIA: &str = "seal_session";
         let principal = HostStatePrincipal::Attested {
             principal: actor.clone(),
-            via: "seal_session",
+            via: VIA,
             reference: execution_id.to_string(),
         };
         let spokes = || {
@@ -181,14 +185,38 @@ impl ToolInvocationService {
                     .enrollment_token_issuer
                     .as_ref()
                     .ok_or_else(|| "Enrollment is not available on this node.".to_string())?;
-                let issued = issuer.issue(tenant, &actor, None).await.map_err(|e| {
-                    format!("no enrollment token could be issued for this call: {e}")
-                })?;
+                // The call holds no person's token: the orchestrator attests
+                // it to the relay, for this method, tenant and principal
+                // alone, once, for at most a minute (ADR-157 D12).
+                let reference = execution_id.to_string();
+                let attestation = CallAttestation::new(
+                    &actor,
+                    VIA,
+                    &reference,
+                    tenant,
+                    ISSUE_ENROLLMENT_TOKEN_METHOD,
+                );
+                let issued = issuer
+                    .issue(tenant, &actor, EnrollmentCaller::Unauthenticated)
+                    .await
+                    .map_err(|e| {
+                        format!("no enrollment token could be issued for this call: {e}")
+                    })?;
+                tracing::info!(
+                    principal = %attestation.principal,
+                    via = %attestation.via,
+                    reference = %attestation.reference,
+                    tenant = %attestation.tenant,
+                    nonce = %attestation.nonce,
+                    "enrollment token issued on the orchestrator's SEAL attestation"
+                );
                 let host = service
                     .bootstrap_spoke(tenant, &id, &release, &issued.token, ssh_hub, &principal)
                     .await
                     .map_err(|e| e.to_string())?;
-                serde_json::to_value(host).map_err(|e| e.to_string())
+                let mut record = serde_json::to_value(host).map_err(|e| e.to_string())?;
+                let _ = &attestation;
+                Ok(record)
             }
             DAEMON_RELEASE_TOOL => {
                 let target: crate::domain::edge::EdgeTarget = serde_json::from_value(

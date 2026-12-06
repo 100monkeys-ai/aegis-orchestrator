@@ -11,7 +11,10 @@ use super::*;
 use crate::application::edge::dispatch_to_edge::DispatchToEdgeService;
 use crate::application::edge::fleet::{EdgeFleetResolver, FleetDispatcher, FleetRegistry};
 use crate::application::edge::issue_enrollment_token::{
-    EnrollmentTokenIssuer, IssuedEnrollmentToken,
+    EnrollmentCaller, EnrollmentTokenIssuer, IssuedEnrollmentToken,
+};
+use crate::infrastructure::cluster::call_attestation::{
+    CallAttestation, ISSUE_ENROLLMENT_TOKEN_METHOD, MAX_LIFETIME,
 };
 use crate::application::edge::manage_spokes::ManageSpokesService;
 use crate::application::host_state_service::HostStateService;
@@ -157,9 +160,16 @@ impl HostStateRepository for NoStates {
     }
 }
 
-/// Issues a marked token, recording the tenant it was issued for.
+/// Issues a marked token, recording the tenant it was issued for and the
+/// attestation it was handed, if any.
 #[derive(Default)]
-struct Issuer(parking_lot::Mutex<Vec<TenantId>>);
+struct Issuer(parking_lot::Mutex<Vec<(TenantId, Option<CallAttestation>)>>);
+
+impl Issuer {
+    fn tenants(&self) -> Vec<TenantId> {
+        self.0.lock().iter().map(|(t, _)| t.clone()).collect()
+    }
+}
 
 #[async_trait]
 impl EnrollmentTokenIssuer for Issuer {
@@ -167,9 +177,13 @@ impl EnrollmentTokenIssuer for Issuer {
         &self,
         tenant_id: &TenantId,
         _: &str,
-        _: Option<&str>,
+        caller: EnrollmentCaller<'_>,
     ) -> anyhow::Result<IssuedEnrollmentToken> {
-        self.0.lock().push(tenant_id.clone());
+        let attestation = match caller {
+            EnrollmentCaller::Attested(a) => Some(a.clone()),
+            _ => None,
+        };
+        self.0.lock().push((tenant_id.clone(), attestation));
         Ok(IssuedEnrollmentToken {
             token: SensitiveString::new(TOKEN_MARKER.to_string()),
             expires_at: chrono::Utc::now(),
@@ -541,11 +555,7 @@ async fn a_bootstrap_through_the_tool_enrolls_in_the_callers_tenant() {
             .daemon,
         Some(NodeId::from_string(ENROLLED).unwrap())
     );
-    assert_eq!(
-        *w.issuer.0.lock(),
-        vec![a],
-        "issued for Alice's tenant only"
-    );
+    assert_eq!(w.issuer.tenants(), vec![a], "issued for Alice's tenant only");
     drop(guard);
     let sent = seen.await.unwrap();
     assert_eq!(sent.len(), 1);
@@ -553,6 +563,61 @@ async fn a_bootstrap_through_the_tool_enrolls_in_the_callers_tenant() {
     assert_eq!(sent[0].1, "host-admin");
     assert_eq!(sent[0].2["enrollment_token"], TOKEN_MARKER);
     assert_eq!(sent[0].2["ssh_hub"], true);
+}
+
+#[tokio::test]
+async fn a_bootstrap_through_the_tool_hands_the_issuer_an_attestation_for_the_callers_tenant() {
+    let w = world();
+    let a = tenant(ALICE);
+    let hub_a = edge(&a, &[SSH_HUB_CAPABILITY]);
+    w.edges.upsert(&hub_a).await.unwrap();
+    let registered = call(
+        &w,
+        ALICE,
+        "aegis.edge.spoke.register",
+        registration("attested-host", hub_a.node_id),
+    )
+    .await;
+    let id = registered["spoke"]["id"].as_str().unwrap().to_string();
+    store_key(&w, ALICE, "attested-host").await;
+    let (guard, _seen) = hub(&w, hub_a.node_id, installed);
+
+    let before = chrono::Utc::now().timestamp_millis();
+    let host = call(
+        &w,
+        ALICE,
+        "aegis.edge.spoke.bootstrap",
+        json!({ "spoke_id": id, "release": release() }),
+    )
+    .await;
+    drop(guard);
+    assert_eq!(host["ok"], true, "{host}");
+
+    let issued = w.issuer.0.lock().clone();
+    assert_eq!(issued.len(), 1, "{issued:?}");
+    let (issued_in, attestation) = &issued[0];
+    let attestation = attestation
+        .as_ref()
+        .expect("the tool hands the issuer the orchestrator's attestation, not nothing");
+    assert_eq!(issued_in, &a);
+    assert_eq!(attestation.tenant, a.as_str(), "attested in Alice's tenant");
+    assert_eq!(attestation.principal, ALICE);
+    assert_eq!(attestation.via, "seal_session");
+    assert!(!attestation.reference.is_empty());
+    assert_eq!(attestation.method, ISSUE_ENROLLMENT_TOKEN_METHOD);
+    assert!(
+        attestation.expires_at_ms > before
+            && attestation.expires_at_ms
+                <= chrono::Utc::now().timestamp_millis() + MAX_LIFETIME.num_milliseconds(),
+        "expires within a minute: {attestation:?}"
+    );
+    assert_eq!(attestation.nonce.len(), 32, "16 random bytes in hex");
+
+    // The run's record names the attestation, never the token.
+    assert_eq!(host["enrollment_attestation"]["nonce"], attestation.nonce.as_str());
+    assert_eq!(host["enrollment_attestation"]["tenant"], a.as_str());
+    assert_eq!(host["enrollment_attestation"]["principal"], ALICE);
+    assert!(!host.to_string().contains(TOKEN_MARKER), "{host}");
 }
 
 async fn run_of(w: &World, sub: &str) -> uuid::Uuid {

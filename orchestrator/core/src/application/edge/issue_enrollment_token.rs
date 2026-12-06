@@ -21,6 +21,7 @@ use crate::domain::shared_kernel::TenantId;
 use crate::infrastructure::aegis_cluster_proto::{
     node_cluster_service_client::NodeClusterServiceClient, IssueEnrollmentTokenRequest,
 };
+use crate::infrastructure::cluster::call_attestation::{CallAttestation, CallAttestor};
 
 /// OpenBao Transit signing key name for edge enrollment tokens.
 ///
@@ -53,8 +54,21 @@ pub trait EnrollmentTokenIssuer: Send + Sync {
         &self,
         tenant_id: &TenantId,
         issued_to_sub: &str,
-        bearer_token: Option<&str>,
+        caller: EnrollmentCaller<'_>,
     ) -> Result<IssuedEnrollmentToken>;
+}
+
+/// Who asks for an enrollment token, as the relay coordinator is shown.
+#[derive(Debug, Clone, Copy)]
+pub enum EnrollmentCaller<'a> {
+    /// A REST caller, with their own bearer token.
+    Bearer(&'a str),
+    /// An MCP call or a workflow run: no person's token, the orchestrator's
+    /// SEAL attestation of the call instead (ADR-157 D12).
+    Attested(&'a CallAttestation),
+    /// A caller that presented nothing. A local signer issues; the relay
+    /// refuses.
+    Unauthenticated,
 }
 
 /// Output of [`EnrollmentTokenIssuer::issue`].
@@ -187,7 +201,7 @@ impl EnrollmentTokenIssuer for IssueEnrollmentToken {
         &self,
         tenant_id: &TenantId,
         issued_to_sub: &str,
-        _bearer_token: Option<&str>,
+        _caller: EnrollmentCaller<'_>,
     ) -> Result<IssuedEnrollmentToken> {
         IssueEnrollmentToken::issue(self, tenant_id, issued_to_sub).await
     }
@@ -204,9 +218,12 @@ impl EnrollmentTokenIssuer for IssueEnrollmentToken {
 /// Bearer token is forwarded in the `authorization` metadata key and the
 /// resolved tenant in `x-aegis-tenant` so the Relay's per-handler IAM
 /// validation authenticates against the same `UserIdentity` /
-/// `effective_tenant`.
+/// `effective_tenant`. A call with no person's token (an MCP call, a
+/// workflow run) carries this node's SEAL attestation instead, sealed by the
+/// [`CallAttestor`] given with [`Self::with_attestor`] (ADR-157 D12).
 pub struct RelayGrpcEnrollmentTokenIssuer {
     client: NodeClusterServiceClient<Channel>,
+    attestor: Option<Arc<CallAttestor>>,
 }
 
 impl RelayGrpcEnrollmentTokenIssuer {
@@ -221,7 +238,15 @@ impl RelayGrpcEnrollmentTokenIssuer {
         let channel = ep.connect_lazy();
         Ok(Self {
             client: NodeClusterServiceClient::new(channel),
+            attestor: None,
         })
+    }
+
+    /// Seal attestations with this node's SEAL signing key. Without one, an
+    /// attested call is refused here, before the relay is asked.
+    pub fn with_attestor(mut self, attestor: Arc<CallAttestor>) -> Self {
+        self.attestor = Some(attestor);
+        self
     }
 
     /// Construct directly from an existing channel — primarily for tests
@@ -229,7 +254,41 @@ impl RelayGrpcEnrollmentTokenIssuer {
     pub fn from_channel(channel: Channel) -> Self {
         Self {
             client: NodeClusterServiceClient::new(channel),
+            attestor: None,
         }
+    }
+
+    /// The request the relay is sent: the caller's credential and the
+    /// tenant in its metadata.
+    pub(crate) async fn request(
+        &self,
+        tenant_id: &TenantId,
+        issued_to_sub: &str,
+        caller: EnrollmentCaller<'_>,
+    ) -> Result<tonic::Request<IssueEnrollmentTokenRequest>> {
+        let mut req = tonic::Request::new(IssueEnrollmentTokenRequest {
+            issued_to: issued_to_sub.to_string(),
+        });
+        match caller {
+            EnrollmentCaller::Bearer(tok) => {
+                let header = format!("Bearer {tok}");
+                let value: MetadataValue<_> = header
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("invalid bearer token for metadata: {e}"))?;
+                req.metadata_mut().insert("authorization", value);
+            }
+            // Red: not yet built; the attestation is not sent.
+            EnrollmentCaller::Attested(_) => {
+                let _ = &self.attestor;
+            }
+            EnrollmentCaller::Unauthenticated => {}
+        }
+        let tenant_value: MetadataValue<_> = tenant_id
+            .as_str()
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid tenant id for metadata: {e}"))?;
+        req.metadata_mut().insert("x-aegis-tenant", tenant_value);
+        Ok(req)
     }
 }
 
@@ -239,24 +298,9 @@ impl EnrollmentTokenIssuer for RelayGrpcEnrollmentTokenIssuer {
         &self,
         tenant_id: &TenantId,
         issued_to_sub: &str,
-        bearer_token: Option<&str>,
+        caller: EnrollmentCaller<'_>,
     ) -> Result<IssuedEnrollmentToken> {
-        let mut req = tonic::Request::new(IssueEnrollmentTokenRequest {
-            issued_to: issued_to_sub.to_string(),
-        });
-        if let Some(tok) = bearer_token {
-            let header = format!("Bearer {tok}");
-            let value: MetadataValue<_> = header
-                .parse()
-                .map_err(|e| anyhow::anyhow!("invalid bearer token for metadata: {e}"))?;
-            req.metadata_mut().insert("authorization", value);
-        }
-        let tenant_value: MetadataValue<_> = tenant_id
-            .as_str()
-            .parse()
-            .map_err(|e| anyhow::anyhow!("invalid tenant id for metadata: {e}"))?;
-        req.metadata_mut().insert("x-aegis-tenant", tenant_value);
-
+        let req = self.request(tenant_id, issued_to_sub, caller).await?;
         let resp = self
             .client
             .clone()
@@ -657,7 +701,7 @@ mod tests {
         let issuer = RelayGrpcEnrollmentTokenIssuer::from_channel(channel);
         let tenant = TenantId::new("t-consumer").unwrap();
         let issued = issuer
-            .issue(&tenant, "alice", Some("caller-jwt"))
+            .issue(&tenant, "alice", EnrollmentCaller::Bearer("caller-jwt"))
             .await
             .expect("rpc must succeed");
 
