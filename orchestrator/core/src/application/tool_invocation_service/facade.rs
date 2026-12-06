@@ -242,6 +242,7 @@ impl ToolInvocationService {
             goal_service: None,
             schedule_service: None,
             host_state_service: None,
+            secret_writes: None,
             provider_state_service: None,
             spoke_service: None,
             enrollment_token_issuer: None,
@@ -3395,6 +3396,11 @@ impl ToolInvocationService {
                 )
                 .await,
             );
+        }
+        // The tenant's secrets: names listed, a write or delete only on its
+        // person's answer.
+        if super::secrets::SECRET_TOOLS.contains(&tool_name) {
+            return Some(self.invoke_aegis_secret_tool(tool_name, args, tenant_scope).await);
         }
         // AEGIS ADR-157 D10: the tenant's spokes, daemon release and
         // bootstrap through a hub.

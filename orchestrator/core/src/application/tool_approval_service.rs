@@ -62,6 +62,8 @@ pub enum ToolApprovalError {
     /// The request waited 72 hours with no answer; it is never run.
     #[error("approval request expired")]
     Expired,
+    #[error("{0} is answered on every call; it takes no standing allow")]
+    NoStandingAllow(String),
     #[error("approval store: {0}")]
     Repository(#[from] RepositoryError),
 }
@@ -142,6 +144,14 @@ pub enum GateOutcome {
 /// Runs a stored call through the dispatch stages after the gate, with the
 /// stored arguments, as the request's user. Implemented by the tool
 /// invocation service.
+/// What a gated call holds outside its stored request while it waits, such
+/// as the value of a secret's write, which is never stored with the request:
+/// discarded when the request is settled without running (denied, refused
+/// by a standing deny, or expired).
+pub trait HeldValues: Send + Sync {
+    fn discard(&self, request: &ToolApprovalRequest);
+}
+
 #[async_trait]
 pub trait ApprovedCallRunner: Send + Sync {
     async fn run_approved_call(&self, request: &ToolApprovalRequest) -> Result<Value, String>;
@@ -154,6 +164,8 @@ pub struct ToolApprovalService {
     /// 2026-10-21, R3 step 1): a policy stored for a tool by a former name
     /// of its server answers the call of the server's own tool.
     former_names: crate::domain::node_config::FormerNames,
+    /// What gated calls hold outside their stored requests.
+    held: Option<Arc<dyn HeldValues>>,
 }
 
 impl ToolApprovalService {
@@ -162,6 +174,20 @@ impl ToolApprovalService {
             repo,
             event_bus,
             former_names: Default::default(),
+            held: None,
+        }
+    }
+
+    /// What gated calls hold outside their stored requests, discarded when
+    /// a request is settled without running.
+    pub fn with_held_values(mut self, held: Arc<dyn HeldValues>) -> Self {
+        self.held = Some(held);
+        self
+    }
+
+    fn discard_held(&self, request: &ToolApprovalRequest) {
+        if let Some(held) = &self.held {
+            held.discard(request);
         }
     }
 
@@ -236,6 +262,7 @@ impl ToolApprovalService {
             request.policy_id = Some(policy.id);
             request.decided_at = Some(now);
             self.repo.insert_request(&request).await?;
+            self.discard_held(&request);
             tracing::info!(
                 approval_id = %request.id,
                 policy_id = %policy.id,
@@ -359,6 +386,7 @@ impl ToolApprovalService {
                 {
                     self.publish_decided(&expired);
                 }
+                self.discard_held(&request);
                 return Err(ToolApprovalError::Expired);
             }
             ToolApprovalStatus::Pending => {}
@@ -380,6 +408,9 @@ impl ToolApprovalService {
             });
         };
         self.publish_decided(&decided);
+        if !decision.runs_the_call() {
+            self.discard_held(&decided);
+        }
 
         if let Some(effect) = decision.policy_effect() {
             let policy = ToolApprovalPolicy {
@@ -456,6 +487,7 @@ impl ToolApprovalService {
         let expired = self.repo.expire_pending_before(cutoff, now).await?;
         for request in &expired {
             self.publish_decided(request);
+            self.discard_held(request);
         }
         Ok(expired.len())
     }
