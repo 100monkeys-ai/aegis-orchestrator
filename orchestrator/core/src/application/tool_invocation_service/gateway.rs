@@ -269,19 +269,19 @@ impl ToolInvocationService {
         Ok(llm_timeout_seconds_of(&agent))
     }
 
-    /// The agent's iteration bound as the supervisor reads it.
-    pub(crate) async fn agent_iteration_timeout(
+    /// The agent's execution strategy as the supervisor reads it: its
+    /// iteration bound and its judges' time, from which a later try's clock
+    /// is derived (`supervisor::later_try_clock`).
+    pub(crate) async fn agent_execution_strategy(
         &self,
         tenant_id: &TenantId,
         agent_id: AgentId,
-    ) -> anyhow::Result<std::time::Duration> {
+    ) -> anyhow::Result<crate::domain::agent::ExecutionStrategy> {
         let agent = self
             .agent_lifecycle
             .get_agent_visible(tenant_id, agent_id)
             .await?;
-        Ok(crate::domain::supervisor::iteration_timeout(
-            &agent.manifest.spec.execution.clone().unwrap_or_default(),
-        ))
+        Ok(agent.manifest.spec.execution.clone().unwrap_or_default())
     }
 
     /// The agent's call budget for one try (`spec.execution.max_tool_calls`,

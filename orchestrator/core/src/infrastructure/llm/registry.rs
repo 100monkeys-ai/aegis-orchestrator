@@ -5,8 +5,9 @@
 //! `ProviderRegistry` resolves model aliases (e.g. `"default"`, `"fast"`,
 //! `"smart"`) to real `LLMProvider` adapters at runtime based on node config.
 //! Includes retry-with-exponential-backoff and one-level fallback: an alias's
-//! own `fallback_alias` after the provider's time limit, else the node-wide
-//! `fallback_provider`.
+//! own `fallback_alias` after the provider's time limit or an empty
+//! generation, else the node-wide `fallback_provider`. An empty generation
+//! is never sent to the same model again.
 
 use crate::domain::llm::{
     ChatMessage, ChatResponse, GenerationOptions, GenerationResponse, LLMError, LLMProvider,
@@ -224,6 +225,10 @@ pub enum PrimaryFailure {
     TimeLimit,
     /// Any other error, which never reaches the fallback alias (ADR-130 D2).
     Error,
+    /// Returned no text and no tool call: the alias fails over to its
+    /// fallback alias at once, never sending the request to the same model
+    /// again.
+    EmptyGeneration,
     /// The provider's rate limit or unavailability outlasted the call's
     /// retries and ended the try, which is not counted (AEGIS ADR-141,
     /// Update of 2026-10-15 `upstream-rate-limit-spends-no-try`, clause 2,
@@ -402,6 +407,7 @@ impl ModelCallFailure {
         let primary = match report.primary {
             PrimaryFailure::Silent { secs } => format!("gave no answer within {secs} s"),
             PrimaryFailure::TimeLimit => "was ended by the provider at its time limit".to_string(),
+            PrimaryFailure::EmptyGeneration => "returned no text and no tool call".to_string(),
             PrimaryFailure::Error | PrimaryFailure::EndedTheTryUpstream => "failed".to_string(),
         };
         let outcome = match &fallback.outcome {
@@ -469,6 +475,9 @@ enum PrimaryEnd {
     TimeLimit(LLMError, tokio::time::Instant),
     /// The last failed retry of another retryable error.
     Exhausted(LLMError),
+    /// The model returned no text and no tool call: the same request is not
+    /// sent to it again; the alias fails over to its next model.
+    Empty(LLMError),
     /// A bounded call's attempt window ran out with no answer, ended by
     /// the shortest of its bounds.
     Elapsed {
@@ -638,6 +647,18 @@ fn empty_generation_fault(
         )),
         _ => None,
     }
+}
+
+/// An empty generation on an alias with no other model to fail over to:
+/// the error says so, so the failure is not read as a retry budget spent.
+fn only_model_note(empty: LLMError, alias: &str, model: &str) -> LLMError {
+    with_fallback_note(
+        empty,
+        &format!(
+            "alias '{alias}' has only one model ('{model}') and names no fallback_alias, \
+             so there is no other model to fail over to"
+        ),
+    )
 }
 
 impl ProviderRegistry {
@@ -1170,19 +1191,27 @@ impl ProviderRegistry {
                     Err(_) => return PrimaryEnd::Elapsed { end: w.end },
                 },
                 None => attempt_call.await,
-            }
-            .and_then(|response| {
-                match empty_generation_fault(
-                    &response,
+            };
+            // An empty generation is the model's, not the moment's: the same
+            // request is not sent to the same model again; the alias fails
+            // over to its next model.
+            if let Ok(response) = &outcome {
+                if let Some(fault) = empty_generation_fault(
+                    response,
                     alias,
                     model_name,
                     attempt + 1,
                     self.max_retries,
                 ) {
-                    Some(fault) => Err(fault),
-                    None => Ok(response),
+                    warn!(
+                        "LLM empty generation; not sent again to this model: alias='{}', model='{}', attempt={}, reason='no text and no tool call'",
+                        alias,
+                        model_name,
+                        attempt + 1
+                    );
+                    return PrimaryEnd::Empty(fault);
                 }
-            });
+            }
             match outcome {
                 Ok(response) => {
                     info!(
@@ -1366,10 +1395,26 @@ impl ProviderRegistry {
             // different model, is tried as after the last retry. An alias
             // naming its own fallback alias goes there after the time limit
             // only, and never to the node-wide fallback.
+            let mut empty = false;
             let (time_limit, last_error) = match end {
                 PrimaryEnd::Answer(r) => return Ok(r),
                 PrimaryEnd::NonRetryable(e) => return Err(e),
                 PrimaryEnd::TimeLimit(t, _) => (Some(t), None),
+                // An empty generation fails over to the alias's own
+                // fallback alias, else to the node-wide fallback.
+                PrimaryEnd::Empty(e) => {
+                    if let Some(own) = self.alias_fallbacks.get(alias) {
+                        info!(
+                            "LLM empty generation; failing over: alias='{}', model='{}', fallback_alias='{}', fallback_model='{}'",
+                            alias, model_name, own.alias, own.model
+                        );
+                        return self
+                            .chat_on_fallback_alias(alias, own, e, messages, tools, options)
+                            .await;
+                    }
+                    empty = true;
+                    (None, Some(e))
+                }
                 PrimaryEnd::Exhausted(e) if sent.load(std::sync::atomic::Ordering::Relaxed) > 0 => {
                     (None, Some(e))
                 }
@@ -1393,7 +1438,15 @@ impl ProviderRegistry {
                 };
             }
             if let Some((fallback_model, fallback)) = &self.fallback_provider {
-                info!("Trying fallback provider (model='{}')", fallback_model);
+                let reason = if empty {
+                    "empty generation"
+                } else {
+                    "retries spent"
+                };
+                info!(
+                    "Trying fallback provider: alias='{}', model='{}', reason='{}'",
+                    alias, fallback_model, reason
+                );
                 let attempt_call = self.bounded_attempt(
                     alias,
                     fallback_model,
@@ -1425,9 +1478,14 @@ impl ProviderRegistry {
                     }),
                 };
             }
-            Err(time_limit
+            let error = time_limit
                 .or(last_error)
-                .unwrap_or_else(|| LLMError::Provider("Unknown error".into())))
+                .unwrap_or_else(|| LLMError::Provider("Unknown error".into()));
+            Err(if empty {
+                only_model_note(error, alias, model_name)
+            } else {
+                error
+            })
         };
 
         // A bounded call is ended by its attempt windows and its retries'
@@ -1563,8 +1621,17 @@ impl ProviderRegistry {
                 Some(bound),
             )
             .await;
-        let primary_error = match end {
+        let (primary_error, primary) = match end {
             PrimaryEnd::Answer(r) => return Ok(r),
+            // An empty generation goes to the fallback alias at once, as a
+            // silent primary does.
+            PrimaryEnd::Empty(e) => {
+                info!(
+                    "LLM empty generation; failing over: alias='{}', model='{}', fallback_alias='{}', fallback_model='{}'",
+                    alias, model_name, own.alias, own.model
+                );
+                (e, PrimaryFailure::EmptyGeneration)
+            }
             PrimaryEnd::NonRetryable(e) | PrimaryEnd::Exhausted(e) => {
                 return Err(ModelCallFailure {
                     error: e,
@@ -1607,17 +1674,21 @@ impl ProviderRegistry {
                     ),
                 });
             }
-            PrimaryEnd::Elapsed { .. } => llm_timeout_error(alias, llm_timeout),
+            PrimaryEnd::Elapsed { .. } => {
+                warn!(
+                    "LLM silent primary: alias='{}', model='{}', no answer within the agent's {}s",
+                    alias,
+                    model_name,
+                    llm_timeout.as_secs()
+                );
+                (
+                    llm_timeout_error(alias, llm_timeout),
+                    PrimaryFailure::Silent {
+                        secs: llm_timeout.as_secs(),
+                    },
+                )
+            }
         };
-        let primary = PrimaryFailure::Silent {
-            secs: llm_timeout.as_secs(),
-        };
-        warn!(
-            "LLM silent primary: alias='{}', model='{}', no answer within the agent's {}s",
-            alias,
-            model_name,
-            llm_timeout.as_secs()
-        );
 
         let bound = self
             .llm_attempt_timeout_secs
@@ -2562,7 +2633,12 @@ mod tests {
             .create_async()
             .await;
         let manifest = alias_fallback_manifest(
-            &alias_fallback_providers(&smart.url(), &coder.url(), None, r#"fallback_alias: "coder""#),
+            &alias_fallback_providers(
+                &smart.url(),
+                &coder.url(),
+                None,
+                r#"fallback_alias: "coder""#,
+            ),
             ALIAS_FALLBACK_SELECTION,
         );
         let registry = alias_fallback_registry(&manifest);
@@ -2611,7 +2687,12 @@ mod tests {
             .create_async()
             .await;
         let manifest = alias_fallback_manifest(
-            &alias_fallback_providers(&smart.url(), &coder.url(), None, r#"fallback_alias: "coder""#),
+            &alias_fallback_providers(
+                &smart.url(),
+                &coder.url(),
+                None,
+                r#"fallback_alias: "coder""#,
+            ),
             ALIAS_FALLBACK_SELECTION,
         );
         let registry = alias_fallback_registry(&manifest);

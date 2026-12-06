@@ -47,7 +47,10 @@ impl ScriptedRuntime {
 #[async_trait]
 impl AgentRuntime for ScriptedRuntime {
     async fn spawn(&self, _config: RuntimeConfig) -> Result<InstanceId, RuntimeError> {
-        Ok(InstanceId::new(format!("instance-{}", *self.executes.lock().await + 1)))
+        Ok(InstanceId::new(format!(
+            "instance-{}",
+            *self.executes.lock().await + 1
+        )))
     }
 
     async fn execute(
@@ -211,7 +214,10 @@ async fn a_retry_runs_on_what_is_left_of_the_bound() {
         )
         .await;
     assert_eq!(*runtime.executes.lock().await, 2, "the second try ran");
-    assert!(result.is_ok(), "the second try's answer ends it: {result:?}");
+    assert!(
+        result.is_ok(),
+        "the second try's answer ends it: {result:?}"
+    );
 }
 
 /// The second try is held to its derived clock (90 s of the 181 s left),
