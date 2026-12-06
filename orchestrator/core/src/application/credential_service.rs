@@ -1440,6 +1440,7 @@ impl ToolCredentialSource for StandardCredentialManagementService {
         let url = binding.metadata.service_url.clone().unwrap_or_default();
         let template = binding.metadata.credential_template.clone();
         let binding_id = binding.id;
+        let label = binding.metadata.label.clone();
         let Some(value) = self.binding_secret(binding, ValueReader::Platform).await? else {
             return Ok(None);
         };
@@ -1483,6 +1484,7 @@ impl ToolCredentialSource for StandardCredentialManagementService {
         };
         Ok(Some(OwnMcpHandover {
             binding_id,
+            label,
             server_url,
             headers,
         }))

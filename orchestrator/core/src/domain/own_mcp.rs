@@ -153,8 +153,102 @@ pub fn binding_required_sentence(name: &str) -> String {
 
 pub fn name_refusal(name: &str) -> String {
     format!(
-        "The server's name must be 1 to 40 lowercase letters, digits and hyphens; its tools are called {name}.<tool>."
+        "The server's name must be 1 to 40 lowercase letters, digits and hyphens; its tools are called {name}-<scope id>.<tool>."
     )
+}
+
+// ---------------------------------------------------------------------------
+// Tool families (AEGIS ADR-137 Update 2026-12-05 N1 to N3)
+// ---------------------------------------------------------------------------
+
+/// The length of a scope's short id.
+pub const SHORT_ID_LEN: usize = 8;
+
+/// Between an own server's name and its scope's short id. A hyphen, the
+/// one separator the SEAL gateway admits in a server's name.
+pub const FAMILY_SEPARATOR: char = '-';
+
+/// The id that owns an own server's scope (N1): the person's user id for a
+/// personal server, the team's tenant id (`t-<team id>`) for a team server,
+/// the tenant id for a tenant server.
+pub fn scope_owner_id(
+    scope: &crate::domain::credential::CredentialScope,
+    owner_user_id: &str,
+    tenant_id: &crate::domain::shared_kernel::TenantId,
+) -> String {
+    use crate::domain::credential::CredentialScope;
+    match scope {
+        CredentialScope::Personal => owner_user_id.to_string(),
+        CredentialScope::Team { team_id } => format!("t-{team_id}"),
+        CredentialScope::Tenant => tenant_id.as_str().to_string(),
+    }
+}
+
+/// A scope's short id (N1, N2): the first [`SHORT_ID_LEN`] hex characters
+/// of its owner id, read past a `t-` or `u-` prefix and its hyphens, as a
+/// git commit's short sha. An id that does not begin with that many hex
+/// characters (a slug tenant) takes them from the SHA-256 of the id.
+pub fn short_id(owner_id: &str) -> String {
+    let bare = owner_id
+        .strip_prefix("t-")
+        .or_else(|| owner_id.strip_prefix("u-"))
+        .unwrap_or(owner_id);
+    let hex: String = bare
+        .chars()
+        .filter(|c| *c != '-')
+        .take(SHORT_ID_LEN)
+        .collect();
+    if hex.len() == SHORT_ID_LEN && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return hex.to_ascii_lowercase();
+    }
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(owner_id.as_bytes()))[..SHORT_ID_LEN].to_string()
+}
+
+/// An own server's tool family (N1): its name, then its scope's short id.
+/// Always, never only on a collision, so adding a server in another scope
+/// renames no one's tools.
+pub fn own_family(name: &str, short: &str) -> String {
+    format!("{name}{FAMILY_SEPARATOR}{short}")
+}
+
+/// The name a family carries, given its scope's short id.
+pub fn own_name_of<'a>(family: &'a str, short: &str) -> &'a str {
+    family
+        .strip_suffix(short)
+        .and_then(|rest| rest.strip_suffix(FAMILY_SEPARATOR))
+        .unwrap_or(family)
+}
+
+/// The name an own server's binding carries: its provider (the family)
+/// without its scope's short id.
+pub fn binding_own_name(binding: &crate::domain::credential::UserCredentialBinding) -> String {
+    let owner = scope_owner_id(&binding.scope, &binding.owner_user_id, &binding.tenant_id);
+    own_name_of(binding.provider.as_str(), &short_id(&owner)).to_string()
+}
+
+/// N3: a second server of one name in one scope.
+pub fn duplicate_name_refusal(name: &str, existing_label: &str) -> String {
+    format!(
+        "This scope already has a server named '{name}' ('{existing_label}'); choose another name."
+    )
+}
+
+/// N2: another scope's short id is the same.
+pub fn short_id_clash_refusal(short: &str) -> String {
+    format!(
+        "Another scope's servers already carry the short id {short}, so this server's tools could not be told from theirs. It was not added."
+    )
+}
+
+/// N4: a tool's description as the model reads it, naming the server by its
+/// label and by its full name.
+pub fn own_tool_description(label: &str, family: &str, description: &str) -> String {
+    if description.is_empty() {
+        format!("[{label}, server {family}]")
+    } else {
+        format!("[{label}, server {family}] {description}")
+    }
 }
 
 pub fn reserved_refusal(name: &str) -> String {
@@ -202,6 +296,8 @@ pub struct CredentialTemplate {
 #[derive(Debug, Clone)]
 pub struct OwnMcpHandover {
     pub binding_id: crate::domain::credential::CredentialBindingId,
+    /// The server's label, which the model reads beside its full name (N4).
+    pub label: String,
     pub server_url: String,
     pub headers: Vec<(String, String)>,
 }
@@ -500,6 +596,48 @@ mod tests {
     }
 
     #[test]
+    fn a_scopes_short_id_is_its_owner_ids_first_eight_hex_characters() {
+        assert_eq!(short_id("d7f81700-35d3-49b6-b237-c391ccc19035"), "d7f81700");
+        assert_eq!(short_id("t-465fa94f-36a6-464b-b82d-88f2bc07b03e"), "465fa94f");
+        assert_eq!(short_id("u-d7f8170035d349b6b237c391ccc19035"), "d7f81700");
+        assert_eq!(short_id("D7F81700-35d3"), "d7f81700");
+        // A slug has no hex prefix: its short id is fixed, and as long.
+        let slug = short_id("zaru-consumer");
+        assert_eq!(slug.len(), SHORT_ID_LEN);
+        assert!(slug.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(slug, short_id("zaru-consumer"));
+    }
+
+    #[test]
+    fn a_family_is_the_name_and_the_scopes_short_id_and_gives_the_name_back() {
+        use crate::domain::credential::CredentialScope;
+        use crate::domain::shared_kernel::TenantId;
+        let tenant = TenantId::from_string("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+        let team = uuid::Uuid::parse_str("465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let personal = scope_owner_id(
+            &CredentialScope::Personal,
+            "d7f81700-35d3-49b6-b237-c391ccc19035",
+            &tenant,
+        );
+        let team_owner = scope_owner_id(&CredentialScope::Team { team_id: team }, "x", &tenant);
+        assert_eq!(team_owner, "t-465fa94f-36a6-464b-b82d-88f2bc07b03e");
+        assert_eq!(
+            own_family("stripe", &short_id(&personal)),
+            "stripe-d7f81700"
+        );
+        assert_eq!(own_family("stripe-live", &short_id(&team_owner)), "stripe-live-465fa94f");
+        assert_eq!(own_name_of("stripe-live-465fa94f", "465fa94f"), "stripe-live");
+    }
+
+    #[test]
+    fn the_model_reads_the_label_and_the_full_name() {
+        assert_eq!(
+            own_tool_description("Stripe (live)", "stripe-live-465fa94f", "Create a charge."),
+            "[Stripe (live), server stripe-live-465fa94f] Create a charge."
+        );
+    }
+
+    #[test]
     fn a_personal_token_is_a_bearer_header_and_not_refused() {
         let prepared = prepare(
             "linear",
@@ -563,7 +701,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err.sentence(),
-            "The server's name must be 1 to 40 lowercase letters, digits and hyphens; its tools are called GitHub.<tool>."
+            "The server's name must be 1 to 40 lowercase letters, digits and hyphens; its tools are called GitHub-<scope id>.<tool>."
         );
     }
 

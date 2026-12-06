@@ -7,14 +7,16 @@
 use aegis_orchestrator_core::application::credential_service::{
     CredentialActor, CredentialManagementService, OAuthProviderRegistry,
     StandardCredentialManagementService, StoreOwnMcpServer, ToolCredentialSource,
+    UpdateOwnMcpServer,
 };
 use aegis_orchestrator_core::domain::credential::{
     CredentialBindingId, CredentialBindingRepository, CredentialGrant, CredentialProvider,
     CredentialScope, OAuthPendingState, UserCredentialBinding,
 };
 use aegis_orchestrator_core::domain::own_mcp::{
-    CredentialTemplate, OwnMcpListFailure, OwnMcpListRequest, OwnMcpListing, OwnMcpRefusal,
-    OwnMcpTool, EMPTY_TOKEN, FORBIDDEN, URL_REFUSAL,
+    duplicate_name_refusal, own_family, short_id, short_id_clash_refusal, CredentialTemplate,
+    OwnMcpListFailure, OwnMcpListRequest, OwnMcpListing, OwnMcpRefusal, OwnMcpTool, EMPTY_TOKEN,
+    FORBIDDEN, URL_REFUSAL,
 };
 use aegis_orchestrator_core::domain::repository::RepositoryError;
 use aegis_orchestrator_core::domain::secrets::{AccessContext, SensitiveString};
@@ -79,6 +81,19 @@ impl CredentialBindingRepository for Bindings {
             .await
             .iter()
             .filter(|b| &b.tenant_id == tenant_id)
+            .cloned()
+            .collect())
+    }
+    async fn find_by_provider_suffix(
+        &self,
+        suffix: &str,
+    ) -> anyhow::Result<Vec<UserCredentialBinding>> {
+        Ok(self
+            .0
+            .read()
+            .await
+            .iter()
+            .filter(|b| b.provider.as_str().ends_with(suffix))
             .cloned()
             .collect())
     }
@@ -281,6 +296,12 @@ fn tenant_of(sub: &str) -> TenantId {
     TenantId::for_consumer_user(sub).expect("a person's tenant")
 }
 
+/// The family `name` takes in the scope owned by `owner_id` (ADR-137
+/// Update 2026-12-05 N1).
+fn family(owner_id: &str, name: &str) -> String {
+    own_family(name, &short_id(owner_id))
+}
+
 fn personal(owner: &str, name: &str, token: Option<&str>) -> StoreOwnMcpServer {
     StoreOwnMcpServer {
         owner_user_id: owner.to_string(),
@@ -340,7 +361,7 @@ async fn a_personal_server_is_stored_for_its_owner_and_hidden_from_another_perso
     let alice = tenant_of(ALICE);
     let handover = vault
         .service
-        .own_mcp_handover(&alice, ALICE, "acme", None)
+        .own_mcp_handover(&alice, ALICE, &family(ALICE, "acme"), None)
         .await
         .unwrap()
         .expect("the owner may call it");
@@ -356,7 +377,7 @@ async fn a_personal_server_is_stored_for_its_owner_and_hidden_from_another_perso
     let bob = tenant_of(BOB);
     assert!(vault
         .service
-        .own_mcp_handover(&bob, BOB, "acme", None)
+        .own_mcp_handover(&bob, BOB, &family(ALICE, "acme"), None)
         .await
         .unwrap()
         .is_none());
@@ -484,7 +505,12 @@ async fn a_team_or_tenant_server_is_stored_only_by_an_owner_or_admin() {
 
     let outsider = tenant_of("own-mcp-outsider");
     assert!(service
-        .own_mcp_handover(&outsider, "own-mcp-outsider", "acme", None)
+        .own_mcp_handover(
+            &outsider,
+            "own-mcp-outsider",
+            &family(&format!("t-{team_id}"), "acme"),
+            None,
+        )
         .await
         .unwrap()
         .is_none());
@@ -554,7 +580,7 @@ async fn a_template_stores_the_json_as_value_and_hands_headers() {
     assert!(binding.metadata.credential_template.is_some());
     let handover = vault
         .service
-        .own_mcp_handover(&tenant_of(ALICE), ALICE, "acme", None)
+        .own_mcp_handover(&tenant_of(ALICE), ALICE, &family(ALICE, "acme"), None)
         .await
         .unwrap()
         .expect("handover");
@@ -700,4 +726,202 @@ async fn a_replaced_secret_is_checked_against_the_template_and_listed() {
         seen.last().cloned().unwrap(),
         vec![("Authorization".to_string(), "Bearer fresh".to_string())]
     );
+}
+
+// ------------------------------------------------------------------------
+// AEGIS ADR-137, Update of 2026-12-05: own-server tool names carry the
+// owning scope's short id (N1 to N5).
+
+/// N1, N4: the stored server's tools are its name and its scope's short id,
+/// the handover carries its label, and the listing was asked for the family.
+#[tokio::test]
+async fn an_own_servers_tools_carry_its_scopes_short_id() {
+    let vault = vault();
+    let binding = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "stripe", Some("sekret")))
+        .await
+        .expect("stored");
+    assert_eq!(binding.provider.as_str(), family(ALICE, "stripe"));
+    assert_ne!(binding.provider.as_str(), "stripe");
+    let handover = vault
+        .service
+        .own_mcp_handover(&tenant_of(ALICE), ALICE, &family(ALICE, "stripe"), None)
+        .await
+        .unwrap()
+        .expect("the owner may call it by its family");
+    assert_eq!(handover.label, "Notes");
+    assert!(vault
+        .service
+        .own_mcp_handover(&tenant_of(ALICE), ALICE, "stripe", None)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// N1, N3: several servers of one scope, distinct by name, stay distinct;
+/// one name in two scopes is two families.
+#[tokio::test]
+async fn servers_distinct_by_name_or_scope_are_distinct_families() {
+    let vault = vault();
+    let live = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "stripe-live", Some("sekret")))
+        .await
+        .expect("stripe-live stored");
+    let test = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "stripe-test", Some("sekret")))
+        .await
+        .expect("stripe-test stored");
+    let bobs = vault
+        .service
+        .store_own_mcp_server(personal(BOB, "stripe-live", Some("sekret")))
+        .await
+        .expect("bob's stripe-live stored");
+    assert_eq!(live.provider.as_str(), family(ALICE, "stripe-live"));
+    assert_eq!(test.provider.as_str(), family(ALICE, "stripe-test"));
+    assert_eq!(bobs.provider.as_str(), family(BOB, "stripe-live"));
+    assert_ne!(live.provider, bobs.provider);
+}
+
+/// N3: a second server of one name in one scope is refused at add, naming
+/// the existing server, before anything is dialled or stored.
+#[tokio::test]
+async fn a_duplicate_name_in_one_scope_is_refused_at_add() {
+    let vault = vault();
+    vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "stripe", Some("sekret")))
+        .await
+        .expect("the first is stored");
+    let dialled = vault.listing.calls.load(Ordering::SeqCst);
+    let err = vault
+        .service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            label: "Stripe again".to_string(),
+            ..personal(ALICE, "stripe", Some("sekret"))
+        })
+        .await
+        .expect_err("a second 'stripe' in alice's scope was stored");
+    assert_eq!(err.sentence(), duplicate_name_refusal("stripe", "Notes"));
+    assert_eq!(vault.listing.calls.load(Ordering::SeqCst), dialled);
+    assert_eq!(
+        vault
+            .bindings
+            .find_by_owner(&tenant_of(ALICE), ALICE)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// N3: a rename onto another server's name in the same scope is refused,
+/// naming it, and the renamed server is unchanged.
+#[tokio::test]
+async fn a_duplicate_name_in_one_scope_is_refused_at_rename() {
+    let vault = vault();
+    vault
+        .service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            label: "Live".to_string(),
+            ..personal(ALICE, "stripe-live", Some("sekret"))
+        })
+        .await
+        .expect("stripe-live stored");
+    let test = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "stripe-test", Some("sekret")))
+        .await
+        .expect("stripe-test stored");
+    let err = vault
+        .service
+        .update_own_mcp_server(
+            &alice(),
+            &test.id,
+            UpdateOwnMcpServer {
+                name: Some("stripe-live".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("the rename onto stripe-live was kept");
+    assert_eq!(err.sentence(), duplicate_name_refusal("stripe-live", "Live"));
+    let kept = vault
+        .bindings
+        .find_by_id(&test.id)
+        .await
+        .unwrap()
+        .expect("still stored");
+    assert_eq!(kept.provider.as_str(), family(ALICE, "stripe-test"));
+
+    // Renamed to a free name, it takes that name's family.
+    let renamed = vault
+        .service
+        .update_own_mcp_server(
+            &alice(),
+            &test.id,
+            UpdateOwnMcpServer {
+                name: Some("stripe-sandbox".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a free name is taken");
+    assert_eq!(renamed.provider.as_str(), family(ALICE, "stripe-sandbox"));
+}
+
+/// N2: two scopes whose short ids are the same: the second server is
+/// refused at creation with the reason.
+#[tokio::test]
+async fn a_short_id_clash_between_two_scopes_refuses_the_second_server() {
+    const FIRST: &str = "3f2a91c0-0000-4000-8000-000000000001";
+    const SECOND: &str = "3f2a91c0-0000-4000-8000-000000000002";
+    assert_eq!(short_id(FIRST), short_id(SECOND));
+    let vault = vault();
+    vault
+        .service
+        .store_own_mcp_server(personal(FIRST, "stripe", Some("sekret")))
+        .await
+        .expect("the first scope's server is stored");
+    let err = vault
+        .service
+        .store_own_mcp_server(personal(SECOND, "notes", Some("sekret")))
+        .await
+        .expect_err("a second scope with the same short id was stored");
+    assert_eq!(err.sentence(), short_id_clash_refusal("3f2a91c0"));
+    assert!(vault
+        .bindings
+        .find_by_owner(&tenant_of(SECOND), SECOND)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// N5: the label is edited at any time with no dial, and the family stays.
+#[tokio::test]
+async fn a_label_edit_changes_no_family_and_dials_nothing() {
+    let vault = vault();
+    let binding = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "stripe", Some("sekret")))
+        .await
+        .expect("stored");
+    let dialled = vault.listing.calls.load(Ordering::SeqCst);
+    let edited = vault
+        .service
+        .update_own_mcp_server(
+            &alice(),
+            &binding.id,
+            UpdateOwnMcpServer {
+                label: Some("Stripe (live account)".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the label is edited");
+    assert_eq!(edited.metadata.label, "Stripe (live account)");
+    assert_eq!(edited.provider, binding.provider);
+    assert_eq!(vault.listing.calls.load(Ordering::SeqCst), dialled);
 }
