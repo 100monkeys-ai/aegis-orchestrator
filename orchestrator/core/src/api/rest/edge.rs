@@ -2201,12 +2201,14 @@ fn rings(
         .resolver
         .rings()
         .ok_or_else(|| ApiError::internal("hub rings need the orchestrator's database"))?;
-    Ok(crate::application::edge::manage_rings::ManageRingsService::new(
-        s.edge_repo.clone(),
-        s.resolver.spokes().clone(),
-        repo.clone(),
-        s.connection_registry.clone(),
-    ))
+    Ok(
+        crate::application::edge::manage_rings::ManageRingsService::new(
+            s.edge_repo.clone(),
+            s.resolver.spokes().clone(),
+            repo.clone(),
+            s.connection_registry.clone(),
+        ),
+    )
 }
 
 fn ring_error(e: crate::application::edge::manage_rings::RingError) -> ApiError {

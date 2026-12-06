@@ -2518,9 +2518,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         // ring's effective hub, and every process heals the rings; a step
         // recorded first by another process is dropped.
         let ring_repo: Arc<dyn aegis_orchestrator_core::domain::edge_ring::HubRingRepository> =
-            Arc::new(aegis_orchestrator_core::infrastructure::edge::PgHubRingRepository::new(
-                pool.clone(),
-            ));
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::edge::PgHubRingRepository::new(
+                    pool.clone(),
+                ),
+            );
         let resolver = Arc::new(
             EdgeFleetResolver::new(
                 edge_repo.clone(),

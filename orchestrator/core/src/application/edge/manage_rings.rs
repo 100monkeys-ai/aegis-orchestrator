@@ -109,9 +109,11 @@ impl ManageRingsService {
                 Some(_) => {}
             }
         }
-        let spokes = self.spokes.list_by_tenant(tenant).await.map_err(|e| {
-            RingError::Repository(e.to_string())
-        })?;
+        let spokes = self
+            .spokes
+            .list_by_tenant(tenant)
+            .await
+            .map_err(|e| RingError::Repository(e.to_string()))?;
         problems.extend(missing_trust(&ring.members, &spokes));
         if !problems.is_empty() {
             return Err(RingError::Invalid(problems));
@@ -176,10 +178,9 @@ impl ManageRingsService {
             let with_entries: Vec<(RingMove, Option<NodeId>)> = moves
                 .iter()
                 .map(|m| {
-                    let entry = m
-                        .to
-                        .and_then(|to| entry_for(&spokes, &to, &m.member))
-                        .map(|s| s.id);
+                    let entry =
+                        m.to.and_then(|to| entry_for(&spokes, &to, &m.member))
+                            .map(|s| s.id);
                     (m.clone(), entry)
                 })
                 .collect();

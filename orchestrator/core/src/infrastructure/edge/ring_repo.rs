@@ -14,8 +14,8 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::domain::edge_ring::{
-    HubRing, HubRingRepository, MemberHealth, MoveReason, RingMove, RingMoveRecord,
-    RingRepoError, RingState,
+    HubRing, HubRingRepository, MemberHealth, MoveReason, RingMove, RingMoveRecord, RingRepoError,
+    RingState,
 };
 use crate::domain::shared_kernel::{NodeId, TenantId};
 
@@ -34,13 +34,12 @@ impl PgHubRingRepository {
     async fn state_of(&self, row: &PgRow) -> Result<RingState, RingRepoError> {
         let ring = row_to_ring(row)?;
         let revision: i64 = row.try_get("revision").map_err(other)?;
-        let rows = sqlx::query(
-            "SELECT * FROM edge_hub_ring_members WHERE ring_id = $1 ORDER BY position",
-        )
-        .bind(ring.id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(other)?;
+        let rows =
+            sqlx::query("SELECT * FROM edge_hub_ring_members WHERE ring_id = $1 ORDER BY position")
+                .bind(ring.id)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(other)?;
         let health = rows
             .iter()
             .map(|r| {
@@ -330,7 +329,10 @@ impl HubRingRepository for PgHubRingRepository {
                             .try_get::<Option<Uuid>, _>("from_hub")
                             .map_err(other)?
                             .map(NodeId),
-                        to: r.try_get::<Option<Uuid>, _>("to_hub").map_err(other)?.map(NodeId),
+                        to: r
+                            .try_get::<Option<Uuid>, _>("to_hub")
+                            .map_err(other)?
+                            .map(NodeId),
                         reason: parse_reason(&reason),
                         at: r.try_get("at").map_err(other)?,
                     },

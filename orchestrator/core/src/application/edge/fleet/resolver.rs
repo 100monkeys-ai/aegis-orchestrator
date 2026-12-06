@@ -317,8 +317,26 @@ pub fn choose_route<'a>(
     daemon: &NodeId,
     live: impl Fn(&NodeId) -> bool,
 ) -> Option<&'a Spoke> {
-    // Stand-in until the implementation lands (red first).
-    let _ = ring.map(|r| effective_hub(&r.ring.members, daemon, |_| false));
-    let _ = live;
-    entries.first()
+    let usable: Vec<&Spoke> = entries.iter().filter(|s| s.hub != *daemon).collect();
+    let entry = |hub: &NodeId| usable.iter().copied().find(|s| s.hub == *hub);
+    if let Some(state) = ring {
+        let assigned = state.hub_of(daemon).flatten();
+        if let Some(e) = assigned.filter(&live).and_then(|h| entry(&h)) {
+            return Some(e);
+        }
+        let nearest = effective_hub(&state.ring.members, daemon, |m| {
+            live(m) && entry(m).is_some()
+        });
+        if let Some(e) = nearest.and_then(|h| entry(&h)) {
+            return Some(e);
+        }
+        if let Some(e) = assigned.and_then(|h| entry(&h)) {
+            return Some(e);
+        }
+    }
+    usable
+        .iter()
+        .copied()
+        .find(|s| live(&s.hub))
+        .or_else(|| usable.first().copied())
 }

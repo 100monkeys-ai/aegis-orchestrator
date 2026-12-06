@@ -88,9 +88,8 @@ impl HubRingDeclaration {
             problems.push("name must be 1 to 128 letters, digits, '-', '_' or '.'".into());
         }
         if self.members.len() < 2 {
-            problems.push(
-                "a ring needs at least two members: a member is never its own hub".into(),
-            );
+            problems
+                .push("a ring needs at least two members: a member is never its own hub".into());
         }
         if self.members.len() > MAX_MEMBERS {
             problems.push(format!("a ring has at most {MAX_MEMBERS} members"));
@@ -170,11 +169,9 @@ pub fn effective_hub(
     member: &NodeId,
     live: impl Fn(&NodeId) -> bool,
 ) -> Option<NodeId> {
-    // Stand-in until the implementation lands (red first).
-    let _ = live;
     let i = order.iter().position(|m| m == member)?;
     let n = order.len();
-    Some(order[(i + n - 1) % n])
+    (1..n).map(|k| order[(i + n - k) % n]).find(live)
 }
 
 /// R2: what is missing for the ring to heal without new trust. Every member
@@ -182,9 +179,27 @@ pub fn effective_hub(
 /// member), naming the member as its daemon), and every entry for a member
 /// must pin the same host key. Empty when the ring may be declared.
 pub fn missing_trust(members: &[NodeId], spokes: &[Spoke]) -> Vec<String> {
-    // Stand-in until the implementation lands (red first).
-    let _ = (members, spokes);
-    Vec::new()
+    let mut out = Vec::new();
+    for m in members {
+        let entries: Vec<&Spoke> = spokes.iter().filter(|s| s.daemon == Some(*m)).collect();
+        for h in members.iter().filter(|h| *h != m) {
+            if !entries.iter().any(|s| s.hub == *h) {
+                out.push(format!(
+                    "member {m} is not a spoke of hub {h}: register it (its pinned host key and \
+                     the hub's key path) before the ring is declared"
+                ));
+            }
+        }
+        let split = entries
+            .first()
+            .is_some_and(|first| entries.iter().any(|s| s.host_key != first.host_key));
+        if split {
+            out.push(format!(
+                "member {m}'s spoke entries pin different host keys; a member has one host key"
+            ));
+        }
+    }
+    out
 }
 
 /// One member's place in the ring's healing: what was last seen of its
@@ -282,7 +297,9 @@ fn move_digest(event: &RingMove, spoke_id: Option<&NodeId>, prev: &str) -> Strin
         opt(event.from.as_ref()),
         opt(event.to.as_ref()),
         event.reason.action(),
-        event.at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        event
+            .at
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
         opt(spoke_id),
     );
     hex::encode(Sha256::digest(line.as_bytes()))
@@ -299,9 +316,53 @@ pub fn heal_step(
     live_now: &HashSet<NodeId>,
     now: DateTime<Utc>,
 ) -> Vec<RingMove> {
-    // Stand-in until the implementation lands (red first).
-    let _ = (ring, health, live_now, now);
-    Vec::new()
+    // Microseconds, as the store keeps them, so a sealed move verifies
+    // after it is read back.
+    let now = chrono::SubsecRound::trunc_subsecs(now, 6);
+    let grace = chrono::Duration::seconds(i64::from(ring.grace_seconds));
+    let hold = chrono::Duration::seconds(i64::from(ring.hold_seconds));
+    for h in health.iter_mut() {
+        let live = live_now.contains(&h.node);
+        if live != h.live {
+            h.live = live;
+            h.changed_at = now;
+        }
+        let steady = now - h.changed_at;
+        if h.settled && !h.live && steady >= grace {
+            h.settled = false;
+        } else if !h.settled && h.live && steady >= hold {
+            h.settled = true;
+        }
+    }
+    let settled: HashSet<NodeId> = health
+        .iter()
+        .filter(|h| h.settled)
+        .map(|h| h.node)
+        .collect();
+    let mut moves = Vec::new();
+    for h in health.iter_mut() {
+        let to = effective_hub(&ring.members, &h.node, |m| settled.contains(m));
+        if to == h.hub {
+            continue;
+        }
+        let reason = match to {
+            None => MoveReason::Isolated,
+            Some(t) if Some(t) == ring.declared_hub(&h.node) => MoveReason::Restore,
+            Some(_) => MoveReason::Rehome,
+        };
+        moves.push(RingMove {
+            ring_id: ring.id,
+            ring: ring.name.clone(),
+            member: h.node,
+            from: h.hub,
+            to,
+            reason,
+            at: now,
+        });
+        h.hub = to;
+        h.hub_since = now;
+    }
+    moves
 }
 
 /// The spoke entry through which `hub` reaches `member`, among `spokes`.
@@ -334,7 +395,10 @@ pub struct RingState {
 impl RingState {
     /// The hub that reaches `member` now, when it is a member.
     pub fn hub_of(&self, member: &NodeId) -> Option<Option<NodeId>> {
-        self.health.iter().find(|h| h.node == *member).map(|h| h.hub)
+        self.health
+            .iter()
+            .find(|h| h.node == *member)
+            .map(|h| h.hub)
     }
 }
 
@@ -532,13 +596,21 @@ mod tests {
         let all = live(&[a, b, c, d]);
         let o = &ring.members;
         assert_eq!(effective_hub(o, &b, |m| all.contains(m)), Some(a));
-        assert_eq!(effective_hub(o, &a, |m| all.contains(m)), Some(d), "the first's is the last");
+        assert_eq!(
+            effective_hub(o, &a, |m| all.contains(m)),
+            Some(d),
+            "the first's is the last"
+        );
         let no_a = live(&[b, c, d]);
         assert_eq!(effective_hub(o, &b, |m| no_a.contains(m)), Some(d));
         let only_b_c = live(&[b, c]);
         assert_eq!(effective_hub(o, &b, |m| only_b_c.contains(m)), Some(c));
         let only_b = live(&[b]);
-        assert_eq!(effective_hub(o, &b, |m| only_b.contains(m)), None, "never itself");
+        assert_eq!(
+            effective_hub(o, &b, |m| only_b.contains(m)),
+            None,
+            "never itself"
+        );
         assert_eq!(effective_hub(o, &NodeId::new(), |_| true), None);
     }
 
@@ -586,7 +658,10 @@ mod tests {
         // Past the hold, the declared ring is restored.
         let moves = heal_step(&ring, &mut health, &live(&[a, b, c, d]), at(t0, 400));
         assert_eq!(moves.len(), 1, "{moves:?}");
-        assert_eq!((moves[0].member, moves[0].from, moves[0].to), (b, Some(d), Some(a)));
+        assert_eq!(
+            (moves[0].member, moves[0].from, moves[0].to),
+            (b, Some(d), Some(a))
+        );
         assert_eq!(moves[0].reason, MoveReason::Restore);
         assert_eq!(hubs(&health), vec![Some(d), Some(a), Some(b), Some(c)]);
     }
@@ -598,16 +673,37 @@ mod tests {
         let mut health = ring.initial_health(t0);
         // Down and up again inside every grace: never re-homed.
         for k in 0..20 {
-            let up = if k % 2 == 0 { live(&[b, c, d]) } else { live(&[a, b, c, d]) };
-            assert!(heal_step(&ring, &mut health, &up, at(t0, k * 30)).is_empty(), "step {k}");
+            let up = if k % 2 == 0 {
+                live(&[b, c, d])
+            } else {
+                live(&[a, b, c, d])
+            };
+            assert!(
+                heal_step(&ring, &mut health, &up, at(t0, k * 30)).is_empty(),
+                "step {k}"
+            );
         }
         // Down past the grace, then flapping: re-homed once and not restored
         // until it has stayed up for the hold.
         let mut moved = Vec::new();
-        moved.extend(heal_step(&ring, &mut health, &live(&[b, c, d]), at(t0, 1000)));
-        moved.extend(heal_step(&ring, &mut health, &live(&[b, c, d]), at(t0, 1061)));
+        moved.extend(heal_step(
+            &ring,
+            &mut health,
+            &live(&[b, c, d]),
+            at(t0, 1000),
+        ));
+        moved.extend(heal_step(
+            &ring,
+            &mut health,
+            &live(&[b, c, d]),
+            at(t0, 1061),
+        ));
         for k in 0..10 {
-            let up = if k % 2 == 0 { live(&[a, b, c, d]) } else { live(&[b, c, d]) };
+            let up = if k % 2 == 0 {
+                live(&[a, b, c, d])
+            } else {
+                live(&[b, c, d])
+            };
             moved.extend(heal_step(&ring, &mut health, &up, at(t0, 1100 + k * 50)));
         }
         assert_eq!(moved.len(), 1, "{moved:?}");
@@ -696,9 +792,12 @@ mod tests {
             .collect();
         let missing = missing_trust(&ring.members, &partial);
         assert_eq!(missing.len(), 1, "{missing:?}");
-        assert!(missing[0].contains(&ids[1].to_string()) && missing[0].contains(&ids[3].to_string()));
+        assert!(
+            missing[0].contains(&ids[1].to_string()) && missing[0].contains(&ids[3].to_string())
+        );
 
-        let other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g";
+        let other =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g";
         let mut split = mesh.clone();
         let i = split.iter().position(|s| s.daemon == Some(ids[2])).unwrap();
         split[i] = entry(split[i].hub, ids[2], other);

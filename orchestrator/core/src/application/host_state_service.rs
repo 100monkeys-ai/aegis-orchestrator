@@ -400,7 +400,8 @@ impl HostStateService {
                         // host whose daemon is down is released by naming
                         // it alone.
                         ResolvedHost::Spoke(s)
-                            if s.daemon.is_some_and(|d| !self.resolver.registry().is_connected(&d)) =>
+                            if s.daemon
+                                .is_some_and(|d| !self.resolver.registry().is_connected(&d)) =>
                         {
                             let d = s.daemon.unwrap_or(s.id);
                             skipped.push((
@@ -532,7 +533,11 @@ impl HostStateService {
 
     /// The spoke entry through which `daemon`'s host is reached now
     /// (ADR-157 Update R3): the ring's effective hub for a ring member.
-    async fn route(&self, tenant: &TenantId, daemon: &NodeId) -> Result<Option<Spoke>, HostStateError> {
+    async fn route(
+        &self,
+        tenant: &TenantId,
+        daemon: &NodeId,
+    ) -> Result<Option<Spoke>, HostStateError> {
         self.resolver
             .route_for_daemon(tenant, daemon)
             .await
@@ -1554,7 +1559,11 @@ mod tests {
         assert_eq!(run.failed_hosts, 0, "{run:?}");
         assert_eq!(run.hosts.len(), 2, "{run:?}");
         assert_eq!(run.skipped.len(), 1, "{run:?}");
-        assert_eq!(run.skipped[0].0, a.to_string(), "the stopped hub's daemon is not live");
+        assert_eq!(
+            run.skipped[0].0,
+            a.to_string(),
+            "the stopped hub's daemon is not live"
+        );
         drop((gb, gc));
         let by_b = seen_b.await.unwrap();
         let by_c = seen_c.await.unwrap();
@@ -1564,7 +1573,8 @@ mod tests {
         assert_eq!(by_b[0].1["spoke"]["daemon"], c.to_string(), "b replaces c");
         for (hub, sent) in [(b, &by_b), (c, &by_c)] {
             assert!(
-                sent.iter().all(|(_, args)| args["spoke"]["daemon"] != hub.to_string()),
+                sent.iter()
+                    .all(|(_, args)| args["spoke"]["daemon"] != hub.to_string()),
                 "no daemon replaces itself"
             );
         }
