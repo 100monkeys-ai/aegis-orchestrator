@@ -355,7 +355,13 @@ pub(crate) async fn list_answer(
         .iter()
         .map(|r| key_view(r, &by_workspace[&r.workspace_tenant_id]))
         .collect();
-    (StatusCode::OK, serde_json::json!({ "api_keys": keys }))
+    // The owner's own workspace, as a key names it, for the page to offer
+    // beside their teams.
+    let personal = resolve_effective_tenant(Some(owner), None);
+    (
+        StatusCode::OK,
+        serde_json::json!({ "api_keys": keys, "personal_workspace": personal.as_str() }),
+    )
 }
 
 /// `POST /v1/api-keys`'s answer: the key made, its value answered this once
@@ -397,10 +403,7 @@ pub(crate) async fn create_answer(
         let workspace = payload
             .workspace
             .clone()
-            .unwrap_or_else(|| {
-                let _ = tenant;
-                tenant_id.as_str().to_string()
-            });
+            .unwrap_or_else(|| tenant.as_str().to_string());
         if let Err(refusal) = key_workspace_team(teams, &identity.sub, &tenant_id, &workspace).await
         {
             return workspace_refused(refusal);
@@ -535,7 +538,7 @@ pub(crate) async fn update_answer(
                 Ok(names) => names,
                 Err(answer) => return answer,
             };
-            let profile = match checked_profile(profile.flatten().or(before.profile_id), &names) {
+            let profile = match checked_profile(profile.flatten(), &names) {
                 Ok(profile) => profile,
                 Err(answer) => return answer,
             };
@@ -570,7 +573,7 @@ pub(crate) async fn update_answer(
     if (&before.workspace_tenant_id, before.profile_id)
         != (&after.workspace_tenant_id, after.profile_id)
     {
-        let _unpublished = (&teams.event_bus, IamEvent::ApiKeyChanged {
+        teams.event_bus.publish_iam_event(IamEvent::ApiKeyChanged {
             key_id: id,
             user_id: identity.sub.clone(),
             from_workspace: before.workspace_tenant_id.clone(),
@@ -832,6 +835,7 @@ pub(crate) async fn validate_answer(
         "scopes": row.scopes,
         "zaru_tier": row.zaru_tier,
         "profile": row.profile_id,
+        "workspace": row.workspace_tenant_id,
     });
     if let Some(escalation) = escalation {
         body["aegis_role"] = serde_json::json!(escalation.aegis_role.as_claim_str());

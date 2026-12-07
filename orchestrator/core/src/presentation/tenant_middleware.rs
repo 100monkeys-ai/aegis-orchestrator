@@ -408,7 +408,7 @@ pub async fn key_workspace_team(
     personal: &TenantId,
     workspace: &str,
 ) -> Result<Option<Team>, KeyWorkspaceRefusal> {
-    if workspace == personal.as_str() || !workspace.is_empty() {
+    if workspace == personal.as_str() {
         return Ok(None);
     }
     let not_a_member = || KeyWorkspaceRefusal::NotAMember(workspace.to_string());
@@ -482,7 +482,7 @@ pub async fn key_workspace_tenant(
 }
 
 /// A key's workspace as a sentence reads it: "your personal workspace", or
-/// "the team workspace <name>" (its id when the team cannot be read).
+/// `the team workspace <name>` (its id when the team cannot be read).
 pub async fn workspace_label(
     state: &TenantMiddlewareState,
     personal: &TenantId,

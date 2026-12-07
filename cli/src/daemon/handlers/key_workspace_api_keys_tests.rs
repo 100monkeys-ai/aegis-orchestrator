@@ -124,6 +124,11 @@ async fn a_key_is_created_in_the_requests_workspace_or_the_one_named_and_listed_
     assert_eq!(named["workspace"], json!(team.as_str()), "{named}");
 
     let (_, listed) = list_answer(&keys, Some(&p.store), &member).await;
+    assert_eq!(
+        listed["personal_workspace"],
+        json!(own(MEMBER).as_str()),
+        "{listed}"
+    );
     let listed = listed["api_keys"].as_array().unwrap().clone();
     assert_eq!(listed.len(), 2);
     assert!(
