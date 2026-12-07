@@ -270,7 +270,10 @@ async fn main() -> Result<()> {
     }
 
     // The local daemon's address, for the daemon, node and status commands.
-    let local_host = cli.host.clone().unwrap_or_else(|| auth::LOCAL_HOST.to_string());
+    let local_host = cli
+        .host
+        .clone()
+        .unwrap_or_else(|| auth::LOCAL_HOST.to_string());
     let local_port = cli.port.unwrap_or(auth::LOCAL_PORT);
     // The API the commands that manage a person's things call: the named
     // host, else the signed-in environment's API, else the local daemon
@@ -280,8 +283,14 @@ async fn main() -> Result<()> {
     // Handle commands in CLI mode
     let res = match cli.command {
         Some(Commands::Daemon { command }) => {
-            commands::daemon::handle_command(command, cli.config, &local_host, local_port, cli.output)
-                .await
+            commands::daemon::handle_command(
+                command,
+                cli.config,
+                &local_host,
+                local_port,
+                cli.output,
+            )
+            .await
         }
         Some(Commands::Task { command }) => {
             commands::task::handle_command(command, &api_host, api_port, cli.output).await
@@ -303,8 +312,7 @@ async fn main() -> Result<()> {
                 .await
         }
         Some(Commands::Secret { command }) => {
-            commands::secret::handle_command(command, &api_host, api_port, cli.output)
-                .await
+            commands::secret::handle_command(command, &api_host, api_port, cli.output).await
         }
         Some(Commands::Credential { command }) => {
             commands::credential::handle_command(
