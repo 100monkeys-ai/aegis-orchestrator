@@ -16,7 +16,7 @@ use aegis_orchestrator_core::domain::iam::{IdentityKind, RealmKind, UserIdentity
 use aegis_orchestrator_core::domain::shared_kernel::ExecutionId;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::presentation::tenant_middleware::{
-    consumer_team_tenant, TeamTenantRefusal, TenantMiddlewareState,
+    consumer_team_tenant, key_workspace_tenant, TeamTenantRefusal, TenantMiddlewareState,
 };
 
 use aegis_orchestrator_core::domain::operator_escalation::OperatorEscalation;
@@ -379,6 +379,7 @@ async fn authenticate_attest_request(
                 escalation: resolved
                     .escalation
                     .map(|escalation| (escalation, resolved.home_tenant)),
+                key_workspace: resolved.workspace,
             },
             credential,
         ));
@@ -419,6 +420,7 @@ async fn authenticate_attest_request(
         AttestCaller {
             identity: validated.identity,
             escalation: None,
+            key_workspace: None,
         },
         AttestingCredential::Interactive,
     ))
@@ -438,6 +440,10 @@ pub(crate) fn key_credential(resolved: &ResolvedApiKey) -> AttestingCredential {
 pub(crate) struct AttestCaller {
     pub(crate) identity: UserIdentity,
     pub(crate) escalation: Option<(OperatorEscalation, String)>,
+    /// For an `aegis_*` key with no stored role and no escalation, the
+    /// workspace stored for it: the session acts there and nowhere else
+    /// (AEGIS ADR-111's entry of 2026-12-07).
+    pub(crate) key_workspace: Option<String>,
 }
 
 /// What a session is attested as: its tenant, realm and user, and the
@@ -476,7 +482,21 @@ pub(crate) async fn attest_team_tenant(
     let Some(caller) = caller.filter(|caller| caller.escalation.is_none()) else {
         return Ok(None);
     };
-    let Some(requested) = headers.get("x-tenant-id").and_then(|v| v.to_str().ok()) else {
+    let requested = headers.get("x-tenant-id").and_then(|v| v.to_str().ok());
+    if let Some(workspace) = caller.key_workspace.as_deref() {
+        return key_workspace_tenant(
+            switch,
+            &caller.identity,
+            &identity_tenant(&caller.identity),
+            workspace,
+            requested,
+            method,
+            path,
+        )
+        .await
+        .map_err(TeamTenantRefusal::Key);
+    }
+    let Some(requested) = requested else {
         return Ok(None);
     };
     match caller.identity.identity_kind {
@@ -1535,6 +1555,7 @@ mod operator_escalation_attest_tests {
                 },
             },
             escalation: Some((e.clone(), home().as_str().to_string())),
+            key_workspace: None,
         };
         let binding = attest_binding(
             no_lookup(),
@@ -1583,6 +1604,7 @@ mod operator_escalation_attest_tests {
                 },
             },
             escalation: None,
+            key_workspace: None,
         };
         let binding = attest_binding(
             no_lookup(),
@@ -1618,6 +1640,10 @@ mod attest_execution_binding_tests;
 #[cfg(test)]
 #[path = "seal_attest_team_tests.rs"]
 mod seal_attest_team_tests;
+
+#[cfg(test)]
+#[path = "key_workspace_seal_tests.rs"]
+mod key_workspace_seal_tests;
 
 #[cfg(test)]
 mod envelope_wire_tests {

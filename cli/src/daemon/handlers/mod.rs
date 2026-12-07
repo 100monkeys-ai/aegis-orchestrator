@@ -33,6 +33,8 @@ pub(crate) mod stimulus;
 pub(crate) mod swarms;
 pub(crate) mod tenant_provisioning;
 #[cfg(test)]
+pub(crate) mod test_key_workspaces;
+#[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod tool_approvals;
 pub(crate) mod vault_client_secrets;

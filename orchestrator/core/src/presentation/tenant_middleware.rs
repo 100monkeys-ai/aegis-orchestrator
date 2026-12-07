@@ -15,6 +15,13 @@
 //!    or `TenantUser` identity. The caller MUST have an Active membership on
 //!    the target team. Audited via [`TeamEvent::TenantContextSwitched`].
 //! 4. **JWT default** — derive from the validated identity's claims.
+//!
+//! An `aegis_*` key with no stored role and no escalation acts in the
+//! workspace stored for it (`api_keys.workspace_tenant_id`) in place of
+//! step 4, its owner's membership checked on every call, and an
+//! `X-Tenant-Id` naming any other workspace refused: [`key_workspace_tenant`]
+//! (AEGIS ADR-111's entry of 2026-12-07). The routes a key reaches,
+//! `/v1/seal/attest` and `/v1/seal/tools`, apply it themselves.
 
 use std::sync::Arc;
 
@@ -22,7 +29,7 @@ use chrono::Utc;
 
 use crate::domain::events::TenantEvent;
 use crate::domain::iam::{IdentityKind, UserIdentity};
-use crate::domain::team::{MembershipRepository, TeamEvent, TeamRepository, TeamSlug};
+use crate::domain::team::{MembershipRepository, Team, TeamEvent, TeamRepository, TeamSlug};
 use crate::domain::tenant::TenantId;
 use crate::infrastructure::event_bus::EventBus;
 use axum::{
@@ -229,6 +236,7 @@ async fn consumer_team_switch(
     identity: &UserIdentity,
     base_tenant: &TenantId,
     requested: &str,
+    via: &str,
 ) -> Result<TenantId, TeamSwitchRefusal> {
     let team_slug = TeamSlug::parse(requested).map_err(|_| TeamSwitchRefusal::NotATeam)?;
     let (Some(team_repo), Some(membership_repo)) =
@@ -266,7 +274,7 @@ async fn consumer_team_switch(
                     caller_user_id: identity.sub.clone(),
                     from_tenant_id: base_tenant.clone(),
                     to_tenant_id: target_tenant.clone(),
-                    via_header: "X-Tenant-Id".to_string(),
+                    via_header: via.to_string(),
                     switched_at: Utc::now(),
                 });
             Ok(target_tenant)
@@ -288,6 +296,9 @@ pub enum TeamTenantRefusal {
     Switch(TeamSwitchRefusal),
     /// The team is a suspended colony.
     Suspended(SuspendedColony),
+    /// A call on an API key may not act where it asked to: the key's own
+    /// workspace is the only one it acts in.
+    Key(KeyWorkspaceRefusal),
 }
 
 impl IntoResponse for TeamTenantRefusal {
@@ -295,6 +306,7 @@ impl IntoResponse for TeamTenantRefusal {
         match self {
             TeamTenantRefusal::Switch(refusal) => refusal.into_response(),
             TeamTenantRefusal::Suspended(colony) => colony.into_response(),
+            TeamTenantRefusal::Key(refusal) => refusal.into_response(),
         }
     }
 }
@@ -317,13 +329,181 @@ pub async fn consumer_team_tenant(
     method: &Method,
     path: &str,
 ) -> Result<TenantId, TeamTenantRefusal> {
-    let target_tenant = consumer_team_switch(state, identity, base_tenant, requested)
-        .await
-        .map_err(TeamTenantRefusal::Switch)?;
+    let target_tenant =
+        consumer_team_switch(state, identity, base_tenant, requested, "X-Tenant-Id")
+            .await
+            .map_err(TeamTenantRefusal::Switch)?;
     if let Some(colony) = suspended_colony(state, method, path, &target_tenant).await {
         return Err(TeamTenantRefusal::Suspended(colony));
     }
     Ok(target_tenant)
+}
+
+/// Why a call on an API key may not act in the workspace stored for the key
+/// (AEGIS ADR-111's entry of 2026-12-07). Never answered by acting in
+/// another workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyWorkspaceRefusal {
+    /// The call named another workspace in `X-Tenant-Id`; the key's own,
+    /// as a sentence reads it.
+    Mismatch(String),
+    /// The key's owner is no longer an active member of its team
+    /// workspace; the team's name, or its id when the team is gone.
+    NotAMember(String),
+    /// The key's team workspace is a suspended colony.
+    Suspended(SuspendedColony),
+    /// The team or membership lookup failed.
+    Internal,
+}
+
+impl KeyWorkspaceRefusal {
+    /// The sentence the refusal is told with.
+    pub fn sentence(&self) -> String {
+        match self {
+            KeyWorkspaceRefusal::Mismatch(workspace) => format!(
+                "This key acts in {workspace}. To act in another, change its workspace on the API keys page in Zaru."
+            ),
+            KeyWorkspaceRefusal::NotAMember(name) => format!(
+                "This key acts in the team workspace {name}, which you are no longer a member of. Choose another workspace for it on the API keys page in Zaru."
+            ),
+            KeyWorkspaceRefusal::Suspended(_) | KeyWorkspaceRefusal::Internal => String::new(),
+        }
+    }
+}
+
+impl IntoResponse for KeyWorkspaceRefusal {
+    fn into_response(self) -> Response {
+        let message = self.sentence();
+        match self {
+            KeyWorkspaceRefusal::Mismatch(_) => (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "key_workspace_mismatch", "message": message })),
+            )
+                .into_response(),
+            KeyWorkspaceRefusal::NotAMember(_) => (
+                StatusCode::FORBIDDEN,
+                Json(
+                    serde_json::json!({ "error": "key_workspace_not_member", "message": message }),
+                ),
+            )
+                .into_response(),
+            KeyWorkspaceRefusal::Suspended(colony) => colony.into_response(),
+            KeyWorkspaceRefusal::Internal => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "internal" })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+/// The workspace stored for a key, for its owner `owner_sub` whose own
+/// tenant is `personal`: their own (`Ok(None)`), or a team they are an
+/// active member of (`Ok(Some(team))`). A team they are not a member of, a
+/// value that is no team, and a team that is gone are
+/// [`KeyWorkspaceRefusal::NotAMember`].
+pub async fn key_workspace_team(
+    state: &TenantMiddlewareState,
+    owner_sub: &str,
+    personal: &TenantId,
+    workspace: &str,
+) -> Result<Option<Team>, KeyWorkspaceRefusal> {
+    if workspace == personal.as_str() || !workspace.is_empty() {
+        return Ok(None);
+    }
+    let not_a_member = || KeyWorkspaceRefusal::NotAMember(workspace.to_string());
+    let slug = TeamSlug::parse(workspace).map_err(|_| not_a_member())?;
+    let (Some(team_repo), Some(membership_repo)) =
+        (state.team_repo.as_ref(), state.membership_repo.as_ref())
+    else {
+        return Err(not_a_member());
+    };
+    let team = match team_repo.find_by_slug(&slug).await {
+        Ok(Some(team)) => team,
+        Ok(None) => return Err(not_a_member()),
+        Err(e) => {
+            tracing::error!(error = %e, "team_repo.find_by_slug failed for a key's workspace");
+            return Err(KeyWorkspaceRefusal::Internal);
+        }
+    };
+    match membership_repo.is_active_member(owner_sub, &team.id).await {
+        Ok(true) => Ok(Some(team)),
+        Ok(false) => Err(KeyWorkspaceRefusal::NotAMember(team.display_name)),
+        Err(e) => {
+            tracing::error!(error = %e, "membership_repo.is_active_member failed for a key's workspace");
+            Err(KeyWorkspaceRefusal::Internal)
+        }
+    }
+}
+
+/// The tenant a call on an API key acts in (AEGIS ADR-111's entry of
+/// 2026-12-07): the key's stored `workspace`, never another. An
+/// `X-Tenant-Id` (`requested`) naming any other workspace is refused; a team
+/// workspace is admitted only while the key's owner is an active member of
+/// it and the colony is not suspended, the switch audited as
+/// `TenantContextSwitched` with `via_header` `api_key_workspace`.
+/// `Ok(None)` is the owner's own tenant.
+pub async fn key_workspace_tenant(
+    state: &TenantMiddlewareState,
+    identity: &UserIdentity,
+    personal: &TenantId,
+    workspace: &str,
+    requested: Option<&str>,
+    method: &Method,
+    path: &str,
+) -> Result<Option<TenantId>, KeyWorkspaceRefusal> {
+    if let Some(requested) = requested.filter(|r| *r != workspace) {
+        tracing::warn!(
+            user_sub = %identity.sub,
+            workspace = %workspace,
+            requested = %requested,
+            "a key's call named a workspace other than the key's"
+        );
+        return Err(KeyWorkspaceRefusal::Mismatch(
+            workspace_label(state, personal, workspace).await,
+        ));
+    }
+    let Some(team) = key_workspace_team(state, &identity.sub, personal, workspace).await? else {
+        return Ok(None);
+    };
+    state
+        .event_bus
+        .publish_team_event(TeamEvent::TenantContextSwitched {
+            caller_user_id: identity.sub.clone(),
+            from_tenant_id: personal.clone(),
+            to_tenant_id: team.tenant_id.clone(),
+            via_header: "api_key_workspace".to_string(),
+            switched_at: Utc::now(),
+        });
+    if let Some(colony) = suspended_colony(state, method, path, &team.tenant_id).await {
+        return Err(KeyWorkspaceRefusal::Suspended(colony));
+    }
+    Ok(Some(team.tenant_id))
+}
+
+/// A key's workspace as a sentence reads it: "your personal workspace", or
+/// "the team workspace <name>" (its id when the team cannot be read).
+pub async fn workspace_label(
+    state: &TenantMiddlewareState,
+    personal: &TenantId,
+    workspace: &str,
+) -> String {
+    if workspace == personal.as_str() {
+        return "your personal workspace".to_string();
+    }
+    let name = match (state.team_repo.as_ref(), TeamSlug::parse(workspace)) {
+        (Some(teams), Ok(slug)) => teams
+            .find_by_slug(&slug)
+            .await
+            .ok()
+            .flatten()
+            .map(|team| team.display_name),
+        _ => None,
+    };
+    format!(
+        "the team workspace {}",
+        name.unwrap_or_else(|| workspace.to_string())
+    )
 }
 
 /// TenantContext middleware.

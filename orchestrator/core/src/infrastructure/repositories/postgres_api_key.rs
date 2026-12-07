@@ -27,6 +27,9 @@ pub struct ApiKeyRow {
     /// The profile chosen for the key (Zaru ADR-0071 D3): the only
     /// connections a call on the key reaches. `None` reaches none.
     pub profile_id: Option<Uuid>,
+    /// The tenant a call on the key acts in (migration 073): the owner's
+    /// own tenant (`tenant_id`) or a team tenant they are a member of.
+    pub workspace_tenant_id: String,
 }
 
 /// Data required to insert a new `api_keys` row.
@@ -43,6 +46,8 @@ pub struct CreateApiKeyRow {
     pub zaru_tier: Option<String>,
     /// The profile chosen at creation, if any (Zaru ADR-0071 D3).
     pub profile_id: Option<Uuid>,
+    /// The workspace the key acts in (migration 073).
+    pub workspace_tenant_id: String,
 }
 
 // ── Repository ───────────────────────────────────────────────────────────────
@@ -73,11 +78,12 @@ impl PostgresApiKeyRepository {
             aegis_role: row.get("aegis_role"),
             zaru_tier: row.get("zaru_tier"),
             profile_id: row.get("profile_id"),
+            workspace_tenant_id: row.get("workspace_tenant_id"),
         }
     }
 
     /// Column list shared by all SELECT queries.
-    const SELECT_COLS: &str = "id, user_id, name, key_hash, scopes, expires_at, last_used_at, created_at, status, tenant_id, aegis_role, zaru_tier, profile_id";
+    const SELECT_COLS: &str = "id, user_id, name, key_hash, scopes, expires_at, last_used_at, created_at, status, tenant_id, aegis_role, zaru_tier, profile_id, workspace_tenant_id";
 
     /// List all API keys belonging to `user_id`, newest first.
     pub async fn list_for_user(&self, user_id: &str) -> Result<Vec<ApiKeyRow>, sqlx::Error> {
@@ -115,8 +121,8 @@ impl PostgresApiKeyRepository {
     /// Insert a new API key row and return the persisted record.
     pub async fn create(&self, row: &CreateApiKeyRow) -> Result<ApiKeyRow, sqlx::Error> {
         let sql = format!(
-            r#"INSERT INTO api_keys (id, user_id, name, key_hash, scopes, expires_at, tenant_id, aegis_role, zaru_tier, profile_id)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            r#"INSERT INTO api_keys (id, user_id, name, key_hash, scopes, expires_at, tenant_id, aegis_role, zaru_tier, profile_id, workspace_tenant_id)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                RETURNING {}"#,
             Self::SELECT_COLS
         );
@@ -131,6 +137,7 @@ impl PostgresApiKeyRepository {
             .bind(&row.aegis_role)
             .bind(&row.zaru_tier)
             .bind(row.profile_id)
+            .bind(&row.workspace_tenant_id)
             .fetch_one(&self.pool)
             .await?;
 
@@ -171,6 +178,35 @@ impl PostgresApiKeyRepository {
         )
         .bind(id)
         .bind(user_id)
+        .bind(profile_id)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Set the workspace and the profile of the owner's active key
+    /// together (AEGIS ADR-093's entry of 2026-12-07): a workspace changed
+    /// with no profile named clears the profile. Returns `true` if the key
+    /// was found and changed, `false` if it does not exist, is not
+    /// `user_id`'s, is revoked, or carries a stored role (an operator
+    /// key's workspace is fixed).
+    pub async fn set_workspace(
+        &self,
+        id: Uuid,
+        user_id: &str,
+        workspace_tenant_id: &str,
+        profile_id: Option<Uuid>,
+    ) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query(
+            r#"
+            UPDATE api_keys SET workspace_tenant_id = $3, profile_id = $4
+            WHERE id = $1 AND user_id = $2 AND status = 'active' AND aegis_role IS NULL
+            "#,
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(workspace_tenant_id)
         .bind(profile_id)
         .execute(&self.pool)
         .await?;
