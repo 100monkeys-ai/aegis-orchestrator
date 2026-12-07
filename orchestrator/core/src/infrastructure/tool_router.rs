@@ -3956,6 +3956,7 @@ mod tests {
                     | "aegis.archive.push"
                     | "aegis.edge.spoke.bootstrap"
                     | "aegis.edge.daemon.release"
+                    | "aegis.provider_state.apply"
                     | "aegis.secret.write"
                     | "aegis.secret.delete"
             );
