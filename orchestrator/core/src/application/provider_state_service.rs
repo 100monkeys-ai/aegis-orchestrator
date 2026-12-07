@@ -78,3 +78,7 @@ impl ProviderStateService {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "provider_state_service_tests.rs"]
+mod tests;

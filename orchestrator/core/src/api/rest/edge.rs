@@ -1830,6 +1830,189 @@ mod tests {
             "absent ConnectEdge stream MUST surface as connected:false"
         );
     }
+
+    /// ADR-157 D11, the Update of 2026-12-07: provider registrations over
+    /// REST. A workspace lists the platform's registrations with its own,
+    /// registers one on its own server, and a state naming a provider it
+    /// has not registered does not validate.
+    #[tokio::test]
+    async fn provider_registrations_are_listed_registered_and_resolved_per_workspace() {
+        use crate::application::provider_state_service::ProviderStateService;
+        use crate::domain::provider_registration::InMemoryProviderRegistrationRepository;
+        use crate::domain::provider_state::InMemoryProviderStateRepository;
+        let cloudflare = serde_json::from_value(serde_json::json!({
+            "name": "cloudflare", "server": "cloudflare",
+            "kinds": [{ "kind": "dns_record", "mode": "code", "tool": "execute", "generator": "cloudflare" }],
+        }))
+        .unwrap();
+        let mut state = build_state();
+        state.provider_states = Some(Arc::new(ProviderStateService::new(
+            Arc::new(InMemoryProviderStateRepository::default()),
+            Arc::new(InMemoryProviderRegistrationRepository::with_platform(vec![
+                cloudflare,
+            ])),
+        )));
+        let app = router(state).layer(from_fn(
+            |req: axum::extract::Request, next: Next| async move {
+                let tenant = req
+                    .headers()
+                    .get("X-Tenant-Id")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| TenantId::new(s).ok());
+                let mut req = req;
+                if let Some(t) = tenant {
+                    req.extensions_mut().insert(t);
+                }
+                next.run(req).await
+            },
+        ));
+        let call = |method: &str, uri: &str, tenant: &str, body: serde_json::Value| {
+            HttpRequest::builder()
+                .method(method)
+                .uri(uri)
+                .header("X-Tenant-Id", tenant)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let json_of = |resp: axum::response::Response| async move {
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
+        };
+        let labels = serde_json::json!({
+            "name": "gh-labels", "server": "github-ab12cd34",
+            "kinds": [{ "kind": "label", "mode": "tools", "identity": ["owner", "repo", "name"],
+                        "read": "get_label", "create": "create_label" }],
+        });
+        let state_yaml = "apiVersion: 100monkeys.ai/v1\nkind: ProviderState\nmetadata: { name: l }\nspec:\n  provider: gh-labels\n  resources:\n    - { id: bug, kind: label, owner: acme, repo: web, name: bug }\n";
+
+        let (status, v) = json_of(
+            app.clone()
+                .oneshot(call(
+                    "POST",
+                    "/v1/provider-registrations",
+                    "t-a",
+                    labels.clone(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["scope"], "workspace");
+        assert_eq!(v["server"], "github-ab12cd34");
+
+        let (status, v) = json_of(
+            app.clone()
+                .oneshot(call(
+                    "GET",
+                    "/v1/provider-registrations",
+                    "t-a",
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let listed: Vec<(String, String)> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["name"].as_str().unwrap().into(),
+                    r["scope"].as_str().unwrap().into(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("cloudflare".to_string(), "platform".to_string()),
+                ("gh-labels".to_string(), "workspace".to_string())
+            ]
+        );
+
+        for (tenant, valid) in [("t-a", true), ("t-b", false)] {
+            let (status, v) = json_of(
+                app.clone()
+                    .oneshot(call(
+                        "POST",
+                        "/v1/provider-states/validate",
+                        tenant,
+                        serde_json::json!({ "manifest_yaml": state_yaml }),
+                    ))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            assert_eq!(v["valid"], valid, "{tenant}: {v}");
+        }
+
+        // A workspace takes no platform name and removes no platform row.
+        let mut taken = labels.clone();
+        taken["name"] = "cloudflare".into();
+        let resp = app
+            .clone()
+            .oneshot(call("POST", "/v1/provider-registrations", "t-a", taken))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let resp = app
+            .clone()
+            .oneshot(call(
+                "DELETE",
+                "/v1/provider-registrations/cloudflare",
+                "t-a",
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let mut bad = labels.clone();
+        bad["kinds"] = serde_json::json!([]);
+        let resp = app
+            .clone()
+            .oneshot(call(
+                "PUT",
+                "/v1/provider-registrations/gh-labels",
+                "t-a",
+                bad,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = app
+            .clone()
+            .oneshot(call(
+                "GET",
+                "/v1/provider-registrations/gh-labels",
+                "t-b",
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = app
+            .clone()
+            .oneshot(call(
+                "DELETE",
+                "/v1/provider-registrations/gh-labels",
+                "t-a",
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
 }
 
 // ── Host state (ADR-157 D2) ────────────────────────────────────────────
