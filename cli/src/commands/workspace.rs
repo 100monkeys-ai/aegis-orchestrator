@@ -59,7 +59,7 @@ pub(crate) fn workspace_rows(teams: &[Team], selected: Option<&str>) -> Vec<Work
         selected: selected.is_none(),
     }];
     rows.extend(teams.iter().map(|t| WorkspaceRow {
-        name: t.slug.clone(),
+        name: t.display_name.clone(),
         tenant: t.tenant_id.clone(),
         role: t.role.clone(),
         selected: selected == Some(t.tenant_id.as_str()),
@@ -87,7 +87,7 @@ pub(crate) fn render_rows(rows: &[WorkspaceRow]) -> Vec<String> {
 }
 
 /// The workspace `selected` names, as a sentence reads it: "your personal
-/// workspace", or "the team workspace <name>".
+/// workspace", or "the team workspace `<name>`".
 pub(crate) fn label_of(selected: Option<&str>, teams: &[Team]) -> String {
     match selected {
         None => "your personal workspace".to_string(),
@@ -95,7 +95,7 @@ pub(crate) fn label_of(selected: Option<&str>, teams: &[Team]) -> String {
             let name = teams
                 .iter()
                 .find(|t| t.tenant_id == tenant)
-                .map(|t| t.slug.as_str())
+                .map(|t| t.display_name.as_str())
                 .unwrap_or(tenant);
             format!("the team workspace {name}")
         }

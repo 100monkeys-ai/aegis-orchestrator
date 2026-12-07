@@ -304,11 +304,7 @@ pub(crate) fn empty_listing(path: &str, store: SecretStore, workspace: &str) -> 
         SecretStore::Workspace => "secrets",
         SecretStore::HostState => "host-state secrets",
     };
-    let _ = (what, workspace);
     let path = path.trim_matches('/');
-    if path.is_empty() || !path.is_empty() {
-        return String::new();
-    }
     if path.is_empty() {
         format!("No {what} in {workspace}.")
     } else {
