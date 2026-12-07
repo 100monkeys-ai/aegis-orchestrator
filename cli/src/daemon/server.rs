@@ -2594,7 +2594,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // One service for the `/v1/host-states` routes and the
     // `aegis.host_state.*` tools, running through this process's fleet
     // dispatcher.
-    // ADR-157 D11: provider states, stored beside host states.
+    // ADR-157 D11: provider states, stored beside host states, each
+    // resolving its provider through the workspace's registrations.
     let provider_state_service: Option<
         Arc<aegis_orchestrator_core::application::provider_state_service::ProviderStateService>,
     > = db_pool.as_ref().map(|pool| {
@@ -2602,6 +2603,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             aegis_orchestrator_core::application::provider_state_service::ProviderStateService::new(
                 Arc::new(
                     aegis_orchestrator_core::infrastructure::repositories::postgres_provider_state::PgProviderStateRepository::new(
+                        pool.clone(),
+                    ),
+                ),
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::repositories::postgres_provider_registration::PgProviderRegistrationRepository::new(
                         pool.clone(),
                     ),
                 ),
