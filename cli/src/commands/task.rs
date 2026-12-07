@@ -15,10 +15,9 @@ use colored::Colorize;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::time::Duration;
-use tracing::info;
 use uuid::Uuid;
 
-use crate::daemon::{check_daemon_running, DaemonClient, DaemonStatus};
+use crate::daemon::DaemonClient;
 use crate::output::{render_serialized, structured_output_unsupported, OutputFormat};
 
 #[derive(Subcommand)]
@@ -130,26 +129,8 @@ pub async fn handle_command(
     port: u16,
     output_format: OutputFormat,
 ) -> Result<()> {
-    let daemon_status = check_daemon_running(host, port).await;
-
-    if let Ok(DaemonStatus::Unhealthy { pid, error }) = &daemon_status {
-        println!(
-            "{}",
-            format!("⚠ Daemon found (PID: {pid}) but unhealthy: {error}").yellow()
-        );
-    }
-
-    match daemon_status {
-        Ok(DaemonStatus::Running { .. }) => {
-            info!("Delegating to daemon API");
-            let auth_key = crate::auth::require_key().await?;
-            let client = DaemonClient::new(host, port)?.with_auth(auth_key);
-            handle_command_daemon(command, client, output_format).await
-        }
-        _ => {
-            anyhow::bail!("Daemon is not running. Start it with 'aegis-orchestrator daemon start'.")
-        }
-    }
+    let client = crate::auth::api_client(host, port).await?;
+    handle_command_daemon(command, client, output_format).await
 }
 
 #[derive(Serialize)]

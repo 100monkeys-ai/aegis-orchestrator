@@ -16,7 +16,7 @@ use colored::Colorize;
 use serde::Serialize;
 use std::path::PathBuf;
 
-use crate::daemon::{check_daemon_running, DaemonClient, DaemonStatus};
+use crate::daemon::DaemonClient;
 use crate::output::{render_serialized, OutputFormat};
 
 /// Top-level `aegis credential` subcommands.
@@ -131,29 +131,7 @@ pub async fn handle_command(
     port: u16,
     output_format: OutputFormat,
 ) -> Result<()> {
-    let daemon_status = check_daemon_running(host, port).await;
-    match daemon_status {
-        Ok(DaemonStatus::Running { .. }) => {}
-        Ok(DaemonStatus::Unhealthy { pid, error }) => {
-            println!(
-                "{}",
-                format!("⚠ Daemon is running (PID: {pid}) but unhealthy: {error}").yellow()
-            );
-            println!("Run 'aegis daemon status' for more info.");
-            return Ok(());
-        }
-        _ => {
-            println!(
-                "{}",
-                "Credential management requires the daemon to be running.".red()
-            );
-            println!("Run 'aegis daemon start' to start the daemon.");
-            return Ok(());
-        }
-    }
-
-    let auth_key = crate::auth::require_key().await?;
-    let client = DaemonClient::new(host, port)?.with_auth(auth_key);
+    let client = crate::auth::api_client(host, port).await?;
 
     match command {
         CredentialCommand::Store {

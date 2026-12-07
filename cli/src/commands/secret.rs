@@ -1,208 +1,586 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! Secret management commands for the AEGIS CLI
+//! `aegis secret write|list|delete`: a person's secrets in the workspace the
+//! CLI acts in (their own, or a team's chosen with `aegis workspace use`),
+//! through the same tools and approval gate as Zaru and the MCP server
+//! (`aegis.secret.write`, `aegis.secret.list`, `aegis.secret.delete`).
 //!
-//! Provides CLI access to the OpenBao-backed secret store via the daemon API.
+//! A value is read from `--from-file` or standard input only: never from
+//! an argument, where the shell history and the process list would hold it,
+//! and never from a terminal, where it would be echoed. It is never printed.
+//! A write or a delete waits for the person's answer in Zaru, under
+//! Approvals, and says what it came to.
 //!
 //! # Architecture
 //!
 //! - **Layer:** Interface / Presentation Layer
-//! - **Purpose:** Implements `aegis secret` subcommands (create, get, list, delete, rotate)
+//! - **Purpose:** Implements `aegis secret` subcommands
 
-use anyhow::Result;
-use clap::Subcommand;
+use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use clap::{Subcommand, ValueEnum};
 use colored::Colorize;
-use serde::Serialize;
-use std::path::PathBuf;
+use serde_json::{json, Value};
 
-use crate::daemon::{check_daemon_running, DaemonClient, DaemonStatus};
+use aegis_orchestrator_core::domain::secrets::SensitiveString;
+
+use crate::daemon::seal_client::{security_context_of, SealSession};
 use crate::output::{render_serialized, OutputFormat};
 
-#[derive(Subcommand)]
+/// The store a secret is kept in.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum SecretStore {
+    /// `secrets/<path>`: what a workflow step names as `((secret.PATH#FIELD))`.
+    Workspace,
+    /// `host-states/<path>`: what a host state names as `path#field`.
+    HostState,
+}
+
+impl SecretStore {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::HostState => "host_state",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
 pub enum SecretCommand {
-    /// Store a new secret at the given path
-    Create {
-        /// Secret path (e.g. providers/openai/key)
+    /// Write one field of a secret. The value is read from --from-file, or
+    /// from standard input when it is piped; it waits for your answer in
+    /// Zaru, under Approvals.
+    Write {
+        /// The secret's path in the store (e.g. github/deploy).
         #[arg(value_name = "PATH")]
         path: String,
-
-        /// Secret data as a JSON object (e.g. '{"value":"sk-..."}')
-        #[arg(long, value_name = "JSON")]
-        data: String,
+        /// The field to write.
+        #[arg(long)]
+        field: String,
+        /// The store.
+        #[arg(long, value_enum, default_value_t = SecretStore::Workspace)]
+        store: SecretStore,
+        /// A file holding the value (one trailing newline is dropped).
+        #[arg(long, value_name = "FILE")]
+        from_file: Option<PathBuf>,
+        /// How long to wait for your answer, in seconds.
+        #[arg(long, default_value_t = 900)]
+        wait_seconds: u64,
     },
-
-    /// Retrieve a secret by path
-    Get {
-        /// Secret path
-        #[arg(value_name = "PATH")]
+    /// List the entries under a path, and the field names at it (never a
+    /// value).
+    List {
+        /// The path to list; the store's top when absent.
+        #[arg(value_name = "PATH", default_value = "")]
         path: String,
+        /// The store.
+        #[arg(long, value_enum, default_value_t = SecretStore::Workspace)]
+        store: SecretStore,
     },
-
-    /// List all accessible secrets
-    List,
-
-    /// Delete a secret by path
+    /// Delete a secret, or one field of it; it waits for your answer in
+    /// Zaru, under Approvals.
     Delete {
-        /// Secret path
+        /// The secret's path in the store.
         #[arg(value_name = "PATH")]
         path: String,
+        /// Only this field.
+        #[arg(long)]
+        field: Option<String>,
+        /// The store.
+        #[arg(long, value_enum, default_value_t = SecretStore::Workspace)]
+        store: SecretStore,
+        /// How long to wait for your answer, in seconds.
+        #[arg(long, default_value_t = 900)]
+        wait_seconds: u64,
     },
+}
 
-    /// Rotate a secret (idempotent overwrite at the same path)
-    Rotate {
-        /// Secret path
-        #[arg(value_name = "PATH")]
-        path: String,
+/// The value of a write: the file's contents (one trailing newline
+/// dropped), else standard input when it is not a terminal. Never an
+/// argument; a terminal is refused, since what is typed there is echoed.
+pub(crate) fn read_value(
+    from_file: Option<&Path>,
+    stdin: &mut dyn Read,
+    stdin_is_terminal: bool,
+) -> Result<SensitiveString> {
+    let mut raw = String::new();
+    match from_file {
+        Some(file) => {
+            raw = std::fs::read_to_string(file)
+                .with_context(|| format!("The value could not be read from {}", file.display()))?;
+        }
+        None if stdin_is_terminal => anyhow::bail!(
+            "Give the value on standard input (e.g. `aegis secret write PATH --field F < value.txt`) or with --from-file; it is never read from an argument or typed at a terminal, where it would be echoed."
+        ),
+        None => {
+            stdin
+                .read_to_string(&mut raw)
+                .context("The value could not be read from standard input")?;
+        }
+    }
+    if raw.ends_with('\n') {
+        raw.pop();
+        if raw.ends_with('\r') {
+            raw.pop();
+        }
+    }
+    if raw.is_empty() {
+        anyhow::bail!("The value is empty; nothing was sent.");
+    }
+    Ok(raw.into())
+}
 
-        /// New secret data as a JSON object
-        #[arg(long, value_name = "JSON")]
-        data: String,
-    },
+/// What a decided request came to, as the person reads it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Approved and run; its result.
+    Done(Value),
+    /// Approved and run, and the run failed.
+    Failed(String),
+    /// Declined.
+    Declined,
+    /// Expired unanswered.
+    Expired,
+}
+
+/// The outcome a request's view (`GET /v1/tool-approvals`) shows, or `None`
+/// while it waits, or while an approved call has not yet recorded its
+/// result.
+pub(crate) fn outcome_of(view: &Value) -> Option<Outcome> {
+    let status = view.get("status").and_then(Value::as_str).unwrap_or("");
+    match status {
+        "denied" => Some(Outcome::Declined),
+        "expired" => Some(Outcome::Expired),
+        "pending" | "" => None,
+        _ => {
+            if let Some(error) = view.get("error").and_then(Value::as_str) {
+                Some(Outcome::Failed(error.to_string()))
+            } else {
+                view.get("result")
+                    .filter(|r| !r.is_null())
+                    .map(|r| Outcome::Done(r.clone()))
+            }
+        }
+    }
+}
+
+/// Wait for the answer to the request `approval_id`, reading the person's
+/// requests in the session's workspace every `every` until `wait` passes.
+pub(crate) async fn wait_for_answer(
+    session: &SealSession,
+    approval_id: &str,
+    wait: Duration,
+    every: Duration,
+) -> Result<Outcome> {
+    let client = session.client();
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let response = client
+            .request(
+                reqwest::Method::GET,
+                format!("{}/v1/tool-approvals?status=any", client.base_url()),
+            )
+            .send()
+            .await
+            .context("Failed to read your approvals")?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body: Value = response.json().await.unwrap_or(Value::Null);
+            anyhow::bail!(
+                "Your approvals could not be read ({status}): {}",
+                crate::daemon::seal_client::refusal_sentence(&body)
+            );
+        }
+        let body: Value = response
+            .json()
+            .await
+            .context("Failed to read your approvals")?;
+        let found = body
+            .get("requests")
+            .and_then(Value::as_array)
+            .and_then(|all| {
+                all.iter()
+                    .find(|r| r.get("id").and_then(Value::as_str) == Some(approval_id))
+            });
+        if let Some(outcome) = found.and_then(outcome_of) {
+            return Ok(outcome);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "No answer within {} seconds. The request {approval_id} still waits in Zaru, under Approvals; it runs when you answer it there.",
+                wait.as_secs()
+            );
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// A gated call made and its answer waited for: the call's answer when it
+/// was not gated, else what the person's decision came to.
+pub(crate) async fn call_and_wait(
+    session: &SealSession,
+    tool: &str,
+    arguments: Value,
+    wait: Duration,
+    every: Duration,
+) -> Result<Outcome> {
+    let answer = session.call_tool(tool, arguments).await?;
+    if let Some(error) = answer.get("error").and_then(Value::as_str) {
+        anyhow::bail!("{tool} was refused: {error}");
+    }
+    if answer.get("status").and_then(Value::as_str) != Some("approval_pending") {
+        return Ok(Outcome::Done(answer));
+    }
+    let id = answer
+        .get("approval_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            anyhow::anyhow!("{tool} waits for an answer the orchestrator did not name.")
+        })?
+        .to_string();
+    eprintln!(
+        "{} Waiting for your answer in Zaru, under Approvals (request {id})...",
+        "»".dimmed()
+    );
+    wait_for_answer(session, &id, wait, every).await
+}
+
+/// Tell `outcome` of `what`; an outcome that changed nothing is an error.
+fn report(outcome: Outcome, what: &str, output_format: OutputFormat) -> Result<()> {
+    match outcome {
+        Outcome::Done(result) => {
+            if output_format.is_structured() {
+                return render_serialized(output_format, &result);
+            }
+            println!("{} {what}: {}", "✓".green(), done_line(&result));
+            Ok(())
+        }
+        Outcome::Failed(error) => anyhow::bail!("Approved, and it failed: {error}"),
+        Outcome::Declined => anyhow::bail!("Declined in Zaru. Nothing was changed."),
+        Outcome::Expired => anyhow::bail!("The request expired unanswered. Nothing was changed."),
+    }
+}
+
+/// One line for a write's or a delete's result; never a value.
+fn done_line(result: &Value) -> String {
+    let path = result.get("path").and_then(Value::as_str).unwrap_or("");
+    let field = result.get("field").and_then(Value::as_str);
+    let at = match field {
+        Some(f) if !f.is_empty() => format!("{path}#{f}"),
+        _ => path.to_string(),
+    };
+    if result.get("written").and_then(Value::as_bool) == Some(true) {
+        format!("written {at}")
+    } else if let Some(deleted) = result.get("deleted") {
+        format!("deleted {at} ({deleted})")
+    } else {
+        result.to_string()
+    }
+}
+
+async fn session_for(host: &str, port: u16) -> Result<SealSession> {
+    let key = crate::auth::require_key().await?;
+    let context = security_context_of(&key)?;
+    let client = crate::daemon::DaemonClient::new(host, port)?
+        .with_auth(key)
+        .with_tenant(crate::auth::selected_workspace()?);
+    SealSession::attest(client, &context).await
 }
 
 pub async fn handle_command(
     command: SecretCommand,
-    _config_path: Option<PathBuf>,
     host: &str,
     port: u16,
     output_format: OutputFormat,
 ) -> Result<()> {
-    let daemon_status = check_daemon_running(host, port).await;
-    match daemon_status {
-        Ok(DaemonStatus::Running { .. }) => {}
-        Ok(DaemonStatus::Unhealthy { pid, error }) => {
-            println!(
-                "{}",
-                format!("⚠ Daemon is running (PID: {pid}) but unhealthy: {error}").yellow()
-            );
-            println!("Run 'aegis daemon status' for more info.");
-            return Ok(());
-        }
-        _ => {
-            println!(
-                "{}",
-                "Secret management requires the daemon to be running.".red()
-            );
-            println!("Run 'aegis daemon start' to start the daemon.");
-            return Ok(());
-        }
-    }
-
-    let auth_key = crate::auth::require_key().await?;
-    let client = DaemonClient::new(host, port)?.with_auth(auth_key);
-
     match command {
-        SecretCommand::Create { path, data } => {
-            create_secret(&path, &data, &client, output_format).await
+        SecretCommand::Write {
+            path,
+            field,
+            store,
+            from_file,
+            wait_seconds,
+        } => {
+            let stdin = std::io::stdin();
+            let terminal = stdin.is_terminal();
+            let value = read_value(from_file.as_deref(), &mut stdin.lock(), terminal)?;
+            let session = session_for(host, port).await?;
+            let outcome = call_and_wait(
+                &session,
+                "aegis.secret.write",
+                json!({
+                    "store": store.as_str(),
+                    "path": path,
+                    "field": field,
+                    // Read to send to the orchestrator, which holds it until
+                    // the person's answer and never returns it.
+                    "value": value.expose(),
+                }),
+                Duration::from_secs(wait_seconds),
+                Duration::from_secs(3),
+            )
+            .await?;
+            report(outcome, "Secret", output_format)
         }
-        SecretCommand::Get { path } => get_secret(&path, &client, output_format).await,
-        SecretCommand::List => list_secrets(&client, output_format).await,
-        SecretCommand::Delete { path } => delete_secret(&path, &client, output_format).await,
-        SecretCommand::Rotate { path, data } => {
-            rotate_secret(&path, &data, &client, output_format).await
+        SecretCommand::List { path, store } => {
+            let session = session_for(host, port).await?;
+            let answer = session
+                .call_tool(
+                    "aegis.secret.list",
+                    json!({ "store": store.as_str(), "path": path }),
+                )
+                .await?;
+            if let Some(error) = answer.get("error").and_then(Value::as_str) {
+                anyhow::bail!("aegis.secret.list was refused: {error}");
+            }
+            if output_format.is_structured() {
+                return render_serialized(output_format, &answer);
+            }
+            for entry in answer
+                .get("entries")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                println!("{entry}");
+            }
+            if let Some(fields) = answer.get("fields").and_then(Value::as_array) {
+                for field in fields.iter().filter_map(Value::as_str) {
+                    println!("#{field}");
+                }
+            }
+            Ok(())
+        }
+        SecretCommand::Delete {
+            path,
+            field,
+            store,
+            wait_seconds,
+        } => {
+            let session = session_for(host, port).await?;
+            let outcome = call_and_wait(
+                &session,
+                "aegis.secret.delete",
+                json!({ "store": store.as_str(), "path": path, "field": field }),
+                Duration::from_secs(wait_seconds),
+                Duration::from_secs(3),
+            )
+            .await?;
+            report(outcome, "Secret", output_format)
         }
     }
 }
 
-#[derive(Serialize)]
-struct SecretMutationOutput {
-    path: String,
-    status: &'static str,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use std::sync::{Arc, Mutex};
 
-async fn create_secret(
-    path: &str,
-    data_json: &str,
-    client: &DaemonClient,
-    output_format: OutputFormat,
-) -> Result<()> {
-    let data: serde_json::Value = serde_json::from_str(data_json)
-        .map_err(|e| anyhow::anyhow!("--data must be valid JSON: {e}"))?;
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: SecretCommand,
+    }
 
-    client.put_secret(path, data).await?;
+    /// A value is never an argument (decision D6).
+    #[test]
+    fn a_write_takes_no_value_argument() {
+        for args in [
+            vec![
+                "x",
+                "write",
+                "github/deploy",
+                "--field",
+                "token",
+                "--value",
+                "s3cr3t",
+            ],
+            vec![
+                "x",
+                "write",
+                "github/deploy",
+                "--field",
+                "token",
+                "--data",
+                "{\"v\":1}",
+            ],
+            vec!["x", "write", "github/deploy", "s3cr3t", "--field", "token"],
+        ] {
+            assert!(
+                Cli::try_parse_from(args.iter().copied()).is_err(),
+                "a value was accepted as an argument: {args:?}"
+            );
+        }
+        assert!(Cli::try_parse_from(["x", "write", "github/deploy", "--field", "token"]).is_ok());
+    }
 
-    if output_format.is_structured() {
-        return render_serialized(
-            output_format,
-            &SecretMutationOutput {
-                path: path.to_string(),
-                status: "created",
-            },
+    #[test]
+    fn the_value_comes_from_the_file_or_piped_standard_input_never_a_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("v");
+        std::fs::write(&file, "from-file\n").unwrap();
+        let mut empty: &[u8] = b"";
+        assert_eq!(
+            read_value(Some(&file), &mut empty, true).unwrap().expose(),
+            "from-file"
+        );
+        let mut piped: &[u8] = b"from-stdin\n";
+        assert_eq!(
+            read_value(None, &mut piped, false).unwrap().expose(),
+            "from-stdin"
+        );
+        let mut typed: &[u8] = b"typed";
+        let refused = read_value(None, &mut typed, true).unwrap_err().to_string();
+        assert!(refused.contains("--from-file"), "{refused}");
+        let mut nothing: &[u8] = b"\n";
+        assert!(read_value(None, &mut nothing, false).is_err());
+    }
+
+    #[test]
+    fn the_outcome_is_the_decision_and_waits_for_an_approved_calls_result() {
+        assert_eq!(outcome_of(&json!({"status": "pending"})), None);
+        assert_eq!(
+            outcome_of(&json!({"status": "approved_once", "result": null})),
+            None
+        );
+        assert_eq!(
+            outcome_of(&json!({"status": "approved_once", "result": {"written": true}})),
+            Some(Outcome::Done(json!({"written": true})))
+        );
+        assert_eq!(
+            outcome_of(&json!({"status": "approved_once", "error": "vault sealed"})),
+            Some(Outcome::Failed("vault sealed".to_string()))
+        );
+        assert_eq!(
+            outcome_of(&json!({"status": "denied"})),
+            Some(Outcome::Declined)
+        );
+        assert_eq!(
+            outcome_of(&json!({"status": "expired"})),
+            Some(Outcome::Expired)
         );
     }
 
-    println!("{}", format!("✓ Secret created at '{path}'").green());
-    Ok(())
-}
-
-async fn get_secret(path: &str, client: &DaemonClient, output_format: OutputFormat) -> Result<()> {
-    let body = client.get_secret(path).await?;
-
-    if output_format.is_structured() {
-        return render_serialized(output_format, &body);
+    #[derive(Default)]
+    struct Fake {
+        /// (path, x-tenant-id) of every request.
+        seen: Vec<(String, Option<String>)>,
+        /// The invoke payloads' arguments.
+        arguments: Vec<Value>,
+        /// How many approval reads answered "pending" before the decision.
+        reads: usize,
     }
 
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&body).unwrap_or_default()
-    );
-    Ok(())
-}
+    type Shared = Arc<Mutex<Fake>>;
 
-async fn list_secrets(client: &DaemonClient, output_format: OutputFormat) -> Result<()> {
-    let body = client.list_secrets().await?;
-    if output_format.is_structured() {
-        return render_serialized(output_format, &body);
+    fn tenant_of(headers: &axum::http::HeaderMap) -> Option<String> {
+        headers
+            .get("x-tenant-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&body).unwrap_or_default()
-    );
-    Ok(())
-}
 
-async fn delete_secret(
-    path: &str,
-    client: &DaemonClient,
-    output_format: OutputFormat,
-) -> Result<()> {
-    client.delete_secret(path).await?;
+    async fn attest(
+        axum::extract::State(fake): axum::extract::State<Shared>,
+        headers: axum::http::HeaderMap,
+    ) -> axum::Json<Value> {
+        fake.lock()
+            .unwrap()
+            .seen
+            .push(("/v1/seal/attest".into(), tenant_of(&headers)));
+        axum::Json(json!({"status": "ok", "security_token": "Mk7-fake-session-token"}))
+    }
 
-    if output_format.is_structured() {
-        return render_serialized(
-            output_format,
-            &SecretMutationOutput {
-                path: path.to_string(),
-                status: "deleted",
-            },
+    async fn invoke(
+        axum::extract::State(fake): axum::extract::State<Shared>,
+        headers: axum::http::HeaderMap,
+        axum::Json(envelope): axum::Json<Value>,
+    ) -> axum::Json<Value> {
+        let mut f = fake.lock().unwrap();
+        f.seen.push(("/v1/seal/invoke".into(), tenant_of(&headers)));
+        f.arguments
+            .push(envelope["payload"]["params"]["arguments"].clone());
+        axum::Json(json!({
+            "status": "approval_pending",
+            "approval_id": "ap-1",
+            "summary": "aegis.secret.write",
+            "message": "This waits for your answer in Zaru Web, under Approvals.",
+        }))
+    }
+
+    async fn approvals(
+        axum::extract::State(fake): axum::extract::State<Shared>,
+        headers: axum::http::HeaderMap,
+    ) -> axum::Json<Value> {
+        let mut f = fake.lock().unwrap();
+        f.seen
+            .push(("/v1/tool-approvals".into(), tenant_of(&headers)));
+        f.reads += 1;
+        let view = if f.reads < 2 {
+            json!({"id": "ap-1", "status": "pending"})
+        } else {
+            json!({"id": "ap-1", "status": "approved_once",
+                   "result": {"written": true, "store": "workspace", "path": "secrets/github/deploy", "field": "token"}})
+        };
+        axum::Json(json!({"requests": [view]}))
+    }
+
+    /// A write in a team workspace is attested, called and waited for in
+    /// the team's tenant; the value goes in the signed call and nowhere
+    /// else; the answer is what the decision came to (decisions D5, D6).
+    #[tokio::test]
+    async fn a_write_in_a_team_workspace_waits_for_the_decision_and_reports_it() {
+        let fake: Shared = Default::default();
+        let app = axum::Router::new()
+            .route("/v1/seal/attest", axum::routing::post(attest))
+            .route("/v1/seal/invoke", axum::routing::post(invoke))
+            .route("/v1/tool-approvals", axum::routing::get(approvals))
+            .with_state(fake.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let team = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+        let client = crate::daemon::DaemonClient::new("127.0.0.1", addr.port())
+            .unwrap()
+            .with_auth("person-access-token".to_string())
+            .with_tenant(Some(team.to_string()));
+        let session = SealSession::attest(client, "zaru-pro")
+            .await
+            .expect("attested");
+
+        let outcome = call_and_wait(
+            &session,
+            "aegis.secret.write",
+            json!({"store": "workspace", "path": "github/deploy", "field": "token", "value": "Mk7-secret-value"}),
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+        )
+        .await
+        .expect("answered");
+
+        assert_eq!(
+            outcome,
+            Outcome::Done(
+                json!({"written": true, "store": "workspace", "path": "secrets/github/deploy", "field": "token"})
+            )
         );
-    }
-
-    println!("{}", format!("✓ Secret deleted at '{path}'").green());
-    Ok(())
-}
-
-async fn rotate_secret(
-    path: &str,
-    data_json: &str,
-    client: &DaemonClient,
-    output_format: OutputFormat,
-) -> Result<()> {
-    let data: serde_json::Value = serde_json::from_str(data_json)
-        .map_err(|e| anyhow::anyhow!("--data must be valid JSON: {e}"))?;
-
-    client.put_secret(path, data).await?;
-
-    if output_format.is_structured() {
-        return render_serialized(
-            output_format,
-            &SecretMutationOutput {
-                path: path.to_string(),
-                status: "rotated",
-            },
+        let f = fake.lock().unwrap();
+        assert!(
+            f.seen
+                .iter()
+                .all(|(_, tenant)| tenant.as_deref() == Some(team)),
+            "a call was made outside the team workspace: {:?}",
+            f.seen
         );
+        assert_eq!(f.arguments.len(), 1, "the write was sent more than once");
+        assert_eq!(f.arguments[0]["value"], "Mk7-secret-value");
+        assert!(f.reads >= 2, "the answer was not waited for");
     }
-
-    println!("{}", format!("✓ Secret rotated at '{path}'").green());
-    Ok(())
 }

@@ -75,13 +75,18 @@ struct Cli {
     )]
     config: Option<PathBuf>,
 
-    /// HTTP API port (default: 8088)
-    #[arg(long, global = true, env = "AEGIS_PORT", default_value = "8088")]
-    port: u16,
+    /// HTTP API port. Default: 443 for the signed-in environment's API,
+    /// 8088 for the local daemon.
+    #[arg(long, global = true, env = "AEGIS_PORT")]
+    port: Option<u16>,
 
-    /// HTTP API host (default: 127.0.0.1)
-    #[arg(long, global = true, env = "AEGIS_HOST", default_value = "127.0.0.1")]
-    host: String,
+    /// HTTP API host. Default: the signed-in environment's API
+    /// (`https://api.<env>`) for the commands that manage your agents,
+    /// workflows, tasks, credentials, secrets and workspaces, else the local
+    /// daemon at 127.0.0.1; daemon, node and status commands always default
+    /// to the local daemon.
+    #[arg(long, global = true, env = "AEGIS_HOST")]
+    host: Option<String>,
 
     /// Log level (trace, debug, info, warn, error)
     #[arg(long, global = true, env = "AEGIS_LOG_LEVEL", default_value = "info")]
@@ -142,7 +147,8 @@ enum Commands {
         #[command(subcommand)]
         command: WorkflowCommand,
     },
-    /// Manage secrets in the OpenBao-backed secret store
+    /// Write, list and delete your secrets in the workspace you act in (each
+    /// change waits for your answer in Zaru, under Approvals)
     #[command(name = "secret")]
     Secret {
         #[command(subcommand)]
@@ -161,6 +167,13 @@ enum Commands {
     Auth {
         #[command(subcommand)]
         command: AuthCommand,
+    },
+
+    /// Choose the workspace the CLI acts in: your own or a team's.
+    #[command(name = "workspace")]
+    Workspace {
+        #[command(subcommand)]
+        command: commands::workspace::WorkspaceCommand,
     },
 
     /// Host-side FUSE daemon for out-of-process volume mounts
@@ -253,20 +266,37 @@ async fn main() -> Result<()> {
     // Handle daemon mode (background service)
     if cli.daemon {
         info!("Starting AEGIS Agent Host in daemon mode");
-        return daemon::start_daemon(cli.config, cli.port).await;
+        return daemon::start_daemon(cli.config, cli.port.unwrap_or(auth::LOCAL_PORT)).await;
     }
+
+    // The local daemon's address, for the daemon, node and status commands.
+    let local_host = cli
+        .host
+        .clone()
+        .unwrap_or_else(|| auth::LOCAL_HOST.to_string());
+    let local_port = cli.port.unwrap_or(auth::LOCAL_PORT);
+    // The API the commands that manage a person's things call: the named
+    // host, else the signed-in environment's API, else the local daemon
+    // (decision D4).
+    let (api_host, api_port) = auth::api_target(cli.host.as_deref(), cli.port);
 
     // Handle commands in CLI mode
     let res = match cli.command {
         Some(Commands::Daemon { command }) => {
-            commands::daemon::handle_command(command, cli.config, &cli.host, cli.port, cli.output)
-                .await
+            commands::daemon::handle_command(
+                command,
+                cli.config,
+                &local_host,
+                local_port,
+                cli.output,
+            )
+            .await
         }
         Some(Commands::Task { command }) => {
-            commands::task::handle_command(command, &cli.host, cli.port, cli.output).await
+            commands::task::handle_command(command, &api_host, api_port, cli.output).await
         }
         Some(Commands::Node { command }) => {
-            commands::node::handle_command(command, cli.config, &cli.host, cli.port, cli.output)
+            commands::node::handle_command(command, cli.config, &local_host, local_port, cli.output)
                 .await
         }
         Some(Commands::Edge(args)) => commands::edge::run(args, cli.output).await,
@@ -274,25 +304,27 @@ async fn main() -> Result<()> {
             commands::config::handle_command(command, cli.config, cli.output).await
         }
         Some(Commands::Agent { command }) => {
-            commands::agent::handle_command(command, cli.config, &cli.host, cli.port, cli.output)
+            commands::agent::handle_command(command, cli.config, &api_host, api_port, cli.output)
                 .await
         }
         Some(Commands::Workflow { command }) => {
-            commands::workflow::handle_command(command, cli.config, &cli.host, cli.port, cli.output)
+            commands::workflow::handle_command(command, cli.config, &api_host, api_port, cli.output)
                 .await
         }
         Some(Commands::Secret { command }) => {
-            commands::secret::handle_command(command, cli.config, &cli.host, cli.port, cli.output)
-                .await
+            commands::secret::handle_command(command, &api_host, api_port, cli.output).await
         }
         Some(Commands::Credential { command }) => {
             commands::credential::handle_command(
-                command, cli.config, &cli.host, cli.port, cli.output,
+                command, cli.config, &api_host, api_port, cli.output,
             )
             .await
         }
         Some(Commands::Auth { command }) => {
             commands::auth::handle_command(command, cli.output).await
+        }
+        Some(Commands::Workspace { command }) => {
+            commands::workspace::handle_command(command, &api_host, api_port, cli.output).await
         }
         Some(Commands::FuseDaemon { command }) => {
             commands::fuse_daemon::handle_command(command, cli.output).await
@@ -329,7 +361,7 @@ async fn main() -> Result<()> {
             }
         }
         Some(Commands::Status { args }) => {
-            commands::status::run(args, cli.config, &cli.host, cli.port, cli.output).await
+            commands::status::run(args, cli.config, &local_host, local_port, cli.output).await
         }
         Some(Commands::Uninstall { args }) => {
             if cli.output.is_structured() {
