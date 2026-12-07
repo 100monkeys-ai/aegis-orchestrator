@@ -376,6 +376,10 @@ models:
             aegis_role: None,
             zaru_tier: Some("free".to_string()),
             profile_id: None,
+            workspace_tenant_id: TenantId::for_consumer_user(user)
+                .expect("per-user tenant id")
+                .as_str()
+                .to_string(),
         }
     }
 

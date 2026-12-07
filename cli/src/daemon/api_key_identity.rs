@@ -101,6 +101,10 @@ pub(crate) struct ResolvedApiKey {
     pub(crate) escalation: Option<OperatorEscalation>,
     /// The profile chosen for the key (Zaru ADR-0071 D3), or none.
     pub(crate) profile_id: Option<Uuid>,
+    /// The workspace the key's calls act in (AEGIS ADR-111's entry of
+    /// 2026-12-07), for a key with no stored role and no escalation; an
+    /// operator's key and an escalated one resolve their tenant as before.
+    pub(crate) workspace: Option<String>,
 }
 
 /// Returns the first 12 hex chars of the SHA-256 hash of an API key for
@@ -236,6 +240,8 @@ pub(crate) async fn resolve_api_key(
             tenant_id,
         }
     };
+    let workspace =
+        (row.aegis_role.is_none() && escalation.is_none()).then(|| row.workspace_tenant_id.clone());
     Some(ResolvedApiKey {
         identity: UserIdentity {
             sub: row.user_id.clone(),
@@ -251,6 +257,7 @@ pub(crate) async fn resolve_api_key(
         has_stored_role: row.aegis_role.is_some(),
         escalation,
         profile_id: row.profile_id,
+        workspace,
     })
 }
 
@@ -316,6 +323,7 @@ pub(crate) mod test_keys {
                 Some("pro".to_string())
             },
             profile_id: None,
+            workspace_tenant_id: tenant.to_string(),
         }
     }
 }
