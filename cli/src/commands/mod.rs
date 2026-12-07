@@ -26,6 +26,7 @@ pub mod task;
 pub mod uninstall;
 pub mod up;
 pub mod workflow;
+pub mod workspace;
 
 pub use self::agent::AgentCommand;
 pub use self::config::ConfigCommand;

@@ -236,6 +236,8 @@ mod tests {
         let profile = crate::auth::AegisProfile {
             name: "default".to_string(),
             env: "dev.example.com".to_string(),
+            realm: "zaru-consumer".to_string(),
+            workspace: None,
             client_id: "aegis-cli".to_string(),
             access_key: "Mk7-edge-client-access-key-marker".into(),
             refresh_key: "refresh".into(),
