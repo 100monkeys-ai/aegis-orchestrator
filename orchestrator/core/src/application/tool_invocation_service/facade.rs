@@ -968,8 +968,12 @@ impl ToolInvocationService {
         // 4e. A secret's write: its value is taken out of the arguments here,
         // before the audit, the events, the judge or the gate see them, and
         // held for its person's answer.
-        let secret_hold =
-            self.hold_secret_value(&tool_name, &mut args, &tenant_id, session.user_id.as_deref())?;
+        let secret_hold = self.hold_secret_value(
+            &tool_name,
+            &mut args,
+            &tenant_id,
+            session.user_id.as_deref(),
+        )?;
 
         // 5. Build caller identity from the session's user_id, if present.
         let seal_caller_identity: Option<crate::domain::iam::UserIdentity> = session
