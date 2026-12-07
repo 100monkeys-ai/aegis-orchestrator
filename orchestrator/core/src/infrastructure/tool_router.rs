@@ -3397,6 +3397,14 @@ mod tests {
         "aegis.host_state.list",
         "aegis.host_state.validate",
         "aegis.host_state.plan",
+        // ADR-157 D11: provider state's reads (plan changes nothing) and the
+        // workspace's provider registrations, read only.
+        "aegis.provider_state.get",
+        "aegis.provider_state.list",
+        "aegis.provider_state.validate",
+        "aegis.provider_state.plan",
+        "aegis.provider_state.provider.list",
+        "aegis.provider_state.provider.get",
         // ADR-157 D10: a tenant's spokes, read only.
         "aegis.edge.spoke.list",
         "aegis.edge.spoke.get",
@@ -3440,6 +3448,55 @@ mod tests {
         ] {
             assert_eq!(schema["properties"][key]["type"], kind, "{key}: {schema}");
         }
+    }
+
+    /// ADR-157 D11: provider states and the workspace's provider
+    /// registrations through MCP, each a builtin with its schema and its
+    /// required fields; an apply waits for its person's approval whatever
+    /// the deployment's configuration says.
+    #[test]
+    fn the_provider_state_tools_are_builtins_with_their_schemas() {
+        let names = [
+            ("aegis.provider_state.list", &[][..]),
+            ("aegis.provider_state.get", &["name"][..]),
+            ("aegis.provider_state.create", &["manifest_yaml"][..]),
+            (
+                "aegis.provider_state.update",
+                &["name", "manifest_yaml"][..],
+            ),
+            ("aegis.provider_state.archive", &["name"][..]),
+            ("aegis.provider_state.validate", &["manifest_yaml"][..]),
+            ("aegis.provider_state.plan", &["name"][..]),
+            ("aegis.provider_state.apply", &["name"][..]),
+            ("aegis.provider_state.provider.list", &[][..]),
+            ("aegis.provider_state.provider.get", &["name"][..]),
+            ("aegis.provider_state.provider.put", &["registration"][..]),
+            ("aegis.provider_state.provider.delete", &["name"][..]),
+        ];
+        for (name, required) in names {
+            let def = BuiltinToolDefinition::lookup(name)
+                .unwrap_or_else(|| panic!("{name} is not in BUILTIN_TOOL_DEFINITIONS"));
+            let schema = ToolRouter::schema_for_builtin(name);
+            assert_eq!(schema["type"], "object", "{name}: {schema}");
+            let want: Vec<&str> = required.to_vec();
+            let have: Vec<&str> = schema["required"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            assert_eq!(have, want, "{name}: {schema}");
+            assert_eq!(
+                crate::domain::mcp::ToolInputContract::required_fields(name),
+                required,
+                "{name}"
+            );
+            assert_eq!(
+                def.requires_approval,
+                name == "aegis.provider_state.apply",
+                "{name}"
+            );
+        }
+        let put = ToolRouter::schema_for_builtin("aegis.provider_state.provider.put");
+        assert_eq!(put["properties"]["registration"]["type"], "object", "{put}");
     }
 
     #[test]
