@@ -306,6 +306,18 @@ pub struct ApprovalDeclaration {
 /// gate (AEGIS ADR-138 K7, K7a). A gateway or MCP tool declares the same
 /// keys on its capability entry in the node configuration.
 pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
+    // A secret's write shows its value's length and fingerprint, never the
+    // value, which the stored call does not carry.
+    ApprovalDeclaration {
+        tool: "aegis.secret.write",
+        binding_argument: None,
+        approval_summary: Some(&["store", "path", "field", "length", "sha256"]),
+    },
+    ApprovalDeclaration {
+        tool: "aegis.secret.delete",
+        binding_argument: None,
+        approval_summary: Some(&["store", "path", "field"]),
+    },
     ApprovalDeclaration {
         tool: "mail.send",
         binding_argument: Some("mailbox"),
@@ -424,6 +436,10 @@ impl ToolInputContract {
             "aegis.edge.spoke.get" | "aegis.edge.spoke.delete" => &["spoke_id"],
             "aegis.edge.spoke.bootstrap" => &["spoke_id", "release"],
             "aegis.edge.daemon.release" => &["target", "release"],
+            // The value is taken out of a write before this check.
+            "aegis.secret.write" => &["store", "path", "field"],
+            "aegis.secret.list" => &["store"],
+            "aegis.secret.delete" => &["store", "path"],
             "aegis.schedule.get"
             | "aegis.schedule.update"
             | "aegis.schedule.pause"

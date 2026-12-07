@@ -125,6 +125,19 @@ impl ApprovedCallRunner for ToolInvocationService {
                 .await
                 .map_err(|e| e.to_string());
         }
+        // A secret's write or delete runs here, on its person's answer, with
+        // the value held for it; never through the dispatch of the tool.
+        if super::secrets::changes_a_secret(&request.tool_name) {
+            if !security_context.permits_tool_name(&request.tool_name) {
+                return Err(format!(
+                    "security context '{}' does not permit tool '{}'",
+                    security_context.name, request.tool_name
+                ));
+            }
+            if let Some(outcome) = self.secret_call_on_approval(request).await {
+                return outcome;
+            }
+        }
         match self
             .dispatch_after_gate(
                 &request.agent_id,

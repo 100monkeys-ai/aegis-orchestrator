@@ -27,6 +27,7 @@ mod own_listings;
 mod repository_args;
 mod runtime;
 mod schedules;
+mod secrets;
 mod storage;
 mod summary;
 mod system;
@@ -233,6 +234,9 @@ pub struct ToolInvocationService {
     /// AEGIS ADR-157 D2: host state, for the `aegis.host_state.*` tools.
     /// `None` answers every host state tool as unavailable.
     host_state_service: Option<Arc<crate::application::host_state_service::HostStateService>>,
+    /// The `aegis.secret.*` tools' store, and the values of writes waiting
+    /// for their person. `None` answers every secret tool as unavailable.
+    secret_writes: Option<Arc<crate::application::secret_write_service::SecretWriteService>>,
     /// ADR-157 D11: the provider states a workflow plans and applies.
     provider_state_service:
         Option<Arc<crate::application::provider_state_service::ProviderStateService>>,
