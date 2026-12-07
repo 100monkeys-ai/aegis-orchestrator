@@ -91,9 +91,7 @@ impl SecretStoreKind {
             Self::HostState => {
                 crate::domain::host_state::SecretRef::parse(&format!("{path}#f"))
                     .ok_or_else(malformed)?;
-                Ok(crate::application::host_state_service::host_state_secret_path(
-                    tenant, path,
-                ))
+                Ok(crate::application::host_state_service::host_state_secret_path(tenant, path))
             }
         }
     }
@@ -190,7 +188,9 @@ impl SecretWriteService {
         value: SensitiveString,
     ) -> Result<(), String> {
         if !valid_field(field) {
-            return Err(format!("field {field:?} must be letters, digits, '-' or '_'"));
+            return Err(format!(
+                "field {field:?} must be letters, digits, '-' or '_'"
+            ));
         }
         let at = store.location(tenant, path)?;
         let mut fields = self.fields_of(&at, store, path).await?.unwrap_or_default();
@@ -276,7 +276,11 @@ impl SecretWriteService {
         };
         let entries: Vec<String> = self
             .secrets
-            .list_secrets(&at.effective_mount(), &prefix, &AccessContext::system(ACCESS))
+            .list_secrets(
+                &at.effective_mount(),
+                &prefix,
+                &AccessContext::system(ACCESS),
+            )
             .await
             .map_err(|_| format!("{} could not be listed", store.shown(path)))?
             .into_iter()
@@ -301,7 +305,11 @@ impl SecretWriteService {
     ) -> Result<Option<HashMap<String, SensitiveString>>, String> {
         match self
             .secrets
-            .read_secret(&at.effective_mount(), &at.path, &AccessContext::system(ACCESS))
+            .read_secret(
+                &at.effective_mount(),
+                &at.path,
+                &AccessContext::system(ACCESS),
+            )
             .await
         {
             Ok(fields) => Ok(Some(fields)),
@@ -324,4 +332,3 @@ impl HeldValues for SecretWriteService {
         }
     }
 }
-

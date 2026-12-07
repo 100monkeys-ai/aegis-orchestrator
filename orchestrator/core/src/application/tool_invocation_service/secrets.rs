@@ -26,7 +26,8 @@ pub(super) const SECRET_WRITE_TOOL: &str = "aegis.secret.write";
 pub(super) const SECRET_LIST_TOOL: &str = "aegis.secret.list";
 pub(super) const SECRET_DELETE_TOOL: &str = "aegis.secret.delete";
 
-pub(super) const SECRET_TOOLS: [&str; 3] = [SECRET_WRITE_TOOL, SECRET_LIST_TOOL, SECRET_DELETE_TOOL];
+pub(super) const SECRET_TOOLS: [&str; 3] =
+    [SECRET_WRITE_TOOL, SECRET_LIST_TOOL, SECRET_DELETE_TOOL];
 
 /// The tools that change a secret, each only on its person's answer.
 pub(super) fn changes_a_secret(tool_name: &str) -> bool {
@@ -101,7 +102,11 @@ impl ToolInvocationService {
         }
         let value = match value {
             Some(Value::String(v)) if !v.is_empty() => SensitiveString::new(v),
-            _ => return Err(refused("`value` is required: a non-empty string".to_string())),
+            _ => {
+                return Err(refused(
+                    "`value` is required: a non-empty string".to_string(),
+                ))
+            }
         };
         let length = value.expose().len();
         if length > MAX_SECRET_VALUE_BYTES {

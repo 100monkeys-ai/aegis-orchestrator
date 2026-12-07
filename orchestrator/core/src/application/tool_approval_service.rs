@@ -277,7 +277,9 @@ impl ToolApprovalService {
                 }),
             });
         }
-        if let Some(policy) = policy {
+        // A tool answered on every call proceeds on no standing allow.
+        let standing_allow = crate::domain::tool_approval::admits_standing_allow(call.tool_name);
+        if let Some(policy) = policy.filter(|_| standing_allow) {
             request.status = ToolApprovalStatus::AutoAllowed;
             request.policy_id = Some(policy.id);
             request.decided_at = Some(now);
@@ -376,6 +378,11 @@ impl ToolApprovalService {
         runner: &dyn ApprovedCallRunner,
     ) -> Result<ToolApprovalRequest, ToolApprovalError> {
         let request = self.get_for_user(id, tenant_id, user_sub).await?;
+        if decision.policy_effect() == Some(ToolApprovalPolicyEffect::Allow)
+            && !crate::domain::tool_approval::admits_standing_allow(&request.tool_name)
+        {
+            return Err(ToolApprovalError::NoStandingAllow(request.tool_name));
+        }
         let now = Utc::now();
         match request.status {
             ToolApprovalStatus::Pending if request.is_stale(now) => {

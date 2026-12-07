@@ -1911,18 +1911,33 @@ async fn a_secret_write_waits_for_its_person_and_its_value_is_in_no_answer_reque
     let (value, _) = h.write_secret().await;
 
     assert_eq!(value["status"], "approval_pending", "{value}");
-    assert_eq!(h.stored_secret("edge-hub").await, None, "written before approval");
+    assert_eq!(
+        h.stored_secret("edge-hub").await,
+        None,
+        "written before approval"
+    );
     let rows = h.rows().await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     let stored = &rows[0].arguments;
-    assert!(stored.get("value").is_none(), "the request stores the value: {stored}");
+    assert!(
+        stored.get("value").is_none(),
+        "the request stores the value: {stored}"
+    );
     assert_eq!(stored["length"], json!(SECRET_VALUE.len()), "{stored}");
     let sha = crate::application::secret_write_service::fingerprint(SECRET_VALUE);
     assert_eq!(stored["sha256"], json!(sha), "{stored}");
     for shown in ["host_state", "edge-hub", "ssh_private_key", sha.as_str()] {
-        assert!(rows[0].summary.contains(shown), "the summary lacks {shown}: {}", rows[0].summary);
+        assert!(
+            rows[0].summary.contains(shown),
+            "the summary lacks {shown}: {}",
+            rows[0].summary
+        );
     }
-    assert_eq!(h.secret_writes.held_count(), 1, "the value is held for the answer");
+    assert_eq!(
+        h.secret_writes.held_count(),
+        1,
+        "the value is held for the answer"
+    );
 
     let mut seen = vec![value.to_string(), format!("{rows:?}")];
     while let Ok(event) = events.try_recv() {
@@ -1956,15 +1971,28 @@ async fn a_once_approved_write_stores_the_held_value_beside_the_secrets_other_fi
         .expect("a field already stored");
     let (_, id) = h.write_secret().await;
 
-    let decided = h.decide(id, ToolApprovalDecision::Once).await.expect("approved");
+    let decided = h
+        .decide(id, ToolApprovalDecision::Once)
+        .await
+        .expect("approved");
 
     assert_eq!(decided.status, ToolApprovalStatus::ApprovedOnce);
     let result = decided.result.clone().unwrap_or_default();
     assert_eq!(result["written"], json!(true), "{decided:?}");
-    let stored = h.stored_secret("edge-hub").await.expect("the secret is stored");
-    assert_eq!(stored.get("ssh_private_key").map(String::as_str), Some(SECRET_VALUE));
+    let stored = h
+        .stored_secret("edge-hub")
+        .await
+        .expect("the secret is stored");
+    assert_eq!(
+        stored.get("ssh_private_key").map(String::as_str),
+        Some(SECRET_VALUE)
+    );
     assert_eq!(stored.get("known_hosts").map(String::as_str), Some("kept"));
-    assert_eq!(h.secret_writes.held_count(), 0, "the value is held after its write");
+    assert_eq!(
+        h.secret_writes.held_count(),
+        0,
+        "the value is held after its write"
+    );
     let token = h.session_for(ExecutionId::new()).await;
     let listed = h
         .route_tool(
@@ -1979,7 +2007,12 @@ async fn a_once_approved_write_stores_the_held_value_beside_the_secrets_other_fi
         serde_json::from_value(listed["fields"].clone()).unwrap_or_default();
     fields.sort();
     assert_eq!(fields, ["known_hosts", "ssh_private_key"], "{listed}");
-    for text in [format!("{decided:?}"), format!("{:?}", h.rows().await), listed.to_string(), log.text()] {
+    for text in [
+        format!("{decided:?}"),
+        format!("{:?}", h.rows().await),
+        listed.to_string(),
+        log.text(),
+    ] {
         assert!(!text.contains(SECRET_VALUE), "the value leaked: {text}");
     }
 }
@@ -1989,9 +2022,15 @@ async fn a_denied_write_drops_its_value_and_writes_nothing() {
     let h = harness().await;
     let (_, id) = h.write_secret().await;
 
-    h.decide(id, ToolApprovalDecision::Deny).await.expect("denied");
+    h.decide(id, ToolApprovalDecision::Deny)
+        .await
+        .expect("denied");
 
-    assert_eq!(h.secret_writes.held_count(), 0, "the denied value is still held");
+    assert_eq!(
+        h.secret_writes.held_count(),
+        0,
+        "the denied value is still held"
+    );
     assert_eq!(h.stored_secret("edge-hub").await, None);
 }
 
@@ -2007,7 +2046,11 @@ async fn an_expired_write_drops_its_value_and_writes_nothing() {
         .expect("the sweep runs");
 
     assert_eq!(expired, 1);
-    assert_eq!(h.secret_writes.held_count(), 0, "the expired value is still held");
+    assert_eq!(
+        h.secret_writes.held_count(),
+        0,
+        "the expired value is still held"
+    );
     assert!(h.decide(id, ToolApprovalDecision::Once).await.is_err());
     assert_eq!(h.stored_secret("edge-hub").await, None);
 }
@@ -2052,10 +2095,11 @@ async fn a_write_without_its_persons_answer_changes_nothing() {
     let h = harness().await;
 
     // An agent's run cannot make it: its arguments are kept with its run.
-    let refused = h
-        .call_as(h.execution, SECRET_WRITE, secret_args())
-        .await;
-    assert!(refused.is_err(), "an agent's run wrote a secret: {refused:?}");
+    let refused = h.call_as(h.execution, SECRET_WRITE, secret_args()).await;
+    assert!(
+        refused.is_err(),
+        "an agent's run wrote a secret: {refused:?}"
+    );
 
     // A caller cannot name a held value.
     let token = h.session_for(ExecutionId::new()).await;
@@ -2064,7 +2108,14 @@ async fn a_write_without_its_persons_answer_changes_nothing() {
     let refused = h.route_tool(&token, SECRET_WRITE, forged, None).await;
     assert!(refused.is_err(), "a named hold was taken: {refused:?}");
 
-    assert_eq!(h.secret_writes.held_count(), 0, "a refused write's value is held");
+    assert_eq!(
+        h.secret_writes.held_count(),
+        0,
+        "a refused write's value is held"
+    );
     assert_eq!(h.stored_secret("edge-hub").await, None);
-    assert!(h.rows().await.is_empty(), "a refused write asked its person");
+    assert!(
+        h.rows().await.is_empty(),
+        "a refused write asked its person"
+    );
 }
