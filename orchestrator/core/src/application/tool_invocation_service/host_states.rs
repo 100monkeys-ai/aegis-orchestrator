@@ -804,38 +804,9 @@ impl ToolInvocationService {
         };
         let version = state.version;
         let go = || async {
-            let mut results = Vec::new();
-            let (mut changed, mut failed) = (0usize, 0usize);
-            for (id, call) in calls {
-                let (status, diff) = match call {
-                    ProviderCall::Execute { tool, args } => match self
-                        .invoke_remote_tool_with_binding_for_run(
-                            run, tenant, &acting, &server, &tool, args,
-                        )
-                        .await
-                    {
-                        Ok(answer) => provider_report(&answer),
-                        Err(e) => ("failed".to_string(), e.to_string()),
-                    },
-                    ProviderCall::Converge(converge) => {
-                        self.provider_converge(run, tenant, &acting, &server, &converge, check)
-                            .await
-                    }
-                };
-                match status.as_str() {
-                    "changed" => changed += 1,
-                    "ok" => {}
-                    _ => failed += 1,
-                }
-                results.push(json!({ "id": id, "status": status, "diff": diff }));
-                if failed > 0 && !check {
-                    break;
-                }
-            }
-            Ok(json!({
-                "name": name, "version": version, "check": check,
-                "changed": changed, "failed": failed, "resources": results,
-            }))
+            Ok(self
+                .provider_state_report(run, tenant, &acting, name, version, &server, calls, check)
+                .await)
         };
         let outcome = if check {
             go().await.map(super::storage::GatedLanding::Landed)
@@ -862,6 +833,59 @@ impl ToolInvocationService {
             ),
             Err(e) => HostActionAnswer::refused(e.to_string()),
         }
+    }
+}
+
+impl ToolInvocationService {
+    /// Run a provider state's calls on its registration's `server`, as
+    /// `acting`, in order: a `code` kind through the server's code tool, a
+    /// `tools` kind read and then converged. A plan only reads; an apply
+    /// stops at the first resource that fails. The workflow actions and the
+    /// `aegis.provider_state.plan` and `apply` tools share it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn provider_state_report(
+        &self,
+        execution: uuid::Uuid,
+        tenant: &TenantId,
+        acting: &GatewayActing,
+        name: &str,
+        version: i32,
+        server: &str,
+        calls: Vec<(String, ProviderCall)>,
+        check: bool,
+    ) -> Value {
+        let mut results = Vec::new();
+        let (mut changed, mut failed) = (0usize, 0usize);
+        for (id, call) in calls {
+            let (status, diff) = match call {
+                ProviderCall::Execute { tool, args } => match self
+                    .invoke_remote_tool_with_binding_for_run(
+                        execution, tenant, acting, server, &tool, args,
+                    )
+                    .await
+                {
+                    Ok(answer) => provider_report(&answer),
+                    Err(e) => ("failed".to_string(), e.to_string()),
+                },
+                ProviderCall::Converge(converge) => {
+                    self.provider_converge(execution, tenant, acting, server, &converge, check)
+                        .await
+                }
+            };
+            match status.as_str() {
+                "changed" => changed += 1,
+                "ok" => {}
+                _ => failed += 1,
+            }
+            results.push(json!({ "id": id, "status": status, "diff": diff }));
+            if failed > 0 && !check {
+                break;
+            }
+        }
+        json!({
+            "name": name, "version": version, "check": check,
+            "changed": changed, "failed": failed, "resources": results,
+        })
     }
 }
 
