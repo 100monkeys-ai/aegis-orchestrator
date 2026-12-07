@@ -8,6 +8,9 @@
 
 use std::sync::Arc;
 
+use crate::domain::provider_registration::{
+    ProviderCall, ProviderRegistration, ProviderRegistrationRepository, ProviderRegistrationSpec,
+};
 use crate::domain::provider_state::{
     ProviderState, ProviderStateManifest, ProviderStateRepository,
 };
@@ -18,26 +21,59 @@ use crate::domain::shared_kernel::TenantId;
 pub enum ProviderStateError {
     #[error("the provider state is not valid: {}", .0.join("; "))]
     Invalid(Vec<String>),
-    #[error("no provider state named {0}")]
+    #[error("{0}")]
     NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    Forbidden(String),
     #[error("{0}")]
     Repository(#[from] RepositoryError),
 }
 
 pub struct ProviderStateService {
     repo: Arc<dyn ProviderStateRepository>,
+    registrations: Arc<dyn ProviderRegistrationRepository>,
 }
 
 impl ProviderStateService {
-    pub fn new(repo: Arc<dyn ProviderStateRepository>) -> Self {
-        Self { repo }
+    pub fn new(
+        repo: Arc<dyn ProviderStateRepository>,
+        registrations: Arc<dyn ProviderRegistrationRepository>,
+    ) -> Self {
+        Self {
+            repo,
+            registrations,
+        }
     }
 
-    /// Every problem with a manifest, or none.
-    pub fn validate(yaml: &str) -> Vec<String> {
-        match ProviderStateManifest::parse(yaml) {
+    /// Parse `yaml` and validate it against the registration its
+    /// `spec.provider` names in `tenant`'s workspace.
+    async fn parse(
+        &self,
+        tenant: &TenantId,
+        yaml: &str,
+    ) -> Result<ProviderStateManifest, ProviderStateError> {
+        let manifest = ProviderStateManifest::from_yaml(yaml)
+            .map_err(|e| ProviderStateError::Invalid(vec![e]))?;
+        let provider = self
+            .registrations
+            .get(tenant, &manifest.spec.provider)
+            .await?;
+        let problems = manifest.problems(provider.as_ref().map(|r| &r.spec));
+        if problems.is_empty() {
+            Ok(manifest)
+        } else {
+            Err(ProviderStateError::Invalid(problems))
+        }
+    }
+
+    /// Every problem with a manifest in `tenant`'s workspace, or none.
+    pub async fn validate(&self, tenant: &TenantId, yaml: &str) -> Vec<String> {
+        match self.parse(tenant, yaml).await {
             Ok(_) => Vec::new(),
-            Err(p) => p,
+            Err(ProviderStateError::Invalid(p)) => p,
+            Err(e) => vec![e.to_string()],
         }
     }
 
@@ -48,7 +84,7 @@ impl ProviderStateService {
         yaml: &str,
         actor: &str,
     ) -> Result<ProviderState, ProviderStateError> {
-        let manifest = ProviderStateManifest::parse(yaml).map_err(ProviderStateError::Invalid)?;
+        let manifest = self.parse(tenant, yaml).await?;
         Ok(self
             .repo
             .save_version(tenant, yaml, &manifest, actor)
@@ -63,7 +99,7 @@ impl ProviderStateService {
         self.repo
             .get_active(tenant, name)
             .await?
-            .ok_or_else(|| ProviderStateError::NotFound(name.to_string()))
+            .ok_or_else(|| ProviderStateError::NotFound(format!("no provider state named {name}")))
     }
 
     pub async fn list(&self, tenant: &TenantId) -> Result<Vec<ProviderState>, ProviderStateError> {
@@ -74,7 +110,110 @@ impl ProviderStateService {
         if self.repo.archive(tenant, name).await? {
             Ok(())
         } else {
-            Err(ProviderStateError::NotFound(name.to_string()))
+            Err(ProviderStateError::NotFound(format!(
+                "no provider state named {name}"
+            )))
+        }
+    }
+
+    /// The server and the calls of a plan (`check`) or an apply of `state`,
+    /// each kind resolved through the registration as it stands now. A state
+    /// that no longer validates against it is refused.
+    pub async fn calls(
+        &self,
+        tenant: &TenantId,
+        state: &ProviderState,
+        check: bool,
+    ) -> Result<(String, Vec<(String, ProviderCall)>), ProviderStateError> {
+        let name = &state.manifest.spec.provider;
+        let provider = self.registrations.get(tenant, name).await?;
+        let problems = state.manifest.problems(provider.as_ref().map(|r| &r.spec));
+        match provider {
+            Some(provider) if problems.is_empty() => Ok((
+                provider.spec.server.clone(),
+                state.manifest.calls(&provider.spec, check),
+            )),
+            _ => Err(ProviderStateError::Invalid(problems)),
+        }
+    }
+
+    // ── Provider registrations ────────────────────────────────────────
+
+    /// The platform's registrations and the workspace's own.
+    pub async fn list_providers(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<ProviderRegistration>, ProviderStateError> {
+        Ok(self.registrations.list(tenant).await?)
+    }
+
+    pub async fn get_provider(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Result<ProviderRegistration, ProviderStateError> {
+        self.registrations
+            .get(tenant, name)
+            .await?
+            .ok_or_else(|| ProviderStateError::NotFound(format!("no provider named {name}")))
+    }
+
+    /// Store the workspace's registration of `spec.name`, replacing one of
+    /// that name. A platform registration's name is not taken.
+    pub async fn save_provider(
+        &self,
+        tenant: &TenantId,
+        spec: ProviderRegistrationSpec,
+        actor: &str,
+    ) -> Result<ProviderRegistration, ProviderStateError> {
+        let problems = spec.problems();
+        if !problems.is_empty() {
+            return Err(ProviderStateError::Invalid(problems));
+        }
+        if let Some(existing) = self.registrations.get(tenant, &spec.name).await? {
+            if existing.tenant_id.is_none() {
+                return Err(ProviderStateError::Conflict(format!(
+                    "{} is a platform provider; choose another name",
+                    spec.name
+                )));
+            }
+        }
+        Ok(self.registrations.upsert(tenant, &spec, actor).await?)
+    }
+
+    /// Remove the workspace's own registration, unless an active state of
+    /// the workspace names it.
+    pub async fn remove_provider(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Result<(), ProviderStateError> {
+        let existing = self.get_provider(tenant, name).await?;
+        if existing.tenant_id.is_none() {
+            return Err(ProviderStateError::Forbidden(format!(
+                "{name} is a platform provider; a workspace does not remove it"
+            )));
+        }
+        let using: Vec<String> = self
+            .repo
+            .list_active(tenant)
+            .await?
+            .into_iter()
+            .filter(|s| s.manifest.spec.provider == name)
+            .map(|s| s.name)
+            .collect();
+        if !using.is_empty() {
+            return Err(ProviderStateError::Conflict(format!(
+                "{name} is the provider of {}; archive them first",
+                using.join(", ")
+            )));
+        }
+        if self.registrations.remove(tenant, name).await? {
+            Ok(())
+        } else {
+            Err(ProviderStateError::NotFound(format!(
+                "no provider named {name}"
+            )))
         }
     }
 }

@@ -146,6 +146,16 @@ pub fn router(state: EdgeApiState) -> Router {
                 .delete(archive_provider_state),
         )
         .route(
+            "/v1/provider-registrations",
+            get(list_provider_registrations).post(create_provider_registration),
+        )
+        .route(
+            "/v1/provider-registrations/{name}",
+            get(get_provider_registration)
+                .put(update_provider_registration)
+                .delete(remove_provider_registration),
+        )
+        .route(
             "/v1/host-state-secrets/{*path}",
             get(get_host_state_secret).put(put_host_state_secret),
         )
@@ -2101,6 +2111,8 @@ fn provider_state_error(
     match e {
         E::Invalid(_) => ApiError::bad_request(e.to_string()),
         E::NotFound(_) => ApiError::not_found(e.to_string()),
+        E::Conflict(_) => ApiError::conflict(e.to_string()),
+        E::Forbidden(_) => ApiError::forbidden(e.to_string()),
         E::Repository(_) => ApiError::internal(e.to_string()),
     }
 }
@@ -2136,8 +2148,9 @@ async fn update_provider_state(
     Path(name): Path<String>,
     Json(body): Json<HostStateBody>,
 ) -> Result<Json<ProviderStateView>, ApiError> {
-    let manifest = crate::domain::provider_state::ProviderStateManifest::parse(&body.manifest_yaml)
-        .map_err(|p| ApiError::bad_request(p.join("; ")))?;
+    let manifest =
+        crate::domain::provider_state::ProviderStateManifest::from_yaml(&body.manifest_yaml)
+            .map_err(ApiError::bad_request)?;
     if manifest.metadata.name != name {
         return Err(ApiError::bad_request(format!(
             "the manifest names {:?}, not {name:?}",
@@ -2155,11 +2168,110 @@ async fn update_provider_state(
     Ok(Json(provider_state_view(&saved)))
 }
 
-async fn validate_provider_state(Json(body): Json<HostStateBody>) -> Json<serde_json::Value> {
-    let problems = crate::application::provider_state_service::ProviderStateService::validate(
-        &body.manifest_yaml,
-    );
-    Json(serde_json::json!({ "valid": problems.is_empty(), "problems": problems }))
+async fn validate_provider_state(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Json(body): Json<HostStateBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let problems = provider_states(&s)?
+        .validate(&tenant, &body.manifest_yaml)
+        .await;
+    Ok(Json(
+        serde_json::json!({ "valid": problems.is_empty(), "problems": problems }),
+    ))
+}
+
+// ── Provider registrations (ADR-157 D11, the Update of 2026-12-07) ────
+
+#[derive(Debug, Serialize)]
+struct ProviderRegistrationView {
+    #[serde(flatten)]
+    spec: crate::domain::provider_registration::ProviderRegistrationSpec,
+    /// `platform` or `workspace`.
+    scope: &'static str,
+    created_by: String,
+    created_at: String,
+    updated_at: String,
+}
+
+fn provider_registration_view(
+    r: &crate::domain::provider_registration::ProviderRegistration,
+) -> ProviderRegistrationView {
+    ProviderRegistrationView {
+        spec: r.spec.clone(),
+        scope: r.scope(),
+        created_by: r.created_by.clone(),
+        created_at: r.created_at.to_rfc3339(),
+        updated_at: r.updated_at.to_rfc3339(),
+    }
+}
+
+async fn list_provider_registrations(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+) -> Result<Json<Vec<ProviderRegistrationView>>, ApiError> {
+    let list = provider_states(&s)?
+        .list_providers(&tenant)
+        .await
+        .map_err(provider_state_error)?;
+    Ok(Json(list.iter().map(provider_registration_view).collect()))
+}
+
+async fn create_provider_registration(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    identity: Option<Extension<UserIdentity>>,
+    Json(spec): Json<crate::domain::provider_registration::ProviderRegistrationSpec>,
+) -> Result<Json<ProviderRegistrationView>, ApiError> {
+    let saved = provider_states(&s)?
+        .save_provider(&tenant, spec, &actor(&identity))
+        .await
+        .map_err(provider_state_error)?;
+    Ok(Json(provider_registration_view(&saved)))
+}
+
+async fn update_provider_registration(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    identity: Option<Extension<UserIdentity>>,
+    Path(name): Path<String>,
+    Json(spec): Json<crate::domain::provider_registration::ProviderRegistrationSpec>,
+) -> Result<Json<ProviderRegistrationView>, ApiError> {
+    if spec.name != name {
+        return Err(ApiError::bad_request(format!(
+            "the registration names {:?}, not {name:?}",
+            spec.name
+        )));
+    }
+    let saved = provider_states(&s)?
+        .save_provider(&tenant, spec, &actor(&identity))
+        .await
+        .map_err(provider_state_error)?;
+    Ok(Json(provider_registration_view(&saved)))
+}
+
+async fn get_provider_registration(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(name): Path<String>,
+) -> Result<Json<ProviderRegistrationView>, ApiError> {
+    let r = provider_states(&s)?
+        .get_provider(&tenant, &name)
+        .await
+        .map_err(provider_state_error)?;
+    Ok(Json(provider_registration_view(&r)))
+}
+
+async fn remove_provider_registration(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    provider_states(&s)?
+        .remove_provider(&tenant, &name)
+        .await
+        .map_err(provider_state_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_provider_state(

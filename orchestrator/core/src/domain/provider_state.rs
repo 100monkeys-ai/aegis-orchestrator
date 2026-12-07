@@ -23,20 +23,22 @@
 //!       proxied: true
 //! ```
 //!
-//! Each resource becomes one `cloudflare.execute` call whose code is
-//! generated here, never written by a model. The code reads the object,
+//! `spec.provider` names a provider registration of the state's workspace
+//! ([`crate::domain::provider_registration`]): the MCP server its calls go
+//! to and how each resource kind reaches it. A `code` kind becomes one call
+//! of the server's code tool (Cloudflare's `execute`) whose code is
+//! generated here, never written by a model: the code reads the object,
 //! compares it with the declared one and, when applying, writes only the
-//! difference. Every declared value is embedded as a JSON literal, so no
-//! value is ever read as code.
+//! difference, and every declared value is embedded as a JSON literal, so
+//! no value is ever read as code. A `tools` kind is read by its identity
+//! and converged with the server's own create, update and delete tools.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
-/// The providers a state may name.
-pub const PROVIDERS: &[&str] = &["cloudflare"];
-
-/// The resource kinds of each provider.
-pub const CLOUDFLARE_KINDS: &[&str] = &["dns_record", "lb_monitor", "lb_pool", "load_balancer"];
+use crate::domain::provider_registration::{
+    KindVia, ProviderCall, ProviderRegistrationSpec, ToolConverge,
+};
 
 /// DNS record types a `dns_record` may declare.
 const DNS_TYPES: &[&str] = &["A", "AAAA", "CNAME", "TXT", "MX", "NS", "SRV", "CAA"];
@@ -59,10 +61,11 @@ pub struct ProviderStateMetadata {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProviderStateSpec {
-    /// `cloudflare`.
+    /// The name of a provider registration of the state's workspace.
     pub provider: String,
     /// The Cloudflare account, for a user token that reaches several; an
-    /// account token names its own.
+    /// account token names its own. Taken only by a provider whose kinds the
+    /// `cloudflare` generator writes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
     /// The ordered resources; each a JSON object with an `id` and a `kind`.
@@ -81,10 +84,15 @@ impl ProviderStateManifest {
         serde_json::from_value(value).map_err(|e| e.to_string())
     }
 
-    /// Parse and validate, reporting every problem.
-    pub fn parse(yaml: &str) -> Result<Self, Vec<String>> {
+    /// Parse and validate against the registration `spec.provider` names
+    /// (`None`: the workspace registers no provider of that name),
+    /// reporting every problem.
+    pub fn parse(
+        yaml: &str,
+        provider: Option<&ProviderRegistrationSpec>,
+    ) -> Result<Self, Vec<String>> {
         let manifest = Self::from_yaml(yaml).map_err(|e| vec![e])?;
-        let problems = manifest.problems();
+        let problems = manifest.problems(provider);
         if problems.is_empty() {
             Ok(manifest)
         } else {
@@ -92,7 +100,7 @@ impl ProviderStateManifest {
         }
     }
 
-    pub fn problems(&self) -> Vec<String> {
+    pub fn problems(&self, provider: Option<&ProviderRegistrationSpec>) -> Vec<String> {
         let mut p = Vec::new();
         if self.api_version != "100monkeys.ai/v1" {
             p.push(format!(
@@ -118,15 +126,23 @@ impl ProviderStateManifest {
                 "metadata.name {name:?} must be 1-63 lowercase letters, digits, '-' or '.', starting with a letter or digit"
             ));
         }
-        if !PROVIDERS.contains(&self.spec.provider.as_str()) {
-            p.push(format!(
-                "spec.provider {:?} is not one of {}",
-                self.spec.provider,
-                PROVIDERS.join(", ")
-            ));
-        }
+        let provider = match provider {
+            Some(r) if r.name == self.spec.provider => Some(r),
+            _ => {
+                p.push(format!(
+                    "spec.provider {:?} is not a provider registered in this workspace",
+                    self.spec.provider
+                ));
+                None
+            }
+        };
         if let Some(account) = &self.spec.account_id {
-            if account.len() != 32 || !account.chars().all(|c| c.is_ascii_hexdigit()) {
+            if provider.is_some_and(|r| !r.uses_generator("cloudflare")) {
+                p.push(format!(
+                    "spec.account_id is taken only by a Cloudflare provider, not by {:?}",
+                    self.spec.provider
+                ));
+            } else if account.len() != 32 || !account.chars().all(|c| c.is_ascii_hexdigit()) {
                 p.push("spec.account_id must be a 32-character Cloudflare account id".into());
             }
         }
@@ -144,17 +160,33 @@ impl ProviderStateManifest {
                 }
                 _ => p.push(format!("{at} needs an id")),
             }
+            let Some(provider) = provider else {
+                continue;
+            };
             let kind = str_field(r, "kind").unwrap_or("");
-            if !CLOUDFLARE_KINDS.contains(&kind) {
+            let Some(mapping) = provider.kind(kind) else {
                 p.push(format!(
                     "{at}: kind {kind:?} is not one of {}",
-                    CLOUDFLARE_KINDS.join(", ")
+                    provider.kind_names()
                 ));
                 continue;
-            }
-            let checked = match kind {
-                "dns_record" => DnsRecord::from_resource(r).map(|_| ()),
-                _ => ApiObject::from_resource(r, &self.spec).map(|_| ()),
+            };
+            let checked = match &mapping.via {
+                KindVia::Code { generator, .. } => {
+                    generate(generator, kind, r, &self.spec, true).map(|_| ())
+                }
+                KindVia::Tools {
+                    identity, delete, ..
+                } => tools_resource(r, identity).and_then(|(_, _, present)| {
+                    if !present && delete.is_none() {
+                        Err(
+                            "state: absent needs a delete tool, and its kind has no delete tool"
+                                .into(),
+                        )
+                    } else {
+                        Ok(())
+                    }
+                }),
             };
             if let Err(problem) = checked {
                 p.push(format!("{at} ({kind}): {problem}"));
@@ -163,26 +195,95 @@ impl ProviderStateManifest {
         p
     }
 
-    /// One `cloudflare.execute` argument object per resource, in order:
-    /// `(id, args)`. `check` plans: the code reads and compares only.
-    pub fn execute_calls(&self, check: bool) -> Vec<(String, Value)> {
+    /// One call per resource, in order, `(id, call)`, each kind resolved
+    /// through `provider`. `check` plans: nothing is written. A resource
+    /// that does not validate against `provider` is left out, so callers
+    /// validate first.
+    pub fn calls(
+        &self,
+        provider: &ProviderRegistrationSpec,
+        check: bool,
+    ) -> Vec<(String, ProviderCall)> {
         self.spec
             .resources
             .iter()
             .filter_map(|r| {
                 let id = str_field(r, "id")?.to_string();
-                let code = match str_field(r, "kind")? {
-                    "dns_record" => DnsRecord::from_resource(r).ok()?.code(check),
-                    _ => ApiObject::from_resource(r, &self.spec).ok()?.code(check),
+                let kind = str_field(r, "kind")?;
+                let call = match &provider.kind(kind)?.via {
+                    KindVia::Code { tool, generator } => {
+                        let code = generate(generator, kind, r, &self.spec, check).ok()?;
+                        let mut args = json!({ "code": code });
+                        if let Some(account) = &self.spec.account_id {
+                            args["account_id"] = Value::String(account.clone());
+                        }
+                        ProviderCall::Execute {
+                            tool: tool.clone(),
+                            args,
+                        }
+                    }
+                    KindVia::Tools {
+                        identity,
+                        read,
+                        create,
+                        update,
+                        delete,
+                    } => {
+                        let (identity, declared, present) = tools_resource(r, identity).ok()?;
+                        ProviderCall::Converge(ToolConverge {
+                            read: read.clone(),
+                            create: create.clone(),
+                            update: update.clone(),
+                            delete: delete.clone(),
+                            identity,
+                            declared,
+                            present,
+                        })
+                    }
                 };
-                let mut args = json!({ "code": code });
-                if let Some(account) = &self.spec.account_id {
-                    args["account_id"] = Value::String(account.clone());
-                }
-                Some((id, args))
+                Some((id, call))
             })
             .collect()
     }
+}
+
+/// The code a built-in generator writes for one resource.
+fn generate(
+    generator: &str,
+    kind: &str,
+    r: &Value,
+    spec: &ProviderStateSpec,
+    check: bool,
+) -> Result<String, String> {
+    match (generator, kind) {
+        ("cloudflare", "dns_record") => Ok(DnsRecord::from_resource(r)?.code(check)),
+        ("cloudflare", "lb_monitor" | "lb_pool" | "load_balancer") => {
+            Ok(ApiObject::from_resource(r, spec)?.code(check))
+        }
+        _ => Err(format!(
+            "generator {generator:?} does not generate {kind:?}"
+        )),
+    }
+}
+
+/// A `tools` resource: its identity fields, its declared fields (without
+/// `id`, `kind` and `state`) and whether it is to be present.
+fn tools_resource(r: &Value, identity: &[String]) -> Result<(Value, Value, bool), String> {
+    let mut ident = Map::new();
+    for f in identity {
+        match r.get(f) {
+            Some(v @ (Value::String(_) | Value::Number(_))) => {
+                ident.insert(f.clone(), v.clone());
+            }
+            _ => return Err(format!("needs {f}, a string or number naming the object")),
+        }
+    }
+    let present = str_field(r, "state") != Some("absent");
+    let mut declared = r.as_object().cloned().unwrap_or_default();
+    for k in ["id", "kind", "state"] {
+        declared.remove(k);
+    }
+    Ok((Value::Object(ident), Value::Object(declared), present))
 }
 
 /// A Cloudflare Load Balancing object a state declares (`lb_monitor`,
@@ -564,9 +665,126 @@ pub trait ProviderStateRepository: Send + Sync {
     ) -> Result<bool, crate::domain::repository::RepositoryError>;
 }
 
+/// The store without a database.
+#[derive(Default)]
+pub struct InMemoryProviderStateRepository {
+    rows: parking_lot::Mutex<Vec<ProviderState>>,
+}
+
+#[async_trait::async_trait]
+impl ProviderStateRepository for InMemoryProviderStateRepository {
+    async fn save_version(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        manifest_yaml: &str,
+        manifest: &ProviderStateManifest,
+        created_by: &str,
+    ) -> Result<ProviderState, crate::domain::repository::RepositoryError> {
+        let mut rows = self.rows.lock();
+        let name = &manifest.metadata.name;
+        let mut version = 0;
+        for r in rows
+            .iter_mut()
+            .filter(|r| &r.tenant_id == tenant && &r.name == name)
+        {
+            r.status = ProviderStateStatus::Archived;
+            version = version.max(r.version);
+        }
+        let state = ProviderState {
+            id: uuid::Uuid::new_v4(),
+            tenant_id: tenant.clone(),
+            name: name.clone(),
+            version: version + 1,
+            status: ProviderStateStatus::Active,
+            manifest_yaml: manifest_yaml.to_string(),
+            manifest: manifest.clone(),
+            created_by: created_by.to_string(),
+            created_at: chrono::Utc::now(),
+        };
+        rows.push(state.clone());
+        Ok(state)
+    }
+
+    async fn get_active(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        name: &str,
+    ) -> Result<Option<ProviderState>, crate::domain::repository::RepositoryError> {
+        Ok(self
+            .rows
+            .lock()
+            .iter()
+            .find(|r| {
+                &r.tenant_id == tenant && r.name == name && r.status == ProviderStateStatus::Active
+            })
+            .cloned())
+    }
+
+    async fn list_active(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+    ) -> Result<Vec<ProviderState>, crate::domain::repository::RepositoryError> {
+        let mut list: Vec<_> = self
+            .rows
+            .lock()
+            .iter()
+            .filter(|r| &r.tenant_id == tenant && r.status == ProviderStateStatus::Active)
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(list)
+    }
+
+    async fn archive(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        name: &str,
+    ) -> Result<bool, crate::domain::repository::RepositoryError> {
+        let mut done = false;
+        for r in self.rows.lock().iter_mut().filter(|r| {
+            &r.tenant_id == tenant && r.name == name && r.status == ProviderStateStatus::Active
+        }) {
+            r.status = ProviderStateStatus::Archived;
+            done = true;
+        }
+        Ok(done)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The platform's Cloudflare registration, as migration 074 seeds it.
+    fn cloudflare() -> ProviderRegistrationSpec {
+        serde_json::from_value(json!({
+            "name": "cloudflare",
+            "server": "cloudflare",
+            "kinds": crate::domain::provider_registration::CLOUDFLARE_KINDS
+                .iter()
+                .map(|k| json!({ "kind": k, "mode": "code", "tool": "execute", "generator": "cloudflare" }))
+                .collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    fn parse(yaml: &str) -> Result<ProviderStateManifest, Vec<String>> {
+        ProviderStateManifest::parse(yaml, Some(&cloudflare()))
+    }
+
+    /// The code tool's arguments per resource, `(id, args)`.
+    fn execute_calls(m: &ProviderStateManifest, check: bool) -> Vec<(String, Value)> {
+        m.calls(&cloudflare(), check)
+            .into_iter()
+            .map(|(id, call)| match call {
+                ProviderCall::Execute { tool, args } => {
+                    assert_eq!(tool, "execute");
+                    (id, args)
+                }
+                other => panic!("expected an execute call, got {other:?}"),
+            })
+            .collect()
+    }
 
     const DNS: &str = r#"
 apiVersion: 100monkeys.ai/v1
@@ -582,8 +800,8 @@ spec:
 
     #[test]
     fn a_dns_state_parses_and_becomes_one_execute_per_record() {
-        let m = ProviderStateManifest::parse(DNS).expect("valid");
-        let calls = m.execute_calls(true);
+        let m = parse(DNS).expect("valid");
+        let calls = execute_calls(&m, true);
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].0, "api");
         let code = calls[0].1["code"].as_str().unwrap();
@@ -591,7 +809,7 @@ spec:
         assert!(code.contains(r#""check":true"#), "{code}");
         assert!(code.contains(r#""content":"lb.myzaru.com""#), "{code}");
         assert!(calls[0].1.get("account_id").is_none());
-        let apply = m.execute_calls(false);
+        let apply = execute_calls(&m, false);
         assert!(apply[1].1["code"]
             .as_str()
             .unwrap()
@@ -622,7 +840,7 @@ apiVersion: 100monkeys.ai/v1
 kind: ProviderState
 metadata: { name: Bad }
 spec:
-  provider: route53
+  provider: cloudflare
   account_id: nope
   resources:
     - { id: a, kind: dns_record, zone: example.com, type: CNAME, name: api.other.com, content: x }
@@ -631,10 +849,9 @@ spec:
     - { id: d, kind: dns_record, zone: example.com, type: A, name: d.example.com, content: 1.2.3.4, ttl: 5 }
     - { id: e, kind: waf_rule }
 "#;
-        let p = ProviderStateManifest::parse(bad).unwrap_err();
+        let p = parse(bad).unwrap_err();
         for needle in [
             "metadata.name",
-            "spec.provider",
             "account_id",
             "not in the zone",
             "duplicate id",
@@ -675,8 +892,8 @@ spec:
     /// that refer to each other by id; a reference becomes a lookup by name.
     #[test]
     fn load_balancing_objects_refer_to_each_other_by_name() {
-        let m = ProviderStateManifest::parse(LB).expect("valid");
-        let calls = m.execute_calls(true);
+        let m = parse(LB).expect("valid");
+        let calls = execute_calls(&m, true);
         assert_eq!(calls.len(), 3);
         let pool = calls[1].1["code"].as_str().unwrap();
         assert!(pool.contains(r#""monitor":{"$ref":{"collection":"load_balancers/monitors","name":"edge readiness","name_field":"description"}}"#), "{pool}");
@@ -691,11 +908,11 @@ spec:
         let bad = LB
             .replace("monitor: ready", "monitor: vm")
             .replace("fallback_pool: vm", "fallback_pool: nope");
-        let p = ProviderStateManifest::parse(&bad).unwrap_err();
+        let p = parse(&bad).unwrap_err();
         assert!(p.iter().any(|x| x.contains("not a lb_monitor")), "{p:?}");
         assert!(p.iter().any(|x| x.contains("\"nope\"")), "{p:?}");
         let no_account = LB.replace("  account_id: 7f696bea9939feff1d6d2d902be9bc3c\n", "");
-        assert!(ProviderStateManifest::parse(&no_account)
+        assert!(parse(&no_account)
             .unwrap_err()
             .iter()
             .any(|x| x.contains("account_id")));

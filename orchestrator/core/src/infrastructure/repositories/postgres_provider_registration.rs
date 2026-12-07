@@ -1,0 +1,128 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! PostgreSQL store of provider registrations (AEGIS ADR-157 D11, the
+//! Update of 2026-12-07; migration 074).
+
+use async_trait::async_trait;
+use sqlx::{PgPool, Row};
+
+use crate::domain::provider_registration::{
+    KindMapping, ProviderRegistration, ProviderRegistrationRepository, ProviderRegistrationSpec,
+};
+use crate::domain::repository::RepositoryError;
+use crate::domain::shared_kernel::TenantId;
+
+const SELECT_COLUMNS: &str =
+    "id, tenant_id, name, server, description, kinds, created_by, created_at, updated_at";
+
+pub struct PgProviderRegistrationRepository {
+    pool: PgPool,
+}
+
+impl PgProviderRegistrationRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+fn db(e: sqlx::Error) -> RepositoryError {
+    RepositoryError::Database(e.to_string())
+}
+
+fn row_to_registration(r: &sqlx::postgres::PgRow) -> Result<ProviderRegistration, RepositoryError> {
+    let tenant: Option<String> = r.get("tenant_id");
+    let kinds: serde_json::Value = r.get("kinds");
+    let kinds: Vec<KindMapping> =
+        serde_json::from_value(kinds).map_err(|e| RepositoryError::Serialization(e.to_string()))?;
+    Ok(ProviderRegistration {
+        id: r.get("id"),
+        tenant_id: tenant
+            .map(|t| TenantId::from_string(&t))
+            .transpose()
+            .map_err(|e| RepositoryError::Serialization(e.to_string()))?,
+        spec: ProviderRegistrationSpec {
+            name: r.get("name"),
+            server: r.get("server"),
+            description: r.get("description"),
+            kinds,
+        },
+        created_by: r.get("created_by"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+#[async_trait]
+impl ProviderRegistrationRepository for PgProviderRegistrationRepository {
+    async fn list(&self, tenant: &TenantId) -> Result<Vec<ProviderRegistration>, RepositoryError> {
+        let rows = sqlx::query(&format!(
+            "SELECT {SELECT_COLUMNS} FROM provider_registrations \
+             WHERE tenant_id IS NULL OR tenant_id = $1 \
+             ORDER BY tenant_id IS NOT NULL, name"
+        ))
+        .bind(tenant.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.iter().map(row_to_registration).collect()
+    }
+
+    async fn get(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Result<Option<ProviderRegistration>, RepositoryError> {
+        let row = sqlx::query(&format!(
+            "SELECT {SELECT_COLUMNS} FROM provider_registrations \
+             WHERE name = $2 AND (tenant_id IS NULL OR tenant_id = $1) \
+             ORDER BY tenant_id IS NULL LIMIT 1"
+        ))
+        .bind(tenant.as_str())
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        row.as_ref().map(row_to_registration).transpose()
+    }
+
+    async fn upsert(
+        &self,
+        tenant: &TenantId,
+        spec: &ProviderRegistrationSpec,
+        actor: &str,
+    ) -> Result<ProviderRegistration, RepositoryError> {
+        let kinds = serde_json::to_value(&spec.kinds)
+            .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
+        let row = sqlx::query(&format!(
+            "INSERT INTO provider_registrations \
+             (id, tenant_id, name, server, description, kinds, created_by) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT (tenant_id, name) WHERE tenant_id IS NOT NULL DO UPDATE SET \
+             server = EXCLUDED.server, description = EXCLUDED.description, \
+             kinds = EXCLUDED.kinds, updated_at = now() \
+             RETURNING {SELECT_COLUMNS}"
+        ))
+        .bind(uuid::Uuid::new_v4())
+        .bind(tenant.as_str())
+        .bind(&spec.name)
+        .bind(&spec.server)
+        .bind(&spec.description)
+        .bind(kinds)
+        .bind(actor)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db)?;
+        row_to_registration(&row)
+    }
+
+    async fn remove(&self, tenant: &TenantId, name: &str) -> Result<bool, RepositoryError> {
+        let done =
+            sqlx::query("DELETE FROM provider_registrations WHERE tenant_id = $1 AND name = $2")
+                .bind(tenant.as_str())
+                .bind(name)
+                .execute(&self.pool)
+                .await
+                .map_err(db)?;
+        Ok(done.rows_affected() > 0)
+    }
+}

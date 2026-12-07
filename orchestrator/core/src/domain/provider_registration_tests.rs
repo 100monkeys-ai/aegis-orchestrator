@@ -308,13 +308,13 @@ async fn a_workspace_sees_platform_registrations_and_only_its_own() {
     assert_eq!(
         names(repo.list(&a).await.unwrap()),
         vec![
-            ("cloudflare".into(), "platform"),
-            ("gh-labels".into(), "workspace")
+            ("cloudflare".to_string(), "platform"),
+            ("gh-labels".to_string(), "workspace")
         ]
     );
     assert_eq!(
         names(repo.list(&b).await.unwrap()),
-        vec![("cloudflare".into(), "platform")]
+        vec![("cloudflare".to_string(), "platform")]
     );
     assert!(repo.get(&b, "gh-labels").await.unwrap().is_none());
     assert!(repo.get(&b, "cloudflare").await.unwrap().is_some());
