@@ -16,8 +16,11 @@ pub enum Realm {
 impl Realm {
     /// The realm `aegis auth login` uses: the person's unless `--operator`.
     pub fn for_login(operator: bool) -> Self {
-        let _ = operator;
-        Self::Operator
+        if operator {
+            Self::Operator
+        } else {
+            Self::Person
+        }
     }
 
     /// The realm's Keycloak name.

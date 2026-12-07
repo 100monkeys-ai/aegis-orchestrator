@@ -112,8 +112,10 @@ pub(crate) fn read_value(
             raw = std::fs::read_to_string(file)
                 .with_context(|| format!("The value could not be read from {}", file.display()))?;
         }
+        None if stdin_is_terminal => anyhow::bail!(
+            "Give the value on standard input (e.g. `aegis secret write PATH --field F < value.txt`) or with --from-file; it is never read from an argument or typed at a terminal, where it would be echoed."
+        ),
         None => {
-            let _ = stdin_is_terminal;
             stdin
                 .read_to_string(&mut raw)
                 .context("The value could not be read from standard input")?;
@@ -192,11 +194,17 @@ pub(crate) async fn wait_for_answer(
                 crate::daemon::seal_client::refusal_sentence(&body)
             );
         }
-        let body: Value = response.json().await.context("Failed to read your approvals")?;
+        let body: Value = response
+            .json()
+            .await
+            .context("Failed to read your approvals")?;
         let found = body
             .get("requests")
             .and_then(Value::as_array)
-            .and_then(|all| all.iter().find(|r| r.get("id").and_then(Value::as_str) == Some(approval_id)));
+            .and_then(|all| {
+                all.iter()
+                    .find(|r| r.get("id").and_then(Value::as_str) == Some(approval_id))
+            });
         if let Some(outcome) = found.and_then(outcome_of) {
             return Ok(outcome);
         }
@@ -223,14 +231,15 @@ pub(crate) async fn call_and_wait(
     if let Some(error) = answer.get("error").and_then(Value::as_str) {
         anyhow::bail!("{tool} was refused: {error}");
     }
-    if answer.get("status").is_some() {
-        let _ = (wait, every);
+    if answer.get("status").and_then(Value::as_str) != Some("approval_pending") {
         return Ok(Outcome::Done(answer));
     }
     let id = answer
         .get("approval_id")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("{tool} waits for an answer the orchestrator did not name."))?
+        .ok_or_else(|| {
+            anyhow::anyhow!("{tool} waits for an answer the orchestrator did not name.")
+        })?
         .to_string();
     eprintln!(
         "{} Waiting for your answer in Zaru, under Approvals (request {id})...",
@@ -382,8 +391,24 @@ mod tests {
     #[test]
     fn a_write_takes_no_value_argument() {
         for args in [
-            vec!["x", "write", "github/deploy", "--field", "token", "--value", "s3cr3t"],
-            vec!["x", "write", "github/deploy", "--field", "token", "--data", "{\"v\":1}"],
+            vec![
+                "x",
+                "write",
+                "github/deploy",
+                "--field",
+                "token",
+                "--value",
+                "s3cr3t",
+            ],
+            vec![
+                "x",
+                "write",
+                "github/deploy",
+                "--field",
+                "token",
+                "--data",
+                "{\"v\":1}",
+            ],
             vec!["x", "write", "github/deploy", "s3cr3t", "--field", "token"],
         ] {
             assert!(
@@ -400,9 +425,15 @@ mod tests {
         let file = dir.path().join("v");
         std::fs::write(&file, "from-file\n").unwrap();
         let mut empty: &[u8] = b"";
-        assert_eq!(read_value(Some(&file), &mut empty, true).unwrap().expose(), "from-file");
+        assert_eq!(
+            read_value(Some(&file), &mut empty, true).unwrap().expose(),
+            "from-file"
+        );
         let mut piped: &[u8] = b"from-stdin\n";
-        assert_eq!(read_value(None, &mut piped, false).unwrap().expose(), "from-stdin");
+        assert_eq!(
+            read_value(None, &mut piped, false).unwrap().expose(),
+            "from-stdin"
+        );
         let mut typed: &[u8] = b"typed";
         let refused = read_value(None, &mut typed, true).unwrap_err().to_string();
         assert!(refused.contains("--from-file"), "{refused}");
@@ -413,7 +444,10 @@ mod tests {
     #[test]
     fn the_outcome_is_the_decision_and_waits_for_an_approved_calls_result() {
         assert_eq!(outcome_of(&json!({"status": "pending"})), None);
-        assert_eq!(outcome_of(&json!({"status": "approved_once", "result": null})), None);
+        assert_eq!(
+            outcome_of(&json!({"status": "approved_once", "result": null})),
+            None
+        );
         assert_eq!(
             outcome_of(&json!({"status": "approved_once", "result": {"written": true}})),
             Some(Outcome::Done(json!({"written": true})))
@@ -422,8 +456,14 @@ mod tests {
             outcome_of(&json!({"status": "approved_once", "error": "vault sealed"})),
             Some(Outcome::Failed("vault sealed".to_string()))
         );
-        assert_eq!(outcome_of(&json!({"status": "denied"})), Some(Outcome::Declined));
-        assert_eq!(outcome_of(&json!({"status": "expired"})), Some(Outcome::Expired));
+        assert_eq!(
+            outcome_of(&json!({"status": "denied"})),
+            Some(Outcome::Declined)
+        );
+        assert_eq!(
+            outcome_of(&json!({"status": "expired"})),
+            Some(Outcome::Expired)
+        );
     }
 
     #[derive(Default)]
@@ -439,14 +479,20 @@ mod tests {
     type Shared = Arc<Mutex<Fake>>;
 
     fn tenant_of(headers: &axum::http::HeaderMap) -> Option<String> {
-        headers.get("x-tenant-id").and_then(|v| v.to_str().ok()).map(str::to_string)
+        headers
+            .get("x-tenant-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
     }
 
     async fn attest(
         axum::extract::State(fake): axum::extract::State<Shared>,
         headers: axum::http::HeaderMap,
     ) -> axum::Json<Value> {
-        fake.lock().unwrap().seen.push(("/v1/seal/attest".into(), tenant_of(&headers)));
+        fake.lock()
+            .unwrap()
+            .seen
+            .push(("/v1/seal/attest".into(), tenant_of(&headers)));
         axum::Json(json!({"status": "ok", "security_token": "Mk7-fake-session-token"}))
     }
 
@@ -457,7 +503,8 @@ mod tests {
     ) -> axum::Json<Value> {
         let mut f = fake.lock().unwrap();
         f.seen.push(("/v1/seal/invoke".into(), tenant_of(&headers)));
-        f.arguments.push(envelope["payload"]["params"]["arguments"].clone());
+        f.arguments
+            .push(envelope["payload"]["params"]["arguments"].clone());
         axum::Json(json!({
             "status": "approval_pending",
             "approval_id": "ap-1",
@@ -471,7 +518,8 @@ mod tests {
         headers: axum::http::HeaderMap,
     ) -> axum::Json<Value> {
         let mut f = fake.lock().unwrap();
-        f.seen.push(("/v1/tool-approvals".into(), tenant_of(&headers)));
+        f.seen
+            .push(("/v1/tool-approvals".into(), tenant_of(&headers)));
         f.reads += 1;
         let view = if f.reads < 2 {
             json!({"id": "ap-1", "status": "pending"})
@@ -503,7 +551,9 @@ mod tests {
             .unwrap()
             .with_auth("person-access-token".to_string())
             .with_tenant(Some(team.to_string()));
-        let session = SealSession::attest(client, "zaru-pro").await.expect("attested");
+        let session = SealSession::attest(client, "zaru-pro")
+            .await
+            .expect("attested");
 
         let outcome = call_and_wait(
             &session,
@@ -517,11 +567,15 @@ mod tests {
 
         assert_eq!(
             outcome,
-            Outcome::Done(json!({"written": true, "store": "workspace", "path": "secrets/github/deploy", "field": "token"}))
+            Outcome::Done(
+                json!({"written": true, "store": "workspace", "path": "secrets/github/deploy", "field": "token"})
+            )
         );
         let f = fake.lock().unwrap();
         assert!(
-            f.seen.iter().all(|(_, tenant)| tenant.as_deref() == Some(team)),
+            f.seen
+                .iter()
+                .all(|(_, tenant)| tenant.as_deref() == Some(team)),
             "a call was made outside the team workspace: {:?}",
             f.seen
         );

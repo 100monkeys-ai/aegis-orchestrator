@@ -119,7 +119,11 @@ pub async fn handle_command(
                 return render_serialized(output_format, &rows);
             }
             for row in rows {
-                let mark = if row.selected { "*".green().to_string() } else { " ".to_string() };
+                let mark = if row.selected {
+                    "*".green().to_string()
+                } else {
+                    " ".to_string()
+                };
                 println!("{mark} {:24} {:44} {}", row.name, row.tenant, row.role);
             }
             Ok(())
@@ -160,7 +164,11 @@ mod tests {
 
     #[test]
     fn a_team_is_named_by_slug_name_or_tenant() {
-        for name in ["100monkeys", "100monkeys.ai", "t-465fa94f-36a6-464b-b82d-88f2bc07b03e"] {
+        for name in [
+            "100monkeys",
+            "100monkeys.ai",
+            "t-465fa94f-36a6-464b-b82d-88f2bc07b03e",
+        ] {
             assert_eq!(
                 resolve_workspace(name, &teams()).unwrap().as_deref(),
                 Some("t-465fa94f-36a6-464b-b82d-88f2bc07b03e"),
@@ -171,7 +179,12 @@ mod tests {
 
     #[test]
     fn a_workspace_the_person_is_not_in_is_refused_with_the_ones_they_are() {
-        let refused = resolve_workspace("someone-elses", &teams()).unwrap_err().to_string();
-        assert!(refused.contains("personal") && refused.contains("100monkeys"), "{refused}");
+        let refused = resolve_workspace("someone-elses", &teams())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("personal") && refused.contains("100monkeys"),
+            "{refused}"
+        );
     }
 }

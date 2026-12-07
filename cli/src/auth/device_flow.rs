@@ -14,7 +14,7 @@ const CLIENT_ID: &str = "aegis-cli";
 /// resource:action scopes the orchestrator checks are the client's default
 /// scopes, granted without being requested, and a role is never requested
 /// as a scope; roles are read from the token ([`roles_of_access_token`]).
-pub(crate) const LOGIN_SCOPES: &str = "openid profile offline_access aegis:admin aegis:operator aegis:readonly";
+pub(crate) const LOGIN_SCOPES: &str = "openid profile offline_access";
 
 #[derive(Deserialize)]
 struct DeviceAuthResponse {
@@ -49,7 +49,8 @@ pub(crate) fn pkce_verifier() -> String {
 pub(crate) fn pkce_challenge(verifier: &str) -> String {
     use base64::Engine;
     use sha2::Digest;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()))
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(sha2::Sha256::digest(verifier.as_bytes()))
 }
 
 /// The device authorization request's form: the public client, the
@@ -72,7 +73,9 @@ pub(crate) fn roles_of_access_token(token: &str) -> Vec<String> {
     let Some(payload) = token.split('.').nth(1) else {
         return Vec::new();
     };
-    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')) else {
+    let Ok(bytes) =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('='))
+    else {
         return Vec::new();
     };
     let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
@@ -81,7 +84,11 @@ pub(crate) fn roles_of_access_token(token: &str) -> Vec<String> {
     let mut roles: Vec<String> = claims
         .pointer("/realm_access/roles")
         .and_then(|r| r.as_array())
-        .map(|r| r.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .map(|r| {
+            r.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     if let Some(role) = claims.get("aegis_role").and_then(|r| r.as_str()) {
         if !roles.iter().any(|r| r == role) {
@@ -238,7 +245,11 @@ mod tests {
         );
         let verifier = pkce_verifier();
         assert_eq!(verifier.len(), 64);
-        assert_ne!(verifier, pkce_verifier(), "two logins drew the same verifier");
+        assert_ne!(
+            verifier,
+            pkce_verifier(),
+            "two logins drew the same verifier"
+        );
     }
 
     /// The login requests the standard scopes only, never a role
@@ -257,7 +268,11 @@ mod tests {
         let b64 = |v: &serde_json::Value| {
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(v).unwrap())
         };
-        format!("{}.{}.sig", b64(&serde_json::json!({"alg": "RS256"})), b64(&claims))
+        format!(
+            "{}.{}.sig",
+            b64(&serde_json::json!({"alg": "RS256"})),
+            b64(&claims)
+        )
     }
 
     #[test]
@@ -268,7 +283,10 @@ mod tests {
         }));
         assert_eq!(
             roles_of_access_token(&token),
-            vec!["default-roles-aegis-system".to_string(), "aegis:operator".to_string()]
+            vec![
+                "default-roles-aegis-system".to_string(),
+                "aegis:operator".to_string()
+            ]
         );
         assert!(roles_of_access_token("not-a-token").is_empty());
     }
@@ -321,9 +339,10 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let profile = run_device_flow_at(&format!("http://{addr}{base}"), "myzaru.com", Realm::Person)
-            .await
-            .expect("signed in");
+        let profile =
+            run_device_flow_at(&format!("http://{addr}{base}"), "myzaru.com", Realm::Person)
+                .await
+                .expect("signed in");
 
         assert_eq!(profile.realm, "zaru-consumer");
         assert_eq!(profile.name, "myzaru.com");

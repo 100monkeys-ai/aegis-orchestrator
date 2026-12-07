@@ -101,7 +101,10 @@ impl SealSession {
         let status = response.status();
         let body: Value = response.json().await.unwrap_or(Value::Null);
         if !status.is_success() {
-            anyhow::bail!("The session was refused ({status}): {}", refusal_sentence(&body));
+            anyhow::bail!(
+                "The session was refused ({status}): {}",
+                refusal_sentence(&body)
+            );
         }
         let token = body
             .get("security_token")
@@ -218,7 +221,11 @@ mod tests {
         );
         let parsed = SealEnvelope {
             protocol: envelope["protocol"].as_str().unwrap().to_string(),
-            security_token: envelope["security_token"].as_str().unwrap().to_string().into(),
+            security_token: envelope["security_token"]
+                .as_str()
+                .unwrap()
+                .to_string()
+                .into(),
             signature: envelope["signature"].as_str().unwrap().to_string(),
             payload: envelope["payload"].clone(),
             timestamp: envelope["timestamp"].as_str().unwrap().to_string(),

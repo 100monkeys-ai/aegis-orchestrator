@@ -67,8 +67,7 @@ impl DaemonClient {
     /// member before it acts there. `None`, or a value that is not a team's
     /// tenant id, sends no header: the caller's own workspace.
     pub fn with_tenant(mut self, tenant: Option<String>) -> Self {
-        let _ = tenant;
-        self.tenant = None;
+        self.tenant = tenant.filter(|t| t.starts_with("t-"));
         self
     }
 
@@ -1582,7 +1581,11 @@ mod debug_tests {
             axum::serve(listener, app).await.unwrap();
         });
         let team = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
-        for tenant in [Some(team.to_string()), None, Some("u-not-a-team".to_string())] {
+        for tenant in [
+            Some(team.to_string()),
+            None,
+            Some("u-not-a-team".to_string()),
+        ] {
             super::DaemonClient::new("127.0.0.1", addr.port())
                 .unwrap()
                 .with_auth("k".to_string())

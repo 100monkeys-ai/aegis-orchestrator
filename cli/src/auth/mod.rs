@@ -25,7 +25,8 @@ pub(crate) fn api_target_from(
 ) -> (String, u16) {
     match (explicit_host, signed_in_env) {
         (Some(host), _) => (host.to_string(), explicit_port.unwrap_or(LOCAL_PORT)),
-        (None, _) => (LOCAL_HOST.to_string(), explicit_port.unwrap_or(LOCAL_PORT)),
+        (None, Some(env)) => (format!("https://api.{env}"), explicit_port.unwrap_or(443)),
+        (None, None) => (LOCAL_HOST.to_string(), explicit_port.unwrap_or(LOCAL_PORT)),
     }
 }
 
@@ -35,7 +36,7 @@ pub fn active_profile() -> Result<Option<AegisProfile>> {
     Ok(store.profiles.get(&store.active_profile).cloned())
 }
 
-/// [`api_target_from`] with the active session's environment.
+/// `api_target_from` with the active session's environment.
 pub fn api_target(explicit_host: Option<&str>, explicit_port: Option<u16>) -> (String, u16) {
     let env = active_profile().ok().flatten().map(|p| p.env);
     api_target_from(explicit_host, explicit_port, env.as_deref())
@@ -45,7 +46,10 @@ pub fn api_target(explicit_host: Option<&str>, explicit_port: Option<u16>) -> (S
 /// tenant id, or `personal`), else the active session's choice; `None` is
 /// the person's own workspace.
 pub fn selected_workspace() -> Result<Option<String>> {
-    if let Some(named) = std::env::var("AEGIS_WORKSPACE").ok().filter(|v| !v.is_empty()) {
+    if let Some(named) = std::env::var("AEGIS_WORKSPACE")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
         return Ok((named != "personal").then_some(named));
     }
     Ok(active_profile()?.and_then(|p| p.workspace))
