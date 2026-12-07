@@ -51,6 +51,7 @@
 pub mod former_names_migration;
 pub mod postgres_agent;
 pub mod postgres_api_key;
+pub mod postgres_mcp_connection;
 pub mod postgres_billing;
 pub use postgres_billing::{BillingRepository, PostgresBillingRepository};
 pub mod postgres_canvas;
@@ -74,6 +75,7 @@ pub mod postgres_vault_audit;
 pub mod postgres_volume;
 pub mod postgres_webhook_source;
 pub use postgres_api_key::PostgresApiKeyRepository;
+pub use postgres_mcp_connection::PostgresMcpConnectionRepository;
 pub use postgres_canvas::PostgresCanvasSessionRepository;
 pub use postgres_credential::PostgresCredentialBindingRepository;
 pub use postgres_git_repo::PostgresGitRepoBindingRepository;

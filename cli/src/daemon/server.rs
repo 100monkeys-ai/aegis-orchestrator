@@ -3445,6 +3445,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         api_key_repo: db_pool.as_ref().map(|pool| {
             Arc::new(aegis_orchestrator_core::infrastructure::repositories::PostgresApiKeyRepository::new(pool.clone()))
         }),
+        mcp_connections: db_pool.as_ref().map(|pool| {
+            Arc::new(aegis_orchestrator_core::infrastructure::repositories::PostgresMcpConnectionRepository::new(pool.clone()))
+                as Arc<dyn crate::daemon::handlers::mcp_connections::McpConnectionStore>
+        }),
         iam_service: iam_service.clone(),
         operator_escalations: Some(operator_escalations.clone()),
         tenant_provisioning_service,

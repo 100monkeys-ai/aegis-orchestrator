@@ -281,6 +281,21 @@ pub(crate) fn create_router(
             "/v1/api-keys/{id}",
             delete(revoke_api_key_handler).patch(update_api_key_handler),
         )
+        // MCP clients connected by OAuth (Zaru ADR-0088 O6, O7). The
+        // resolve route comes before /{id}.
+        .route(
+            "/v1/mcp-connections",
+            get(crate::daemon::handlers::mcp_connections::list_mcp_connections_handler),
+        )
+        .route(
+            "/v1/mcp-connections/resolve",
+            post(crate::daemon::handlers::mcp_connections::resolve_mcp_connection_handler),
+        )
+        .route(
+            "/v1/mcp-connections/{id}",
+            delete(crate::daemon::handlers::mcp_connections::revoke_mcp_connection_handler)
+                .patch(crate::daemon::handlers::mcp_connections::update_mcp_connection_handler),
+        )
         // Keycloak webhook for tenant provisioning (ADR-097)
         .route("/v1/webhooks/keycloak", post(keycloak_event_handler))
         // BC-8 Webhook stimulus ingestion (ADR-021).

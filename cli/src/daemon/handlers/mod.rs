@@ -11,6 +11,7 @@ use axum::{http::StatusCode, Json};
 pub(crate) mod admin;
 pub(crate) mod agents;
 pub(crate) mod api_keys;
+pub(crate) mod mcp_connections;
 pub(crate) mod billing;
 pub(crate) mod canvas;
 pub(crate) mod cluster;
@@ -34,6 +35,8 @@ pub(crate) mod swarms;
 pub(crate) mod tenant_provisioning;
 #[cfg(test)]
 pub(crate) mod test_key_workspaces;
+#[cfg(test)]
+pub(crate) mod test_mcp_connections;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod tool_approvals;

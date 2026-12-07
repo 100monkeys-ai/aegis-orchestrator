@@ -426,6 +426,31 @@ async fn authenticate_attest_request(
     ))
 }
 
+/// What a validated JWT attests as when it may be an MCP connection's
+/// (Zaru ADR-0088 O6).
+pub(crate) enum ConnectionAttest {
+    /// Not a connection's token: the person's own session.
+    NotAConnection,
+    /// A connection's token that may not attest: revoked in Zaru after it
+    /// was issued, or no store to resolve it in.
+    Refused,
+    /// A connection's token: the session acts in the connection's
+    /// workspace, as an API key's does, with its profile.
+    Caller(AttestCaller, AttestingCredential),
+}
+
+/// Resolve a validated JWT's connection, as `/v1/mcp-connections/resolve`
+/// does, for `/v1/seal/attest` and `/v1/seal/tools`.
+pub(crate) async fn connection_attest(
+    store: Option<&dyn crate::daemon::handlers::mcp_connections::McpConnectionStore>,
+    keycloak: Option<&dyn crate::daemon::handlers::mcp_connections::ConnectionKeycloak>,
+    identity: &UserIdentity,
+    claims: &serde_json::Value,
+) -> ConnectionAttest {
+    let _ = (store, keycloak, identity, claims);
+    ConnectionAttest::NotAConnection
+}
+
 /// The credential an `aegis_*` key attests a session as (Zaru ADR-0071
 /// D1 (c), D3): an API key carrying the profile stored for it, or none.
 pub(crate) fn key_credential(resolved: &ResolvedApiKey) -> AttestingCredential {
@@ -1640,6 +1665,10 @@ mod attest_execution_binding_tests;
 #[cfg(test)]
 #[path = "seal_attest_team_tests.rs"]
 mod seal_attest_team_tests;
+
+#[cfg(test)]
+#[path = "seal_attest_connection_tests.rs"]
+mod seal_attest_connection_tests;
 
 #[cfg(test)]
 #[path = "key_workspace_seal_tests.rs"]

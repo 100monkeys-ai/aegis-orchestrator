@@ -80,6 +80,9 @@ pub(crate) struct AppState {
     pub(crate) api_key_repo: Option<
         Arc<aegis_orchestrator_core::infrastructure::repositories::PostgresApiKeyRepository>,
     >,
+    /// MCP clients connected by OAuth (Zaru ADR-0088 O6; migration 075).
+    pub(crate) mcp_connections:
+        Option<Arc<dyn crate::daemon::handlers::mcp_connections::McpConnectionStore>>,
     pub(crate) iam_service: Option<Arc<dyn IdentityProvider>>,
     /// The operator escalation (AEGIS ADR-129): its routes, the validate
     /// answer, the API-key lookup and the key revocation read it.

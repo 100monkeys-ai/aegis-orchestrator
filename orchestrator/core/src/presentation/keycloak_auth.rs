@@ -90,6 +90,28 @@ impl TokenClaims {
     }
 }
 
+/// The client scope every MCP client connected by OAuth holds (Zaru
+/// ADR-0088 O4): a token whose `scope` names it is a connection's.
+pub const CONNECTION_SCOPE: &str = "zaru-mcp";
+
+/// The one route besides the SEAL routes a connection's token reaches.
+pub const CONNECTION_RESOLVE_PATH: &str = "/v1/mcp-connections/resolve";
+
+/// Whether a token's `scope` claim makes it a connection's.
+pub fn is_connection_scope(scope: &str) -> bool {
+    let _ = scope;
+    false
+}
+
+/// Whether this middleware refuses a valid token with `scope` on `path`: a
+/// connection's token reaches its resolve route only (the SEAL routes are
+/// exempt and authenticate it themselves), as an `aegis_*` key reaches
+/// none of these routes.
+pub fn refuses_connection_token(path: &str, scope: &str) -> bool {
+    let _ = (path, scope);
+    false
+}
+
 /// Paths exempt from IAM/OIDC JWT auth.
 /// These endpoints use other auth mechanisms (SEAL attestation, HMAC, or are unauthenticated).
 const EXEMPT_PATH_PREFIXES: &[&str] = &[
@@ -269,6 +291,21 @@ pub async fn iam_auth_middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Zaru ADR-0088 O6: a connection's token is refused on every route
+    /// this middleware guards but its resolve route; Zaru Web's is not.
+    #[test]
+    fn a_connection_token_reaches_its_resolve_route_only() {
+        let conn = "openid zaru-mcp offline_access";
+        assert!(is_connection_scope(conn));
+        assert!(!is_connection_scope("openid profile agent:execute"));
+        assert!(!is_connection_scope("zaru-mcpx"));
+        assert!(!refuses_connection_token(CONNECTION_RESOLVE_PATH, conn));
+        assert!(refuses_connection_token("/v1/agents", conn));
+        assert!(refuses_connection_token("/v1/mcp-connections", conn));
+        assert!(refuses_connection_token("/v1/api-keys", conn));
+        assert!(!refuses_connection_token("/v1/agents", "openid agent:list"));
+    }
 
     #[test]
     fn exempt_paths_recognized() {

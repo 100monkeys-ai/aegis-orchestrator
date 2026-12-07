@@ -558,6 +558,120 @@ impl KeycloakAdminClient {
         Err(KeycloakAdminError::RealmError { status: code, body })
     }
 
+    // ── MCP clients connected by OAuth (Zaru ADR-0088 O3, O6) ────────────
+
+    /// A GET under `/admin/realms/{realm}`, answered as JSON.
+    async fn realm_get(
+        &self,
+        realm: &str,
+        path: &str,
+    ) -> Result<serde_json::Value, KeycloakAdminError> {
+        let token = self.get_admin_token().await?;
+        let url = format!("{}/admin/realms/{}{}", self.config.host, realm, path);
+        let resp = self.http.get(&url).bearer_auth(&token).send().await?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(KeycloakAdminError::RealmError { status, body });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// A DELETE under `/admin/realms/{realm}`; a 404 is success.
+    async fn realm_delete(&self, realm: &str, path: &str) -> Result<(), KeycloakAdminError> {
+        let token = self.get_admin_token().await?;
+        let url = format!("{}/admin/realms/{}{}", self.config.host, realm, path);
+        let resp = self.http.delete(&url).bearer_auth(&token).send().await?;
+        let status = resp.status();
+        if status.is_success() || status.as_u16() == 404 {
+            return Ok(());
+        }
+        let body = resp.text().await.unwrap_or_default();
+        Err(KeycloakAdminError::RealmError {
+            status: status.as_u16(),
+            body,
+        })
+    }
+
+    /// The names of every realm.
+    pub async fn list_realm_names(&self) -> Result<Vec<String>, KeycloakAdminError> {
+        let token = self.get_admin_token().await?;
+        let url = format!("{}/admin/realms", self.config.host);
+        let resp = self.http.get(&url).bearer_auth(&token).send().await?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(KeycloakAdminError::RealmError { status, body });
+        }
+        let realms: Vec<serde_json::Value> = resp.json().await?;
+        Ok(realms
+            .iter()
+            .filter_map(|r| r.get("realm").and_then(|v| v.as_str()).map(String::from))
+            .collect())
+    }
+
+    /// The realm's clients, as (internal id, `clientId`, name).
+    pub async fn list_clients(
+        &self,
+        realm: &str,
+    ) -> Result<Vec<(String, String, Option<String>)>, KeycloakAdminError> {
+        let clients = self.realm_get(realm, "/clients?max=10000").await?;
+        Ok(clients
+            .as_array()
+            .map(|all| {
+                all.iter()
+                    .filter_map(|c| {
+                        Some((
+                            c.get("id")?.as_str()?.to_string(),
+                            c.get("clientId")?.as_str()?.to_string(),
+                            c.get("name").and_then(|n| n.as_str()).map(String::from),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Whether the client (by internal id) holds any session, online or
+    /// offline.
+    pub async fn client_has_sessions(
+        &self,
+        realm: &str,
+        internal_id: &str,
+    ) -> Result<bool, KeycloakAdminError> {
+        for path in ["session-count", "offline-session-count"] {
+            let count = self
+                .realm_get(realm, &format!("/clients/{internal_id}/{path}"))
+                .await?;
+            if count.get("count").and_then(|c| c.as_i64()).unwrap_or(0) > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Delete a client (by internal id).
+    pub async fn delete_client(
+        &self,
+        realm: &str,
+        internal_id: &str,
+    ) -> Result<(), KeycloakAdminError> {
+        self.realm_delete(realm, &format!("/clients/{internal_id}"))
+            .await
+    }
+
+    /// Delete a user's consent for a client (by `clientId`), which ends the
+    /// user's offline sessions of that client.
+    pub async fn delete_user_consent(
+        &self,
+        realm: &str,
+        user_id: &str,
+        client_id: &str,
+    ) -> Result<(), KeycloakAdminError> {
+        self.realm_delete(realm, &format!("/users/{user_id}/consents/{client_id}"))
+            .await
+    }
+
     /// Delete a Keycloak realm (rollback / deprovisioning).
     ///
     /// A 404 response (realm not found) is treated as idempotent success.
