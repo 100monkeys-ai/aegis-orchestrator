@@ -281,6 +281,41 @@ fn done_line(result: &Value) -> String {
     }
 }
 
+/// The lines of a listing: each entry, then each field as `#field`.
+pub(crate) fn listing_lines(answer: &Value) -> Vec<String> {
+    let strings = |key: &str| -> Vec<String> {
+        answer
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
+    let mut lines = strings("entries");
+    lines.extend(strings("fields").into_iter().map(|f| format!("#{f}")));
+    lines
+}
+
+/// What an empty listing says, so it is never silent (finding F1).
+pub(crate) fn empty_listing(path: &str, store: SecretStore, workspace: &str) -> String {
+    let what = match store {
+        SecretStore::Workspace => "secrets",
+        SecretStore::HostState => "host-state secrets",
+    };
+    let _ = (what, workspace);
+    let path = path.trim_matches('/');
+    if path.is_empty() || !path.is_empty() {
+        return String::new();
+    }
+    if path.is_empty() {
+        format!("No {what} in {workspace}.")
+    } else {
+        format!("No {what} under {path} in {workspace}.")
+    }
+}
+
 async fn session_for(host: &str, port: u16) -> Result<SealSession> {
     let key = crate::auth::require_key().await?;
     let context = security_context_of(&key)?;
@@ -339,19 +374,13 @@ pub async fn handle_command(
             if output_format.is_structured() {
                 return render_serialized(output_format, &answer);
             }
-            for entry in answer
-                .get("entries")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                println!("{entry}");
+            let lines = listing_lines(&answer);
+            if lines.is_empty() {
+                let workspace = crate::commands::workspace::current_label(host, port).await?;
+                println!("{}", empty_listing(&path, store, &workspace));
             }
-            if let Some(fields) = answer.get("fields").and_then(Value::as_array) {
-                for field in fields.iter().filter_map(Value::as_str) {
-                    println!("#{field}");
-                }
+            for line in lines {
+                println!("{line}");
             }
             Ok(())
         }
@@ -463,6 +492,31 @@ mod tests {
         assert_eq!(
             outcome_of(&json!({"status": "expired"})),
             Some(Outcome::Expired)
+        );
+    }
+
+    /// An empty listing says so, naming the workspace (finding F1: it
+    /// printed nothing).
+    #[test]
+    fn an_empty_listing_says_there_is_nothing_in_the_workspace() {
+        let empty = json!({"store": "workspace", "path": "", "entries": [], "fields": []});
+        assert!(listing_lines(&empty).is_empty());
+        assert_eq!(
+            empty_listing(
+                "",
+                SecretStore::Workspace,
+                "the team workspace 100monkeys.ai"
+            ),
+            "No secrets in the team workspace 100monkeys.ai."
+        );
+        assert_eq!(
+            empty_listing("github/", SecretStore::HostState, "your personal workspace"),
+            "No host-state secrets under github in your personal workspace."
+        );
+        let some = json!({"entries": ["github/"], "fields": ["token"]});
+        assert_eq!(
+            listing_lines(&some),
+            vec!["github/".to_string(), "#token".to_string()]
         );
     }
 

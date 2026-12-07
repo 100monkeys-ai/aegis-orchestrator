@@ -41,11 +41,75 @@ pub struct Team {
 }
 
 #[derive(Debug, Serialize)]
-struct WorkspaceRow {
+pub(crate) struct WorkspaceRow {
     name: String,
     tenant: String,
     role: String,
     selected: bool,
+}
+
+/// The rows `aegis workspace list` shows: personal, then each team by its
+/// name, as Zaru shows it, beside its tenant id (a team's slug is its
+/// tenant id, so it names nothing a person reads).
+pub(crate) fn workspace_rows(teams: &[Team], selected: Option<&str>) -> Vec<WorkspaceRow> {
+    let mut rows = vec![WorkspaceRow {
+        name: "personal".to_string(),
+        tenant: "your own".to_string(),
+        role: "owner".to_string(),
+        selected: selected.is_none(),
+    }];
+    rows.extend(teams.iter().map(|t| WorkspaceRow {
+        name: t.slug.clone(),
+        tenant: t.tenant_id.clone(),
+        role: t.role.clone(),
+        selected: selected == Some(t.tenant_id.as_str()),
+    }));
+    rows
+}
+
+/// The text lines of `rows`, under a header; the selected one marked `*`.
+pub(crate) fn render_rows(rows: &[WorkspaceRow]) -> Vec<String> {
+    let width = rows
+        .iter()
+        .map(|r| r.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(9);
+    let mut lines = vec![format!("  {:width$}  {:44}  ROLE", "WORKSPACE", "TENANT")];
+    lines.extend(rows.iter().map(|row| {
+        let mark = if row.selected { "*" } else { " " };
+        format!(
+            "{mark} {:width$}  {:44}  {}",
+            row.name, row.tenant, row.role
+        )
+    }));
+    lines
+}
+
+/// The workspace `selected` names, as a sentence reads it: "your personal
+/// workspace", or "the team workspace <name>".
+pub(crate) fn label_of(selected: Option<&str>, teams: &[Team]) -> String {
+    match selected {
+        None => "your personal workspace".to_string(),
+        Some(tenant) => {
+            let name = teams
+                .iter()
+                .find(|t| t.tenant_id == tenant)
+                .map(|t| t.slug.as_str())
+                .unwrap_or(tenant);
+            format!("the team workspace {name}")
+        }
+    }
+}
+
+/// The workspace the CLI acts in, as a sentence reads it.
+pub(crate) async fn current_label(host: &str, port: u16) -> Result<String> {
+    let selected = crate::auth::selected_workspace()?;
+    if selected.is_none() {
+        return Ok(label_of(None, &[]));
+    }
+    let teams = list_teams(host, port).await.unwrap_or_default();
+    Ok(label_of(selected.as_deref(), &teams))
 }
 
 /// The workspace `name` names among `teams`: `None` for `personal`, else
@@ -61,7 +125,7 @@ pub(crate) fn resolve_workspace(name: &str, teams: &[Team]) -> Result<Option<Str
         .map(|t| Some(t.tenant_id.clone()))
         .ok_or_else(|| {
             let mut names = vec!["personal".to_string()];
-            names.extend(teams.iter().map(|t| t.slug.clone()));
+            names.extend(teams.iter().map(|t| t.display_name.clone()));
             anyhow::anyhow!(
                 "{name:?} is not one of your workspaces: {}.",
                 names.join(", ")
@@ -103,28 +167,12 @@ pub async fn handle_command(
     match command {
         WorkspaceCommand::List => {
             let selected = crate::auth::selected_workspace()?;
-            let mut rows = vec![WorkspaceRow {
-                name: "personal".to_string(),
-                tenant: "your own".to_string(),
-                role: "owner".to_string(),
-                selected: selected.is_none(),
-            }];
-            rows.extend(teams.iter().map(|t| WorkspaceRow {
-                name: t.slug.clone(),
-                tenant: t.tenant_id.clone(),
-                role: t.role.clone(),
-                selected: selected.as_deref() == Some(t.tenant_id.as_str()),
-            }));
+            let rows = workspace_rows(&teams, selected.as_deref());
             if output_format.is_structured() {
                 return render_serialized(output_format, &rows);
             }
-            for row in rows {
-                let mark = if row.selected {
-                    "*".green().to_string()
-                } else {
-                    " ".to_string()
-                };
-                println!("{mark} {:24} {:44} {}", row.name, row.tenant, row.role);
+            for line in render_rows(&rows) {
+                println!("{line}");
             }
             Ok(())
         }
@@ -134,10 +182,7 @@ pub async fn handle_command(
             println!(
                 "{} Acting in {}.",
                 "✓".green(),
-                workspace
-                    .map(|t| format!("the team workspace {name} ({t})"))
-                    .unwrap_or_else(|| "your personal workspace".to_string())
-                    .cyan()
+                label_of(workspace.as_deref(), &teams).cyan()
             );
             Ok(())
         }
@@ -177,13 +222,42 @@ mod tests {
         }
     }
 
+    /// A team is listed by its name, as Zaru shows it, beside its id
+    /// (finding F2: both columns showed the id).
+    #[test]
+    fn a_team_is_listed_by_its_name_beside_its_id() {
+        let mut team = teams();
+        team[0].slug = team[0].tenant_id.clone();
+        let tenant = team[0].tenant_id.clone();
+        let rows = workspace_rows(&team, Some(&tenant));
+        assert_eq!(rows[1].name, "100monkeys.ai");
+        assert_eq!(rows[1].tenant, tenant);
+        assert!(rows[1].selected && !rows[0].selected);
+        let lines = render_rows(&rows);
+        let line = lines
+            .iter()
+            .find(|l| l.contains(&tenant))
+            .expect("the team's line");
+        assert!(line.starts_with("* 100monkeys.ai"), "{line}");
+        assert_eq!(line.matches(&tenant).count(), 1, "{line}");
+    }
+
+    #[test]
+    fn the_workspace_is_named_in_a_sentence_by_its_name() {
+        assert_eq!(label_of(None, &teams()), "your personal workspace");
+        assert_eq!(
+            label_of(Some("t-465fa94f-36a6-464b-b82d-88f2bc07b03e"), &teams()),
+            "the team workspace 100monkeys.ai"
+        );
+    }
+
     #[test]
     fn a_workspace_the_person_is_not_in_is_refused_with_the_ones_they_are() {
         let refused = resolve_workspace("someone-elses", &teams())
             .unwrap_err()
             .to_string();
         assert!(
-            refused.contains("personal") && refused.contains("100monkeys"),
+            refused.contains("personal") && refused.contains("100monkeys.ai"),
             "{refused}"
         );
     }
