@@ -122,6 +122,87 @@ const JWKS_REQUEST_TIMEOUT_SECS: u64 = 8;
 ///   * a hard cap on how long a rotated-out key remains accepted.
 const MAX_JWKS_STALENESS_SECS: u64 = 3600;
 
+/// The realm-name prefixes a realm family may stand for: Enterprise
+/// tenants' realms (`tenant-{slug}`, tenant onboarding) and Enterprise
+/// teams' realms (`team-{team slug}`, `create_team_realm`).
+const REALM_FAMILY_PREFIXES: &[&str] = &["tenant-", "team-"];
+
+/// Every realm whose name is `prefix` followed by a tenant slug, on one
+/// Keycloak: a `spec.iam.realms` entry whose slug is `tenant-*` or `team-*`,
+/// whose `issuer_url` and `jwks_uri` hold the `*` where the realm's name
+/// goes. Its tokens are accepted only as MCP connections' (Zaru ADR-0088 Q4).
+#[derive(Debug, Clone)]
+struct RealmFamily {
+    /// `tenant-` or `team-`.
+    prefix: String,
+    /// The issuer before and after the `*`.
+    issuer_head: String,
+    issuer_tail: String,
+    /// The JWKS endpoint before and after the realm's name.
+    jwks_head: String,
+    jwks_tail: String,
+    audience: String,
+}
+
+impl RealmFamily {
+    /// The family an entry stands for, when its slug is a family's.
+    fn from_config(config: &IamRealmConfig) -> Result<Option<Self>, IamError> {
+        let Some(prefix) = config.slug.strip_suffix('*') else {
+            return Ok(None);
+        };
+        if config.kind != "tenant" || !REALM_FAMILY_PREFIXES.contains(&prefix) {
+            return Err(IamError::Configuration(format!(
+                "Invalid realm family '{}': expected kind 'tenant' and slug 'tenant-*' or 'team-*'",
+                config.slug
+            )));
+        }
+        let wild = format!("{prefix}*");
+        let issuer = config.issuer_url.expose();
+        let jwks = config.jwks_uri.expose();
+        let (Some((head, tail)), Some((jwks_head, jwks_tail))) =
+            (issuer.split_once(&wild), jwks.split_once(&wild))
+        else {
+            return Err(IamError::Configuration(format!(
+                "Invalid realm family '{}': issuer_url and jwks_uri must hold '{wild}'",
+                config.slug
+            )));
+        };
+        if tail.contains('*') || jwks_tail.contains('*') {
+            return Err(IamError::Configuration(format!(
+                "Invalid realm family '{}': one '*' only",
+                config.slug
+            )));
+        }
+        Ok(Some(Self {
+            prefix: prefix.to_string(),
+            issuer_head: format!("{head}{prefix}"),
+            issuer_tail: tail.to_string(),
+            jwks_head: jwks_head.to_string(),
+            jwks_tail: jwks_tail.to_string(),
+            audience: config.audience.clone(),
+        }))
+    }
+
+    /// The realm `issuer` names in this family: its name a valid tenant
+    /// slug, nothing before or after but the configured issuer's.
+    fn realm(&self, issuer: &str) -> Option<IdentityRealm> {
+        let name = issuer
+            .strip_prefix(&self.issuer_head)?
+            .strip_suffix(&self.issuer_tail)?;
+        let slug = crate::domain::tenant::TenantId::from_realm_slug(name).ok()?;
+        let realm_slug = format!("{}{}", self.prefix, slug.as_str());
+        Some(IdentityRealm {
+            jwks_uri: format!("{}{realm_slug}{}", self.jwks_head, self.jwks_tail),
+            realm_slug,
+            issuer_url: issuer.to_string(),
+            audience: self.audience.clone(),
+            realm_kind: RealmKind::Tenant {
+                slug: slug.as_str().to_string(),
+            },
+        })
+    }
+}
+
 /// Production implementation of [`IdentityProvider`].
 ///
 /// Validates JWTs against Keycloak realm JWKS endpoints with in-memory caching.
@@ -131,6 +212,13 @@ pub struct StandardIamService {
     realms: Vec<IdentityRealm>,
     /// Issuer URL → realm index for O(1) lookup.
     issuer_to_realm: HashMap<String, usize>,
+    /// Realm families (`tenant-*`, `team-*`): every realm of that name on
+    /// the configured Keycloak, trusted for MCP connections only (Zaru
+    /// ADR-0088 Q4).
+    families: Vec<RealmFamily>,
+    /// Realm slug → its own clients; a token of another client is accepted
+    /// only as an MCP connection's (Zaru ADR-0088 O3). Absent or empty: any.
+    first_party_clients: HashMap<String, Vec<String>>,
     /// Per-realm JWKS cache.
     jwks_cache: Arc<RwLock<HashMap<String, CachedJwks>>>,
     /// HTTP client for JWKS fetching.
@@ -150,11 +238,21 @@ impl StandardIamService {
     /// malformed (unknown kind, malformed tenant slug, etc.). Callers
     /// should surface this as a fatal boot error.
     pub fn new(config: &IamConfig, event_bus: Arc<EventBus>) -> Result<Self, IamError> {
-        let realms: Vec<IdentityRealm> = config
-            .realms
-            .iter()
-            .map(realm_from_config)
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut realms: Vec<IdentityRealm> = Vec::new();
+        let mut families: Vec<RealmFamily> = Vec::new();
+        let mut first_party_clients: HashMap<String, Vec<String>> = HashMap::new();
+        for entry in &config.realms {
+            match RealmFamily::from_config(entry)? {
+                Some(family) => families.push(family),
+                None => {
+                    if !entry.first_party_clients.is_empty() {
+                        first_party_clients
+                            .insert(entry.slug.clone(), entry.first_party_clients.clone());
+                    }
+                    realms.push(realm_from_config(entry)?);
+                }
+            }
+        }
 
         let issuer_to_realm: HashMap<String, usize> = realms
             .iter()
@@ -185,6 +283,8 @@ impl StandardIamService {
         Ok(Self {
             realms,
             issuer_to_realm,
+            families,
+            first_party_clients,
             jwks_cache: Arc::new(RwLock::new(HashMap::new())),
             http_client,
             claims_config: config.claims.clone(),
@@ -344,6 +444,59 @@ impl StandardIamService {
         self.issuer_to_realm
             .get(issuer)
             .map(|&idx| &self.realms[idx])
+    }
+
+    /// The realm a JWT's issuer names, configured or of a realm family;
+    /// `true` when of a family.
+    fn resolve_realm(&self, issuer: &str) -> Option<(IdentityRealm, bool)> {
+        if let Some(realm) = self.find_realm_by_issuer(issuer) {
+            return Some((realm.clone(), false));
+        }
+        self.families
+            .iter()
+            .find_map(|family| family.realm(issuer))
+            .map(|realm| (realm, true))
+    }
+
+    /// Whether a verified token may stand as its realm configures (Zaru
+    /// ADR-0088 Q4, O3): a family's token, or another client's in a realm
+    /// naming its own, only as an MCP connection's.
+    fn admit_client(
+        &self,
+        realm: &IdentityRealm,
+        of_family: bool,
+        claims: &KeycloakClaims,
+    ) -> Result<(), IamError> {
+        let scope = claims
+            .extra
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if crate::domain::iam::is_connection_scope(scope) {
+            return Ok(());
+        }
+        if of_family {
+            return Err(IamError::InvalidClaimValue {
+                claim: "scope".to_string(),
+                value: format!(
+                    "realm '{}' is trusted for MCP connections only",
+                    realm.realm_slug
+                ),
+            });
+        }
+        if let Some(own) = self.first_party_clients.get(&realm.realm_slug) {
+            let azp = claims.azp.as_deref().unwrap_or("");
+            if !own.iter().any(|client| client == azp) {
+                return Err(IamError::InvalidClaimValue {
+                    claim: "azp".to_string(),
+                    value: format!(
+                        "client '{azp}' is not one of realm '{}''s own; its token is accepted only as an MCP connection's",
+                        realm.realm_slug
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Resolve identity kind from claims and realm kind.
@@ -525,7 +678,7 @@ impl IdentityProvider for StandardIamService {
         // on a token signed by realm-A, either (a) the kid is shared and
         // BOTH realms reject it, or (b) realm-B's JWKS does not contain a
         // key that verifies the signature.
-        let realm = self.find_realm_by_issuer(&unvalidated.iss).ok_or_else(|| {
+        let (realm, of_family) = self.resolve_realm(&unvalidated.iss).ok_or_else(|| {
             self.event_bus
                 .publish_iam_event(IamEvent::TokenValidationFailed {
                     realm_slug: None,
@@ -538,6 +691,7 @@ impl IdentityProvider for StandardIamService {
         })?;
 
         // 4. Get JWKS for this realm
+        let realm = &realm;
         let jwks = self.get_jwks(realm).await?;
 
         // 4a. Audit 4.10 (BC-13): reject any `kid` that collides across
@@ -617,6 +771,18 @@ impl IdentityProvider for StandardIamService {
             })?;
 
         let claims = token_data.claims;
+
+        // 7a. A realm family's token, or another client's in a realm naming
+        // its own, stands only as an MCP connection's (Zaru ADR-0088 Q4, O3).
+        if let Err(refusal) = self.admit_client(realm, of_family, &claims) {
+            self.event_bus
+                .publish_iam_event(IamEvent::TokenValidationFailed {
+                    realm_slug: Some(realm.realm_slug.clone()),
+                    reason: refusal.to_string(),
+                    attempted_at: Utc::now(),
+                });
+            return Err(refusal);
+        }
 
         // 8. Resolve identity kind from claims
         let identity_kind = self.resolve_identity_kind(&claims, realm)?;

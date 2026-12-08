@@ -42,6 +42,8 @@ struct Keycloak {
     clients: HashMap<String, Vec<(String, String, Option<String>, bool)>>,
     consents_deleted: Mutex<Vec<(String, String, String)>>,
     clients_deleted: Mutex<Vec<(String, String)>>,
+    /// (realm, user id) of every user the realms hold, enabled or not.
+    users: HashMap<(String, String), bool>,
 }
 
 #[async_trait::async_trait]
@@ -91,6 +93,13 @@ impl ConnectionKeycloak for Keycloak {
             .unwrap()
             .push((realm.into(), internal_id.into()));
         Ok(())
+    }
+    async fn user_active(&self, realm: &str, user_id: &str) -> Result<bool, String> {
+        Ok(self
+            .users
+            .get(&(realm.to_string(), user_id.to_string()))
+            .copied()
+            .unwrap_or(false))
     }
 }
 
@@ -532,9 +541,68 @@ async fn a_team_realms_connection_acts_in_its_team_and_is_recorded_in_its_realm(
     let claims = json!({"sub": "realm-person", "azp": CLIENT,
         "iat": Utc::now().timestamp(), "scope": "openid zaru-mcp"});
     let c = ConnectionCaller::from_claims(&identity, &claims).expect("a connection's token");
-    let (status, body) = resolve_answer(&store, None, &world.teams, Some(&c)).await;
+    let k = realm_keycloak(&c.realm, "realm-person", Some(true));
+    let (status, body) = resolve_answer(&store, Some(&k), &world.teams, Some(&c)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["workspace"], team, "{body}");
     let rows = store.rows.lock().unwrap();
     assert_eq!(rows[0].realm, format!("tenant-{team}"));
+}
+
+// ── A tenant's or team's realm user is a member while the realm holds them ──
+
+fn realm_keycloak(realm: &str, user: &str, enabled: Option<bool>) -> Keycloak {
+    let mut k = keycloak();
+    if let Some(enabled) = enabled {
+        k.users.insert((realm.into(), user.into()), enabled);
+    }
+    k
+}
+
+fn realm_caller(team: &str) -> ConnectionCaller {
+    let identity = tenant_user("realm-person", team);
+    let claims = json!({"sub": "realm-person", "azp": CLIENT,
+        "iat": Utc::now().timestamp(), "scope": "zaru-mcp"});
+    ConnectionCaller::from_claims(&identity, &claims).expect("a connection's token")
+}
+
+#[tokio::test]
+async fn a_realm_user_the_realm_no_longer_holds_is_refused_on_their_next_call() {
+    let world = team_world();
+    let store = Connections::default();
+    let c = realm_caller("t-00000000-0000-4000-8000-0000000000bb");
+    for enabled in [None, Some(false)] {
+        let k = realm_keycloak(&c.realm, "realm-person", enabled);
+        let (status, body) = resolve_answer(&store, Some(&k), &world.teams, Some(&c)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{enabled:?}: {body}");
+        assert_eq!(body["error"], "connection_workspace_not_member", "{body}");
+        assert_eq!(
+            connection_for_call(&store, Some(&k), &c).await,
+            Ok(ConnectionLookup::NotAMember),
+            "{enabled:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_realm_users_membership_unconfirmed_is_no_connection() {
+    let world = team_world();
+    let store = Connections::default();
+    let c = realm_caller("t-00000000-0000-4000-8000-0000000000bb");
+    let (status, body) = resolve_answer(&store, None, &world.teams, Some(&c)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(
+        store.rows.lock().unwrap().is_empty(),
+        "no connection recorded"
+    );
+}
+
+#[tokio::test]
+async fn a_consumer_connection_asks_keycloak_for_no_user() {
+    let world = team_world();
+    let store = Connections::default();
+    let c = caller(MEMBER, Utc::now());
+    let k = keycloak();
+    let (status, body) = resolve_answer(&store, Some(&k), &world.teams, Some(&c)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

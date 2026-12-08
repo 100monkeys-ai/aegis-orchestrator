@@ -199,6 +199,9 @@ pub(crate) trait ConnectionKeycloak: Send + Sync {
     async fn clients(&self, realm: &str) -> Result<Vec<(String, String, Option<String>)>, String>;
     async fn has_sessions(&self, realm: &str, internal_id: &str) -> Result<bool, String>;
     async fn delete_client(&self, realm: &str, internal_id: &str) -> Result<(), String>;
+    /// Whether the realm holds the user and lets them sign in: a tenant's
+    /// or team's realm user is a member while the realm holds them.
+    async fn user_active(&self, realm: &str, user_id: &str) -> Result<bool, String>;
 }
 
 #[async_trait::async_trait]
@@ -233,6 +236,13 @@ impl ConnectionKeycloak for KeycloakAdminClient {
             .await
             .map_err(|e| e.to_string())
     }
+    async fn user_active(&self, realm: &str, user_id: &str) -> Result<bool, String> {
+        Ok(self
+            .get_user(realm, user_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some_and(|user| user.enabled != Some(false)))
+    }
 }
 
 // ── The answers ──────────────────────────────────────────────────────────────
@@ -243,6 +253,9 @@ pub(crate) enum ConnectionLookup {
     Active(McpConnectionRow),
     /// Revoked in Zaru after its token was issued.
     Revoked,
+    /// A tenant's or team's realm user the realm no longer holds, or holds
+    /// disabled.
+    NotAMember,
 }
 
 /// The connection `caller` is on: the active one, or a new one recorded in
@@ -311,6 +324,15 @@ pub(crate) async fn resolve_answer(
             return (
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({"error": "connection_revoked"}),
+            )
+        }
+        Ok(ConnectionLookup::NotAMember) => {
+            return (
+                StatusCode::FORBIDDEN,
+                serde_json::json!({
+                    "error": "connection_workspace_not_member",
+                    "message": not_member_sentence(caller.personal.as_str()),
+                }),
             )
         }
         Err(e) => return internal(e),
