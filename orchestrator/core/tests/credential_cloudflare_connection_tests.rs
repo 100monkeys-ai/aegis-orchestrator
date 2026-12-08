@@ -541,7 +541,10 @@ async fn a_provider_that_is_no_remote_server_is_not_grounded_at_the_callback() {
         .mock("POST", "/token")
         .with_status(200)
         .with_header("content-type", "application/json")
-        .with_body(json!({"access_token": "g-token", "expires_in": 3600}).to_string())
+        .with_body(
+            json!({"access_token": "g-token", "token_type": "Bearer", "expires_in": 3600})
+                .to_string(),
+        )
         .create_async()
         .await;
     let v = vault(&format!("{}/token", server.url()), Ok(Value::Null));
