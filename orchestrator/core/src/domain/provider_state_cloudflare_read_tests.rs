@@ -76,7 +76,7 @@ impl Ran {
 /// as Cloudflare answers an unknown route, which `cloudflare.request`
 /// throws for.
 const HARNESS: &str = r#"
-const rules = JSON.parse(process.argv[2]);
+const rules = JSON.parse(process.argv[process.argv.length - 1]);
 const sent = [];
 globalThis.cloudflare = {
   request: async ({ method, path }) => {
