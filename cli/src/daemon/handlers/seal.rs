@@ -416,6 +416,21 @@ async fn authenticate_attest_request(
         realm = %validated.identity.realm_slug,
         "JWT validated successfully"
     );
+    match connection_attest(
+        state.mcp_connections.as_deref(),
+        state
+            .keycloak_admin
+            .as_deref()
+            .map(|k| k as &dyn crate::daemon::handlers::mcp_connections::ConnectionKeycloak),
+        &validated.identity,
+        &validated.raw_claims,
+    )
+    .await
+    {
+        ConnectionAttest::NotAConnection => {}
+        ConnectionAttest::Refused => return None,
+        ConnectionAttest::Caller(caller, credential) => return Some((caller, credential)),
+    }
     Some((
         AttestCaller {
             identity: validated.identity,
@@ -447,8 +462,41 @@ pub(crate) async fn connection_attest(
     identity: &UserIdentity,
     claims: &serde_json::Value,
 ) -> ConnectionAttest {
-    let _ = (store, keycloak, identity, claims);
-    ConnectionAttest::NotAConnection
+    use crate::daemon::handlers::mcp_connections::{
+        connection_for_call, ConnectionCaller, ConnectionLookup,
+    };
+    let Some(caller) = ConnectionCaller::from_claims(identity, claims) else {
+        return ConnectionAttest::NotAConnection;
+    };
+    let Some(store) = store else {
+        tracing::warn!(
+            target: "aegis::seal::attest",
+            "a connection token cannot attest: no connection store"
+        );
+        return ConnectionAttest::Refused;
+    };
+    match connection_for_call(store, keycloak, &caller).await {
+        Ok(ConnectionLookup::Active(row)) => {
+            if let Err(e) = store.touch(row.id).await {
+                tracing::warn!(error = %e, "a connection's last use could not be noted");
+            }
+            ConnectionAttest::Caller(
+                AttestCaller {
+                    identity: identity.clone(),
+                    escalation: None,
+                    key_workspace: Some(row.workspace_tenant_id),
+                },
+                AttestingCredential::ApiKey {
+                    profile: row.profile_id,
+                },
+            )
+        }
+        Ok(ConnectionLookup::Revoked) => ConnectionAttest::Refused,
+        Err(e) => {
+            tracing::warn!(target: "aegis::seal::attest", error = %e, "a connection could not be resolved");
+            ConnectionAttest::Refused
+        }
+    }
 }
 
 /// The credential an `aegis_*` key attests a session as (Zaru ADR-0071
