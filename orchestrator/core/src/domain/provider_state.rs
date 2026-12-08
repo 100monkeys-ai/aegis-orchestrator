@@ -918,3 +918,7 @@ spec:
             .any(|x| x.contains("account_id")));
     }
 }
+
+#[cfg(test)]
+#[path = "provider_state_cloudflare_tests.rs"]
+mod cloudflare_tests;
