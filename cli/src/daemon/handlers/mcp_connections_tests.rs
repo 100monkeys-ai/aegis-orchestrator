@@ -31,7 +31,7 @@ use crate::daemon::handlers::test_key_workspaces::{
     own, team_world, TeamWorld, WorkspaceProfiles, FORMER, MEMBER,
 };
 use crate::daemon::handlers::test_mcp_connections::Connections;
-use crate::daemon::handlers::test_support::consumer;
+use crate::daemon::handlers::test_support::{consumer, tenant_user};
 
 const CLIENT: &str = "6a1f2c3d-0000-4000-8000-00000000c11e";
 
@@ -519,4 +519,22 @@ async fn clients_registered_and_never_used_are_purged_after_a_day() {
         !seen.contains_key(&("zaru-consumer".into(), "zaru-client".into())),
         "not dynamic"
     );
+}
+
+/// A person of an Enterprise team's realm (Zaru ADR-0088 Q4): the connection
+/// is recorded in that realm and acts in the team's tenant, their own.
+#[tokio::test]
+async fn a_team_realms_connection_acts_in_its_team_and_is_recorded_in_its_realm() {
+    let world = team_world();
+    let store = Connections::default();
+    let team = "t-00000000-0000-4000-8000-0000000000bb";
+    let identity = tenant_user("realm-person", team);
+    let claims = json!({"sub": "realm-person", "azp": CLIENT,
+        "iat": Utc::now().timestamp(), "scope": "openid zaru-mcp"});
+    let c = ConnectionCaller::from_claims(&identity, &claims).expect("a connection's token");
+    let (status, body) = resolve_answer(&store, None, &world.teams, Some(&c)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["workspace"], team, "{body}");
+    let rows = store.rows.lock().unwrap();
+    assert_eq!(rows[0].realm, format!("tenant-{team}"));
 }

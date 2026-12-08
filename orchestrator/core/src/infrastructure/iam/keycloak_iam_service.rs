@@ -820,6 +820,7 @@ mod tests {
                 .into(),
             audience: "aegis-orchestrator".to_string(),
             kind: "system".to_string(),
+            first_party_clients: vec![],
         };
         let realm = realm_from_config(&config).expect("valid config");
         assert_eq!(realm.realm_kind, RealmKind::System);
@@ -835,6 +836,7 @@ mod tests {
                 .into(),
             audience: "aegis-orchestrator".to_string(),
             kind: "consumer".to_string(),
+            first_party_clients: vec![],
         };
         let realm = realm_from_config(&config).expect("valid config");
         assert_eq!(realm.realm_kind, RealmKind::Consumer);
@@ -849,6 +851,7 @@ mod tests {
                 .into(),
             audience: "aegis-orchestrator".to_string(),
             kind: "tenant".to_string(),
+            first_party_clients: vec![],
         };
         let realm = realm_from_config(&config).expect("valid config");
         assert_eq!(
@@ -871,6 +874,7 @@ mod tests {
                             .into(),
                     audience: "aegis-orchestrator".to_string(),
                     kind: "system".to_string(),
+                    first_party_clients: vec![],
                 },
                 IamRealmConfig {
                     slug: "zaru-consumer".to_string(),
@@ -880,6 +884,7 @@ mod tests {
                             .into(),
                     audience: "aegis-orchestrator".to_string(),
                     kind: "consumer".to_string(),
+                    first_party_clients: vec![],
                 },
             ],
             jwks_cache_ttl_seconds: 300,
@@ -1271,6 +1276,7 @@ mod tests {
             jwks_uri: "https://auth.example.com/realms/foo/protocol/openid-connect/certs".into(),
             audience: "aegis-orchestrator".to_string(),
             kind: "tenant".to_string(),
+            first_party_clients: vec![],
         };
         let err = realm_from_config(&config).expect_err(
             "tenant realm slug missing 'tenant-' prefix MUST yield Configuration error",
@@ -1295,6 +1301,7 @@ mod tests {
                 .into(),
             audience: "aegis-orchestrator".to_string(),
             kind: "bogus".to_string(),
+            first_party_clients: vec![],
         };
         let err = realm_from_config(&config)
             .expect_err("unknown realm kind MUST yield Configuration error");
@@ -1323,6 +1330,7 @@ mod tests {
                         .into(),
                 audience: "aegis-orchestrator".to_string(),
                 kind: "definitely-not-a-realm-kind".to_string(),
+                first_party_clients: vec![],
             }],
             jwks_cache_ttl_seconds: 300,
             claims: IamClaimsConfig::default(),
@@ -1367,6 +1375,7 @@ mod tests {
                         .into(),
                 audience: TEST_AUDIENCE.to_string(),
                 kind: "consumer".to_string(),
+                first_party_clients: vec![],
             }],
             jwks_cache_ttl_seconds: 300,
             claims: IamClaimsConfig::default(),
@@ -1596,6 +1605,7 @@ mod tests {
                 jwks_uri: "http://192.0.2.1:1/jwks".into(),
                 audience: TEST_AUDIENCE.to_string(),
                 kind: "consumer".to_string(),
+                first_party_clients: vec![],
             }],
             jwks_cache_ttl_seconds: 300,
             claims: IamClaimsConfig::default(),
@@ -1764,6 +1774,7 @@ mod tests {
                     .into(),
             audience: TEST_AUDIENCE.to_string(),
             kind: "consumer".to_string(),
+            first_party_clients: vec![],
         }
     }
 
@@ -1778,6 +1789,7 @@ mod tests {
                             .into(),
                     audience: TEST_AUDIENCE.to_string(),
                     kind: "consumer".to_string(),
+                    first_party_clients: vec![],
                 },
                 second_consumer_realm_config(),
             ],
@@ -1922,6 +1934,7 @@ mod tests {
                 jwks_uri: "http://192.0.2.1:1/jwks".into(),
                 audience: TEST_AUDIENCE.to_string(),
                 kind: "consumer".to_string(),
+                first_party_clients: vec![],
             }],
             // TTL is irrelevant for this test — what matters is fetched_at
             // age vs MAX_JWKS_STALENESS_SECS.
@@ -1986,6 +1999,7 @@ mod tests {
                 jwks_uri: "http://192.0.2.1:1/jwks".into(),
                 audience: TEST_AUDIENCE.to_string(),
                 kind: "consumer".to_string(),
+                first_party_clients: vec![],
             }],
             jwks_cache_ttl_seconds: 1,
             claims: IamClaimsConfig::default(),
@@ -2030,5 +2044,277 @@ mod tests {
         );
         assert_eq!(jwks.keys.len(), 1);
         assert_eq!(jwks.keys[0].kid, "stale-kid");
+    }
+
+    // ── MCP connections from team realms, and other clients' tokens
+    //    (Zaru ADR-0088 Q4, O3) ─────────────────────────────────────────────
+
+    const TENANT_KID: &str = "test-kid-tenant";
+    const DCR_CLIENT: &str = "6a1f2c3d-0000-4000-8000-00000000c11e";
+    const TENANT_ISSUER: &str = "https://auth.example.com/realms/tenant-t-acme";
+
+    /// zaru-consumer with its own clients named, and the team realm family.
+    fn test_service_with_mcp_realms() -> StandardIamService {
+        let config = IamConfig {
+            realms: vec![
+                IamRealmConfig {
+                    slug: "zaru-consumer".to_string(),
+                    issuer_url: TEST_ISSUER.into(),
+                    jwks_uri:
+                        "https://auth.example.com/realms/zaru-consumer/protocol/openid-connect/certs"
+                            .into(),
+                    audience: TEST_AUDIENCE.to_string(),
+                    kind: "consumer".to_string(),
+                    first_party_clients: vec!["zaru-client".to_string(), "aegis-cli".to_string()],
+                },
+                IamRealmConfig {
+                    slug: "tenant-*".to_string(),
+                    issuer_url: "https://auth.example.com/realms/tenant-*".into(),
+                    jwks_uri: "https://auth.example.com/realms/tenant-*/protocol/openid-connect/certs"
+                        .into(),
+                    audience: TEST_AUDIENCE.to_string(),
+                    kind: "tenant".to_string(),
+                    first_party_clients: vec![],
+                },
+                IamRealmConfig {
+                    slug: "team-*".to_string(),
+                    issuer_url: "https://auth.example.com/realms/team-*".into(),
+                    jwks_uri: "https://auth.example.com/realms/team-*/protocol/openid-connect/certs"
+                        .into(),
+                    audience: TEST_AUDIENCE.to_string(),
+                    kind: "tenant".to_string(),
+                    first_party_clients: vec![],
+                },
+            ],
+            jwks_cache_ttl_seconds: 300,
+            claims: IamClaimsConfig::default(),
+            keycloak_admin: None,
+            operator_escalation: Default::default(),
+        };
+        let event_bus = Arc::new(EventBus::with_default_capacity());
+        StandardIamService::new(&config, event_bus).expect("the MCP realm config must build")
+    }
+
+    /// The consumer realm's keys, and the team realm `tenant-t-acme`'s
+    /// (the same RSA key under its own kid).
+    async fn populate_mcp_realms(service: &StandardIamService) {
+        populate_jwks_cache(service).await;
+        let mut cache = service.jwks_cache.write().await;
+        cache.insert(
+            "tenant-t-acme".to_string(),
+            CachedJwks {
+                keys: JwksResponse {
+                    keys: vec![JwkKey {
+                        kty: "RSA".to_string(),
+                        kid: TENANT_KID.to_string(),
+                        n: TEST_JWK_N.to_string(),
+                        e: TEST_JWK_E.to_string(),
+                        alg: Some("RS256".to_string()),
+                        key_use: Some("sig".to_string()),
+                    }],
+                },
+                fetched_at: Instant::now(),
+                ttl: Duration::from_secs(300),
+            },
+        );
+    }
+
+    /// An Enterprise team's realm, `team-{team slug}` (`create_team_realm`).
+    const TEAM: &str = "t-00000000-0000-4000-8000-0000000000aa";
+    const TEAM_KID: &str = "test-kid-team";
+
+    async fn populate_team_realm(service: &StandardIamService) {
+        let mut cache = service.jwks_cache.write().await;
+        cache.insert(
+            format!("team-{TEAM}"),
+            CachedJwks {
+                keys: JwksResponse {
+                    keys: vec![JwkKey {
+                        kty: "RSA".to_string(),
+                        kid: TEAM_KID.to_string(),
+                        n: TEST_JWK_N.to_string(),
+                        e: TEST_JWK_E.to_string(),
+                        alg: Some("RS256".to_string()),
+                        key_use: Some("sig".to_string()),
+                    }],
+                },
+                fetched_at: Instant::now(),
+                ttl: Duration::from_secs(300),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn an_enterprise_teams_realm_connection_token_acts_as_the_teams_tenant_user() {
+        let service = test_service_with_mcp_realms();
+        populate_mcp_realms(&service).await;
+        populate_team_realm(&service).await;
+        let iss = format!("https://auth.example.com/realms/team-{TEAM}");
+        let token = sign_with_kid(token_claims(&iss, DCR_CLIENT, "openid zaru-mcp"), TEAM_KID);
+        let validated = service
+            .validate_token(&token)
+            .await
+            .expect("a team realm's connection token is trusted");
+        assert_eq!(validated.identity.realm_slug, format!("team-{TEAM}"));
+        assert_eq!(
+            validated.identity.identity_kind,
+            IdentityKind::TenantUser {
+                tenant_slug: TEAM.to_string()
+            }
+        );
+        let plain = sign_with_kid(token_claims(&iss, "zaru-client", "openid"), TEAM_KID);
+        assert!(service.validate_token(&plain).await.is_err());
+    }
+
+    fn sign_with_kid(claims_json: serde_json::Value, kid: &str) -> String {
+        use jsonwebtoken::{encode, EncodingKey, Header};
+        let encoding_key = EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_PEM.as_bytes()).unwrap();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(kid.to_string());
+        encode(&header, &claims_json, &encoding_key).unwrap()
+    }
+
+    fn token_claims(iss: &str, azp: &str, scope: &str) -> serde_json::Value {
+        let now = now_secs();
+        serde_json::json!({
+            "sub": "person-1",
+            "iss": iss,
+            "aud": TEST_AUDIENCE,
+            "iat": now,
+            "exp": now + 3600,
+            "azp": azp,
+            "scope": scope,
+            "zaru_tier": "free",
+        })
+    }
+
+    #[tokio::test]
+    async fn a_team_realms_connection_token_is_accepted_as_its_tenant_user() {
+        let service = test_service_with_mcp_realms();
+        populate_mcp_realms(&service).await;
+        let token = sign_with_kid(
+            token_claims(TENANT_ISSUER, DCR_CLIENT, "openid zaru-mcp offline_access"),
+            TENANT_KID,
+        );
+        let validated = service
+            .validate_token(&token)
+            .await
+            .expect("a team realm's connection token is trusted");
+        assert_eq!(validated.identity.realm_slug, "tenant-t-acme");
+        assert_eq!(
+            validated.identity.identity_kind,
+            IdentityKind::TenantUser {
+                tenant_slug: "t-acme".to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_team_realms_token_that_is_no_connections_is_refused() {
+        let service = test_service_with_mcp_realms();
+        populate_mcp_realms(&service).await;
+        let token = sign_with_kid(
+            token_claims(TENANT_ISSUER, "zaru-client", "openid profile"),
+            TENANT_KID,
+        );
+        let err = service
+            .validate_token(&token)
+            .await
+            .expect_err("a team realm is trusted for MCP connections only");
+        assert!(
+            matches!(err, IamError::InvalidClaimValue { ref claim, .. } if claim == "scope"),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_issuer_outside_the_team_realm_family_is_unknown() {
+        let service = test_service_with_mcp_realms();
+        populate_mcp_realms(&service).await;
+        for iss in [
+            "https://auth.example.com/realms/tenant-T-acme",
+            "https://auth.example.com/realms/tenant-",
+            "https://auth.example.com/realms/tenant-t-acme/extra",
+            "https://auth.example.com/realms/tenant-t-acme/",
+            "https://evil.example.com/realms/tenant-t-acme",
+            "https://auth.example.com/realms/tenant--acme",
+        ] {
+            let token = sign_with_kid(token_claims(iss, DCR_CLIENT, "openid zaru-mcp"), TENANT_KID);
+            let err = service
+                .validate_token(&token)
+                .await
+                .expect_err("not a team realm of this Keycloak");
+            assert!(
+                matches!(err, IamError::UnknownIssuer { .. }),
+                "{iss}: got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_realm_family_is_no_known_realm() {
+        let service = test_service_with_mcp_realms();
+        let slugs: Vec<String> = service
+            .known_realms()
+            .into_iter()
+            .map(|r| r.realm_slug)
+            .collect();
+        assert_eq!(slugs, vec!["zaru-consumer".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn the_consumer_realms_own_clients_tokens_are_accepted() {
+        let service = test_service_with_mcp_realms();
+        populate_mcp_realms(&service).await;
+        for azp in ["zaru-client", "aegis-cli"] {
+            let token = sign_test_jwt(token_claims(TEST_ISSUER, azp, "openid profile"));
+            service
+                .validate_token(&token)
+                .await
+                .unwrap_or_else(|e| panic!("{azp}: {e:?}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn another_clients_token_without_the_connection_scope_is_refused() {
+        let service = test_service_with_mcp_realms();
+        populate_mcp_realms(&service).await;
+        for scope in ["openid profile roles", "offline_access", ""] {
+            let token = sign_test_jwt(token_claims(TEST_ISSUER, DCR_CLIENT, scope));
+            let err = service
+                .validate_token(&token)
+                .await
+                .expect_err("a registered client's token without zaru-mcp is not a session");
+            assert!(
+                matches!(err, IamError::InvalidClaimValue { ref claim, .. } if claim == "azp"),
+                "{scope:?}: got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn another_clients_connection_token_is_accepted() {
+        let service = test_service_with_mcp_realms();
+        populate_mcp_realms(&service).await;
+        let token = sign_test_jwt(token_claims(
+            TEST_ISSUER,
+            DCR_CLIENT,
+            "openid zaru-mcp offline_access",
+        ));
+        service
+            .validate_token(&token)
+            .await
+            .expect("a connection's token is accepted for the connection routes to judge");
+    }
+
+    #[tokio::test]
+    async fn a_realm_naming_no_clients_accepts_any_client() {
+        let service = test_service_with_consumer_realm();
+        populate_jwks_cache(&service).await;
+        let token = sign_test_jwt(token_claims(TEST_ISSUER, DCR_CLIENT, "openid"));
+        service
+            .validate_token(&token)
+            .await
+            .expect("no first-party list: unchanged");
     }
 }
