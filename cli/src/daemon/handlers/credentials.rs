@@ -5913,6 +5913,89 @@ mod own_mcp_route_tests {
             "The credential was not replaced: listing its tools at mcp.example.com was refused (CREDENTIAL_REJECTED): 401 Unauthorized"
         );
     }
+
+    // ------------------------------------- a key's value, in its workspace
+
+    /// `token` stores a personal API key in the workspace `tenant`, as Zaru
+    /// Web's LLM Providers form does, and answers its id.
+    async fn key_in(vault: &Vault, token: &str, tenant: Option<&str>) -> String {
+        let (status, body) = call(
+            vault,
+            Method::POST,
+            "/v1/credentials/api-keys",
+            Some(json!({
+                "provider": "groq", "label": "Groq", "scope": "personal",
+                "value": "gsk-workspace-fixture", "credential_type": "secret"
+            })),
+            token,
+            tenant,
+        )
+        .await;
+        assert_eq!(status, 201, "the key was not stored: {body}");
+        body["id"].as_str().expect("an id").to_string()
+    }
+
+    async fn value(vault: &Vault, id: &str, token: &str, tenant: Option<&str>) -> (u16, Value) {
+        call(
+            vault,
+            Method::POST,
+            &format!("/v1/credentials/{id}/value"),
+            Some(json!({"purpose": "chat-turn"})),
+            token,
+            tenant,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_key_stored_in_the_team_workspace_is_read_by_its_owner_in_that_workspace() {
+        let vault = vault().await;
+        let ws = workspace(&vault);
+        let id = key_in(&vault, "member-token", Some(&ws)).await;
+        assert_eq!(row(&vault, &id).await.tenant_id, vault.team.tenant_id);
+        let (status, body) = value(&vault, &id, "member-token", Some(&ws)).await;
+        assert_eq!(
+            status, 200,
+            "the owner's key in the team workspace was not answered: {body}"
+        );
+        assert_eq!(body["value"], "gsk-workspace-fixture");
+        assert_eq!(body["provider"], "groq");
+    }
+
+    #[tokio::test]
+    async fn a_key_is_read_only_in_the_workspace_it_lives_in() {
+        let vault = vault().await;
+        let ws = workspace(&vault);
+        let in_team = key_in(&vault, "member-token", Some(&ws)).await;
+        let own = key_in(&vault, "member-token", None).await;
+        for (id, tenant) in [(&in_team, None), (&own, Some(ws.as_str()))] {
+            let (status, body) = value(&vault, id, "member-token", tenant).await;
+            assert_eq!(
+                (status, &body),
+                (404, &json!({"error": "Credential binding not found"})),
+                "{tenant:?}"
+            );
+        }
+        let (status, body) = value(&vault, &own, "member-token", None).await;
+        assert_eq!(
+            status, 200,
+            "the owner's own key in their own workspace: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_member_of_the_workspace_never_reads_a_persons_key_there() {
+        let vault = vault().await;
+        let ws = workspace(&vault);
+        let id = key_in(&vault, "member-token", Some(&ws)).await;
+        let (status, body) = value(&vault, &id, "admin-token", Some(&ws)).await;
+        assert_eq!(
+            (status, &body),
+            (404, &json!({"error": "Credential binding not found"}))
+        );
+        let (status, _) = value(&vault, &id, "outsider-token", Some(&ws)).await;
+        assert_ne!(status, 200, "a person outside the team read a member's key");
+    }
 }
 
 #[cfg(test)]
