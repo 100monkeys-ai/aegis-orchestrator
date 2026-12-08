@@ -2222,6 +2222,13 @@ pub(crate) async fn oauth_callback_handler(
 
 /// The callback's answer for what `complete_oauth_connection` returned.
 fn oauth_callback_answer(result: anyhow::Result<CredentialBindingId>) -> Response {
+    // AEGIS ADR-132 (7a) S2: a remote server's token whose grounding gave
+    // no reach stored nothing, answered as the credential routes answer it.
+    if let Err(e) = &result {
+        if let Some(answer) = reach_refusal(e) {
+            return answer;
+        }
+    }
     match result {
         Ok(binding_id) => (
             StatusCode::OK,
