@@ -260,6 +260,10 @@ fn generate(
         ("cloudflare", "lb_monitor" | "lb_pool" | "load_balancer") => {
             Ok(ApiObject::from_resource(r, spec)?.code(check))
         }
+        (
+            "cloudflare",
+            "worker_route" | "worker_domain" | "worker_settings" | "pages_project" | "pages_domain",
+        ) => Ok(CfObject::from_resource(r, spec)?.code(check)),
         _ => Err(format!(
             "generator {generator:?} does not generate {kind:?}"
         )),
@@ -495,6 +499,323 @@ impl ApiObject {
   if (diffs.length === 0) return {{ status: "ok", diff: "in place" }};
   if (want.check) return {{ status: "changed", diff: "would set " + diffs.join(", ") }};
   await cloudflare.request({{ method: "PUT", path: base + "/" + have.id, body }});
+  return {{ status: "changed", diff: "set " + diffs.join(", ") }};
+}}"#
+        )
+    }
+}
+
+/// A Workers or Pages object a state declares (`worker_route`,
+/// `worker_domain`, `worker_settings`, `pages_project`, `pages_domain`):
+/// read from its collection (every page of it) by the fields that name it,
+/// or, for a Worker's settings, read as one object. Only the declared fields
+/// are compared; a change sends the declared body with the kind's own
+/// request. A request a kind does not have (creating a Worker's settings,
+/// updating a Pages domain) fails that object rather than being guessed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CfObject {
+    /// `account` or `zone`.
+    scope: &'static str,
+    account: Option<String>,
+    zone: Option<String>,
+    /// The collection (or the one object) under the scope's base path.
+    list: String,
+    /// Read as one object rather than found in a collection.
+    single: bool,
+    /// The fields that name the object in its collection.
+    key: Value,
+    /// The field whose value a write's `{id}` is.
+    id_field: &'static str,
+    body: Value,
+    create: Option<(&'static str, &'static str)>,
+    update: Option<(&'static str, &'static str)>,
+    delete: Option<&'static str>,
+    present: bool,
+}
+
+/// A Worker's name: lowercase letters, digits, '-' or '_'.
+fn script_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// A Pages project's name: lowercase letters, digits and '-'.
+fn project_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 58
+        && s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn in_zone(host: &str, zone: &str) -> bool {
+    hostname_ok(host) && (host == zone || host.ends_with(&format!(".{zone}")))
+}
+
+impl CfObject {
+    pub fn from_resource(r: &Value, spec: &ProviderStateSpec) -> Result<Self, String> {
+        let kind = str_field(r, "kind").unwrap_or("");
+        let present = str_field(r, "state") != Some("absent");
+        let declared = |drop: &[&str]| {
+            let mut body = r.as_object().cloned().unwrap_or_default();
+            for k in ["id", "kind", "state"].iter().chain(drop) {
+                body.remove(*k);
+            }
+            Value::Object(body)
+        };
+        let account = || {
+            spec.account_id.clone().ok_or_else(|| {
+                "needs spec.account_id: Workers and Pages objects belong to an account".to_string()
+            })
+        };
+        let zone_of = || -> Result<String, String> {
+            let z = str_field(r, "zone").ok_or("needs zone, the zone's name")?;
+            if !hostname_ok(z) {
+                return Err(format!("zone {z:?} is not a domain name"));
+            }
+            Ok(z.to_string())
+        };
+        let script_of = || -> Result<String, String> {
+            let s = str_field(r, "script").ok_or("needs script, the Worker's name")?;
+            if !script_ok(s) {
+                return Err(format!(
+                    "script {s:?} must be a Worker's name: lowercase letters, digits, '-' or '_'"
+                ));
+            }
+            Ok(s.to_string())
+        };
+        match kind {
+            "worker_route" => {
+                let zone = zone_of()?;
+                let pattern =
+                    str_field(r, "pattern").ok_or("needs pattern, as ask.example.com/*")?;
+                let host = pattern.split('/').next().unwrap_or("");
+                let host = host.trim_start_matches("*.").trim_start_matches('*');
+                if pattern
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '"' || c == '\'')
+                    || !in_zone(host, &zone)
+                {
+                    return Err(format!("pattern {pattern:?} is not in the zone {zone:?}"));
+                }
+                if present {
+                    script_of()?;
+                }
+                Ok(Self {
+                    scope: "zone",
+                    account: None,
+                    zone: Some(zone),
+                    list: "workers/routes".into(),
+                    single: false,
+                    key: json!({ "pattern": pattern }),
+                    id_field: "id",
+                    body: declared(&["zone"]),
+                    create: Some(("POST", "")),
+                    update: Some(("PUT", "/{id}")),
+                    delete: Some("/{id}"),
+                    present,
+                })
+            }
+            "worker_domain" => {
+                let zone = zone_of()?;
+                let hostname = str_field(r, "hostname").ok_or("needs hostname")?;
+                if !in_zone(hostname, &zone) {
+                    return Err(format!("hostname {hostname:?} is not in the zone {zone:?}"));
+                }
+                let mut body = declared(&["zone"]);
+                if present {
+                    let service =
+                        str_field(r, "service").ok_or("needs service, the Worker's name")?;
+                    if !script_ok(service) {
+                        return Err(format!("service {service:?} must be a Worker's name"));
+                    }
+                    if body.get("environment").is_none() {
+                        body["environment"] = json!("production");
+                    }
+                    body["zone_name"] = json!(zone);
+                }
+                Ok(Self {
+                    scope: "account",
+                    account: Some(account()?),
+                    zone: None,
+                    list: "workers/domains".into(),
+                    single: false,
+                    key: json!({ "hostname": hostname }),
+                    id_field: "id",
+                    body,
+                    create: Some(("PUT", "")),
+                    update: Some(("PUT", "")),
+                    delete: Some("/{id}"),
+                    present,
+                })
+            }
+            "worker_settings" => {
+                let script = script_of()?;
+                if !present {
+                    return Err("a Worker's settings cannot be absent: the Worker is deployed by its own repository, not declared here".into());
+                }
+                Ok(Self {
+                    scope: "account",
+                    account: Some(account()?),
+                    zone: None,
+                    list: format!("workers/scripts/{script}/script-settings"),
+                    single: true,
+                    key: Value::Null,
+                    id_field: "id",
+                    body: declared(&["script"]),
+                    create: None,
+                    update: Some(("PATCH", "")),
+                    delete: None,
+                    present,
+                })
+            }
+            "pages_project" => {
+                let name = str_field(r, "name").ok_or("needs name, the Pages project's name")?;
+                if !project_ok(name) {
+                    return Err(format!(
+                        "name {name:?} must be a Pages project's name: lowercase letters, digits and '-'"
+                    ));
+                }
+                if present && str_field(r, "production_branch").is_none() {
+                    return Err("needs production_branch".into());
+                }
+                Ok(Self {
+                    scope: "account",
+                    account: Some(account()?),
+                    zone: None,
+                    list: "pages/projects".into(),
+                    single: false,
+                    key: json!({ "name": name }),
+                    id_field: "name",
+                    body: declared(&[]),
+                    create: Some(("POST", "")),
+                    update: Some(("PATCH", "/{id}")),
+                    delete: Some("/{id}"),
+                    present,
+                })
+            }
+            "pages_domain" => {
+                let project =
+                    str_field(r, "project").ok_or("needs project, the Pages project's name")?;
+                if !project_ok(project) {
+                    return Err(format!(
+                        "project {project:?} must be a Pages project's name"
+                    ));
+                }
+                let name = str_field(r, "name").ok_or("needs name, the custom domain")?;
+                if !hostname_ok(name) {
+                    return Err(format!("name {name:?} is not a domain name"));
+                }
+                Ok(Self {
+                    scope: "account",
+                    account: Some(account()?),
+                    zone: None,
+                    list: format!("pages/projects/{project}/domains"),
+                    single: false,
+                    key: json!({ "name": name }),
+                    id_field: "name",
+                    body: declared(&["project"]),
+                    create: Some(("POST", "")),
+                    update: None,
+                    delete: Some("/{id}"),
+                    present,
+                })
+            }
+            other => Err(format!("kind {other:?} is not a Workers or Pages object")),
+        }
+    }
+
+    /// The code `cloudflare.execute` runs for this object, answering
+    /// `{status, diff}`. Everything declared is one JSON literal.
+    pub fn code(&self, check: bool) -> String {
+        let request = |r: Option<(&str, &str)>| {
+            r.map(|(method, path)| json!({ "method": method, "path": path }))
+                .unwrap_or(Value::Null)
+        };
+        let want = json!({
+            "scope": self.scope,
+            "account": self.account,
+            "zone": self.zone,
+            "list": self.list,
+            "single": self.single,
+            "key": self.key,
+            "id_field": self.id_field,
+            "body": self.body,
+            "create": request(self.create),
+            "update": request(self.update),
+            "delete": self.delete,
+            "present": self.present,
+            "check": check,
+        });
+        format!(
+            r#"async () => {{
+  const want = {want};
+  let base;
+  if (want.scope === "zone") {{
+    const zones = await cloudflare.request({{ method: "GET", path: "/zones?name=" + encodeURIComponent(want.zone) }});
+    const zone = (zones.result || [])[0];
+    if (!zone) return {{ status: "failed", diff: "no zone " + want.zone }};
+    base = "/zones/" + zone.id + "/" + want.list;
+  }} else {{
+    base = "/accounts/" + want.account + "/" + want.list;
+  }}
+  const label = want.key ? Object.values(want.key).join(" ") : want.list;
+  const listAll = async (path) => {{
+    const out = [];
+    for (let page = 1; page <= 100; page++) {{
+      const all = await cloudflare.request({{ method: "GET", path: path + (path.includes("?") ? "&" : "?") + "page=" + page }});
+      const items = Array.isArray(all.result) ? all.result : [];
+      out.push(...items);
+      const info = all.result_info || {{}};
+      if (items.length === 0 || !info.total_pages || page >= info.total_pages) break;
+    }}
+    return out;
+  }};
+  let have;
+  if (want.single) {{
+    const one = await cloudflare.request({{ method: "GET", path: base }});
+    have = one.result;
+    if (!have) return {{ status: "failed", diff: "nothing at " + want.list + "; deploy it first" }};
+  }} else {{
+    const found = (await listAll(base)).filter((o) => Object.entries(want.key).every(([k, v]) => o[k] === v));
+    if (found.length > 1) return {{ status: "failed", diff: found.length + " objects match " + label + "; declare one" }};
+    have = found[0];
+  }}
+  const at = (path) => base + path.replace("{{id}}", have ? encodeURIComponent(have[want.id_field]) : "");
+  if (!want.present) {{
+    if (!have) return {{ status: "ok", diff: "absent" }};
+    if (!want.delete) return {{ status: "failed", diff: label + " cannot be deleted here" }};
+    if (want.check) return {{ status: "changed", diff: "would delete " + label }};
+    await cloudflare.request({{ method: "DELETE", path: at(want.delete) }});
+    return {{ status: "changed", diff: "deleted " + label }};
+  }}
+  if (!have) {{
+    if (!want.create) return {{ status: "failed", diff: label + " does not exist and cannot be created here" }};
+    if (want.check) return {{ status: "changed", diff: "would create " + label }};
+    await cloudflare.request({{ method: want.create.method, path: at(want.create.path), body: want.body }});
+    return {{ status: "changed", diff: "created " + label }};
+  }}
+  const project = (h, w) => {{
+    if (Array.isArray(w)) return (Array.isArray(h) ? h : []).map((x, i) => project(x, w[i] === undefined ? w[0] : w[i]));
+    if (w && typeof w === "object") {{
+      const out = {{}};
+      for (const k of Object.keys(w)) out[k] = project(h ? h[k] : undefined, w[k]);
+      return out;
+    }}
+    return h === undefined ? null : h;
+  }};
+  const diffs = Object.keys(want.body).filter((k) => JSON.stringify(project(have[k], want.body[k])) !== JSON.stringify(want.body[k]));
+  if (diffs.length === 0) return {{ status: "ok", diff: "in place" }};
+  if (!want.update) return {{ status: "failed", diff: diffs.join(", ") + " differs and cannot be updated here; delete and recreate it" }};
+  if (want.check) return {{ status: "changed", diff: "would set " + diffs.join(", ") }};
+  await cloudflare.request({{ method: want.update.method, path: at(want.update.path), body: want.body }});
   return {{ status: "changed", diff: "set " + diffs.join(", ") }};
 }}"#
         )
@@ -918,3 +1239,7 @@ spec:
             .any(|x| x.contains("account_id")));
     }
 }
+
+#[cfg(test)]
+#[path = "provider_state_cloudflare_tests.rs"]
+mod cloudflare_tests;
