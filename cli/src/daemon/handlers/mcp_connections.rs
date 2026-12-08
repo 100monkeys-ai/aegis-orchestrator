@@ -266,6 +266,15 @@ pub(crate) async fn connection_for_call(
     keycloak: Option<&dyn ConnectionKeycloak>,
     caller: &ConnectionCaller,
 ) -> Result<ConnectionLookup, String> {
+    // A tenant's or team's realm user is a member of its workspace while
+    // the realm holds them, enabled: asked of Keycloak on every call.
+    if caller.realm.starts_with("tenant-") || caller.realm.starts_with("team-") {
+        let keycloak =
+            keycloak.ok_or("a realm user's membership cannot be confirmed: no Keycloak admin")?;
+        if !keycloak.user_active(&caller.realm, &caller.sub).await? {
+            return Ok(ConnectionLookup::NotAMember);
+        }
+    }
     match store.latest(&caller.sub, &caller.client_id).await? {
         Some(row) if row.revoked_at.is_none() => return Ok(ConnectionLookup::Active(row)),
         Some(row) if row.revoked_at.is_some_and(|at| caller.issued_at <= at) => {
