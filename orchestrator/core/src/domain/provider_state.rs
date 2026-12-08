@@ -1243,3 +1243,7 @@ spec:
 #[cfg(test)]
 #[path = "provider_state_cloudflare_tests.rs"]
 mod cloudflare_tests;
+
+#[cfg(test)]
+#[path = "provider_state_cloudflare_read_tests.rs"]
+mod cloudflare_read_tests;
