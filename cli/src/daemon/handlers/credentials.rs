@@ -1678,14 +1678,18 @@ pub(crate) fn read_purpose(body: &[u8]) -> Option<String> {
 
 /// `POST /v1/credentials/{id}/value` — answer a key binding's value to the
 /// person who owns it, from their own session, for a named purpose (AEGIS
-/// ADR-150 V3): 200 `{id, provider, value}` with `Cache-Control: no-store`
-/// for the caller's own personal, active `secret` binding with no reach;
+/// ADR-150 V3), in the request's workspace: the team's tenant when the
+/// person sent `X-Tenant-Id` of a team they are an active member of, else
+/// their own (ADR-111). A key is read in the workspace it was stored in.
+/// 200 `{id, provider, value}` with `Cache-Control: no-store` for the
+/// caller's own personal, active `secret` binding with no reach, in that
+/// workspace's tenant;
 /// 403 `vault_value_owner_only` to an operator or any identity that is not
 /// a person; 400 `vault_purpose_required`; 404 as the by-id routes answer
-/// for a binding that does not exist, is another person's, or is a team
-/// binding of which the caller is a member; 422 `vault_value_not_readable`
-/// for the caller's own binding of another type, scope, status or with a
-/// reach; 503 `vault_unavailable` when the store cannot be read or the
+/// for a binding that does not exist, is in another workspace, is another
+/// person's, or is a team binding of which the caller is a member; 422
+/// `vault_value_not_readable` for the caller's own binding of another type,
+/// scope, status or with a reach; 503 `vault_unavailable` when the store cannot be read or the
 /// audit row cannot be written. Every answer writes one row (V7), the
 /// value's before it is answered; no row, log line or error carries the
 /// value.
@@ -1727,9 +1731,16 @@ pub(crate) async fn read_credential_value_handler(
         };
 
     // Only a person's own session: never an operator, a service account or
-    // any other identity.
+    // any other identity. It acts in the request's workspace, as the
+    // tenant middleware resolved it after its membership check: the team's
+    // tenant for `X-Tenant-Id` of a team the person is an active member
+    // of, else their own; a key is read in the workspace it was stored in.
+    let effective = request.extensions().get::<TenantId>().cloned();
     let tenant_id = match &identity.identity_kind {
-        IdentityKind::ConsumerUser { tenant_id, .. } => tenant_id.clone(),
+        IdentityKind::ConsumerUser { tenant_id, .. } => {
+            effective.unwrap_or_else(|| tenant_id.clone())
+        }
+        IdentityKind::TenantUser { .. } if effective.is_some() => effective.expect("checked above"),
         IdentityKind::TenantUser { tenant_slug } => match TenantId::from_realm_slug(tenant_slug) {
             Ok(t) => t,
             Err(_) => {
@@ -5912,6 +5923,89 @@ mod own_mcp_route_tests {
             body["message"],
             "The credential was not replaced: listing its tools at mcp.example.com was refused (CREDENTIAL_REJECTED): 401 Unauthorized"
         );
+    }
+
+    // ------------------------------------- a key's value, in its workspace
+
+    /// `token` stores a personal API key in the workspace `tenant`, as Zaru
+    /// Web's LLM Providers form does, and answers its id.
+    async fn key_in(vault: &Vault, token: &str, tenant: Option<&str>) -> String {
+        let (status, body) = call(
+            vault,
+            Method::POST,
+            "/v1/credentials/api-keys",
+            Some(json!({
+                "provider": "groq", "label": "Groq", "scope": "personal",
+                "value": "gsk-workspace-fixture", "credential_type": "secret"
+            })),
+            token,
+            tenant,
+        )
+        .await;
+        assert_eq!(status, 201, "the key was not stored: {body}");
+        body["id"].as_str().expect("an id").to_string()
+    }
+
+    async fn value(vault: &Vault, id: &str, token: &str, tenant: Option<&str>) -> (u16, Value) {
+        call(
+            vault,
+            Method::POST,
+            &format!("/v1/credentials/{id}/value"),
+            Some(json!({"purpose": "chat-turn"})),
+            token,
+            tenant,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_key_stored_in_the_team_workspace_is_read_by_its_owner_in_that_workspace() {
+        let vault = vault().await;
+        let ws = workspace(&vault);
+        let id = key_in(&vault, "member-token", Some(&ws)).await;
+        assert_eq!(row(&vault, &id).await.tenant_id, vault.team.tenant_id);
+        let (status, body) = value(&vault, &id, "member-token", Some(&ws)).await;
+        assert_eq!(
+            status, 200,
+            "the owner's key in the team workspace was not answered: {body}"
+        );
+        assert_eq!(body["value"], "gsk-workspace-fixture");
+        assert_eq!(body["provider"], "groq");
+    }
+
+    #[tokio::test]
+    async fn a_key_is_read_only_in_the_workspace_it_lives_in() {
+        let vault = vault().await;
+        let ws = workspace(&vault);
+        let in_team = key_in(&vault, "member-token", Some(&ws)).await;
+        let own = key_in(&vault, "member-token", None).await;
+        for (id, tenant) in [(&in_team, None), (&own, Some(ws.as_str()))] {
+            let (status, body) = value(&vault, id, "member-token", tenant).await;
+            assert_eq!(
+                (status, &body),
+                (404, &json!({"error": "Credential binding not found"})),
+                "{tenant:?}"
+            );
+        }
+        let (status, body) = value(&vault, &own, "member-token", None).await;
+        assert_eq!(
+            status, 200,
+            "the owner's own key in their own workspace: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_member_of_the_workspace_never_reads_a_persons_key_there() {
+        let vault = vault().await;
+        let ws = workspace(&vault);
+        let id = key_in(&vault, "member-token", Some(&ws)).await;
+        let (status, body) = value(&vault, &id, "admin-token", Some(&ws)).await;
+        assert_eq!(
+            (status, &body),
+            (404, &json!({"error": "Credential binding not found"}))
+        );
+        let (status, _) = value(&vault, &id, "outsider-token", Some(&ws)).await;
+        assert_ne!(status, 200, "a person outside the team read a member's key");
     }
 }
 
