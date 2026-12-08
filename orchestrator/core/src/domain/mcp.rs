@@ -430,6 +430,15 @@ impl ToolInputContract {
             | "aegis.host_state.plan"
             | "aegis.host_state.apply"
             | "aegis.host_state.archive" => &["name"],
+            "aegis.provider_state.create" | "aegis.provider_state.validate" => &["manifest_yaml"],
+            "aegis.provider_state.update" => &["name", "manifest_yaml"],
+            "aegis.provider_state.get"
+            | "aegis.provider_state.plan"
+            | "aegis.provider_state.apply"
+            | "aegis.provider_state.archive"
+            | "aegis.provider_state.provider.get"
+            | "aegis.provider_state.provider.delete" => &["name"],
+            "aegis.provider_state.provider.put" => &["registration"],
             "aegis.edge.spoke.register" => {
                 &["name", "hub", "address", "user", "host_key", "ssh_key"]
             }

@@ -254,6 +254,18 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.host_state.plan", "Plans a HostState by name: each target edge reports, per resource, what it would change, and changes nothing.").skip_judge(),
     BuiltinToolDefinition::new("aegis.host_state.apply", "Applies a HostState by name: each target edge, one at a time, converges to it and reports per resource ok, changed or failed. Stops at the first edge that fails."),
     BuiltinToolDefinition::new("aegis.host_state.archive", "Archives a HostState by name; its history is kept."),
+    BuiltinToolDefinition::new("aegis.provider_state.list", "Lists the workspace's active ProviderStates: declared objects at a provider (Cloudflare DNS records and load balancers, or any provider registered on an MCP server).").skip_judge(),
+    BuiltinToolDefinition::new("aegis.provider_state.get", "Returns a ProviderState by name: its active version, provider and manifest.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.provider_state.create", "Registers a ProviderState manifest (manifest_yaml): spec.provider names a provider registration of the workspace, spec.resources the ordered objects, each with an id and one of that provider's kinds. Validated first; every problem is reported."),
+    BuiltinToolDefinition::new("aegis.provider_state.update", "Registers a new version of a ProviderState by name, from manifest_yaml; the previous version is archived."),
+    BuiltinToolDefinition::new("aegis.provider_state.archive", "Archives a ProviderState by name; its history is kept. Nothing at the provider is changed."),
+    BuiltinToolDefinition::new("aegis.provider_state.validate", "Checks a ProviderState manifest (manifest_yaml) against the workspace's provider registrations and reports every problem, registering nothing.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.provider_state.plan", "Plans a ProviderState by name: each resource is read at its provider and reported ok or changed with what would change. Changes nothing.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.provider_state.apply", "Applies a ProviderState by name: each resource, in order, is written at its provider only where it differs, reported ok, changed or failed; stops at the first failure. Waits for your approval.").requires_approval(),
+    BuiltinToolDefinition::new("aegis.provider_state.provider.list", "Lists the provider registrations a ProviderState may name: the platform's and the workspace's own, each with its MCP server and resource kinds.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.provider_state.provider.get", "Returns a provider registration by name: its MCP server and how each resource kind maps to the server's tools.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.provider_state.provider.put", "Stores the workspace's provider registration (registration: name, server, kinds), replacing one of that name. Each kind maps to the server's tools (mode tools: identity, read, create, update, delete) or to its code tool with a built-in generator (mode code). A platform registration's name is not taken."),
+    BuiltinToolDefinition::new("aegis.provider_state.provider.delete", "Removes the workspace's provider registration by name, unless an active ProviderState names it. A platform registration is not removed."),
     BuiltinToolDefinition::new("aegis.edge.spoke.register", "Registers a spoke: a host one of your hub edges reaches over SSH, with its address, SSH user, pinned host key and the path#field of its SSH private key in your host-state secrets. The hub must be one of your edges declaring ssh-hub."),
     BuiltinToolDefinition::new("aegis.edge.spoke.list", "Lists your spokes: each with its hub, address, user, pinned host key, key path and the daemon it runs.").skip_judge(),
     BuiltinToolDefinition::new("aegis.edge.spoke.get", "Returns one of your spokes by spoke_id.").skip_judge(),
@@ -508,6 +520,54 @@ impl ToolRouter {
                 "type": "object",
                 "properties": { "name": { "type": "string", "description": "The HostState's name." } },
                 "required": ["name"]
+            }),
+            "aegis.provider_state.list" | "aegis.provider_state.provider.list" => {
+                json!({ "type": "object", "properties": {} })
+            }
+            "aegis.provider_state.create" | "aegis.provider_state.validate" => json!({
+                "type": "object",
+                "properties": {
+                    "manifest_yaml": { "type": "string", "description": "A ProviderState manifest: apiVersion 100monkeys.ai/v1, kind ProviderState, metadata.name, spec.provider (a provider registration's name), spec.resources." }
+                },
+                "required": ["manifest_yaml"]
+            }),
+            "aegis.provider_state.update" => json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The ProviderState's name; the manifest must name it too." },
+                    "manifest_yaml": { "type": "string", "description": "The new version's manifest." }
+                },
+                "required": ["name", "manifest_yaml"]
+            }),
+            "aegis.provider_state.get"
+            | "aegis.provider_state.plan"
+            | "aegis.provider_state.apply"
+            | "aegis.provider_state.archive" => json!({
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "The ProviderState's name." } },
+                "required": ["name"]
+            }),
+            "aegis.provider_state.provider.get" | "aegis.provider_state.provider.delete" => json!({
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "The provider registration's name." } },
+                "required": ["name"]
+            }),
+            "aegis.provider_state.provider.put" => json!({
+                "type": "object",
+                "properties": {
+                    "registration": {
+                        "type": "object",
+                        "description": "The registration: name (what spec.provider names), server (the MCP server, a platform server or your own), description, and kinds: each {kind, mode: \"tools\", identity: [fields], read, create, update?, delete?} or {kind, mode: \"code\", tool, generator}.",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "server": { "type": "string" },
+                            "description": { "type": "string" },
+                            "kinds": { "type": "array", "items": { "type": "object" } }
+                        },
+                        "required": ["name", "server", "kinds"]
+                    }
+                },
+                "required": ["registration"]
             }),
             "aegis.edge.spoke.register" => Self::schema_aegis_edge_spoke_register(),
             "aegis.edge.spoke.list" => json!({ "type": "object", "properties": {} }),
@@ -3397,6 +3457,14 @@ mod tests {
         "aegis.host_state.list",
         "aegis.host_state.validate",
         "aegis.host_state.plan",
+        // ADR-157 D11: provider state's reads (plan changes nothing) and the
+        // workspace's provider registrations, read only.
+        "aegis.provider_state.get",
+        "aegis.provider_state.list",
+        "aegis.provider_state.validate",
+        "aegis.provider_state.plan",
+        "aegis.provider_state.provider.list",
+        "aegis.provider_state.provider.get",
         // ADR-157 D10: a tenant's spokes, read only.
         "aegis.edge.spoke.list",
         "aegis.edge.spoke.get",
@@ -3440,6 +3508,55 @@ mod tests {
         ] {
             assert_eq!(schema["properties"][key]["type"], kind, "{key}: {schema}");
         }
+    }
+
+    /// ADR-157 D11: provider states and the workspace's provider
+    /// registrations through MCP, each a builtin with its schema and its
+    /// required fields; an apply waits for its person's approval whatever
+    /// the deployment's configuration says.
+    #[test]
+    fn the_provider_state_tools_are_builtins_with_their_schemas() {
+        let names = [
+            ("aegis.provider_state.list", &[][..]),
+            ("aegis.provider_state.get", &["name"][..]),
+            ("aegis.provider_state.create", &["manifest_yaml"][..]),
+            (
+                "aegis.provider_state.update",
+                &["name", "manifest_yaml"][..],
+            ),
+            ("aegis.provider_state.archive", &["name"][..]),
+            ("aegis.provider_state.validate", &["manifest_yaml"][..]),
+            ("aegis.provider_state.plan", &["name"][..]),
+            ("aegis.provider_state.apply", &["name"][..]),
+            ("aegis.provider_state.provider.list", &[][..]),
+            ("aegis.provider_state.provider.get", &["name"][..]),
+            ("aegis.provider_state.provider.put", &["registration"][..]),
+            ("aegis.provider_state.provider.delete", &["name"][..]),
+        ];
+        for (name, required) in names {
+            let def = BuiltinToolDefinition::lookup(name)
+                .unwrap_or_else(|| panic!("{name} is not in BUILTIN_TOOL_DEFINITIONS"));
+            let schema = ToolRouter::schema_for_builtin(name);
+            assert_eq!(schema["type"], "object", "{name}: {schema}");
+            let want: Vec<&str> = required.to_vec();
+            let have: Vec<&str> = schema["required"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            assert_eq!(have, want, "{name}: {schema}");
+            assert_eq!(
+                crate::domain::mcp::ToolInputContract::required_fields(name),
+                required,
+                "{name}"
+            );
+            assert_eq!(
+                def.requires_approval,
+                name == "aegis.provider_state.apply",
+                "{name}"
+            );
+        }
+        let put = ToolRouter::schema_for_builtin("aegis.provider_state.provider.put");
+        assert_eq!(put["properties"]["registration"]["type"], "object", "{put}");
     }
 
     #[test]
@@ -3839,6 +3956,7 @@ mod tests {
                     | "aegis.archive.push"
                     | "aegis.edge.spoke.bootstrap"
                     | "aegis.edge.daemon.release"
+                    | "aegis.provider_state.apply"
                     | "aegis.secret.write"
                     | "aegis.secret.delete"
             );
