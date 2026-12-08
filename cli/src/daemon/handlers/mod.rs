@@ -23,6 +23,7 @@ pub(crate) mod executions;
 pub(crate) mod git_repo;
 pub(crate) mod health;
 pub(crate) mod llm;
+pub(crate) mod mcp_connections;
 pub(crate) mod observability;
 pub(crate) mod operator_escalations;
 pub(crate) mod profiles;
@@ -34,6 +35,8 @@ pub(crate) mod swarms;
 pub(crate) mod tenant_provisioning;
 #[cfg(test)]
 pub(crate) mod test_key_workspaces;
+#[cfg(test)]
+pub(crate) mod test_mcp_connections;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod tool_approvals;

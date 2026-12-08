@@ -1,0 +1,522 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! MCP clients connected by OAuth (Zaru ADR-0088 O5, O6, O7). A
+//! connection's first call records it in its person's own workspace with no
+//! profile; each call checks the person still belongs to a team workspace,
+//! refusing with the connection's sentence and never moving it; the person
+//! lists, changes and revokes it; a change is published; a revoke refuses
+//! the next call on an older token, deletes the Keycloak consent, and a new
+//! sign-in after it is a new connection; and clients registered but never
+//! used are purged after a day.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use axum::http::StatusCode;
+use chrono::{DateTime, Duration, Utc};
+use serde_json::json;
+use uuid::Uuid;
+
+use aegis_orchestrator_core::domain::events::IamEvent;
+use aegis_orchestrator_core::infrastructure::event_bus::DomainEvent;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_mcp_connection::McpConnectionRow;
+
+use super::{
+    connection_for_call, list_answer, not_member_sentence, purge_unused_clients, resolve_answer,
+    revoke_answer, update_answer, ConnectionCaller, ConnectionKeycloak, ConnectionLookup,
+    McpConnectionStore,
+};
+use crate::daemon::handlers::api_keys::{PROFILE_REFUSAL, WORKSPACE_REFUSAL};
+use crate::daemon::handlers::test_key_workspaces::{
+    own, team_world, TeamWorld, WorkspaceProfiles, FORMER, MEMBER,
+};
+use crate::daemon::handlers::test_mcp_connections::Connections;
+use crate::daemon::handlers::test_support::consumer;
+
+const CLIENT: &str = "6a1f2c3d-0000-4000-8000-00000000c11e";
+
+/// Keycloak's admin API: clients by realm, (internal id, clientId, name,
+/// has sessions); and what was deleted.
+#[derive(Default)]
+struct Keycloak {
+    clients: HashMap<String, Vec<(String, String, Option<String>, bool)>>,
+    consents_deleted: Mutex<Vec<(String, String, String)>>,
+    clients_deleted: Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait::async_trait]
+impl ConnectionKeycloak for Keycloak {
+    async fn client_name(&self, realm: &str, client_id: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .clients
+            .get(realm)
+            .and_then(|all| all.iter().find(|c| c.1 == client_id))
+            .and_then(|c| c.2.clone()))
+    }
+    async fn delete_consent(
+        &self,
+        realm: &str,
+        user_id: &str,
+        client_id: &str,
+    ) -> Result<(), String> {
+        self.consents_deleted.lock().unwrap().push((
+            realm.into(),
+            user_id.into(),
+            client_id.into(),
+        ));
+        Ok(())
+    }
+    async fn clients(&self, realm: &str) -> Result<Vec<(String, String, Option<String>)>, String> {
+        Ok(self
+            .clients
+            .get(realm)
+            .map(|all| {
+                all.iter()
+                    .map(|c| (c.0.clone(), c.1.clone(), c.2.clone()))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+    async fn has_sessions(&self, realm: &str, internal_id: &str) -> Result<bool, String> {
+        Ok(self
+            .clients
+            .get(realm)
+            .and_then(|all| all.iter().find(|c| c.0 == internal_id))
+            .map(|c| c.3)
+            .unwrap_or(false))
+    }
+    async fn delete_client(&self, realm: &str, internal_id: &str) -> Result<(), String> {
+        self.clients_deleted
+            .lock()
+            .unwrap()
+            .push((realm.into(), internal_id.into()));
+        Ok(())
+    }
+}
+
+fn keycloak() -> Keycloak {
+    let mut k = Keycloak::default();
+    k.clients.insert(
+        "zaru-consumer".into(),
+        vec![("int-1".into(), CLIENT.into(), Some("Gemini".into()), false)],
+    );
+    k
+}
+
+fn caller(sub: &str, issued_at: DateTime<Utc>) -> ConnectionCaller {
+    ConnectionCaller {
+        sub: sub.into(),
+        realm: "zaru-consumer".into(),
+        client_id: CLIENT.into(),
+        issued_at,
+        personal: own(sub),
+    }
+}
+
+fn row(sub: &str, workspace: &str, profile: Option<Uuid>) -> McpConnectionRow {
+    McpConnectionRow {
+        id: Uuid::new_v4(),
+        user_id: sub.into(),
+        realm: "zaru-consumer".into(),
+        client_id: CLIENT.into(),
+        client_name: "Gemini".into(),
+        workspace_tenant_id: workspace.into(),
+        profile_id: profile,
+        created_at: Utc::now() - Duration::hours(1),
+        last_used_at: None,
+        revoked_at: None,
+    }
+}
+
+fn profiles(world: &TeamWorld) -> (WorkspaceProfiles, Uuid, Uuid) {
+    let personal = Uuid::new_v4();
+    let team = Uuid::new_v4();
+    let mut store = WorkspaceProfiles::default();
+    store.0.insert(
+        (MEMBER.to_string(), own(MEMBER).as_str().to_string()),
+        vec![(personal, "Personal mail".to_string())],
+    );
+    store.0.insert(
+        (
+            MEMBER.to_string(),
+            world.platform.tenant_id.as_str().to_string(),
+        ),
+        vec![(team, "Team GitHub".to_string())],
+    );
+    (store, personal, team)
+}
+
+#[test]
+fn a_connection_token_is_one_whose_scope_holds_zaru_mcp() {
+    let identity = consumer(MEMBER);
+    let iat = Utc::now().timestamp();
+    let claims = json!({"sub": MEMBER, "azp": CLIENT, "iat": iat,
+        "scope": "openid zaru-mcp offline_access"});
+    let caller = ConnectionCaller::from_claims(&identity, &claims).expect("a connection token");
+    assert_eq!(caller.client_id, CLIENT);
+    assert_eq!(caller.sub, MEMBER);
+    assert_eq!(caller.realm, "zaru-consumer");
+    assert_eq!(caller.personal, own(MEMBER));
+    assert_eq!(caller.issued_at.timestamp(), iat);
+
+    let web = json!({"sub": MEMBER, "azp": "zaru-client", "iat": iat,
+        "scope": "openid profile agent:execute"});
+    assert!(ConnectionCaller::from_claims(&identity, &web).is_none());
+    let no_azp = json!({"sub": MEMBER, "iat": iat, "scope": "zaru-mcp"});
+    assert!(ConnectionCaller::from_claims(&identity, &no_azp).is_none());
+}
+
+#[tokio::test]
+async fn the_first_call_records_the_connection_in_personal_with_no_profile() {
+    let world = team_world();
+    let store = Connections::default();
+    let kc = keycloak();
+    let c = caller(MEMBER, Utc::now());
+
+    let (status, body) = resolve_answer(&store, Some(&kc), &world.teams, Some(&c)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["workspace"], own(MEMBER).as_str(), "{body}");
+    assert!(body["profile"].is_null(), "{body}");
+    assert_eq!(body["client_id"], CLIENT, "{body}");
+    assert_eq!(body["client_name"], "Gemini", "{body}");
+    assert_eq!(body["user_id"], MEMBER, "{body}");
+    let first = body["connection_id"].clone();
+
+    let (status, again) = resolve_answer(&store, Some(&kc), &world.teams, Some(&c)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["connection_id"], first, "the same connection");
+    let rows = store.rows.lock().unwrap();
+    assert_eq!(rows.len(), 1, "recorded once");
+    assert!(rows[0].last_used_at.is_some(), "a call is noted");
+}
+
+#[tokio::test]
+async fn a_token_that_is_no_connection_token_is_refused() {
+    let world = team_world();
+    let store = Connections::default();
+    let (status, body) = resolve_answer(&store, None, &world.teams, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "not_a_connection_token");
+    assert!(store.rows.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_team_workspace_holds_while_a_member_and_is_refused_after_never_moved() {
+    let world = team_world();
+    let store = Connections::default();
+    let team = world.platform.tenant_id.as_str().to_string();
+    let profile = Uuid::new_v4();
+    store.rows.lock().unwrap().extend([
+        row(MEMBER, &team, Some(profile)),
+        row(FORMER, &team, Some(profile)),
+    ]);
+
+    let (status, body) = resolve_answer(
+        &store,
+        None,
+        &world.teams,
+        Some(&caller(MEMBER, Utc::now())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["workspace"], team);
+    assert_eq!(body["profile"], json!(profile));
+
+    let (status, body) = resolve_answer(
+        &store,
+        None,
+        &world.teams,
+        Some(&caller(FORMER, Utc::now())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "connection_workspace_not_member");
+    assert_eq!(body["message"], not_member_sentence("Platform"));
+    assert!(body["message"]
+        .as_str()
+        .unwrap()
+        .contains("Connected clients"));
+    let rows = store.rows.lock().unwrap();
+    let former = rows.iter().find(|r| r.user_id == FORMER).unwrap();
+    assert_eq!(former.workspace_tenant_id, team, "never moved");
+}
+
+#[tokio::test]
+async fn a_revoked_connection_refuses_older_tokens_and_a_new_sign_in_is_a_new_connection() {
+    let world = team_world();
+    let store = Connections::default();
+    let kc = keycloak();
+    let issued = Utc::now() - Duration::minutes(5);
+    let (_, body) = resolve_answer(
+        &store,
+        Some(&kc),
+        &world.teams,
+        Some(&caller(MEMBER, issued)),
+    )
+    .await;
+    let id: Uuid = serde_json::from_value(body["connection_id"].clone()).unwrap();
+    let team = world.platform.tenant_id.as_str().to_string();
+    store
+        .set_choice(id, MEMBER, &team, Some(Uuid::new_v4()))
+        .await
+        .unwrap();
+
+    let identity = consumer(MEMBER);
+    let (status, body) = revoke_answer(&store, Some(&kc), &identity, id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        kc.consents_deleted.lock().unwrap().as_slice(),
+        &[(
+            "zaru-consumer".to_string(),
+            MEMBER.to_string(),
+            CLIENT.to_string()
+        )],
+        "the Keycloak consent is deleted, ending the offline session"
+    );
+    let (status, _) = revoke_answer(&store, Some(&kc), &identity, id).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "revoked once");
+
+    let (status, body) = resolve_answer(
+        &store,
+        Some(&kc),
+        &world.teams,
+        Some(&caller(MEMBER, issued)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "connection_revoked");
+    assert_eq!(
+        connection_for_call(&store, Some(&kc), &caller(MEMBER, issued))
+            .await
+            .unwrap(),
+        ConnectionLookup::Revoked
+    );
+
+    let later = Utc::now() + Duration::seconds(5);
+    let (status, body) = resolve_answer(
+        &store,
+        Some(&kc),
+        &world.teams,
+        Some(&caller(MEMBER, later)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(body["connection_id"], json!(id), "a new connection");
+    assert_eq!(body["workspace"], own(MEMBER).as_str());
+    assert!(body["profile"].is_null());
+}
+
+#[tokio::test]
+async fn revoking_another_persons_connection_answers_not_found() {
+    let store = Connections::default();
+    let theirs = row(FORMER, own(FORMER).as_str(), None);
+    store.rows.lock().unwrap().push(theirs.clone());
+    let (status, _) = revoke_answer(&store, None, &consumer(MEMBER), theirs.id).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(store.rows.lock().unwrap()[0].revoked_at.is_none());
+}
+
+#[tokio::test]
+async fn the_list_shows_unrevoked_connections_with_their_profile_names() {
+    let world = team_world();
+    let (profiles, personal, _) = profiles(&world);
+    let store = Connections::default();
+    let live = row(MEMBER, own(MEMBER).as_str(), Some(personal));
+    let mut gone = row(MEMBER, own(MEMBER).as_str(), None);
+    gone.client_id = "other".into();
+    gone.revoked_at = Some(Utc::now());
+    store.rows.lock().unwrap().extend([live.clone(), gone]);
+
+    let (status, body) = list_answer(&store, Some(&profiles), &consumer(MEMBER)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let list = body["mcp_connections"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{body}");
+    assert_eq!(list[0]["id"], json!(live.id));
+    assert_eq!(list[0]["client_name"], "Gemini");
+    assert_eq!(list[0]["workspace"], own(MEMBER).as_str());
+    assert_eq!(list[0]["profile"], json!(personal));
+    assert_eq!(list[0]["profile_name"], "Personal mail");
+    assert!(list[0].get("created_at").is_some() && list[0].get("last_used_at").is_some());
+    assert_eq!(body["personal_workspace"], own(MEMBER).as_str());
+}
+
+#[tokio::test]
+async fn changing_the_workspace_clears_the_profile_checks_membership_and_is_published() {
+    let world = team_world();
+    let (profiles, personal, team_profile) = profiles(&world);
+    let store = Connections::default();
+    let mine = row(MEMBER, own(MEMBER).as_str(), Some(personal));
+    store.rows.lock().unwrap().push(mine.clone());
+    let identity = consumer(MEMBER);
+    let team = world.platform.tenant_id.as_str().to_string();
+    let mut events = world.bus.subscribe();
+
+    let (status, body) = update_answer(
+        &store,
+        Some(&profiles),
+        &world.teams,
+        &identity,
+        mine.id,
+        json!({"workspace": team}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["workspace"], team);
+    assert!(body["profile"].is_null(), "the profile is cleared: {body}");
+    match events.try_recv() {
+        Ok(DomainEvent::Iam(IamEvent::McpConnectionChanged {
+            connection_id,
+            user_id,
+            client_id,
+            from_workspace,
+            to_workspace,
+            from_profile,
+            to_profile,
+            ..
+        })) => {
+            assert_eq!(connection_id, mine.id);
+            assert_eq!(user_id, MEMBER);
+            assert_eq!(client_id, CLIENT);
+            assert_eq!(from_workspace, own(MEMBER).as_str());
+            assert_eq!(to_workspace, team);
+            assert_eq!(from_profile, Some(personal));
+            assert_eq!(to_profile, None);
+        }
+        other => panic!("expected McpConnectionChanged, got {other:?}"),
+    }
+
+    let (status, body) = update_answer(
+        &store,
+        Some(&profiles),
+        &world.teams,
+        &identity,
+        mine.id,
+        json!({"profile": personal}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a profile of another workspace"
+    );
+    assert_eq!(body["error"], PROFILE_REFUSAL);
+
+    let (status, body) = update_answer(
+        &store,
+        Some(&profiles),
+        &world.teams,
+        &identity,
+        mine.id,
+        json!({"profile": team_profile}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["profile"], json!(team_profile));
+    assert_eq!(body["profile_name"], "Team GitHub");
+
+    let elsewhere = world.elsewhere.tenant_id.as_str().to_string();
+    let (status, body) = update_answer(
+        &store,
+        Some(&profiles),
+        &world.teams,
+        &identity,
+        mine.id,
+        json!({"workspace": elsewhere}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], WORKSPACE_REFUSAL);
+
+    let (status, body) = update_answer(
+        &store,
+        Some(&profiles),
+        &world.teams,
+        &identity,
+        mine.id,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], PROFILE_REFUSAL);
+
+    let (status, _) = update_answer(
+        &store,
+        Some(&profiles),
+        &world.teams,
+        &consumer(FORMER),
+        mine.id,
+        json!({"profile": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another person's connection");
+}
+
+#[tokio::test]
+async fn clients_registered_and_never_used_are_purged_after_a_day() {
+    let store = Connections::default();
+    let mut kc = Keycloak::default();
+    let old_unused = "11111111-1111-4111-8111-111111111111";
+    let new_unused = "22222222-2222-4222-8222-222222222222";
+    let with_session = "33333333-3333-4333-8333-333333333333";
+    let connected = "44444444-4444-4444-8444-444444444444";
+    kc.clients.insert(
+        "zaru-consumer".into(),
+        vec![
+            ("i-old".into(), old_unused.into(), None, false),
+            ("i-new".into(), new_unused.into(), None, false),
+            ("i-sess".into(), with_session.into(), None, true),
+            ("i-conn".into(), connected.into(), None, false),
+            (
+                "i-web".into(),
+                "zaru-client".into(),
+                Some("Zaru".into()),
+                false,
+            ),
+        ],
+    );
+    kc.clients.insert(
+        "tenant-acme".into(),
+        vec![("t-old".into(), old_unused.into(), None, false)],
+    );
+    let day_ago = Utc::now() - Duration::hours(25);
+    {
+        let mut seen = store.seen.lock().unwrap();
+        for (realm, id) in [
+            ("zaru-consumer", old_unused),
+            ("zaru-consumer", with_session),
+            ("zaru-consumer", connected),
+            ("tenant-acme", old_unused),
+        ] {
+            seen.insert((realm.into(), id.into()), day_ago);
+        }
+    }
+    let mut c = row(MEMBER, own(MEMBER).as_str(), None);
+    c.client_id = connected.into();
+    store.rows.lock().unwrap().push(c);
+
+    let realms = vec!["zaru-consumer".to_string(), "tenant-acme".to_string()];
+    let purged = purge_unused_clients(&store, &kc, &realms, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(purged, vec![old_unused.to_string(), old_unused.to_string()]);
+    assert_eq!(
+        kc.clients_deleted.lock().unwrap().as_slice(),
+        &[
+            ("zaru-consumer".to_string(), "i-old".to_string()),
+            ("tenant-acme".to_string(), "t-old".to_string()),
+        ]
+    );
+    let seen = store.seen.lock().unwrap();
+    assert!(
+        !seen.contains_key(&("zaru-consumer".into(), old_unused.into())),
+        "forgotten"
+    );
+    assert!(
+        seen.contains_key(&("zaru-consumer".into(), new_unused.into())),
+        "first seen now"
+    );
+    assert!(
+        !seen.contains_key(&("zaru-consumer".into(), "zaru-client".into())),
+        "not dynamic"
+    );
+}

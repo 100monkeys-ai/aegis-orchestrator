@@ -3445,6 +3445,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         api_key_repo: db_pool.as_ref().map(|pool| {
             Arc::new(aegis_orchestrator_core::infrastructure::repositories::PostgresApiKeyRepository::new(pool.clone()))
         }),
+        mcp_connections: db_pool.as_ref().map(|pool| {
+            Arc::new(aegis_orchestrator_core::infrastructure::repositories::PostgresMcpConnectionRepository::new(pool.clone()))
+                as Arc<dyn crate::daemon::handlers::mcp_connections::McpConnectionStore>
+        }),
         iam_service: iam_service.clone(),
         operator_escalations: Some(operator_escalations.clone()),
         tenant_provisioning_service,
@@ -3519,6 +3523,58 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         schedule_service: Some(schedule_service),
         profile_service,
     };
+
+    // Dynamically registered Keycloak clients of MCP hosts that were never
+    // used are deleted after a day (Zaru ADR-0088 O3), hourly, in the
+    // consumer realm and every tenant-* realm, so registrations cannot
+    // exhaust the realm's client limit.
+    if let (Some(store), Some(keycloak)) = (
+        app_state.mcp_connections.clone(),
+        app_state.keycloak_admin.clone(),
+    ) {
+        let consumer_realm = config
+            .spec
+            .iam
+            .as_ref()
+            .and_then(|iam| iam.realms.iter().find(|r| r.kind == "consumer"))
+            .and_then(|r| resolve_env_value(&r.slug).ok())
+            .unwrap_or_else(|| "zaru-consumer".to_string());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop {
+                tick.tick().await;
+                let realms = match crate::daemon::handlers::mcp_connections::purge_realms(
+                    &keycloak,
+                    &consumer_realm,
+                )
+                .await
+                {
+                    Ok(realms) => realms,
+                    Err(e) => {
+                        warn!(error = %e, "MCP client purge: realms could not be listed");
+                        continue;
+                    }
+                };
+                match crate::daemon::handlers::mcp_connections::purge_unused_clients(
+                    store.as_ref(),
+                    keycloak.as_ref(),
+                    &realms,
+                    chrono::Utc::now(),
+                )
+                .await
+                {
+                    Ok(purged) if !purged.is_empty() => {
+                        tracing::info!(
+                            count = purged.len(),
+                            "MCP client purge: unused registered clients deleted"
+                        )
+                    }
+                    Ok(_) => {}
+                    Err(e) => warn!(error = %e, "MCP client purge failed"),
+                }
+            }
+        });
+    }
 
     // The vault's audit rows (AEGIS ADR-150 V7) go to admin_audit_log; a
     // node without a database keeps them in process.

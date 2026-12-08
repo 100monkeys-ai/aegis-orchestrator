@@ -249,7 +249,7 @@ fn unavailable() -> axum::response::Response {
 /// The caller's profiles by id in `workspace`, or the answer to give when
 /// they cannot be read. A node without profiles has none, and so has a
 /// workspace that is no tenant.
-async fn profile_names(
+pub(crate) async fn profile_names(
     profiles: Option<&dyn KeyProfiles>,
     owner: &UserIdentity,
     workspace: &str,
@@ -293,7 +293,7 @@ fn key_view(row: &ApiKeyRow, names: &HashMap<Uuid, String>) -> serde_json::Value
 
 /// The answer to a key's workspace refused for its owner: 400 with
 /// [`WORKSPACE_REFUSAL`], or 500 when membership could not be read.
-fn workspace_refused(refusal: KeyWorkspaceRefusal) -> (StatusCode, serde_json::Value) {
+pub(crate) fn workspace_refused(refusal: KeyWorkspaceRefusal) -> (StatusCode, serde_json::Value) {
     match refusal {
         KeyWorkspaceRefusal::Internal => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -309,7 +309,7 @@ fn workspace_refused(refusal: KeyWorkspaceRefusal) -> (StatusCode, serde_json::V
 /// A `profile` a key is to carry: `None`, or one of the caller's profiles;
 /// anything else is refused with [`PROFILE_REFUSAL`] before anything is
 /// stored.
-fn checked_profile(
+pub(crate) fn checked_profile(
     profile: Option<Uuid>,
     names: &HashMap<Uuid, String>,
 ) -> Result<Option<Uuid>, (StatusCode, serde_json::Value)> {
