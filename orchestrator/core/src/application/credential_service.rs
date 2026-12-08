@@ -444,6 +444,9 @@ pub enum ReachStage {
     Store,
     /// `introspect_binding`: the stored reach is not rewritten.
     Introspect,
+    /// `complete_oauth_connection`: a remote server's OAuth token is not
+    /// stored, and its binding stays pending, when its reach is unknown.
+    Connect,
 }
 
 impl ReachStage {
@@ -452,6 +455,7 @@ impl ReachStage {
         match self {
             Self::Store => "The token was not stored",
             Self::Introspect => "The binding's reach was not rewritten",
+            Self::Connect => "The connection was not made",
         }
     }
 }
@@ -2160,20 +2164,45 @@ pub enum ReachReading {
 /// S2); every other grounding tool reports an account (ADR-136 G14b).
 pub const INSTANCE_GROUNDING_TOOL: &str = "cortex.ground";
 
+/// The grounding tool whose payload is a profile (Cloudflare's MCP server):
+/// `{id, email?, name?}`, with no `login`.
+pub const PROFILE_GROUNDING_TOOL: &str = "whoami";
+
 /// The reach a grounding payload of the tool `tool` reports, the reader
 /// chosen by the tool, never by the server (AEGIS ADR-136 G14b):
-/// `cortex.ground`'s by [`reach_from_grounding`]; any other tool's by
+/// `cortex.ground`'s by [`reach_from_grounding`]; `whoami`'s by
+/// [`profile_reach_from_grounding`]; any other tool's by
 /// [`account_reach_from_grounding`].
 pub fn reach_from_tool(
     tool: &str,
     payload: &serde_json::Value,
     grounded_at: chrono::DateTime<Utc>,
 ) -> Result<BindingReach, ReachReading> {
-    if tool == INSTANCE_GROUNDING_TOOL {
-        reach_from_grounding(payload, grounded_at)
-    } else {
-        account_reach_from_grounding(payload, grounded_at)
+    match tool {
+        INSTANCE_GROUNDING_TOOL => reach_from_grounding(payload, grounded_at),
+        PROFILE_GROUNDING_TOOL => profile_reach_from_grounding(payload, grounded_at),
+        _ => account_reach_from_grounding(payload, grounded_at),
     }
+}
+
+/// The account reach a `whoami` profile reports: a user token's `email`,
+/// an account token's `name`, else the profile's `id` (`user:<id>` or
+/// `account:<id>`), as the account's `login`. A profile with no `id` that
+/// is a non-empty string reports none.
+pub fn profile_reach_from_grounding(
+    payload: &serde_json::Value,
+    grounded_at: chrono::DateTime<Utc>,
+) -> Result<BindingReach, ReachReading> {
+    let text = |key: &str| {
+        payload
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let id = text("id").ok_or(ReachReading::NoLogin)?;
+    let login = text("email").or_else(|| text("name")).unwrap_or(id);
+    account_reach_from_grounding(&serde_json::json!({ "login": login }), grounded_at)
 }
 
 /// The account reach a grounding payload reports (AEGIS ADR-136 G14b): its
@@ -4306,6 +4335,33 @@ impl CredentialManagementService for StandardCredentialManagementService {
             binding.metadata.label = address.clone();
             binding.metadata.external_account_id = Some(address);
             binding.metadata.oauth_scopes = Some(granted);
+        }
+
+        // AEGIS ADR-132 (7a) S2: a remote server's token is grounded before
+        // it is stored, as a stored or rotated token is. The binding records
+        // what it reaches and is labelled by the account; a grounding that
+        // gives no reach stores nothing and leaves the binding pending.
+        if self.has_grounding_tool(&binding.provider) {
+            let reach = match self
+                .ground_reach(
+                    ReachStage::Connect,
+                    &binding.tenant_id,
+                    &binding.owner_user_id,
+                    &binding.provider,
+                    &token_response.access_token,
+                )
+                .await
+            {
+                Ok(reach) => reach,
+                Err(e) => {
+                    self.repo.delete_oauth_state(state).await?;
+                    return Err(e);
+                }
+            };
+            if let Some(login) = reach.as_ref().and_then(|r| r.login.clone()) {
+                binding.metadata.label = login;
+            }
+            binding.metadata.reach = reach;
         }
 
         // Persist the tokens returned by the provider. Compute an absolute
