@@ -4387,6 +4387,45 @@ mod oauth_callback_answer_tests {
         assert_eq!(body["error"], "calendar_unreachable");
         assert_eq!(body["status"], serde_json::Value::Null);
     }
+
+    /// ADR-132 (7a) S2 at the callback: a remote server's token whose
+    /// grounding was refused, or reported no account, answers as the
+    /// credential routes answer it (422 `binding_reach_unknown` with the
+    /// sentence), and an unreachable gateway 502; never a 500.
+    #[tokio::test]
+    async fn a_refused_grounding_at_the_callback_answers_binding_reach_unknown() {
+        use aegis_orchestrator_core::application::credential_service::{ReachStage, ReachSubject};
+        let (status, body) = answered(CredentialError::ReachRefused {
+            stage: ReachStage::Store,
+            server: "cloudflare".to_string(),
+            code: "REMOTE_TOOL_ERROR".to_string(),
+            message: "This credential has no Cloudflare user or account ID.".to_string(),
+        })
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], "binding_reach_unknown");
+        assert_eq!(body["code"], "REMOTE_TOOL_ERROR");
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("This credential has no Cloudflare user or account ID."));
+        let (status, body) = answered(CredentialError::ReachNotReported {
+            stage: ReachStage::Store,
+            server: "cloudflare".to_string(),
+            missing: ReachSubject::Account,
+        })
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], "binding_reach_unknown");
+        let (status, body) = answered(CredentialError::ReachUnreachable {
+            stage: ReachStage::Store,
+            server: "cloudflare".to_string(),
+            code: "SERVICE_UNAVAILABLE".to_string(),
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"], "binding_reach_unknown");
+    }
 }
 
 #[cfg(test)]
