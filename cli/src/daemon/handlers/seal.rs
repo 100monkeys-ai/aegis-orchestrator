@@ -429,7 +429,7 @@ async fn authenticate_attest_request(
     {
         ConnectionAttest::NotAConnection => {}
         ConnectionAttest::Refused => return None,
-        ConnectionAttest::Caller(caller, credential) => return Some((caller, credential)),
+        ConnectionAttest::Caller(caller, credential) => return Some((*caller, credential)),
     }
     Some((
         AttestCaller {
@@ -450,8 +450,9 @@ pub(crate) enum ConnectionAttest {
     /// was issued, or no store to resolve it in.
     Refused,
     /// A connection's token: the session acts in the connection's
-    /// workspace, as an API key's does, with its profile.
-    Caller(AttestCaller, AttestingCredential),
+    /// workspace, as an API key's does, with its profile. Boxed: the
+    /// caller is far larger than the other variants.
+    Caller(Box<AttestCaller>, AttestingCredential),
 }
 
 /// Resolve a validated JWT's connection, as `/v1/mcp-connections/resolve`
@@ -481,11 +482,11 @@ pub(crate) async fn connection_attest(
                 tracing::warn!(error = %e, "a connection's last use could not be noted");
             }
             ConnectionAttest::Caller(
-                AttestCaller {
+                Box::new(AttestCaller {
                     identity: identity.clone(),
                     escalation: None,
                     key_workspace: Some(row.workspace_tenant_id),
-                },
+                }),
                 AttestingCredential::ApiKey {
                     profile: row.profile_id,
                 },
