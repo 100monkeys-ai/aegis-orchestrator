@@ -89,18 +89,10 @@ impl TokenClaims {
         self.0.get(name).and_then(|v| v.as_str())
     }
 }
-
-/// The client scope every MCP client connected by OAuth holds (Zaru
-/// ADR-0088 O4): a token whose `scope` names it is a connection's.
-pub const CONNECTION_SCOPE: &str = "zaru-mcp";
+pub use crate::domain::iam::{is_connection_scope, CONNECTION_SCOPE};
 
 /// The one route besides the SEAL routes a connection's token reaches.
 pub const CONNECTION_RESOLVE_PATH: &str = "/v1/mcp-connections/resolve";
-
-/// Whether a token's `scope` claim makes it a connection's.
-pub fn is_connection_scope(scope: &str) -> bool {
-    scope.split_whitespace().any(|s| s == CONNECTION_SCOPE)
-}
 
 /// Whether this middleware refuses a valid token with `scope` on `path`: a
 /// connection's token reaches its resolve route only (the SEAL routes are

@@ -199,6 +199,9 @@ pub(crate) trait ConnectionKeycloak: Send + Sync {
     async fn clients(&self, realm: &str) -> Result<Vec<(String, String, Option<String>)>, String>;
     async fn has_sessions(&self, realm: &str, internal_id: &str) -> Result<bool, String>;
     async fn delete_client(&self, realm: &str, internal_id: &str) -> Result<(), String>;
+    /// Whether the realm holds the user and lets them sign in: a tenant's
+    /// or team's realm user is a member while the realm holds them.
+    async fn user_active(&self, realm: &str, user_id: &str) -> Result<bool, String>;
 }
 
 #[async_trait::async_trait]
@@ -233,6 +236,13 @@ impl ConnectionKeycloak for KeycloakAdminClient {
             .await
             .map_err(|e| e.to_string())
     }
+    async fn user_active(&self, realm: &str, user_id: &str) -> Result<bool, String> {
+        Ok(self
+            .get_user(realm, user_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some_and(|user| user.enabled != Some(false)))
+    }
 }
 
 // ── The answers ──────────────────────────────────────────────────────────────
@@ -243,6 +253,9 @@ pub(crate) enum ConnectionLookup {
     Active(McpConnectionRow),
     /// Revoked in Zaru after its token was issued.
     Revoked,
+    /// A tenant's or team's realm user the realm no longer holds, or holds
+    /// disabled.
+    NotAMember,
 }
 
 /// The connection `caller` is on: the active one, or a new one recorded in
@@ -253,6 +266,15 @@ pub(crate) async fn connection_for_call(
     keycloak: Option<&dyn ConnectionKeycloak>,
     caller: &ConnectionCaller,
 ) -> Result<ConnectionLookup, String> {
+    // A tenant's or team's realm user is a member of its workspace while
+    // the realm holds them, enabled: asked of Keycloak on every call.
+    if caller.realm.starts_with("tenant-") || caller.realm.starts_with("team-") {
+        let keycloak =
+            keycloak.ok_or("a realm user's membership cannot be confirmed: no Keycloak admin")?;
+        if !keycloak.user_active(&caller.realm, &caller.sub).await? {
+            return Ok(ConnectionLookup::NotAMember);
+        }
+    }
     match store.latest(&caller.sub, &caller.client_id).await? {
         Some(row) if row.revoked_at.is_none() => return Ok(ConnectionLookup::Active(row)),
         Some(row) if row.revoked_at.is_some_and(|at| caller.issued_at <= at) => {
@@ -311,6 +333,15 @@ pub(crate) async fn resolve_answer(
             return (
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({"error": "connection_revoked"}),
+            )
+        }
+        Ok(ConnectionLookup::NotAMember) => {
+            return (
+                StatusCode::FORBIDDEN,
+                serde_json::json!({
+                    "error": "connection_workspace_not_member",
+                    "message": not_member_sentence(caller.personal.as_str()),
+                }),
             )
         }
         Err(e) => return internal(e),
