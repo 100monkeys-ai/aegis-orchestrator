@@ -8,8 +8,11 @@
 # commit's run has deployed. That run is skipped with a notice; the newer
 # commit's run deploys (or has deployed) the head.
 #
-# In:  SOURCE_SHA (this run's commit), HEAD_SHA (main's head, read when the
-#      job starts, inside the concurrency group).
+# In:  SOURCE_SHA (this run's commit), HEAD_SHA (main's head as this
+#      workflow knows it: the commit of its newest push run on main, read
+#      inside the concurrency group; that run deploys it in turn, so a
+#      commit the workflow never runs for, such as one its path filters
+#      skip, is never waited on).
 # Out: deploy=true|false in $GITHUB_OUTPUT. An unknown or malformed sha is
 #      an error, never a deploy.
 set -euo pipefail
