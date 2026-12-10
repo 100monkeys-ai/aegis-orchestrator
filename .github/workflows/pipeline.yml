@@ -295,6 +295,11 @@ jobs:
 
       - name: Build release binary
         working-directory: aegis-orchestrator
+        env:
+          # The commit this executable is built from, which the orchestrator
+          # reports when it serves itself as an edge daemon release
+          # (GET /v1/edge/daemon-releases/self; ADR-157 D10).
+          AEGIS_BUILD_COMMIT: ${{ github.sha }}
         run: cargo build --release --bin aegis --locked
 
       - name: Upload release binary

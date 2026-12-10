@@ -60,6 +60,7 @@ use crate::daemon::handlers::credentials::{
     CredentialsCalendarsState, CredentialsMailboxesState, CredentialsOAuthProvidersState,
     SecretsByPathState, SecretsListState,
 };
+use crate::daemon::handlers::daemon_release::daemon_release_router;
 use crate::daemon::handlers::dispatch::{dispatch_gateway_handler, temporal_events_handler};
 use crate::daemon::handlers::executions::{
     cancel_execution_handler, delete_execution_handler, get_execution_file_handler,
@@ -563,6 +564,11 @@ pub(crate) fn create_router(
             app_state.operator_escalations.as_ref(),
         ),
     }));
+
+    // ADR-157 D10 (Update of 2026-12-10): this node's own executable, served
+    // as an edge daemon release. Unauthenticated (exempt in both layers
+    // below): a hub fetches it with a plain GET and checks its SHA-256.
+    let router = router.merge(daemon_release_router(app_state.daemon_release.clone()));
 
     // ADR-117 §F: mount `/v1/edge/*` whenever the edge bundle was constructed
     // (i.e. a Postgres pool is available). Pure-worker deployments without a

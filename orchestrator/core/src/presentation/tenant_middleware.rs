@@ -91,6 +91,7 @@ fn is_tenant_exempt(path: &str) -> bool {
         || path.starts_with("/v1/seal/")
         || path.starts_with("/v1/webhooks/")
         || path == "/v1/temporal-events"
+        || path.starts_with("/v1/edge/daemon-releases/self")
 }
 
 /// JSON error body used for consumer-team-switch failures.
@@ -764,6 +765,9 @@ pub(crate) mod tests {
         assert!(is_tenant_exempt("/v1/temporal-events"));
         assert!(!is_tenant_exempt("/v1/executions"));
         assert!(!is_tenant_exempt("/v1/agents"));
+        assert!(is_tenant_exempt("/v1/edge/daemon-releases/self"));
+        assert!(is_tenant_exempt("/v1/edge/daemon-releases/self/abc"));
+        assert!(!is_tenant_exempt("/v1/edge/daemon-releases"));
     }
 
     // ----- In-memory repositories (ADR-111 Phase 1.5 test doubles) -----
