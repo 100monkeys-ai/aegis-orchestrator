@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AegisProfile {
     pub name: String,
-    /// Environment hostname, e.g. "dev.100monkeys.ai"
+    /// Environment hostname, e.g. "myzaru.com"
     pub env: String,
     /// The Keycloak realm the session was signed in on: `zaru-consumer` for
     /// a person (the default), `aegis-system` for an operator
