@@ -21,9 +21,9 @@ pub enum AuthCommand {
     /// person (your own and your teams' workspaces), or with `--operator`
     /// as a platform operator.
     Login {
-        /// Environment hostname (e.g. dev.100monkeys.ai).
+        /// Environment hostname (e.g. myzaru.com).
         /// Auth endpoint is derived as `https://auth.<hostname>`, API as `https://api.<hostname>`.
-        /// Precedence: --env flag > AEGIS_ENV env var > "dev.100monkeys.ai" default.
+        /// Precedence: --env flag > AEGIS_ENV env var > "myzaru.com" default.
         #[arg(long)]
         env: Option<String>,
         /// Exit non-zero if not already authenticated (for CI/CD pipelines).
@@ -54,9 +54,7 @@ pub async fn handle_command(command: AuthCommand, output_format: OutputFormat) -
             non_interactive,
             operator,
         } => {
-            let env = env
-                .or_else(crate::auth::env::aegis_env)
-                .unwrap_or_else(|| "dev.100monkeys.ai".to_string());
+            let env = login_env(env, crate::auth::env::aegis_env());
             login(&env, non_interactive, auth::Realm::for_login(operator)).await
         }
         AuthCommand::Logout => logout().await,
@@ -64,6 +62,16 @@ pub async fn handle_command(command: AuthCommand, output_format: OutputFormat) -
         AuthCommand::Switch { profile } => switch_profile(&profile),
         AuthCommand::Token => print_token().await,
     }
+}
+
+/// The environment a login signs in to when none is named: production.
+pub(crate) const DEFAULT_ENV: &str = "myzaru.com";
+
+/// The environment a login targets: `--env`, else `AEGIS_ENV`, else
+/// [`DEFAULT_ENV`].
+pub(crate) fn login_env(flag: Option<String>, aegis_env: Option<String>) -> String {
+    flag.or(aegis_env)
+        .unwrap_or_else(|| DEFAULT_ENV.to_string())
 }
 
 async fn login(env: &str, non_interactive: bool, realm: auth::Realm) -> Result<()> {
@@ -296,6 +304,31 @@ mod logout_tests {
             form.get("refresh_token").map(String::as_str),
             Some("Mk7-logout-refresh-marker"),
             "logout carried a different refresh token than the one held"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With no `--env` and no `AEGIS_ENV`, a login signs in to production,
+    /// `myzaru.com` (`https://auth.myzaru.com`, `https://api.myzaru.com`);
+    /// the former default, `dev.100monkeys.ai`, no longer resolves.
+    #[test]
+    fn with_no_env_named_a_login_targets_production() {
+        assert_eq!(login_env(None, None), "myzaru.com");
+    }
+
+    #[test]
+    fn the_flag_wins_over_aegis_env_which_wins_over_the_default() {
+        assert_eq!(
+            login_env(Some("staging.example".into()), Some("other.example".into())),
+            "staging.example"
+        );
+        assert_eq!(
+            login_env(None, Some("other.example".into())),
+            "other.example"
         );
     }
 }
