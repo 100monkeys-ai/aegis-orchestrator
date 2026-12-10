@@ -178,7 +178,7 @@ async fn download(
             Ok(0) => None,
             Ok(n) => {
                 buf.truncate(n);
-                Some((Ok::<_, std::io::Error>(bytes::Bytes::from(buf)), file))
+                Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), file))
             }
             Err(e) => Some((Err(e), file)),
         }
@@ -195,8 +195,7 @@ async fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::Request;
-    use tower::ServiceExt;
+    use crate::daemon::handlers::test_support::{identity_provider, serve};
 
     const BYTES: &[u8] = b"\x7fELF not really an executable";
 
@@ -205,35 +204,33 @@ mod tests {
         hex::encode(Sha256::digest(bytes))
     }
 
-    fn router_for(bytes: &[u8]) -> (Router, tempfile::NamedTempFile) {
+    /// The release routes over `bytes`, beneath the daemon's whole
+    /// authentication stack with IAM on and no token known: what a hub's
+    /// plain GET meets in production.
+    async fn serve_release(bytes: &[u8]) -> (String, tempfile::NamedTempFile) {
         use std::io::Write;
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(bytes).unwrap();
         let release = SelfRelease::new(file.path().to_path_buf(), Some("abc1234".into()));
-        (daemon_release_router(Arc::new(release)), file)
+        let app = daemon_release_router(Arc::new(release));
+        let base = serve(app, Some(identity_provider(&[])), None).await;
+        (base, file)
     }
 
-    async fn body(resp: Response) -> Vec<u8> {
-        axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec()
+    async fn get(url: String, headers: &[(&str, &str)]) -> reqwest::Response {
+        let mut req = reqwest::Client::new().get(url);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        req.send().await.unwrap()
     }
 
     #[tokio::test]
     async fn describes_the_executable_as_a_release_with_its_sha256_and_commit() {
-        let (app, _file) = router_for(BYTES);
-        let resp = app
-            .oneshot(
-                Request::get(SELF_PATH)
-                    .header("host", "api.example.com")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let v: serde_json::Value = serde_json::from_slice(&body(resp).await).unwrap();
+        let (base, _file) = serve_release(BYTES).await;
+        let resp = get(format!("{base}{SELF_PATH}"), &[("host", "api.example.com")]).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let v: serde_json::Value = resp.json().await.unwrap();
         let digest = sha(BYTES);
         assert_eq!(v["sha256"], digest);
         assert_eq!(v["size"], BYTES.len());
@@ -247,19 +244,16 @@ mod tests {
 
     #[tokio::test]
     async fn the_url_names_the_forwarded_host_and_is_always_https() {
-        let (app, _file) = router_for(BYTES);
-        let resp = app
-            .oneshot(
-                Request::get(SELF_PATH)
-                    .header("host", "10.0.0.5:8088")
-                    .header("x-forwarded-host", "api.myzaru.com")
-                    .header("x-forwarded-proto", "http")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&body(resp).await).unwrap();
+        let (base, _file) = serve_release(BYTES).await;
+        let resp = get(
+            format!("{base}{SELF_PATH}"),
+            &[
+                ("x-forwarded-host", "api.myzaru.com"),
+                ("x-forwarded-proto", "http"),
+            ],
+        )
+        .await;
+        let v: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(
             v["url"],
             format!("https://api.myzaru.com{SELF_PATH}/{}", sha(BYTES))
@@ -268,76 +262,54 @@ mod tests {
 
     #[tokio::test]
     async fn a_malformed_host_gives_no_url() {
-        let (app, _file) = router_for(BYTES);
-        let resp = app
-            .oneshot(
-                Request::get(SELF_PATH)
-                    .header("host", "evil.com/x?y")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&body(resp).await).unwrap();
+        let (base, _file) = serve_release(BYTES).await;
+        let resp = get(
+            format!("{base}{SELF_PATH}"),
+            &[("x-forwarded-host", "evil.com/x?y")],
+        )
+        .await;
+        let v: serde_json::Value = resp.json().await.unwrap();
         assert!(v["url"].is_null());
         assert_eq!(v["sha256"], sha(BYTES));
     }
 
     #[tokio::test]
-    async fn serves_the_exact_bytes_at_its_own_sha256() {
-        let (app, _file) = router_for(BYTES);
-        let resp = app
-            .oneshot(
-                Request::get(format!("{SELF_PATH}/{}", sha(BYTES).to_uppercase()))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+    async fn an_unauthenticated_get_is_served_the_exact_bytes_at_its_own_sha256() {
+        let (base, _file) = serve_release(BYTES).await;
+        let resp = get(
+            format!("{base}{SELF_PATH}/{}", sha(BYTES).to_uppercase()),
+            &[],
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.headers()["content-type"], "application/octet-stream");
         assert_eq!(
-            resp.headers()[header::CONTENT_TYPE],
-            "application/octet-stream"
-        );
-        assert_eq!(
-            resp.headers()[header::CONTENT_LENGTH],
+            resp.headers()["content-length"],
             BYTES.len().to_string().as_str()
         );
-        assert_eq!(body(resp).await, BYTES);
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), BYTES);
     }
 
     #[tokio::test]
     async fn any_other_sha256_is_not_served() {
-        let (app, _file) = router_for(BYTES);
+        let (base, _file) = serve_release(BYTES).await;
         let other = sha(b"an older release");
-        let resp = app
-            .oneshot(
-                Request::get(format!("{SELF_PATH}/{other}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let v: serde_json::Value = serde_json::from_slice(&body(resp).await).unwrap();
+        let resp = get(format!("{base}{SELF_PATH}/{other}"), &[]).await;
+        assert_eq!(resp.status().as_u16(), 404);
+        let v: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(v["error"], "release_not_served");
         assert_eq!(v["sha256"], sha(BYTES));
     }
 
     #[tokio::test]
     async fn a_large_executable_is_served_whole() {
-        let big: Vec<u8> = (0..(3 * 1024 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
-        let (app, _file) = router_for(&big);
-        let resp = app
-            .oneshot(
-                Request::get(format!("{SELF_PATH}/{}", sha(&big)))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(body(resp).await, big);
+        let big: Vec<u8> = (0..(3 * 1024 * 1024 + 17))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let (base, _file) = serve_release(&big).await;
+        let resp = get(format!("{base}{SELF_PATH}/{}", sha(&big)), &[]).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), big.as_slice());
     }
 
     #[tokio::test]
@@ -349,21 +321,21 @@ mod tests {
         assert!(*size > 0);
     }
 
+    /// What a hub does with the release: its own fetch, SHA-256 check
+    /// included, accepts the bytes served.
     #[tokio::test]
-    async fn the_served_bytes_pass_the_hubs_own_check() {
-        // The hub refuses a release whose SHA-256 differs (fetch_release);
-        // what this route serves must pass that same check.
-        let (app, _file) = router_for(BYTES);
+    async fn the_hubs_own_fetch_accepts_the_served_release() {
+        let (base, _file) = serve_release(BYTES).await;
         let digest = sha(BYTES);
-        let resp = app
-            .oneshot(
-                Request::get(format!("{SELF_PATH}/{digest}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+        let served = get(format!("{base}{SELF_PATH}/{digest}"), &[])
             .await
-            .unwrap();
-        let bytes = body(resp).await;
-        assert!(crate::daemon::edge_hub::verify_release(bytes, &digest).is_ok());
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            crate::daemon::edge_hub::verify_release(served, &digest).unwrap(),
+            BYTES
+        );
     }
 }
