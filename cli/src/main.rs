@@ -88,6 +88,12 @@ struct Cli {
     #[arg(long, global = true, env = "AEGIS_HOST")]
     host: Option<String>,
 
+    /// The workspace to act in for this command: `personal`, or a team's
+    /// tenant id as `aegis workspace list` shows it. Overrides the choice
+    /// made with `aegis workspace use`.
+    #[arg(long, global = true, env = "AEGIS_WORKSPACE", value_name = "WORKSPACE")]
+    workspace: Option<String>,
+
     /// Log level (trace, debug, info, warn, error)
     #[arg(long, global = true, env = "AEGIS_LOG_LEVEL", default_value = "info")]
     log_level: String,
@@ -236,6 +242,9 @@ enum Commands {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(workspace) = cli.workspace.clone() {
+        auth::set_workspace_flag(workspace);
+    }
 
     // Load config first to initialize logging properly
     let config =
@@ -497,4 +506,28 @@ fn init_logging(level: &str, config: Option<&LoggingConfig>) -> Result<Option<Sd
 
     subscriber.init();
     Ok(None)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    /// `--workspace` is global: it is accepted after any subcommand.
+    #[test]
+    fn workspace_is_a_global_flag() {
+        let cli = Cli::try_parse_from([
+            "aegis",
+            "secret",
+            "list",
+            "--store",
+            "host-state",
+            "--workspace",
+            "t-465fa94f-36a6-464b-b82d-88f2bc07b03e",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.workspace.as_deref(),
+            Some("t-465fa94f-36a6-464b-b82d-88f2bc07b03e")
+        );
+    }
 }
