@@ -352,6 +352,32 @@ async fn harness_gating(
     contract: ApprovalContract,
     gated_tool: &str,
 ) -> Harness {
+    harness_on_vault(
+        tool_pattern,
+        repo,
+        contract,
+        gated_tool,
+        Arc::new(crate::infrastructure::secrets_manager::TestSecretStore::new()),
+    )
+    .await
+}
+
+/// One node of a cluster: its own services over the cluster's shared
+/// approval store and vault.
+async fn node_of(
+    repo: Arc<InMemoryToolApprovalRepository>,
+    vault: Arc<crate::infrastructure::secrets_manager::TestSecretStore>,
+) -> Harness {
+    harness_on_vault("aegis.*", repo, declared_contract(), GATED_TOOL, vault).await
+}
+
+async fn harness_on_vault(
+    tool_pattern: &str,
+    repo: Arc<InMemoryToolApprovalRepository>,
+    contract: ApprovalContract,
+    gated_tool: &str,
+    secret_store: Arc<crate::infrastructure::secrets_manager::TestSecretStore>,
+) -> Harness {
     let tenant = TenantId::for_consumer_user(USER).unwrap();
     let agent = agent();
     let agent_id = agent.id;
@@ -410,7 +436,6 @@ async fn harness_gating(
         Arc::new(NoOpPublisher),
     ));
     let event_bus = Arc::new(EventBus::new(1024));
-    let secret_store = Arc::new(crate::infrastructure::secrets_manager::TestSecretStore::new());
     let secret_writes = Arc::new(
         crate::application::secret_write_service::SecretWriteService::new(Arc::new(
             crate::infrastructure::secrets_manager::SecretsManager::from_store(
@@ -1934,7 +1959,7 @@ async fn a_secret_write_waits_for_its_person_and_its_value_is_in_no_answer_reque
         );
     }
     assert_eq!(
-        h.secret_writes.held_count(),
+        h.secret_writes.held_count(&h.tenant).await,
         1,
         "the value is held for the answer"
     );
@@ -1989,7 +2014,7 @@ async fn a_once_approved_write_stores_the_held_value_beside_the_secrets_other_fi
     );
     assert_eq!(stored.get("known_hosts").map(String::as_str), Some("kept"));
     assert_eq!(
-        h.secret_writes.held_count(),
+        h.secret_writes.held_count(&h.tenant).await,
         0,
         "the value is held after its write"
     );
@@ -2027,7 +2052,7 @@ async fn a_denied_write_drops_its_value_and_writes_nothing() {
         .expect("denied");
 
     assert_eq!(
-        h.secret_writes.held_count(),
+        h.secret_writes.held_count(&h.tenant).await,
         0,
         "the denied value is still held"
     );
@@ -2047,7 +2072,7 @@ async fn an_expired_write_drops_its_value_and_writes_nothing() {
 
     assert_eq!(expired, 1);
     assert_eq!(
-        h.secret_writes.held_count(),
+        h.secret_writes.held_count(&h.tenant).await,
         0,
         "the expired value is still held"
     );
@@ -2109,7 +2134,7 @@ async fn a_write_without_its_persons_answer_changes_nothing() {
     assert!(refused.is_err(), "a named hold was taken: {refused:?}");
 
     assert_eq!(
-        h.secret_writes.held_count(),
+        h.secret_writes.held_count(&h.tenant).await,
         0,
         "a refused write's value is held"
     );
@@ -2118,4 +2143,165 @@ async fn a_write_without_its_persons_answer_changes_nothing() {
         h.rows().await.is_empty(),
         "a refused write asked its person"
     );
+}
+
+// ---------------------------------------------------------------------------
+// aegis.secret.write in a cluster: the value waits in the tenant's vault at a
+// staging path keyed by its hold, so whichever node takes the answer or the
+// expiry completes it, and the staged value is gone on every terminal
+// outcome (ADR-164, Update of 2026-12-10)
+// ---------------------------------------------------------------------------
+
+impl Harness {
+    /// The hold ids staged in the harness's tenant's vault now.
+    async fn staged(&self) -> Vec<String> {
+        use crate::domain::secrets::SecretStore;
+        let root = crate::application::secret_write_service::staging_root(&self.tenant);
+        self.secret_store
+            .list(&root.effective_mount(), &root.path)
+            .await
+            .unwrap_or_default()
+    }
+}
+
+#[tokio::test]
+async fn a_write_held_on_one_node_is_written_when_another_node_takes_the_answer() {
+    let repo = Arc::new(InMemoryToolApprovalRepository::new());
+    let vault = Arc::new(crate::infrastructure::secrets_manager::TestSecretStore::new());
+    let a = node_of(repo.clone(), vault.clone()).await;
+    let b = node_of(repo, vault).await;
+    let (_, id) = a.write_secret().await;
+    assert_eq!(a.staged().await.len(), 1, "the value is not staged in the vault");
+
+    let decided = b
+        .decide(id, ToolApprovalDecision::Once)
+        .await
+        .expect("approved on the other node");
+
+    assert_eq!(decided.status, ToolApprovalStatus::ApprovedOnce);
+    let result = decided.result.clone().unwrap_or_default();
+    assert_eq!(result["written"], json!(true), "{decided:?}");
+    assert_eq!(
+        b.stored_secret("edge-hub")
+            .await
+            .and_then(|f| f.get("ssh_private_key").cloned())
+            .as_deref(),
+        Some(SECRET_VALUE)
+    );
+    assert!(a.staged().await.is_empty(), "the staged value outlived its write");
+}
+
+#[tokio::test]
+async fn a_write_held_on_one_node_is_dropped_when_another_node_denies_it() {
+    let repo = Arc::new(InMemoryToolApprovalRepository::new());
+    let vault = Arc::new(crate::infrastructure::secrets_manager::TestSecretStore::new());
+    let a = node_of(repo.clone(), vault.clone()).await;
+    let b = node_of(repo, vault).await;
+    let (_, id) = a.write_secret().await;
+
+    b.decide(id, ToolApprovalDecision::Deny)
+        .await
+        .expect("denied on the other node");
+
+    assert!(a.staged().await.is_empty(), "the denied value is still staged");
+    assert_eq!(a.stored_secret("edge-hub").await, None);
+}
+
+#[tokio::test]
+async fn a_write_held_on_one_node_is_dropped_when_another_node_expires_it() {
+    let repo = Arc::new(InMemoryToolApprovalRepository::new());
+    let vault = Arc::new(crate::infrastructure::secrets_manager::TestSecretStore::new());
+    let a = node_of(repo.clone(), vault.clone()).await;
+    let b = node_of(repo, vault).await;
+    let (_, id) = a.write_secret().await;
+
+    b.approvals
+        .sweep_at(chrono::Utc::now() + chrono::Duration::hours(73))
+        .await;
+
+    assert!(a.staged().await.is_empty(), "the expired value is still staged");
+    assert!(b.decide(id, ToolApprovalDecision::Once).await.is_err());
+    assert_eq!(a.stored_secret("edge-hub").await, None);
+}
+
+#[tokio::test]
+async fn a_staged_value_orphaned_past_expiry_is_swept() {
+    let h = harness().await;
+    // A request in the tenant, so the sweep visits it, and a value staged
+    // with no request at all: its node stopped before the request was stored.
+    let (_, _) = h.write_secret().await;
+    h.secret_writes
+        .hold(&h.tenant, USER, SECRET_VALUE.to_string().into())
+        .await
+        .expect("staged");
+    assert_eq!(h.staged().await.len(), 2);
+
+    h.approvals.sweep_at(chrono::Utc::now()).await;
+    assert_eq!(h.staged().await.len(), 2, "a value inside its time was swept");
+
+    h.approvals
+        .sweep_at(chrono::Utc::now() + chrono::Duration::hours(73))
+        .await;
+    assert!(h.staged().await.is_empty(), "an orphan past expiry is still staged");
+}
+
+#[tokio::test]
+async fn a_staged_value_is_held_for_its_person_only() {
+    let h = harness().await;
+    let id = h
+        .secret_writes
+        .hold(&h.tenant, USER, SECRET_VALUE.to_string().into())
+        .await
+        .expect("staged");
+
+    assert!(
+        h.secret_writes.take(id, &h.tenant, "user-2").await.is_none(),
+        "another person took the value"
+    );
+    assert!(h.staged().await.is_empty(), "a refused take left the value staged");
+}
+
+#[tokio::test]
+async fn a_staged_value_is_outside_every_store_a_tenant_lists_or_reads() {
+    let h = harness().await;
+    let (_, _) = h.write_secret().await;
+    let staged = h.staged().await;
+    assert_eq!(staged.len(), 1);
+    let hold = staged[0].trim_end_matches('/').to_string();
+
+    let token = h.session_for(ExecutionId::new()).await;
+    for store in ["host_state", "workspace"] {
+        let listed = h
+            .route_tool(
+                &token,
+                "aegis.secret.list",
+                json!({ "store": store, "path": "" }),
+                None,
+            )
+            .await
+            .expect("the list answers");
+        assert!(
+            !listed.to_string().contains(&hold),
+            "the {store} store lists the staged value: {listed}"
+        );
+        for path in [
+            format!("../pending-secret-writes/{hold}"),
+            format!("pending-secret-writes/{hold}"),
+        ] {
+            let read = h
+                .route_tool(
+                    &token,
+                    "aegis.secret.list",
+                    json!({ "store": store, "path": path }),
+                    None,
+                )
+                .await
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            assert!(
+                !read.contains("\"value\"") && !read.contains("person"),
+                "the {store} store reads the staged value's fields at {path}: {read}"
+            );
+        }
+    }
 }
