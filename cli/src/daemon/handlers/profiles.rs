@@ -140,6 +140,7 @@ fn tool_view(tool: &AvailableTool) -> Value {
         "description": tool.description,
         "family": tool.family,
         "gated": tool.gated,
+        "unlisted": tool.unlisted,
     })
 }
 

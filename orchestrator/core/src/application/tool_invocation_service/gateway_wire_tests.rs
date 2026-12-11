@@ -6359,3 +6359,160 @@ async fn a_chosen_registered_server_the_gateway_cannot_list_is_answered_unlisted
         "the chosen server's failed listing was not answered with its reason"
     );
 }
+
+/// A profile naming `acme` whose allow-list is `tools`.
+struct AcmeProfile {
+    id: uuid::Uuid,
+    binding: CredentialBindingId,
+    tools: Vec<&'static str>,
+}
+
+#[async_trait::async_trait]
+impl crate::application::profile_service::RunProfiles for AcmeProfile {
+    async fn contexts_of(
+        &self,
+        _: &TenantId,
+        _: Option<&str>,
+        _: uuid::Uuid,
+    ) -> Result<serde_json::Map<String, Value>, crate::application::profile_service::ProfileError>
+    {
+        Ok(json!({ "acme": [self.binding.0.to_string()] })
+            .as_object()
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn admission_of(
+        &self,
+        _: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<
+        crate::application::profile_service::ProfileAdmission,
+        crate::application::profile_service::ProfileError,
+    > {
+        if id != self.id || person != Some(USER) {
+            return Err(crate::application::profile_service::ProfileError::NotFound);
+        }
+        Ok(crate::application::profile_service::ProfileAdmission {
+            tools: crate::domain::profile::ToolAllowList(
+                self.tools
+                    .iter()
+                    .map(|t| crate::domain::profile::ToolPattern::parse(t).unwrap())
+                    .collect(),
+            ),
+            families: vec!["acme".to_string()],
+        })
+    }
+}
+
+/// AEGIS ADR-158 Update (profile-own-server-tools): a profile narrows an
+/// own server's tools one by one, as it narrows every other family. A
+/// profile naming the server lists, and admits a call of, only the tools
+/// its allow-list admits: an exact name, the server's `<family>.*`, or,
+/// with the empty list, every tool. Before, an own server's tools passed
+/// on the family alone and the allow-list was never read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profile_narrows_an_own_servers_tools_one_by_one() {
+    use crate::application::credential_service::{CredentialManagementService, StoreOwnMcpServer};
+    use crate::domain::credential::CredentialScope;
+    use crate::domain::own_mcp::{OwnMcpListFailure, OwnMcpListRequest, OwnMcpListing, OwnMcpTool};
+
+    struct FixedList;
+    #[async_trait::async_trait]
+    impl OwnMcpListing for FixedList {
+        async fn list_own_server(
+            &self,
+            _: &OwnMcpListRequest,
+        ) -> Result<Vec<OwnMcpTool>, OwnMcpListFailure> {
+            Ok(vec![OwnMcpTool {
+                name: "acme.read".to_string(),
+                description: String::new(),
+            }])
+        }
+    }
+
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let listing: Arc<dyn OwnMcpListing> = Arc::new(FixedList);
+    assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let mut h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        agent_contexts: vec![("acme", false)],
+        ..Setup::gateway(&url)
+    })
+    .await;
+    let template: crate::domain::own_mcp::CredentialTemplate = serde_json::from_value(json!({
+        "apply": [{"header": "X-Own", "value": "{{token}}"}]
+    }))
+    .unwrap();
+    let mut secret = serde_json::Map::new();
+    secret.insert("token".to_string(), json!("owner-secret"));
+    let owner = vault
+        .service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            owner_user_id: USER.to_string(),
+            tenant_id: h.tenant.clone(),
+            name: "acme".to_string(),
+            label: "Acme".to_string(),
+            url: "https://mcp.example.com/mcp".to_string(),
+            scope: CredentialScope::Personal,
+            token: None,
+            template: Some(template),
+            secret: Some(secret),
+        })
+        .await
+        .expect("the owner's server is stored");
+    let owner = kept_at_acme(&vault, owner, USER).await;
+    h.service.admit_own_servers(CONTEXT);
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), &["*"])
+        .await;
+    let listed = "acme.owner-secret";
+
+    for (tools, admitted) in [
+        (vec!["acme.other-tool"], false),
+        (vec![listed], true),
+        (vec!["acme.*"], true),
+        (vec![], true),
+    ] {
+        let profile = uuid::Uuid::new_v4();
+        h.service = h.service.with_profiles(Arc::new(AcmeProfile {
+            id: profile,
+            binding: owner.id,
+            tools: tools.clone(),
+        }));
+        let names: Vec<String> = h
+            .list_with_meta(
+                &token,
+                Some(json!({ "profile": profile.to_string() })),
+                &format!("own-narrowed-{}", tools.join(",")),
+            )
+            .await
+            .expect("the profile lists")
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(
+            names.iter().any(|name| name == listed),
+            admitted,
+            "allow-list {tools:?} listed {names:?}"
+        );
+        let admission = crate::application::profile_service::ProfileAdmission {
+            tools: crate::domain::profile::ToolAllowList(
+                tools
+                    .iter()
+                    .map(|t| crate::domain::profile::ToolPattern::parse(t).unwrap())
+                    .collect(),
+            ),
+            families: vec!["acme".to_string()],
+        };
+        assert_eq!(
+            h.service.profile_admits(&admission, listed),
+            admitted,
+            "a call under allow-list {tools:?}"
+        );
+    }
+}

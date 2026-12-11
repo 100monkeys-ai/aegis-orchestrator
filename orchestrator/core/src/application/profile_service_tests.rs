@@ -861,3 +861,145 @@ async fn a_team_profile_names_and_runs_the_persons_own_personal_binding() {
         "another person's personal binding was named"
     );
 }
+
+/// The owner's own servers as the tool invocation service reads them: a
+/// secret with an address is an own server, admitted in `zaru-free`;
+/// `acme-a1` lists two tools, `down-a1` cannot be listed.
+struct OwnServers;
+
+#[async_trait]
+impl super::ProfileOwnServers for OwnServers {
+    fn admitted_own_family(
+        &self,
+        context: &str,
+        binding: &UserCredentialBinding,
+    ) -> Option<String> {
+        (context == "zaru-free"
+            && binding.credential_type == CredentialType::Secret
+            && binding.metadata.service_url.is_some())
+        .then(|| binding.provider.as_str().to_string())
+    }
+
+    async fn own_server_tools(
+        &self,
+        _: &TenantId,
+        user_sub: &str,
+        _: &SecurityContext,
+        binding: &UserCredentialBinding,
+    ) -> Result<Vec<(String, String)>, String> {
+        assert_eq!(user_sub, OWNER, "only the owner's servers are listed");
+        match binding.provider.as_str() {
+            "acme-a1" => Ok(vec![
+                ("acme-a1.read".into(), "Reads.".into()),
+                ("acme-a1.write".into(), "Writes.".into()),
+            ]),
+            _ => Err("The server did not answer.".into()),
+        }
+    }
+}
+
+fn own_server(provider: &str, label: &str) -> UserCredentialBinding {
+    let mut b = binding(OWNER, label, CredentialType::Secret, provider);
+    b.metadata.service_url = Some("https://mcp.example.com/mcp".into());
+    b
+}
+
+async fn own_harness() -> (Harness, UserCredentialBinding, UserCredentialBinding) {
+    let h = harness().await;
+    let acme = own_server("acme-a1", "Acme");
+    let down = own_server("down-a1", "Down");
+    h.held
+        .0
+        .lock()
+        .unwrap()
+        .extend([acme.clone(), down.clone()]);
+    h.service.set_own_servers(Arc::new(OwnServers));
+    (h, acme, down)
+}
+
+/// ADR-158 Update of 2026-12-11: an own server the owner's context admits
+/// offers each tool it lists, then `<family>.*` (which admits the tools it
+/// lists later); one that cannot be listed offers only `<family>.*`, with
+/// the reason.
+#[tokio::test]
+async fn available_tools_offers_an_own_servers_tools_one_by_one() {
+    let (h, acme, down) = own_harness().await;
+    let tools = h
+        .service
+        .available_tools(
+            &person(OWNER),
+            &tenant_of(OWNER),
+            &json!([id_of(&acme), id_of(&down)]),
+        )
+        .await
+        .expect("answered");
+    let answered: Vec<(String, String, Option<String>)> = tools
+        .iter()
+        .map(|t| (t.name.clone(), t.family.clone(), t.unlisted.clone()))
+        .collect();
+    assert_eq!(
+        answered,
+        vec![
+            ("acme-a1.read".into(), "acme-a1".into(), None),
+            ("acme-a1.write".into(), "acme-a1".into(), None),
+            ("acme-a1.*".into(), "acme-a1".into(), None),
+            (
+                "down-a1.*".into(),
+                "down-a1".into(),
+                Some("The server did not answer.".into())
+            ),
+        ]
+    );
+}
+
+/// ADR-158 Update of 2026-12-11: a profile keeps an own server's tools by
+/// name, a tool the server no longer lists included (servers change), or
+/// every tool by `<family>.*`; a pattern of an own server the profile does
+/// not name is still refused with the narrowing sentence.
+#[tokio::test]
+async fn a_profile_keeps_an_own_servers_tools_by_name_or_family() {
+    let (h, acme, _) = own_harness().await;
+    let (owner, tenant) = (person(OWNER), tenant_of(OWNER));
+    let made = h
+        .service
+        .create(
+            &owner,
+            &tenant,
+            draft(json!({
+                "name": "Own",
+                "bindings": [id_of(&acme)],
+                "tools": ["acme-a1.read", "acme-a1.gone"],
+            })),
+        )
+        .await
+        .expect("exact own tools are kept");
+    assert_eq!(
+        made.profile.tools.as_strings(),
+        vec!["acme-a1.read", "acme-a1.gone"]
+    );
+    h.service
+        .update(
+            &owner,
+            &tenant,
+            &made.profile.id,
+            patch(json!({ "tools": ["acme-a1.*"] })),
+        )
+        .await
+        .expect("every tool of the server is kept");
+    assert_eq!(
+        refused(
+            h.service
+                .create(
+                    &owner,
+                    &tenant,
+                    draft(json!({
+                        "name": "Other",
+                        "bindings": [id_of(&h.b.github)],
+                        "tools": ["acme-a1.read"],
+                    })),
+                )
+                .await
+        ),
+        narrow_refusal("acme-a1.read")
+    );
+}

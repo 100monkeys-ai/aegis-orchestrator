@@ -46,6 +46,7 @@ pub mod one_shot_tries_kept;
 pub mod operator_read_models;
 pub mod own_server_scope_suffix;
 pub(crate) mod ports;
+pub mod profile_own_server_tools;
 pub mod relay_server;
 pub(crate) mod router;
 pub mod seal_client;
