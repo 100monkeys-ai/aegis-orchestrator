@@ -839,6 +839,13 @@ mod tests {
     struct StubEdgeRepo;
     #[async_trait::async_trait]
     impl EdgeDaemonRepository for StubEdgeRepo {
+        async fn update_public_key(
+            &self,
+            _: &crate::domain::shared_kernel::NodeId,
+            _: &[u8],
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
         async fn upsert(&self, _edge: &EdgeDaemon) -> anyhow::Result<()> {
             Ok(())
         }
@@ -1210,6 +1217,13 @@ mod tests {
 
     #[async_trait::async_trait]
     impl EdgeDaemonRepository for InMemoryEdgeRepo {
+        async fn update_public_key(
+            &self,
+            _: &crate::domain::shared_kernel::NodeId,
+            _: &[u8],
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
         async fn upsert(&self, edge: &EdgeDaemon) -> anyhow::Result<()> {
             self.edges.lock().await.insert(edge.node_id, edge.clone());
             Ok(())

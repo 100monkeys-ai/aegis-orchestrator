@@ -42,6 +42,13 @@ struct EmptyEdgeRepo;
 
 #[async_trait::async_trait]
 impl EdgeDaemonRepository for EmptyEdgeRepo {
+    async fn update_public_key(
+        &self,
+        _: &aegis_orchestrator_core::domain::shared_kernel::NodeId,
+        _: &[u8],
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
     async fn upsert(&self, _edge: &EdgeDaemon) -> anyhow::Result<()> {
         Ok(())
     }

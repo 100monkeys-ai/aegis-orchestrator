@@ -66,6 +66,13 @@ struct StubEdgeRepo {
 
 #[async_trait]
 impl EdgeDaemonRepository for StubEdgeRepo {
+    async fn update_public_key(
+        &self,
+        _: &aegis_orchestrator_core::domain::shared_kernel::NodeId,
+        _: &[u8],
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
     async fn upsert(&self, edge: &EdgeDaemon) -> anyhow::Result<()> {
         self.edges.lock().await.insert(edge.node_id, edge.clone());
         Ok(())

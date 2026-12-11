@@ -141,9 +141,11 @@ impl RotateEdgeKeyService {
         // We rely on a single UPDATE of the edge_daemons row to persist the new
         // public key — token blacklist and issuance are externalised to the
         // existing NodeSecurityToken minting path.
-        let mut edge = edge;
-        edge.public_key = inner.new_public_key.clone();
-        self.edge_repo.upsert(&edge).await?;
+        // The key alone: the daemon refreshes its token as it connects, and
+        // its Hello may have stored new capabilities since `edge` was read.
+        self.edge_repo
+            .update_public_key(&node_id, &inner.new_public_key)
+            .await?;
 
         // Issue replacement NodeSecurityToken via the existing minting path.
         // For the application-layer skeleton we delegate to a thin helper that
@@ -223,6 +225,9 @@ mod tests {
     #[derive(Default)]
     struct StubRepo {
         edges: Mutex<HashMap<NodeId, EdgeDaemon>>,
+        /// Capabilities a Hello persists right after the next `get`: the
+        /// daemon's Hello racing its own token refresh at start.
+        hello_after_get: Mutex<Option<EdgeCapabilities>>,
     }
 
     #[async_trait]
@@ -232,7 +237,14 @@ mod tests {
             Ok(())
         }
         async fn get(&self, node_id: &NodeId) -> anyhow::Result<Option<EdgeDaemon>> {
-            Ok(self.edges.lock().await.get(node_id).cloned())
+            let mut edges = self.edges.lock().await;
+            let read = edges.get(node_id).cloned();
+            if let Some(caps) = self.hello_after_get.lock().await.take() {
+                if let Some(e) = edges.get_mut(node_id) {
+                    e.capabilities = caps;
+                }
+            }
+            Ok(read)
         }
         async fn list_by_tenant(&self, _t: &TenantId) -> anyhow::Result<Vec<EdgeDaemon>> {
             Ok(vec![])
@@ -257,6 +269,12 @@ mod tests {
             _: &NodeId,
             _: &EdgeCapabilities,
         ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn update_public_key(&self, node_id: &NodeId, key: &[u8]) -> anyhow::Result<()> {
+            if let Some(e) = self.edges.lock().await.get_mut(node_id) {
+                e.public_key = key.to_vec();
+            }
             Ok(())
         }
         async fn delete(&self, _: &NodeId) -> anyhow::Result<()> {
@@ -402,6 +420,63 @@ mod tests {
         let resp = svc.rotate(req).await.expect("same-key rotate must succeed");
         assert!(!resp.node_security_token.is_empty());
         assert!(resp.expires_at.is_some());
+    }
+
+    /// The daemon refreshes its token as it connects, so the refresh reads the
+    /// edge before the Hello persists what the daemon advertises. The
+    /// rotation writes the public key alone: the capabilities the Hello
+    /// stored (a hub's `ssh-hub` among them) are kept.
+    #[tokio::test]
+    async fn a_token_refresh_keeps_the_capabilities_a_racing_hello_stored() {
+        use ed25519_dalek::rand_core::UnwrapErr;
+        use getrandom::SysRng;
+        let mut rng = UnwrapErr(SysRng);
+        let signing_key = SigningKey::generate(&mut rng);
+        let node_id = NodeId(uuid::Uuid::new_v4());
+        let repo = Arc::new(StubRepo::default());
+        repo.upsert(&EdgeDaemon {
+            node_id,
+            tenant_id: TenantId::new("t-test").unwrap(),
+            public_key: signing_key.verifying_key().to_bytes().to_vec(),
+            capabilities: EdgeCapabilities {
+                local_tools: vec!["shell".into()],
+                ..EdgeCapabilities::default()
+            },
+            status: NodePeerStatus::Active,
+            connection: EdgeConnectionState::Disconnected {
+                since: chrono::Utc::now(),
+            },
+            last_heartbeat_at: None,
+            enrolled_at: chrono::Utc::now(),
+            display_name: String::new(),
+        })
+        .await
+        .unwrap();
+        *repo.hello_after_get.lock().await = Some(EdgeCapabilities {
+            local_tools: vec!["shell".into(), "ssh-hub".into()],
+            ..EdgeCapabilities::default()
+        });
+        let svc = RotateEdgeKeyService::new(
+            repo.clone(),
+            Arc::new(StubSecretStore),
+            "transit/keys/test".to_string(),
+            DEFAULT_TOKEN_TTL_SECONDS,
+        );
+
+        svc.rotate(build_request(&signing_key, &signing_key, &node_id))
+            .await
+            .expect("the refresh succeeds");
+
+        let stored = repo.get(&node_id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.capabilities.local_tools,
+            vec!["shell".to_string(), "ssh-hub".to_string()],
+            "the refresh must not write back the capabilities it read"
+        );
+        assert_eq!(
+            stored.public_key,
+            signing_key.verifying_key().to_bytes().to_vec()
+        );
     }
 
     /// Stub that returns a caller-controlled malformed transit_sign payload.

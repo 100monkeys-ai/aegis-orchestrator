@@ -199,6 +199,15 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
         Ok(())
     }
 
+    async fn update_public_key(&self, node_id: &NodeId, public_key: &[u8]) -> anyhow::Result<()> {
+        sqlx::query("UPDATE edge_daemons SET public_key = $1 WHERE node_id = $2")
+            .bind(public_key)
+            .bind(node_id.0)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn delete(&self, node_id: &NodeId) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM edge_daemons WHERE node_id = $1")
             .bind(node_id.0)
