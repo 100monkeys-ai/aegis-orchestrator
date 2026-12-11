@@ -2,14 +2,14 @@
 --
 -- The host each cluster member runs on: the edge daemon on its own host,
 -- so an apply of that host is handed to a member off it.
-CREATE TABLE cluster_member_hosts (
+CREATE TABLE IF NOT EXISTS cluster_member_hosts (
     node_id    UUID PRIMARY KEY,
     host_edge  UUID NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 -- Every host of an apply, once: (apply, host) is the idempotency key.
-CREATE TABLE host_state_host_applies (
+CREATE TABLE IF NOT EXISTS host_state_host_applies (
     apply_id      UUID NOT NULL,
     host          TEXT NOT NULL,
     tenant_id     TEXT NOT NULL,
@@ -26,12 +26,12 @@ CREATE TABLE host_state_host_applies (
     finished_at   TIMESTAMPTZ,
     PRIMARY KEY (apply_id, host)
 );
-CREATE INDEX idx_host_state_host_applies_executor
+CREATE INDEX IF NOT EXISTS idx_host_state_host_applies_executor
     ON host_state_host_applies (executor, status);
 
 -- The version of each state each host last applied: written only when the
 -- host's apply succeeded.
-CREATE TABLE host_state_applied_versions (
+CREATE TABLE IF NOT EXISTS host_state_applied_versions (
     tenant_id  TEXT NOT NULL,
     state_name TEXT NOT NULL,
     host       TEXT NOT NULL,
