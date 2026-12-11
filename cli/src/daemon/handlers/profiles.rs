@@ -134,13 +134,19 @@ fn profile_view(view: &ProfileView) -> Value {
     })
 }
 
+/// One tool of `available-tools`; `unlisted` only for an own server that
+/// could not be listed.
 fn tool_view(tool: &AvailableTool) -> Value {
-    json!({
+    let mut view = json!({
         "name": tool.name,
         "description": tool.description,
         "family": tool.family,
         "gated": tool.gated,
-    })
+    });
+    if let Some(reason) = &tool.unlisted {
+        view["unlisted"] = json!(reason);
+    }
+    view
 }
 
 /// `POST /v1/profiles`.
