@@ -303,6 +303,17 @@ impl SecretStore for OpenBaoSecretStore {
         Ok(())
     }
 
+    /// KV v2 metadata `DELETE` of `<engine>/metadata/<path>`: the secret
+    /// with every version and its metadata, so it is neither read, listed
+    /// nor restorable. A secret that is not there is already deleted.
+    async fn delete(&self, engine: &str, path: &str) -> Result<(), SecretsError> {
+        let client = self.client.read().await;
+        match vaultrs::kv2::delete_metadata(&*client, engine, path).await {
+            Ok(()) | Err(vaultrs::error::ClientError::APIError { code: 404, .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// KV v2 metadata `LIST` of `<engine>/metadata/<prefix>` (AEGIS ADR-150
     /// V8): the key names under the folder, never a value; a folder nothing
     /// is under answers 404, which is an empty list.
@@ -647,6 +658,14 @@ impl SecretStore for TestSecretStore {
     ) -> Result<(), SecretsError> {
         let mut store = self.kv_store.write().await;
         store.insert(Self::kv_key(engine, path), secret);
+        Ok(())
+    }
+
+    async fn delete(&self, engine: &str, path: &str) -> Result<(), SecretsError> {
+        self.kv_store
+            .write()
+            .await
+            .remove(&Self::kv_key(engine, path));
         Ok(())
     }
 
@@ -1704,5 +1723,71 @@ mod tests {
         };
         let result = manager.resolve_credential(&cred, &ctx).await;
         assert!(matches!(result, Err(SecretsError::InvalidPath(_))));
+    }
+
+    // -- Deletion: a deleted secret is gone, not a no-op --
+
+    #[tokio::test]
+    async fn the_test_store_deletes_a_secret_so_it_is_neither_read_nor_listed() {
+        let store = TestSecretStore::new();
+        store
+            .write("tenant-x/kv", "a/b", sensitive_map(&[("f", "v")]))
+            .await
+            .unwrap();
+        store.delete("tenant-x/kv", "a/b").await.unwrap();
+        assert!(matches!(
+            store.read("tenant-x/kv", "a/b").await,
+            Err(SecretsError::SecretNotFound { .. })
+        ));
+        assert!(store.list("tenant-x/kv", "a/").await.unwrap().is_empty());
+    }
+
+    /// An OpenBao store on a local listener that answers every request 204
+    /// and records each request line.
+    async fn openbao_on_listener() -> (OpenBaoSecretStore, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                recorded
+                    .lock()
+                    .await
+                    .push(text.lines().next().unwrap_or_default().to_string());
+                let _ = socket
+                    .write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let settings = VaultClientSettingsBuilder::default()
+            .address(address)
+            .token("test-token")
+            .build()
+            .unwrap();
+        let store = OpenBaoSecretStore {
+            client: Arc::new(RwLock::new(VaultClient::new(settings).unwrap())),
+        };
+        (store, seen)
+    }
+
+    #[tokio::test]
+    async fn the_openbao_store_deletes_a_secret_with_every_version_and_its_metadata() {
+        let (store, seen) = openbao_on_listener().await;
+
+        store
+            .delete("tenant-x/kv", "users/u-1/pending-secret-writes/abc")
+            .await
+            .expect("the delete is sent");
+
+        assert_eq!(
+            seen.lock().await.as_slice(),
+            ["DELETE /v1/tenant-x/kv/metadata/users/u-1/pending-secret-writes/abc HTTP/1.1"],
+            "the delete did not remove the secret's metadata (a data delete leaves it listed and restorable; no request leaves it whole)"
+        );
     }
 }
