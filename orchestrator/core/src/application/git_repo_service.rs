@@ -117,7 +117,7 @@ pub struct CreateGitRepoCommand {
     pub label: String,
     pub auto_refresh: bool,
     /// `true` (default) clones with `depth = 1`. Full-history clones
-    /// require explicit opt-in.
+    /// require explicit opt-in; the binding keeps the choice.
     pub shallow: bool,
     /// The SSH host keys of the remote, as public key lines
     /// (`ssh-ed25519 AAAA…`). Required for an SSH remote on a host that is
@@ -486,7 +486,13 @@ impl GitRepoService {
             .create_volume(CreateUserVolumeCommand {
                 tenant_id: cmd.tenant_id.clone(),
                 owner_user_id: cmd.owner.clone(),
-                label: format!("{CLONE_VOLUME_NAME_PREFIX}{}", cmd.label),
+                // A full-history clone of a repository is a volume of its
+                // own beside the shallow one, so it is named apart from it.
+                label: if cmd.shallow {
+                    format!("{CLONE_VOLUME_NAME_PREFIX}{}", cmd.label)
+                } else {
+                    format!("{CLONE_VOLUME_NAME_PREFIX}{}-full", cmd.label)
+                },
                 size_limit_bytes: clone_bytes,
                 zaru_tier: cmd.zaru_tier.clone(),
             })
@@ -549,7 +555,8 @@ impl GitRepoService {
             webhook_secret_ciphertext,
             webhook_lookup_hash,
         )
-        .with_ssh_host_keys(ssh_host_keys);
+        .with_ssh_host_keys(ssh_host_keys)
+        .with_shallow(cmd.shallow);
 
         self.repo.save(&binding).await?;
         self.drain_and_publish(&mut binding);
@@ -605,7 +612,7 @@ impl GitRepoService {
         };
 
         let started = std::time::Instant::now();
-        let shallow = true;
+        let shallow = binding.shallow;
 
         let strategy = self.clone_executor.select_strategy(&binding, &volume);
         // Persist the strategy back to the binding so the UI / operators
@@ -799,7 +806,11 @@ impl GitRepoService {
             .list_bindings(tenant_id, owner)
             .await?
             .into_iter()
-            .find(|b| b.git_ref == wanted_ref && same_repository(b.repo_url.expose(), &by_url.url))
+            .find(|b| {
+                b.git_ref == wanted_ref
+                    && b.shallow != by_url.full_history
+                    && same_repository(b.repo_url.expose(), &by_url.url)
+            })
         {
             // Reached with the credential the run named, or with none; a
             // binding made with another credential would reach past it.
@@ -820,6 +831,7 @@ impl GitRepoService {
             CreateGitRepoCommand::new(tenant_id.clone(), owner, tier, by_url.url.clone(), label);
         cmd.credential_binding_id = Some(credential);
         cmd.git_ref = wanted_ref;
+        cmd.shallow = !by_url.full_history;
         let binding = self.create_binding(cmd).await.map_err(refusal_of)?;
         if let Err(e) = self.clone_repo(&binding.id).await {
             if let Err(error) = self.delete_binding(&binding.id, tenant_id, owner).await {

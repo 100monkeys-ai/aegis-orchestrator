@@ -16,6 +16,9 @@
 //! | No active GitHub credential | `a_url_is_refused_when_the_person_has_no_active_github_credential` |
 //! | Two active GitHub credentials | `a_url_is_refused_when_the_person_has_two_active_github_credentials` |
 //! | A URL the credential cannot reach | `a_url_the_clone_cannot_reach_is_refused_with_the_clones_sentence_and_leaves_no_binding` |
+//! | `history: "full"`: an unshallow binding, every commit cloned | `a_url_asking_for_full_history_is_bound_unshallow_and_cloned_with_every_commit` |
+//! | No history named: the clone is shallow, as before | `a_url_naming_no_history_is_cloned_shallow` |
+//! | A shallow binding is not reused for full history | `a_shallow_binding_of_that_url_and_ref_is_not_reused_for_full_history` |
 //! | The workflow start resolves before it prepares | `a_workflow_start_resolves_a_url_entry_before_its_repositories_are_prepared` |
 //! | A refused URL starts nothing | `a_workflow_start_whose_url_is_refused_prepares_nothing_and_starts_nothing` |
 
@@ -816,6 +819,109 @@ async fn a_url_with_no_binding_is_bound_with_the_persons_one_github_credential_a
         .unwrap_or_else(|e| panic!("the made binding was not prepared for the run: {e:?}"));
     assert_eq!(prepared[0].label.as_deref(), Some("repo"));
     assert_eq!(prepared[0].git_ref.as_deref(), Some("main"));
+}
+
+/// A second commit on the bare repository's main, so a shallow clone and a
+/// full one differ. Answers the new head.
+fn second_commit(bare: &Path) -> String {
+    let work = tempfile::tempdir().unwrap();
+    git(work.path(), &["clone", bare.to_str().unwrap(), "w"]);
+    let w = work.path().join("w");
+    std::fs::write(w.join("README.md"), "first line\nsecond line\n").unwrap();
+    git(&w, &["commit", "-am", "second"]);
+    git(&w, &["push", "origin", "main"]);
+    git(bare, &["rev-parse", "refs/heads/main"])
+}
+
+/// The clone step's command lines, joined.
+fn clone_commands(fx: &Fixture) -> String {
+    fx.runner
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|c| c.command.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// AEGIS ADR-157 Updates, L1: a delivery's ancestor gate reads the
+/// repository's history, so an entry may ask for all of it.
+#[tokio::test]
+async fn a_url_asking_for_full_history_is_bound_unshallow_and_cloned_with_every_commit() {
+    let fx = fixture().await;
+    let head = second_commit(&fx.bare);
+    let github = fx.credential("github", CredentialStatus::Active).await;
+
+    fx.resolve(
+        json!([{ "url": URL, "history": "full" }]),
+        ServerChoice::Bindings(vec![github]),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the URL asking for full history was refused: {e:?}"));
+
+    let made = fx.bindings.all();
+    assert_eq!(made.len(), 1, "not exactly one binding was made: {made:?}");
+    assert!(!made[0].shallow, "the binding for full history is shallow");
+    assert_eq!(made[0].last_commit_sha.as_deref(), Some(head.as_str()));
+    assert!(
+        !clone_commands(&fx).contains("--depth"),
+        "the clone for full history was shallow: {}",
+        clone_commands(&fx)
+    );
+    let tree = fx._dirs.path().join("ws").join("repo");
+    assert_eq!(
+        git(&tree, &["rev-list", "--count", "HEAD"]),
+        "2",
+        "the clone does not hold every commit"
+    );
+}
+
+/// A regression test: an entry naming no history is cloned shallow, as
+/// every clone was.
+#[tokio::test]
+async fn a_url_naming_no_history_is_cloned_shallow() {
+    let fx = fixture().await;
+    second_commit(&fx.bare);
+    let github = fx.credential("github", CredentialStatus::Active).await;
+
+    fx.resolve(json!([{ "url": URL }]), ServerChoice::Bindings(vec![github]))
+        .await
+        .unwrap_or_else(|e| panic!("the URL was refused: {e:?}"));
+
+    assert!(fx.bindings.all()[0].shallow, "the binding is not shallow");
+    assert!(
+        clone_commands(&fx).contains("--depth=1"),
+        "the clone was not shallow: {}",
+        clone_commands(&fx)
+    );
+    let tree = fx._dirs.path().join("ws").join("repo");
+    assert_eq!(git(&tree, &["rev-list", "--count", "HEAD"]), "1");
+}
+
+/// A shallow binding of the same URL and ref cannot answer an ancestor
+/// question, so an entry asking for full history makes its own.
+#[tokio::test]
+async fn a_shallow_binding_of_that_url_and_ref_is_not_reused_for_full_history() {
+    let fx = fixture().await;
+    let github = fx.credential("github", CredentialStatus::Active).await;
+    let shallow = fx
+        .existing_binding("https://git.example.test/org/repo", "main", "repo")
+        .await;
+
+    let entries = fx
+        .resolve(
+            json!([{ "url": URL, "history": "full" }]),
+            ServerChoice::Bindings(vec![github]),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the URL asking for full history was refused: {e:?}"));
+
+    assert_ne!(
+        entries[0].binding_id, shallow,
+        "the shallow binding was reused for full history"
+    );
+    assert_eq!(fx.bindings.all().len(), 2, "no binding was made beside the shallow one");
 }
 
 #[tokio::test]

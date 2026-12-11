@@ -6370,7 +6370,7 @@ mod tests {
     /// starts with the sentence.
     #[tokio::test]
     async fn a_malformed_repositories_is_refused_at_both_starts() {
-        const REFUSAL: &str = "Execution refused: 'repositories' must be a list of objects naming a binding_id or a url and, optionally, a ref and a branch";
+        const REFUSAL: &str = "Execution refused: 'repositories' must be a list of objects naming a binding_id or a url and, optionally, a ref, a branch and, for a url, a history of \"full\"";
         let tenant = CoreTenantId::consumer();
         let parent_agent = make_agent("parent-worker", None, None);
         let child_agent = make_agent("fixer", None, None);
