@@ -441,6 +441,12 @@ pub trait ToolApprovalRepository: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<Vec<ToolApprovalRequest>, RepositoryError>;
 
+    /// Every tenant with a request created at or after `since`.
+    async fn tenants_with_requests_since(
+        &self,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<TenantId>, RepositoryError>;
+
     /// Store a standing choice, revoking (at its `created_at`) every
     /// unrevoked policy of the same user, tool, binding and profile in the same
     /// atomic step, so a user holds at most one unrevoked choice per key and
