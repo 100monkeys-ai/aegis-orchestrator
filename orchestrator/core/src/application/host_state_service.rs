@@ -17,6 +17,9 @@ use serde_json::Value;
 use crate::application::edge::fleet::dispatcher::FleetInvocation;
 use crate::application::edge::fleet::resolver::ResolvedHost;
 use crate::application::edge::fleet::{EdgeFleetResolver, FleetDispatcher, FleetEvent};
+use crate::application::host_apply_handoff::{
+    apply_id, executor_for, HostApply, HostApplyStatus, HostApplyStore, CLAIM_LEASE,
+};
 use crate::domain::cluster::FleetCommandId;
 use crate::domain::edge::EdgeTarget;
 use crate::domain::edge_fleet::{FleetDispatchPolicy, FleetMode};
@@ -80,7 +83,7 @@ pub struct FleetRun {
 }
 
 /// One edge's outcome of a plan or an apply.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct HostRun {
     pub node_id: String,
     pub ok: bool,
@@ -89,6 +92,13 @@ pub struct HostRun {
     pub report: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The cluster member that applied this host, in an apply split by
+    /// host (ADR-157 D6): never a member on the host itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
+    /// The state's version this host now has applied, when it applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_version: Option<i32>,
 }
 
 /// The outcome of a hub operation over spokes: each host's result, in the
@@ -113,6 +123,18 @@ pub struct HostStateRun {
     /// Edges that reported a change (or would, in check mode).
     pub changed_hosts: usize,
     pub failed_hosts: usize,
+    /// The apply's id, in an apply split by host: a retry under the same
+    /// idempotency key is the same apply, and re-runs only the hosts that
+    /// did not apply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apply_id: Option<String>,
+}
+
+/// Where an apply split by host keeps its rows, and which member this is.
+struct Handoff {
+    store: Arc<dyn HostApplyStore>,
+    me: NodeId,
+    poll: Duration,
 }
 
 pub struct HostStateService {
@@ -124,8 +146,10 @@ pub struct HostStateService {
     /// secret is then refused, never applied with the placeholder.
     secrets: Option<Arc<SecretsManager>>,
     /// The edge daemon on the host this node runs on (ADR-157 D6,
-    /// Placement): an apply whose targets include it is refused here.
+    /// Placement): an apply whose targets include it is refused here, or,
+    /// with a hand-off store, applied by a peer.
     own_host: Option<NodeId>,
+    handoff: Option<Handoff>,
 }
 
 /// The tenant's own store for host state secrets: `host-states/<path>` in
@@ -156,7 +180,28 @@ impl HostStateService {
             dispatcher,
             secrets,
             own_host: None,
+            handoff: None,
         }
+    }
+
+    /// Split applies by host (ADR-157 D6, Update of 2026-12-11): this node,
+    /// `me`, applies every target host but its own, which the lowest live
+    /// member off that host applies through `store`.
+    pub fn with_handoff(mut self, store: Arc<dyn HostApplyStore>, me: NodeId) -> Self {
+        self.handoff = Some(Handoff {
+            store,
+            me,
+            poll: crate::application::host_apply_handoff::WAIT_POLL,
+        });
+        self
+    }
+
+    /// How often a handed-off host is read while the apply waits for it.
+    pub fn with_handoff_poll(mut self, poll: Duration) -> Self {
+        if let Some(h) = self.handoff.as_mut() {
+            h.poll = poll;
+        }
+        self
     }
 
     /// Name the edge daemon on this node's own host (ADR-157 D6, Placement).
@@ -173,7 +218,9 @@ impl HostStateService {
         tenant: &TenantId,
         name: &str,
     ) -> Result<(), HostStateError> {
-        if self.own_host.is_none() {
+        // Split by host, an apply never acts on this node's own host: a
+        // peer does.
+        if self.own_host.is_none() || self.handoff.is_some() {
             return Ok(());
         }
         let Ok(state) = self.get(tenant, name).await else {
@@ -299,6 +346,9 @@ impl HostStateService {
         check: bool,
         principal: &HostStatePrincipal,
     ) -> Result<HostStateRun, HostStateError> {
+        if !check && self.handoff.is_some() {
+            return self.apply_split(tenant, name, principal, None).await;
+        }
         let state = self.get(tenant, name).await?;
         let spec = &state.manifest.spec;
         let mut secrets = self.read_secrets(tenant, spec).await?;
@@ -365,6 +415,7 @@ impl HostStateService {
                         ok: false,
                         report: None,
                         error: Some(e.to_string()),
+                        ..HostRun::default()
                     });
                     continue;
                 }
@@ -419,6 +470,325 @@ impl HostStateService {
             fleet_command_id.unwrap_or_default(),
             hosts,
             skipped,
+        ))
+    }
+
+    /// Apply the active version of `name`, split by host (ADR-157 D6,
+    /// Update of 2026-12-11), one host at a time in target order, stopping
+    /// at the first host that does not apply; the hosts after it are
+    /// reported as not applied. This node applies every host but its own;
+    /// its own host is applied by the lowest live member off it, or reported
+    /// as not applied when there is none. `key`, the caller's idempotency
+    /// key, makes a retry the same apply: hosts that applied are not run
+    /// again, and hosts that did not are.
+    pub async fn apply_split(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        principal: &HostStatePrincipal,
+        key: Option<&str>,
+    ) -> Result<HostStateRun, HostStateError> {
+        let Some(h) = self.handoff.as_ref() else {
+            return Box::pin(self.run(tenant, name, false, principal)).await;
+        };
+        let unavailable = |e: anyhow::Error| HostStateError::Unavailable(e.to_string());
+        let state = self.get(tenant, name).await?;
+        let spec = &state.manifest.spec;
+        let mut secrets = self.read_secrets(tenant, spec).await?;
+        let targets = self
+            .resolver
+            .resolve_hosts(tenant, &spec.target)
+            .await
+            .map_err(|e| HostStateError::NoTargets(e.to_string()))?;
+        let members = h.store.live_member_hosts().await.map_err(unavailable)?;
+        let apply = apply_id(tenant, name, state.version, key);
+        let who = principal_name(principal);
+        let state_arg = spec.apply_state(&secrets);
+
+        let mut fleet_command_id = None;
+        let mut hosts: Vec<HostRun> = Vec::new();
+        let mut skipped = Vec::new();
+        for target in targets {
+            let (host, on) = match &target {
+                ResolvedHost::Daemon(id) => (id.to_string(), Some(*id)),
+                ResolvedHost::Spoke(s) => (s.id.to_string(), s.daemon),
+            };
+            if hosts.iter().any(|r| !r.ok) {
+                skipped.push((host, "not applied: an earlier host did not apply".into()));
+                continue;
+            }
+            let executor = match on {
+                Some(daemon) => executor_for(daemon, h.me, self.own_host, &members),
+                None => Some(h.me),
+            };
+            let Some(executor) = executor else {
+                hosts.push(HostRun {
+                    node_id: host,
+                    ok: false,
+                    error: Some(
+                        "not applied: this is the serving node's own host, and no live member \
+                         off it could apply it"
+                            .into(),
+                    ),
+                    ..HostRun::default()
+                });
+                continue;
+            };
+            let row = h
+                .store
+                .open(&HostApply::new(
+                    apply,
+                    host.clone(),
+                    tenant.clone(),
+                    state.name.clone(),
+                    state.version,
+                    executor,
+                    who.clone(),
+                ))
+                .await
+                .map_err(unavailable)?;
+            if row.status == HostApplyStatus::Applied {
+                hosts.push(host_run_of(&row));
+                continue;
+            }
+            let mine = row.executor == h.me
+                && row.status == HostApplyStatus::Pending
+                && h.store
+                    .claim(apply, &host, h.me, chrono::Utc::now() + lease())
+                    .await
+                    .map_err(unavailable)?;
+            if mine {
+                let (id, run) = self
+                    .run_host(tenant, spec, &state_arg, &mut secrets, &target, principal)
+                    .await?;
+                if let Some(id) = id {
+                    fleet_command_id.get_or_insert(id);
+                }
+                h.store
+                    .finish(apply, &host, run.ok, run.report.clone(), run.error.clone())
+                    .await
+                    .map_err(unavailable)?;
+                hosts.push(HostRun {
+                    executor: Some(h.me.to_string()),
+                    applied_version: run.ok.then_some(state.version),
+                    ..run
+                });
+            } else {
+                hosts.push(self.wait_for(h, apply, &host).await.map_err(unavailable)?);
+            }
+        }
+        let mut run = summarise(
+            &state,
+            false,
+            fleet_command_id.unwrap_or_default(),
+            hosts,
+            skipped,
+        );
+        run.apply_id = Some(apply.to_string());
+        Ok(run)
+    }
+
+    /// Wait for a host another member applies, until it finishes or the
+    /// longest apply has passed.
+    async fn wait_for(
+        &self,
+        h: &Handoff,
+        apply: uuid::Uuid,
+        host: &str,
+    ) -> anyhow::Result<HostRun> {
+        let deadline = tokio::time::Instant::now() + lease();
+        loop {
+            match h.store.get(apply, host).await? {
+                Some(row) if row.status.finished() => return Ok(host_run_of(&row)),
+                Some(row) if tokio::time::Instant::now() >= deadline => {
+                    return Ok(HostRun {
+                        node_id: host.to_string(),
+                        ok: false,
+                        error: Some(format!(
+                            "not confirmed: member {} has not finished this host; its outcome \
+                             is recorded when it does",
+                            row.executor
+                        )),
+                        executor: Some(row.executor.to_string()),
+                        ..HostRun::default()
+                    })
+                }
+                Some(_) => tokio::time::sleep(h.poll).await,
+                None => anyhow::bail!("apply {apply} has no row for host {host}"),
+            }
+        }
+    }
+
+    /// Apply the hosts other members handed to this one: each once, as the
+    /// apply's person attested by this orchestrator (D12). A host whose
+    /// executor stopped mid-apply is failed first, never run again. The
+    /// number of hosts this node ran.
+    pub async fn drain_handoffs(&self) -> anyhow::Result<usize> {
+        let Some(h) = self.handoff.as_ref() else {
+            return Ok(0);
+        };
+        h.store.fail_lapsed(chrono::Utc::now()).await?;
+        let mut ran = 0;
+        for row in h.store.pending_for(h.me).await? {
+            if !h
+                .store
+                .claim(row.apply_id, &row.host, h.me, chrono::Utc::now() + lease())
+                .await?
+            {
+                continue;
+            }
+            ran += 1;
+            let run = match self.run_handed(&row).await {
+                Ok(run) => run,
+                Err(e) => HostRun {
+                    node_id: row.host.clone(),
+                    ok: false,
+                    error: Some(e.to_string()),
+                    ..HostRun::default()
+                },
+            };
+            h.store
+                .finish(row.apply_id, &row.host, run.ok, run.report, run.error)
+                .await?;
+        }
+        Ok(ran)
+    }
+
+    async fn run_handed(&self, row: &HostApply) -> Result<HostRun, HostStateError> {
+        let state = self.get(&row.tenant_id, &row.state_name).await?;
+        if state.version != row.version {
+            return Err(HostStateError::Unavailable(format!(
+                "not applied: {} moved from version {} to {} before this host was applied",
+                row.state_name, row.version, state.version
+            )));
+        }
+        let spec = &state.manifest.spec;
+        let mut secrets = self.read_secrets(&row.tenant_id, spec).await?;
+        let target = self
+            .resolver
+            .resolve_hosts(&row.tenant_id, &spec.target)
+            .await
+            .map_err(|e| HostStateError::NoTargets(e.to_string()))?
+            .into_iter()
+            .find(|t| match t {
+                ResolvedHost::Daemon(id) => id.to_string() == row.host,
+                ResolvedHost::Spoke(s) => s.id.to_string() == row.host,
+            })
+            .ok_or_else(|| {
+                HostStateError::NoTargets(format!(
+                    "not applied: {} is no longer a connected target of {}",
+                    row.host, row.state_name
+                ))
+            })?;
+        // D6 kept exactly: whatever was decided elsewhere, this node never
+        // applies its own host.
+        self.refuse_own_host(&format!("host state {}", row.state_name), &[target.clone()])?;
+        let principal = HostStatePrincipal::Attested {
+            principal: row.principal.clone(),
+            via: "host_state_handoff",
+            reference: row.apply_id.to_string(),
+        };
+        let state_arg = spec.apply_state(&secrets);
+        let (_, run) = self
+            .run_host(
+                &row.tenant_id,
+                spec,
+                &state_arg,
+                &mut secrets,
+                &target,
+                &principal,
+            )
+            .await?;
+        Ok(run)
+    }
+
+    /// Apply one host: a daemon runs `host.apply` itself, a spoke is
+    /// reached through its hub with its key read for this run. The report
+    /// and error come back with the state's secrets redacted.
+    async fn run_host(
+        &self,
+        tenant: &TenantId,
+        spec: &crate::domain::host_state::HostStateSpec,
+        state_arg: &Value,
+        secrets: &mut BTreeMap<String, String>,
+        target: &ResolvedHost,
+        principal: &HostStatePrincipal,
+    ) -> Result<(Option<FleetCommandId>, HostRun), HostStateError> {
+        let (host, nodes, tool, args) = match target {
+            ResolvedHost::Daemon(id) => (
+                id.to_string(),
+                vec![*id],
+                "host.apply",
+                serde_json::json!({ "state": state_arg, "check": false }),
+            ),
+            ResolvedHost::Spoke(spoke) => {
+                let key_name = format!("ssh_key:{}", spoke.name);
+                let key = match self
+                    .read_secret(tenant, &key_name, &spoke.ssh_key_ref())
+                    .await
+                {
+                    Ok(k) => k,
+                    Err(e) => {
+                        return Ok((
+                            None,
+                            HostRun {
+                                node_id: spoke.id.to_string(),
+                                ok: false,
+                                error: Some(e.to_string()),
+                                ..HostRun::default()
+                            },
+                        ))
+                    }
+                };
+                let args = serde_json::json!({
+                    "state": state_arg,
+                    "check": false,
+                    "spoke": spoke_access(spoke, &key),
+                });
+                secrets.insert(key_name, key);
+                (spoke.id.to_string(), vec![spoke.hub], SSH_HOST_APPLY, args)
+            }
+        };
+        let fleet = self
+            .dispatch_fleet(
+                tenant,
+                nodes,
+                tool,
+                args,
+                spec.security_context(),
+                FleetMode::Sequential,
+                principal,
+            )
+            .await?;
+        let run = match fleet.hosts.into_iter().next() {
+            Some(r) => HostRun { node_id: host, ..r },
+            None => HostRun {
+                node_id: host,
+                ok: false,
+                error: Some(
+                    fleet
+                        .skipped
+                        .into_iter()
+                        .next()
+                        .map(|(_, why)| format!("not reached: {why}"))
+                        .unwrap_or_else(|| "not reached".into()),
+                ),
+                ..HostRun::default()
+            },
+        };
+        let redact = |e: String| {
+            redact_secrets(&Value::String(e), secrets)
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        Ok((
+            Some(fleet.fleet_command_id),
+            HostRun {
+                report: run.report.map(|r| redact_secrets(&r, secrets)),
+                error: run.error.map(redact),
+                ..run
+            },
         ))
     }
 
@@ -514,6 +884,7 @@ impl HostStateService {
                         ok: false,
                         report: None,
                         error: Some(e),
+                        ..HostRun::default()
                     });
                     continue;
                 }
@@ -640,6 +1011,7 @@ impl HostStateService {
                     "spoke {} runs its hub's own daemon; a daemon is never the executor of its own replacement",
                     spoke.name
                 )),
+                ..HostRun::default()
             });
         }
         let key_name = format!("ssh_key:{}", spoke.name);
@@ -654,6 +1026,7 @@ impl HostStateService {
                     ok: false,
                     report: None,
                     error: Some(e.to_string()),
+                    ..HostRun::default()
                 })
             }
         };
@@ -681,6 +1054,7 @@ impl HostStateService {
                     .map(|(_, why)| why.clone())
                     .unwrap_or_else(|| format!("hub {} was not reached", spoke.hub)),
             ),
+            ..HostRun::default()
         });
         Ok(HostRun {
             node_id: spoke.id.to_string(),
@@ -692,6 +1066,7 @@ impl HostStateService {
                     .to_string()
             }),
             ok: host.ok,
+            ..HostRun::default()
         })
     }
 
@@ -922,6 +1297,7 @@ impl HostStateService {
                                     .unwrap_or_else(|| "failed".into()),
                             )
                         },
+                        ..HostRun::default()
                     });
                 }
                 FleetEvent::Done { .. } | FleetEvent::Cancelled { .. } => break,
@@ -982,6 +1358,45 @@ pub fn principal_envelope(
     }
 }
 
+fn lease() -> Duration {
+    CLAIM_LEASE
+}
+
+fn host_run_of(row: &HostApply) -> HostRun {
+    let applied = row.status == HostApplyStatus::Applied;
+    HostRun {
+        node_id: row.host.clone(),
+        ok: applied,
+        report: row.report.clone(),
+        error: row.error.clone(),
+        executor: Some(row.executor.to_string()),
+        applied_version: applied.then_some(row.version),
+    }
+}
+
+/// Who a run is for, by name: an attested principal, or the `sub` of a
+/// caller's bearer (already verified by the API that took it).
+pub fn principal_name(principal: &HostStatePrincipal) -> String {
+    match principal {
+        HostStatePrincipal::Attested { principal, .. } => principal.clone(),
+        HostStatePrincipal::Bearer(token) => {
+            use base64::Engine;
+            token
+                .expose()
+                .split('.')
+                .nth(1)
+                .and_then(|p| {
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(p)
+                        .ok()
+                })
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|c| c.get("sub").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| "unknown".into())
+        }
+    }
+}
+
 fn summarise(
     state: &HostState,
     check: bool,
@@ -1010,6 +1425,7 @@ fn summarise(
         skipped,
         changed_hosts,
         failed_hosts,
+        apply_id: None,
     }
 }
 
@@ -1837,5 +2253,310 @@ mod tests {
         assert_eq!(run.failed_hosts, 0);
         drop(guard);
         assert_eq!(sent.await.unwrap(), vec!["host.apply".to_string()]);
+    }
+
+    // ── ADR-157 D6, Update of 2026-12-11: an apply split by host ──
+
+    use crate::application::host_apply_handoff::{InMemoryHostApplyStore, MemberHost};
+
+    /// Answers each `host.apply` sent to `node`: the first `fails` with a
+    /// failed result, every later one applied. Hands back how many it was
+    /// sent once the guard is dropped.
+    fn edge_answering(
+        registry: &EdgeConnectionRegistry,
+        node: NodeId,
+        fails: usize,
+    ) -> (
+        crate::infrastructure::edge::EdgeConnectionGuard,
+        tokio::task::JoinHandle<usize>,
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<EdgeCommand>(4);
+        let guard = registry.register(node, tx);
+        let pending = registry.pending().clone();
+        let task = tokio::spawn(async move {
+            let mut seen = 0;
+            while let Some(EdgeCommand {
+                command: Some(edge_command::Command::InvokeTool(inv)),
+            }) = rx.recv().await
+            {
+                seen += 1;
+                let ok = seen > fails;
+                let report = serde_json::json!({ "changed": 1, "failed": if ok { 0 } else { 1 } });
+                pending.complete(
+                    &uuid::Uuid::parse_str(&inv.command_id).unwrap(),
+                    EdgeResult {
+                        ok,
+                        exit_code: if ok { 0 } else { 1 },
+                        stdout: vec![],
+                        stderr: vec![],
+                        structured_result: crate::application::edge::json_value_to_prost_struct(
+                            report,
+                        )
+                        .ok(),
+                        error_kind: if ok {
+                            String::new()
+                        } else {
+                            "apply_failed".into()
+                        },
+                        error_message: if ok {
+                            String::new()
+                        } else {
+                            "a resource failed".into()
+                        },
+                    },
+                );
+            }
+            seen
+        });
+        (guard, task)
+    }
+
+    fn node(n: u128) -> NodeId {
+        NodeId(uuid::Uuid::from_u128(n))
+    }
+
+    /// A member: a service sharing the world's stores, on `host`.
+    fn member(
+        w: &World,
+        me: NodeId,
+        host: NodeId,
+        store: &Arc<InMemoryHostApplyStore>,
+    ) -> Arc<HostStateService> {
+        Arc::new(
+            HostStateService::new(
+                w.service.repo.clone(),
+                w.service.resolver.clone(),
+                w.service.dispatcher.clone(),
+                w.service.secrets.clone(),
+            )
+            .with_own_host(host)
+            .with_handoff(store.clone(), me)
+            .with_handoff_poll(Duration::from_millis(10)),
+        )
+    }
+
+    /// A member's hand-off duty, every 10 ms, until aborted.
+    fn draining(m: Arc<HostStateService>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                m.drain_handoffs().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    }
+
+    struct Platform {
+        w: World,
+        store: Arc<InMemoryHostApplyStore>,
+        hosts: [NodeId; 3],
+        members: [NodeId; 3],
+    }
+
+    /// Three hosts B, C, A (in target order) and a member on each: the
+    /// serving member (node 9) on A; node 7 on B; node 5, the lowest, on C.
+    async fn platform(tenant: &TenantId) -> Platform {
+        let w = world();
+        let mut hosts = [node(0); 3];
+        for (i, slot) in hosts.iter_mut().enumerate() {
+            let mut e = hub_edge(tenant, &[]);
+            e.node_id = node(100 + i as u128);
+            *slot = e.node_id;
+        }
+        // Target order: B, C, then A.
+        for id in [hosts[1], hosts[2], hosts[0]] {
+            let mut e = hub_edge(tenant, &[]);
+            e.node_id = id;
+            w.edges.upsert(&e).await.unwrap();
+        }
+        let store = Arc::new(InMemoryHostApplyStore::default());
+        let members = [node(9), node(7), node(5)];
+        store.set_members(
+            members
+                .iter()
+                .zip(hosts.iter())
+                .map(|(m, h)| MemberHost {
+                    node_id: *m,
+                    host_edge: *h,
+                })
+                .collect(),
+        );
+        w.service
+            .register(tenant, &manifest("All"), "user-1")
+            .await
+            .unwrap();
+        Platform {
+            w,
+            store,
+            hosts,
+            members,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_all_hosts_apply_hands_the_serving_nodes_own_host_to_the_lowest_member_off_it() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let p = platform(&tenant).await;
+        let [a, b, c] = p.hosts;
+        let [serving, on_b, on_c] = p.members;
+        let edges: Vec<_> = [a, b, c]
+            .iter()
+            .map(|h| edge_answering(&p.w.registry, *h, 0))
+            .collect();
+        let me = member(&p.w, serving, a, &p.store);
+        let peers = [
+            draining(member(&p.w, on_b, b, &p.store)),
+            draining(member(&p.w, on_c, c, &p.store)),
+        ];
+
+        // Nothing is refused: the serving node's own host goes to a peer.
+        me.check_apply_placement(&tenant, "motd").await.unwrap();
+        let run = me.run(&tenant, "motd", false, &principal()).await.unwrap();
+
+        assert_eq!(run.failed_hosts, 0, "{run:?}");
+        let by_host: HashMap<String, &HostRun> =
+            run.hosts.iter().map(|h| (h.node_id.clone(), h)).collect();
+        assert_eq!(by_host.len(), 3, "every host is reported: {run:?}");
+        assert_eq!(
+            by_host[&a.to_string()].executor,
+            Some(on_c.to_string()),
+            "A is applied by the lowest member off it (node 5 on C), never by A's own node"
+        );
+        assert_eq!(by_host[&b.to_string()].executor, Some(serving.to_string()));
+        assert_eq!(by_host[&c.to_string()].executor, Some(serving.to_string()));
+        assert!(run.hosts.iter().all(|h| h.applied_version == Some(1)));
+        assert_eq!(
+            p.store
+                .applied_versions(&tenant, "motd")
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        for t in peers {
+            t.abort();
+        }
+        for (guard, sent) in edges {
+            drop(guard);
+            assert_eq!(sent.await.unwrap(), 1, "each host applied exactly once");
+        }
+    }
+
+    #[tokio::test]
+    async fn with_no_live_member_off_its_host_the_serving_nodes_host_is_reported_not_applied() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let p = platform(&tenant).await;
+        let [a, b, c] = p.hosts;
+        let [serving, _, _] = p.members;
+        // The peers are down: only the serving member is live.
+        p.store.set_members(vec![MemberHost {
+            node_id: serving,
+            host_edge: a,
+        }]);
+        let edges: Vec<_> = [a, b, c]
+            .iter()
+            .map(|h| edge_answering(&p.w.registry, *h, 0))
+            .collect();
+        let me = member(&p.w, serving, a, &p.store);
+
+        let run = me.run(&tenant, "motd", false, &principal()).await.unwrap();
+
+        assert_eq!(run.failed_hosts, 1, "{run:?}");
+        let own = run
+            .hosts
+            .iter()
+            .find(|h| h.node_id == a.to_string())
+            .expect("the own host is reported, never silently skipped");
+        assert!(!own.ok);
+        assert!(
+            own.error
+                .as_deref()
+                .unwrap()
+                .contains("no live member off it"),
+            "{own:?}"
+        );
+        assert_eq!(own.applied_version, None);
+        assert_eq!(
+            p.store.applied_versions(&tenant, "motd").await.unwrap(),
+            {
+                let mut v = vec![(b.to_string(), 1), (c.to_string(), 1)];
+                v.sort();
+                v
+            },
+            "the recorded versions are what landed"
+        );
+        let sent: Vec<usize> = {
+            let mut out = Vec::new();
+            for (guard, task) in edges {
+                drop(guard);
+                out.push(task.await.unwrap());
+            }
+            out
+        };
+        assert_eq!(sent, vec![0, 1, 1], "nothing reached A; B and C once each");
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_a_partial_failure_runs_only_the_hosts_that_did_not_apply() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let p = platform(&tenant).await;
+        let [a, b, c] = p.hosts;
+        let [serving, on_b, on_c] = p.members;
+        // B fails once; C and A apply.
+        let (ga, sa) = edge_answering(&p.w.registry, a, 0);
+        let (gb, sb) = edge_answering(&p.w.registry, b, 1);
+        let (gc, sc) = edge_answering(&p.w.registry, c, 0);
+        let me = member(&p.w, serving, a, &p.store);
+        let peers = [
+            draining(member(&p.w, on_b, b, &p.store)),
+            draining(member(&p.w, on_c, c, &p.store)),
+        ];
+
+        let first = me
+            .apply_split(&tenant, "motd", &principal(), Some("deploy-1"))
+            .await
+            .unwrap();
+        // Target order is B, C, A: B failed, so C and A were not run.
+        assert_eq!(first.failed_hosts, 1, "{first:?}");
+        assert_eq!(first.hosts.len(), 1);
+        assert_eq!(first.skipped.len(), 2, "{first:?}");
+        assert!(p
+            .store
+            .applied_versions(&tenant, "motd")
+            .await
+            .unwrap()
+            .is_empty());
+
+        let retry = me
+            .apply_split(&tenant, "motd", &principal(), Some("deploy-1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            retry.apply_id, first.apply_id,
+            "the same key is the same apply"
+        );
+        assert_eq!(retry.failed_hosts, 0, "{retry:?}");
+        assert_eq!(retry.hosts.len(), 3);
+
+        // A third call with the key re-runs nothing.
+        let again = me
+            .apply_split(&tenant, "motd", &principal(), Some("deploy-1"))
+            .await
+            .unwrap();
+        assert_eq!(again.failed_hosts, 0);
+        assert_eq!(
+            p.store
+                .applied_versions(&tenant, "motd")
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        for t in peers {
+            t.abort();
+        }
+        drop((ga, gb, gc));
+        assert_eq!(sb.await.unwrap(), 2, "B: the failure, then the retry");
+        assert_eq!(sc.await.unwrap(), 1, "C: once, on the retry");
+        assert_eq!(sa.await.unwrap(), 1, "A: once, by its peer, on the retry");
     }
 }
