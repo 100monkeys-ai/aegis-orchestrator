@@ -52,6 +52,19 @@ pub enum DaemonCommand {
 
     /// Uninstall system service
     Uninstall,
+
+    /// Find the vault entries whose owning record is gone (a credential
+    /// binding's, a workflow run's token, a webhook source's) and report
+    /// them, counted per kind, tenant and outcome; with --apply, delete
+    /// them. A one-shot operator task, run on a node with its own config
+    /// (its database and its secret store); never scheduled. It names no
+    /// value and no path.
+    VaultOrphans {
+        /// Delete the entries whose owner is gone. Without it, nothing is
+        /// changed.
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 pub async fn handle_command(
@@ -73,6 +86,9 @@ pub async fn handle_command(
             } else {
                 install(binary_path, user).await
             }
+        }
+        DaemonCommand::VaultOrphans { apply } => {
+            vault_orphans(config_path, apply, output_format).await
         }
         DaemonCommand::Uninstall => {
             if output_format.is_structured() {
@@ -375,4 +391,58 @@ fn format_duration(secs: u64) -> String {
     } else {
         format!("{minutes}m")
     }
+}
+
+/// `aegis daemon vault-orphans`: walk the vault with this node's own
+/// database and secret store (ADR-164, Update of 2026-12-10).
+async fn vault_orphans(
+    config_path: Option<PathBuf>,
+    apply: bool,
+    output_format: OutputFormat,
+) -> Result<()> {
+    use aegis_orchestrator_core::application::vault_orphans::VaultOrphans;
+    use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+    use aegis_orchestrator_core::infrastructure::repositories::postgres_vault_owners::PgVaultOwners;
+    use aegis_orchestrator_core::infrastructure::secrets_manager::SecretsManager;
+    use std::sync::Arc;
+
+    let config =
+        NodeConfigManifest::load_or_default(config_path).context("Failed to load configuration")?;
+    let backend = config
+        .spec
+        .secrets
+        .as_ref()
+        .and_then(|s| s.backend.as_ref())
+        .context("This node has no spec.secrets.backend: there is no vault to reconcile")?;
+    let pool = crate::daemon::server::connect_postgres(&config)
+        .await?
+        .context("This node has no database: the owners of vault entries cannot be read")?;
+    let secrets = SecretsManager::from_config(backend, Arc::new(EventBus::new(16)))
+        .await
+        .context("Failed to open the secret store")?;
+    let report = VaultOrphans::new(secrets.secret_store(), Arc::new(PgVaultOwners::new(pool)))
+        .run(apply)
+        .await?;
+    if output_format.is_structured() {
+        return render_serialized(output_format, &report);
+    }
+    println!(
+        "{} {} orphaned, {} deleted",
+        if apply { "Applied:" } else { "Dry run:" },
+        report.orphaned,
+        report.deleted
+    );
+    for row in &report.rows {
+        println!(
+            "  {:<20} {:<40} {:<14} {}",
+            row.kind,
+            row.tenant,
+            serde_json::to_value(row.outcome)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default(),
+            row.count
+        );
+    }
+    Ok(())
 }

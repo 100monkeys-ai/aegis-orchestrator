@@ -72,6 +72,7 @@ pub mod postgres_team;
 pub mod postgres_tenant;
 pub mod postgres_tool_approval;
 pub mod postgres_vault_audit;
+pub mod postgres_vault_owners;
 pub mod postgres_volume;
 pub mod postgres_webhook_source;
 pub use postgres_api_key::PostgresApiKeyRepository;
