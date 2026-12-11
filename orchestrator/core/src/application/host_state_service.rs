@@ -22,7 +22,7 @@ use crate::application::host_apply_handoff::{
 };
 use crate::domain::cluster::FleetCommandId;
 use crate::domain::edge::EdgeTarget;
-use crate::domain::edge_fleet::{FleetDispatchPolicy, FleetMode};
+use crate::domain::edge_fleet::{FailurePolicy, FleetDispatchPolicy, FleetMode};
 use crate::domain::edge_spoke::{
     DaemonRelease, Spoke, SpokeRepoError, SSH_EDGE_INSTALL, SSH_HOST_APPLY,
 };
@@ -57,6 +57,16 @@ pub enum HostStateError {
     #[error("{0}")]
     OwnHost(String),
 }
+
+/// A host whose edge daemon refuses an attested call: a daemon from before
+/// the attested hand-off, which an apply handed to another member needs.
+/// The plan reports it per host and the apply refuses the host with it.
+pub const OLD_DAEMON: &str = "This host's edge daemon is too old to take an apply handed to it \
+     by another member; upgrade the daemon on this host, then plan again.";
+
+/// The daemon's own refusal of an attested call, as a daemon from before
+/// the attested hand-off words it.
+const OLD_DAEMON_REFUSAL: &str = "inner SealEnvelope missing user_security_token";
 
 /// Who a plan or an apply runs for, as the edge reads it (ADR-157 D12).
 #[derive(Debug, Clone)]
@@ -350,6 +360,23 @@ impl HostStateService {
             return self.apply_split(tenant, name, principal, None).await;
         }
         let state = self.get(tenant, name).await?;
+        // A plan on a node that splits its applies reaches each host as an
+        // apply may: attested, as a member the host is handed to reaches it.
+        // A daemon that cannot take that is reported, and every host is
+        // asked, so the plan passes only when its apply can.
+        let planned;
+        let (principal, failure) = if check && self.handoff.is_some() {
+            planned = HostStatePrincipal::Attested {
+                principal: principal_name(principal),
+                via: "host_state_plan",
+                reference: format!("{name}@{}", state.version),
+            };
+            (&planned, FailurePolicy::ContinueOnError)
+        } else if check {
+            (principal, FailurePolicy::ContinueOnError)
+        } else {
+            (principal, FailurePolicy::FailFast)
+        };
         let spec = &state.manifest.spec;
         let mut secrets = self.read_secrets(tenant, spec).await?;
         let targets = self
@@ -381,13 +408,14 @@ impl HostStateService {
         let mut skipped = Vec::new();
         if !daemons.is_empty() {
             let fleet = self
-                .dispatch_fleet(
+                .dispatch_fleet_with(
                     tenant,
                     daemons,
                     "host.apply",
                     serde_json::json!({ "state": state_arg, "check": check }),
                     spec.security_context(),
                     FleetMode::Sequential,
+                    failure.clone(),
                     principal,
                 )
                 .await?;
@@ -396,7 +424,7 @@ impl HostStateService {
             skipped.extend(fleet.skipped);
         }
         for spoke in spokes {
-            if hosts.iter().any(|h: &HostRun| !h.ok) {
+            if !check && hosts.iter().any(|h: &HostRun| !h.ok) {
                 skipped.push((
                     spoke.id.to_string(),
                     "not reached: an earlier host failed".into(),
@@ -1242,7 +1270,8 @@ impl HostStateService {
             .await
     }
 
-    /// Run `tool` with `args` on the `resolved` edges of `tenant`.
+    /// Run `tool` with `args` on the `resolved` edges of `tenant`,
+    /// stopping at the first failure.
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_fleet(
         &self,
@@ -1252,6 +1281,34 @@ impl HostStateService {
         args: Value,
         context: &str,
         mode: FleetMode,
+        principal: &HostStatePrincipal,
+    ) -> Result<FleetRun, HostStateError> {
+        self.dispatch_fleet_with(
+            tenant,
+            resolved,
+            tool,
+            args,
+            context,
+            mode,
+            FailurePolicy::FailFast,
+            principal,
+        )
+        .await
+    }
+
+    /// Run `tool` with `args` on the `resolved` edges of `tenant` under
+    /// `failure`. A daemon's refusal of an attested call is reported as
+    /// [`OLD_DAEMON`].
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_fleet_with(
+        &self,
+        tenant: &TenantId,
+        resolved: Vec<NodeId>,
+        tool: &str,
+        args: Value,
+        context: &str,
+        mode: FleetMode,
+        failure: FailurePolicy,
         principal: &HostStatePrincipal,
     ) -> Result<FleetRun, HostStateError> {
         let args = crate::application::edge::json_value_to_prost_struct(args)
@@ -1266,6 +1323,7 @@ impl HostStateService {
             resolved,
             policy: FleetDispatchPolicy {
                 mode,
+                failure_policy: failure,
                 per_target_deadline: APPLY_DEADLINE,
                 ..FleetDispatchPolicy::default()
             },
@@ -1297,6 +1355,13 @@ impl HostStateService {
                             Some(
                                 error_message
                                     .or(error_kind)
+                                    .map(|e| {
+                                        if e.contains(OLD_DAEMON_REFUSAL) {
+                                            OLD_DAEMON.to_string()
+                                        } else {
+                                            e
+                                        }
+                                    })
                                     .unwrap_or_else(|| "failed".into()),
                             )
                         },
@@ -2561,5 +2626,144 @@ mod tests {
         assert_eq!(sb.await.unwrap(), 2, "B: the failure, then the retry");
         assert_eq!(sc.await.unwrap(), 1, "C: once, on the retry");
         assert_eq!(sa.await.unwrap(), 1, "A: once, by its peer, on the retry");
+    }
+
+    // ── ADR-157 D10, Update of 2026-12-11: daemons older than the hand-off ──
+
+    /// An edge as a daemon from before the attested hand-off answers: an
+    /// inner envelope without a user token is refused as it refuses it, and
+    /// anything else applies. Hands back how many commands reached it once
+    /// the guard is dropped.
+    fn old_daemon(
+        registry: &EdgeConnectionRegistry,
+        node: NodeId,
+    ) -> (
+        crate::infrastructure::edge::EdgeConnectionGuard,
+        tokio::task::JoinHandle<usize>,
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<EdgeCommand>(4);
+        let guard = registry.register(node, tx);
+        let pending = registry.pending().clone();
+        let task = tokio::spawn(async move {
+            let mut seen = 0;
+            while let Some(EdgeCommand {
+                command: Some(edge_command::Command::InvokeTool(inv)),
+            }) = rx.recv().await
+            {
+                seen += 1;
+                let attested = inv
+                    .seal_envelope
+                    .as_ref()
+                    .is_none_or(|e| e.user_security_token.trim().is_empty());
+                let report = serde_json::json!({ "changed": 1, "failed": 0 });
+                pending.complete(
+                    &uuid::Uuid::parse_str(&inv.command_id).unwrap(),
+                    EdgeResult {
+                        ok: !attested,
+                        exit_code: if attested { 1 } else { 0 },
+                        stdout: vec![],
+                        stderr: vec![],
+                        structured_result: (!attested)
+                            .then(|| {
+                                crate::application::edge::json_value_to_prost_struct(report).ok()
+                            })
+                            .flatten(),
+                        error_kind: if attested {
+                            "envelope_invalid".into()
+                        } else {
+                            String::new()
+                        },
+                        error_message: if attested {
+                            "inner SealEnvelope missing user_security_token".into()
+                        } else {
+                            String::new()
+                        },
+                    },
+                );
+            }
+            seen
+        });
+        (guard, task)
+    }
+
+    /// A REST caller: their bearer, whose `sub` is `user-1`.
+    fn bearer() -> HostStatePrincipal {
+        // {"sub":"user-1"}
+        HostStatePrincipal::Bearer(crate::domain::secrets::SensitiveString::new(
+            "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.c2ln".to_string(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_plan_names_every_host_whose_daemon_cannot_take_an_attested_hand_off() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let p = platform(&tenant).await;
+        let [a, b, c] = p.hosts;
+        let [serving, _, _] = p.members;
+        // B (first in target order) and A run old daemons; C a current one.
+        let (ga, sa) = old_daemon(&p.w.registry, a);
+        let (gb, sb) = old_daemon(&p.w.registry, b);
+        let (gc, sc) = edge_answering(&p.w.registry, c, 0);
+        let me = member(&p.w, serving, a, &p.store);
+
+        let plan = me.run(&tenant, "motd", true, &bearer()).await.unwrap();
+
+        assert_eq!(plan.failed_hosts, 2, "{plan:?}");
+        assert!(
+            plan.skipped.is_empty(),
+            "a plan reaches every host: {plan:?}"
+        );
+        let by_host: HashMap<String, &HostRun> =
+            plan.hosts.iter().map(|h| (h.node_id.clone(), h)).collect();
+        assert_eq!(by_host.len(), 3, "{plan:?}");
+        for old in [a, b] {
+            let h = by_host[&old.to_string()];
+            assert!(!h.ok);
+            assert_eq!(h.error.as_deref(), Some(OLD_DAEMON), "{h:?}");
+        }
+        assert!(by_host[&c.to_string()].ok, "{plan:?}");
+        drop((ga, gb, gc));
+        assert_eq!(
+            (sa.await.unwrap(), sb.await.unwrap(), sc.await.unwrap()),
+            (1, 1, 1),
+            "the plan asked each host once, as an apply would reach it"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_apply_handed_to_an_old_daemon_refuses_that_host_with_the_plans_sentence() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let p = platform(&tenant).await;
+        let [a, b, c] = p.hosts;
+        let [serving, on_b, on_c] = p.members;
+        let edges: Vec<_> = [a, b, c]
+            .iter()
+            .map(|h| old_daemon(&p.w.registry, *h))
+            .collect();
+        let me = member(&p.w, serving, a, &p.store);
+        let peers = [
+            draining(member(&p.w, on_b, b, &p.store)),
+            draining(member(&p.w, on_c, c, &p.store)),
+        ];
+
+        let run = me.run(&tenant, "motd", false, &bearer()).await.unwrap();
+
+        // B and C are applied by the serving node with the caller's bearer;
+        // A, its own host, is handed off and reaches A's daemon attested.
+        assert_eq!(run.failed_hosts, 1, "{run:?}");
+        let own = run
+            .hosts
+            .iter()
+            .find(|h| h.node_id == a.to_string())
+            .expect("A is reported");
+        assert_eq!(own.error.as_deref(), Some(OLD_DAEMON), "{own:?}");
+        assert_eq!(own.applied_version, None);
+        for t in peers {
+            t.abort();
+        }
+        for (guard, sent) in edges {
+            drop(guard);
+            assert_eq!(sent.await.unwrap(), 1);
+        }
     }
 }
