@@ -514,6 +514,36 @@ fn init_logging(level: &str, config: Option<&LoggingConfig>) -> Result<Option<Sd
 mod cli_tests {
     use super::*;
 
+    /// A spoke's SSH port is `--ssh-port`, never the global `--port` (the
+    /// API's port): `--port 22` once sent the CLI to the API on port 22.
+    #[test]
+    fn a_spokes_ssh_port_is_not_the_api_port() {
+        let cli = Cli::try_parse_from([
+            "aegis",
+            "--workspace",
+            "t-465fa94f-36a6-464b-b82d-88f2bc07b03e",
+            "edge",
+            "spoke",
+            "register",
+            "--name",
+            "aegis-node-1",
+            "--hub",
+            "8b37f62b-2139-491a-8275-cddfc66d9559",
+            "--address",
+            "10.121.0.11",
+            "--ssh-port",
+            "2222",
+            "--user",
+            "root",
+            "--host-key",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFNxPN0O+zNATKt9Ra8qfu4if/1f/1iBnxTE5gMfyuC2",
+            "--ssh-key",
+            "hubs/ring#private_key",
+        ])
+        .unwrap();
+        assert_eq!(cli.port, None, "the API port is untouched");
+    }
+
     /// `--workspace` is global: it is accepted after any subcommand.
     #[test]
     fn workspace_is_a_global_flag() {

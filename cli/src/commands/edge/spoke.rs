@@ -27,8 +27,8 @@ pub enum SpokeCommand {
         /// Its address, as the hub dials it.
         #[arg(long)]
         address: String,
-        /// Its SSH port.
-        #[arg(long)]
+        /// Its SSH port (default 22). Not `--port`, which is the API's.
+        #[arg(long = "ssh-port", id = "ssh_port")]
         port: Option<u16>,
         /// The SSH user. A user other than root applies under `sudo -n`.
         #[arg(long)]
@@ -211,6 +211,30 @@ mod tests {
         assert_eq!(args["daemon"], "ea3fcadf-af4f-4ef2-8e8f-3a8abb6f73e9");
         assert_eq!(args["tags"], json!(["member"]));
         assert!(args.get("port").is_none(), "no port: the tool's default");
+
+        let with_port = Cli::try_parse_from([
+            "spoke",
+            "register",
+            "--name",
+            "a",
+            "--hub",
+            "h",
+            "--address",
+            "x",
+            "--ssh-port",
+            "2222",
+            "--user",
+            "root",
+            "--host-key",
+            "ssh-ed25519 AAAA",
+            "--ssh-key",
+            "hubs/ring#private_key",
+        ])
+        .unwrap();
+        assert_eq!(
+            register_arguments(&with_port.command).unwrap()["port"],
+            2222
+        );
         // The tool resolves the tenant from the session; the CLI never sends one.
         assert!(args.get("tenant_id").is_none() && args.get("tenant").is_none());
     }
