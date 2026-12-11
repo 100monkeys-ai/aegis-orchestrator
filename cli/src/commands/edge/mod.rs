@@ -64,10 +64,10 @@ pub enum EdgeCommand {
     /// OS-level service unit management (install/uninstall/status/restart/logs).
     #[command(subcommand)]
     Service(service::ServiceCommand),
-    /// A workspace's hub rings: hubs that heal their own ring (ADR-157 D10).
+    /// A workspace's hub rings: hubs that heal their own ring.
     #[command(subcommand)]
     Ring(ring::RingCommand),
-    /// The hosts a workspace's hubs reach over SSH (ADR-157 D10).
+    /// The hosts a workspace's hubs reach over SSH.
     #[command(subcommand)]
     Spoke(spoke::SpokeCommand),
     /// Apply a host state from standard input (run on a spoke by its hub).
