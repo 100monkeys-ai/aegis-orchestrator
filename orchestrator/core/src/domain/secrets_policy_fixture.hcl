@@ -4,20 +4,24 @@ path "secret/data/aegis/*" {
 path "secret/metadata/aegis/*" {
   capabilities = ["list", "read", "delete"]
 }
-path "tenant-+/kv/data/*" {
-  capabilities = ["create", "read", "update", "delete", "list"]
-}
-path "tenant-+/kv/metadata/*" {
-  capabilities = ["list", "read", "delete"]
-}
 # A person's tenant (u-<hex>) keeps its credentials in its realm's mount,
 # tenant-zaru-consumer/kv, at users/<tenant>/<user>/credentials/<id>
-# (AEGIS ADR-056, ADR-125 Update). "+" matches only a whole path segment,
-# so the two rules above admit no tenant-<slug> mount.
+# (AEGIS ADR-056, ADR-125 Update).
 path "tenant-zaru-consumer/kv/data/users/*" {
   capabilities = ["create", "read", "update", "delete", "list"]
 }
 path "tenant-zaru-consumer/kv/metadata/users/*" {
+  capabilities = ["list", "read", "delete"]
+}
+# A team's tenant (t-<id>) is of the same realm and keeps its secrets
+# there under teams/<tenant>/ (its credential bindings, its host state
+# secrets): the orchestrator adds that prefix to every team path. The rules
+# that stood here, "tenant-+/kv/...", granted nothing, because "+" matches
+# only a whole path segment, so every team's secret write was refused.
+path "tenant-zaru-consumer/kv/data/teams/*" {
+  capabilities = ["create", "read", "update", "delete", "list"]
+}
+path "tenant-zaru-consumer/kv/metadata/teams/*" {
   capabilities = ["list", "read", "delete"]
 }
 # A declared confidential client keeps the tokens of its own sessions in its
