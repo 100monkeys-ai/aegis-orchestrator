@@ -682,7 +682,10 @@ impl HostStateService {
             })?;
         // D6 kept exactly: whatever was decided elsewhere, this node never
         // applies its own host.
-        self.refuse_own_host(&format!("host state {}", row.state_name), &[target.clone()])?;
+        self.refuse_own_host(
+            &format!("host state {}", row.state_name),
+            std::slice::from_ref(&target),
+        )?;
         let principal = HostStatePrincipal::Attested {
             principal: row.principal.clone(),
             via: "host_state_handoff",
