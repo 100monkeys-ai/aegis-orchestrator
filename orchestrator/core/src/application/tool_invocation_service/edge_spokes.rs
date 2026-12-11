@@ -8,12 +8,15 @@
 //! read, and a hub reaches only its own tenant's spokes. A release or a
 //! bootstrap runs on the hub under the edge's own security context, attested
 //! as the caller through this MCP call (D12), and waits for its person's
-//! approval: it changes hosts.
+//! approval: it changes hosts. A tenant's hub rings are declared and read
+//! here too, over the service the `/v1/edge/rings` routes use.
 
 use super::*;
 use crate::application::edge::issue_enrollment_token::{EnrollmentCaller, EnrollmentTokenIssuer};
+use crate::application::edge::manage_rings::RingView;
 use crate::application::edge::manage_spokes::{ManageSpokesService, SpokeError};
 use crate::application::host_state_service::HostStatePrincipal;
+use crate::domain::edge_ring::HubRingDeclaration;
 use crate::domain::edge_spoke::{DaemonRelease, Spoke, SpokeRegistration};
 use crate::domain::iam::{TenantScope, UserIdentity};
 use crate::domain::shared_kernel::NodeId;
@@ -34,6 +37,15 @@ pub(super) const EDGE_SPOKE_TOOLS: [&str; 6] = [
     DAEMON_RELEASE_TOOL,
 ];
 
+/// A tenant's hub rings (ADR-157 Update R1 to R6): declared over its hubs
+/// once each member is a spoke of every other member's hub, and read.
+pub(super) const EDGE_RING_TOOLS: [&str; 3] = [
+    "aegis.edge.ring.declare",
+    "aegis.edge.ring.list",
+    "aegis.edge.ring.get",
+];
+
+const NO_RINGS: &str = "Hub rings are not available on this node.";
 const NO_SPOKES: &str = "Spokes are not available on this node.";
 const NO_HOST_STATES: &str = "Daemon release and bootstrap are not available on this node.";
 
@@ -87,6 +99,14 @@ impl ToolInvocationService {
 
     /// The issuer `aegis.edge.spoke.bootstrap` takes its enrollment token
     /// from, the one `/v1/edge/enrollment-tokens` uses.
+    pub fn with_ring_service(
+        mut self,
+        service: Arc<crate::application::edge::manage_rings::ManageRingsService>,
+    ) -> Self {
+        self.ring_service = Some(service);
+        self
+    }
+
     pub fn with_enrollment_token_issuer(mut self, issuer: Arc<dyn EnrollmentTokenIssuer>) -> Self {
         self.enrollment_token_issuer = Some(issuer);
         self
@@ -128,6 +148,11 @@ impl ToolInvocationService {
             via: VIA,
             reference: execution_id.to_string(),
         };
+        let rings = || {
+            self.ring_service
+                .as_ref()
+                .ok_or_else(|| NO_RINGS.to_string())
+        };
         let spokes = || {
             self.spoke_service
                 .as_ref()
@@ -150,6 +175,29 @@ impl ToolInvocationService {
                     .await
                     .map_err(spoke_sentence)?;
                 Ok(json!({ "spoke": spoke_view(&spoke) }))
+            }
+            "aegis.edge.ring.declare" => {
+                let mut fields = args.as_object().cloned().unwrap_or_default();
+                fields.remove("tenant_id");
+                fields.remove("tenant");
+                let declaration: HubRingDeclaration = serde_json::from_value(Value::Object(fields))
+                    .map_err(|e| format!("the ring is not valid: {e}"))?;
+                let state = rings()?
+                    .declare(tenant, declaration, &actor)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "ring": RingView::of(&state) }))
+            }
+            "aegis.edge.ring.list" => {
+                let list = rings()?.list(tenant).await.map_err(|e| e.to_string())?;
+                Ok(json!({ "rings": list.iter().map(RingView::of).collect::<Vec<_>>() }))
+            }
+            "aegis.edge.ring.get" => {
+                let raw = args.get("ring_id").and_then(Value::as_str).unwrap_or("");
+                let id =
+                    uuid::Uuid::parse_str(raw).map_err(|_| format!("{raw:?} is not a ring id"))?;
+                let state = rings()?.get(tenant, &id).await.map_err(|e| e.to_string())?;
+                Ok(json!({ "ring": RingView::of(&state) }))
             }
             "aegis.edge.spoke.list" => {
                 let list = spokes()?.list(tenant).await.map_err(spoke_sentence)?;

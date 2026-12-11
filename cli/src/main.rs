@@ -308,7 +308,9 @@ async fn main() -> Result<()> {
             commands::node::handle_command(command, cli.config, &local_host, local_port, cli.output)
                 .await
         }
-        Some(Commands::Edge(args)) => commands::edge::run(args, cli.output).await,
+        Some(Commands::Edge(args)) => {
+            commands::edge::run(args, cli.output, &api_host, api_port).await
+        }
         Some(Commands::Config { command }) => {
             commands::config::handle_command(command, cli.config, cli.output).await
         }

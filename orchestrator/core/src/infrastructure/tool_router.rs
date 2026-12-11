@@ -270,6 +270,9 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.edge.spoke.list", "Lists your spokes: each with its hub, address, user, pinned host key, key path and the daemon it runs.").skip_judge(),
     BuiltinToolDefinition::new("aegis.edge.spoke.get", "Returns one of your spokes by spoke_id.").skip_judge(),
     BuiltinToolDefinition::new("aegis.edge.spoke.delete", "Removes one of your spokes by spoke_id. The host itself is not touched."),
+    BuiltinToolDefinition::new("aegis.edge.ring.declare", "Declares a hub ring over your hub edges (name, members in ring order, optional grace_seconds and hold_seconds, default 120 and 600): each member is reached by the one before it, the first by the last. Refused, with every reason, unless each member is one of your edges declaring ssh-hub and already a spoke of every other member's hub."),
+    BuiltinToolDefinition::new("aegis.edge.ring.list", "Lists your hub rings: each with its members in order, and for each member whether the ring counts it live and the hub that reaches it now.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.edge.ring.get", "Returns one of your hub rings by ring_id, with each member's live state and the hub that reaches it now.").skip_judge(),
     BuiltinToolDefinition::new("aegis.edge.spoke.bootstrap", "Bootstraps a spoke by spoke_id: its hub installs the edge daemon release (an https url and its sha256) there and enrolls it in your workspace, as a hub when ssh_hub is true. Waits for your approval.").requires_approval(),
     BuiltinToolDefinition::new("aegis.edge.daemon.release", "Installs an edge daemon release (an https url and its sha256) on every host the target names, one at a time, each by a hub that is not the daemon being replaced; stops at the first failure. Waits for your approval.").requires_approval(),
     BuiltinToolDefinition::new("aegis.secret.write", "Stores a secret's field in your workspace's vault: the workspace store (secrets/<path>, which a workflow step names as ((secret.PATH#FIELD))) or the host-state store (host-states/<path>, which a host state or a spoke names as path#field). Waits for your approval on every write; you see the path, the field, the value's length and its SHA-256 fingerprint, never the value, which is never logged, returned or read back.").requires_approval(),
@@ -570,7 +573,24 @@ impl ToolRouter {
                 "required": ["registration"]
             }),
             "aegis.edge.spoke.register" => Self::schema_aegis_edge_spoke_register(),
-            "aegis.edge.spoke.list" => json!({ "type": "object", "properties": {} }),
+            "aegis.edge.spoke.list" | "aegis.edge.ring.list" => {
+                json!({ "type": "object", "properties": {} })
+            }
+            "aegis.edge.ring.declare" => json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The ring's name, unique in your workspace." },
+                    "members": { "type": "array", "items": { "type": "string" }, "description": "Your hub edges' node ids, in ring order: each is reached by the one before it, the first by the last." },
+                    "grace_seconds": { "type": "integer", "description": "How long a member's hub is down before its predecessor reaches it. Default 120." },
+                    "hold_seconds": { "type": "integer", "description": "How long a hub is back before it reaches its member again. Default 600." }
+                },
+                "required": ["name", "members"]
+            }),
+            "aegis.edge.ring.get" => json!({
+                "type": "object",
+                "properties": { "ring_id": { "type": "string", "description": "The ring's id." } },
+                "required": ["ring_id"]
+            }),
             "aegis.edge.spoke.get" | "aegis.edge.spoke.delete" => json!({
                 "type": "object",
                 "properties": { "spoke_id": { "type": "string", "description": "The spoke's id." } },
@@ -3468,6 +3488,9 @@ mod tests {
         // ADR-157 D10: a tenant's spokes, read only.
         "aegis.edge.spoke.list",
         "aegis.edge.spoke.get",
+        // ADR-157 D10: a tenant's hub rings, read only.
+        "aegis.edge.ring.list",
+        "aegis.edge.ring.get",
         // A tenant's secret names, never a value.
         "aegis.secret.list",
     ];
