@@ -169,6 +169,12 @@ async fn only_entries_whose_owner_is_gone_are_deleted_and_a_second_run_finds_non
             format!("{person_root}/sub-1/executions/{gone_run}"),
         ),
         (realm.to_string(), format!("{team_root}/webhooks/gone")),
+        // The realm's own tenant keeps its people's paths in its mount
+        // under users/zaru-consumer/.
+        (
+            realm.to_string(),
+            format!("users/zaru-consumer/sub-3/credentials/{}", Uuid::new_v4()),
+        ),
         (
             format!("tenant-{ORG}/kv"),
             format!("users/{ORG}/sub-2/credentials/{}", Uuid::new_v4()),
@@ -189,7 +195,7 @@ async fn only_entries_whose_owner_is_gone_are_deleted_and_a_second_run_finds_non
     let reconcile = VaultOrphans::new(store.clone(), owners);
 
     let dry = reconcile.run(false).await.unwrap();
-    assert_eq!(dry.orphaned, 4, "{dry:?}");
+    assert_eq!(dry.orphaned, 5, "{dry:?}");
     assert_eq!(dry.deleted, 0);
     for (mount, path) in kept.iter().chain(orphaned.iter()) {
         assert!(
@@ -208,6 +214,15 @@ async fn only_entries_whose_owner_is_gone_are_deleted_and_a_second_run_finds_non
     );
     assert_eq!(count(&dry, "webhook_source", TEAM, Outcome::Orphaned), 1);
     assert_eq!(count(&dry, "credential_binding", ORG, Outcome::Orphaned), 1);
+    assert_eq!(
+        count(
+            &dry,
+            "credential_binding",
+            "zaru-consumer",
+            Outcome::Orphaned
+        ),
+        1
+    );
     assert_eq!(
         count(&dry, "host_state_secret", TEAM, Outcome::NotReconciled),
         1
@@ -236,7 +251,7 @@ async fn only_entries_whose_owner_is_gone_are_deleted_and_a_second_run_finds_non
     }
 
     let applied = reconcile.run(true).await.unwrap();
-    assert_eq!((applied.orphaned, applied.deleted), (4, 4), "{applied:?}");
+    assert_eq!((applied.orphaned, applied.deleted), (5, 5), "{applied:?}");
     for (mount, path) in &kept {
         assert!(exists(&store, mount, path).await, "{path} was deleted");
     }
@@ -269,4 +284,141 @@ async fn an_owner_that_cannot_be_read_keeps_its_entry() {
         1
     );
     assert!(exists(&store, REALM_MOUNT, &path).await);
+}
+
+/// A store that refuses to list one mount, as OpenBao refuses a mount the
+/// platform's policy does not admit (403), and is otherwise the test store.
+struct RefusingMount {
+    inner: TestSecretStore,
+    refused: &'static str,
+}
+
+#[async_trait]
+impl SecretStore for RefusingMount {
+    async fn read(
+        &self,
+        engine: &str,
+        path: &str,
+    ) -> Result<HashMap<String, SensitiveString>, crate::domain::secrets::SecretsError> {
+        self.inner.read(engine, path).await
+    }
+    async fn write(
+        &self,
+        engine: &str,
+        path: &str,
+        secret: HashMap<String, SensitiveString>,
+    ) -> Result<(), crate::domain::secrets::SecretsError> {
+        self.inner.write(engine, path, secret).await
+    }
+    async fn generate_dynamic(
+        &self,
+        engine: &str,
+        role: &str,
+    ) -> Result<crate::domain::secrets::DomainDynamicSecret, crate::domain::secrets::SecretsError>
+    {
+        self.inner.generate_dynamic(engine, role).await
+    }
+    async fn renew_lease(
+        &self,
+        lease_id: &str,
+        increment: std::time::Duration,
+    ) -> Result<std::time::Duration, crate::domain::secrets::SecretsError> {
+        self.inner.renew_lease(lease_id, increment).await
+    }
+    async fn revoke_lease(
+        &self,
+        lease_id: &str,
+    ) -> Result<(), crate::domain::secrets::SecretsError> {
+        self.inner.revoke_lease(lease_id).await
+    }
+    async fn transit_sign(
+        &self,
+        key_name: &str,
+        data: &[u8],
+    ) -> Result<String, crate::domain::secrets::SecretsError> {
+        self.inner.transit_sign(key_name, data).await
+    }
+    async fn transit_verify(
+        &self,
+        key_name: &str,
+        data: &[u8],
+        signature: &str,
+    ) -> Result<bool, crate::domain::secrets::SecretsError> {
+        self.inner.transit_verify(key_name, data, signature).await
+    }
+    async fn transit_encrypt(
+        &self,
+        key_name: &str,
+        plaintext: &[u8],
+    ) -> Result<String, crate::domain::secrets::SecretsError> {
+        self.inner.transit_encrypt(key_name, plaintext).await
+    }
+    async fn transit_decrypt(
+        &self,
+        key_name: &str,
+        ciphertext: &str,
+    ) -> Result<Vec<u8>, crate::domain::secrets::SecretsError> {
+        self.inner.transit_decrypt(key_name, ciphertext).await
+    }
+    async fn delete(
+        &self,
+        engine: &str,
+        path: &str,
+    ) -> Result<(), crate::domain::secrets::SecretsError> {
+        self.inner.delete(engine, path).await
+    }
+    async fn list(
+        &self,
+        engine: &str,
+        prefix: &str,
+    ) -> Result<Vec<String>, crate::domain::secrets::SecretsError> {
+        if engine == self.refused {
+            return Err(crate::domain::secrets::SecretsError::ConfigError(
+                "403 permission denied".to_string(),
+            ));
+        }
+        self.inner.list(engine, prefix).await
+    }
+}
+
+/// An organisation's mount the platform may not list is reported as
+/// undetermined, and the rest of the walk goes on: one unreadable mount
+/// neither stops the reconciliation nor deletes anything in it.
+#[tokio::test]
+async fn an_organisation_mount_that_cannot_be_listed_is_reported_and_the_walk_goes_on() {
+    let inner = TestSecretStore::new();
+    let gone = format!("users/{PERSON}/sub-1/credentials/{}", Uuid::new_v4());
+    put(&inner, REALM_MOUNT, &gone).await;
+    let store = Arc::new(RefusingMount {
+        inner,
+        refused: "tenant-acme/kv",
+    });
+    let reconcile = VaultOrphans::new(store.clone(), Arc::new(Owners::default()));
+
+    let report = reconcile.run(true).await.unwrap();
+
+    assert_eq!(
+        count(&report, "mount", ORG, Outcome::Undetermined),
+        1,
+        "{report:?}"
+    );
+    assert_eq!((report.orphaned, report.deleted), (1, 1), "{report:?}");
+    assert!(store.inner.read(REALM_MOUNT, &gone).await.is_err());
+}
+
+/// The periodic check only counts: it deletes nothing, and answers how many
+/// entries have no owner so the duty can alert when that is above zero.
+#[tokio::test]
+async fn the_periodic_check_counts_and_never_deletes() {
+    let store = Arc::new(TestSecretStore::new());
+    let gone = format!("users/{PERSON}/sub-1/credentials/{}", Uuid::new_v4());
+    put(&store, REALM_MOUNT, &gone).await;
+    let reconcile = VaultOrphans::new(store.clone(), Arc::new(Owners::default()));
+
+    assert_eq!(reconcile.check().await.unwrap(), 1);
+    assert!(
+        exists(&store, REALM_MOUNT, &gone).await,
+        "the check deleted"
+    );
+    assert_eq!(reconcile.check().await.unwrap(), 1);
 }

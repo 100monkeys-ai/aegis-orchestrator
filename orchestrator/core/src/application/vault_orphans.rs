@@ -28,7 +28,9 @@
 //! - any entry whose kind or owner cannot be determined, including when an
 //!   owner lookup fails.
 //!
-//! The platform's own mount (`aegis-system`) is never listed. Nothing here
+//! The platform's own mount (`aegis-system`) is never listed. An
+//! organisation's mount that cannot be listed is reported as one
+//! undetermined `mount` row, and the walk goes on. Nothing here
 //! reads, logs or answers a value or a name: the report counts per kind,
 //! tenant and outcome.
 
@@ -40,6 +42,10 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::domain::secrets::{SecretStore, SecretsError};
+
+/// How often the `vault-orphan-report` duty counts the entries whose owner
+/// is gone.
+pub const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 
 /// The realm mount every person's and team's secrets live in.
 pub const REALM_MOUNT: &str = "tenant-zaru-consumer/kv";
@@ -226,6 +232,11 @@ impl VaultOrphans {
                     {
                         (t.to_string(), Some(rel.to_string()))
                     }
+                    // The realm's own tenant keeps its people's paths at
+                    // users/zaru-consumer/…, read as any tenant's own mount.
+                    Some(("zaru-consumer", _)) if path.starts_with("users/") => {
+                        ("zaru-consumer".to_string(), Some(path.clone()))
+                    }
                     _ => ("zaru-consumer".to_string(), None),
                 },
                 Some(("clients", _)) => ("zaru-consumer".to_string(), Some(String::new())),
@@ -238,8 +249,23 @@ impl VaultOrphans {
                 continue;
             }
             let mount = format!("tenant-{slug}/kv");
-            for path in leaves(self.store.as_ref(), &mount, "").await? {
-                entries.push((mount.clone(), path.clone(), slug.clone(), Some(path)));
+            // A mount the platform may not list (the policy admits only the
+            // realm's and its own) is reported, and the walk goes on.
+            match leaves(self.store.as_ref(), &mount, "").await {
+                Ok(paths) => {
+                    for path in paths {
+                        entries.push((mount.clone(), path.clone(), slug.clone(), Some(path)));
+                    }
+                }
+                Err(_) => {
+                    *counts
+                        .entry(ReportKey {
+                            kind: "mount",
+                            tenant: slug.clone(),
+                            outcome: Outcome::Undetermined,
+                        })
+                        .or_default() += 1;
+                }
             }
         }
 
@@ -277,6 +303,32 @@ impl VaultOrphans {
             })
             .collect();
         Ok(report)
+    }
+
+    /// The periodic check (the `vault-orphan-report` duty): a dry run that
+    /// only counts. It deletes nothing. Above zero it logs at error level and
+    /// sets `aegis_vault_orphaned_entries`, so an alert can fire; the count
+    /// is the gauge's value either way.
+    pub async fn check(&self) -> anyhow::Result<usize> {
+        let report = self.run(false).await?;
+        metrics::gauge!("aegis_vault_orphaned_entries").set(report.orphaned as f64);
+        if report.orphaned > 0 {
+            let by_kind: BTreeMap<&str, usize> = report
+                .rows
+                .iter()
+                .filter(|r| r.outcome == Outcome::Orphaned)
+                .fold(BTreeMap::new(), |mut m, r| {
+                    *m.entry(r.kind).or_default() += r.count;
+                    m
+                });
+            tracing::error!(
+                orphaned = report.orphaned,
+                ?by_kind,
+                "vault entries whose owning record is gone: a delete did not reach the vault; \
+                 `aegis daemon vault-orphans` reports them and --apply deletes them"
+            );
+        }
+        Ok(report.orphaned)
     }
 
     async fn outcome_of(&self, tenant: &str, kind: &EntryKind) -> Outcome {
