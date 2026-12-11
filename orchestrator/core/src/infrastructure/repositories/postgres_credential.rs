@@ -612,12 +612,35 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
     // -----------------------------------------------------------------------
 
     async fn delete(&self, id: &CredentialBindingId) -> anyhow::Result<()> {
-        // credential_grants rows cascade-delete via ON DELETE CASCADE.
-        sqlx::query("DELETE FROM credential_bindings WHERE id = $1")
-            .bind(id.0)
-            .execute(&self.pool)
+        // credential_grants rows cascade-delete via ON DELETE CASCADE. The
+        // binding's secret is owed in the same transaction (migration 077):
+        // the row is never gone while its secret is not.
+        let failed =
+            |e: sqlx::Error| anyhow::anyhow!("Failed to delete credential binding {id}: {e}");
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let gone = sqlx::query(
+            "DELETE FROM credential_bindings WHERE id = $1 RETURNING tenant_id, secret_path",
+        )
+        .bind(id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        if let Some(row) = gone {
+            let tenant: String = row.try_get("tenant_id").map_err(failed)?;
+            let path: String = row.try_get("secret_path").map_err(failed)?;
+            let tenant = TenantId::from_string(&tenant)
+                .map_err(|e| anyhow::anyhow!("credential binding {id} has tenant {tenant}: {e}"))?;
+            let at = SecretPath::for_tenant(tenant, "kv", path);
+            super::postgres_vault_delete_queue::enqueue(
+                &mut tx,
+                &at.effective_mount(),
+                &at.path,
+                false,
+            )
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to delete credential binding {}: {e}", id))?;
+            .map_err(failed)?;
+        }
+        tx.commit().await.map_err(failed)?;
         Ok(())
     }
 
