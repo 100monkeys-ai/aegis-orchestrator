@@ -246,7 +246,14 @@ async fn only_entries_whose_owner_is_gone_are_deleted_and_a_second_run_finds_non
         "the platform's mount was walked: {dry:?}"
     );
     let shown = serde_json::to_string(&dry).unwrap();
-    for name in ["edge-hub", "kept", "gone", "sub-1", "client-1", "stray-entry"] {
+    for name in [
+        "edge-hub",
+        "kept",
+        "gone",
+        "sub-1",
+        "client-1",
+        "stray-entry",
+    ] {
         assert!(!shown.contains(name), "the report names {name}: {shown}");
     }
 
