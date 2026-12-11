@@ -178,7 +178,10 @@ pub(crate) async fn wait_for_answer(
     let client = session.client();
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        let response = client
+        // A read the network, the gateway or the server fails (a 5xx, a 524
+        // timeout) says nothing about the request, which still waits; only a
+        // refusal (a 4xx) ends the wait. The deadline bounds the rest.
+        let sent = client
             .request(
                 reqwest::Method::GET,
                 // No `status`: every request of the person (ADR-126 D4), decided
@@ -186,22 +189,22 @@ pub(crate) async fn wait_for_answer(
                 format!("{}/v1/tool-approvals", client.base_url()),
             )
             .send()
-            .await
-            .context("Failed to read your approvals")?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let body: Value = response.json().await.unwrap_or(Value::Null);
-            anyhow::bail!(
-                "Your approvals could not be read ({status}): {}",
-                crate::daemon::seal_client::refusal_sentence(&body)
-            );
-        }
-        let body: Value = response
-            .json()
-            .await
-            .context("Failed to read your approvals")?;
+            .await;
+        let body: Option<Value> = match sent {
+            Ok(response) if response.status().is_success() => response.json().await.ok(),
+            Ok(response) if response.status().is_client_error() => {
+                let status = response.status();
+                let body: Value = response.json().await.unwrap_or(Value::Null);
+                anyhow::bail!(
+                    "Your approvals could not be read ({status}): {}",
+                    crate::daemon::seal_client::refusal_sentence(&body)
+                );
+            }
+            Ok(_) | Err(_) => None,
+        };
         let found = body
-            .get("requests")
+            .as_ref()
+            .and_then(|b| b.get("requests"))
             .and_then(Value::as_array)
             .and_then(|all| {
                 all.iter()
@@ -651,5 +654,83 @@ mod tests {
         assert_eq!(f.arguments.len(), 1, "the write was sent more than once");
         assert_eq!(f.arguments[0]["value"], "Mk7-secret-value");
         assert!(f.reads >= 2, "the answer was not waited for");
+    }
+
+    /// The approval reads answer `first` (a status code) the first time,
+    /// then pending, then the decision.
+    async fn session_whose_first_read_answers(first: u16) -> (SealSession, Shared) {
+        let fake: Shared = Default::default();
+        let reads = move |axum::extract::State(fake): axum::extract::State<Shared>| async move {
+            let mut f = fake.lock().unwrap();
+            f.reads += 1;
+            match f.reads {
+                1 => Err(axum::http::StatusCode::from_u16(first).unwrap()),
+                2 => Ok(axum::Json(
+                    json!({"requests": [{"id": "ap-1", "status": "pending"}]}),
+                )),
+                _ => Ok(axum::Json(
+                    json!({"requests": [{"id": "ap-1", "status": "approved_once",
+                        "result": {"written": true, "path": "secrets/a", "field": "f"}}]}),
+                )),
+            }
+        };
+        let app = axum::Router::new()
+            .route("/v1/seal/attest", axum::routing::post(attest))
+            .route("/v1/tool-approvals", axum::routing::get(reads))
+            .with_state(fake.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = crate::daemon::DaemonClient::new("127.0.0.1", addr.port())
+            .unwrap()
+            .with_auth("person-access-token".to_string());
+        let session = SealSession::attest(client, "zaru-pro")
+            .await
+            .expect("attested");
+        (session, fake)
+    }
+
+    /// A read the gateway or the server fails (a 524 timeout, a 502, a 503)
+    /// says nothing about the request, which still waits: the wait goes on
+    /// and reports the decision, rather than abandoning an approved write.
+    #[tokio::test]
+    async fn a_failed_read_of_the_approvals_does_not_end_the_wait() {
+        for status in [524, 502, 503, 500] {
+            let (session, fake) = session_whose_first_read_answers(status).await;
+            let outcome = wait_for_answer(
+                &session,
+                "ap-1",
+                Duration::from_secs(5),
+                Duration::from_millis(10),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("a {status} ended the wait: {e}"));
+            assert_eq!(
+                outcome,
+                Outcome::Done(json!({"written": true, "path": "secrets/a", "field": "f"}))
+            );
+            assert!(fake.lock().unwrap().reads >= 3);
+        }
+    }
+
+    /// A refusal is an answer about the person, not a passing failure: it
+    /// ends the wait at once.
+    #[tokio::test]
+    async fn a_refused_read_of_the_approvals_ends_the_wait() {
+        for status in [401, 403, 404] {
+            let (session, fake) = session_whose_first_read_answers(status).await;
+            let error = wait_for_answer(
+                &session,
+                "ap-1",
+                Duration::from_secs(5),
+                Duration::from_millis(10),
+            )
+            .await
+            .expect_err("a refusal was waited through");
+            assert!(error.to_string().contains(&status.to_string()), "{error}");
+            assert_eq!(fake.lock().unwrap().reads, 1);
+        }
     }
 }
