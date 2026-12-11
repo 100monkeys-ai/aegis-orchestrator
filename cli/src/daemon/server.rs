@@ -2675,9 +2675,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         ),
     };
     let standing_choices = tool_approval_repo.clone();
-    // The `aegis.secret.*` tools' store: a write's value waits here, in
-    // memory, for its person's answer, and is dropped when the request is
-    // settled without running.
+    // The `aegis.secret.*` tools' store: a write's value waits staged in
+    // the tenant's vault for its person's answer, so any node completes it,
+    // and is deleted on every terminal outcome; the expiry duty sweeps
+    // orphans.
     let secret_writes = Arc::new(
         aegis_orchestrator_core::application::secret_write_service::SecretWriteService::new(
             secrets_manager.clone(),

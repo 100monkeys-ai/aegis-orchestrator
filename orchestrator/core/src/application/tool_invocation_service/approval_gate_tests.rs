@@ -2171,7 +2171,11 @@ async fn a_write_held_on_one_node_is_written_when_another_node_takes_the_answer(
     let a = node_of(repo.clone(), vault.clone()).await;
     let b = node_of(repo, vault).await;
     let (_, id) = a.write_secret().await;
-    assert_eq!(a.staged().await.len(), 1, "the value is not staged in the vault");
+    assert_eq!(
+        a.staged().await.len(),
+        1,
+        "the value is not staged in the vault"
+    );
 
     let decided = b
         .decide(id, ToolApprovalDecision::Once)
@@ -2188,7 +2192,10 @@ async fn a_write_held_on_one_node_is_written_when_another_node_takes_the_answer(
             .as_deref(),
         Some(SECRET_VALUE)
     );
-    assert!(a.staged().await.is_empty(), "the staged value outlived its write");
+    assert!(
+        a.staged().await.is_empty(),
+        "the staged value outlived its write"
+    );
 }
 
 #[tokio::test]
@@ -2203,7 +2210,10 @@ async fn a_write_held_on_one_node_is_dropped_when_another_node_denies_it() {
         .await
         .expect("denied on the other node");
 
-    assert!(a.staged().await.is_empty(), "the denied value is still staged");
+    assert!(
+        a.staged().await.is_empty(),
+        "the denied value is still staged"
+    );
     assert_eq!(a.stored_secret("edge-hub").await, None);
 }
 
@@ -2219,7 +2229,10 @@ async fn a_write_held_on_one_node_is_dropped_when_another_node_expires_it() {
         .sweep_at(chrono::Utc::now() + chrono::Duration::hours(73))
         .await;
 
-    assert!(a.staged().await.is_empty(), "the expired value is still staged");
+    assert!(
+        a.staged().await.is_empty(),
+        "the expired value is still staged"
+    );
     assert!(b.decide(id, ToolApprovalDecision::Once).await.is_err());
     assert_eq!(a.stored_secret("edge-hub").await, None);
 }
@@ -2237,12 +2250,19 @@ async fn a_staged_value_orphaned_past_expiry_is_swept() {
     assert_eq!(h.staged().await.len(), 2);
 
     h.approvals.sweep_at(chrono::Utc::now()).await;
-    assert_eq!(h.staged().await.len(), 2, "a value inside its time was swept");
+    assert_eq!(
+        h.staged().await.len(),
+        2,
+        "a value inside its time was swept"
+    );
 
     h.approvals
         .sweep_at(chrono::Utc::now() + chrono::Duration::hours(73))
         .await;
-    assert!(h.staged().await.is_empty(), "an orphan past expiry is still staged");
+    assert!(
+        h.staged().await.is_empty(),
+        "an orphan past expiry is still staged"
+    );
 }
 
 #[tokio::test]
@@ -2255,10 +2275,16 @@ async fn a_staged_value_is_held_for_its_person_only() {
         .expect("staged");
 
     assert!(
-        h.secret_writes.take(id, &h.tenant, "user-2").await.is_none(),
+        h.secret_writes
+            .take(id, &h.tenant, "user-2")
+            .await
+            .is_none(),
         "another person took the value"
     );
-    assert!(h.staged().await.is_empty(), "a refused take left the value staged");
+    assert!(
+        h.staged().await.is_empty(),
+        "a refused take left the value staged"
+    );
 }
 
 #[tokio::test]
