@@ -152,7 +152,7 @@ async fn only_entries_whose_owner_is_gone_are_deleted_and_a_second_run_finds_non
             format!("{team_root}/host-states/hubs/ring"),
         ),
         (realm.to_string(), "clients/client-1/tokens/abc".to_string()),
-        (realm.to_string(), "stray/entry".to_string()),
+        (realm.to_string(), "users/stray-entry".to_string()),
         (realm.to_string(), format!("{person_root}/not/a/kind")),
         (
             "aegis-system/kv".to_string(),
@@ -246,7 +246,14 @@ async fn only_entries_whose_owner_is_gone_are_deleted_and_a_second_run_finds_non
         "the platform's mount was walked: {dry:?}"
     );
     let shown = serde_json::to_string(&dry).unwrap();
-    for name in ["edge-hub", "kept", "gone", "sub-1", "client-1", "stray"] {
+    for name in [
+        "edge-hub",
+        "kept",
+        "gone",
+        "sub-1",
+        "client-1",
+        "stray-entry",
+    ] {
         assert!(!shown.contains(name), "the report names {name}: {shown}");
     }
 
@@ -291,6 +298,9 @@ async fn an_owner_that_cannot_be_read_keeps_its_entry() {
 struct RefusingMount {
     inner: TestSecretStore,
     refused: &'static str,
+    /// Also refuse listing this mount's root, as the deployed policy does
+    /// for the realm mount (it admits users/*, teams/* and clients/* only).
+    refused_root: Option<&'static str>,
 }
 
 #[async_trait]
@@ -372,7 +382,7 @@ impl SecretStore for RefusingMount {
         engine: &str,
         prefix: &str,
     ) -> Result<Vec<String>, crate::domain::secrets::SecretsError> {
-        if engine == self.refused {
+        if engine == self.refused || (Some(engine) == self.refused_root && prefix.is_empty()) {
             return Err(crate::domain::secrets::SecretsError::ConfigError(
                 "403 permission denied".to_string(),
             ));
@@ -392,6 +402,7 @@ async fn an_organisation_mount_that_cannot_be_listed_is_reported_and_the_walk_go
     let store = Arc::new(RefusingMount {
         inner,
         refused: "tenant-acme/kv",
+        refused_root: None,
     });
     let reconcile = VaultOrphans::new(store.clone(), Arc::new(Owners::default()));
 
@@ -421,4 +432,37 @@ async fn the_periodic_check_counts_and_never_deletes() {
         "the check deleted"
     );
     assert_eq!(reconcile.check().await.unwrap(), 1);
+}
+
+/// The deployed policy admits listing the realm mount's `users/`, `teams/`
+/// and `clients/` trees, never its root (production, 2026-12-11: the dry
+/// run failed with 403). The walk reads the three trees and finds what is
+/// in each.
+#[tokio::test]
+async fn the_realm_mount_is_walked_by_its_admitted_trees_never_its_root() {
+    let inner = TestSecretStore::new();
+    let gone = format!("users/{PERSON}/sub-1/credentials/{}", Uuid::new_v4());
+    put(&inner, REALM_MOUNT, &gone).await;
+    put(
+        &inner,
+        REALM_MOUNT,
+        "teams/t-465fa94f-36a6-464b-b82d-88f2bc07b03e/host-states/x",
+    )
+    .await;
+    put(&inner, REALM_MOUNT, "clients/zaru-web").await;
+    let store = Arc::new(RefusingMount {
+        inner,
+        refused: "none",
+        refused_root: Some(REALM_MOUNT),
+    });
+    let reconcile = VaultOrphans::new(store.clone(), Arc::new(Owners::default()));
+
+    let report = reconcile
+        .run(false)
+        .await
+        .expect("the root is never listed");
+
+    assert_eq!(report.orphaned, 1, "{report:?}");
+    let total: usize = report.rows.iter().map(|r| r.count).sum();
+    assert_eq!(total, 3, "an entry in each of the three trees: {report:?}");
 }
