@@ -20,8 +20,10 @@ pub mod install_host;
 pub mod keys;
 pub mod logout;
 pub mod ls;
+pub mod ring;
 pub mod selector;
 pub mod service;
+pub mod spoke;
 pub mod status;
 pub mod tag;
 pub mod token;
@@ -62,6 +64,12 @@ pub enum EdgeCommand {
     /// OS-level service unit management (install/uninstall/status/restart/logs).
     #[command(subcommand)]
     Service(service::ServiceCommand),
+    /// A workspace's hub rings: hubs that heal their own ring (ADR-157 D10).
+    #[command(subcommand)]
+    Ring(ring::RingCommand),
+    /// The hosts a workspace's hubs reach over SSH (ADR-157 D10).
+    #[command(subcommand)]
+    Spoke(spoke::SpokeCommand),
     /// Apply a host state from standard input (run on a spoke by its hub).
     #[command(hide = true)]
     HostApply(host_apply::HostApplyArgs),
@@ -71,7 +79,12 @@ pub enum EdgeCommand {
     InstallHost(install_host::InstallHostArgs),
 }
 
-pub async fn run(args: EdgeArgs, output: OutputFormat) -> anyhow::Result<()> {
+pub async fn run(
+    args: EdgeArgs,
+    output: OutputFormat,
+    api_host: &str,
+    api_port: u16,
+) -> anyhow::Result<()> {
     match args.command {
         EdgeCommand::Enroll(a) => enroll::run(a, output).await,
         EdgeCommand::Daemon(a) => daemon::run(a).await,
@@ -84,6 +97,8 @@ pub async fn run(args: EdgeArgs, output: OutputFormat) -> anyhow::Result<()> {
         EdgeCommand::Keys(c) => keys::run(c).await,
         EdgeCommand::Token(c) => token::run(c).await,
         EdgeCommand::Service(c) => service::run(c).await,
+        EdgeCommand::Ring(c) => ring::run(c, api_host, api_port, output).await,
+        EdgeCommand::Spoke(c) => spoke::run(c, api_host, api_port, output).await,
         EdgeCommand::HostApply(a) => host_apply::run(a).await,
         EdgeCommand::InstallHost(a) => install_host::run(a).await,
     }

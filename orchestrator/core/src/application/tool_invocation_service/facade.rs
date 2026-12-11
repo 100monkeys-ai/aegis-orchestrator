@@ -245,6 +245,7 @@ impl ToolInvocationService {
             secret_writes: None,
             provider_state_service: None,
             spoke_service: None,
+            ring_service: None,
             enrollment_token_issuer: None,
             image_generation: None,
             own_server_contexts: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -3450,8 +3451,10 @@ impl ToolInvocationService {
             );
         }
         // AEGIS ADR-157 D10: the tenant's spokes, daemon release and
-        // bootstrap through a hub.
-        if super::edge_spokes::EDGE_SPOKE_TOOLS.contains(&tool_name) {
+        // bootstrap through a hub, and its hub rings.
+        if super::edge_spokes::EDGE_SPOKE_TOOLS.contains(&tool_name)
+            || super::edge_spokes::EDGE_RING_TOOLS.contains(&tool_name)
+        {
             return Some(
                 self.invoke_aegis_edge_spoke_tool(
                     tool_name,

@@ -49,6 +49,57 @@ impl From<RingRepoError> for RingError {
     }
 }
 
+/// A ring as the API shows it: its declared order, and for each member
+/// whether the ring counts it live and the hub that reaches it now.
+#[derive(Debug, serde::Serialize)]
+pub struct RingView {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<String>,
+    pub grace_seconds: u32,
+    pub hold_seconds: u32,
+    pub health: Vec<RingMemberView>,
+    pub created_by: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct RingMemberView {
+    pub node_id: String,
+    pub live: bool,
+    pub settled: bool,
+    pub declared_hub: Option<String>,
+    pub hub: Option<String>,
+    pub hub_since: chrono::DateTime<chrono::Utc>,
+}
+
+impl RingView {
+    pub fn of(state: &RingState) -> RingView {
+        let r = &state.ring;
+        RingView {
+            id: r.id.to_string(),
+            name: r.name.clone(),
+            members: r.members.iter().map(|m| m.to_string()).collect(),
+            grace_seconds: r.grace_seconds,
+            hold_seconds: r.hold_seconds,
+            health: state
+                .health
+                .iter()
+                .map(|h| RingMemberView {
+                    node_id: h.node.to_string(),
+                    live: h.live,
+                    settled: h.settled,
+                    declared_hub: r.declared_hub(&h.node).map(|n| n.to_string()),
+                    hub: h.hub.map(|n| n.to_string()),
+                    hub_since: h.hub_since,
+                })
+                .collect(),
+            created_by: r.created_by.clone(),
+            created_at: r.created_at,
+        }
+    }
+}
+
 pub struct ManageRingsService {
     edges: Arc<dyn EdgeDaemonRepository>,
     spokes: Arc<dyn SpokeRepository>,
