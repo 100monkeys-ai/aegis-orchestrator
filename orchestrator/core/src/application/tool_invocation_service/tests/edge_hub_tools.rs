@@ -141,6 +141,46 @@ impl EdgeGroupRepository for NoGroups {
     }
 }
 
+/// A tenant's edge groups, in memory.
+#[derive(Default)]
+struct Groups(parking_lot::Mutex<Vec<EdgeGroup>>);
+
+#[async_trait]
+impl EdgeGroupRepository for Groups {
+    async fn create(&self, group: &EdgeGroup) -> Result<(), EdgeGroupRepoError> {
+        self.0.lock().push(group.clone());
+        Ok(())
+    }
+    async fn get(&self, id: &EdgeGroupId) -> Result<Option<EdgeGroup>, EdgeGroupRepoError> {
+        Ok(self.0.lock().iter().find(|g| &g.id == id).cloned())
+    }
+    async fn list_by_tenant(&self, t: &TenantId) -> Result<Vec<EdgeGroup>, EdgeGroupRepoError> {
+        Ok(self
+            .0
+            .lock()
+            .iter()
+            .filter(|g| &g.tenant_id == t)
+            .cloned()
+            .collect())
+    }
+    async fn list_all(&self) -> Result<Vec<EdgeGroup>, EdgeGroupRepoError> {
+        Ok(self.0.lock().clone())
+    }
+    async fn update(&self, group: &EdgeGroup) -> Result<(), EdgeGroupRepoError> {
+        let mut all = self.0.lock();
+        let at = all
+            .iter_mut()
+            .find(|g| g.id == group.id)
+            .ok_or(EdgeGroupRepoError::NotFound)?;
+        *at = group.clone();
+        Ok(())
+    }
+    async fn delete(&self, id: &EdgeGroupId) -> Result<(), EdgeGroupRepoError> {
+        self.0.lock().retain(|g| &g.id != id);
+        Ok(())
+    }
+}
+
 struct NoStates;
 
 #[async_trait]
@@ -224,6 +264,7 @@ fn world_with(
     approvals: Option<Arc<crate::application::tool_approval_service::ToolApprovalService>>,
 ) -> World {
     let edges = Arc::new(Edges::default());
+    let groups = Arc::new(Groups::default());
     let spokes = Arc::new(InMemorySpokeRepository::default());
     let registry = EdgeConnectionRegistry::new();
     let resolver = Arc::new(EdgeFleetResolver::new(
@@ -290,6 +331,16 @@ fn world_with(
         registry.clone(),
     )))
     .with_enrollment_token_issuer(issuer.clone())
+    .with_edge_host_services(
+        Arc::new(crate::application::edge::manage_groups::ManageGroupsService::new(groups.clone())),
+        Arc::new(crate::application::edge::manage_tags::ManageTagsService::new(edges.clone())),
+        Arc::new(
+            crate::application::edge::revoke_edge::RevokeEdgeService::new(
+                edges.clone(),
+                registry.clone(),
+            ),
+        ),
+    )
     .with_workflow_execution_repo(runs.clone());
     let service = match approvals {
         Some(approvals) => service.with_tool_approvals(approvals),
@@ -732,7 +783,12 @@ async fn the_tools_are_listed_and_release_and_bootstrap_wait_for_approval() {
     ] {
         assert!(!router.requires_approval(tool), "{tool}");
     }
-    for tool in super::super::edge_spokes::EDGE_SPOKE_TOOLS {
+    for tool in super::super::edge_spokes::EDGE_SPOKE_TOOLS
+        .iter()
+        .chain(super::super::edge_spokes::EDGE_HOST_TOOLS.iter())
+        .chain(["aegis.edge.ring.delete"].iter())
+        .copied()
+    {
         let schema = &listed
             .iter()
             .find(|t| t.name == tool)
@@ -948,4 +1004,140 @@ async fn the_ring_tools_declare_list_and_get_in_the_callers_tenant_only() {
             .contains("is not one of this tenant's edges"),
         "{borrowed}"
     );
+}
+
+/// The edge actions the REST routes had without a tool (seal-on-rest step
+/// 2): an enrollment token, a host's name and tags, a host's revocation,
+/// a group's life, and a ring's removal. Each acts in its caller's tenant
+/// only; another tenant's host, group or ring is not found.
+#[tokio::test]
+async fn the_host_group_ring_and_enrollment_tools_act_in_the_callers_tenant_only() {
+    let w = world();
+
+    // An enrollment token, issued on the orchestrator's SEAL attestation.
+    let issued = call(
+        &w,
+        ALICE,
+        "aegis.edge.enrollment.issue",
+        json!({ "issued_to": "laptop" }),
+    )
+    .await;
+    assert_eq!(issued["token"], TOKEN_MARKER, "{issued}");
+    assert_eq!(
+        issued["controller_endpoint"], "controller:50051",
+        "{issued}"
+    );
+    assert_eq!(w.issuer.tenants(), vec![tenant(ALICE)]);
+    let attested = w.issuer.0.lock()[0].1.clone().expect("an attestation");
+    assert_eq!(attested.method, ISSUE_ENROLLMENT_TOKEN_METHOD);
+
+    // A host's name and tags.
+    let host = edge(&tenant(ALICE), &[]);
+    w.edges.upsert(&host).await.unwrap();
+    let node = host.node_id.to_string();
+    let updated = call(
+        &w,
+        ALICE,
+        "aegis.edge.host.update",
+        json!({ "node_id": node, "name": "laptop-1", "add_tags": ["gpu"] }),
+    )
+    .await;
+    assert_eq!(updated["host"]["name"], "laptop-1", "{updated}");
+    assert_eq!(updated["host"]["tags"], json!(["gpu"]), "{updated}");
+    let stored = w.edges.get(&host.node_id).await.unwrap().unwrap();
+    assert_eq!(stored.display_name, "laptop-1");
+    let foreign = call(
+        &w,
+        BOB,
+        "aegis.edge.host.update",
+        json!({ "node_id": node, "name": "mine" }),
+    )
+    .await;
+    assert!(foreign.get("error").is_some(), "{foreign}");
+
+    // A group's life.
+    let created = call(
+        &w,
+        ALICE,
+        "aegis.edge.group.create",
+        json!({ "name": "gpus", "selector": { "tags": [] } }),
+    )
+    .await;
+    let group = created["group"]["id"]
+        .as_str()
+        .expect("a group")
+        .to_string();
+    assert_eq!(created["group"]["created_by"], ALICE, "{created}");
+    let renamed = call(
+        &w,
+        ALICE,
+        "aegis.edge.group.update",
+        json!({ "group_id": group, "name": "gpu-fleet" }),
+    )
+    .await;
+    assert_eq!(renamed["group"]["name"], "gpu-fleet", "{renamed}");
+    for tool in ["aegis.edge.group.update", "aegis.edge.group.delete"] {
+        let foreign = call(&w, BOB, tool, json!({ "group_id": group, "name": "x" })).await;
+        assert!(foreign.get("error").is_some(), "{tool}: {foreign}");
+    }
+    let deleted = call(
+        &w,
+        ALICE,
+        "aegis.edge.group.delete",
+        json!({ "group_id": group }),
+    )
+    .await;
+    assert_eq!(deleted["deleted"], group, "{deleted}");
+
+    // A ring's removal.
+    let a = edge(&tenant(ALICE), &[SSH_HUB_CAPABILITY]);
+    let b = edge(&tenant(ALICE), &[SSH_HUB_CAPABILITY]);
+    w.edges.upsert(&a).await.unwrap();
+    w.edges.upsert(&b).await.unwrap();
+    trust(&w, ALICE, a.node_id, b.node_id).await;
+    let ring = call(
+        &w,
+        ALICE,
+        "aegis.edge.ring.declare",
+        json!({ "name": "hubs", "members": [a.node_id.to_string(), b.node_id.to_string()] }),
+    )
+    .await;
+    let ring = ring["ring"]["id"].as_str().expect("a ring").to_string();
+    let foreign = call(
+        &w,
+        BOB,
+        "aegis.edge.ring.delete",
+        json!({ "ring_id": ring }),
+    )
+    .await;
+    assert!(foreign.get("error").is_some(), "{foreign}");
+    let gone = call(
+        &w,
+        ALICE,
+        "aegis.edge.ring.delete",
+        json!({ "ring_id": ring }),
+    )
+    .await;
+    assert_eq!(gone["deleted"], ring, "{gone}");
+    let listed = call(&w, ALICE, "aegis.edge.ring.list", json!({})).await;
+    assert_eq!(listed["rings"], json!([]), "{listed}");
+
+    // A host's revocation.
+    let foreign = call(
+        &w,
+        BOB,
+        "aegis.edge.host.revoke",
+        json!({ "node_id": node }),
+    )
+    .await;
+    assert!(foreign.get("error").is_some(), "{foreign}");
+    let revoked = call(
+        &w,
+        ALICE,
+        "aegis.edge.host.revoke",
+        json!({ "node_id": node }),
+    )
+    .await;
+    assert_eq!(revoked["revoked"], node, "{revoked}");
+    assert!(w.edges.get(&host.node_id).await.unwrap().is_none());
 }

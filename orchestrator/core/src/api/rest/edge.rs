@@ -2163,7 +2163,7 @@ mod tests {
     async fn every_edge_and_state_action_route_runs_an_envelope_through_seal() {
         use crate::api::rest::sealed::SEALED_ROUTES;
         const VALUE: &str = "11111111-2222-3333-4444-555555555555";
-        assert_eq!(SEALED_ROUTES.len(), 20);
+        assert_eq!(SEALED_ROUTES.len(), 27);
         for route in SEALED_ROUTES {
             let uri = route
                 .path

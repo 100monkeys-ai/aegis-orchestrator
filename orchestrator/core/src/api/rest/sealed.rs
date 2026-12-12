@@ -704,6 +704,39 @@ mod tests {
         assert_eq!(found("POST", "/v1/agents"), None);
     }
 
+    /// Every sealed action route names a tool the orchestrator has, and
+    /// every edge or state action route the edge router serves is sealed
+    /// but the preview, which acts on nothing.
+    #[test]
+    fn every_sealed_route_names_a_builtin_tool() {
+        use crate::infrastructure::tool_router::BuiltinToolDefinition;
+        for route in SEALED_ROUTES {
+            assert!(
+                BuiltinToolDefinition::lookup(route.tool).is_some(),
+                "{} {} names {}, which is not a tool",
+                route.method,
+                route.path,
+                route.tool
+            );
+        }
+        for (method, path) in [
+            ("POST", "/v1/edge/enrollment-tokens"),
+            ("PATCH", "/v1/edge/hosts/{id}"),
+            ("DELETE", "/v1/edge/hosts/{id}"),
+            ("POST", "/v1/edge/groups"),
+            ("PATCH", "/v1/edge/groups/{id}"),
+            ("DELETE", "/v1/edge/groups/{id}"),
+            ("DELETE", "/v1/edge/rings/{id}"),
+        ] {
+            assert!(
+                SEALED_ROUTES
+                    .iter()
+                    .any(|r| r.method == method && r.path == path),
+                "{method} {path} is not sealed"
+            );
+        }
+    }
+
     /// Records each call and answers with what it was given.
     struct Pipeline {
         answer: Mutex<Option<Result<Value, SealSessionError>>>,
