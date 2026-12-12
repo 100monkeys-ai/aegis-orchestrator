@@ -211,6 +211,8 @@ struct World {
     spokes: Arc<InMemorySpokeRepository>,
     runs: Arc<InMemoryWorkflowExecutionRepository>,
     issuer: Arc<Issuer>,
+    /// The inner envelope of every call a hub stand-in was sent.
+    inner: Arc<parking_lot::Mutex<Vec<crate::infrastructure::aegis_cluster_proto::SealEnvelope>>>,
 }
 
 fn world() -> World {
@@ -233,7 +235,17 @@ fn world_with(
         spokes.clone(),
     ));
     let dispatch = Arc::new(DispatchToEdgeService::new(edges.clone(), registry.clone()));
-    let dispatcher = Arc::new(FleetDispatcher::new(dispatch, FleetRegistry::new()));
+    let fleets = FleetRegistry::new();
+    let dispatcher = Arc::new(FleetDispatcher::new(dispatch.clone(), fleets.clone()));
+    let edge_router = (
+        dispatch,
+        resolver.clone(),
+        dispatcher.clone(),
+        Arc::new(crate::application::edge::fleet::CancelFleetService::new(
+            fleets,
+            registry.clone(),
+        )),
+    );
     let secrets = Arc::new(
         crate::infrastructure::secrets_manager::SecretsManager::from_store(
             Arc::new(crate::infrastructure::secrets_manager::TestSecretStore::new()),
@@ -290,6 +302,7 @@ fn world_with(
         registry.clone(),
     )))
     .with_enrollment_token_issuer(issuer.clone())
+    .with_edge_router(edge_router.0, edge_router.1, edge_router.2, edge_router.3)
     .with_workflow_execution_repo(runs.clone());
     let service = match approvals {
         Some(approvals) => service.with_tool_approvals(approvals),
@@ -303,6 +316,7 @@ fn world_with(
         spokes,
         runs,
         issuer,
+        inner: Default::default(),
     }
 }
 
@@ -338,6 +352,7 @@ fn hub(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<EdgeCommand>(8);
     let guard = w.registry.register(node, tx);
     let pending = w.registry.pending().clone();
+    let inner = w.inner.clone();
     let task = tokio::spawn(async move {
         let mut seen = Vec::new();
         while let Some(EdgeCommand {
@@ -345,6 +360,7 @@ fn hub(
         }) = rx.recv().await
         {
             let args = crate::application::edge::prost_struct_to_json(inv.args.as_ref().unwrap());
+            inner.lock().extend(inv.seal_envelope.clone());
             let report = reply(&inv.tool_name, &args);
             seen.push((
                 inv.tool_name.clone(),
@@ -948,4 +964,160 @@ async fn the_ring_tools_declare_list_and_get_in_the_callers_tenant_only() {
             .contains("is not one of this tenant's edges"),
         "{borrowed}"
     );
+}
+
+fn operator_context() -> crate::domain::security_context::SecurityContext {
+    crate::domain::security_context::SecurityContext {
+        name: "zaru-pro".to_string(),
+        description: "operator".to_string(),
+        capabilities: vec![],
+        deny_list: vec![],
+        metadata: crate::domain::security_context::SecurityContextMetadata {
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            version: 1,
+        },
+    }
+}
+
+async fn fleet(w: &World, sub: &str, args: Value) -> Value {
+    let id = identity(sub);
+    match w
+        .service
+        .invoke_aegis_edge_fleet_invoke_tool(
+            &args,
+            ExecutionId::new(),
+            Some(&id),
+            &operator_context(),
+            &scope(sub),
+        )
+        .await
+    {
+        Ok(ToolInvocationResult::Direct(v)) => v,
+        other => panic!("aegis.edge.fleet.invoke answered {other:?}"),
+    }
+}
+
+fn facts(_: &str, _: &Value) -> Value {
+    json!({ "hostname": "alice-box" })
+}
+
+/// The inner envelope a call carries to an edge attests the caller (ADR-157
+/// D12): no empty token, which an edge refuses.
+fn assert_attests(envelope: &crate::infrastructure::aegis_cluster_proto::SealEnvelope, sub: &str) {
+    let payload = crate::application::edge::prost_struct_to_json(
+        envelope.payload.as_ref().expect("an attestation payload"),
+    );
+    assert_eq!(payload["attestation"]["principal"], sub, "{payload}");
+    assert_eq!(payload["attestation"]["via"], "seal_session", "{payload}");
+    assert_eq!(envelope.security_context_name, "zaru-pro");
+}
+
+#[tokio::test]
+async fn a_fleet_call_answers_every_hosts_outcome_as_its_caller_in_its_tenant() {
+    let w = world();
+    let a = tenant(ALICE);
+    let box_a = edge(&a, &["host.facts"]);
+    w.edges.upsert(&box_a).await.unwrap();
+    let (guard, seen) = hub(&w, box_a.node_id, facts);
+
+    // Bob's fleet cannot reach Alice's edge.
+    let bob = identity(BOB);
+    let refused = w
+        .service
+        .invoke_aegis_edge_fleet_invoke_tool(
+            &json!({ "target": { "Node": box_a.node_id.to_string() }, "tool_name": "host.facts" }),
+            ExecutionId::new(),
+            Some(&bob),
+            &operator_context(),
+            &scope(BOB),
+        )
+        .await;
+    assert!(
+        format!("{refused:?}").contains("is not in your tenant"),
+        "{refused:?}"
+    );
+
+    let run = fleet(
+        &w,
+        ALICE,
+        json!({ "target": { "Node": box_a.node_id.to_string() }, "tool_name": "host.facts" }),
+    )
+    .await;
+    assert!(run["fleet_command_id"].is_string(), "{run}");
+    assert_eq!(run["failed_hosts"], 0, "{run}");
+    assert_eq!(
+        run["hosts"][0]["node_id"],
+        box_a.node_id.to_string(),
+        "{run}"
+    );
+    assert_eq!(run["hosts"][0]["ok"], true, "{run}");
+    assert_eq!(run["hosts"][0]["result"]["hostname"], "alice-box", "{run}");
+    drop(guard);
+    assert_eq!(
+        seen.await.unwrap().len(),
+        1,
+        "only Alice's call reached her edge"
+    );
+    let inner = w.inner.lock();
+    assert_eq!(inner.len(), 1);
+    assert_attests(&inner[0], ALICE);
+}
+
+#[tokio::test]
+async fn a_fleet_call_keeps_the_policy_it_was_given() {
+    let w = world();
+    let a = tenant(ALICE);
+    let box_a = edge(&a, &["host.facts"]);
+    w.edges.upsert(&box_a).await.unwrap();
+    let (guard, seen) = hub(&w, box_a.node_id, facts);
+    let run = fleet(
+        &w,
+        ALICE,
+        json!({
+            "target": { "Node": box_a.node_id.to_string() },
+            "tool_name": "host.facts",
+            "require_min_targets": 2,
+        }),
+    )
+    .await;
+    assert!(
+        run["cancelled"]
+            .as_str()
+            .is_some_and(|r| r.contains("require_min_targets=2")),
+        "{run}"
+    );
+    assert_eq!(run["hosts"], json!([]), "{run}");
+    drop(guard);
+    assert!(
+        seen.await.unwrap().is_empty(),
+        "a host was reached below the minimum"
+    );
+}
+
+#[tokio::test]
+async fn a_call_routed_to_one_edge_attests_its_caller() {
+    let w = world();
+    let a = tenant(ALICE);
+    let box_a = edge(&a, &["host.facts"]);
+    w.edges.upsert(&box_a).await.unwrap();
+    let (guard, _seen) = hub(&w, box_a.node_id, facts);
+    let id = identity(ALICE);
+    let answer = w
+        .service
+        .try_dispatch_via_edge(
+            "host.facts",
+            &json!({ "target": { "edge_node_id": box_a.node_id.to_string() } }),
+            ExecutionId::new(),
+            Some(&id),
+            &operator_context(),
+            &scope(ALICE),
+        )
+        .await
+        .expect("routed to the edge");
+    assert!(answer.is_ok(), "{answer:?}");
+    drop(guard);
+    let inner = w.inner.lock();
+    assert_eq!(inner.len(), 1);
+    assert_attests(&inner[0], ALICE);
 }

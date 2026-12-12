@@ -118,6 +118,37 @@ pub struct FleetExecutionResult {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_fleet_policy_is_read_from_its_choices() {
+        let choice: FleetPolicyChoice = serde_json::from_value(serde_json::json!({
+            "mode": "rolling", "batch": 3, "max_concurrency": 2,
+            "failure_policy": "stop-after", "stop_after": 4,
+            "require_min_targets": 5, "deadline_secs": 9,
+        }))
+        .unwrap();
+        let policy = FleetDispatchPolicy::from_choice(&choice);
+        assert_eq!(policy.mode, FleetMode::Rolling { batch: 3 });
+        assert_eq!(policy.max_concurrency, Some(2));
+        assert_eq!(policy.failure_policy, FailurePolicy::StopAfter(4));
+        assert_eq!(policy.require_min_targets, Some(5));
+        assert_eq!(policy.per_target_deadline, Duration::from_secs(9));
+
+        let parallel = FleetDispatchPolicy::from_choice(&FleetPolicyChoice {
+            mode: Some("parallel".into()),
+            failure_policy: Some("continue".into()),
+            ..FleetPolicyChoice::default()
+        });
+        assert_eq!(parallel.mode, FleetMode::Parallel);
+        assert_eq!(parallel.failure_policy, FailurePolicy::ContinueOnError);
+
+        let unchosen = FleetDispatchPolicy::from_choice(&FleetPolicyChoice::default());
+        let default = FleetDispatchPolicy::default();
+        assert_eq!(unchosen.mode, default.mode);
+        assert_eq!(unchosen.failure_policy, default.failure_policy);
+        assert_eq!(unchosen.per_target_deadline, default.per_target_deadline);
+    }
+
     use super::*;
 
     #[test]
