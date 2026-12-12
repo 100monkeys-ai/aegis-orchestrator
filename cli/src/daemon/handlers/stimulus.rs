@@ -21,7 +21,6 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use base64::Engine as _;
 use serde_json::json;
 use std::{collections::HashMap, sync::Arc};
 use tracing::{info, warn};
@@ -30,7 +29,7 @@ use crate::daemon::state::AppState;
 use aegis_orchestrator_core::application::stimulus::StimulusError;
 use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::domain::stimulus::{Stimulus, StimulusSource};
-use aegis_orchestrator_core::presentation::webhook_guard::WebhookHmacGuard;
+use aegis_orchestrator_core::presentation::webhook_guard::{WebhookAuthError, WebhookHmacGuard};
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Request body types
@@ -228,11 +227,12 @@ pub(crate) async fn ingest_stimulus_handler(
 /// Accepts a raw webhook payload from an external system. The `source` path
 /// parameter identifies the webhook source (e.g. `"github"`, `"stripe"`).
 ///
-/// Authentication is performed by [`WebhookHmacGuard::from_request`]: it reads
-/// the `X-Aegis-Signature: sha256=<hex>` header and verifies it against the
-/// secret configured for this source.
-///
-/// Returns `202 Accepted` with `{ stimulus_id, workflow_execution_id }`.
+/// `stripe` is verified with Stripe's signature. Any other source is served
+/// only if a tenant registered it (`/v1/webhook-sources`): the delivery is
+/// verified by [`WebhookHmacGuard::from_request`] (`X-Aegis-Signature:
+/// sha256=<hex>`) against that registration's secret and starts the
+/// registration's workflow. A source nobody registered is answered 401
+/// `secret_not_found`, and the refusal is logged.
 pub(crate) async fn webhook_handler(
     State(state): State<Arc<AppState>>,
     req: Request,
@@ -368,69 +368,19 @@ pub(crate) async fn webhook_handler(
         }
     }
 
-    let stimulus_service = match &state.stimulus_service {
-        Some(svc) => svc.clone(),
-        None => {
-            warn!(source = %source, "StimulusService not configured; rejecting webhook");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "stimulus_service_unavailable", "message": "Stimulus service is not configured" })),
-            ).into_response();
-        }
-    };
+    // No tenant registered this source, so no sender can be verified: the
+    // delivery is refused as unauthenticated, and logged.
+    unregistered_source(&source).into_response()
+}
 
-    let candidate_tenants = stimulus_service.candidate_tenants_for_source(&source).await;
-
-    let guard = match WebhookHmacGuard::from_request(
-        req,
-        state.webhook_secret_provider.as_ref(),
-        &candidate_tenants,
-    )
-    .await
-    {
-        Ok(g) => g,
-        Err(e) => return e.into_response(),
-    };
-
-    if let Some(refused) = accept_once(&state, &source, &guard.tenant_id, &headers).await {
-        return refused;
+/// The answer to a delivery for a source no tenant registered: 401
+/// `secret_not_found`, logged by the webhook guard's refusal (the source's
+/// name, never the body or a signature).
+fn unregistered_source(source: &str) -> axum::response::Response {
+    WebhookAuthError::SecretNotFound {
+        source: source.to_string(),
     }
-
-    // Convert verified body bytes to String (treat as UTF-8 if possible, else base64)
-    let content = String::from_utf8(guard.body.to_vec())
-        .unwrap_or_else(|_| base64::engine::general_purpose::STANDARD.encode(&guard.body));
-
-    let stimulus = Stimulus::new(
-        StimulusSource::Webhook {
-            source_name: source.clone(),
-        },
-        content,
-    )
-    .with_headers(axum_headers_to_map(&headers))
-    .with_verified_tenant_id(guard.tenant_id.clone());
-
-    match stimulus_service.ingest(stimulus, None).await {
-        Ok(resp) => {
-            let location = workflow_execution_logs_location(&resp.workflow_execution_id);
-            let mut response_headers = HeaderMap::new();
-            if let Ok(loc_val) = location.parse() {
-                response_headers.insert(axum::http::header::LOCATION, loc_val);
-            }
-            (
-                StatusCode::ACCEPTED,
-                response_headers,
-                Json(json!({
-                    "stimulus_id": resp.stimulus_id.to_string(),
-                    "workflow_execution_id": resp.workflow_execution_id,
-                })),
-            )
-                .into_response()
-        }
-        Err(e) => {
-            let (status, body) = stimulus_error_response(e);
-            (status, body).into_response()
-        }
-    }
+    .into_response()
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -725,6 +675,68 @@ mod stripe_signature_tests {
         assert!(
             !fn_body.contains("expected != sig_v1") && !fn_body.contains("expected == sig_v1"),
             "verify_stripe_signature must NOT use raw == / != on signature bytes"
+        );
+    }
+}
+
+#[cfg(test)]
+mod unregistered_source_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A delivery to a source no tenant registered has no sender to verify
+    /// it against: it is refused as unauthenticated, and the refusal is
+    /// logged (the source's name; never the body or a signature).
+    #[test]
+    fn a_delivery_to_an_unregistered_source_is_refused_and_logged() {
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let response =
+            tracing::subscriber::with_default(subscriber, || unregistered_source("keycloak"));
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("WARN"), "{logged}");
+        assert!(logged.contains("secret_not_found"), "{logged}");
+    }
+
+    /// The handler reaches the refusal for every source that is neither
+    /// Stripe nor registered: nothing between the registered-source branch
+    /// and the refusal can answer first (a 503 there once preceded any
+    /// signature check, from a stimulus service no build configures).
+    #[test]
+    fn webhook_handler_refuses_unregistered_sources_after_the_registered_branch() {
+        let src = include_str!("stimulus.rs");
+        let start = src.find("pub(crate) async fn webhook_handler(").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        let body = &src[start..end];
+        let registered = body
+            .find("registered_delivery(")
+            .expect("registered branch");
+        let tail = &body[registered..];
+        assert!(
+            !tail.contains("stimulus_service"),
+            "webhook_handler consults the stimulus service after the registered branch"
+        );
+        let tail = tail.trim_end();
+        assert!(
+            tail.ends_with("unregistered_source(&source).into_response()"),
+            "webhook_handler must end by refusing an unregistered source"
         );
     }
 }
