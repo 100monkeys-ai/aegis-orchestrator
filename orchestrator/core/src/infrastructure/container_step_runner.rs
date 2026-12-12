@@ -196,6 +196,142 @@ impl ContainerStepRunnerImpl {
     }
 }
 
+/// The name every step container's name starts with.
+pub const STEP_CONTAINER_PREFIX: &str = "aegis-step-";
+
+/// How long after it stopped a step container is one no runner will remove:
+/// a runner removes its own container as soon as the step ends, so one
+/// stopped longer is a dead process's.
+pub const ORPHANED_STEP_AFTER: Duration = Duration::from_secs(60);
+
+/// What the orphan sweep reads of a container.
+#[derive(Debug, Clone)]
+pub(crate) struct ListedContainer {
+    /// Its name, without the engine's leading `/`.
+    pub name: String,
+    /// Its state, as the engine words it (`running`, `exited`, ...).
+    pub state: String,
+    /// When it stopped; when it never started, when it was created.
+    pub ended_at: Option<chrono::DateTime<Utc>>,
+}
+
+/// Whether `container` is a step container whose runner is gone: its name
+/// starts with `prefix`, it is not running, and it stopped (or, never
+/// started, was created) before `cutoff`. A running one is left: it may be
+/// a live step's, and one of a dead process's ends and is swept later.
+pub(crate) fn is_orphaned_step(
+    container: &ListedContainer,
+    prefix: &str,
+    cutoff: chrono::DateTime<Utc>,
+) -> bool {
+    container.name.starts_with(prefix)
+        && matches!(container.state.as_str(), "exited" | "dead" | "created")
+        && container.ended_at.is_some_and(|ended| ended < cutoff)
+}
+
+impl ContainerStepRunnerImpl {
+    /// Remove every step container on this engine that no runner will
+    /// remove: named as a step, not running, and stopped more than
+    /// [`ORPHANED_STEP_AFTER`] ago, its process having died while its step
+    /// ran. Answers how many were removed.
+    pub async fn remove_orphaned_steps(&self) -> usize {
+        let cutoff = Utc::now()
+            - chrono::Duration::from_std(ORPHANED_STEP_AFTER).expect("a bounded duration");
+        self.remove_orphaned_steps_named(STEP_CONTAINER_PREFIX, cutoff)
+            .await
+    }
+
+    /// [`ContainerStepRunnerImpl::remove_orphaned_steps`] for the containers
+    /// whose names start with `prefix`, stopped before `cutoff`.
+    pub(crate) async fn remove_orphaned_steps_named(
+        &self,
+        prefix: &str,
+        cutoff: chrono::DateTime<Utc>,
+    ) -> usize {
+        use bollard::query_parameters::{InspectContainerOptions, ListContainersOptionsBuilder};
+        let mut filters = HashMap::new();
+        filters.insert("name".to_string(), vec![prefix.to_string()]);
+        let listed = match self
+            .docker
+            .list_containers(Some(
+                ListContainersOptionsBuilder::new()
+                    .all(true)
+                    .filters(&filters)
+                    .build(),
+            ))
+            .await
+        {
+            Ok(listed) => listed,
+            Err(e) => {
+                warn!(error = %e, "step containers could not be listed");
+                return 0;
+            }
+        };
+        let mut removed = 0;
+        for summary in listed {
+            let Some(id) = summary.id else { continue };
+            let Some(name) = summary
+                .names
+                .unwrap_or_default()
+                .into_iter()
+                .map(|n| n.trim_start_matches('/').to_string())
+                .find(|n| n.starts_with(prefix))
+            else {
+                continue;
+            };
+            let state = summary.state.map(|s| s.to_string()).unwrap_or_default();
+            let created = summary
+                .created
+                .and_then(|secs| chrono::DateTime::<Utc>::from_timestamp(secs, 0));
+            let finished = match self
+                .docker
+                .inspect_container(&id, None::<InspectContainerOptions>)
+                .await
+            {
+                Ok(inspected) => inspected
+                    .state
+                    .and_then(|s| s.finished_at)
+                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
+                    .map(|at| at.with_timezone(&Utc))
+                    // An engine answers year 1 for a container that never ran.
+                    .filter(|at| at.timestamp() > 0),
+                Err(e) => {
+                    warn!(container_id = %id, error = %e, "a step container could not be inspected");
+                    continue;
+                }
+            };
+            let container = ListedContainer {
+                name,
+                state,
+                ended_at: finished.or(created),
+            };
+            if !is_orphaned_step(&container, prefix, cutoff) {
+                continue;
+            }
+            match self
+                .docker
+                .remove_container(
+                    &id,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+            {
+                Ok(()) => {
+                    removed += 1;
+                    info!(container_id = %id, name = %container.name, "removed a step container whose process died");
+                }
+                Err(e) => {
+                    warn!(container_id = %id, error = %e, "an orphaned step container could not be removed")
+                }
+            }
+        }
+        removed
+    }
+}
+
 #[async_trait]
 impl ContainerStepRunner for ContainerStepRunnerImpl {
     async fn run_step(
@@ -1323,9 +1459,151 @@ fn unrecognised_registry_credentials_message(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_memory_string, step_container_identity, unrecognised_registry_credentials_message,
-        ContainerStepRunnerConfig,
+        is_orphaned_step, parse_memory_string, step_container_identity,
+        unrecognised_registry_credentials_message, ContainerStepRunnerConfig, ListedContainer,
+        STEP_CONTAINER_PREFIX,
     };
+
+    /// A step container whose process died is one no runner removes: named
+    /// as a step, not running, stopped (or created, never started) before
+    /// the cutoff. A running one, one stopped since, and any other container
+    /// are left.
+    #[test]
+    fn an_orphaned_step_is_a_step_container_stopped_before_the_cutoff() {
+        let cutoff = chrono::Utc::now();
+        let long_ago = Some(cutoff - chrono::Duration::hours(2));
+        let just_now = Some(cutoff + chrono::Duration::seconds(1));
+        let c = |name: &str, state: &str, ended_at| ListedContainer {
+            name: name.to_string(),
+            state: state.to_string(),
+            ended_at,
+        };
+        let step = "aegis-step-8d84ab64-72e3-40bb-9843-a227b2446013-1";
+        for orphan in [
+            c(step, "exited", long_ago),
+            c(step, "dead", long_ago),
+            c(step, "created", long_ago),
+        ] {
+            assert!(
+                is_orphaned_step(&orphan, STEP_CONTAINER_PREFIX, cutoff),
+                "{orphan:?} was not taken for an orphan"
+            );
+        }
+        for kept in [
+            c(step, "running", long_ago),
+            c(step, "exited", just_now),
+            c(step, "exited", None),
+            c("aegis-core-aegis-runtime", "exited", long_ago),
+            c("my-aegis-step-x", "exited", long_ago),
+        ] {
+            assert!(
+                !is_orphaned_step(&kept, STEP_CONTAINER_PREFIX, cutoff),
+                "{kept:?} was taken for an orphan"
+            );
+        }
+    }
+
+    /// On an engine: an exited step container is removed, and a running
+    /// one and one with another name are left. The sweep is held to this
+    /// test's own names, so steps other tests run are never touched. Needs
+    /// a container engine (see `container_engine`).
+    #[tokio::test]
+    async fn the_sweep_removes_an_exited_step_container_and_leaves_the_rest() {
+        use crate::application::git_test_server::{container_engine, container_runner};
+        use crate::infrastructure::event_bus::EventBus;
+        use bollard::models::ContainerCreateBody;
+        use bollard::query_parameters::{
+            CreateContainerOptions, InspectContainerOptions, RemoveContainerOptions,
+            StartContainerOptions, WaitContainerOptions,
+        };
+        use futures::StreamExt;
+        use std::sync::Arc;
+
+        let test = "the_sweep_removes_an_exited_step_container_and_leaves_the_rest";
+        let Some(docker) = container_engine(test).await else {
+            return;
+        };
+        let runner = container_runner(docker.clone(), Arc::new(EventBus::new(16)));
+        let prefix = format!("{STEP_CONTAINER_PREFIX}{}-", uuid::Uuid::new_v4());
+        let image = "alpine/git:latest";
+        runner
+            .image_manager
+            .ensure_image(
+                image,
+                crate::domain::shared_kernel::ImagePullPolicy::IfNotPresent,
+                None,
+            )
+            .await
+            .expect("the image");
+        let make = |name: String, cmd: &'static str| {
+            let docker = docker.clone();
+            async move {
+                docker
+                    .create_container(
+                        Some(CreateContainerOptions {
+                            name: Some(name.clone()),
+                            platform: String::new(),
+                        }),
+                        ContainerCreateBody {
+                            image: Some(image.to_string()),
+                            // The image's own entrypoint is `git`.
+                            entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
+                            cmd: Some(vec![cmd.to_string()]),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("create");
+                docker
+                    .start_container(&name, None::<StartContainerOptions>)
+                    .await
+                    .expect("start");
+                name
+            }
+        };
+        let exited = make(format!("{prefix}exited"), "true").await;
+        let running = make(format!("{prefix}running"), "sleep 120").await;
+        let other = make(format!("not-{prefix}other"), "true").await;
+        for name in [&exited, &other] {
+            let mut waiting = docker.wait_container(name, None::<WaitContainerOptions>);
+            while waiting.next().await.is_some() {}
+        }
+
+        let removed = runner
+            .remove_orphaned_steps_named(&prefix, chrono::Utc::now() + chrono::Duration::seconds(5))
+            .await;
+
+        let present = |name: String| {
+            let docker = docker.clone();
+            async move {
+                docker
+                    .inspect_container(&name, None::<InspectContainerOptions>)
+                    .await
+                    .is_ok()
+            }
+        };
+        let exited_left = present(exited.clone()).await;
+        let running_left = present(running.clone()).await;
+        let other_left = present(other.clone()).await;
+        for name in [&exited, &running, &other] {
+            let _ = docker
+                .remove_container(
+                    name,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
+                .await;
+        }
+        assert_eq!(
+            removed, 1,
+            "not exactly the exited step container was removed"
+        );
+        assert!(!exited_left, "the exited step container was left");
+        assert!(running_left, "the running step container was removed");
+        assert!(other_left, "a container not named as a step was removed");
+    }
 
     /// A ContainerRun step's FUSE mount request names the identity its
     /// container's process has in its own namespace: the step's `run_as_user`,
