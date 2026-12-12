@@ -87,7 +87,7 @@ use crate::daemon::handlers::script::{
 use crate::daemon::handlers::seal::{
     attest_seal_handler, context_tools_seal_handler, invoke_seal_handler, list_seal_tools_handler,
 };
-use crate::daemon::handlers::stimulus::{ingest_stimulus_handler, webhook_handler};
+use crate::daemon::handlers::stimulus::webhook_handler;
 use crate::daemon::handlers::swarms::{get_swarm_handler, list_swarms_handler};
 use crate::daemon::handlers::tool_approvals::{tool_approvals_router, ToolApprovalsState};
 use crate::daemon::handlers::vault_client_secrets::{
@@ -228,10 +228,7 @@ pub(crate) fn create_router(
         .route("/v1/cluster/metrics", get(cluster_metrics_handler))
         .route("/v1/swarms", get(list_swarms_handler))
         .route("/v1/swarms/{swarm_id}", get(get_swarm_handler))
-        .route(
-            "/v1/stimuli",
-            get(list_stimuli_handler).post(ingest_stimulus_handler),
-        )
+        .route("/v1/stimuli", get(list_stimuli_handler))
         .route("/v1/stimuli/{stimulus_id}", get(get_stimulus_handler))
         .route(
             "/v1/workspace-secrets/{*path}",
@@ -623,6 +620,23 @@ mod tests {
     /// and it was removed. Every handler named here verifies a signature:
     /// `webhook_handler` (Stripe's, or a registered source's HMAC) and
     /// `webhook_git_repo` (the binding's HMAC).
+    /// POST /v1/stimuli is not served: it read a stimulus service no build
+    /// configures and answered every request 503. Listing and reading
+    /// stimuli stay.
+    #[test]
+    fn stimuli_are_listed_and_read_but_not_posted() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        let at = src.find("\"/v1/stimuli\"").expect("GET /v1/stimuli stays");
+        let call = &src[at..at + src[at..].find(".route(").unwrap_or(src.len() - at)];
+        assert!(call.contains("get(list_stimuli_handler)"), "{call}");
+        assert!(
+            !call.contains(".post("),
+            "POST /v1/stimuli is routed: {call}"
+        );
+        assert!(!src.contains("ingest_stimulus_handler"));
+    }
+
     #[test]
     fn every_webhook_route_verifies_its_sender() {
         const VERIFYING: [&str; 2] = ["webhook_handler", "webhook_git_repo"];
