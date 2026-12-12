@@ -1458,8 +1458,14 @@ mod tests {
             RequestedRepository::Url(by_url) => by_url.full_history,
             other => panic!("not read as a URL entry: {other:?}"),
         };
-        assert!(full(&entries[0]), "history \"full\" was not read as full history");
-        assert!(!full(&entries[1]), "an entry with no history asked for full history");
+        assert!(
+            full(&entries[0]),
+            "history \"full\" was not read as full history"
+        );
+        assert!(
+            !full(&entries[1]),
+            "an entry with no history asked for full history"
+        );
     }
 
     /// AEGIS ADR-141 F2a: the label of a binding made for a URL is the

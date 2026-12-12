@@ -885,9 +885,12 @@ async fn a_url_naming_no_history_is_cloned_shallow() {
     second_commit(&fx.bare);
     let github = fx.credential("github", CredentialStatus::Active).await;
 
-    fx.resolve(json!([{ "url": URL }]), ServerChoice::Bindings(vec![github]))
-        .await
-        .unwrap_or_else(|e| panic!("the URL was refused: {e:?}"));
+    fx.resolve(
+        json!([{ "url": URL }]),
+        ServerChoice::Bindings(vec![github]),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the URL was refused: {e:?}"));
 
     assert!(fx.bindings.all()[0].shallow, "the binding is not shallow");
     assert!(
@@ -921,7 +924,11 @@ async fn a_shallow_binding_of_that_url_and_ref_is_not_reused_for_full_history() 
         entries[0].binding_id, shallow,
         "the shallow binding was reused for full history"
     );
-    assert_eq!(fx.bindings.all().len(), 2, "no binding was made beside the shallow one");
+    assert_eq!(
+        fx.bindings.all().len(),
+        2,
+        "no binding was made beside the shallow one"
+    );
 }
 
 #[tokio::test]
