@@ -1990,15 +1990,13 @@ mod tests {
             .with_status(200)
             .with_header("content-length", "10")
             .create();
-        filer
-            .mock("GET", file.as_str())
-            .match_query(mockito::Matcher::Missing)
-            .with_status(200)
-            .with_body("0123456789")
-            .create();
+        // A cut to 0 is one PUT of nothing; a cut above 0 clips the file's
+        // chunks over the filer's gRPC (`seaweedfs_chunks`), which the
+        // SeaweedFS e2e harness covers.
         let put = filer
             .mock("PUT", file.as_str())
-            .match_body(mockito::Matcher::Exact("012".to_string()))
+            .match_query(mockito::Matcher::Missing)
+            .match_body(mockito::Matcher::Exact(String::new()))
             .with_status(201)
             .expect(1)
             .create();
@@ -2063,7 +2061,7 @@ mod tests {
             .ino
             .into();
         let set = mount
-            .set_attributes(ino, Some(3))
+            .set_attributes(ino, Some(0))
             .map(|_| ())
             .map_err(|errno| format!("{errno:?}"));
 

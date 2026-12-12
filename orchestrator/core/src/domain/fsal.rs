@@ -30,6 +30,7 @@ use crate::domain::{
     repository::VolumeRepository,
     storage::{DirEntry, FileAttributes, FileHandle, OpenMode, StorageError, StorageProvider},
     volume::{Volume, VolumeId, VolumeStatus},
+    volume_usage::VolumeUsageLedger,
 };
 
 /// Transport-agnostic access policy for FSAL operations.
@@ -309,6 +310,9 @@ pub struct AegisFSAL {
     /// workflow_execution_id in the NFS volume registry, avoiding DB ownership
     /// mutations on every ContainerRun step.
     volume_context_lookup: Option<Arc<dyn VolumeContextLookup>>,
+    /// The running usage count of every volume this FSAL writes, which the
+    /// quota check reads (`volume_usage`).
+    usage: Arc<VolumeUsageLedger>,
 }
 
 /// Event publisher trait (abstraction for event bus)
@@ -362,7 +366,15 @@ impl AegisFSAL {
             path_sanitizer: PathSanitizer::new(),
             event_publisher,
             volume_context_lookup: None,
+            usage: Arc::new(VolumeUsageLedger::default()),
         }
+    }
+
+    /// Use `ledger` for the volumes' usage counts (a test's reconcile
+    /// interval).
+    pub fn with_usage_ledger(mut self, ledger: Arc<VolumeUsageLedger>) -> Self {
+        self.usage = ledger;
+        self
     }
 
     /// Set the volume context lookup for `WorkflowExecution` ownership resolution.
@@ -858,10 +870,22 @@ impl AegisFSAL {
         let full_path = self.routed_storage_path(&volume, path_str);
         let usage_path = self.routed_usage_path(&volume);
 
-        // 3. Proactive quota enforcement (ADR-036)
-        // Check if write would exceed volume quota before attempting write
-        let current_usage = self.storage_provider.get_usage(&usage_path).await?;
-        let requested_bytes = data.len() as u64;
+        // 3. Proactive quota enforcement (ADR-036), from the volume's
+        // running usage count: a write is held to the quota by the bytes it
+        // adds past the file's end.
+        let current_usage = self
+            .usage
+            .usage(&self.storage_provider, &usage_path)
+            .await?;
+        let size_before = self
+            .usage
+            .size_before(&self.storage_provider, &usage_path, &full_path)
+            .await;
+        let end = offset.saturating_add(data.len() as u64);
+        let requested_bytes = match size_before {
+            Some(size) => end.saturating_sub(size),
+            None => data.len() as u64,
+        };
         let projected_usage = current_usage.saturating_add(requested_bytes);
 
         if projected_usage > volume.size_limit_bytes {
@@ -897,6 +921,12 @@ impl AegisFSAL {
             .write_at(&storage_handle, offset, data)
             .await?;
         let _ = self.storage_provider.close_file(&storage_handle).await;
+        self.usage.record_write(
+            &usage_path,
+            &full_path,
+            size_before,
+            offset.saturating_add(bytes_written as u64),
+        );
 
         // 5. Publish event
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -953,12 +983,15 @@ impl AegisFSAL {
             return Err(e);
         }
         let full_path = self.routed_storage_path(&volume, path_str);
+        let usage_path = self.routed_usage_path(&volume);
 
         // 3. A truncate that grows the file is held to the quota by its growth
         let current_size = self.storage_provider.stat(&full_path).await?.size;
         if size > current_size {
-            let usage_path = self.routed_usage_path(&volume);
-            let current_usage = self.storage_provider.get_usage(&usage_path).await?;
+            let current_usage = self
+                .usage
+                .usage(&self.storage_provider, &usage_path)
+                .await?;
             let requested_bytes = size - current_size;
             if current_usage.saturating_add(requested_bytes) > volume.size_limit_bytes {
                 let available_bytes = volume.size_limit_bytes.saturating_sub(current_usage);
@@ -983,6 +1016,8 @@ impl AegisFSAL {
 
         // 4. Set the length via the storage provider
         self.storage_provider.truncate(&full_path, size).await?;
+        self.usage
+            .record_size(&usage_path, &full_path, Some(current_size), size);
         Ok(())
     }
 
@@ -1048,9 +1083,17 @@ impl AegisFSAL {
             }
         }
 
-        // 6. Create file via storage provider (using default mode 0o644)
+        // 6. Create file via storage provider (using default mode 0o644),
+        // which leaves it empty
+        let usage_path = self.routed_usage_path(&volume);
+        let size_before = self
+            .usage
+            .size_before(&self.storage_provider, &usage_path, &full_path)
+            .await;
         let handle = self.storage_provider.create_file(&full_path, 0o644).await?;
         let _ = self.storage_provider.close_file(&handle).await; // Close immediately
+        self.usage
+            .record_size(&usage_path, &full_path, size_before, 0);
 
         // 7. Create Aegis file handle
         let aegis_handle = AegisFileHandle::new(execution_id, volume_id, path_str);
@@ -1296,7 +1339,14 @@ impl AegisFSAL {
         let full_path = self.routed_storage_path(&volume, path_str);
 
         // 5. Delete file via storage provider
+        let usage_path = self.routed_usage_path(&volume);
+        let size_before = self
+            .usage
+            .size_before(&self.storage_provider, &usage_path, &full_path)
+            .await;
         self.storage_provider.delete_file(&full_path).await?;
+        self.usage
+            .record_removed(&usage_path, &full_path, size_before);
 
         // 6. Publish event
         self.event_publisher
@@ -1364,8 +1414,10 @@ impl AegisFSAL {
         // 4. Build full remote path
         let full_path = self.routed_storage_path(&volume, path_str);
 
-        // 5. Delete directory via storage provider
+        // 5. Delete directory via storage provider; the bytes it held are
+        // not known file by file, so the volume's count is read again
         self.storage_provider.delete_directory(&full_path).await?;
+        self.usage.forget(&self.routed_usage_path(&volume));
 
         // 6. Publish event
         self.event_publisher
@@ -1458,7 +1510,18 @@ impl AegisFSAL {
         let to_full = self.routed_storage_path(&volume, to_str);
 
         // 5. Rename via storage provider
+        let usage_path = self.routed_usage_path(&volume);
+        let from_size = self
+            .usage
+            .size_before(&self.storage_provider, &usage_path, &from_full)
+            .await;
+        let to_size = self
+            .usage
+            .size_before(&self.storage_provider, &usage_path, &to_full)
+            .await;
         self.storage_provider.rename(&from_full, &to_full).await?;
+        self.usage
+            .record_rename(&usage_path, &from_full, from_size, &to_full, to_size);
 
         // 6. Publish event (reuse FileCreated for rename target)
         self.event_publisher
@@ -1590,8 +1653,22 @@ impl AegisFSAL {
         // Quota enforcement
         let volume = self.authorize(execution_id, volume_id).await?;
         let usage_path = self.routed_usage_path(&volume);
-        let current_usage = self.storage_provider.get_usage(&usage_path).await?;
-        let requested_bytes = data.len() as u64;
+        let current_usage = self
+            .usage
+            .usage(&self.storage_provider, &usage_path)
+            .await?;
+        let canonical = self.path_sanitizer.canonicalize(path, Some("/"))?;
+        let full_path =
+            self.routed_storage_path(&volume, &canonical.to_str().unwrap().replace('\\', "/"));
+        let size_before = self
+            .usage
+            .size_before(&self.storage_provider, &usage_path, &full_path)
+            .await;
+        let end = offset.saturating_add(data.len() as u64);
+        let requested_bytes = match size_before {
+            Some(size) => end.saturating_sub(size),
+            None => data.len() as u64,
+        };
         let projected_usage = current_usage.saturating_add(requested_bytes);
 
         if projected_usage > volume.size_limit_bytes {
@@ -1615,6 +1692,12 @@ impl AegisFSAL {
         }
 
         let bytes_written = self.storage_provider.write_at(handle, offset, data).await?;
+        self.usage.record_write(
+            &usage_path,
+            &full_path,
+            size_before,
+            offset.saturating_add(bytes_written as u64),
+        );
 
         let duration_ms = start.elapsed().as_millis() as u64;
         self.event_publisher
@@ -2398,5 +2481,367 @@ mod tests {
                 "registered path {outside}"
             );
         }
+    }
+
+    // ── The volume's running usage count (`storage-faults` (d)) ─────────────
+
+    /// Storage holding real bytes by full storage path, counting the full
+    /// usage readings asked of it.
+    #[derive(Default)]
+    struct CountedFiles {
+        files: parking_lot::Mutex<HashMap<String, Vec<u8>>>,
+        usage_readings: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountedFiles {
+        fn readings(&self) -> usize {
+            self.usage_readings
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn held_under(&self, root: &str) -> u64 {
+            self.files
+                .lock()
+                .iter()
+                .filter(|(p, _)| p.starts_with(&format!("{root}/")))
+                .map(|(_, b)| b.len() as u64)
+                .sum()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageProvider for CountedFiles {
+        async fn create_directory(&self, _: &str) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn delete_directory(&self, path: &str) -> Result<(), StorageError> {
+            self.files
+                .lock()
+                .retain(|p, _| !p.starts_with(&format!("{path}/")));
+            Ok(())
+        }
+        async fn set_quota(&self, _: &str, _: u64) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn get_usage(&self, root: &str) -> Result<u64, StorageError> {
+            self.usage_readings
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.held_under(root))
+        }
+        async fn health_check(&self) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn open_file(&self, path: &str, _: OpenMode) -> Result<FileHandle, StorageError> {
+            Ok(FileHandle(path.as_bytes().to_vec()))
+        }
+        async fn read_at(&self, _: &FileHandle, _: u64, _: usize) -> Result<Vec<u8>, StorageError> {
+            Ok(vec![])
+        }
+        async fn write_at(
+            &self,
+            handle: &FileHandle,
+            offset: u64,
+            data: &[u8],
+        ) -> Result<usize, StorageError> {
+            let path = String::from_utf8_lossy(&handle.0).to_string();
+            let mut files = self.files.lock();
+            let file = files.entry(path).or_default();
+            let end = offset as usize + data.len();
+            if file.len() < end {
+                file.resize(end, 0);
+            }
+            file[offset as usize..end].copy_from_slice(data);
+            Ok(data.len())
+        }
+        async fn close_file(&self, _: &FileHandle) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn stat(&self, path: &str) -> Result<FileAttributes, StorageError> {
+            let size = self
+                .files
+                .lock()
+                .get(path)
+                .map(|b| b.len() as u64)
+                .ok_or_else(|| StorageError::FileNotFound(path.to_string()))?;
+            Ok(FileAttributes {
+                file_type: crate::domain::storage::FileType::File,
+                size,
+                mtime: 0,
+                atime: 0,
+                ctime: 0,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                nlink: 1,
+            })
+        }
+        async fn readdir(&self, _: &str) -> Result<Vec<SDirEntry>, StorageError> {
+            Ok(vec![])
+        }
+        async fn create_file(&self, path: &str, _: u32) -> Result<FileHandle, StorageError> {
+            self.files.lock().insert(path.to_string(), Vec::new());
+            Ok(FileHandle(path.as_bytes().to_vec()))
+        }
+        async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
+            self.files
+                .lock()
+                .remove(path)
+                .map(|_| ())
+                .ok_or_else(|| StorageError::FileNotFound(path.to_string()))
+        }
+        async fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
+            let mut files = self.files.lock();
+            let moved = files
+                .remove(from)
+                .ok_or_else(|| StorageError::FileNotFound(from.to_string()))?;
+            files.insert(to.to_string(), moved);
+            Ok(())
+        }
+        async fn truncate(&self, path: &str, size: u64) -> Result<(), StorageError> {
+            self.files
+                .lock()
+                .get_mut(path)
+                .ok_or_else(|| StorageError::FileNotFound(path.to_string()))?
+                .resize(size as usize, 0);
+            Ok(())
+        }
+    }
+
+    const VOLUME_ROOT: &str = "/aegis/volumes/test/v1";
+
+    struct Counted {
+        fsal: AegisFSAL,
+        storage: Arc<CountedFiles>,
+        execution_id: ExecutionId,
+        volume: crate::domain::volume::Volume,
+        policy: FsalAccessPolicy,
+    }
+
+    impl Counted {
+        async fn new(size_limit_bytes: u64, ledger: VolumeUsageLedger) -> Self {
+            use parking_lot::RwLock;
+            let mut volume = make_available_persistent_volume("alice");
+            volume.size_limit_bytes = size_limit_bytes;
+            let repo = Arc::new(InMemoryVolumeRepository::new());
+            repo.save(&volume).await.unwrap();
+            let execution_id = ExecutionId::new();
+            let storage = Arc::new(CountedFiles::default());
+            let fsal = AegisFSAL::new(
+                storage.clone(),
+                repo as Arc<dyn crate::domain::repository::VolumeRepository>,
+                Arc::new(RwLock::new(HashMap::new())),
+                Arc::new(NoopPublisher),
+            )
+            .with_volume_context_lookup(Arc::new(Registered {
+                execution_id,
+                remote_path: None,
+            }))
+            .with_usage_ledger(Arc::new(ledger));
+            Self {
+                fsal,
+                storage,
+                execution_id,
+                volume,
+                policy: FsalAccessPolicy {
+                    read: vec!["/**".to_string()],
+                    write: vec!["/**".to_string()],
+                },
+            }
+        }
+
+        async fn write(&self, path: &str, offset: u64, data: &[u8]) -> Result<usize, FsalError> {
+            self.fsal
+                .write(
+                    &AegisFileHandle::new(self.execution_id, self.volume.id, path),
+                    path,
+                    &self.policy,
+                    offset,
+                    data,
+                )
+                .await
+        }
+
+        async fn create(&self, path: &str) {
+            self.fsal
+                .create_file(CreateFsalFileRequest {
+                    execution_id: self.execution_id,
+                    volume_id: self.volume.id,
+                    path,
+                    policy: &self.policy,
+                    emit_event: false,
+                    caller_node_id: None,
+                    host_node_id: None,
+                    workflow_execution_id: None,
+                })
+                .await
+                .expect("create");
+        }
+
+        async fn rename(&self, from: &str, to: &str) {
+            self.fsal
+                .rename(RenameFsalRequest {
+                    execution_id: self.execution_id,
+                    volume_id: self.volume.id,
+                    from_path: from,
+                    to_path: to,
+                    policy: &self.policy,
+                    caller_node_id: None,
+                    host_node_id: None,
+                    workflow_execution_id: None,
+                })
+                .await
+                .expect("rename");
+        }
+
+        async fn counted(&self) -> u64 {
+            self.fsal
+                .usage
+                .usage(&self.fsal.storage_provider, VOLUME_ROOT)
+                .await
+                .unwrap()
+        }
+    }
+
+    /// A clone of n files read the whole volume's usage n times over: every
+    /// write chunk listed the volume. The count is read once, and kept.
+    #[tokio::test]
+    async fn many_writes_read_the_volumes_usage_once() {
+        let counted = Counted::new(10_000_000, VolumeUsageLedger::default()).await;
+        for i in 0..50u64 {
+            let path = format!("/objects/{i}");
+            counted.create(&path).await;
+            for chunk in 0..4u64 {
+                counted
+                    .write(&path, chunk * 100, &[7u8; 100])
+                    .await
+                    .unwrap();
+            }
+        }
+
+        assert_eq!(
+            counted.storage.readings(),
+            1,
+            "the volume's usage was read more than once"
+        );
+    }
+
+    /// The count is the truth after writes, overwrites, writes past the
+    /// end, truncates, renames over a file and deletes.
+    #[tokio::test]
+    async fn the_count_follows_every_change_the_fsal_makes() {
+        let counted = Counted::new(10_000_000, VolumeUsageLedger::default()).await;
+        counted.create("/a").await;
+        counted.write("/a", 0, &[1; 300]).await.unwrap();
+        counted.write("/a", 100, &[2; 100]).await.unwrap(); // overwrite, no growth
+        counted.write("/a", 500, &[3; 10]).await.unwrap(); // past the end, a hole
+        counted.create("/b").await;
+        counted.write("/b", 0, &[4; 1000]).await.unwrap();
+        counted
+            .fsal
+            .truncate(
+                &AegisFileHandle::new(counted.execution_id, counted.volume.id, "/b"),
+                "/b",
+                &counted.policy,
+                250,
+            )
+            .await
+            .unwrap();
+        counted.create("/lock").await;
+        counted.write("/lock", 0, &[5; 40]).await.unwrap();
+        counted.rename("/lock", "/a").await; // over a file of 510 bytes
+        counted.create("/c").await;
+        counted.write("/c", 0, &[6; 70]).await.unwrap();
+        counted
+            .fsal
+            .delete_file(
+                counted.execution_id,
+                counted.volume.id,
+                "/c",
+                &counted.policy,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let truth = counted.storage.held_under(VOLUME_ROOT);
+        assert_eq!(truth, 40 + 250);
+        assert_eq!(counted.counted().await, truth);
+        assert_eq!(counted.storage.readings(), 1);
+    }
+
+    /// The quota check reads the count: a write past the quota is refused
+    /// with the bytes the volume has left, and an overwrite inside a file
+    /// is not held to growth it does not make.
+    #[tokio::test]
+    async fn the_quota_is_held_against_the_count() {
+        let counted = Counted::new(1000, VolumeUsageLedger::default()).await;
+        counted.create("/f").await;
+        counted.write("/f", 0, &[1; 900]).await.unwrap();
+        counted
+            .write("/f", 0, &[2; 900])
+            .await
+            .expect("an overwrite adds nothing");
+
+        let refused = counted.write("/f", 900, &[3; 101]).await;
+        assert!(
+            matches!(
+                refused,
+                Err(FsalError::QuotaExceeded {
+                    requested_bytes: 101,
+                    available_bytes: 100
+                })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(counted.write("/f", 900, &[3; 100]).await.unwrap(), 100);
+    }
+
+    /// Bytes written behind the FSAL's back (another node, the filer
+    /// itself) are found by the reconcile, which corrects the count and
+    /// reports the drift.
+    #[tokio::test]
+    async fn a_reconcile_corrects_drift_from_writes_the_fsal_did_not_make() {
+        let counted = Counted::new(10_000_000, VolumeUsageLedger::default()).await;
+        counted.create("/f").await;
+        counted.write("/f", 0, &[1; 10]).await.unwrap();
+        counted
+            .storage
+            .files
+            .lock()
+            .insert(format!("{VOLUME_ROOT}/elsewhere"), vec![0; 64]);
+
+        let drift = counted
+            .fsal
+            .usage
+            .reconcile(&counted.fsal.storage_provider, VOLUME_ROOT)
+            .await;
+
+        assert_eq!(drift, Some(64));
+        assert_eq!(counted.counted().await, 74);
+    }
+
+    /// A count older than the reconcile interval is reconciled on the next
+    /// write, in the background.
+    #[tokio::test]
+    async fn a_count_past_the_reconcile_interval_is_read_again() {
+        let counted = Counted::new(
+            10_000_000,
+            VolumeUsageLedger::new(
+                std::time::Duration::ZERO,
+                std::time::Duration::from_secs(3600),
+            ),
+        )
+        .await;
+        counted.create("/f").await;
+        counted.write("/f", 0, &[1; 10]).await.unwrap(); // seeds the count
+        counted.write("/f", 10, &[1; 10]).await.unwrap(); // finds it due
+        for _ in 0..50 {
+            if counted.storage.readings() >= 2 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the count was never reconciled");
     }
 }
