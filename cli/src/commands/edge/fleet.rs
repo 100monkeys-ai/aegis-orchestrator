@@ -1,13 +1,20 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-use anyhow::Result;
+//! `aegis edge fleet preview|run|cancel|runs`. Preview and runs read the
+//! REST surface; `run` and `cancel` call `aegis.edge.fleet.invoke` and
+//! `aegis.edge.fleet.cancel` over a SEAL session in the workspace named with
+//! `--workspace` (ADR-157: every action runs through SEAL), under the
+//! person's own security context.
+use anyhow::{anyhow, bail, Result};
 use clap::Subcommand;
-use futures::StreamExt;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use super::client::EdgeApiClient;
 use super::selector;
-use crate::output::OutputFormat;
+use super::spoke::{refused, session};
+use crate::daemon::seal_client::SealSession;
+use crate::output::{render_serialized, OutputFormat};
 
 #[derive(Debug, Subcommand)]
 pub enum FleetCommand {
@@ -23,12 +30,12 @@ pub enum FleetCommand {
         /// JSON object of tool arguments (single string).
         #[arg(long, default_value = "{}")]
         args: String,
-        #[arg(long)]
-        security_context: String,
+        /// `sequential`, `parallel`, or `rolling=N` (N hosts per batch).
         #[arg(long, default_value = "sequential")]
         mode: String,
         #[arg(long)]
         max_concurrency: Option<usize>,
+        /// `fail-fast`, `continue`, or `stop-after=N` (N failures).
         #[arg(long, default_value = "fail-fast")]
         on_error: String,
         #[arg(long)]
@@ -52,120 +59,181 @@ struct PreviewResponse {
     resolved: Vec<String>,
 }
 
-#[derive(Serialize)]
-struct InvokeBody {
-    target: aegis_orchestrator_core::domain::edge::EdgeTarget,
-    tool_name: String,
-    args: serde_json::Value,
-    security_context_name: String,
-    user_security_token: String,
-    mode: Option<String>,
-    max_concurrency: Option<usize>,
-    failure_policy: Option<String>,
-    require_min_targets: Option<usize>,
-    deadline_secs: Option<u64>,
+/// `N` in `name=N`, at least 1.
+fn count(value: &str, what: &str) -> Result<usize> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| anyhow!("{what} takes a whole number of at least 1, not `{value}`"))
 }
 
-pub async fn run(cmd: FleetCommand, output: OutputFormat) -> Result<()> {
-    let client = EdgeApiClient::from_env()?;
-    match cmd {
-        FleetCommand::Preview { target } => {
-            let parsed = selector::parse(&target)?;
-            let resp: PreviewResponse = client
-                .post("/v1/edge/fleet/preview", &PreviewBody { target: parsed })
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&resp.resolved)?);
+/// `--mode` and `--on-error` as the fleet tool reads them.
+pub(crate) fn policy_arguments(mode: &str, on_error: &str) -> Result<Value> {
+    let mut policy = json!({});
+    match mode.split_once('=') {
+        None if mode == "sequential" || mode == "parallel" => policy["mode"] = json!(mode),
+        Some(("rolling", n)) => {
+            policy["mode"] = json!("rolling");
+            policy["batch"] = json!(count(n, "--mode rolling=")?);
         }
+        _ => bail!("--mode is `sequential`, `parallel` or `rolling=N`, not `{mode}`"),
+    }
+    match on_error.split_once('=') {
+        None if on_error == "fail-fast" || on_error == "continue" => {
+            policy["failure_policy"] = json!(on_error)
+        }
+        Some(("stop-after", n)) => {
+            policy["failure_policy"] = json!("stop-after");
+            policy["stop_after"] = json!(count(n, "--on-error stop-after=")?);
+        }
+        _ => bail!("--on-error is `fail-fast`, `continue` or `stop-after=N`, not `{on_error}`"),
+    }
+    Ok(policy)
+}
+
+/// A finished run: an error when it was cancelled or a host failed.
+pub(crate) fn outcome(answer: &Value) -> Result<()> {
+    if let Some(reason) = answer.get("cancelled").and_then(Value::as_str) {
+        bail!("the fleet run was cancelled: {reason}");
+    }
+    let hosts = answer["hosts"].as_array().map_or(0, Vec::len);
+    let failed = answer["failed_hosts"].as_u64().unwrap_or(0);
+    if failed > 0 {
+        bail!("{failed} of {hosts} hosts failed");
+    }
+    Ok(())
+}
+
+/// Each host's outcome, then its output indented, then each host skipped.
+pub(crate) fn host_lines(answer: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    for host in answer["hosts"].as_array().into_iter().flatten() {
+        let node = host["node_id"].as_str().unwrap_or("?");
+        match host["ok"].as_bool() {
+            Some(true) => lines.push(format!("{node}: ok")),
+            _ => lines.push(format!(
+                "{node}: failed: {}",
+                host["error"].as_str().unwrap_or("failed")
+            )),
+        }
+        for stream in ["stdout", "stderr"] {
+            for line in host[stream].as_str().unwrap_or_default().lines() {
+                lines.push(format!("  {line}"));
+            }
+        }
+    }
+    for skipped in answer["skipped"].as_array().into_iter().flatten() {
+        lines.push(format!(
+            "{}: skipped: {}",
+            skipped["node_id"].as_str().unwrap_or("?"),
+            skipped["reason"].as_str().unwrap_or("")
+        ));
+    }
+    lines
+}
+
+/// Run `run` (as the run `run_id`) or `cancel` on `session`; the tool's
+/// answer.
+pub(crate) async fn act(
+    session: &SealSession,
+    cmd: FleetCommand,
+    run_id: uuid::Uuid,
+) -> Result<Value> {
+    match cmd {
         FleetCommand::Run {
             target,
             tool,
             args,
-            security_context,
             mode,
             max_concurrency,
             on_error,
             require_min,
             deadline_secs,
         } => {
-            let parsed = selector::parse(&target)?;
-            let args_value: serde_json::Value =
-                serde_json::from_str(&args).map_err(|e| anyhow::anyhow!("--args JSON: {e}"))?;
-            let body = InvokeBody {
-                target: parsed,
-                tool_name: tool,
-                args: args_value,
-                security_context_name: security_context,
-                user_security_token: require_user_token()?,
-                mode: Some(mode),
-                max_concurrency,
-                failure_policy: Some(on_error),
-                require_min_targets: require_min,
-                deadline_secs: Some(deadline_secs),
-            };
-            let resp = client.post_streamed("/v1/edge/fleet/invoke", &body).await?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let txt = resp
-                    .text()
-                    .await
-                    .unwrap_or_else(|_| String::from("<unreadable response body>"));
-                return Err(anyhow::anyhow!("{status}: {txt}"));
+            const TOOL: &str = "aegis.edge.fleet.invoke";
+            let mut arguments = policy_arguments(&mode, &on_error)?;
+            arguments["target"] = serde_json::to_value(selector::parse(&target)?)?;
+            arguments["tool_name"] = json!(tool);
+            arguments["args"] =
+                serde_json::from_str(&args).map_err(|e| anyhow!("--args JSON: {e}"))?;
+            if let Some(n) = max_concurrency {
+                arguments["max_concurrency"] = json!(n);
             }
-            // Read SSE-style stream of `event:` / `data:` frames; print
-            // every `data:` payload on its own line.
-            let mut stream = resp.bytes_stream();
-            let mut buf = String::new();
-            while let Some(chunk) = stream.next().await {
-                let bytes = chunk?;
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(idx) = buf.find("\n\n") {
-                    let frame = buf[..idx].to_string();
-                    buf = buf[idx + 2..].to_string();
-                    for line in frame.lines() {
-                        if let Some(rest) = line.strip_prefix("data:") {
-                            println!("{}", rest.trim());
-                        }
-                    }
-                }
+            if let Some(n) = require_min {
+                arguments["require_min_targets"] = json!(n);
             }
+            arguments["deadline_secs"] = json!(deadline_secs);
+            arguments["fleet_command_id"] = json!(run_id.to_string());
+            let answer = session.call_tool(TOOL, arguments).await?;
+            refused(TOOL, &answer)?;
+            Ok(answer)
         }
         FleetCommand::Cancel { fleet_command_id } => {
-            // Router exposes this as POST returning 204; we don't decode a body.
-            let resp = client
-                .post_streamed(
-                    &format!("/v1/edge/fleet/{fleet_command_id}/cancel"),
-                    &serde_json::json!({}),
-                )
+            const TOOL: &str = "aegis.edge.fleet.cancel";
+            let answer = session
+                .call_tool(TOOL, json!({ "fleet_command_id": fleet_command_id }))
                 .await?;
-            if resp.status().is_success() {
-                println!("cancelled");
-            } else {
-                let status = resp.status();
-                let txt = resp
-                    .text()
-                    .await
-                    .unwrap_or_else(|_| String::from("<unreadable response body>"));
-                return Err(anyhow::anyhow!("{status}: {txt}"));
+            refused(TOOL, &answer)?;
+            if answer["cancelled"] != true {
+                bail!("no fleet run {fleet_command_id} of yours is in flight");
             }
+            Ok(answer)
+        }
+        FleetCommand::Preview { .. } | FleetCommand::Runs {} => {
+            bail!("preview and runs change nothing")
+        }
+    }
+}
+
+pub async fn run(cmd: FleetCommand, host: &str, port: u16, output: OutputFormat) -> Result<()> {
+    match cmd {
+        FleetCommand::Preview { target } => {
+            let parsed = selector::parse(&target)?;
+            let resp: PreviewResponse = EdgeApiClient::from_env()?
+                .post("/v1/edge/fleet/preview", &PreviewBody { target: parsed })
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp.resolved)?);
         }
         FleetCommand::Runs {} => {
-            let runs: serde_json::Value = client.get("/v1/edge/fleet/runs").await?;
+            let runs: Value = EdgeApiClient::from_env()?
+                .get("/v1/edge/fleet/runs")
+                .await?;
             match output {
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&runs)?),
                 OutputFormat::Yaml => print!("{}", serde_yaml::to_string(&runs)?),
                 OutputFormat::Text | OutputFormat::Table => println!("{runs}"),
             }
         }
+        cmd @ FleetCommand::Run { .. } => {
+            let workspace = crate::auth::explicit_workspace("aegis edge fleet run")?;
+            let session = session(host, port, workspace).await?;
+            // Named before the call, which answers only when the run ends, so
+            // the run can be cancelled from elsewhere meanwhile.
+            let run_id = uuid::Uuid::new_v4();
+            eprintln!("fleet run {run_id} started; `aegis edge fleet cancel {run_id}` stops it");
+            let answer = act(&session, cmd, run_id).await?;
+            if output.is_structured() {
+                render_serialized(output, &answer)?;
+            } else {
+                for line in host_lines(&answer) {
+                    println!("{line}");
+                }
+            }
+            outcome(&answer)?;
+        }
+        cmd @ FleetCommand::Cancel { .. } => {
+            let workspace = crate::auth::explicit_workspace("aegis edge fleet cancel")?;
+            act(
+                &session(host, port, workspace).await?,
+                cmd,
+                uuid::Uuid::nil(),
+            )
+            .await?;
+            println!("cancelled");
+        }
     }
     Ok(())
-}
-
-/// Fetch the operator's user-security-token from the env, failing fast if
-/// unset. Previously called via `unwrap_or_default()`, which silently sent an
-/// empty bearer to the orchestrator. ADR-117 audit pass 3, SEV-3-G.
-fn require_user_token() -> Result<String> {
-    std::env::var("AEGIS_USER_TOKEN")
-        .map_err(|_| anyhow::anyhow!("AEGIS_USER_TOKEN must be set; run `aegis auth login` first"))
 }
 
 #[cfg(test)]
@@ -222,7 +290,11 @@ mod tests {
         assert_eq!(args["max_concurrency"], 2);
         assert_eq!(args["require_min_targets"], 1);
         assert_eq!(args["deadline_secs"], 30);
-        assert_eq!(args["fleet_command_id"], named.to_string(), "the run is named before the call");
+        assert_eq!(
+            args["fleet_command_id"],
+            named.to_string(),
+            "the run is named before the call"
+        );
     }
 
     #[test]
@@ -288,10 +360,22 @@ mod tests {
     #[tokio::test]
     async fn a_fleet_cancel_calls_the_cancel_tool_and_an_unknown_run_is_an_error() {
         let (seen, session) = super::super::seal_fake::session(answered).await;
-        act(&session, FleetCommand::Cancel { fleet_command_id: "f-1".into() }, uuid::Uuid::nil())
+        act(
+            &session,
+            FleetCommand::Cancel {
+                fleet_command_id: "f-1".into(),
+            },
+            uuid::Uuid::nil(),
+        )
         .await
         .unwrap();
-        let unknown = act(&session, FleetCommand::Cancel { fleet_command_id: "f-2".into() }, uuid::Uuid::nil())
+        let unknown = act(
+            &session,
+            FleetCommand::Cancel {
+                fleet_command_id: "f-2".into(),
+            },
+            uuid::Uuid::nil(),
+        )
         .await
         .unwrap_err();
         assert!(unknown.to_string().contains("f-2"), "{unknown}");
