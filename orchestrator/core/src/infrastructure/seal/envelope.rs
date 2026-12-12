@@ -253,22 +253,69 @@ fn parse_iso8601_timestamp(input: &str) -> Result<DateTime<Utc>, SealSessionErro
         })
 }
 
-fn canonical_message(
+/// The largest magnitude an I-JSON number may have (RFC 7493 section 2.2).
+const IJSON_LIMIT: u64 = 9_007_199_254_740_991;
+
+/// Refuses a payload outside I-JSON (RFC 7493; SEAL v1 RFC section 7.3): a
+/// number that is not finite or whose magnitude exceeds 2^53 - 1, which its
+/// signer and its verifier could read as different doubles. It is refused,
+/// never rounded.
+fn assert_ijson(value: &Value, path: &str) -> Result<(), SealSessionError> {
+    match value {
+        Value::Number(n) => {
+            let within = if let Some(i) = n.as_i64() {
+                i.unsigned_abs() <= IJSON_LIMIT
+            } else if let Some(u) = n.as_u64() {
+                u <= IJSON_LIMIT
+            } else {
+                n.as_f64()
+                    .is_some_and(|f| f.is_finite() && f.abs() <= IJSON_LIMIT as f64)
+            };
+            if !within {
+                return Err(SealSessionError::MalformedPayload(format!(
+                    "{path} is outside I-JSON: {n} is not a finite number within +/-(2^53-1)"
+                )));
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                assert_ijson(item, &format!("{path}[{i}]"))?;
+            }
+        }
+        Value::Object(members) => {
+            for (k, v) in members {
+                assert_ijson(v, &format!("{path}.{k}"))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The JSON Canonicalization Scheme (RFC 8785) serialization of a value:
+/// names sorted by UTF-16 code units at every level, ECMAScript number and
+/// string serialization, no whitespace.
+pub fn canonicalize(value: &Value) -> Result<Vec<u8>, SealSessionError> {
+    serde_json_canonicalizer::to_vec(value).map_err(|e| {
+        SealSessionError::MalformedPayload(format!("JCS could not serialize the value: {e}"))
+    })
+}
+
+/// The bytes a SEAL envelope's signature covers (SEAL v1 RFC section 7.3):
+/// the JCS serialization of the payload, the token and the timestamp in Unix
+/// seconds. A payload outside I-JSON is refused. Signers (the CLI) and the
+/// verifier use this one function.
+pub fn canonical_message(
     security_token: &str,
-    payload: &serde_json::Value,
+    payload: &Value,
     timestamp: DateTime<Utc>,
 ) -> Result<Vec<u8>, SealSessionError> {
-    let canonical = serde_json::json!({
+    assert_ijson(payload, "payload")?;
+    canonicalize(&serde_json::json!({
         "payload": payload,
         "security_token": security_token,
         "timestamp": timestamp.timestamp(),
-    });
-
-    serde_json::to_vec(&canonical).map_err(|e| {
-        SealSessionError::MalformedPayload(format!(
-            "failed to serialize canonical SEAL message: {e}"
-        ))
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -360,6 +407,80 @@ mod tests {
             envelope.verify_signature(verifying_key2.as_bytes()),
             Err(SealSessionError::SignatureVerificationFailed(_))
         ));
+    }
+
+    /// The SEAL v1 vectors every implementation is tested against
+    /// (seal-protocol `test-vectors/canonical-json.json`, RFC section 7.3).
+    const VECTORS: &str = include_str!("canonical-json.json");
+
+    fn vectors() -> Value {
+        serde_json::from_str(VECTORS).unwrap()
+    }
+
+    #[test]
+    fn a_value_is_serialized_as_jcs_for_every_shared_vector() {
+        for v in vectors()["canonicalize"].as_array().unwrap() {
+            let value: Value = serde_json::from_str(v["input"].as_str().unwrap()).unwrap();
+            let bytes = canonicalize(&value).unwrap();
+            assert_eq!(
+                std::str::from_utf8(&bytes).unwrap(),
+                v["expected"].as_str().unwrap(),
+                "{}",
+                v["name"]
+            );
+        }
+    }
+
+    /// Each shared envelope's canonical message is the vector's, and the
+    /// vector's signature verifies over it.
+    #[test]
+    fn each_shared_envelope_is_verified_over_its_vectors_bytes() {
+        let envelopes = &vectors()["envelopes"];
+        let key = STANDARD
+            .decode(envelopes["public_key_base64"].as_str().unwrap())
+            .unwrap();
+        let key = VerifyingKey::from_bytes(&key.try_into().unwrap()).unwrap();
+        for c in envelopes["cases"].as_array().unwrap() {
+            let payload: Value = serde_json::from_str(c["payload"].as_str().unwrap()).unwrap();
+            let at = parse_iso8601_timestamp(c["timestamp"].as_str().unwrap()).unwrap();
+            let message =
+                canonical_message(c["security_token"].as_str().unwrap(), &payload, at).unwrap();
+            assert_eq!(
+                std::str::from_utf8(&message).unwrap(),
+                c["canonical"].as_str().unwrap(),
+                "{}",
+                c["name"]
+            );
+            let signature = STANDARD.decode(c["signature"].as_str().unwrap()).unwrap();
+            let signature = Signature::from_slice(&signature).unwrap();
+            key.verify(&message, &signature)
+                .unwrap_or_else(|e| panic!("{}: {e}", c["name"]));
+        }
+    }
+
+    /// A payload outside I-JSON is refused as malformed before its
+    /// signature is checked, never rounded.
+    #[test]
+    fn a_payload_outside_ijson_is_refused_before_its_signature_is_checked() {
+        let key = SigningKey::from_bytes(&[4u8; 32]).verifying_key();
+        for r in vectors()["refuse_at_signing_and_verification"]
+            .as_array()
+            .unwrap()
+        {
+            let envelope = SealEnvelope {
+                protocol: "seal/v1".to_string(),
+                security_token: "t".into(),
+                signature: STANDARD.encode([0u8; 64]),
+                payload: serde_json::from_str(r["payload"].as_str().unwrap()).unwrap(),
+                timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            };
+            match envelope.verify_signature(key.as_bytes()) {
+                Err(SealSessionError::MalformedPayload(m)) => {
+                    assert!(m.contains("I-JSON"), "{}: {m}", r["name"])
+                }
+                other => panic!("{}: {other:?}", r["name"]),
+            }
+        }
     }
 
     #[test]
