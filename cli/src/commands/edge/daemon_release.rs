@@ -43,7 +43,8 @@ pub struct ReleaseArgs {
 /// The arguments `aegis.edge.daemon.release` takes for `args`.
 pub fn release_arguments(args: &ReleaseArgs) -> Result<Value> {
     if !args.url.starts_with("https://") {
-        return Err(anyhow!("--url must be an https URL, not {:?}", args.url));
+        // The URL is not echoed: one can carry a credential.
+        return Err(anyhow!("--url must be an https URL"));
     }
     let sha = args.sha256.trim();
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
