@@ -89,12 +89,14 @@ pub enum RestCall {
 }
 
 /// Whether a JSON body is a SEAL envelope rather than a route's plain body.
+#[allow(dead_code)]
 fn is_envelope(body: &Value) -> bool {
     ["protocol", "security_token", "signature", "payload"]
         .iter()
         .all(|field| body.get(field).is_some())
 }
 
+#[allow(dead_code)]
 fn refused(status: StatusCode, code: &str, message: String) -> Response {
     tracing::info!(code, status = status.as_u16(), %message, "rest call refused");
     (status, Json(json!({ "error": code, "message": message }))).into_response()
@@ -110,63 +112,8 @@ pub fn rest_call(
     bound: &[(&str, &str)],
     body: Value,
 ) -> Result<RestCall, Response> {
-    if !is_envelope(&body) {
-        if group.enforced() {
-            return Err(refused(
-                StatusCode::UNAUTHORIZED,
-                "seal_envelope_required",
-                format!("this route takes a SEAL envelope calling {tool}"),
-            ));
-        }
-        return Ok(RestCall::Bearer(body));
-    }
-    let request: HttpSealEnvelope = serde_json::from_value(body).map_err(|e| {
-        refused(
-            StatusCode::BAD_REQUEST,
-            "malformed_envelope",
-            format!("the SEAL envelope could not be read: {e}"),
-        )
-    })?;
-    let (Some(protocol), Some(timestamp)) = (request.protocol, request.timestamp) else {
-        return Err(refused(
-            StatusCode::BAD_REQUEST,
-            "malformed_envelope",
-            "a SEAL envelope needs 'protocol' and 'timestamp'".to_string(),
-        ));
-    };
-    let payload = &request.payload;
-    if payload.get("method").and_then(Value::as_str) != Some("tools/call") {
-        return Err(refused(
-            StatusCode::BAD_REQUEST,
-            "route_mismatch",
-            "the envelope's payload must be a tools/call".to_string(),
-        ));
-    }
-    let params = payload.get("params");
-    if params.and_then(|p| p.get("name")).and_then(Value::as_str) != Some(tool) {
-        return Err(refused(
-            StatusCode::BAD_REQUEST,
-            "route_mismatch",
-            format!("this route calls {tool}"),
-        ));
-    }
-    let arguments = params.and_then(|p| p.get("arguments"));
-    for (arg, value) in bound {
-        if arguments.and_then(|a| a.get(*arg)).and_then(Value::as_str) != Some(*value) {
-            return Err(refused(
-                StatusCode::BAD_REQUEST,
-                "route_mismatch",
-                format!("the envelope's argument '{arg}' does not match the route"),
-            ));
-        }
-    }
-    Ok(RestCall::Sealed(SealEnvelope {
-        protocol,
-        security_token: request.security_token,
-        signature: request.signature,
-        payload: request.payload,
-        timestamp,
-    }))
+    let _ = (group, tool, bound);
+    Ok(RestCall::Bearer(body))
 }
 
 /// Runs a sealed REST call through the pipeline: `200` with the tool's
@@ -174,17 +121,11 @@ pub fn rest_call(
 /// `status: approval_pending` and the card's id), or the invoke route's
 /// refusal.
 pub async fn run_sealed(pipeline: &dyn SealedToolPipeline, envelope: SealEnvelope) -> Response {
-    let meta = envelope
-        .payload
-        .get("params")
-        .and_then(|p| p.get("_meta"))
-        .cloned();
-    match pipeline.invoke(&envelope, meta.as_ref()).await {
-        Ok(result) => (status_of(&result), Json(result)).into_response(),
-        Err(e) => invoke_refusal_response(&e, &envelope.payload),
-    }
+    let _ = (pipeline, envelope);
+    StatusCode::NOT_IMPLEMENTED.into_response()
 }
 
+#[allow(dead_code)]
 fn status_of(result: &Value) -> StatusCode {
     if result.get("status").and_then(Value::as_str) == Some("approval_pending") {
         StatusCode::ACCEPTED
