@@ -24,6 +24,8 @@ pub mod ls;
 pub mod ring;
 pub mod selector;
 pub mod service;
+#[cfg(test)]
+mod seal_fake;
 pub mod spoke;
 pub mod status;
 pub mod tag;

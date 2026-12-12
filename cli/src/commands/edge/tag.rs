@@ -53,3 +53,66 @@ pub async fn run(cmd: TagCommand) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn host(_: &str, args: &Value) -> Value {
+        json!({"host": {"node_id": args["node_id"], "tags": ["gpu", "eu"]}})
+    }
+
+    #[tokio::test]
+    async fn tagging_a_host_runs_the_host_update_tool_never_the_rest_route() {
+        let (seen, session) = super::super::seal_fake::session(host).await;
+        let added = act(
+            &session,
+            TagCommand::Add {
+                node_id: "n-1".into(),
+                tags: vec!["gpu".into()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(added, vec!["gpu", "eu"]);
+        act(
+            &session,
+            TagCommand::Rm {
+                node_id: "n-1".into(),
+                tags: vec!["old".into()],
+            },
+        )
+        .await
+        .unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen.rest.is_empty(), "a REST route was called: {:?}", seen.rest);
+        assert_eq!(seen.calls[0]["name"], "aegis.edge.host.update");
+        assert_eq!(
+            seen.calls[0]["arguments"],
+            json!({"node_id": "n-1", "add_tags": ["gpu"]})
+        );
+        assert_eq!(
+            seen.calls[1]["arguments"],
+            json!({"node_id": "n-1", "remove_tags": ["old"]})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_tag_change_is_an_error() {
+        fn refuse(tool: &str, _: &Value) -> Value {
+            json!({"tool": tool, "error": "Not found."})
+        }
+        let (_, session) = super::super::seal_fake::session(refuse).await;
+        let refused = act(
+            &session,
+            TagCommand::Add {
+                node_id: "n-1".into(),
+                tags: vec!["gpu".into()],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.to_string().contains("Not found."), "{refused}");
+    }
+}

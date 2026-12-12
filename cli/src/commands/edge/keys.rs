@@ -196,3 +196,22 @@ fn humanize(d: Duration) -> String {
         format!("{secs}s")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[tokio::test]
+    async fn a_remote_revoke_runs_the_host_revoke_tool_never_the_rest_route() {
+        fn revoked(_: &str, args: &Value) -> Value {
+            json!({"revoked": args["node_id"]})
+        }
+        let (seen, session) = super::super::seal_fake::session(revoked).await;
+        revoke_remote(&session, "n-1").await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen.rest.is_empty(), "a REST route was called: {:?}", seen.rest);
+        assert_eq!(seen.calls[0]["name"], "aegis.edge.host.revoke");
+        assert_eq!(seen.calls[0]["arguments"], json!({"node_id": "n-1"}));
+    }
+}

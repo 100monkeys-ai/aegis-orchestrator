@@ -318,76 +318,56 @@ mod tests {
         assert!(sibling.exists(), "sibling outside state_dir must survive");
     }
 
-    /// Regression: `aegis edge logout` must call
-    /// `DELETE /v1/edge/hosts/{node_id}` against the orchestrator before
-    /// clearing local state. Prior to this fix the command was local-only
-    /// and the orchestrator was left believing the daemon was still
-    /// enrolled — which kept dispatching to a host that no longer existed
-    /// and required an out-of-band revoke from Zaru's hosts list.
+    /// Regression: `aegis edge logout` must revoke the host on the
+    /// orchestrator before clearing local state, and does so through the
+    /// `aegis.edge.host.revoke` tool over SEAL, never the REST route.
     #[tokio::test]
-    async fn logout_calls_delete_against_orchestrator() {
-        let mut server = mockito::Server::new_async().await;
+    async fn logout_revokes_through_the_host_revoke_tool() {
+        fn revoked(_: &str, args: &serde_json::Value) -> serde_json::Value {
+            serde_json::json!({"revoked": args["node_id"]})
+        }
+        let (seen, session) = super::super::seal_fake::session(revoked).await;
         let node_uuid = uuid::Uuid::new_v4().to_string();
-        let m = server
-            .mock("DELETE", format!("/v1/edge/hosts/{node_uuid}").as_str())
-            .with_status(204)
-            .expect(1)
-            .create_async()
-            .await;
-
-        let client = EdgeApiClient::new_for_test(server.url());
-        let outcome = revoke_via_client(&client, &node_uuid).await;
+        let outcome = revoke_via_session(&session, &node_uuid).await;
         assert!(
             matches!(outcome, ServerRevokeOutcome::Succeeded(ref n) if n == &node_uuid),
             "expected Succeeded({node_uuid}), got {outcome:?}"
         );
-        m.assert_async().await;
+        let seen = seen.lock().unwrap();
+        assert!(seen.rest.is_empty(), "a REST route was called: {:?}", seen.rest);
+        assert_eq!(seen.calls[0]["name"], "aegis.edge.host.revoke");
+        assert_eq!(seen.calls[0]["arguments"]["node_id"], node_uuid.as_str());
     }
 
-    /// Regression: a 404 from the orchestrator (the row is already gone)
-    /// is NOT a logout failure — the local state should still be cleared.
+    /// Regression: a host the orchestrator no longer knows is NOT a logout
+    /// failure; the local state should still be cleared.
     #[tokio::test]
-    async fn logout_treats_404_as_already_gone() {
-        let mut server = mockito::Server::new_async().await;
+    async fn logout_treats_an_unknown_host_as_already_gone() {
+        fn gone(tool: &str, _: &serde_json::Value) -> serde_json::Value {
+            serde_json::json!({"tool": tool, "error": "edge daemon not found"})
+        }
+        let (_, session) = super::super::seal_fake::session(gone).await;
         let node_uuid = uuid::Uuid::new_v4().to_string();
-        let m = server
-            .mock("DELETE", format!("/v1/edge/hosts/{node_uuid}").as_str())
-            .with_status(404)
-            .with_body(r#"{"error":"not_found"}"#)
-            .create_async()
-            .await;
-
-        let client = EdgeApiClient::new_for_test(server.url());
-        let outcome = revoke_via_client(&client, &node_uuid).await;
+        let outcome = revoke_via_session(&session, &node_uuid).await;
         assert!(
             matches!(outcome, ServerRevokeOutcome::AlreadyGone(ref n) if n == &node_uuid),
             "expected AlreadyGone({node_uuid}), got {outcome:?}"
         );
-        m.assert_async().await;
     }
 
-    /// Regression: any non-404 server error must surface as Failed so the
-    /// outer `run` can refuse to proceed unless --force is supplied.
+    /// Regression: any other refusal must surface as Failed so the outer
+    /// `run` can refuse to proceed unless --force is supplied.
     #[tokio::test]
-    async fn logout_surfaces_non_404_server_error_as_failed() {
-        let mut server = mockito::Server::new_async().await;
+    async fn logout_surfaces_any_other_refusal_as_failed() {
+        fn refuse(tool: &str, _: &serde_json::Value) -> serde_json::Value {
+            serde_json::json!({"tool": tool, "error": "repository error: down"})
+        }
+        let (_, session) = super::super::seal_fake::session(refuse).await;
         let node_uuid = uuid::Uuid::new_v4().to_string();
-        let _m = server
-            .mock("DELETE", format!("/v1/edge/hosts/{node_uuid}").as_str())
-            .with_status(500)
-            .with_body(r#"{"error":"internal"}"#)
-            .create_async()
-            .await;
-
-        let client = EdgeApiClient::new_for_test(server.url());
-        let outcome = revoke_via_client(&client, &node_uuid).await;
-        match outcome {
+        match revoke_via_session(&session, &node_uuid).await {
             ServerRevokeOutcome::Failed { node_id, error } => {
                 assert_eq!(node_id, node_uuid);
-                assert!(
-                    error.contains("500"),
-                    "error should mention status: {error}"
-                );
+                assert!(error.contains("repository error"), "{error}");
             }
             other => panic!("expected Failed, got {other:?}"),
         }
