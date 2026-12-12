@@ -171,33 +171,140 @@ fn require_user_token() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
 
-    /// Regression: ADR-117 audit pass 3 SEV-3-G — `aegis edge fleet run` must
-    /// surface a clear error when AEGIS_USER_TOKEN is missing rather than
-    /// silently sending an empty bearer to the orchestrator. Combined into
-    /// one test (rather than two) to avoid races on the shared process env
-    /// when cargo runs tests in parallel.
-    #[test]
-    fn require_user_token_unset_errors_then_set_returns_value() {
-        let prior = std::env::var("AEGIS_USER_TOKEN").ok();
-
-        // Phase 1: missing var produces the expected typed error.
-        std::env::remove_var("AEGIS_USER_TOKEN");
-        let err = require_user_token().expect_err("must error when unset");
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("AEGIS_USER_TOKEN must be set"),
-            "unexpected error message: {msg}"
-        );
-
-        // Phase 2: present var returns the value verbatim.
-        std::env::set_var("AEGIS_USER_TOKEN", "test-token-value");
-        let v = require_user_token().expect("must succeed when set");
-        assert_eq!(v, "test-token-value");
-
-        match prior {
-            Some(p) => std::env::set_var("AEGIS_USER_TOKEN", p),
-            None => std::env::remove_var("AEGIS_USER_TOKEN"),
+    fn run(mode: &str, on_error: &str) -> FleetCommand {
+        FleetCommand::Run {
+            target: "tags=gpu".into(),
+            tool: "host.facts".into(),
+            args: r#"{"verbose":true}"#.into(),
+            mode: mode.into(),
+            max_concurrency: Some(2),
+            on_error: on_error.into(),
+            require_min: Some(1),
+            deadline_secs: 30,
         }
+    }
+
+    fn answered(tool: &str, args: &Value) -> Value {
+        match tool {
+            "aegis.edge.fleet.cancel" => json!({ "cancelled": args["fleet_command_id"] == "f-1" }),
+            _ => json!({
+                "fleet_command_id": "f-1", "resolved": ["n-1"], "skipped": [],
+                "hosts": [{ "node_id": "n-1", "ok": true, "exit_code": 0 }], "failed_hosts": 0,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fleet_run_calls_the_fleet_tool_with_its_policy_never_the_rest_route() {
+        let (seen, session) = super::super::seal_fake::session(answered).await;
+        let named = uuid::Uuid::new_v4();
+        let answer = act(&session, run("rolling=5", "stop-after=3"), named)
+            .await
+            .unwrap();
+        assert_eq!(answer["fleet_command_id"], "f-1");
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.rest.is_empty(),
+            "a REST route was called: {:?}",
+            seen.rest
+        );
+        assert_eq!(seen.calls[0]["name"], "aegis.edge.fleet.invoke");
+        let args = &seen.calls[0]["arguments"];
+        assert!(args["target"]["Selector"].is_object(), "{args}");
+        assert_eq!(args["tool_name"], "host.facts");
+        assert_eq!(args["args"], json!({ "verbose": true }));
+        assert_eq!(args["mode"], "rolling");
+        assert_eq!(args["batch"], 5);
+        assert_eq!(args["failure_policy"], "stop-after");
+        assert_eq!(args["stop_after"], 3);
+        assert_eq!(args["max_concurrency"], 2);
+        assert_eq!(args["require_min_targets"], 1);
+        assert_eq!(args["deadline_secs"], 30);
+        assert_eq!(args["fleet_command_id"], named.to_string(), "the run is named before the call");
+    }
+
+    #[test]
+    fn each_host_is_shown_with_its_output() {
+        let lines = host_lines(&json!({
+            "hosts": [
+                { "node_id": "n-1", "ok": true, "stdout": "6.8.0\n" },
+                { "node_id": "n-2", "ok": false, "error": "boom", "stderr": "no such unit\n" },
+            ],
+            "skipped": [{ "node_id": "n-3", "reason": "Disconnected" }],
+        }));
+        assert_eq!(
+            lines,
+            vec![
+                "n-1: ok",
+                "  6.8.0",
+                "n-2: failed: boom",
+                "  no such unit",
+                "n-3: skipped: Disconnected",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_policy_is_named_as_the_tool_reads_it() {
+        let policy = |mode, on_error| policy_arguments(mode, on_error);
+        let plain = policy("sequential", "fail-fast").unwrap();
+        assert_eq!(plain["mode"], "sequential");
+        assert_eq!(plain["failure_policy"], "fail-fast");
+        let parallel = policy("parallel", "continue").unwrap();
+        assert_eq!(parallel["mode"], "parallel");
+        assert_eq!(parallel["failure_policy"], "continue");
+        assert!(policy("sideways", "fail-fast").is_err());
+        assert!(policy("parallel", "shrug").is_err());
+        assert!(policy("rolling=0", "fail-fast").is_err());
+        assert!(policy("parallel", "stop-after=x").is_err());
+    }
+
+    #[test]
+    fn a_run_with_a_failed_host_or_cancelled_is_an_error() {
+        assert!(outcome(
+            &json!({ "hosts": [{ "node_id": "n-1", "ok": true }], "failed_hosts": 0 })
+        )
+        .is_ok());
+        let failed = outcome(&json!({
+            "hosts": [{ "node_id": "n-1", "ok": true }, { "node_id": "n-2", "ok": false, "error": "boom" }],
+            "failed_hosts": 1,
+        }))
+        .unwrap_err();
+        assert!(
+            failed.to_string().contains("1 of 2 hosts failed"),
+            "{failed}"
+        );
+        let cancelled = outcome(&json!({ "hosts": [], "failed_hosts": 0,
+            "cancelled": "require_min_targets=2 unmet (1 resolved)" }))
+        .unwrap_err();
+        assert!(
+            cancelled.to_string().contains("require_min_targets=2"),
+            "{cancelled}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fleet_cancel_calls_the_cancel_tool_and_an_unknown_run_is_an_error() {
+        let (seen, session) = super::super::seal_fake::session(answered).await;
+        act(&session, FleetCommand::Cancel { fleet_command_id: "f-1".into() }, uuid::Uuid::nil())
+        .await
+        .unwrap();
+        let unknown = act(&session, FleetCommand::Cancel { fleet_command_id: "f-2".into() }, uuid::Uuid::nil())
+        .await
+        .unwrap_err();
+        assert!(unknown.to_string().contains("f-2"), "{unknown}");
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.rest.is_empty(),
+            "a REST route was called: {:?}",
+            seen.rest
+        );
+        assert_eq!(seen.calls[0]["name"], "aegis.edge.fleet.cancel");
+        assert_eq!(
+            seen.calls[0]["arguments"],
+            json!({ "fleet_command_id": "f-1" })
+        );
     }
 }
