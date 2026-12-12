@@ -42,6 +42,11 @@ pub enum FleetEvent {
         /// per-resource report, `host.facts`).
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<serde_json::Value>,
+        /// What the call wrote to stdout and stderr, as UTF-8 (lossy).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        stdout: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        stderr: String,
     },
     Cancelled {
         reason: String,
@@ -75,16 +80,40 @@ impl FleetDispatcher {
 
     /// Spawn the fleet operation and return a stream of `FleetEvent`s.
     pub fn spawn(self: Arc<Self>, inv: FleetInvocation) -> mpsc::Receiver<FleetEvent> {
-        let (tx, rx) = mpsc::channel::<FleetEvent>(64);
         let (cancel_tx, _) = broadcast::channel::<()>(8);
-        let handle = FleetCommandHandle {
+        self.registry.register(Self::handle(&inv, &cancel_tx));
+        self.start(inv, cancel_tx)
+    }
+
+    /// Spawn the fleet operation under the id its caller named; `None`, and
+    /// nothing started, when a command with that id is already in flight.
+    pub async fn try_spawn(
+        self: Arc<Self>,
+        inv: FleetInvocation,
+    ) -> Option<mpsc::Receiver<FleetEvent>> {
+        let (cancel_tx, _) = broadcast::channel::<()>(8);
+        self.registry
+            .try_register(Self::handle(&inv, &cancel_tx))
+            .await?;
+        Some(self.start(inv, cancel_tx))
+    }
+
+    fn handle(inv: &FleetInvocation, cancel_tx: &broadcast::Sender<()>) -> FleetCommandHandle {
+        FleetCommandHandle {
             fleet_command_id: inv.fleet_command_id,
             tenant_id: inv.tenant_id.clone(),
             cancel_tx: cancel_tx.clone(),
             per_node_command_ids: dashmap::DashMap::new(),
-        };
-        self.registry.register(handle);
+        }
+    }
 
+    /// Drive a registered fleet operation.
+    fn start(
+        self: Arc<Self>,
+        inv: FleetInvocation,
+        cancel_tx: broadcast::Sender<()>,
+    ) -> mpsc::Receiver<FleetEvent> {
+        let (tx, rx) = mpsc::channel::<FleetEvent>(64);
         let fleet_id = inv.fleet_command_id;
         let registry = self.registry.clone();
         let dispatcher = self.clone();
@@ -263,6 +292,8 @@ impl FleetDispatcher {
                             .structured_result
                             .as_ref()
                             .map(crate::application::edge::prost_struct_to_json),
+                        stdout: String::from_utf8_lossy(&res.stdout).into_owned(),
+                        stderr: String::from_utf8_lossy(&res.stderr).into_owned(),
                     })
                     .await;
                 NodeOutcome {
@@ -279,6 +310,8 @@ impl FleetDispatcher {
                         error_kind: Some("timeout".into()),
                         error_message: None,
                         result: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
                     })
                     .await;
                 NodeOutcome {
@@ -295,6 +328,8 @@ impl FleetDispatcher {
                         error_kind: Some("error".into()),
                         error_message: Some(e.to_string()),
                         result: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
                     })
                     .await;
                 NodeOutcome {
