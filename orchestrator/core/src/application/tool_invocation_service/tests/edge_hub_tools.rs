@@ -103,16 +103,23 @@ impl EdgeDaemonRepository for Edges {
     async fn record_heartbeat(&self, _: &NodeId) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn update_tags(&self, _: &NodeId, _: &[String]) -> anyhow::Result<()> {
+    async fn update_tags(&self, id: &NodeId, tags: &[String]) -> anyhow::Result<()> {
+        for e in self.0.lock().iter_mut().filter(|e| &e.node_id == id) {
+            e.capabilities.tags = tags.to_vec();
+        }
         Ok(())
     }
-    async fn update_display_name(&self, _: &NodeId, _: &str) -> anyhow::Result<()> {
+    async fn update_display_name(&self, id: &NodeId, name: &str) -> anyhow::Result<()> {
+        for e in self.0.lock().iter_mut().filter(|e| &e.node_id == id) {
+            e.display_name = name.to_string();
+        }
         Ok(())
     }
     async fn update_capabilities(&self, _: &NodeId, _: &EdgeCapabilities) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn delete(&self, _: &NodeId) -> anyhow::Result<()> {
+    async fn delete(&self, id: &NodeId) -> anyhow::Result<()> {
+        self.0.lock().retain(|e| &e.node_id != id);
         Ok(())
     }
 }
