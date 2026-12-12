@@ -2729,6 +2729,26 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             tool_invocation_service_builder =
                 tool_invocation_service_builder.with_enrollment_token_issuer(issuer);
         }
+        // Seal-on-rest: the edge host and group tools use the services the
+        // `/v1/edge/hosts` and `/v1/edge/groups` routes use.
+        tool_invocation_service_builder = tool_invocation_service_builder.with_edge_host_services(
+            Arc::new(
+                aegis_orchestrator_core::application::edge::manage_groups::ManageGroupsService::new(
+                    group_repo.clone(),
+                ),
+            ),
+            Arc::new(
+                aegis_orchestrator_core::application::edge::manage_tags::ManageTagsService::new(
+                    edge_repo.clone(),
+                ),
+            ),
+            Arc::new(
+                aegis_orchestrator_core::application::edge::revoke_edge::RevokeEdgeService::new(
+                    edge_repo.clone(),
+                    conn_registry.clone(),
+                ),
+            ),
+        );
         Some((
             edge_repo,
             group_repo,
