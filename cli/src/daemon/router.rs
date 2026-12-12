@@ -89,7 +89,6 @@ use crate::daemon::handlers::seal::{
 };
 use crate::daemon::handlers::stimulus::{ingest_stimulus_handler, webhook_handler};
 use crate::daemon::handlers::swarms::{get_swarm_handler, list_swarms_handler};
-use crate::daemon::handlers::tenant_provisioning::keycloak_event_handler;
 use crate::daemon::handlers::tool_approvals::{tool_approvals_router, ToolApprovalsState};
 use crate::daemon::handlers::vault_client_secrets::{
     vault_client_secrets_router, VaultClientSecretsState,
@@ -298,7 +297,6 @@ pub(crate) fn create_router(
                 .patch(crate::daemon::handlers::mcp_connections::update_mcp_connection_handler),
         )
         // Keycloak webhook for tenant provisioning (ADR-097)
-        .route("/v1/webhooks/keycloak", post(keycloak_event_handler))
         // BC-8 Webhook stimulus ingestion (ADR-021).
         // Audit 002 §4.21: cap pre-auth body reads at
         // MAX_WEBHOOK_BODY_BYTES to prevent memory DoS.
@@ -613,5 +611,60 @@ pub(crate) fn apply_request_auth_layers(
         ))
     } else {
         router
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The routes under `/v1/webhooks` are exempt from the bearer check
+    /// (`presentation::keycloak_auth`), so each must verify its sender
+    /// itself. A route that verified nothing, `/v1/webhooks/keycloak`,
+    /// provisioned tenants for anyone who posted to it; nothing sent to it,
+    /// and it was removed. Every handler named here verifies a signature:
+    /// `webhook_handler` (Stripe's, or a registered source's HMAC) and
+    /// `webhook_git_repo` (the binding's HMAC).
+    #[test]
+    fn every_webhook_route_verifies_its_sender() {
+        const VERIFYING: [&str; 2] = ["webhook_handler", "webhook_git_repo"];
+        let source = include_str!("router.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let mut seen = 0;
+        for (at, _) in source.match_indices(".route(") {
+            let call = &source[at..];
+            if !call[".route(".len()..]
+                .trim_start()
+                .starts_with("\"/v1/webhooks")
+            {
+                continue;
+            }
+            // The `.route(...)` call alone, to its matching parenthesis.
+            let open = call.find('(').unwrap();
+            let mut depth = 0;
+            let mut end = open;
+            for (i, ch) in call[open..].char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = open + i + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let call = &call[..end];
+            seen += 1;
+            assert!(
+                VERIFYING.iter().any(|h| call.contains(&format!("({h})"))),
+                "a route under the exempt /v1/webhooks prefix names a handler that verifies no sender: {call}"
+            );
+        }
+        assert!(seen >= 2, "the webhook routes were not found");
+        assert!(
+            !source.contains("/v1/webhooks/keycloak"),
+            "/v1/webhooks/keycloak is served by a handler of its own"
+        );
     }
 }

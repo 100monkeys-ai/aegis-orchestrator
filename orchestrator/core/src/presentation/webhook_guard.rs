@@ -153,6 +153,9 @@ impl WebhookAuthError {
 impl IntoResponse for WebhookAuthError {
     fn into_response(self) -> Response {
         let (status, code) = self.status_and_code();
+        // A forged or misconfigured delivery leaves a trace; the body and
+        // the signature are never logged.
+        tracing::warn!(error = code, status = status.as_u16(), "webhook refused");
         let body = serde_json::json!({
             "error": code,
             "message": self.to_string(),
@@ -335,6 +338,38 @@ pub fn compute_webhook_signature(body: &[u8], secret: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// A refused webhook is logged with its code (the source and the
+    /// body never), so a forged delivery leaves a trace.
+    #[test]
+    fn a_refused_webhook_is_logged_with_its_code() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let response = tracing::subscriber::with_default(subscriber, || {
+            WebhookAuthError::MissingSignature.into_response()
+        });
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("WARN"), "{logged}");
+        assert!(logged.contains("missing_signature"), "{logged}");
+    }
+
     use super::*;
 
     #[test]
