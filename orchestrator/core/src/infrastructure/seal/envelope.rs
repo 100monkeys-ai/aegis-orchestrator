@@ -362,6 +362,80 @@ mod tests {
         ));
     }
 
+    /// The SEAL v1 vectors every implementation is tested against
+    /// (seal-protocol `test-vectors/canonical-json.json`, RFC section 7.3).
+    const VECTORS: &str = include_str!("canonical-json.json");
+
+    fn vectors() -> Value {
+        serde_json::from_str(VECTORS).unwrap()
+    }
+
+    #[test]
+    fn a_value_is_serialized_as_jcs_for_every_shared_vector() {
+        for v in vectors()["canonicalize"].as_array().unwrap() {
+            let value: Value = serde_json::from_str(v["input"].as_str().unwrap()).unwrap();
+            let bytes = canonicalize(&value).unwrap();
+            assert_eq!(
+                std::str::from_utf8(&bytes).unwrap(),
+                v["expected"].as_str().unwrap(),
+                "{}",
+                v["name"]
+            );
+        }
+    }
+
+    /// Each shared envelope's canonical message is the vector's, and the
+    /// vector's signature verifies over it.
+    #[test]
+    fn each_shared_envelope_is_verified_over_its_vectors_bytes() {
+        let envelopes = &vectors()["envelopes"];
+        let key = STANDARD
+            .decode(envelopes["public_key_base64"].as_str().unwrap())
+            .unwrap();
+        let key = VerifyingKey::from_bytes(&key.try_into().unwrap()).unwrap();
+        for c in envelopes["cases"].as_array().unwrap() {
+            let payload: Value = serde_json::from_str(c["payload"].as_str().unwrap()).unwrap();
+            let at = parse_iso8601_timestamp(c["timestamp"].as_str().unwrap()).unwrap();
+            let message =
+                canonical_message(c["security_token"].as_str().unwrap(), &payload, at).unwrap();
+            assert_eq!(
+                std::str::from_utf8(&message).unwrap(),
+                c["canonical"].as_str().unwrap(),
+                "{}",
+                c["name"]
+            );
+            let signature = STANDARD.decode(c["signature"].as_str().unwrap()).unwrap();
+            let signature = Signature::from_slice(&signature).unwrap();
+            key.verify(&message, &signature)
+                .unwrap_or_else(|e| panic!("{}: {e}", c["name"]));
+        }
+    }
+
+    /// A payload outside I-JSON is refused as malformed before its
+    /// signature is checked, never rounded.
+    #[test]
+    fn a_payload_outside_ijson_is_refused_before_its_signature_is_checked() {
+        let key = SigningKey::from_bytes(&[4u8; 32]).verifying_key();
+        for r in vectors()["refuse_at_signing_and_verification"]
+            .as_array()
+            .unwrap()
+        {
+            let envelope = SealEnvelope {
+                protocol: "seal/v1".to_string(),
+                security_token: "t".into(),
+                signature: STANDARD.encode([0u8; 64]),
+                payload: serde_json::from_str(r["payload"].as_str().unwrap()).unwrap(),
+                timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            };
+            match envelope.verify_signature(key.as_bytes()) {
+                Err(SealSessionError::MalformedPayload(m)) => {
+                    assert!(m.contains("I-JSON"), "{}: {m}", r["name"])
+                }
+                other => panic!("{}: {other:?}", r["name"]),
+            }
+        }
+    }
+
     #[test]
     fn normalize_public_key_accepts_spki_der_base64() {
         let signing_key = SigningKey::from_bytes(&[7u8; 32]);
