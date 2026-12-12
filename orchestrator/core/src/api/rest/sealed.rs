@@ -471,6 +471,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_sealed_action_route_is_found_by_its_method_and_path() {
+        let found = |method, path| sealed_route(method, path).map(|r| r.tool);
+        assert_eq!(found("POST", "/v1/host-states/web/apply"), Some(APPLY));
+        assert_eq!(
+            found("POST", "/v1/host-states/validate"),
+            Some("aegis.host_state.validate")
+        );
+        assert_eq!(
+            found("PUT", "/v1/host-states/web"),
+            Some("aegis.host_state.update")
+        );
+        assert_eq!(
+            found("DELETE", "/v1/edge/spokes/abc"),
+            Some("aegis.edge.spoke.delete")
+        );
+        assert_eq!(found("GET", "/v1/host-states/web"), None);
+        assert_eq!(found("POST", "/v1/host-states/web/apply/x"), None);
+        assert_eq!(found("POST", "/v1/host-states//apply"), None);
+        assert_eq!(found("POST", "/v1/agents"), None);
+    }
+
     /// Records each call and answers with what it was given.
     struct Pipeline {
         answer: Mutex<Option<Result<Value, SealSessionError>>>,
