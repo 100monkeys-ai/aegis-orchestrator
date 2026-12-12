@@ -291,3 +291,25 @@ pub enum TenantIdError {
     #[error("tenant id length {len} exceeds RFC-1123 label limit of 63 characters")]
     InvalidLength { len: usize },
 }
+
+#[cfg(test)]
+mod person_tenant_tests {
+    use super::TenantId;
+
+    /// A person's own tenant names its person; no other tenant does.
+    #[test]
+    fn a_personal_tenant_names_its_person() {
+        let sub = "d7f81700-35d3-49b6-b237-c391ccc19035";
+        let tenant = TenantId::for_consumer_user(sub).unwrap();
+        assert_eq!(tenant.consumer_user_sub().as_deref(), Some(sub));
+        for other in ["zaru-consumer", "aegis-system", "t-1234", "u-not-hex"] {
+            assert_eq!(
+                TenantId::from_realm_slug(other)
+                    .map(|t| t.consumer_user_sub())
+                    .unwrap_or(None),
+                None,
+                "{other}"
+            );
+        }
+    }
+}

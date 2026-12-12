@@ -392,4 +392,64 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires AgentRepository + ExecutionRepository fakes with full trait surface; tier-resolution logic covered above"]
     async fn check_agent_quota_end_to_end_reads_subscription_tier() {}
+
+    // ── A person's own tenant is held to its person's tier (AEGIS ADR-081,
+    //    Update of 2026-12-12) ─────────────────────────────────────────────
+
+    /// The person's tier as a table: a Business team's member, and a Free
+    /// person.
+    struct PersonTierTable;
+
+    #[async_trait]
+    impl crate::application::person_tier::PersonTiers for PersonTierTable {
+        async fn tier_of(
+            &self,
+            user_id: &str,
+        ) -> Result<crate::domain::iam::ZaruTier, crate::application::person_tier::PersonTierError>
+        {
+            Ok(match user_id {
+                BUSINESS_MEMBER => crate::domain::iam::ZaruTier::Business,
+                _ => crate::domain::iam::ZaruTier::Free,
+            })
+        }
+    }
+
+    const BUSINESS_MEMBER: &str = "44444444-2222-3333-4444-555555555555";
+    const FREE_PERSON: &str = "55555555-2222-3333-4444-555555555555";
+
+    /// A Business team's member, with no subscription of their own: their
+    /// personal tenant gets Business quotas.
+    #[tokio::test]
+    async fn a_business_members_personal_tenant_gets_business_quotas() {
+        let personal = TenantId::for_consumer_user(BUSINESS_MEMBER).unwrap();
+        let tier = quota_tier(&PersonTierTable, &FakeBillingRepo::default(), &personal)
+            .await
+            .unwrap();
+        assert_eq!(tier, TenantTier::Business);
+        assert_eq!(
+            TenantQuotas::for_tier(&tier).max_agents,
+            TenantQuotas::for_tier(&TenantTier::Business).max_agents
+        );
+    }
+
+    /// A Free person's personal tenant stays Free.
+    #[tokio::test]
+    async fn a_free_persons_personal_tenant_stays_free() {
+        let personal = TenantId::for_consumer_user(FREE_PERSON).unwrap();
+        let tier = quota_tier(&PersonTierTable, &FakeBillingRepo::default(), &personal)
+            .await
+            .unwrap();
+        assert_eq!(tier, TenantTier::Free);
+        assert_eq!(TenantQuotas::for_tier(&tier).max_agents, 5);
+    }
+
+    /// A team's tenant is held to its own subscription, not to any person.
+    #[tokio::test]
+    async fn a_team_tenant_is_held_to_its_own_subscription() {
+        let team = TenantId::new("t-0123456789abcdef0123456789abcdef").unwrap();
+        let billing = FakeBillingRepo::default();
+        billing.set(&team, TenantTier::Pro, SubscriptionStatus::Active);
+        let tier = quota_tier(&PersonTierTable, &billing, &team).await.unwrap();
+        assert_eq!(tier, TenantTier::Pro);
+    }
 }

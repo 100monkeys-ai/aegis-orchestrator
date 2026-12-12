@@ -437,4 +437,80 @@ mod tests {
         assert!(resolved.has_stored_role);
         assert!(resolved.escalation.is_none());
     }
+
+    /// A person whose tier is not the one their key was made under: a
+    /// Business team's member. Their key acts at Business (AEGIS ADR-081,
+    /// Update of 2026-12-12), so a git binding is held to 20, not 1.
+    struct BusinessPerson(KeyTable);
+
+    #[async_trait::async_trait]
+    impl ApiKeyLookup for BusinessPerson {
+        async fn find_active_by_hash(&self, key_hash: &str) -> Result<Option<ApiKeyRow>, String> {
+            self.0.find_active_by_hash(key_hash).await
+        }
+        async fn active_escalation(
+            &self,
+            api_key_id: Uuid,
+        ) -> Result<Option<OperatorEscalation>, String> {
+            self.0.active_escalation(api_key_id).await
+        }
+        async fn person_tier(&self, user_id: &str) -> Result<ZaruTier, String> {
+            Ok(if user_id == CONSUMER_SUB {
+                ZaruTier::Business
+            } else {
+                ZaruTier::Free
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_persons_key_acts_at_the_persons_tier() {
+        use aegis_orchestrator_core::application::git_repo_service::zaru_tier_of;
+        use aegis_orchestrator_core::domain::git_repo_tier_limits::GitRepoTierLimits;
+        let lookup = BusinessPerson(KeyTable {
+            rows: vec![
+                key_row(CONSUMER_KEY, CONSUMER_SUB, &tenant(), None),
+                key_row("aegis_free-key", "free-person", &tenant(), None),
+            ],
+            escalations: None,
+        });
+
+        let business = identity_from_api_key(Some(&lookup), CONSUMER_KEY)
+            .await
+            .expect("the key resolves");
+        assert!(matches!(
+            business.identity_kind,
+            IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Business,
+                ..
+            }
+        ));
+        assert_eq!(
+            GitRepoTierLimits::for_tier(zaru_tier_of(Some(&business))).max_bindings,
+            Some(20)
+        );
+
+        let free = identity_from_api_key(Some(&lookup), "aegis_free-key")
+            .await
+            .expect("the key resolves");
+        assert_eq!(
+            GitRepoTierLimits::for_tier(zaru_tier_of(Some(&free))).max_bindings,
+            Some(1)
+        );
+    }
+
+    /// The validate answer, which the Zaru MCP server attests with, names
+    /// the person's tier now.
+    #[tokio::test]
+    async fn validate_answers_the_persons_tier() {
+        let lookup = BusinessPerson(KeyTable {
+            rows: vec![key_row(CONSUMER_KEY, CONSUMER_SUB, &tenant(), None)],
+            escalations: None,
+        });
+        let (status, body) =
+            crate::daemon::handlers::api_keys::validate_answer(Some(&lookup), None, CONSUMER_KEY)
+                .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body["zaru_tier"], "business");
+    }
 }

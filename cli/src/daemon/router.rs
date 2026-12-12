@@ -681,4 +681,69 @@ mod tests {
             "/v1/webhooks/keycloak is served by a handler of its own"
         );
     }
+
+    /// A person signed in with a token whose `zaru_tier` claim says Free,
+    /// who is a Business team's member: every REST handler sees Business
+    /// (AEGIS ADR-081, Update of 2026-12-12).
+    #[tokio::test]
+    async fn a_rest_caller_is_held_to_the_persons_tier_not_the_claim() {
+        use std::sync::Arc;
+
+        use aegis_orchestrator_core::application::person_tier::{PersonTierError, PersonTiers};
+        use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+        use aegis_orchestrator_core::domain::tenant::TenantId;
+        use axum::routing::get;
+        use axum::{middleware, Extension, Router};
+
+        const SUB: &str = "d7f81700-35d3-49b6-b237-c391ccc19035";
+        struct Business;
+        #[async_trait::async_trait]
+        impl PersonTiers for Business {
+            async fn tier_of(&self, _user_id: &str) -> Result<ZaruTier, PersonTierError> {
+                Ok(ZaruTier::Business)
+            }
+        }
+        async fn signed_in_free(
+            mut request: axum::extract::Request,
+            next: middleware::Next,
+        ) -> axum::response::Response {
+            request.extensions_mut().insert(UserIdentity {
+                sub: SUB.to_string(),
+                realm_slug: "zaru-consumer".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ConsumerUser {
+                    zaru_tier: ZaruTier::Free,
+                    tenant_id: TenantId::for_consumer_user(SUB).unwrap(),
+                },
+            });
+            next.run(request).await
+        }
+        async fn tier(Extension(identity): Extension<UserIdentity>) -> String {
+            match identity.identity_kind {
+                IdentityKind::ConsumerUser { zaru_tier, .. } => zaru_tier.to_claim_str().into(),
+                _ => "none".into(),
+            }
+        }
+
+        let tiers: Option<Arc<dyn PersonTiers>> = Some(Arc::new(Business));
+        let app = Router::new()
+            .route("/", get(tier))
+            .layer(middleware::from_fn_with_state(
+                tiers,
+                super::hold_identity_to_person_tier,
+            ))
+            .layer(middleware::from_fn(signed_in_free));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let seen = reqwest::get(format!("http://{addr}/"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(seen, "business");
+    }
 }
