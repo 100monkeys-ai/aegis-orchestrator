@@ -1238,6 +1238,10 @@ enum CaptureError {
     Docker(String),
 }
 
+/// How long a followed log may wait for its response headers when the step
+/// has no timeout of its own: as long as the container runs.
+const UNBOUNDED_FOLLOW: Duration = Duration::from_secs(u32::MAX as u64);
+
 /// Stream stdout/stderr from a started container and wait for it to exit.
 /// Applies an optional `timeout_duration` around the entire wait window.
 /// Truncates each stream at [`STREAM_BYTES_CAP`] bytes.
@@ -1246,7 +1250,11 @@ async fn capture_logs_and_wait(
     container_id: &str,
     timeout_duration: Option<Duration>,
 ) -> Result<CapturedOutput, CaptureError> {
-    let fut = do_capture(docker, container_id);
+    let fut = do_capture(
+        docker,
+        container_id,
+        timeout_duration.unwrap_or(UNBOUNDED_FOLLOW),
+    );
 
     if let Some(dur) = timeout_duration {
         match timeout(dur, fut).await {
@@ -1260,7 +1268,11 @@ async fn capture_logs_and_wait(
     }
 }
 
-async fn do_capture(docker: &Docker, container_id: &str) -> Result<CapturedOutput, CaptureError> {
+async fn do_capture(
+    docker: &Docker,
+    container_id: &str,
+    follow_budget: Duration,
+) -> Result<CapturedOutput, CaptureError> {
     // Stream logs with follow=true — this blocks until the container stops.
     let log_opts = LogsOptions {
         stdout: true,
@@ -1269,7 +1281,12 @@ async fn do_capture(docker: &Docker, container_id: &str) -> Result<CapturedOutpu
         ..Default::default()
     };
 
-    let mut log_stream = docker.logs(container_id, Some(log_opts));
+    // Podman answers a followed log only when the container first writes,
+    // and the client's request timeout runs until that answer, so a step
+    // quiet for longer than it (a `git fetch` indexing a pack) failed as an
+    // engine error. The step's own budget bounds the follow instead.
+    let follower = docker.clone().with_timeout(follow_budget);
+    let mut log_stream = follower.logs(container_id, Some(log_opts));
 
     let mut stdout_bytes: usize = 0;
     let mut stderr_bytes: usize = 0;
