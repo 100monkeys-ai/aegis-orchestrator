@@ -1893,23 +1893,24 @@ fn zaru_web_body(tier: &str, context: &str) -> Value {
 
 /// The finding: a free key's body asks for `zaru-enterprise` with
 /// `zaru_tier: "enterprise"`, as the audit names it. The identity's tier is
-/// free; the body is not trusted for the context or the tier.
+/// free; the body is not trusted for the context or the tier: the session
+/// is Free's (AEGIS ADR-081, Update of 2026-12-12).
 #[tokio::test]
-async fn a_free_key_asking_for_the_enterprise_context_is_refused() {
+async fn a_free_key_asking_for_the_enterprise_context_is_held_to_free() {
     let attested = attest_as(
         &key_with_tier(ZaruTier::Free).await,
         mcp_server_body("zaru-enterprise", "enterprise"),
     )
     .await;
-    if let Ok(_) = &attested.result {
-        let (context, tier) = attested.granted().await;
-        panic!("a free key was granted {context} with tier {tier:?}");
-    }
+    assert_eq!(
+        attested.granted().await,
+        ("zaru-free".to_string(), Some("free".to_string()))
+    );
 }
 
-/// The same for a consumer whose verified token says free.
+/// The same for a Free person asking for any higher tier's context.
 #[tokio::test]
-async fn a_free_consumer_token_asking_for_a_higher_tier_is_refused() {
+async fn a_free_person_asking_for_a_higher_tier_is_held_to_free() {
     for (context, tier) in [
         ("zaru-pro", "pro"),
         ("zaru-business", "business"),
@@ -1920,10 +1921,31 @@ async fn a_free_consumer_token_asking_for_a_higher_tier_is_refused() {
             mcp_server_body(context, tier),
         )
         .await;
-        if let Ok(_) = &attested.result {
-            let (granted, tier) = attested.granted().await;
-            panic!("a free token was granted {granted} with tier {tier:?}");
-        }
+        assert_eq!(
+            attested.granted().await,
+            ("zaru-free".to_string(), Some("free".to_string())),
+            "{context}"
+        );
+    }
+}
+
+/// A person whose plan changed after their token was issued: their client
+/// still names the tier the token's claim says, and is attested in their
+/// plan's context now, never refused until the token refreshes (AEGIS
+/// ADR-081, Update of 2026-12-12).
+#[tokio::test]
+async fn a_person_whose_plan_changed_is_attested_at_the_plan_not_the_token() {
+    for (person, named, expected) in [
+        (ZaruTier::Business, "zaru-free", "business"),
+        (ZaruTier::Free, "zaru-business", "free"),
+        (ZaruTier::Pro, "zaru-enterprise", "pro"),
+    ] {
+        let attested = attest_as(&consumer_jwt(person), mcp_server_body(named, "free")).await;
+        assert_eq!(
+            attested.granted().await,
+            (format!("zaru-{expected}"), Some(expected.to_string())),
+            "a {expected} person naming {named}"
+        );
     }
 }
 
@@ -2015,18 +2037,11 @@ async fn every_deployed_caller_is_granted_exactly_its_identitys_context_and_tier
     }
 }
 
-/// Nothing above the identity's own context: another tier's context, the
-/// operator context, an unknown name and a bare name are refused alike.
+/// Nothing but a tier's context: the operator context, an unknown name and
+/// a bare name are refused alike.
 #[tokio::test]
-async fn a_consumer_is_refused_every_context_but_its_own() {
-    for context in [
-        "zaru-free",
-        "zaru-business",
-        "zaru-enterprise",
-        "zaru-nonexistent",
-        "aegis-system-operator",
-        "research-safe",
-    ] {
+async fn a_consumer_is_refused_every_context_but_a_tiers() {
+    for context in ["zaru-nonexistent", "aegis-system-operator", "research-safe"] {
         let attested = attest_as(
             &consumer_jwt(ZaruTier::Pro),
             mcp_server_body(context, "pro"),
@@ -2070,11 +2085,7 @@ async fn attest_answer(error: &anyhow::Error) -> Answer {
 #[tokio::test]
 async fn a_refused_context_is_403_context_not_allowed_naming_no_context() {
     let mut bodies = Vec::new();
-    for context in [
-        "zaru-enterprise",
-        "zaru-nonexistent",
-        "aegis-system-operator",
-    ] {
+    for context in ["zaru-nonexistent", "aegis-system-operator"] {
         let attested = attest_as(
             &key_with_tier(ZaruTier::Free).await,
             mcp_server_body(context, "enterprise"),
