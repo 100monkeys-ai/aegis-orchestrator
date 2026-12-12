@@ -42,19 +42,61 @@ fn token_claims(token: &str) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// The bytes a SEAL envelope's signature covers, as the orchestrator
-/// verifies them: the token, the payload and the timestamp in seconds.
+/// The largest magnitude an I-JSON number may have (RFC 7493 section 2.2).
+const IJSON_LIMIT: f64 = 9_007_199_254_740_991.0;
+
+/// Refuses a payload outside I-JSON (RFC 7493): a number that is not finite
+/// or whose magnitude exceeds 2^53 - 1 is never signed, since its signer
+/// and its verifier could read it as different doubles (SEAL v1 RFC
+/// section 7.3).
+fn assert_ijson(value: &Value, path: &str) -> Result<()> {
+    match value {
+        Value::Number(n) => {
+            let within = match (n.as_i64(), n.as_u64(), n.as_f64()) {
+                (Some(i), _, _) => i.unsigned_abs() <= IJSON_LIMIT as u64,
+                (_, Some(u), _) => u <= IJSON_LIMIT as u64,
+                (_, _, Some(f)) => f.is_finite() && f.abs() <= IJSON_LIMIT,
+                _ => false,
+            };
+            anyhow::ensure!(
+                within,
+                "{path} is outside I-JSON: {n} is not a finite number within +/-(2^53-1)"
+            );
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                assert_ijson(item, &format!("{path}[{i}]"))?;
+            }
+        }
+        Value::Object(members) => {
+            for (k, v) in members {
+                assert_ijson(v, &format!("{path}.{k}"))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The JCS serialization (RFC 8785) of a value.
+fn jcs(value: &Value) -> Result<Vec<u8>> {
+    serde_json_canonicalizer::to_vec(value).context("JCS could not serialize the value")
+}
+
+/// The bytes a SEAL envelope's signature covers (SEAL v1 RFC section 7.3):
+/// the JCS serialization of the payload, the token and the timestamp in
+/// seconds. A payload outside I-JSON is refused.
 pub(crate) fn canonical_message(
     security_token: &str,
     payload: &Value,
     timestamp: DateTime<Utc>,
-) -> Vec<u8> {
-    serde_json::to_vec(&json!({
+) -> Result<Vec<u8>> {
+    assert_ijson(payload, "payload")?;
+    jcs(&json!({
         "payload": payload,
         "security_token": security_token,
         "timestamp": timestamp.timestamp(),
     }))
-    .expect("a JSON value serializes")
 }
 
 /// An attested SEAL session.
@@ -117,22 +159,23 @@ impl SealSession {
         })
     }
 
-    /// The envelope of `payload`, signed at `now`.
-    pub(crate) fn envelope(&self, payload: Value, now: DateTime<Utc>) -> Value {
+    /// The envelope of `payload`, signed at `now`; a payload outside I-JSON
+    /// is refused.
+    pub(crate) fn envelope(&self, payload: Value, now: DateTime<Utc>) -> Result<Value> {
         let timestamp = now.to_rfc3339_opts(SecondsFormat::Millis, true);
         let signature = self.signing_key.sign(&canonical_message(
             self.security_token.expose(),
             &payload,
             now,
-        ));
-        json!({
+        )?);
+        Ok(json!({
             "protocol": "seal/v1",
             // Read to send as the session's bearer, inside the envelope.
             "security_token": self.security_token.expose(),
             "signature": base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()),
             "payload": payload,
             "timestamp": timestamp,
-        })
+        }))
     }
 
     /// Call the tool `name` with `arguments`; its answer, or the refusal's
@@ -150,7 +193,7 @@ impl SealSession {
                 reqwest::Method::POST,
                 format!("{}/v1/seal/invoke", self.client.base_url()),
             )
-            .json(&self.envelope(payload, Utc::now()))
+            .json(&self.envelope(payload, Utc::now())?)
             .send()
             .await
             .with_context(|| format!("Failed to reach the orchestrator to call {name}"))?;
@@ -268,7 +311,11 @@ mod tests {
         {
             let payload: Value = serde_json::from_str(r["payload"].as_str().unwrap()).unwrap();
             let refused = canonical_message("t", &payload, Utc::now()).unwrap_err();
-            assert!(refused.to_string().contains("I-JSON"), "{}: {refused}", r["name"]);
+            assert!(
+                refused.to_string().contains("I-JSON"),
+                "{}: {refused}",
+                r["name"]
+            );
         }
     }
 
@@ -289,7 +336,8 @@ mod tests {
         let envelope = session.envelope(
             json!({"method": "tools/call", "params": {"name": "aegis.secret.list", "arguments": {}}}),
             Utc::now(),
-        );
+        )
+        .unwrap();
         let parsed = SealEnvelope {
             protocol: envelope["protocol"].as_str().unwrap().to_string(),
             security_token: envelope["security_token"]
