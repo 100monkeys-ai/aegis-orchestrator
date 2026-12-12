@@ -613,13 +613,6 @@ pub(crate) fn apply_request_auth_layers(
 
 #[cfg(test)]
 mod tests {
-    /// The routes under `/v1/webhooks` are exempt from the bearer check
-    /// (`presentation::keycloak_auth`), so each must verify its sender
-    /// itself. A route that verified nothing, `/v1/webhooks/keycloak`,
-    /// provisioned tenants for anyone who posted to it; nothing sent to it,
-    /// and it was removed. Every handler named here verifies a signature:
-    /// `webhook_handler` (Stripe's, or a registered source's HMAC) and
-    /// `webhook_git_repo` (the binding's HMAC).
     /// POST /v1/stimuli is not served: it read a stimulus service no build
     /// configures and answered every request 503. Listing and reading
     /// stimuli stay.
@@ -637,6 +630,13 @@ mod tests {
         assert!(!src.contains("ingest_stimulus_handler"));
     }
 
+    /// The routes under `/v1/webhooks` are exempt from the bearer check
+    /// (`presentation::keycloak_auth`), so each must verify its sender
+    /// itself. A route that verified nothing, `/v1/webhooks/keycloak`,
+    /// provisioned tenants for anyone who posted to it; nothing sent to it,
+    /// and it was removed. Every handler named here verifies a signature:
+    /// `webhook_handler` (Stripe's, or a registered source's HMAC) and
+    /// `webhook_git_repo` (the binding's HMAC).
     #[test]
     fn every_webhook_route_verifies_its_sender() {
         const VERIFYING: [&str; 2] = ["webhook_handler", "webhook_git_repo"];
