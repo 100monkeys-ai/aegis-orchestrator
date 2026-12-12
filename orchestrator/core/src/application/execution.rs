@@ -362,9 +362,10 @@ pub trait ExecutionService: Send + Sync {
 /// The daemon calls this once at start-up, before it accepts work and
 /// before the container reaper's first pass, so no task of this process
 /// supervises any execution yet: every unfinished record it finds belongs
-/// to an earlier process. It is therefore only correct where this process
-/// is the only one running executions against the database (a standalone
-/// node); the daemon does not call it on a node with clustering enabled.
+/// to an earlier process. Outside a cluster that is every unfinished record;
+/// on a cluster node it is this node's earlier incarnations' and those no
+/// process owns, never a live peer's
+/// ([`ExecutionRepository::take_unfinished_left_by_earlier_process`]).
 ///
 /// Each execution is ended newest first, so a judge is ended before the
 /// execution that was waiting on it: its in-flight iteration fails with the
@@ -407,6 +408,63 @@ pub async fn fail_executions_cut_by_restart(
             parent_execution_id = ?execution.hierarchy.parent_execution_id.map(|p| p.0),
             previous_status = ?previous_status,
             "Ended an execution an earlier orchestrator process left unfinished: failed, orchestrator restarted"
+        );
+        ended.push(execution.id);
+    }
+    Ok(ended)
+}
+
+/// End, as failed, every execution of this process still pending or running
+/// past its deadline (ADR-040, Update of 2026-12-12): its recorded bound, or
+/// the node's default when none was recorded, plus the reaper's margin after
+/// it started ([`Execution::past_deadline`]). This reaches what the container
+/// reaper cannot, since it walks containers: a pending record a start left, a
+/// running record whose container is gone, a record with no bound. Each is
+/// ended the way [`fail_executions_cut_by_restart`] ends one: its in-flight
+/// iteration and the execution fail with the sweep's reason, the record is
+/// saved under its own tenant, and `IterationFailed` (when an iteration was
+/// in flight) and `ExecutionFailed` are published. A record that cannot be
+/// saved (on a cluster node, one adopted meanwhile is fenced) is logged and
+/// left for the next pass. Returns the ids it ended.
+pub async fn fail_executions_past_their_deadline(
+    repository: &dyn ExecutionRepository,
+    event_bus: &EventBus,
+    now: chrono::DateTime<Utc>,
+) -> Result<Vec<ExecutionId>> {
+    let unfinished = repository
+        .unfinished_of_this_process()
+        .await
+        .context("list this process's unfinished executions")?;
+
+    let mut ended = Vec::new();
+    for mut execution in unfinished {
+        let previous_status = execution.status.clone();
+        let Some(failed_iteration) = execution.fail_past_deadline(now) else {
+            continue;
+        };
+        let reason = execution.error.clone().unwrap_or_default();
+        let tenant_id = execution.tenant_id.clone();
+
+        if let Err(e) = repository.save_for_tenant(&tenant_id, &execution).await {
+            tracing::error!(
+                execution_id = %execution.id,
+                tenant_id = %tenant_id,
+                error = %e,
+                "Could not end an execution past its deadline; it stays as it was until the next pass"
+            );
+            continue;
+        }
+
+        publish_execution_failure(event_bus, &execution, failed_iteration, reason.clone());
+
+        tracing::warn!(
+            execution_id = %execution.id,
+            tenant_id = %tenant_id,
+            agent_id = %execution.agent_id.0,
+            previous_status = ?previous_status,
+            timeout_seconds = ?execution.timeout_seconds,
+            reason = %reason,
+            "Ended an execution still unfinished past its deadline: failed"
         );
         ended.push(execution.id);
     }
@@ -4184,6 +4242,190 @@ mod tests {
                 .unwrap();
             assert_eq!(execution.timeout_seconds, Some(expected), "execution {id}");
         }
+    }
+
+    // ── The deadline of an unfinished execution (ADR-040, Update of 2026-12-12)
+
+    /// Every unfinished execution of this process past its deadline is ended
+    /// as failed with the sweep's reason and its events, whether it has a
+    /// container, a recorded bound or an iteration: a pending one with no
+    /// bound past the default deadline, a running one past its own. One
+    /// inside its deadline and one already ended are left as they are.
+    #[tokio::test]
+    async fn the_sweep_ends_every_unfinished_execution_past_its_deadline_and_only_those() {
+        let repo = InMemoryExecutionRepository::new();
+        let bus = EventBus::with_default_capacity();
+        let tenant = CoreTenantId::for_consumer_user("sweep-owner").unwrap();
+        let now = Utc::now();
+
+        let mut stuck_pending = execution_left_running(
+            AgentId::new(),
+            &tenant,
+            now - chrono::Duration::seconds(1800 + 600),
+        );
+        stuck_pending.status = ExecutionStatus::Pending;
+        stuck_pending.timeout_seconds = None;
+        let stuck_running = running_without_supervisor(&tenant, 60 + 600, Some(60));
+        let inside = running_without_supervisor(&tenant, 1800 + 600 - 5, None);
+        let mut done = running_without_supervisor(&tenant, 100_000, Some(60));
+        done.complete();
+        for e in [&stuck_pending, &stuck_running, &inside, &done] {
+            repo.save_for_tenant(&tenant, e).await.unwrap();
+        }
+        let mut receiver = bus.subscribe();
+
+        let mut ended = fail_executions_past_their_deadline(&repo, &bus, Utc::now())
+            .await
+            .unwrap();
+        ended.sort_by_key(|id| id.0);
+        let mut expected = vec![stuck_pending.id, stuck_running.id];
+        expected.sort_by_key(|id| id.0);
+        assert_eq!(ended, expected);
+
+        for id in [stuck_pending.id, stuck_running.id] {
+            let after = repo
+                .find_by_id_for_tenant(&tenant, id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.status, ExecutionStatus::Failed, "execution {id}");
+            let reason = after.error.clone().unwrap();
+            assert!(
+                reason.starts_with(crate::domain::execution::STALE_EXECUTION_FAILURE_PREFIX),
+                "{reason}"
+            );
+        }
+        let inside_after = repo
+            .find_by_id_for_tenant(&tenant, inside.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inside_after.status, ExecutionStatus::Running);
+        let done_after = repo
+            .find_by_id_for_tenant(&tenant, done.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done_after.status, ExecutionStatus::Completed);
+
+        let events = drain_execution_events(&mut receiver);
+        for id in [stuck_pending.id, stuck_running.id] {
+            assert!(
+                events.iter().any(|e| matches!(
+                    e,
+                    ExecutionEvent::ExecutionFailed { execution_id, .. } if *execution_id == id
+                )),
+                "ExecutionFailed for {id}: {events:?}"
+            );
+        }
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                ExecutionEvent::IterationFailed { execution_id, .. } if *execution_id == stuck_running.id
+            )),
+            "IterationFailed for the running one: {events:?}"
+        );
+        assert_eq!(
+            repo.count_running(&tenant).await.unwrap(),
+            1,
+            "only the one inside counts"
+        );
+    }
+
+    /// A start that fails after its record was saved ends that record as
+    /// failed with the start's error, so it never stays pending and counted
+    /// against the tenant's executions; the record carries the bound from
+    /// its first save.
+    #[tokio::test]
+    async fn a_start_that_fails_after_its_record_is_saved_ends_that_record() {
+        let tenant = CoreTenantId::consumer();
+        // A volume outside /workspace: the start fails after the first save.
+        let mut broken = make_agent("broken-worker", None, Some("/data"));
+        broken.manifest.spec.tools = vec!["fs.write".to_string(), "cmd.run".to_string()];
+        let parent_agent = make_agent("parent-worker", None, None);
+        let parent_execution = make_parent_execution_with_tenant(parent_agent.id, "zaru-consumer");
+        let (service, execution_repo) =
+            build_child_spawn_service(&tenant, &parent_agent, &broken, &parent_execution).await;
+        let id = ExecutionId::new();
+        let input = ExecutionInput {
+            intent: Some("work".to_string()),
+            input: serde_json::json!({ "tenant_id": "zaru-consumer" }),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: None,
+            attachments: Vec::new(),
+        };
+
+        let error = service
+            .start_execution_with_id(id, broken.id, input, "test-ctx".to_string(), None)
+            .await
+            .expect_err("the start fails");
+
+        let record = execution_repo
+            .find_by_id_for_tenant(&tenant, id)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("the start saved no record; it failed with: {error:#}"));
+        assert_eq!(record.status, ExecutionStatus::Failed);
+        assert!(record.ended_at.is_some());
+        assert_eq!(record.error.as_deref(), Some(error.to_string().as_str()));
+        assert_eq!(
+            record.timeout_seconds,
+            Some(crate::domain::supervisor::DEFAULT_EXECUTION_TIMEOUT_SECONDS)
+        );
+        assert_eq!(
+            execution_repo.count_running(&tenant).await.unwrap(),
+            1,
+            "only the parent"
+        );
+    }
+
+    /// A start refused before it saved anything leaves an existing record of
+    /// the same id as it is: it ends only what it recorded itself.
+    #[tokio::test]
+    async fn a_start_refused_before_its_record_is_saved_touches_no_existing_record() {
+        let tenant = CoreTenantId::consumer();
+        let parent_agent = make_agent("parent-worker", None, None);
+        let worker = make_agent("default-worker", None, None);
+        let parent_execution = make_parent_execution_with_tenant(parent_agent.id, "zaru-consumer");
+        let (service, execution_repo) =
+            build_child_spawn_service(&tenant, &parent_agent, &worker, &parent_execution).await;
+        let mut existing = execution_left_running(AgentId::new(), &tenant, Utc::now());
+        existing.status = ExecutionStatus::Pending;
+        execution_repo
+            .save_for_tenant(&tenant, &existing)
+            .await
+            .unwrap();
+        let input = ExecutionInput {
+            intent: Some("work".to_string()),
+            input: serde_json::json!({ "tenant_id": "zaru-consumer" }),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: None,
+            attachments: Vec::new(),
+        };
+
+        // No such agent: refused before any record is saved.
+        service
+            .start_execution_with_id(
+                existing.id,
+                AgentId::new(),
+                input,
+                "test-ctx".to_string(),
+                None,
+            )
+            .await
+            .expect_err("the start is refused");
+
+        let after = execution_repo
+            .find_by_id_for_tenant(&tenant, existing.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.status, ExecutionStatus::Pending);
+        assert!(after.error.is_none());
     }
 
     /// Starts an execution of an agent with no `spec.execution` by the
@@ -8499,6 +8741,7 @@ impl StandardExecutionService {
         security_context_name: String,
         identity: Option<&UserIdentity>,
     ) -> Result<ExecutionId> {
+        let execution_id = imported_id.unwrap_or_default();
         if self.draining.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(anyhow!(NodeDraining));
         }
@@ -8836,22 +9079,16 @@ impl StandardExecutionService {
         // Retain a copy before `security_context_name` is moved into the Execution (ADR-088 §A8).
         let seal_security_context = security_context_name.clone();
 
-        let mut execution = match imported_id {
-            Some(id) => Execution::new_with_id(
-                id,
-                agent_id,
-                persisted_input.clone(),
-                max_retries,
-                security_context_name,
-            ),
-            None => Execution::new(
-                agent_id,
-                persisted_input.clone(),
-                max_retries,
-                security_context_name,
-            ),
-        };
-        let execution_id = execution.id;
+        let mut execution = Execution::new_with_id(
+            execution_id,
+            agent_id,
+            persisted_input.clone(),
+            max_retries,
+            security_context_name,
+        );
+        // The supervisor's bound on this execution, recorded from its first
+        // save, so every record of it carries its deadline (ADR-040).
+        execution.timeout_seconds = Some(execution_timeout_seconds(&agent.manifest));
 
         // Persist the acting person's sub for later recovery by the dispatch
         // gateway: never a service account's (AEGIS ADR-132's Update, G2).
@@ -8892,18 +9129,31 @@ impl StandardExecutionService {
         // execution's id at once and a caller that stops waiting never cuts
         // a preparation short; a preparation that fails fails the execution
         // with its reason.
+        //
+        // Either way the record is saved before the rest of the start, so a
+        // start that fails after it is ended, never left pending and counted
+        // against the tenant's executions (ADR-040, Update of 2026-12-12).
         let prepares_repositories = workflow_execution_id.is_none()
             && !Self::requested_repositories(&rest.execution.input)?.is_empty();
-        if !prepares_repositories {
-            self.finish_start(rest).await?;
-            return Ok(execution_id);
-        }
-        let Some(this) = self.this.upgrade() else {
-            return Err(anyhow!("the execution service was not shared"));
+        let this = if prepares_repositories {
+            let Some(this) = self.this.upgrade() else {
+                return Err(anyhow!("the execution service was not shared"));
+            };
+            Some(this)
+        } else {
+            None
         };
         self.repository
             .save_for_tenant(&tenant_id, &rest.execution)
             .await?;
+        let Some(this) = this else {
+            if let Err(e) = self.finish_start(rest).await {
+                self.fail_unstarted(&tenant_id, execution_id, agent_id, &e)
+                    .await;
+                return Err(e);
+            }
+            return Ok(execution_id);
+        };
         tokio::spawn(async move {
             if let Err(e) = this.finish_start(rest).await {
                 this.fail_unstarted(&tenant_id, execution_id, agent_id, &e)
@@ -8915,8 +9165,11 @@ impl StandardExecutionService {
 
     /// Ends an execution whose start failed after its record was saved (its
     /// run's preparation, or anything after it, before the supervisor took
-    /// it): `Failed` with the reason, and `ExecutionFailed` published, which
-    /// also releases the run's repositories (AEGIS ADR-136 G4).
+    /// it), on either path, in the request or in its own task: `Failed` with
+    /// the reason, and `ExecutionFailed` published, which also releases the
+    /// run's repositories (AEGIS ADR-136 G4). It is never left pending and
+    /// counted against the tenant's executions (ADR-040, Update of
+    /// 2026-12-12).
     async fn fail_unstarted(
         &self,
         tenant_id: &TenantId,
