@@ -120,6 +120,10 @@ jobs:
           # Copy Google proto dependencies
           cp -r proto/google/* orchestrator/core/proto-vendor/google/
 
+          # Copy the SeaweedFS filer proto (the storage adapter's gRPC client)
+          mkdir -p orchestrator/core/proto-vendor/seaweedfs
+          cp proto/seaweedfs/filer.proto orchestrator/core/proto-vendor/seaweedfs/
+
           echo "✅ Proto files prepared for packaging"
           find orchestrator/core/proto-vendor -name '*.proto' | wc -l
 

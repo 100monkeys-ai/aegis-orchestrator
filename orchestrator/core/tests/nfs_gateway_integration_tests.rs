@@ -599,9 +599,10 @@ async fn test_fsal_quota_enforcement() {
     // Volume quota is 1024 bytes (1KB)
     // Any write attempt should fail with QuotaExceeded
 
-    // Attempt to write 1KB of data (should fail due to quota)
+    // Attempt to append 1KB past the file's 1KB end (should fail due to
+    // quota: a write is held to the bytes it adds past the file's end)
     let large_data = vec![0u8; 1024];
-    let write_result = fsal.write(&handle, path, &policy, 0, &large_data).await;
+    let write_result = fsal.write(&handle, path, &policy, 1024, &large_data).await;
 
     // Verify write was rejected with QuotaExceeded error
     assert!(write_result.is_err());

@@ -974,10 +974,12 @@ mod tests {
         );
         let policy = RemoteStorageServiceHandler::system_policy();
 
-        // Write 200 bytes when only 100 are available → should fail.
+        // Append 200 bytes past the file's 100 when only 100 are available
+        // → should fail. (A write is held to the quota by the bytes it adds
+        // past the file's end.)
         let data = vec![0u8; 200];
         let result = fsal
-            .write(&handle, "/workspace/bigfile.bin", &policy, 0, &data)
+            .write(&handle, "/workspace/bigfile.bin", &policy, 100, &data)
             .await;
 
         assert!(result.is_err(), "Write exceeding quota should be rejected");

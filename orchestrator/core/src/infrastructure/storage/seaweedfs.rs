@@ -28,6 +28,8 @@ use chrono;
 use futures::StreamExt;
 use reqwest::{multipart, Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
+
+use super::seaweedfs_chunks::{ChunkStepError, FilerChunks};
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -40,6 +42,9 @@ const SEAWEEDFS_MAX_RESPONSE_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Ceiling for an error body the filer answers, read only to name it.
 const SEAWEEDFS_MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
+
+/// How many times a write the filer asks to retry is sent before it fails.
+const PUT_RETRY_ATTEMPTS: usize = 5;
 
 /// The most entries, files and directories together, one usage walk lists
 /// under a volume before it stops and reports the usage unreadable.
@@ -94,6 +99,12 @@ pub struct SeaweedFSAdapter {
 
     /// Filer base URL (e.g., "http://localhost:8888")
     filer_url: String,
+
+    /// The filer's gRPC, for the writes its HTTP API cannot make: a write at
+    /// offset 0 into a longer file and a cut to a length above 0
+    /// (`seaweedfs_chunks`). `None` when the filer URL names no port the
+    /// gRPC port can be derived from.
+    chunks: Option<FilerChunks>,
 }
 
 impl SeaweedFSAdapter {
@@ -110,9 +121,11 @@ impl SeaweedFSAdapter {
             .build()
             .expect("Failed to create HTTP client");
 
+        let filer_url = filer_url.into();
         Self {
+            chunks: FilerChunks::for_filer_url(&filer_url, client.clone()),
             client,
-            filer_url: filer_url.into(),
+            filer_url,
         }
     }
 
@@ -123,9 +136,11 @@ impl SeaweedFSAdapter {
             .build()
             .expect("Failed to create HTTP client");
 
+        let filer_url = filer_url.into();
         Self {
+            chunks: FilerChunks::for_filer_url(&filer_url, client.clone()),
             client,
-            filer_url: filer_url.into(),
+            filer_url,
         }
     }
 
@@ -247,6 +262,82 @@ impl SeaweedFSAdapter {
         }
     }
 
+    /// The filer's gRPC chunk writer, or why there is none.
+    fn chunks(&self) -> Result<&FilerChunks, StorageError> {
+        self.chunks.as_ref().ok_or_else(|| {
+            StorageError::Unavailable(format!(
+                "the filer URL {} names no port its gRPC port can be derived from",
+                self.filer_url
+            ))
+        })
+    }
+
+    /// `PUT` of `body` at `path`: at `offset` when given (the filer's offset
+    /// write, laying the bytes over the file there), else as the whole file.
+    /// The filer refuses an offset write that raced another change to the
+    /// entry and asks for it again; it is sent again, with the same bytes at
+    /// the same offset.
+    async fn put_at(
+        &self,
+        path: &str,
+        offset: Option<u64>,
+        body: Vec<u8>,
+    ) -> Result<(), StorageError> {
+        let url = self.build_url(path);
+        let body = bytes::Bytes::from(body);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut request = self.client.put(&url).body(body.clone());
+            if let Some(offset) = offset {
+                request = request.query(&[("offset", offset.to_string())]);
+            }
+            let response = request.send().await?;
+            let status = response.status();
+            if status.is_success() {
+                return Ok(());
+            }
+            let answer = read_capped_body(response, SEAWEEDFS_MAX_ERROR_BODY_BYTES)
+                .await
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            if answer.contains("retry the request") && attempt < PUT_RETRY_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(20 * attempt as u64)).await;
+                continue;
+            }
+            let at = offset.map(|o| format!(" at {o}")).unwrap_or_default();
+            return Err(StorageError::Unknown(format!(
+                "Failed to write file {path}{at}: HTTP {status}: {answer}"
+            )));
+        }
+    }
+
+    /// The first `size` bytes of the file at `path`.
+    async fn read_prefix(&self, path: &str, size: u64) -> Result<Vec<u8>, StorageError> {
+        if size > SEAWEEDFS_MAX_RESPONSE_BYTES {
+            return Err(StorageError::Unknown(format!(
+                "Failed to truncate file {path}: {size} bytes exceeds the {SEAWEEDFS_MAX_RESPONSE_BYTES}-byte cap"
+            )));
+        }
+        let response = self
+            .client
+            .get(self.build_url(path))
+            .header("Range", format!("bytes=0-{}", size - 1))
+            .send()
+            .await?;
+        match response.status() {
+            status if status.is_success() => {
+                let mut kept = read_capped_body(response, SEAWEEDFS_MAX_RESPONSE_BYTES).await?;
+                kept.truncate(size as usize);
+                Ok(kept)
+            }
+            StatusCode::NOT_FOUND => Err(StorageError::FileNotFound(path.to_string())),
+            status => Err(StorageError::Unknown(format!(
+                "Failed to read file {path} before truncating it: HTTP {status}"
+            ))),
+        }
+    }
+
     /// The filer's own entry for `path`: `GET <path>?metadata=true`, which
     /// SeaweedFS answers with the entry as JSON for a file and a directory
     /// alike (`weed/server/filer_server_handlers_read.go`,
@@ -257,6 +348,7 @@ impl SeaweedFSAdapter {
             return Ok(FilerEntryMetadata {
                 mode: GO_MODE_DIR,
                 mtime: None,
+                file_size: 0,
             });
         }
 
@@ -579,32 +671,54 @@ impl StorageProvider for SeaweedFSAdapter {
         let path = String::from_utf8(handle.0.clone())
             .map_err(|_| StorageError::InvalidPath("Invalid file handle".to_string()))?;
 
-        let url = self.build_url(&path);
-
-        // The filer stores a file whole: a write is a read of the existing
-        // content, the data spliced in at `offset`, and a PUT of the result.
-        // The existing content is read at every offset, 0 included: git's
-        // `index-pack --fix-thin` rewrites a pack's 12-byte header at offset
-        // 0, and a write there must keep everything after it.
-        let mut content = self.existing_content(&url, &path).await?;
-        let offset = offset as usize;
-        let end = offset + data.len();
-        if content.len() < end {
-            content.resize(end, 0);
+        if data.is_empty() {
+            return Ok(0);
         }
-        content[offset..end].copy_from_slice(data);
 
-        // Write back to SeaweedFS
-        let response = self.client.put(&url).body(content).send().await?;
+        // A write past offset 0 is the filer's own offset write: one chunk
+        // of only these bytes, laid over the file at `offset`, holes reading
+        // as zeros. Nothing of the file is read or written again.
+        if offset > 0 {
+            self.put_at(&path, Some(offset), data.to_vec()).await?;
+            return Ok(data.len());
+        }
 
-        if response.status().is_success() {
-            Ok(data.len())
-        } else {
-            Err(StorageError::Unknown(format!(
-                "Failed to write file {}: HTTP {}",
-                path,
-                response.status()
-            )))
+        // At offset 0 the filer's HTTP API replaces the whole file, which is
+        // right only when the write covers all of it.
+        let length = match self.entry_metadata(&path).await {
+            Ok(entry) if entry.is_directory() => return Err(StorageError::IsDirectory(path)),
+            Ok(entry) => entry.file_size,
+            Err(StorageError::FileNotFound(_)) => 0,
+            Err(e) => return Err(e),
+        };
+        if length <= data.len() as u64 {
+            self.put_at(&path, None, data.to_vec()).await?;
+            return Ok(data.len());
+        }
+
+        // A shorter write at 0 into a longer file (git's `index-pack
+        // --fix-thin` rewriting a pack's header) keeps the rest of the file:
+        // the bytes go in as one chunk over `[0, len)`.
+        match self.chunks()?.write_chunk(&path, 0, data).await {
+            Ok(()) => Ok(data.len()),
+            Err(ChunkStepError::NotFound) => {
+                self.put_at(&path, None, data.to_vec()).await?;
+                Ok(data.len())
+            }
+            Err(ChunkStepError::NotChunked(held_as)) => {
+                // Content held inline in the filer's entry is small by the
+                // filer's own limit; it is spliced whole.
+                tracing::debug!(%path, held_as, "write at 0 spliced into the whole file");
+                let url = self.build_url(&path);
+                let mut content = self.existing_content(&url, &path).await?;
+                if content.len() < data.len() {
+                    content.resize(data.len(), 0);
+                }
+                content[..data.len()].copy_from_slice(data);
+                self.put_at(&path, None, content).await?;
+                Ok(data.len())
+            }
+            Err(ChunkStepError::Storage(e)) => Err(e),
         }
     }
 
@@ -781,38 +895,37 @@ impl StorageProvider for SeaweedFSAdapter {
     }
 
     async fn truncate(&self, path: &str, size: u64) -> Result<(), StorageError> {
-        let url = self.build_url(path);
-        let response = self.client.get(&url).send().await?;
-        let mut content = match response.status() {
-            status if status.is_success() => {
-                read_capped_body(response, SEAWEEDFS_MAX_RESPONSE_BYTES).await?
-            }
-            StatusCode::NOT_FOUND => return Err(StorageError::FileNotFound(path.to_string())),
-            status => {
-                return Err(StorageError::Unknown(format!(
-                    "Failed to read file {path} before truncating it: HTTP {status}"
-                )))
-            }
-        };
-        if size > SEAWEEDFS_MAX_RESPONSE_BYTES {
-            return Err(StorageError::Unknown(format!(
-                "Failed to truncate file {path}: {size} bytes exceeds the {SEAWEEDFS_MAX_RESPONSE_BYTES}-byte cap"
-            )));
+        let entry = self.entry_metadata(path).await?;
+        if entry.is_directory() {
+            return Err(StorageError::IsDirectory(path.to_string()));
         }
-        if content.len() as u64 == size {
+        let length = entry.file_size;
+        if size == length {
             return Ok(());
         }
-        content.resize(size as usize, 0);
+        if size == 0 {
+            return self.put_at(path, None, Vec::new()).await;
+        }
+        if size > length {
+            // The filer reads the gap up to a chunk as zeros: one zero byte
+            // at the new last offset extends the file.
+            let last = size - 1;
+            return self.put_at(path, (last > 0).then_some(last), vec![0]).await;
+        }
 
-        let response = self.client.put(&url).body(content).send().await?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(StorageError::Unknown(format!(
-                "Failed to truncate file {}: HTTP {}",
-                path,
-                response.status()
-            )))
+        // A cut to a length above 0: the chunks past it are dropped and the
+        // one across it clipped.
+        match self.chunks()?.clip(path, size).await {
+            Ok(()) => Ok(()),
+            Err(ChunkStepError::NotFound) => Err(StorageError::FileNotFound(path.to_string())),
+            Err(ChunkStepError::NotChunked(held_as)) => {
+                // Content held inline, or a file large enough for a chunk
+                // manifest: its first `size` bytes are written back whole.
+                tracing::debug!(%path, held_as, size, "truncate wrote the kept bytes back whole");
+                let kept = self.read_prefix(path, size).await?;
+                self.put_at(path, None, kept).await
+            }
+            Err(ChunkStepError::Storage(e)) => Err(e),
         }
     }
 }
@@ -904,6 +1017,10 @@ struct FilerEntryMetadata {
 
     #[serde(rename = "Mtime", default)]
     mtime: Option<String>,
+
+    /// The file's length in bytes, as the filer reads it.
+    #[serde(rename = "FileSize", default)]
+    file_size: u64,
 }
 
 impl FilerEntryMetadata {
@@ -1718,13 +1835,18 @@ mod tests {
             .expect(1)
             .create_async()
             .await;
-        // The write reads the file it splices into: the empty `config.lock`
-        // the create made.
+        // The write at 0 reads the length of the file it writes: the empty
+        // `config.lock` the create made, which the write covers whole.
         server
             .mock("GET", "/tenant/vol/repo/.git/config.lock")
-            .match_query(mockito::Matcher::Missing)
+            .match_query(mockito::Matcher::UrlEncoded(
+                "metadata".into(),
+                "true".into(),
+            ))
             .with_status(200)
-            .with_body("")
+            .with_body(
+                r#"{"FullPath":"/tenant/vol/repo/.git/config.lock","Mode":420,"FileSize":0}"#,
+            )
             .create_async()
             .await;
         let lock_written = server
@@ -2057,25 +2179,60 @@ mod tests {
         assert!(matches!(result, Err(StorageError::UsageUnreadable(_))));
     }
 
-    /// A filer holding `content` at `path`, answering a plain GET of it.
-    async fn filer_holding(server: &mut mockito::ServerGuard, path: &str, content: &[u8]) {
+    /// A filer whose entry at `path` holds `size` bytes, answering its
+    /// metadata, and refusing any plain GET of the content: no write or
+    /// truncate may read a file's content back.
+    async fn filer_with_entry(
+        server: &mut mockito::ServerGuard,
+        path: &str,
+        size: u64,
+    ) -> mockito::Mock {
+        server
+            .mock("GET", path)
+            .match_query(mockito::Matcher::UrlEncoded(
+                "metadata".into(),
+                "true".into(),
+            ))
+            .with_status(200)
+            .with_body(format!(
+                r#"{{"FullPath":"{path}","Mode":420,"FileSize":{size}}}"#
+            ))
+            .create_async()
+            .await;
         server
             .mock("GET", path)
             .match_query(mockito::Matcher::Missing)
             .with_status(200)
-            .with_body(content)
+            .expect(0)
+            .create_async()
+            .await
+    }
+
+    /// A filer with no entry at `path`.
+    async fn filer_without_entry(server: &mut mockito::ServerGuard, path: &str) {
+        server
+            .mock("GET", path)
+            .match_query(mockito::Matcher::Any)
+            .with_status(404)
             .create_async()
             .await;
     }
 
-    /// The one PUT of `path` whose body must be exactly `body`.
+    /// The one PUT of exactly `body` at `path`, at `offset` when given and
+    /// as a whole-file PUT with no query otherwise.
     async fn filer_expecting_put(
         server: &mut mockito::ServerGuard,
         path: &str,
+        offset: Option<u64>,
         body: &[u8],
     ) -> mockito::Mock {
+        let query = match offset {
+            Some(offset) => mockito::Matcher::UrlEncoded("offset".into(), offset.to_string()),
+            None => mockito::Matcher::Missing,
+        };
         server
             .mock("PUT", path)
+            .match_query(query)
             .match_body(mockito::Matcher::from(body.to_vec()))
             .with_status(201)
             .expect(1)
@@ -2083,90 +2240,184 @@ mod tests {
             .await
     }
 
-    /// Regression (`forge-clone-index-pack-failed`): `write_at` read the
-    /// existing content only for an offset above 0, so git's
-    /// `index-pack --fix-thin` rewriting a pack's 12-byte header at offset 0
-    /// replaced the whole pack with those 12 bytes. A write at 0 shorter than
-    /// the file keeps its tail.
+    /// `storage-faults` (d): a write read the whole file and wrote the whole
+    /// file back, so writing a file of n chunks moved O(n²) bytes. A write
+    /// past offset 0 is one offset PUT of only its own bytes, and reads
+    /// nothing.
     #[tokio::test]
-    async fn write_at_offset_zero_keeps_the_rest_of_the_file() {
+    async fn a_write_past_offset_zero_puts_only_its_bytes_at_its_offset() {
         let mut server = mockito::Server::new_async().await;
-        filer_holding(&mut server, "/v/pack", b"0123456789").await;
-        let put = filer_expecting_put(&mut server, "/v/pack", b"AB23456789").await;
+        let content = filer_with_entry(&mut server, "/v/pack", 10).await;
+        let put = filer_expecting_put(&mut server, "/v/pack", Some(6), b"XY").await;
         let adapter = SeaweedFSAdapter::new(server.url());
 
         let written = adapter
-            .write_at(&FileHandle(b"/v/pack".to_vec()), 0, b"AB")
+            .write_at(&FileHandle(b"/v/pack".to_vec()), 6, b"XY")
             .await;
 
         assert_eq!(written, Ok(2));
         put.assert_async().await;
+        content.assert_async().await;
     }
 
-    /// A write past the end extends the file, zero-filling any gap.
+    /// The filer refuses an offset write that raced another write to the
+    /// same entry and asks for it again; the adapter asks again, at the same
+    /// offset with the same bytes.
     #[tokio::test]
-    async fn write_at_past_the_end_extends_the_file() {
+    async fn an_offset_write_the_filer_asks_to_retry_is_sent_again() {
         let mut server = mockito::Server::new_async().await;
-        filer_holding(&mut server, "/v/f", b"0123").await;
-        let put = filer_expecting_put(&mut server, "/v/f", b"0123\0\0XY").await;
-        let adapter = SeaweedFSAdapter::new(server.url());
-
-        let written = adapter
-            .write_at(&FileHandle(b"/v/f".to_vec()), 6, b"XY")
-            .await;
-
-        assert_eq!(written, Ok(2));
-        put.assert_async().await;
-    }
-
-    /// A failed read of the existing content is an error, never an empty
-    /// file: nothing is written over the file.
-    #[tokio::test]
-    async fn write_at_refuses_when_the_existing_content_cannot_be_read() {
-        let mut server = mockito::Server::new_async().await;
-        server
-            .mock("GET", "/v/f")
+        let refused = server
+            .mock("PUT", "/v/f")
+            .match_query(mockito::Matcher::UrlEncoded("offset".into(), "4".into()))
+            .match_body(mockito::Matcher::from(b"ab".to_vec()))
             .with_status(500)
+            .with_body("entry changed concurrently; retry the request")
+            .expect(1)
             .create_async()
             .await;
-        let put = server
+        let accepted = filer_expecting_put(&mut server, "/v/f", Some(4), b"ab").await;
+        let adapter = SeaweedFSAdapter::new(server.url());
+
+        let written = adapter
+            .write_at(&FileHandle(b"/v/f".to_vec()), 4, b"ab")
+            .await;
+
+        assert_eq!(written, Ok(2));
+        refused.assert_async().await;
+        accepted.assert_async().await;
+    }
+
+    /// A write at offset 0 of a file the filer does not hold creates it with
+    /// one whole-file PUT.
+    #[tokio::test]
+    async fn a_write_at_offset_zero_of_a_new_file_is_one_whole_file_put() {
+        let mut server = mockito::Server::new_async().await;
+        filer_without_entry(&mut server, "/v/new").await;
+        let put = filer_expecting_put(&mut server, "/v/new", None, b"hello").await;
+        let adapter = SeaweedFSAdapter::new(server.url());
+
+        let written = adapter
+            .write_at(&FileHandle(b"/v/new".to_vec()), 0, b"hello")
+            .await;
+
+        assert_eq!(written, Ok(5));
+        put.assert_async().await;
+    }
+
+    /// A write at offset 0 as long as the file or longer covers all of it,
+    /// so it is one whole-file PUT and reads nothing.
+    #[tokio::test]
+    async fn a_write_at_offset_zero_covering_the_file_is_one_whole_file_put() {
+        let mut server = mockito::Server::new_async().await;
+        let content = filer_with_entry(&mut server, "/v/f", 3).await;
+        let put = filer_expecting_put(&mut server, "/v/f", None, b"abcd").await;
+        let adapter = SeaweedFSAdapter::new(server.url());
+
+        let written = adapter
+            .write_at(&FileHandle(b"/v/f".to_vec()), 0, b"abcd")
+            .await;
+
+        assert_eq!(written, Ok(4));
+        put.assert_async().await;
+        content.assert_async().await;
+    }
+
+    /// A write of no bytes asks the filer nothing.
+    #[tokio::test]
+    async fn a_write_of_no_bytes_sends_no_request() {
+        let mut server = mockito::Server::new_async().await;
+        let any = server
             .mock("PUT", mockito::Matcher::Any)
-            .with_status(201)
             .expect(0)
             .create_async()
             .await;
         let adapter = SeaweedFSAdapter::new(server.url());
 
         let written = adapter
-            .write_at(&FileHandle(b"/v/f".to_vec()), 0, b"AB")
+            .write_at(&FileHandle(b"/v/f".to_vec()), 7, b"")
             .await;
 
-        assert!(written.is_err(), "the write went ahead: {written:?}");
-        put.assert_async().await;
+        assert_eq!(written, Ok(0));
+        any.assert_async().await;
     }
 
-    /// `truncate` below the length cuts the file there.
+    /// A refused offset write is an error naming the filer's answer.
     #[tokio::test]
-    async fn truncate_below_the_length_cuts_the_file() {
+    async fn a_refused_offset_write_is_an_error() {
         let mut server = mockito::Server::new_async().await;
-        filer_holding(&mut server, "/v/f", b"0123456789").await;
-        let put = filer_expecting_put(&mut server, "/v/f", b"012").await;
+        server
+            .mock("PUT", "/v/f")
+            .match_query(mockito::Matcher::Any)
+            .with_status(507)
+            .with_body("no space")
+            .create_async()
+            .await;
         let adapter = SeaweedFSAdapter::new(server.url());
 
-        assert_eq!(adapter.truncate("/v/f", 3).await, Ok(()));
-        put.assert_async().await;
+        let written = adapter
+            .write_at(&FileHandle(b"/v/f".to_vec()), 3, b"x")
+            .await;
+
+        assert!(
+            written.is_err(),
+            "the refused write was reported written: {written:?}"
+        );
     }
 
-    /// `truncate` beyond the length extends the file with zero bytes.
+    /// `truncate` beyond the length writes one zero byte at the new last
+    /// offset, reading nothing; the filer reads the gap as zeros.
     #[tokio::test]
-    async fn truncate_beyond_the_length_extends_the_file_with_zeros() {
+    async fn truncate_beyond_the_length_writes_one_zero_byte_at_the_new_end() {
         let mut server = mockito::Server::new_async().await;
-        filer_holding(&mut server, "/v/f", b"ab").await;
-        let put = filer_expecting_put(&mut server, "/v/f", b"ab\0\0\0").await;
+        let content = filer_with_entry(&mut server, "/v/f", 2).await;
+        let put = filer_expecting_put(&mut server, "/v/f", Some(4), b"\0").await;
         let adapter = SeaweedFSAdapter::new(server.url());
 
         assert_eq!(adapter.truncate("/v/f", 5).await, Ok(()));
         put.assert_async().await;
+        content.assert_async().await;
+    }
+
+    /// `truncate` to 0 is one whole-file PUT of nothing.
+    #[tokio::test]
+    async fn truncate_to_zero_is_one_empty_put() {
+        let mut server = mockito::Server::new_async().await;
+        let content = filer_with_entry(&mut server, "/v/f", 9).await;
+        let put = filer_expecting_put(&mut server, "/v/f", None, b"").await;
+        let adapter = SeaweedFSAdapter::new(server.url());
+
+        assert_eq!(adapter.truncate("/v/f", 0).await, Ok(()));
+        put.assert_async().await;
+        content.assert_async().await;
+    }
+
+    /// `truncate` to the length changes nothing.
+    #[tokio::test]
+    async fn truncate_to_the_length_writes_nothing() {
+        let mut server = mockito::Server::new_async().await;
+        filer_with_entry(&mut server, "/v/f", 4).await;
+        let put = server
+            .mock("PUT", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let adapter = SeaweedFSAdapter::new(server.url());
+
+        assert_eq!(adapter.truncate("/v/f", 4).await, Ok(()));
+        put.assert_async().await;
+    }
+
+    /// `truncate` of a missing file is not found.
+    #[tokio::test]
+    async fn truncate_of_a_missing_file_is_not_found() {
+        let mut server = mockito::Server::new_async().await;
+        filer_without_entry(&mut server, "/v/f").await;
+        let adapter = SeaweedFSAdapter::new(server.url());
+
+        assert_eq!(
+            adapter.truncate("/v/f", 4).await,
+            Err(StorageError::FileNotFound("/v/f".to_string()))
+        );
     }
 
     /// Proof 19's `fs.read` of an empty `test/__init__.py` (run `ebd5f9ae`):
