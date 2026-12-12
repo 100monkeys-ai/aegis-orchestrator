@@ -54,8 +54,8 @@ use crate::domain::git_repo::{
     CloneStrategy, GitRef, GitRepoBinding, RunTreePreparation, TreeReset,
 };
 use crate::domain::runtime::{
-    ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner,
-    ContainerVolumeMount,
+    ContainerResources, ContainerStepConfig, ContainerStepError, ContainerStepResult,
+    ContainerStepRunner, ContainerVolumeMount,
 };
 use crate::domain::secrets::{SensitiveBytes, SensitiveString};
 use crate::domain::shared_kernel::ImagePullPolicy;
@@ -576,7 +576,15 @@ impl EphemeralCliEngine {
                 mount_path: self.paths.workspace.clone(),
                 read_only: false,
             }],
-            resources: None,
+            // Every git step ends within its timeout, so a step on a mount
+            // that went away cannot hold its binding `Cloning` or
+            // `Refreshing` for ever, and a binding still so past it is one
+            // whose process died (see `GitRepoService::reconcile_interrupted`).
+            resources: Some(ContainerResources {
+                cpu: None,
+                memory: None,
+                timeout: Some(GIT_STEP_TIMEOUT),
+            }),
             registry_credentials: None,
             tenant_id: None,
             execution_id,
@@ -791,6 +799,10 @@ fn point_origin_script(url: &str) -> String {
     format!("g remote set-url origin {url} 2>/dev/null || g remote add origin {url}\n")
 }
 
+/// The longest a git step runs before it is stopped and its clone, refresh
+/// or other git work fails with `timed out`.
+pub const GIT_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 /// Build the clone step (see [`step_prelude`]).
 fn clone_step(
     paths: &EphemeralCliPaths,
@@ -807,6 +819,9 @@ fn clone_step(
         GitRef::Commit(_) => String::new(),
     };
     let depth_flag = if shallow { " --depth=1" } else { "" };
+    // A clone interrupted before may have left a part of the tree; the
+    // binding's volume is its own, so the clone starts from none.
+    s.push_str(&format!("rm -rf {dest}\n"));
     s.push_str(&format!(
         "g{git_options} clone{depth_flag} --filter=blob:limit=10M{ref_flag} -- {} {dest}\n",
         shell_escape(clone_url)

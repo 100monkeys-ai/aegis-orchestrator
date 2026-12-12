@@ -186,6 +186,19 @@ impl GitRepoBindingRepository for InMemoryGitRepoRepo {
             .filter(|b| &b.tenant_id == tenant_id)
             .count() as u32)
     }
+    async fn find_interrupted(
+        &self,
+        _changed_before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<GitRepoBinding>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn claim_interrupted(
+        &self,
+        _id: &GitRepoBindingId,
+        _seen: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<u32>, RepositoryError> {
+        Ok(None)
+    }
 
     async fn delete(&self, id: &GitRepoBindingId) -> Result<(), RepositoryError> {
         self.bindings.write().unwrap().remove(id);
