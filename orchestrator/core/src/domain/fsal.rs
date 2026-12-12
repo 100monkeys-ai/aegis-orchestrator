@@ -888,7 +888,9 @@ impl AegisFSAL {
         };
         let projected_usage = current_usage.saturating_add(requested_bytes);
 
-        if projected_usage > volume.size_limit_bytes {
+        // A write that adds no bytes (an overwrite inside the file) is never
+        // refused, even on a volume already over its quota.
+        if requested_bytes > 0 && projected_usage > volume.size_limit_bytes {
             let available_bytes = volume.size_limit_bytes.saturating_sub(current_usage);
 
             // Publish quota exceeded event
@@ -1671,7 +1673,9 @@ impl AegisFSAL {
         };
         let projected_usage = current_usage.saturating_add(requested_bytes);
 
-        if projected_usage > volume.size_limit_bytes {
+        // A write that adds no bytes (an overwrite inside the file) is never
+        // refused, even on a volume already over its quota.
+        if requested_bytes > 0 && projected_usage > volume.size_limit_bytes {
             let available_bytes = volume.size_limit_bytes.saturating_sub(current_usage);
             self.event_publisher
                 .publish_storage_event(StorageEvent::QuotaExceeded {
@@ -2795,6 +2799,21 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(counted.write("/f", 900, &[3; 100]).await.unwrap(), 100);
+
+        // Over the quota (written behind the FSAL's back, then reconciled),
+        // a write inside the file adds nothing and is not refused.
+        counted
+            .storage
+            .files
+            .lock()
+            .insert(format!("{VOLUME_ROOT}/elsewhere"), vec![0; 500]);
+        counted
+            .fsal
+            .usage
+            .reconcile(&counted.fsal.storage_provider, VOLUME_ROOT)
+            .await;
+        assert_eq!(counted.write("/f", 10, &[4; 50]).await.unwrap(), 50);
+        assert!(counted.write("/f", 1000, &[4; 1]).await.is_err());
     }
 
     /// Bytes written behind the FSAL's back (another node, the filer
