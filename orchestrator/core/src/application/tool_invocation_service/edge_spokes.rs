@@ -39,11 +39,83 @@ pub(super) const EDGE_SPOKE_TOOLS: [&str; 6] = [
 
 /// A tenant's hub rings (ADR-157 Update R1 to R6): declared over its hubs
 /// once each member is a spoke of every other member's hub, and read.
-pub(super) const EDGE_RING_TOOLS: [&str; 3] = [
+pub(super) const EDGE_RING_TOOLS: [&str; 4] = [
     "aegis.edge.ring.declare",
     "aegis.edge.ring.list",
     "aegis.edge.ring.get",
+    "aegis.edge.ring.delete",
 ];
+
+/// The edge actions the `/v1/edge/enrollment-tokens`, `/v1/edge/hosts` and
+/// `/v1/edge/groups` routes take, as tools, so each runs through SEAL
+/// whichever interface carries it (seal-on-rest).
+pub(super) const EDGE_HOST_TOOLS: [&str; 6] = [
+    "aegis.edge.enrollment.issue",
+    "aegis.edge.host.update",
+    "aegis.edge.host.revoke",
+    "aegis.edge.group.create",
+    "aegis.edge.group.update",
+    "aegis.edge.group.delete",
+];
+
+const NO_EDGE_HOSTS: &str = "Edge hosts and groups are not available on this node.";
+
+fn node_id_arg(args: &Value) -> Result<NodeId, String> {
+    let raw = args.get("node_id").and_then(Value::as_str).unwrap_or("");
+    NodeId::from_string(raw.trim()).map_err(|_| format!("`node_id` {raw:?} is not a node id."))
+}
+
+fn group_id_arg(args: &Value) -> Result<crate::domain::edge::EdgeGroupId, String> {
+    let raw = args.get("group_id").and_then(Value::as_str).unwrap_or("");
+    uuid::Uuid::parse_str(raw.trim())
+        .map(crate::domain::edge::EdgeGroupId)
+        .map_err(|_| format!("`group_id` {raw:?} is not a group id."))
+}
+
+fn node_ids_arg(args: &Value, field: &str) -> Result<Option<Vec<NodeId>>, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let raw: Vec<String> = serde_json::from_value(value.clone())
+                .map_err(|_| format!("`{field}` must be a list of node ids."))?;
+            raw.iter()
+                .map(|id| NodeId::from_string(id).map_err(|_| format!("{id:?} is not a node id.")))
+                .collect::<Result<_, _>>()
+                .map(Some)
+        }
+    }
+}
+
+fn selector_arg(args: &Value) -> Result<Option<crate::domain::edge::EdgeSelector>, String> {
+    match args.get("selector") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|e| format!("`selector` is not an edge selector: {e}")),
+    }
+}
+
+/// An enrolled edge as the tools answer it.
+fn host_view(edge: &crate::domain::edge::EdgeDaemon) -> Value {
+    json!({
+        "node_id": edge.node_id.to_string(),
+        "name": edge.display_name,
+        "tags": edge.capabilities.tags,
+        "status": format!("{:?}", edge.status),
+    })
+}
+
+/// An edge group as the tools answer it.
+fn group_view(group: &crate::domain::edge::EdgeGroup) -> Value {
+    json!({
+        "id": group.id.0.to_string(),
+        "name": group.name,
+        "selector": group.selector,
+        "pinned_members": group.pinned_members.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+        "created_by": group.created_by,
+        "created_at": group.created_at.to_rfc3339(),
+    })
+}
 
 const NO_RINGS: &str = "Hub rings are not available on this node.";
 const NO_SPOKES: &str = "Spokes are not available on this node.";
@@ -109,6 +181,21 @@ impl ToolInvocationService {
 
     pub fn with_enrollment_token_issuer(mut self, issuer: Arc<dyn EnrollmentTokenIssuer>) -> Self {
         self.enrollment_token_issuer = Some(issuer);
+        self
+    }
+
+    /// The group, tag and revoke services the `/v1/edge/groups` and
+    /// `/v1/edge/hosts` routes use, for the `aegis.edge.group.*` and
+    /// `aegis.edge.host.*` tools.
+    pub fn with_edge_host_services(
+        mut self,
+        groups: Arc<crate::application::edge::manage_groups::ManageGroupsService>,
+        tags: Arc<crate::application::edge::manage_tags::ManageTagsService>,
+        revoke: Arc<crate::application::edge::revoke_edge::RevokeEdgeService>,
+    ) -> Self {
+        self.edge_groups = Some(groups);
+        self.edge_tags = Some(tags);
+        self.edge_revoke = Some(revoke);
         self
     }
 
@@ -198,6 +285,124 @@ impl ToolInvocationService {
                     uuid::Uuid::parse_str(raw).map_err(|_| format!("{raw:?} is not a ring id"))?;
                 let state = rings()?.get(tenant, &id).await.map_err(|e| e.to_string())?;
                 Ok(json!({ "ring": RingView::of(&state) }))
+            }
+            "aegis.edge.ring.delete" => {
+                let raw = args.get("ring_id").and_then(Value::as_str).unwrap_or("");
+                let id =
+                    uuid::Uuid::parse_str(raw).map_err(|_| format!("{raw:?} is not a ring id"))?;
+                rings()?
+                    .delete(tenant, &id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "deleted": id.to_string() }))
+            }
+            "aegis.edge.enrollment.issue" => {
+                let issued_to = args
+                    .get("issued_to")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "`issued_to` is required.".to_string())?;
+                let issuer = self
+                    .enrollment_token_issuer
+                    .as_ref()
+                    .ok_or_else(|| "Enrollment is not available on this node.".to_string())?;
+                // As for a bootstrap: the call holds no person's token, so
+                // the orchestrator attests it to the relay (ADR-157 D12).
+                let reference = execution_id.to_string();
+                let attestation = CallAttestation::new(
+                    &actor,
+                    VIA,
+                    &reference,
+                    tenant,
+                    ISSUE_ENROLLMENT_TOKEN_METHOD,
+                );
+                let issued = issuer
+                    .issue(tenant, issued_to, EnrollmentCaller::Attested(&attestation))
+                    .await
+                    .map_err(|e| {
+                        format!("no enrollment token could be issued for this call: {e}")
+                    })?;
+                Ok(json!({
+                    "token": issued.token.expose(),
+                    "expires_at": issued.expires_at.to_rfc3339(),
+                    "controller_endpoint": issued.controller_endpoint,
+                    "qr_payload": issued.qr_payload.expose(),
+                    "command_hint": issued.command_hint.expose(),
+                }))
+            }
+            "aegis.edge.host.update" => {
+                let amendment: crate::application::edge::manage_tags::HostAmendment =
+                    serde_json::from_value(args.clone())
+                        .map_err(|e| format!("the change is not valid: {e}"))?;
+                let edge = self
+                    .edge_tags
+                    .as_ref()
+                    .ok_or_else(|| NO_EDGE_HOSTS.to_string())?
+                    .amend_host(tenant, node_id_arg(args)?, amendment)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "host": host_view(&edge) }))
+            }
+            "aegis.edge.host.revoke" => {
+                let node = node_id_arg(args)?;
+                self.edge_revoke
+                    .as_ref()
+                    .ok_or_else(|| NO_EDGE_HOSTS.to_string())?
+                    .revoke(tenant, node)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "revoked": node.to_string() }))
+            }
+            "aegis.edge.group.create" => {
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "`name` is required.".to_string())?;
+                let selector =
+                    selector_arg(args)?.ok_or_else(|| "`selector` is required.".to_string())?;
+                let pinned = node_ids_arg(args, "pinned_members")?.unwrap_or_default();
+                let group = self
+                    .edge_groups
+                    .as_ref()
+                    .ok_or_else(|| NO_EDGE_HOSTS.to_string())?
+                    .create(
+                        tenant.clone(),
+                        name.to_string(),
+                        selector,
+                        pinned,
+                        actor.clone(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "group": group_view(&group) }))
+            }
+            "aegis.edge.group.update" => {
+                let name = args.get("name").and_then(Value::as_str).map(str::to_string);
+                let group = self
+                    .edge_groups
+                    .as_ref()
+                    .ok_or_else(|| NO_EDGE_HOSTS.to_string())?
+                    .amend(
+                        tenant,
+                        group_id_arg(args)?,
+                        name,
+                        selector_arg(args)?,
+                        node_ids_arg(args, "pinned_members")?,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "group": group_view(&group) }))
+            }
+            "aegis.edge.group.delete" => {
+                let id = group_id_arg(args)?;
+                self.edge_groups
+                    .as_ref()
+                    .ok_or_else(|| NO_EDGE_HOSTS.to_string())?
+                    .delete(tenant, id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "deleted": id.0.to_string() }))
             }
             "aegis.edge.spoke.list" => {
                 let list = spokes()?.list(tenant).await.map_err(spoke_sentence)?;

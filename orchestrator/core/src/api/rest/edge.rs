@@ -228,7 +228,38 @@ struct IssueTokenResponse {
     command_hint: crate::domain::secrets::SensitiveString,
 }
 
+/// `aegis.edge.enrollment.issue` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn post_enrollment_token(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::Edge,
+        "aegis.edge.enrollment.issue",
+        &[],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => match serde_json::from_value::<IssueTokenRequest>(body) {
+            Ok(body) => {
+                post_enrollment_token_plain(State(s), Extension(tenant), headers, Json(body))
+                    .await
+                    .into_response()
+            }
+            Err(e) => {
+                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
+            }
+        },
+    }
+}
+
+async fn post_enrollment_token_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     headers: HeaderMap,
@@ -376,65 +407,58 @@ struct PatchHost {
     remove_tags: Option<Vec<String>>,
 }
 
+/// `aegis.edge.host.update` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn patch_host(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::Edge,
+        "aegis.edge.host.update",
+        &[("node_id", id.as_str())],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => match serde_json::from_value::<PatchHost>(body) {
+            Ok(body) => patch_host_plain(State(s), Extension(tenant), Path(id), Json(body))
+                .await
+                .into_response(),
+            Err(e) => {
+                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
+            }
+        },
+    }
+}
+
+async fn patch_host_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     Path(id): Path<String>,
     Json(body): Json<PatchHost>,
 ) -> Result<Json<EdgeHostView>, ApiError> {
     let nid = parse_node_id(&id)?;
-
-    // Fetch + tenant-gate up front so cross-tenant requests 404 even when
-    // the only field being mutated is the display name.
-    let mut edge = s
-        .edge_repo
-        .get(&nid)
+    // Replace-semantics `tags` is Zaru's TagEditor's: the client has
+    // already computed the final array.
+    let edge = s
+        .tag_service
+        .amend_host(
+            &tenant,
+            nid,
+            crate::application::edge::manage_tags::HostAmendment {
+                name: body.name,
+                tags: body.tags,
+                add_tags: body.add_tags,
+                remove_tags: body.remove_tags,
+            },
+        )
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .ok_or_else(|| ApiError::not_found("edge"))?;
-    if edge.tenant_id != tenant {
-        return Err(ApiError::not_found("edge"));
-    }
-
-    if let Some(name) = body.name {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return Err(ApiError::bad_request("name must not be empty"));
-        }
-        s.edge_repo
-            .update_display_name(&nid, trimmed)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        edge.display_name = trimmed.to_string();
-    }
-
-    // Replace-semantics tag update from Zaru's TagEditor; bypasses the
-    // tag service's add/remove helpers because the client has already
-    // computed the final array.
-    if let Some(replacement) = body.tags {
-        s.edge_repo
-            .update_tags(&nid, &replacement)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        edge.capabilities.tags = replacement;
-    }
-    if let Some(add) = body.add_tags {
-        let tags = s
-            .tag_service
-            .add_tags(&tenant, nid, add)
-            .await
-            .map_err(map_tags_err)?;
-        edge.capabilities.tags = tags;
-    }
-    if let Some(rm) = body.remove_tags {
-        let tags = s
-            .tag_service
-            .remove_tags(&tenant, nid, rm)
-            .await
-            .map_err(map_tags_err)?;
-        edge.capabilities.tags = tags;
-    }
-
+        .map_err(map_tags_err)?;
     Ok(Json(host_view(&edge, &s.connection_registry)))
 }
 
@@ -443,6 +467,7 @@ fn map_tags_err(e: crate::application::edge::manage_tags::ManageTagsError) -> Ap
     match e {
         ManageTagsError::NotFound => ApiError::not_found("edge"),
         ManageTagsError::Repo(msg) => ApiError::internal(msg),
+        ManageTagsError::EmptyName => ApiError::bad_request("name must not be empty"),
     }
 }
 
@@ -454,7 +479,31 @@ fn map_revoke_err(e: crate::application::edge::revoke_edge::RevokeEdgeError) -> 
     }
 }
 
+/// `aegis.edge.host.revoke` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn delete_host(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::Edge,
+        "aegis.edge.host.revoke",
+        &[("node_id", id.as_str())],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(_) => delete_host_plain(State(s), Extension(tenant), Path(id))
+            .await
+            .into_response(),
+    }
+}
+
+async fn delete_host_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     Path(id): Path<String>,
@@ -501,7 +550,35 @@ fn group_view(g: &crate::domain::edge::EdgeGroup) -> GroupView {
     }
 }
 
+/// `aegis.edge.group.create` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn create_group(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::Edge,
+        "aegis.edge.group.create",
+        &[],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => match serde_json::from_value::<CreateGroup>(body) {
+            Ok(body) => create_group_plain(State(s), Extension(tenant), Json(body))
+                .await
+                .into_response(),
+            Err(e) => {
+                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
+            }
+        },
+    }
+}
+
+async fn create_group_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     Json(req): Json<CreateGroup>,
@@ -571,7 +648,36 @@ struct PatchGroup {
     pinned_members: Option<Vec<String>>,
 }
 
+/// `aegis.edge.group.update` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn patch_group(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::Edge,
+        "aegis.edge.group.update",
+        &[("group_id", id.as_str())],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => match serde_json::from_value::<PatchGroup>(body) {
+            Ok(body) => patch_group_plain(State(s), Extension(tenant), Path(id), Json(body))
+                .await
+                .into_response(),
+            Err(e) => {
+                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
+            }
+        },
+    }
+}
+
+async fn patch_group_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     Path(id): Path<String>,
@@ -579,32 +685,44 @@ async fn patch_group(
 ) -> Result<Json<GroupView>, ApiError> {
     let gid =
         EdgeGroupId(uuid::Uuid::parse_str(&id).map_err(|e| ApiError::bad_request(e.to_string()))?);
-    let mut g = s
-        .group_service
-        .get(&tenant, gid)
-        .await
-        .map_err(map_group_err)?;
-    if let Some(n) = body.name {
-        g.name = n;
-    }
-    if let Some(sel) = body.selector {
-        g.selector = sel;
-    }
-    if let Some(p) = body.pinned_members {
-        g.pinned_members = p
-            .iter()
+    let pinned = body.pinned_members.map(|p| {
+        p.iter()
             .filter_map(|s| NodeId::from_string(s).ok())
-            .collect();
-    }
+            .collect()
+    });
     let updated = s
         .group_service
-        .update(&tenant, g)
+        .amend(&tenant, gid, body.name, body.selector, pinned)
         .await
         .map_err(map_group_err)?;
     Ok(Json(group_view(&updated)))
 }
 
+/// `aegis.edge.group.delete` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn delete_group(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::Edge,
+        "aegis.edge.group.delete",
+        &[("group_id", id.as_str())],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(_) => delete_group_plain(State(s), Extension(tenant), Path(id))
+            .await
+            .into_response(),
+    }
+}
+
+async fn delete_group_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     Path(id): Path<String>,
@@ -3036,7 +3154,31 @@ async fn get_ring(
     )))
 }
 
+/// `aegis.edge.ring.delete` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn delete_ring(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::Edge,
+        "aegis.edge.ring.delete",
+        &[("ring_id", id.as_str())],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(_) => delete_ring_plain(State(s), Extension(tenant), Path(id))
+            .await
+            .into_response(),
+    }
+}
+
+async fn delete_ring_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     Path(id): Path<String>,

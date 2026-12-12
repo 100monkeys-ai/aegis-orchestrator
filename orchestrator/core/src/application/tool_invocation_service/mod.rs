@@ -254,6 +254,11 @@ pub struct ToolInvocationService {
     /// enrolls a new host with.
     enrollment_token_issuer:
         Option<Arc<dyn crate::application::edge::issue_enrollment_token::EnrollmentTokenIssuer>>,
+    /// The services the edge host and group routes use, for the
+    /// `aegis.edge.host.*` and `aegis.edge.group.*` tools (seal-on-rest).
+    edge_groups: Option<Arc<crate::application::edge::manage_groups::ManageGroupsService>>,
+    edge_tags: Option<Arc<crate::application::edge::manage_tags::ManageTagsService>>,
+    edge_revoke: Option<Arc<crate::application::edge::revoke_edge::RevokeEdgeService>>,
     /// AEGIS ADR-143 I2: the node's image generation models, for
     /// `aegis.image.generate`. `None` answers it as a node with none.
     image_generation: Option<Arc<dyn crate::domain::vision::ImageGenerationModels>>,
