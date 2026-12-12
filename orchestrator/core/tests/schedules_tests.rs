@@ -1065,10 +1065,7 @@ async fn an_agent_run_starts_as_the_owner_with_the_schedules_choices() {
     let schedule = scheduled("agent", "mail-triage");
     let owner = schedule
         .owner
-        .to_identity(
-            &schedule.tenant_id,
-            aegis_orchestrator_core::domain::iam::ZaruTier::Free,
-        )
+        .to_identity(&schedule.tenant_id, ZaruTier::Pro)
         .unwrap();
     starter.start(&schedule, &owner).await.expect("started");
 
@@ -1108,10 +1105,7 @@ async fn an_unknown_agent_refuses_the_start() {
     let schedule = scheduled("agent", "gone-agent");
     let owner = schedule
         .owner
-        .to_identity(
-            &schedule.tenant_id,
-            aegis_orchestrator_core::domain::iam::ZaruTier::Free,
-        )
+        .to_identity(&schedule.tenant_id, ZaruTier::Pro)
         .unwrap();
     assert_eq!(
         starter.start(&schedule, &owner).await,
@@ -1133,10 +1127,7 @@ async fn a_workflow_run_starts_as_the_owner_with_the_schedules_choices() {
     let schedule = scheduled("workflow", "email-inbox-triage");
     let owner = schedule
         .owner
-        .to_identity(
-            &schedule.tenant_id,
-            aegis_orchestrator_core::domain::iam::ZaruTier::Free,
-        )
+        .to_identity(&schedule.tenant_id, ZaruTier::Pro)
         .unwrap();
     starter.start(&schedule, &owner).await.expect("started");
     let started = workflows.started.lock().unwrap();
@@ -1458,10 +1449,7 @@ async fn a_schedule_on_a_profile_fires_a_run_on_it_and_one_with_both_is_refused(
     );
     let owner = schedule
         .owner
-        .to_identity(
-            &schedule.tenant_id,
-            aegis_orchestrator_core::domain::iam::ZaruTier::Free,
-        )
+        .to_identity(&schedule.tenant_id, ZaruTier::Pro)
         .unwrap();
     starter.start(&schedule, &owner).await.expect("started");
     let started = executions.started.lock().unwrap();
