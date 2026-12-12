@@ -231,8 +231,9 @@ pub(crate) fn is_orphaned_step(
 
 impl ContainerStepRunnerImpl {
     /// Remove every step container on this engine that no runner will
-    /// remove: one whose process died while its step ran (see
-    /// [`is_orphaned_step`]). Answers how many were removed.
+    /// remove: named as a step, not running, and stopped more than
+    /// [`ORPHANED_STEP_AFTER`] ago, its process having died while its step
+    /// ran. Answers how many were removed.
     pub async fn remove_orphaned_steps(&self) -> usize {
         let cutoff = Utc::now()
             - chrono::Duration::from_std(ORPHANED_STEP_AFTER).expect("a bounded duration");
