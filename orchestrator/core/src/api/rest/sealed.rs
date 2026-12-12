@@ -156,7 +156,12 @@ pub fn rest_call(
     }
     let arguments = params.and_then(|p| p.get("arguments"));
     for (arg, value) in bound {
-        if arguments.and_then(|a| a.get(*arg)).and_then(Value::as_str) != Some(*value) {
+        // `registration.name`: a field of an argument.
+        let given = arg
+            .split('.')
+            .fold(arguments, |at, field| at.and_then(|v| v.get(field)))
+            .and_then(Value::as_str);
+        if given != Some(*value) {
             return Err(refused(
                 StatusCode::BAD_REQUEST,
                 "route_mismatch",
@@ -171,6 +176,54 @@ pub fn rest_call(
         payload: request.payload,
         timestamp,
     }))
+}
+
+/// What a REST action route does with a request.
+pub enum Routed {
+    /// Answered here: the sealed call's result or refusal, or the request's
+    /// refusal.
+    Answered(Response),
+    /// No envelope, and the route's group is not enforced: the route's own
+    /// body for its bearer path, `null` when it had none.
+    Plain(Value),
+}
+
+/// Reads a REST action request for `tool` (see [`rest_call`]) and runs a
+/// sealed one through `pipeline`. A body that is not JSON is refused; an
+/// empty one is a plain `null`.
+pub async fn route_action(
+    pipeline: Option<&dyn SealedToolPipeline>,
+    group: RouteGroup,
+    tool: &str,
+    bound: &[(&str, &str)],
+    body: &[u8],
+) -> Routed {
+    let body = if body.iter().all(u8::is_ascii_whitespace) {
+        Value::Null
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(body) => body,
+            Err(e) => {
+                return Routed::Answered(*refused(
+                    StatusCode::BAD_REQUEST,
+                    "malformed_body",
+                    format!("the body is not JSON: {e}"),
+                ))
+            }
+        }
+    };
+    match rest_call(group, tool, bound, body) {
+        Err(refusal) => Routed::Answered(*refusal),
+        Ok(RestCall::Bearer(body)) => Routed::Plain(body),
+        Ok(RestCall::Sealed(envelope)) => match pipeline {
+            Some(pipeline) => Routed::Answered(run_sealed(pipeline, envelope).await),
+            None => Routed::Answered(*refused(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "seal_unavailable",
+                format!("this node runs no SEAL pipeline for {tool}"),
+            )),
+        },
+    }
 }
 
 /// Runs a sealed REST call through the pipeline: `200` with the tool's

@@ -3675,6 +3675,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     // ADR-157 D2: the one host state service.
                     host_states: host_state_service.clone(),
                     provider_states: provider_state_service.clone(),
+                    sealed: Some(tool_invocation_service.clone()),
                 }
             },
         );
