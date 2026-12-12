@@ -368,6 +368,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_bound_field_of_an_argument_must_match_the_route() {
+        const PUT: &str = "aegis.provider_state.provider.put";
+        let bound = [("registration.name", "ovh")];
+        let body = envelope(PUT, json!({ "registration": { "name": "ovh" } }));
+        assert!(matches!(
+            rest_call(RouteGroup::States, PUT, &bound, body),
+            Ok(RestCall::Sealed(_))
+        ));
+        let body = envelope(PUT, json!({ "registration": { "name": "gcp" } }));
+        assert_eq!(
+            refusal_of(rest_call(RouteGroup::States, PUT, &bound, body)),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn a_routed_request_is_sealed_plain_or_refused() {
+        let pipeline = Pipeline::answering(Ok(json!({ "ok": true })));
+        let sealed = envelope(APPLY, json!({ "name": "web" })).to_string();
+        let bound = [("name", "web")];
+        match route_action(
+            Some(&pipeline),
+            RouteGroup::States,
+            APPLY,
+            &bound,
+            sealed.as_bytes(),
+        )
+        .await
+        {
+            Routed::Answered(r) => assert_eq!(r.status(), StatusCode::OK),
+            Routed::Plain(_) => panic!("an envelope took the bearer path"),
+        }
+        assert_eq!(pipeline.seen.lock().unwrap().len(), 1);
+        if !RouteGroup::States.enforced() {
+            assert!(matches!(
+                route_action(None, RouteGroup::States, APPLY, &bound, b"").await,
+                Routed::Plain(Value::Null)
+            ));
+        }
+        match route_action(None, RouteGroup::States, APPLY, &bound, b"{not json").await {
+            Routed::Answered(r) => assert_eq!(r.status(), StatusCode::BAD_REQUEST),
+            Routed::Plain(_) => panic!("a body that is not JSON was taken"),
+        }
+        match route_action(None, RouteGroup::States, APPLY, &bound, sealed.as_bytes()).await {
+            Routed::Answered(r) => assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE),
+            Routed::Plain(_) => panic!("an envelope took the bearer path"),
+        }
+    }
+
     /// Records each call and answers with what it was given.
     struct Pipeline {
         answer: Mutex<Option<Result<Value, SealSessionError>>>,

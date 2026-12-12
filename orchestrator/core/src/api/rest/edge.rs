@@ -2037,6 +2037,241 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     }
+    // ── Seal-on-rest: the edge and state action routes ────────────────
+
+    /// Records each sealed call it is given and answers `{"ok": true}`.
+    #[derive(Default)]
+    struct RecordingPipeline {
+        calls: std::sync::Mutex<Vec<serde_json::Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SealedToolPipeline for RecordingPipeline {
+        async fn invoke(
+            &self,
+            envelope: &crate::infrastructure::seal::envelope::SealEnvelope,
+            _meta: Option<&serde_json::Value>,
+        ) -> Result<serde_json::Value, crate::domain::seal_session::SealSessionError> {
+            self.calls.lock().unwrap().push(envelope.payload.clone());
+            Ok(serde_json::json!({ "ok": true }))
+        }
+    }
+
+    fn sealed_router(pipeline: Arc<RecordingPipeline>) -> Router {
+        let mut state = build_state();
+        state.sealed = Some(pipeline);
+        router(state).layer(from_fn(
+            |mut req: axum::extract::Request, next: Next| async move {
+                req.extensions_mut()
+                    .insert(TenantId::new("t-sealed").unwrap());
+                next.run(req).await
+            },
+        ))
+    }
+
+    fn envelope(tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "protocol": "seal/v1",
+            "security_token": "tok",
+            "signature": "sig",
+            "timestamp": "2026-12-12T00:00:00Z",
+            "payload": {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": arguments }
+            }
+        })
+    }
+
+    async fn send(app: Router, method: &str, uri: &str, body: serde_json::Value) -> StatusCode {
+        let req = HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        app.oneshot(req).await.unwrap().status()
+    }
+
+    /// Each edge and state action route, sent a SEAL envelope calling its
+    /// tool with its path's values, runs that call through the pipeline:
+    /// attestation, the profile's policy and the card are the pipeline's, so
+    /// the route runs no effect of its own.
+    #[tokio::test]
+    async fn every_edge_and_state_action_route_runs_an_envelope_through_seal() {
+        let id = "11111111-2222-3333-4444-555555555555";
+        let routes: &[(&str, String, &str, serde_json::Value)] = &[
+            (
+                "POST",
+                "/v1/edge/spokes".into(),
+                "aegis.edge.spoke.register",
+                serde_json::json!({}),
+            ),
+            (
+                "DELETE",
+                format!("/v1/edge/spokes/{id}"),
+                "aegis.edge.spoke.delete",
+                serde_json::json!({ "spoke_id": id }),
+            ),
+            (
+                "POST",
+                format!("/v1/edge/spokes/{id}/bootstrap"),
+                "aegis.edge.spoke.bootstrap",
+                serde_json::json!({ "spoke_id": id }),
+            ),
+            (
+                "POST",
+                "/v1/edge/daemon-releases".into(),
+                "aegis.edge.daemon.release",
+                serde_json::json!({}),
+            ),
+            (
+                "POST",
+                "/v1/edge/rings".into(),
+                "aegis.edge.ring.declare",
+                serde_json::json!({}),
+            ),
+            (
+                "POST",
+                "/v1/edge/fleet/invoke".into(),
+                "aegis.edge.fleet.invoke",
+                serde_json::json!({}),
+            ),
+            (
+                "POST",
+                format!("/v1/edge/fleet/{id}/cancel"),
+                "aegis.edge.fleet.cancel",
+                serde_json::json!({ "fleet_command_id": id }),
+            ),
+            (
+                "POST",
+                "/v1/host-states".into(),
+                "aegis.host_state.create",
+                serde_json::json!({}),
+            ),
+            (
+                "POST",
+                "/v1/host-states/validate".into(),
+                "aegis.host_state.validate",
+                serde_json::json!({}),
+            ),
+            (
+                "PUT",
+                "/v1/host-states/web".into(),
+                "aegis.host_state.update",
+                serde_json::json!({ "name": "web" }),
+            ),
+            (
+                "DELETE",
+                "/v1/host-states/web".into(),
+                "aegis.host_state.archive",
+                serde_json::json!({ "name": "web" }),
+            ),
+            (
+                "POST",
+                "/v1/host-states/web/plan".into(),
+                "aegis.host_state.plan",
+                serde_json::json!({ "name": "web" }),
+            ),
+            (
+                "POST",
+                "/v1/host-states/web/apply".into(),
+                "aegis.host_state.apply",
+                serde_json::json!({ "name": "web" }),
+            ),
+            (
+                "POST",
+                "/v1/provider-states".into(),
+                "aegis.provider_state.create",
+                serde_json::json!({}),
+            ),
+            (
+                "POST",
+                "/v1/provider-states/validate".into(),
+                "aegis.provider_state.validate",
+                serde_json::json!({}),
+            ),
+            (
+                "PUT",
+                "/v1/provider-states/ovh".into(),
+                "aegis.provider_state.update",
+                serde_json::json!({ "name": "ovh" }),
+            ),
+            (
+                "DELETE",
+                "/v1/provider-states/ovh".into(),
+                "aegis.provider_state.archive",
+                serde_json::json!({ "name": "ovh" }),
+            ),
+            (
+                "POST",
+                "/v1/provider-registrations".into(),
+                "aegis.provider_state.provider.put",
+                serde_json::json!({ "registration": {} }),
+            ),
+            (
+                "PUT",
+                "/v1/provider-registrations/ovh".into(),
+                "aegis.provider_state.provider.put",
+                serde_json::json!({ "registration": { "name": "ovh" } }),
+            ),
+            (
+                "DELETE",
+                "/v1/provider-registrations/ovh".into(),
+                "aegis.provider_state.provider.delete",
+                serde_json::json!({ "name": "ovh" }),
+            ),
+        ];
+        for (method, uri, tool, arguments) in routes {
+            let pipeline = Arc::new(RecordingPipeline::default());
+            let status = send(
+                sealed_router(pipeline.clone()),
+                method,
+                uri,
+                envelope(tool, arguments.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{method} {uri}");
+            let calls = pipeline.calls.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "{method} {uri} ran {} sealed calls",
+                calls.len()
+            );
+            assert_eq!(calls[0]["params"]["name"], *tool, "{method} {uri}");
+        }
+    }
+
+    /// An envelope signed for another resource, or calling another tool,
+    /// is refused before the pipeline runs.
+    #[tokio::test]
+    async fn an_envelope_for_another_resource_or_tool_never_reaches_seal() {
+        for (uri, tool, arguments) in [
+            (
+                "/v1/host-states/web/apply",
+                "aegis.host_state.apply",
+                serde_json::json!({ "name": "db" }),
+            ),
+            (
+                "/v1/host-states/web/apply",
+                "aegis.host_state.plan",
+                serde_json::json!({ "name": "web" }),
+            ),
+        ] {
+            let pipeline = Arc::new(RecordingPipeline::default());
+            let status = send(
+                sealed_router(pipeline.clone()),
+                "POST",
+                uri,
+                envelope(tool, arguments),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{tool} at {uri}");
+            assert!(pipeline.calls.lock().unwrap().is_empty());
+        }
+    }
 }
 
 // ── Host state (ADR-157 D2) ────────────────────────────────────────────
