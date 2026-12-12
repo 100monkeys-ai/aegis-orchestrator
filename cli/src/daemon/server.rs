@@ -253,6 +253,64 @@ fn temporal_connection_max_retries(raw_value: Option<i32>) -> i32 {
 /// pass and before any listener accepts work (so no task of this process
 /// supervises an execution yet, and the reaper's first pass removes the
 /// containers of the executions this pass ended). Returns the ids it ended.
+/// A person's tier as every tier-gated path reads it (AEGIS ADR-081, Update
+/// of 2026-12-12): the highest of the person's own subscription and their
+/// active teams', from the database.
+pub fn daemon_person_tiers(
+    pool: &PgPool,
+) -> Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers> {
+    Arc::new(
+        aegis_orchestrator_core::application::person_tier::RepositoryPersonTiers::new(
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
+                    pool.clone(),
+                ),
+            ),
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::PgMembershipRepository::new(
+                    pool.clone(),
+                ),
+            ),
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::PostgresBillingRepository::new(
+                    pool.clone(),
+                ),
+            ),
+        ),
+    )
+}
+
+/// The tenant quota service the daemon gives its agent and execution
+/// services (ADR-056; ADR-112, Update of 2026-12-12, the switch-on): a
+/// tenant's tier from its plan, its active agents and its running or
+/// pending executions from the repositories the services write.
+pub fn daemon_tenant_quota_service(
+    pool: &PgPool,
+    person_tiers: Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>,
+    agent_repo: Arc<dyn aegis_orchestrator_core::domain::repository::AgentRepository>,
+    execution_repo: Arc<dyn aegis_orchestrator_core::domain::repository::ExecutionRepository>,
+    event_bus: Arc<EventBus>,
+) -> Arc<aegis_orchestrator_core::application::tenant_quota::TenantQuotaService> {
+    Arc::new(
+        aegis_orchestrator_core::application::tenant_quota::TenantQuotaService::new(
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::PostgresTenantRepository::new(
+                    pool.clone(),
+                ),
+            ),
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::PostgresBillingRepository::new(
+                    pool.clone(),
+                ),
+            ),
+            person_tiers,
+            agent_repo,
+            execution_repo,
+            event_bus,
+        ),
+    )
+}
+
 pub(crate) async fn end_executions_cut_by_restart(
     execution_repo: &dyn aegis_orchestrator_core::domain::repository::ExecutionRepository,
     event_bus: &EventBus,
@@ -822,27 +880,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // 2026-12-12): every tier-gated path reads it from the database.
     let person_tiers: Option<
         Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>,
-    > = db_pool.as_ref().map(|pool| {
-        Arc::new(
-            aegis_orchestrator_core::application::person_tier::RepositoryPersonTiers::new(
-                Arc::new(
-                    aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
-                        pool.clone(),
-                    ),
-                ),
-                Arc::new(
-                    aegis_orchestrator_core::infrastructure::repositories::PgMembershipRepository::new(
-                        pool.clone(),
-                    ),
-                ),
-                Arc::new(
-                    aegis_orchestrator_core::infrastructure::repositories::PostgresBillingRepository::new(
-                        pool.clone(),
-                    ),
-                ),
-            ),
-        ) as Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>
-    });
+    > = db_pool.as_ref().map(daemon_person_tiers);
 
     // ADR-152 D5: on a cluster node, executions are claimed for this process
     // once it has joined, and a write that finds one adopted stops it.
@@ -1556,11 +1594,32 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         Arc::new(repo)
     };
 
-    let agent_service = Arc::new(StandardAgentLifecycleService::new(
-        agent_repo.clone(),
-        event_bus.clone(),
-        security_context_repo.clone(),
-    ));
+    // The tenant quotas (ADR-056; ADR-112, Update of 2026-12-12, the
+    // switch-on): a tenant's plan limits on adding agents and on executions
+    // running at once, on both services. Without a database there are no
+    // tenants' plans to read.
+    let tenant_quotas = match (db_pool.as_ref(), person_tiers.clone()) {
+        (Some(pool), Some(person_tiers)) => Some(daemon_tenant_quota_service(
+            pool,
+            person_tiers,
+            agent_repo.clone(),
+            execution_repo.clone(),
+            event_bus.clone(),
+        )),
+        _ => None,
+    };
+
+    let agent_service = {
+        let service = StandardAgentLifecycleService::new(
+            agent_repo.clone(),
+            event_bus.clone(),
+            security_context_repo.clone(),
+        );
+        Arc::new(match tenant_quotas.clone() {
+            Some(quotas) => service.with_quota_service(quotas),
+            None => service,
+        })
+    };
 
     // Load StandardRuntime registry (ADR-043 / ADR-060)
     // Try database-backed merged registry first, fall back to file-based.
@@ -2037,6 +2096,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     .with_tool_router(tool_router.clone())
     .with_judge_context(judge_context.clone())
     .with_workflow_executions(workflow_execution_repo.clone());
+
+    if let Some(quotas) = tenant_quotas.clone() {
+        execution_service_builder = execution_service_builder.with_quota_service(quotas);
+    }
 
     if let Some(c_client) = cortex_client.clone() {
         execution_service_builder = execution_service_builder.with_cortex_client(c_client);

@@ -85,20 +85,21 @@ fn tenant_tier_of(tier: ZaruTier) -> TenantTier {
     }
 }
 
-/// [`TenantQuotaService::resolve_tier`]: the platform's own tenant is held
+/// [`TenantQuotaService::resolve_tier`]: the platform's own tenants are held
 /// to [`TenantTier::System`], which has no cap; a person's own tenant to its
 /// person's tier; any other to its own subscription's.
 ///
-/// `aegis-system` is the platform's tenant, not a customer, and ADR-056 and
-/// ADR-112's quotas are a customer's plan limits (ADR-112, Update of
-/// 2026-12-12; Jeshua, 2026-12-12: "Make the coherent decisions for the
-/// open items based on practice and provenance.").
+/// `aegis-system` and the consumer pool `zaru-consumer` (seeded by migration
+/// 001; no request defaults to it) are the platform's tenants, not
+/// customers, and ADR-056 and ADR-112's quotas are a customer's plan limits
+/// (ADR-112, Updates of 2026-12-12; Jeshua, 2026-12-12: "Make the coherent
+/// decisions for the open items based on practice and provenance.").
 pub(crate) async fn quota_tier(
     person_tiers: &dyn PersonTiers,
     billing_repo: &dyn BillingRepository,
     tenant_id: &TenantId,
 ) -> Result<TenantTier, QuotaError> {
-    if tenant_id.is_system() {
+    if tenant_id.is_system() || tenant_id.is_consumer() {
         return Ok(TenantTier::System);
     }
     match tier_of_personal_tenant(person_tiers, tenant_id)
@@ -595,11 +596,34 @@ mod tests {
 
     #[tokio::test]
     async fn a_customer_tenant_without_a_subscription_is_still_free() {
-        let other = TenantId::consumer();
-        assert!(!other.is_system());
+        let other = TenantId::from_string("acme-corp").unwrap();
+        assert!(!other.is_system() && !other.is_consumer());
         let tier = quota_tier(&PersonTierTable, &FakeBillingRepo::default(), &other)
             .await
             .unwrap();
         assert_eq!(tier, TenantTier::Free);
+    }
+
+    // The consumer pool `zaru-consumer` is seeded by migration 001 as the
+    // platform's own shared tenant; consumers now each get their own `u-`
+    // tenant, and no request defaults to the pool. It is platform-owned, not
+    // a customer, so it is exempt as `aegis-system` is (ADR-112, Update of
+    // 2026-12-12, the switch-on; Jeshua, 2026-12-12: "Make the coherent
+    // decisions for the open items based on practice and provenance.").
+
+    #[tokio::test]
+    async fn the_consumer_pool_is_held_to_the_system_tier_whatever_its_subscription() {
+        let billing = FakeBillingRepo::default();
+        billing.set(
+            &TenantId::consumer(),
+            TenantTier::Free,
+            SubscriptionStatus::Canceled,
+        );
+        for billing in [FakeBillingRepo::default(), billing] {
+            let tier = quota_tier(&PersonTierTable, &billing, &TenantId::consumer())
+                .await
+                .unwrap();
+            assert_eq!(tier, TenantTier::System);
+        }
     }
 }
