@@ -1654,7 +1654,8 @@ impl AgentRuntime for ContainerRuntime {
         };
 
         // Filter env vars to prevent orchestrator-internal variables from leaking
-        let (filtered_env, blocked_vars) = crate::domain::env_guard::filter_env_vars(&config.env);
+        let (filtered_env, blocked_vars) =
+            crate::domain::env_guard::container_env(&config.env, &config.issued_env.0);
         if !blocked_vars.is_empty() {
             warn!(
                 execution_id = %config.execution_id,
@@ -2202,6 +2203,7 @@ mod tests {
             version: "3.12".to_string(),
             isolation: "docker".to_string(),
             env: HashMap::new(),
+            issued_env: Default::default(),
             image_pull_policy: ImagePullPolicy::IfNotPresent,
             resources: ResourceLimits {
                 cpu_millis: None,
@@ -2441,6 +2443,7 @@ mod tests {
             version: "3.12".to_string(),
             isolation: "docker".to_string(),
             env: HashMap::new(),
+            issued_env: Default::default(),
             image_pull_policy: ImagePullPolicy::IfNotPresent,
             resources: ResourceLimits {
                 cpu_millis: None,
