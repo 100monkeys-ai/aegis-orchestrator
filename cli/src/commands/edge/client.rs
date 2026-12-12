@@ -197,6 +197,67 @@ mod tests {
         );
     }
 
+    type SeenTenant = std::sync::Arc<std::sync::Mutex<Vec<(Option<String>, Option<String>)>>>;
+
+    async fn record_tenant(
+        axum::extract::State(seen): axum::extract::State<SeenTenant>,
+        headers: axum::http::HeaderMap,
+    ) -> axum::Json<serde_json::Value> {
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        seen.lock()
+            .unwrap()
+            .push((header("x-tenant-id"), header("authorization")));
+        axum::Json(serde_json::json!({ "runs": [] }))
+    }
+
+    /// Regression: `aegis edge fleet runs` (and preview, `edge ls`, `edge
+    /// group ls`) refused to run without `AEGIS_EFFECTIVE_TENANT`. The edge
+    /// reads act in the session's workspace, as every other command does:
+    /// the person's own sends no tenant header, a team's sends its tenant
+    /// id as `X-Tenant-Id`, with the session's key as the bearer.
+    #[tokio::test]
+    async fn edge_reads_act_in_the_session_workspace() {
+        std::env::remove_var("AEGIS_EFFECTIVE_TENANT");
+        let seen: SeenTenant = Default::default();
+        let app = axum::Router::new()
+            .route("/v1/edge/fleet/runs", axum::routing::get(record_tenant))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let api = || {
+            crate::daemon::DaemonClient::new("127.0.0.1", port)
+                .unwrap()
+                .with_auth("Mk7-session-key-marker".to_string())
+        };
+
+        let personal = EdgeApiClient::new(api().with_tenant(None));
+        let _: serde_json::Value = personal.get("/v1/edge/fleet/runs").await.expect("served");
+        let team = EdgeApiClient::new(
+            api().with_tenant(Some("t-465fa94f-36a6-464b-b82d-88f2bc07b03e".to_string())),
+        );
+        let _: serde_json::Value = team.get("/v1/edge/fleet/runs").await.expect("served");
+
+        let bearer = Some("Bearer Mk7-session-key-marker".to_string());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (None, bearer.clone()),
+                (
+                    Some("t-465fa94f-36a6-464b-b82d-88f2bc07b03e".to_string()),
+                    bearer
+                ),
+            ]
+        );
+    }
+
     /// Regression: the CLI used to send `X-Effective-Tenant`, which the
     /// orchestrator's `tenant_context_middleware` does not read — every
     /// `aegis edge ls`/`tag` call produced a 400 from the missing-tenant
