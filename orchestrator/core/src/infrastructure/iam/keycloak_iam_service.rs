@@ -1382,6 +1382,34 @@ mod tests {
         }
     }
 
+    /// A token's `zaru_tier` claim decides nothing: it may predate a change
+    /// of plan. The identity is held to the person's tier where it is used
+    /// (AEGIS ADR-081, Update of 2026-12-12); an unknown value is no error.
+    #[test]
+    fn a_consumer_tokens_tier_claim_decides_nothing() {
+        let service = make_test_service();
+        let realm = consumer_realm();
+        for claim in ["enterprise", "business", "not-a-tier"] {
+            let claims = make_claims(
+                "d7f8170035d349b6b237c391ccc19035",
+                serde_json::json!({ "zaru_tier": claim }),
+            );
+            let kind = service
+                .resolve_identity_kind(&claims, &realm)
+                .unwrap_or_else(|e| panic!("{claim}: {e}"));
+            assert!(
+                matches!(
+                    kind,
+                    IdentityKind::ConsumerUser {
+                        zaru_tier: ZaruTier::Free,
+                        ..
+                    }
+                ),
+                "{claim}: {kind:?}"
+            );
+        }
+    }
+
     #[test]
     fn consumer_jwt_without_tenant_claim_derives_per_user_tenant() {
         let service = make_test_service();
