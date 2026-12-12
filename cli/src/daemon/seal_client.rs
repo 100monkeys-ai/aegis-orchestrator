@@ -205,6 +205,77 @@ mod tests {
         assert!(refused.contains("--operator"), "{refused}");
     }
 
+    /// The SEAL v1 vectors every implementation is tested against
+    /// (seal-protocol `test-vectors/canonical-json.json`, RFC section 7.3).
+    const VECTORS: &str =
+        include_str!("../../../orchestrator/core/src/infrastructure/seal/canonical-json.json");
+
+    fn vectors() -> Value {
+        serde_json::from_str(VECTORS).unwrap()
+    }
+
+    #[test]
+    fn a_value_is_serialized_as_jcs_for_every_shared_vector() {
+        for v in vectors()["canonicalize"].as_array().unwrap() {
+            let value: Value = serde_json::from_str(v["input"].as_str().unwrap()).unwrap();
+            let bytes = jcs(&value).unwrap();
+            assert_eq!(
+                std::str::from_utf8(&bytes).unwrap(),
+                v["expected"].as_str().unwrap(),
+                "{}",
+                v["name"]
+            );
+        }
+    }
+
+    /// The CLI signs each vector's canonical message, and its signature is
+    /// the vector's under the same test key.
+    #[test]
+    fn each_shared_envelope_is_signed_as_its_vector() {
+        let envelopes = &vectors()["envelopes"];
+        let seed: [u8; 32] = (0u8..32).collect::<Vec<_>>().try_into().unwrap();
+        assert_eq!(
+            hex_of(&seed),
+            envelopes["private_key_seed_hex"].as_str().unwrap()
+        );
+        let key = SigningKey::from_bytes(&seed);
+        for c in envelopes["cases"].as_array().unwrap() {
+            let payload: Value = serde_json::from_str(c["payload"].as_str().unwrap()).unwrap();
+            let at = DateTime::parse_from_rfc3339(c["timestamp"].as_str().unwrap())
+                .unwrap()
+                .with_timezone(&Utc);
+            let message =
+                canonical_message(c["security_token"].as_str().unwrap(), &payload, at).unwrap();
+            assert_eq!(
+                std::str::from_utf8(&message).unwrap(),
+                c["canonical"].as_str().unwrap(),
+                "{}",
+                c["name"]
+            );
+            let signature =
+                base64::engine::general_purpose::STANDARD.encode(key.sign(&message).to_bytes());
+            assert_eq!(signature, c["signature"].as_str().unwrap(), "{}", c["name"]);
+        }
+    }
+
+    /// A payload outside I-JSON is refused before it is signed, never
+    /// rounded.
+    #[test]
+    fn a_payload_outside_ijson_is_refused_before_signing() {
+        for r in vectors()["refuse_at_signing_and_verification"]
+            .as_array()
+            .unwrap()
+        {
+            let payload: Value = serde_json::from_str(r["payload"].as_str().unwrap()).unwrap();
+            let refused = canonical_message("t", &payload, Utc::now()).unwrap_err();
+            assert!(refused.to_string().contains("I-JSON"), "{}: {refused}", r["name"]);
+        }
+    }
+
+    fn hex_of(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     /// The envelope the CLI signs is one the orchestrator's own verifier
     /// accepts.
     #[test]
