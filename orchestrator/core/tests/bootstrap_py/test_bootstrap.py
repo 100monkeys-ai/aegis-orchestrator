@@ -275,6 +275,7 @@ class ScriptedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     def __init__(self, script):
         self.script = list(script)
         self.requests = []
+        self.tokens = []
         self.release = threading.Event()
         server = self
 
@@ -282,6 +283,7 @@ class ScriptedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", 0))
                 server.requests.append(json.loads(self.rfile.read(length)))
+                server.tokens.append(self.headers.get("X-Aegis-Dispatch-Token"))
                 delay, body = server.script[len(server.requests) - 1]
                 if body is None:
                     server.release.wait(30)
@@ -329,6 +331,7 @@ class UnboundedWaitTests(unittest.TestCase):
             AEGIS_EXECUTION_ID="e",
             AEGIS_AGENT_ID="a",
             AEGIS_ORCHESTRATOR_URL=server.url,
+            AEGIS_DISPATCH_TOKEN="tok",
         )
         env.update(env_overrides)
         return subprocess.run(
@@ -392,6 +395,7 @@ class UnboundedWaitTests(unittest.TestCase):
             "AEGIS_MODEL_ALIAS": "default",
             "AEGIS_EXECUTION_ID": "e",
             "AEGIS_AGENT_ID": "a",
+            "AEGIS_DISPATCH_TOKEN": "tok",
             "AEGIS_LLM_TIMEOUT_SECONDS": "1",
             "AEGIS_ITERATION_TIMEOUT_SECONDS": "1",
         }
@@ -408,6 +412,56 @@ class UnboundedWaitTests(unittest.TestCase):
             [r["type"] for r in server.requests], ["generate", "dispatch_result"]
         )
         self.assertEqual(timeouts, [None, None])
+
+
+class DispatchTokenTests(unittest.TestCase):
+    """Every dispatch POST carries the execution's AEGIS_DISPATCH_TOKEN as
+    X-Aegis-Dispatch-Token: the orchestrator refuses a call without it."""
+
+    def test_every_post_carries_the_dispatch_token(self):
+        server = ScriptedServer(
+            [
+                (0, {"type": "dispatch", "action": "exec", "dispatch_id": "d",
+                     "command": "true", "cwd": "/"}),
+                (0, {"type": "final", "content": "the answer"}),
+            ]
+        )
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        env = dict(os.environ)
+        env.update(
+            AEGIS_MODEL_ALIAS="default",
+            AEGIS_EXECUTION_ID="e",
+            AEGIS_AGENT_ID="a",
+            AEGIS_ORCHESTRATOR_URL=server.url,
+            AEGIS_DISPATCH_TOKEN="tok-123",
+        )
+        done = subprocess.run(
+            [sys.executable, "-B", str(BOOTSTRAP)],
+            input=b"do the work",
+            capture_output=True,
+            env=env,
+            timeout=20,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr.decode())
+        self.assertEqual(server.tokens, ["tok-123", "tok-123"])
+        self.assertNotIn(b"tok-123", done.stdout + done.stderr)
+
+    def test_a_missing_dispatch_token_ends_the_bootstrap_saying_so(self):
+        env = dict(os.environ)
+        env.pop("AEGIS_DISPATCH_TOKEN", None)
+        env.update(AEGIS_EXECUTION_ID="e", AEGIS_AGENT_ID="a",
+                   AEGIS_ORCHESTRATOR_URL="http://127.0.0.1:9")
+        done = subprocess.run(
+            [sys.executable, "-B", str(BOOTSTRAP)],
+            input=b"do the work",
+            capture_output=True,
+            env=env,
+            timeout=20,
+        )
+        self.assertEqual(done.returncode, 1)
+        self.assertIn(b"AEGIS_DISPATCH_TOKEN", done.stderr)
 
 
 class ReadPromptTests(unittest.TestCase):
