@@ -1227,6 +1227,16 @@ pub trait StorageEventRepository: Send + Sync {
         event: &crate::domain::events::StorageEvent,
     ) -> Result<(), RepositoryError>;
 
+    /// Save the storage event of a git step (a clone, fetch, commit, push or
+    /// diff of a repository binding's volume), whose execution id names the
+    /// step, not an execution: the step is its owner.
+    async fn save_for_git_step(
+        &self,
+        event: &crate::domain::events::StorageEvent,
+    ) -> Result<(), RepositoryError> {
+        self.save(event).await
+    }
+
     /// Find events by execution ID (ordered by timestamp descending)
     async fn find_by_execution(
         &self,
