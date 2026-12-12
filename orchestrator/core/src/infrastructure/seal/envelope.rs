@@ -253,22 +253,69 @@ fn parse_iso8601_timestamp(input: &str) -> Result<DateTime<Utc>, SealSessionErro
         })
 }
 
-fn canonical_message(
+/// The largest magnitude an I-JSON number may have (RFC 7493 section 2.2).
+const IJSON_LIMIT: u64 = 9_007_199_254_740_991;
+
+/// Refuses a payload outside I-JSON (RFC 7493; SEAL v1 RFC section 7.3): a
+/// number that is not finite or whose magnitude exceeds 2^53 - 1, which its
+/// signer and its verifier could read as different doubles. It is refused,
+/// never rounded.
+fn assert_ijson(value: &Value, path: &str) -> Result<(), SealSessionError> {
+    match value {
+        Value::Number(n) => {
+            let within = if let Some(i) = n.as_i64() {
+                i.unsigned_abs() <= IJSON_LIMIT
+            } else if let Some(u) = n.as_u64() {
+                u <= IJSON_LIMIT
+            } else {
+                n.as_f64()
+                    .is_some_and(|f| f.is_finite() && f.abs() <= IJSON_LIMIT as f64)
+            };
+            if !within {
+                return Err(SealSessionError::MalformedPayload(format!(
+                    "{path} is outside I-JSON: {n} is not a finite number within +/-(2^53-1)"
+                )));
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                assert_ijson(item, &format!("{path}[{i}]"))?;
+            }
+        }
+        Value::Object(members) => {
+            for (k, v) in members {
+                assert_ijson(v, &format!("{path}.{k}"))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The JSON Canonicalization Scheme (RFC 8785) serialization of a value:
+/// names sorted by UTF-16 code units at every level, ECMAScript number and
+/// string serialization, no whitespace.
+pub fn canonicalize(value: &Value) -> Result<Vec<u8>, SealSessionError> {
+    serde_json_canonicalizer::to_vec(value).map_err(|e| {
+        SealSessionError::MalformedPayload(format!("JCS could not serialize the value: {e}"))
+    })
+}
+
+/// The bytes a SEAL envelope's signature covers (SEAL v1 RFC section 7.3):
+/// the JCS serialization of the payload, the token and the timestamp in Unix
+/// seconds. A payload outside I-JSON is refused. Signers (the CLI) and the
+/// verifier use this one function.
+pub fn canonical_message(
     security_token: &str,
-    payload: &serde_json::Value,
+    payload: &Value,
     timestamp: DateTime<Utc>,
 ) -> Result<Vec<u8>, SealSessionError> {
-    let canonical = serde_json::json!({
+    assert_ijson(payload, "payload")?;
+    canonicalize(&serde_json::json!({
         "payload": payload,
         "security_token": security_token,
         "timestamp": timestamp.timestamp(),
-    });
-
-    serde_json::to_vec(&canonical).map_err(|e| {
-        SealSessionError::MalformedPayload(format!(
-            "failed to serialize canonical SEAL message: {e}"
-        ))
-    })
+    }))
 }
 
 #[cfg(test)]
