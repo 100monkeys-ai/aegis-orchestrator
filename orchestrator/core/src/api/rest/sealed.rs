@@ -80,6 +80,217 @@ impl RouteGroup {
     }
 }
 
+/// A REST action route that takes a SEAL envelope.
+#[derive(Debug)]
+pub struct SealedRoute {
+    pub method: &'static str,
+    /// The route's template; `{x}` is one path segment.
+    pub path: &'static str,
+    pub group: RouteGroup,
+    pub tool: &'static str,
+    /// The tool argument the path's segment fixes.
+    pub bound: Option<&'static str>,
+}
+
+const fn route(
+    method: &'static str,
+    path: &'static str,
+    group: RouteGroup,
+    tool: &'static str,
+    bound: Option<&'static str>,
+) -> SealedRoute {
+    SealedRoute {
+        method,
+        path,
+        group,
+        tool,
+        bound,
+    }
+}
+
+/// Every REST action route that takes a SEAL envelope. On these, the
+/// envelope is the credential: a request with no bearer reaches the route
+/// when its body is an envelope (ADR-157 Updates, 2026-12-12).
+pub const SEALED_ROUTES: &[SealedRoute] = {
+    use RouteGroup::{Edge, States};
+    &[
+        route(
+            "POST",
+            "/v1/edge/spokes",
+            Edge,
+            "aegis.edge.spoke.register",
+            None,
+        ),
+        route(
+            "DELETE",
+            "/v1/edge/spokes/{id}",
+            Edge,
+            "aegis.edge.spoke.delete",
+            Some("spoke_id"),
+        ),
+        route(
+            "POST",
+            "/v1/edge/spokes/{id}/bootstrap",
+            Edge,
+            "aegis.edge.spoke.bootstrap",
+            Some("spoke_id"),
+        ),
+        route(
+            "POST",
+            "/v1/edge/daemon-releases",
+            Edge,
+            "aegis.edge.daemon.release",
+            None,
+        ),
+        route(
+            "POST",
+            "/v1/edge/rings",
+            Edge,
+            "aegis.edge.ring.declare",
+            None,
+        ),
+        route(
+            "POST",
+            "/v1/edge/fleet/invoke",
+            Edge,
+            "aegis.edge.fleet.invoke",
+            None,
+        ),
+        route(
+            "POST",
+            "/v1/edge/fleet/{id}/cancel",
+            Edge,
+            "aegis.edge.fleet.cancel",
+            Some("fleet_command_id"),
+        ),
+        route(
+            "POST",
+            "/v1/host-states",
+            States,
+            "aegis.host_state.create",
+            None,
+        ),
+        route(
+            "POST",
+            "/v1/host-states/validate",
+            States,
+            "aegis.host_state.validate",
+            None,
+        ),
+        route(
+            "PUT",
+            "/v1/host-states/{name}",
+            States,
+            "aegis.host_state.update",
+            Some("name"),
+        ),
+        route(
+            "DELETE",
+            "/v1/host-states/{name}",
+            States,
+            "aegis.host_state.archive",
+            Some("name"),
+        ),
+        route(
+            "POST",
+            "/v1/host-states/{name}/plan",
+            States,
+            "aegis.host_state.plan",
+            Some("name"),
+        ),
+        route(
+            "POST",
+            "/v1/host-states/{name}/apply",
+            States,
+            "aegis.host_state.apply",
+            Some("name"),
+        ),
+        route(
+            "POST",
+            "/v1/provider-states",
+            States,
+            "aegis.provider_state.create",
+            None,
+        ),
+        route(
+            "POST",
+            "/v1/provider-states/validate",
+            States,
+            "aegis.provider_state.validate",
+            None,
+        ),
+        route(
+            "PUT",
+            "/v1/provider-states/{name}",
+            States,
+            "aegis.provider_state.update",
+            Some("name"),
+        ),
+        route(
+            "DELETE",
+            "/v1/provider-states/{name}",
+            States,
+            "aegis.provider_state.archive",
+            Some("name"),
+        ),
+        route(
+            "POST",
+            "/v1/provider-registrations",
+            States,
+            "aegis.provider_state.provider.put",
+            None,
+        ),
+        route(
+            "PUT",
+            "/v1/provider-registrations/{name}",
+            States,
+            "aegis.provider_state.provider.put",
+            Some("registration.name"),
+        ),
+        route(
+            "DELETE",
+            "/v1/provider-registrations/{name}",
+            States,
+            "aegis.provider_state.provider.delete",
+            Some("name"),
+        ),
+    ]
+};
+
+/// The sealed action route a request's method and path name, if any.
+pub fn sealed_route(method: &str, path: &str) -> Option<&'static SealedRoute> {
+    SEALED_ROUTES.iter().find(|route| {
+        route.method == method && {
+            let mut template = route.path.split('/');
+            let mut given = path.split('/');
+            loop {
+                match (template.next(), given.next()) {
+                    (None, None) => break true,
+                    (Some(t), Some(g)) if t.starts_with('{') && !g.is_empty() => {}
+                    (Some(t), Some(g)) if t == g => {}
+                    _ => break false,
+                }
+            }
+        }
+    })
+}
+
+/// The most a bearer-less request's body is read to see if it is an
+/// envelope: axum's default body limit.
+pub const ENVELOPE_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// A request with no bearer, admitted when it calls a sealed action route
+/// with an envelope as its body; the body is put back whole. Anything else
+/// is `None`, and is refused as a request with no bearer is.
+pub async fn admit_envelope(request: axum::extract::Request) -> Option<axum::extract::Request> {
+    sealed_route(request.method().as_str(), request.uri().path())?;
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, ENVELOPE_BODY_LIMIT).await.ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    is_envelope(&value)
+        .then(|| axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes)))
+}
+
 /// What a REST action request carried.
 pub enum RestCall {
     /// A SEAL envelope whose payload calls the route's tool.
@@ -89,7 +300,7 @@ pub enum RestCall {
 }
 
 /// Whether a JSON body is a SEAL envelope rather than a route's plain body.
-fn is_envelope(body: &Value) -> bool {
+pub fn is_envelope(body: &Value) -> bool {
     ["protocol", "security_token", "signature", "payload"]
         .iter()
         .all(|field| body.get(field).is_some())

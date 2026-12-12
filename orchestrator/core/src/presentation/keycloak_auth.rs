@@ -246,6 +246,11 @@ pub async fn iam_auth_middleware(
     {
         Some(h) => h.to_string(),
         None => {
+            // The envelope is the credential on a sealed action route
+            // (ADR-157 Updates, 2026-12-12): the route attests it.
+            if let Some(request) = crate::api::rest::sealed::admit_envelope(request).await {
+                return next.run(request).await;
+            }
             warn!(route = %route, "HTTP request missing Authorization header");
             return (StatusCode::UNAUTHORIZED, "Missing Authorization header").into_response();
         }
