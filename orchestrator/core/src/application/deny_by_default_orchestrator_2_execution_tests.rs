@@ -204,7 +204,8 @@ async fn github_choices_for(
         Arc::new(InMemoryExecutionRepository::new()),
         Arc::new(EventBus::with_default_capacity()),
         Arc::new(crate::domain::node_config::NodeConfigManifest::default()),
-    );
+    )
+    .shared();
     let repositories = RecordingRunRepositories::new(None);
     service.set_repositories(repositories.clone());
     let mut input = serde_json::json!({
