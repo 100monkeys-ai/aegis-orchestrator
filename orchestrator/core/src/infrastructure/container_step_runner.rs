@@ -1238,6 +1238,10 @@ enum CaptureError {
     Docker(String),
 }
 
+/// How long a followed log may wait for its response headers when the step
+/// has no timeout of its own: as long as the container runs.
+const UNBOUNDED_FOLLOW: Duration = Duration::from_secs(u32::MAX as u64);
+
 /// Stream stdout/stderr from a started container and wait for it to exit.
 /// Applies an optional `timeout_duration` around the entire wait window.
 /// Truncates each stream at [`STREAM_BYTES_CAP`] bytes.
@@ -1246,7 +1250,11 @@ async fn capture_logs_and_wait(
     container_id: &str,
     timeout_duration: Option<Duration>,
 ) -> Result<CapturedOutput, CaptureError> {
-    let fut = do_capture(docker, container_id);
+    let fut = do_capture(
+        docker,
+        container_id,
+        timeout_duration.unwrap_or(UNBOUNDED_FOLLOW),
+    );
 
     if let Some(dur) = timeout_duration {
         match timeout(dur, fut).await {
@@ -1260,7 +1268,11 @@ async fn capture_logs_and_wait(
     }
 }
 
-async fn do_capture(docker: &Docker, container_id: &str) -> Result<CapturedOutput, CaptureError> {
+async fn do_capture(
+    docker: &Docker,
+    container_id: &str,
+    follow_budget: Duration,
+) -> Result<CapturedOutput, CaptureError> {
     // Stream logs with follow=true — this blocks until the container stops.
     let log_opts = LogsOptions {
         stdout: true,
@@ -1269,7 +1281,12 @@ async fn do_capture(docker: &Docker, container_id: &str) -> Result<CapturedOutpu
         ..Default::default()
     };
 
-    let mut log_stream = docker.logs(container_id, Some(log_opts));
+    // Podman answers a followed log only when the container first writes,
+    // and the client's request timeout runs until that answer, so a step
+    // quiet for longer than it (a `git fetch` indexing a pack) failed as an
+    // engine error. The step's own budget bounds the follow instead.
+    let follower = docker.clone().with_timeout(follow_budget);
+    let mut log_stream = follower.logs(container_id, Some(log_opts));
 
     let mut stdout_bytes: usize = 0;
     let mut stderr_bytes: usize = 0;
@@ -1459,10 +1476,98 @@ fn unrecognised_registry_credentials_message(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_orphaned_step, parse_memory_string, step_container_identity,
+        capture_logs_and_wait, is_orphaned_step, parse_memory_string, step_container_identity,
         unrecognised_registry_credentials_message, ContainerStepRunnerConfig, ListedContainer,
         STEP_CONTAINER_PREFIX,
     };
+
+    /// An engine that answers a followed log request only when the
+    /// container first writes, as Podman does: Podman 4.9.3 on node-3 sent
+    /// the headers of `logs?follow=1` after 15.4 s for a container silent
+    /// for 15 s. Serves one container, silent for `quiet`, then writing
+    /// `done` and exiting 0.
+    async fn podman_like_engine(quiet: std::time::Duration) -> std::path::PathBuf {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket =
+            std::env::temp_dir().join(format!("aegis-podman-like-{}.sock", uuid::Uuid::new_v4()));
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind the engine socket");
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if conn.read(&mut byte).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let request = String::from_utf8_lossy(&head);
+                    let (kind, body) = if request.contains("/logs") {
+                        tokio::time::sleep(quiet).await;
+                        let mut frame = vec![1u8, 0, 0, 0, 0, 0, 0, 5];
+                        frame.extend_from_slice(b"done\n");
+                        ("application/vnd.docker.raw-stream", frame)
+                    } else if request.contains("/wait") {
+                        ("application/json", br#"{"StatusCode":0}"#.to_vec())
+                    } else {
+                        (
+                            "application/json",
+                            br#"{"message":"no such route"}"#.to_vec(),
+                        )
+                    };
+                    let status = if request.contains("/logs") || request.contains("/wait") {
+                        "200 OK"
+                    } else {
+                        "404 Not Found"
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = conn.write_all(reply.as_bytes()).await;
+                    let _ = conn.write_all(&body).await;
+                    let _ = conn.shutdown().await;
+                });
+            }
+        });
+        socket
+    }
+
+    /// A step that writes nothing for longer than the engine client's
+    /// request timeout still runs to its end: the step's own budget bounds
+    /// the followed log, not the client's wait for response headers. Before,
+    /// a quiet `git fetch` in a run's preparation failed after 120 s with
+    /// `logs stream error: Timeout error`.
+    #[tokio::test]
+    async fn a_step_quiet_past_the_client_timeout_runs_to_its_end() {
+        let socket = podman_like_engine(std::time::Duration::from_secs(3)).await;
+        let docker = bollard::Docker::connect_with_unix(
+            socket.to_str().expect("a UTF-8 socket path"),
+            1,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("a client on the engine socket");
+
+        let captured = capture_logs_and_wait(
+            &docker,
+            "quiet-step",
+            Some(std::time::Duration::from_secs(30)),
+        )
+        .await;
+        let _ = std::fs::remove_file(&socket);
+
+        match captured {
+            Ok(out) => {
+                assert_eq!(out.exit_code, 0);
+                assert_eq!(out.stdout, "done\n");
+            }
+            Err(super::CaptureError::Docker(e)) => panic!("the quiet step failed: {e}"),
+            Err(super::CaptureError::Timeout { timeout_secs }) => {
+                panic!("the quiet step timed out after {timeout_secs} s")
+            }
+        }
+    }
 
     /// A step container whose process died is one no runner removes: named
     /// as a step, not running, stopped (or created, never started) before
