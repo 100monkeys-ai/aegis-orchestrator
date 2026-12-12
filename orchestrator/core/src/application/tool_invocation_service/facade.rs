@@ -2275,7 +2275,14 @@ impl ToolInvocationService {
         //      connected edge → DispatchToEdge that node
         //   4. otherwise fall through to the existing routing.
         if let Some(edge_result) = self
-            .try_dispatch_via_edge(&tool_name, &args, security_context, tenant_scope)
+            .try_dispatch_via_edge(
+                &tool_name,
+                &args,
+                execution_id,
+                caller_identity,
+                security_context,
+                tenant_scope,
+            )
             .await
         {
             publish_result(&edge_result);
@@ -3726,8 +3733,14 @@ impl ToolInvocationService {
                     .await,
             ),
             "aegis.edge.fleet.invoke" => Some(
-                self.invoke_aegis_edge_fleet_invoke_tool(args, security_context, tenant_scope)
-                    .await,
+                self.invoke_aegis_edge_fleet_invoke_tool(
+                    args,
+                    execution_id,
+                    caller_identity,
+                    security_context,
+                    tenant_scope,
+                )
+                .await,
             ),
             "aegis.edge.fleet.cancel" => Some(
                 self.invoke_aegis_edge_fleet_cancel_tool(args, tenant_scope)
@@ -3938,10 +3951,12 @@ impl ToolInvocationService {
     ///   3. tool descriptor `executor=="edge"` and tenant has exactly one
     ///      connected edge → DispatchToEdge that node.
     ///   4. fall through.
-    async fn try_dispatch_via_edge(
+    pub(super) async fn try_dispatch_via_edge(
         &self,
         tool_name: &str,
         args: &serde_json::Value,
+        execution_id: crate::domain::execution::ExecutionId,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
         security_context: &crate::domain::security_context::SecurityContext,
         tenant_scope: &TenantScope,
     ) -> Option<Result<ToolInvocationResult, SealSessionError>> {
@@ -4029,13 +4044,12 @@ impl ToolInvocationService {
             tool_name: tool_name.to_string(),
             args: args_struct,
             security_context_name: security_context.name.clone(),
-            user_seal_envelope: crate::infrastructure::aegis_cluster_proto::SealEnvelope {
-                user_security_token: String::new(),
-                tenant_id: tenant.as_str().to_string(),
-                security_context_name: security_context.name.clone(),
-                payload: None,
-                signature: vec![],
-            },
+            user_seal_envelope: caller_envelope(
+                execution_id,
+                caller_identity,
+                tenant,
+                &security_context.name,
+            ),
             deadline: std::time::Duration::from_secs(60),
         };
 
@@ -4083,15 +4097,19 @@ impl ToolInvocationService {
     }
 
     /// `aegis.edge.fleet.invoke` — multi-target reverse-RPC dispatch via
-    /// `FleetDispatcher::spawn`. Returns the fleet command id; per-node
-    /// progress is observable via the FleetEvent stream surfaced over the
-    /// REST `/v1/edge/fleet/invoke` SSE channel.
-    async fn invoke_aegis_edge_fleet_invoke_tool(
+    /// `FleetDispatcher::spawn`, under the dispatch policy the call names (as
+    /// the REST route takes it), with an inner envelope attesting the caller.
+    /// Answers once the run ends: each host's outcome, the hosts skipped, and
+    /// the reason when the run was cancelled.
+    pub(super) async fn invoke_aegis_edge_fleet_invoke_tool(
         &self,
         args: &Value,
+        execution_id: crate::domain::execution::ExecutionId,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
         security_context: &crate::domain::security_context::SecurityContext,
         tenant_scope: &TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
+        use crate::application::edge::fleet::dispatcher::FleetEvent;
         let resolver = self.edge_resolver.as_ref().ok_or_else(|| {
             SealSessionError::InternalError(
                 "edge fleet not configured on this orchestrator".to_string(),
@@ -4117,48 +4135,89 @@ impl ToolInvocationService {
             .and_then(|v| v.as_str())
             .ok_or_else(|| SealSessionError::MalformedPayload("missing tool_name".to_string()))?
             .to_string();
+        let choice: crate::domain::edge_fleet::FleetPolicyChoice =
+            serde_json::from_value(args.clone())
+                .map_err(|e| SealSessionError::MalformedPayload(format!("policy: {e}")))?;
         let inner_args = args.get("args").cloned().unwrap_or(serde_json::json!({}));
         let args_struct: prost_types::Struct =
             crate::application::edge::json_value_to_prost_struct(inner_args)
                 .map_err(|e| SealSessionError::MalformedPayload(format!("args: {e}")))?;
 
+        let tenant = &tenant_scope.authenticated_tenant;
         let resolved = resolver
-            .resolve(&tenant_scope.authenticated_tenant, &target)
+            .resolve(tenant, &target)
             .await
             .map_err(|e| edge_refusal("resolve", e))?;
 
-        let policy = crate::domain::cluster::FleetDispatchPolicy {
-            mode: crate::domain::cluster::FleetMode::Parallel,
-            max_concurrency: None,
-            failure_policy: crate::domain::cluster::FailurePolicy::ContinueOnError,
-            require_min_targets: None,
-            per_target_deadline: std::time::Duration::from_secs(60),
-        };
-
         let inv = crate::application::edge::fleet::dispatcher::FleetInvocation {
             fleet_command_id: crate::domain::cluster::FleetCommandId::new(),
-            tenant_id: tenant_scope.authenticated_tenant.clone(),
+            tenant_id: tenant.clone(),
             tool_name,
             args: args_struct,
             security_context_name: security_context.name.clone(),
-            user_seal_envelope: crate::infrastructure::aegis_cluster_proto::SealEnvelope {
-                user_security_token: String::new(),
-                tenant_id: tenant_scope.authenticated_tenant.as_str().to_string(),
-                security_context_name: security_context.name.clone(),
-                payload: None,
-                signature: vec![],
-            },
+            user_seal_envelope: caller_envelope(
+                execution_id,
+                caller_identity,
+                tenant,
+                &security_context.name,
+            ),
             resolved: resolved.clone(),
-            policy,
+            policy: crate::domain::cluster::FleetDispatchPolicy::from_choice(&choice),
         };
         let fleet_id = inv.fleet_command_id.0.to_string();
-        // Spawn returns a Receiver of FleetEvent; we don't consume it here —
-        // SSE consumers go through the REST endpoint.
-        let _rx = dispatcher.clone().spawn(inv);
-        Ok(ToolInvocationResult::Direct(serde_json::json!({
+        // The run is answered once it ends, as the REST route streams it.
+        let mut events = dispatcher.clone().spawn(inv);
+        let mut hosts = Vec::new();
+        let mut skipped = Vec::new();
+        let mut cancelled = None;
+        while let Some(event) = events.recv().await {
+            match event {
+                FleetEvent::Started { skipped: s, .. } => {
+                    skipped = s
+                        .into_iter()
+                        .map(|(node, why)| serde_json::json!({ "node_id": node.to_string(), "reason": why }))
+                        .collect();
+                }
+                FleetEvent::NodeCompleted {
+                    node_id,
+                    ok,
+                    exit_code,
+                    error_kind,
+                    error_message,
+                    result,
+                } => {
+                    let mut host = serde_json::json!({
+                        "node_id": node_id.to_string(),
+                        "ok": ok,
+                        "exit_code": exit_code,
+                    });
+                    if let Some(result) = result {
+                        host["result"] = result;
+                    }
+                    if !ok {
+                        host["error"] = serde_json::json!(error_message
+                            .or(error_kind)
+                            .unwrap_or_else(|| "failed".to_string()));
+                    }
+                    hosts.push(host);
+                }
+                FleetEvent::Cancelled { reason } => cancelled = Some(reason),
+                FleetEvent::Done { .. } => break,
+                _ => {}
+            }
+        }
+        let failed = hosts.iter().filter(|h| h["ok"] != true).count();
+        let mut answer = serde_json::json!({
             "fleet_command_id": fleet_id,
             "resolved": resolved.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
-        })))
+            "skipped": skipped,
+            "hosts": hosts,
+            "failed_hosts": failed,
+        });
+        if let Some(reason) = cancelled {
+            answer["cancelled"] = serde_json::json!(reason);
+        }
+        Ok(ToolInvocationResult::Direct(answer))
     }
 
     /// `aegis.edge.fleet.cancel` — cancel a running fleet operation.
@@ -4445,4 +4504,27 @@ mod tests {
             );
         }
     }
+}
+
+/// The inner envelope an edge is sent for a tool call: the orchestrator's
+/// attestation of its caller (ADR-157 D12), as the host-state tools send it,
+/// never an empty token, which an edge refuses.
+fn caller_envelope(
+    execution_id: crate::domain::execution::ExecutionId,
+    caller_identity: Option<&crate::domain::iam::UserIdentity>,
+    tenant: &crate::domain::shared_kernel::TenantId,
+    context: &str,
+) -> crate::infrastructure::aegis_cluster_proto::SealEnvelope {
+    let principal = caller_identity
+        .map(|identity| identity.sub.clone())
+        .unwrap_or_else(|| format!("execution:{execution_id}"));
+    crate::application::host_state_service::principal_envelope(
+        &crate::application::host_state_service::HostStatePrincipal::Attested {
+            principal,
+            via: "seal_session",
+            reference: execution_id.to_string(),
+        },
+        tenant,
+        context.to_string(),
+    )
 }

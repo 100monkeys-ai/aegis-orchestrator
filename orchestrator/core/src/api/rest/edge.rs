@@ -64,7 +64,7 @@ use crate::application::edge::issue_enrollment_token::{EnrollmentCaller, Enrollm
 use crate::application::edge::manage_groups::ManageGroupsService;
 use crate::application::edge::manage_tags::ManageTagsService;
 use crate::application::edge::revoke_edge::RevokeEdgeService;
-use crate::domain::cluster::{FailurePolicy, FleetCommandId, FleetDispatchPolicy, FleetMode};
+use crate::domain::cluster::{FleetCommandId, FleetDispatchPolicy};
 use crate::domain::edge::{EdgeGroupId, EdgeSelector, EdgeTarget};
 use crate::domain::shared_kernel::{NodeId, TenantId};
 use crate::infrastructure::edge::EdgeConnectionRegistry;
@@ -663,13 +663,8 @@ struct FleetInvokeRequest {
     security_context_name: String,
     #[serde(default)]
     user_security_token: String,
-    mode: Option<String>,
-    batch: Option<usize>,
-    max_concurrency: Option<usize>,
-    failure_policy: Option<String>,
-    stop_after: Option<usize>,
-    require_min_targets: Option<usize>,
-    deadline_secs: Option<u64>,
+    #[serde(flatten)]
+    policy: crate::domain::edge_fleet::FleetPolicyChoice,
 }
 
 /// `aegis.edge.fleet.invoke` over REST: a SEAL envelope runs the tool's pipeline; a plain
@@ -712,7 +707,7 @@ async fn fleet_invoke_plain(
         .resolve(&tenant, &req.target)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let policy = build_policy(&req)?;
+    let policy = FleetDispatchPolicy::from_choice(&req.policy);
     let args_struct: Struct = crate::application::edge::json_value_to_prost_struct(req.args)
         .map_err(|e| ApiError::bad_request(format!("args must be JSON object: {e}")))?;
     let inv = FleetInvocation {
@@ -747,28 +742,6 @@ async fn fleet_invoke_plain(
         )
     });
     Ok(Sse::new(stream).keep_alive(KeepAlive::default().interval(Duration::from_secs(15))))
-}
-
-fn build_policy(req: &FleetInvokeRequest) -> Result<FleetDispatchPolicy, ApiError> {
-    let mode = match req.mode.as_deref() {
-        Some("parallel") => FleetMode::Parallel,
-        Some("rolling") => FleetMode::Rolling {
-            batch: req.batch.unwrap_or(1).max(1),
-        },
-        _ => FleetMode::Sequential,
-    };
-    let failure_policy = match req.failure_policy.as_deref() {
-        Some("continue") => FailurePolicy::ContinueOnError,
-        Some("stop-after") => FailurePolicy::StopAfter(req.stop_after.unwrap_or(1)),
-        _ => FailurePolicy::FailFast,
-    };
-    Ok(FleetDispatchPolicy {
-        mode,
-        max_concurrency: req.max_concurrency,
-        failure_policy,
-        require_min_targets: req.require_min_targets,
-        per_target_deadline: Duration::from_secs(req.deadline_secs.unwrap_or(60)),
-    })
 }
 
 /// Cancel a fleet command. Only the tenant that invoked it, or an

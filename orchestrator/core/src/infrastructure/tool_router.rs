@@ -290,7 +290,7 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.execution.file", "Read a file from a completed execution's workspace volume. Use this to retrieve output files after an agent or task execution finishes. Given volume_id, it reads the file from that volume of yours, such as an image aegis.image.generate saved.").skip_judge(),
     BuiltinToolDefinition::new("aegis.attachment.read", "Read the contents of a file attached to a chat message. Returns the file content (UTF-8 text or base64-encoded bytes for binary), MIME type, size, and SHA-256 digest. Tenant-scoped and read-only.").skip_judge(),
     BuiltinToolDefinition::new("aegis.edge.fleet.list", "Resolve an edge fleet target (selector / group / @node / all) and return the matched node ids without dispatching. Operator-tier.").skip_judge().edge_executor(),
-    BuiltinToolDefinition::new("aegis.edge.fleet.invoke", "Dispatch a tool to a fleet of edge daemons (selector / group / @node / all). Returns the fleet_command_id; per-node progress streams via /v1/edge/fleet/invoke. Operator-tier, fleet-capable.").skip_judge().edge_executor().fleet_capable(),
+    BuiltinToolDefinition::new("aegis.edge.fleet.invoke", "Dispatch a tool to a fleet of edge daemons (selector / group / @node / all) under a dispatch policy (mode, failure_policy, require_min_targets, deadline_secs). Answers once the run ends: each host's outcome, the hosts skipped, and the reason when it was cancelled. Operator-tier, fleet-capable.").skip_judge().edge_executor().fleet_capable(),
     BuiltinToolDefinition::new("aegis.edge.fleet.cancel", "Cancel an in-flight fleet operation by fleet_command_id. Operator-tier.").skip_judge().edge_executor(),
     BuiltinToolDefinition::new("aegis.approval.status", "Returns the status of a tool call that waited for its user's approval (approval_pending, approved_once, approved_always, denied, expired, auto_allowed, auto_denied) and, once it ran, its result. Only the call's own user can read it.").skip_judge(),
     BuiltinToolDefinition::new("aegis.goal.create", "Hold the user's request as a goal that the executions started for it are bound to. Called by the turn, never by a model.").skip_judge(),
@@ -2740,7 +2740,14 @@ impl ToolRouter {
             "properties": {
                 "target": { "description": "EdgeTarget — see aegis.edge.fleet.list." },
                 "tool_name": { "type": "string", "description": "Name of the tool to dispatch on every resolved edge daemon." },
-                "args": { "type": "object", "description": "JSON object of tool arguments." }
+                "args": { "type": "object", "description": "JSON object of tool arguments." },
+                "mode": { "type": "string", "enum": ["sequential", "parallel", "rolling"], "description": "How the hosts are reached. Default sequential." },
+                "batch": { "type": "integer", "minimum": 1, "description": "Hosts per batch when mode is rolling. Default 1." },
+                "max_concurrency": { "type": "integer", "minimum": 1, "description": "At most this many hosts at once." },
+                "failure_policy": { "type": "string", "enum": ["fail-fast", "continue", "stop-after"], "description": "What a failed host does to the run. Default fail-fast." },
+                "stop_after": { "type": "integer", "minimum": 1, "description": "Failures that stop the run when failure_policy is stop-after. Default 1." },
+                "require_min_targets": { "type": "integer", "minimum": 1, "description": "The run is cancelled, reaching no host, when fewer hosts resolve." },
+                "deadline_secs": { "type": "integer", "minimum": 1, "description": "Each host's deadline in seconds. Default 60." }
             },
             "required": ["target", "tool_name"]
         })

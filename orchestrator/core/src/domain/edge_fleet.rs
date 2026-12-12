@@ -69,6 +69,48 @@ impl Default for FleetDispatchPolicy {
     }
 }
 
+/// A fleet call's dispatch choices as a caller names them, the same over
+/// REST and through `aegis.edge.fleet.invoke`: `mode` is `sequential`
+/// (default), `parallel` or `rolling` (with `batch`); `failure_policy` is
+/// `fail-fast` (default), `continue` or `stop-after` (with `stop_after`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FleetPolicyChoice {
+    pub mode: Option<String>,
+    pub batch: Option<usize>,
+    pub max_concurrency: Option<usize>,
+    pub failure_policy: Option<String>,
+    pub stop_after: Option<usize>,
+    pub require_min_targets: Option<usize>,
+    pub deadline_secs: Option<u64>,
+}
+
+impl FleetDispatchPolicy {
+    /// The policy `choice` names; what it leaves out is the default.
+    pub fn from_choice(choice: &FleetPolicyChoice) -> Self {
+        let default = Self::default();
+        Self {
+            mode: match choice.mode.as_deref() {
+                Some("parallel") => FleetMode::Parallel,
+                Some("rolling") => FleetMode::Rolling {
+                    batch: choice.batch.unwrap_or(1).max(1),
+                },
+                _ => default.mode,
+            },
+            max_concurrency: choice.max_concurrency,
+            failure_policy: match choice.failure_policy.as_deref() {
+                Some("continue") => FailurePolicy::ContinueOnError,
+                Some("stop-after") => FailurePolicy::StopAfter(choice.stop_after.unwrap_or(1)),
+                _ => default.failure_policy,
+            },
+            require_min_targets: choice.require_min_targets,
+            per_target_deadline: choice
+                .deadline_secs
+                .map(Duration::from_secs)
+                .unwrap_or(default.per_target_deadline),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SkipReason {
     Disconnected,
