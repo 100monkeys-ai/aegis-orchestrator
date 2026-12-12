@@ -9,24 +9,23 @@
 //! pin the next enrollment to the previous (orphaned) `spec.node.id`, which
 //! defeats the purpose of logging out.
 //!
-//! Server-side revocation is best-effort: if an operator profile is
-//! configured (i.e. `EdgeApiClient::from_env` resolves), this command
-//! first issues `DELETE /v1/edge/hosts/{node_id}` before clearing local
-//! state. When no operator credentials are available, or the request
-//! fails for a reason other than 404, the user must opt-in (`--force`)
-//! to skip the server hop and proceed with local-only cleanup. The
-//! orchestrator's REST surface requires a `UserIdentity` (Keycloak JWT)
-//! for `/v1/edge/*`, so a daemon authenticating only with its own
-//! NodeSecurityToken cannot self-revoke today — see the docs for the
-//! operator-side path.
+//! Server-side revocation is best-effort: when the person is logged in and
+//! names the host's workspace with `--workspace`, this command first
+//! revokes the host through the `aegis.edge.host.revoke` tool over a SEAL
+//! session (ADR-157: every action runs through SEAL) before clearing local
+//! state. When there is no login or no workspace, or the revoke is refused
+//! for a reason other than the host being unknown, the user must opt in
+//! (`--force`) to skip the server hop and proceed with local-only cleanup.
+//! A daemon's own NodeSecurityToken cannot revoke its host: see the docs
+//! for the operator-side path.
 
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use std::path::{Path, PathBuf};
 
-use super::client::EdgeApiClient;
 use super::grpc;
 use super::service::{self as svc, ServiceManager, UninstallOutcome};
+use crate::daemon::seal_client::SealSession;
 
 #[derive(Debug, Args, Default)]
 pub struct LogoutArgs {
@@ -47,12 +46,12 @@ pub struct LogoutArgs {
     pub no_service: bool,
 }
 
-pub async fn run(args: LogoutArgs) -> Result<()> {
+pub async fn run(args: LogoutArgs, host: &str, port: u16) -> Result<()> {
     let state_dir = args.state_dir.clone().unwrap_or_else(default_state_dir);
 
     // Server-side revoke (best-effort; gated by --no-server and --force).
     if !args.no_server && state_dir.exists() {
-        match revoke_server_side(&state_dir).await {
+        match revoke_server_side(&state_dir, host, port).await {
             ServerRevokeOutcome::Skipped(reason) => {
                 println!("aegis edge logout: skipping server revoke ({reason})");
             }
@@ -142,7 +141,7 @@ pub(crate) enum ServerRevokeOutcome {
     },
 }
 
-async fn revoke_server_side(state_dir: &Path) -> ServerRevokeOutcome {
+async fn revoke_server_side(state_dir: &Path, host: &str, port: u16) -> ServerRevokeOutcome {
     // Resolve node id from the persisted aegis-config.yaml. A missing /
     // malformed config means we have nothing to revoke against the
     // orchestrator — proceed straight to local cleanup.
@@ -155,45 +154,49 @@ async fn revoke_server_side(state_dir: &Path) -> ServerRevokeOutcome {
         }
     };
 
-    // The orchestrator REST surface authenticates via Keycloak operator
-    // identity; the daemon's NodeSecurityToken is NOT accepted here. We
-    // reuse the standard operator-profile resolution (auth.json + env
-    // vars) so a logged-in operator on the same machine can drive the
-    // revoke. When that resolution fails, surface the reason and skip.
-    let client = match EdgeApiClient::from_env() {
-        Ok(c) => c,
+    let workspace = match crate::auth::explicit_workspace("aegis edge logout") {
+        Ok(workspace) => workspace,
+        Err(e) => return ServerRevokeOutcome::Skipped(format!("{e}")),
+    };
+    let session = match super::spoke::session(host, port, workspace).await {
+        Ok(session) => session,
         Err(e) => {
             return ServerRevokeOutcome::Skipped(format!(
-                "no operator credentials available ({e}); revoke from Zaru's \
-                 hosts list to disable the daemon server-side"
+                "no operator session ({e:#}); revoke from Zaru's hosts list to \
+                 disable the daemon server-side"
             ));
         }
     };
 
-    revoke_via_client(&client, &node_id).await
+    revoke_via_session(&session, &node_id).await
 }
 
-/// Test-friendly seam: drives the actual REST DELETE against the supplied
-/// `EdgeApiClient`. Test code provides a client pointing at an in-process
-/// mock orchestrator (see `logout_calls_delete_against_orchestrator` in the test module).
-pub(crate) async fn revoke_via_client(
-    client: &EdgeApiClient,
+/// The sentence the orchestrator refuses an unknown host with.
+const UNKNOWN_HOST: &str = "edge daemon not found";
+
+/// Test-friendly seam: revokes `node_id` through the `aegis.edge.host.revoke`
+/// tool on `session`.
+pub(crate) async fn revoke_via_session(
+    session: &SealSession,
     node_id: &str,
 ) -> ServerRevokeOutcome {
-    match client.delete(&format!("/v1/edge/hosts/{node_id}")).await {
-        Ok(()) => ServerRevokeOutcome::Succeeded(node_id.to_string()),
-        Err(e) => {
-            let s = e.to_string();
-            // EdgeApiClient::delete surfaces the upstream status code in
-            // the error message; a 404 means the row is already gone.
-            if s.contains(" 404 ") || s.starts_with("404") {
-                ServerRevokeOutcome::AlreadyGone(node_id.to_string())
-            } else {
-                ServerRevokeOutcome::Failed {
-                    node_id: node_id.to_string(),
-                    error: s,
-                }
-            }
+    const TOOL: &str = "aegis.edge.host.revoke";
+    let refusal = match session
+        .call_tool(TOOL, serde_json::json!({ "node_id": node_id }))
+        .await
+    {
+        Ok(answer) => match answer.get("error").and_then(serde_json::Value::as_str) {
+            None => return ServerRevokeOutcome::Succeeded(node_id.to_string()),
+            Some(error) => error.to_string(),
+        },
+        Err(e) => format!("{e:#}"),
+    };
+    if refusal.contains(UNKNOWN_HOST) {
+        ServerRevokeOutcome::AlreadyGone(node_id.to_string())
+    } else {
+        ServerRevokeOutcome::Failed {
+            node_id: node_id.to_string(),
+            error: refusal,
         }
     }
 }
@@ -334,7 +337,11 @@ mod tests {
             "expected Succeeded({node_uuid}), got {outcome:?}"
         );
         let seen = seen.lock().unwrap();
-        assert!(seen.rest.is_empty(), "a REST route was called: {:?}", seen.rest);
+        assert!(
+            seen.rest.is_empty(),
+            "a REST route was called: {:?}",
+            seen.rest
+        );
         assert_eq!(seen.calls[0]["name"], "aegis.edge.host.revoke");
         assert_eq!(seen.calls[0]["arguments"]["node_id"], node_uuid.as_str());
     }

@@ -24,30 +24,35 @@ pub(super) async fn session(answer: Answer) -> (Arc<Mutex<Seen>>, SealSession) {
     use axum::extract::{Request, State};
     use axum::routing::post;
     let seen: Arc<Mutex<Seen>> = Default::default();
-    let app = axum::Router::new()
-        .route(
-            "/v1/seal/attest",
-            post(|| async { axum::Json(json!({"status": "ok", "security_token": "t"})) }),
-        )
-        .route(
-            "/v1/seal/invoke",
-            post(
-                move |State(seen): State<Arc<Mutex<Seen>>>, axum::Json(e): axum::Json<Value>| async move {
-                    let params = e["payload"]["params"].clone();
-                    seen.lock().unwrap().calls.push(params.clone());
-                    let name = params["name"].as_str().unwrap_or_default().to_string();
-                    axum::Json(answer(&name, &params["arguments"]))
+    let app =
+        axum::Router::new()
+            .route(
+                "/v1/seal/attest",
+                post(|| async { axum::Json(json!({"status": "ok", "security_token": "t"})) }),
+            )
+            .route(
+                "/v1/seal/invoke",
+                post(
+                    move |State(seen): State<Arc<Mutex<Seen>>>,
+                          axum::Json(e): axum::Json<Value>| async move {
+                        let params = e["payload"]["params"].clone();
+                        seen.lock().unwrap().calls.push(params.clone());
+                        let name = params["name"].as_str().unwrap_or_default().to_string();
+                        axum::Json(answer(&name, &params["arguments"]))
+                    },
+                ),
+            )
+            .fallback(
+                |State(seen): State<Arc<Mutex<Seen>>>, request: Request| async move {
+                    seen.lock().unwrap().rest.push(format!(
+                        "{} {}",
+                        request.method(),
+                        request.uri().path()
+                    ));
+                    (axum::http::StatusCode::UNAUTHORIZED, "REST action route")
                 },
-            ),
-        )
-        .fallback(|State(seen): State<Arc<Mutex<Seen>>>, request: Request| async move {
-            seen.lock()
-                .unwrap()
-                .rest
-                .push(format!("{} {}", request.method(), request.uri().path()));
-            (axum::http::StatusCode::UNAUTHORIZED, "REST action route")
-        })
-        .with_state(seen.clone());
+            )
+            .with_state(seen.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
