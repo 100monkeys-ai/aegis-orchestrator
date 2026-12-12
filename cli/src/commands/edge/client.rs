@@ -46,19 +46,6 @@ pub struct EdgeApiClient {
 }
 
 impl EdgeApiClient {
-    /// Test-only constructor: build a client pointed at an arbitrary base
-    /// URL with no auth/tenant headers. Used by the `aegis edge logout`
-    /// regression suite to drive an in-process mock orchestrator without
-    /// depending on env vars or the operator auth store.
-    #[cfg(test)]
-    pub(crate) fn new_for_test(base_url: impl Into<String>) -> Self {
-        Self {
-            base_url: base_url.into(),
-            inner: reqwest::Client::new(),
-            headers: HeaderMap::new(),
-        }
-    }
-
     pub fn from_env() -> Result<Self> {
         let store = load_store().ok();
         let profile = store
@@ -135,42 +122,6 @@ impl EdgeApiClient {
             .await
             .with_context(|| format!("POST {path}"))?;
         Self::decode(resp).await
-    }
-
-    pub async fn patch<B: Serialize, T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> Result<T> {
-        let resp = self
-            .inner
-            .patch(self.url(path))
-            .headers(self.headers.clone())
-            .json(body)
-            .send()
-            .await
-            .with_context(|| format!("PATCH {path}"))?;
-        Self::decode(resp).await
-    }
-
-    pub async fn delete(&self, path: &str) -> Result<()> {
-        let resp = self
-            .inner
-            .delete(self.url(path))
-            .headers(self.headers.clone())
-            .send()
-            .await
-            .with_context(|| format!("DELETE {path}"))?;
-        if resp.status().is_success() {
-            Ok(())
-        } else {
-            let status = resp.status();
-            let body = resp
-                .text()
-                .await
-                .unwrap_or_else(|_| String::from("<unreadable response body>"));
-            Err(anyhow!("{status}: {body}"))
-        }
     }
 
     pub async fn post_streamed(
