@@ -4,13 +4,13 @@
 //!
 //! Handlers for consumer-user lifecycle operations invoked by the Zaru client.
 //!
-//! The [`ensure_provisioned_handler`] exists as the login-time self-heal path
-//! for users who registered before the Keycloak Events SPI webhook was wired.
-//! Their Keycloak user has no `tenant_id` / `zaru_tier` attribute, so their
-//! JWT carries no `tenant_id` claim and every downstream path has to fall
-//! back to the shared consumer slug. The Zaru client calls this endpoint on
-//! every login; the first call materialises the tenant + writes the Keycloak
-//! attributes, and every subsequent call is a cheap idempotent no-op.
+//! [`ensure_provisioned_handler`] provisions a consumer's per-user tenant:
+//! the Zaru client calls it on every login. Until it has run, the user's
+//! Keycloak record has no `tenant_id` / `zaru_tier` attribute, so their JWT
+//! carries no `tenant_id` claim. The first call materialises the tenant and
+//! writes the Keycloak attributes; every later call is a cheap idempotent
+//! no-op. It is the only path that provisions one: nothing else is told of a
+//! registration.
 
 use std::sync::Arc;
 
@@ -36,8 +36,8 @@ use crate::daemon::state::AppState;
 /// - `204 No Content`: tenant already existed or was freshly provisioned.
 /// - `204 No Content`: non-consumer identity (operator, service account,
 ///   tenant user) — no-op, this endpoint is only meaningful for consumers.
-/// - `503 Service Unavailable`: provisioning service not configured, or the
-///   Keycloak REGISTER webhook race hit (user not yet materialised).
+/// - `503 Service Unavailable`: provisioning service not configured, or
+///   Keycloak has not yet materialised the user.
 /// - `500 Internal Server Error`: unexpected provisioning failure.
 pub(crate) async fn ensure_provisioned_handler(
     State(state): State<Arc<AppState>>,
