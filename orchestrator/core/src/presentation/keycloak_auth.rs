@@ -246,6 +246,11 @@ pub async fn iam_auth_middleware(
     {
         Some(h) => h.to_string(),
         None => {
+            // The envelope is the credential on a sealed action route
+            // (ADR-157 Updates, 2026-12-12): the route attests it.
+            if let Some(request) = crate::api::rest::sealed::admit_envelope(request).await {
+                return next.run(request).await;
+            }
             warn!(route = %route, "HTTP request missing Authorization header");
             return (StatusCode::UNAUTHORIZED, "Missing Authorization header").into_response();
         }
@@ -469,6 +474,74 @@ mod request_path_logging_tests {
         }
         fn known_realms(&self) -> Vec<IdentityRealm> {
             vec![]
+        }
+    }
+
+    fn sealed_body() -> String {
+        serde_json::json!({
+            "protocol": "seal/v1",
+            "security_token": "tok",
+            "signature": "sig",
+            "timestamp": "2026-12-12T00:00:00Z",
+            "payload": {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "aegis.host_state.apply", "arguments": { "name": "web" } }
+            }
+        })
+        .to_string()
+    }
+
+    /// The envelope is the credential on a sealed action route (ADR-157
+    /// Updates, 2026-12-12): with no Authorization header, a request whose
+    /// body is a SEAL envelope reaches the route, body whole, to be attested
+    /// there. A plain body, or an envelope sent to a route that takes none,
+    /// is refused as before.
+    #[tokio::test]
+    async fn an_envelope_is_the_credential_on_a_sealed_action_route() {
+        let app = || {
+            axum::Router::new()
+                .route(
+                    "/v1/host-states/{name}/apply",
+                    axum::routing::post(|body: axum::body::Bytes| async move { body }),
+                )
+                .route("/v1/agents", axum::routing::post(|| async { "deployed" }))
+                .layer(axum::middleware::from_fn_with_state(
+                    Arc::new(RefusingProvider) as Arc<dyn IdentityProvider>,
+                    iam_auth_middleware,
+                ))
+        };
+        let send = |uri: &str, body: String| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        };
+
+        let response = app()
+            .oneshot(send("/v1/host-states/web/apply", sealed_body()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let echoed = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(echoed, sealed_body().as_bytes());
+
+        for (uri, body) in [
+            ("/v1/host-states/web/apply", r#"{"name":"web"}"#.to_string()),
+            ("/v1/host-states/web/apply", String::new()),
+            ("/v1/agents", sealed_body()),
+        ] {
+            let status = app()
+                .oneshot(send(uri, body.clone()))
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} {body}");
         }
     }
 
