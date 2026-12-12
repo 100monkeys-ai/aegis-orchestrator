@@ -157,6 +157,12 @@ pub(crate) struct AppState {
     pub(crate) effective_tier_service: Option<
         Arc<dyn aegis_orchestrator_core::application::effective_tier_service::EffectiveTierService>,
     >,
+    /// The one source of a person's tier (AEGIS ADR-081, Update of
+    /// 2026-12-12): API keys, the attest route, the REST identity, webhook
+    /// sources' owners read it. Absent on a node with no database.
+    pub(crate) person_tiers: Option<
+        Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>,
+    >,
     /// Base URL for the zaru-client service (e.g. `https://myzaru.com`).
     /// Loaded from the `ZARU_URL` environment variable. Used to call internal
     /// endpoints such as `/api/internal/invalidate-sessions` after a tier change.

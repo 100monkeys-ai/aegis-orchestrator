@@ -1476,6 +1476,7 @@ spec:
                 .invoke_aegis_agent_search_tool(
                     &mut json!({ "query": "convert units" }),
                     &security_context(),
+                    None,
                     &tenant_scope(),
                 )
                 .await

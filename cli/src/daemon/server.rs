@@ -818,6 +818,32 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
 
     let db_pool: Option<PgPool> = connect_postgres(&config).await?;
 
+    // The one source of a person's tier (AEGIS ADR-081, Update of
+    // 2026-12-12): every tier-gated path reads it from the database.
+    let person_tiers: Option<
+        Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>,
+    > = db_pool.as_ref().map(|pool| {
+        Arc::new(
+            aegis_orchestrator_core::application::person_tier::RepositoryPersonTiers::new(
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
+                        pool.clone(),
+                    ),
+                ),
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::repositories::PgMembershipRepository::new(
+                        pool.clone(),
+                    ),
+                ),
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::repositories::PostgresBillingRepository::new(
+                        pool.clone(),
+                    ),
+                ),
+            ),
+        ) as Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>
+    });
+
     // ADR-152 D5: on a cluster node, executions are claimed for this process
     // once it has joined, and a write that finds one adopted stops it.
     let execution_ownership = Arc::new(
@@ -2316,8 +2342,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 aegis_orchestrator_core::infrastructure::repositories::postgres_schedule::InMemoryScheduleRepository::new(),
             ),
         };
-    let schedule_service = Arc::new(
-        aegis_orchestrator_core::application::schedule_service::ScheduleService::new(
+    let schedule_service = Arc::new({
+        let service = aegis_orchestrator_core::application::schedule_service::ScheduleService::new(
             schedule_repo,
             Arc::new(ContainerScheduleEngine {
                 container: temporal_client_container.clone(),
@@ -2330,8 +2356,12 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     Some(workflow_execution_repo.clone()),
                 ),
             ),
-        ),
-    );
+        );
+        match person_tiers.clone() {
+            Some(tiers) => service.with_person_tiers(tiers),
+            None => service,
+        }
+    });
     // Re-create the Temporal Schedules a stored schedule has and Temporal
     // lacks, once, by whichever node holds the `temporal-schedules-reconcile`
     // cluster duty when it gains it (ADR-152 D2). Creating a missing
@@ -2944,6 +2974,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     tool_invocation_service_builder = tool_invocation_service_builder
         .with_operator_escalations(operator_escalations.clone())
         .with_execution_repository(execution_repo.clone());
+    if let Some(tiers) = person_tiers.clone() {
+        tool_invocation_service_builder = tool_invocation_service_builder.with_person_tiers(tiers);
+    }
 
     // ─── Goals (AEGIS ADR-131) ──────────────────────────────────────────────
     // Goals and their evaluations live in PostgreSQL (migration 039); a node
@@ -3628,6 +3661,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         team_repo: team_repo_opt.clone(),
         membership_repo: membership_repo_opt.clone(),
         effective_tier_service,
+        person_tiers: person_tiers.clone(),
         config: config.clone(),
         start_time: std::time::Instant::now(),
         daemon_release: Arc::new(

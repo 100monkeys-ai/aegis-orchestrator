@@ -1767,16 +1767,45 @@ async fn attest_as(caller: &AttestCaller, body: Value) -> Attested {
     Attested { result, sessions }
 }
 
-/// An `aegis_*` key whose stored tier column is `tier` (`None`: NULL), as
-/// `authenticate_attest_request` resolves it.
-async fn key_with_tier(tier: Option<&str>) -> AttestCaller {
+/// A key table whose one person is on `tier` now.
+struct PersonOn(KeyTable, ZaruTier);
+
+#[async_trait::async_trait]
+impl crate::daemon::api_key_identity::ApiKeyLookup for PersonOn {
+    async fn find_active_by_hash(
+        &self,
+        key_hash: &str,
+    ) -> Result<
+        Option<aegis_orchestrator_core::infrastructure::repositories::postgres_api_key::ApiKeyRow>,
+        String,
+    > {
+        self.0.find_active_by_hash(key_hash).await
+    }
+    async fn active_escalation(
+        &self,
+        api_key_id: uuid::Uuid,
+    ) -> Result<
+        Option<aegis_orchestrator_core::domain::operator_escalation::OperatorEscalation>,
+        String,
+    > {
+        self.0.active_escalation(api_key_id).await
+    }
+    async fn person_tier(&self, _user_id: &str) -> Result<ZaruTier, String> {
+        Ok(self.1.clone())
+    }
+}
+
+/// An `aegis_*` key whose person is on `tier` now (AEGIS ADR-081, Update of
+/// 2026-12-12), as `authenticate_attest_request` resolves it.
+async fn key_with_tier(tier: ZaruTier) -> AttestCaller {
     let tenant = TenantId::for_consumer_user(SUB).unwrap();
-    let mut row = key_row(OTHER_KEY, SUB, tenant.as_str(), None);
-    row.zaru_tier = tier.map(str::to_string);
-    let table = KeyTable {
-        rows: vec![row],
-        escalations: None,
-    };
+    let table = PersonOn(
+        KeyTable {
+            rows: vec![key_row(OTHER_KEY, SUB, tenant.as_str(), None)],
+            escalations: None,
+        },
+        tier,
+    );
     let resolved = resolve_api_key(Some(&table), OTHER_KEY)
         .await
         .expect("the key resolves");
@@ -1868,7 +1897,7 @@ fn zaru_web_body(tier: &str, context: &str) -> Value {
 #[tokio::test]
 async fn a_free_key_asking_for_the_enterprise_context_is_refused() {
     let attested = attest_as(
-        &key_with_tier(Some("free")).await,
+        &key_with_tier(ZaruTier::Free).await,
         mcp_server_body("zaru-enterprise", "enterprise"),
     )
     .await;
@@ -1904,7 +1933,7 @@ async fn a_free_consumer_token_asking_for_a_higher_tier_is_refused() {
 #[tokio::test]
 async fn the_body_tier_is_not_trusted() {
     let attested = attest_as(
-        &key_with_tier(Some("pro")).await,
+        &key_with_tier(ZaruTier::Pro).await,
         mcp_server_body("zaru-pro", "enterprise"),
     )
     .await;
@@ -1921,14 +1950,14 @@ async fn every_deployed_caller_is_granted_exactly_its_identitys_context_and_tier
     let pro = || Some("pro".to_string());
     let cases: Vec<(&str, AttestCaller, Value, (String, Option<String>))> = vec![
         (
-            "Zaru MCP server, an API key whose row says pro",
-            key_with_tier(Some("pro")).await,
+            "Zaru MCP server, an API key whose person is on Pro",
+            key_with_tier(ZaruTier::Pro).await,
             mcp_server_body("zaru-pro", "pro"),
             ("zaru-pro".to_string(), pro()),
         ),
         (
-            "Zaru MCP server, an API key with no stored tier (free)",
-            key_with_tier(None).await,
+            "Zaru MCP server, an API key whose person is on Free",
+            key_with_tier(ZaruTier::Free).await,
             mcp_server_body("zaru-free", "free"),
             ("zaru-free".to_string(), Some("free".to_string())),
         ),
@@ -1965,8 +1994,8 @@ async fn every_deployed_caller_is_granted_exactly_its_identitys_context_and_tier
             ("zaru-free".to_string(), Some("free".to_string())),
         ),
         (
-            "Zaru Web's turn and goal runner, an API key session whose row says pro",
-            key_with_tier(Some("pro")).await,
+            "Zaru Web's turn and goal runner, an API key session whose person is on Pro",
+            key_with_tier(ZaruTier::Pro).await,
             zaru_web_body("pro", "zaru-pro"),
             ("zaru-pro".to_string(), pro()),
         ),
@@ -2047,7 +2076,7 @@ async fn a_refused_context_is_403_context_not_allowed_naming_no_context() {
         "aegis-system-operator",
     ] {
         let attested = attest_as(
-            &key_with_tier(Some("free")).await,
+            &key_with_tier(ZaruTier::Free).await,
             mcp_server_body(context, "enterprise"),
         )
         .await;

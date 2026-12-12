@@ -171,35 +171,14 @@ impl KeyProfiles for ProfileService {
 
 // ── Private helpers ──────────────────────────────────────────────────────────
 
-/// Project a `UserIdentity` onto the (`aegis_role`, `zaru_tier`) column
-/// values stored on `api_keys`.
-///
-/// The schema contract — established by the seal-side reader
-/// `identity_from_api_key`, which parses the column back through
-/// `AegisRole::from_claim` / `ZaruTier::from_claim` — is that both columns
-/// hold the **bare claim string**:
-///
-/// | Identity                          | `aegis_role`        | `zaru_tier` |
-/// | --------------------------------- | ------------------- | ----------- |
-/// | `Operator { aegis_role }`         | `aegis:admin`/…     | `None`      |
-/// | `ConsumerUser { zaru_tier, .. }`  | `None`              | `free`/`pro`/… |
-/// | other                             | `None`              | `None`      |
-///
-/// **Anti-pattern (the bug this helper exists to prevent):** storing
-/// `zaru_tier.to_security_context_name()` (`"zaru-free"`/`"zaru-pro"`/…)
-/// in the column. That value cannot be parsed by `ZaruTier::from_claim`
-/// on read-back and silently degrades to the default `ZaruTier::Free`,
-/// then gets a second `zaru-` prefix downstream → `"zaru-zaru-free"`
-/// SecurityContext lookup → 401.
-fn identity_claim_columns(identity: &UserIdentity) -> (Option<String>, Option<String>) {
+/// The `aegis_role` stored on a key an operator creates: the bare claim,
+/// which `AegisRole::from_claim` reads back. A person's key stores no role
+/// and no tier: it acts at its person's tier, read when it is used (AEGIS
+/// ADR-081, Update of 2026-12-12).
+fn stored_role(identity: &UserIdentity) -> Option<String> {
     match &identity.identity_kind {
-        IdentityKind::Operator { aegis_role } => {
-            (Some(aegis_role.as_claim_str().to_string()), None)
-        }
-        IdentityKind::ConsumerUser { zaru_tier, .. } => {
-            (None, Some(zaru_tier.to_claim_str().to_string()))
-        }
-        _ => (None, None),
+        IdentityKind::Operator { aegis_role } => Some(aegis_role.as_claim_str().to_string()),
+        _ => None,
     }
 }
 
@@ -385,7 +364,7 @@ pub(crate) async fn create_answer(
     // Capture identity context at creation time so the validate endpoint
     // can return it without hitting the IAM provider.
     let tenant_id = resolve_effective_tenant(Some(identity), None);
-    let (aegis_role, zaru_tier) = identity_claim_columns(identity);
+    let aegis_role = stored_role(identity);
 
     // The workspace the key acts in: the one named, else the request's; a
     // key created by an operator acts in its creator's own, fixed.
@@ -432,7 +411,6 @@ pub(crate) async fn create_answer(
         expires_at: payload.expires_at,
         tenant_id: tenant_id.as_str().to_string(),
         aegis_role,
-        zaru_tier,
         profile_id,
         workspace_tenant_id: workspace,
     };
@@ -742,6 +720,7 @@ pub(crate) async fn validate_api_key_handler(
     let lookup = crate::daemon::api_key_identity::lookup_from_repo(
         state.api_key_repo.as_ref(),
         state.operator_escalations.as_ref(),
+        state.person_tiers.as_ref(),
     );
     let teams = state.tenant_middleware_state();
     let (status, body) = validate_answer(lookup.as_deref(), Some(&teams), token).await;
@@ -749,7 +728,8 @@ pub(crate) async fn validate_api_key_handler(
 }
 
 /// The validate route's answer for `token` (AEGIS ADR-093; ADR-129 D14 and
-/// the Update's U7): the key's owner, tenant, scopes and tier; its stored
+/// the Update's U7): the key's owner, tenant, scopes and its person's tier
+/// (AEGIS ADR-081, Update of 2026-12-12); its stored
 /// `aegis_role`; and, while a key with no stored role holds an active
 /// operator escalation, the escalation's `aegis_role` and
 /// `operator_escalation: { expires_at }`; and the key's `profile` (Zaru
@@ -828,12 +808,28 @@ pub(crate) async fn validate_answer(
             }
         }
     }
+    // A person's key answers its person's tier now (AEGIS ADR-081, Update of
+    // 2026-12-12), the tier its session is attested at; an operator's or
+    // escalated key answers none.
+    let zaru_tier = if row.aegis_role.is_none() && escalation.is_none() {
+        match lookup.person_tier(&row.user_id).await {
+            Ok(tier) => Some(tier.to_claim_str()),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({"error": e}),
+                )
+            }
+        }
+    } else {
+        None
+    };
     let mut body = serde_json::json!({
         "user_id": row.user_id,
         "tenant_id": row.tenant_id,
         "aegis_role": row.aegis_role,
         "scopes": row.scopes,
-        "zaru_tier": row.zaru_tier,
+        "zaru_tier": zaru_tier,
         "profile": row.profile_id,
         "workspace": row.workspace_tenant_id,
     });
@@ -847,22 +843,8 @@ pub(crate) async fn validate_answer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aegis_orchestrator_core::domain::iam::{AegisRole, IdentityKind, UserIdentity, ZaruTier};
+    use aegis_orchestrator_core::domain::iam::{AegisRole, IdentityKind, UserIdentity};
     use aegis_orchestrator_core::domain::tenant::TenantId;
-
-    fn consumer(sub: &str, tier: ZaruTier) -> UserIdentity {
-        UserIdentity {
-            sub: sub.to_string(),
-            realm_slug: "zaru-consumer".to_string(),
-            email: None,
-            email_verified: false,
-            name: None,
-            identity_kind: IdentityKind::ConsumerUser {
-                zaru_tier: tier,
-                tenant_id: TenantId::for_consumer_user(sub).unwrap(),
-            },
-        }
-    }
 
     fn operator(role: AegisRole) -> UserIdentity {
         UserIdentity {
@@ -875,66 +857,13 @@ mod tests {
         }
     }
 
-    /// Regression: pre-fix, `create_api_key_handler` stored
-    /// `zaru_tier.to_security_context_name()` (e.g. `"zaru-pro"`) into the
-    /// `api_keys.zaru_tier` column. The seal-side reader
-    /// `identity_from_api_key` parses that column through
-    /// `ZaruTier::from_claim`, which accepts only bare claims
-    /// (`"free"`/`"pro"`/…). The bare-claim mismatch silently fell back to
-    /// `ZaruTier::Free`, then a downstream synthesizer prefixed `zaru-`
-    /// again → `"zaru-zaru-free"` → "Security context not found" → 401.
-    ///
-    /// This test pins the schema contract: `identity_claim_columns` must
-    /// emit values that `ZaruTier::from_claim` (and `AegisRole::from_claim`)
-    /// can round-trip — never the security-context-name encoding.
-    #[test]
-    fn consumer_user_zaru_tier_column_is_bare_claim_not_security_context_name() {
-        for tier in [
-            ZaruTier::Free,
-            ZaruTier::Pro,
-            ZaruTier::Business,
-            ZaruTier::Enterprise,
-        ] {
-            let identity = consumer("user-alpha", tier.clone());
-            let (aegis_role, zaru_tier_col) = identity_claim_columns(&identity);
-
-            assert_eq!(
-                aegis_role, None,
-                "consumer user must not populate aegis_role"
-            );
-            let zaru_tier_col = zaru_tier_col.expect("consumer user must populate zaru_tier");
-
-            // The exact bug: column must NOT hold the SecurityContext name.
-            assert!(
-                !zaru_tier_col.starts_with("zaru-"),
-                "zaru_tier column must hold the bare claim, got {zaru_tier_col:?} \
-                 (this is the security-context-name; storing it here makes \
-                  identity_from_api_key fall back to ZaruTier::Free and \
-                  synthesize a malformed `zaru-zaru-*` SecurityContext)"
-            );
-
-            // Round-trip through the seal-side reader's parser.
-            let parsed = ZaruTier::from_claim(&zaru_tier_col).unwrap_or_else(|| {
-                panic!(
-                    "ZaruTier::from_claim({zaru_tier_col:?}) returned None — \
-                     write/read encodings have drifted"
-                )
-            });
-            assert_eq!(parsed, tier);
-        }
-    }
-
-    /// Operator branch was already correct (`as_claim_str`), but pin it
-    /// to the same round-trip contract so a future refactor can't regress
-    /// it the way the consumer branch was regressed.
+    /// The stored role is the bare claim, which `AegisRole::from_claim`
+    /// reads back.
     #[test]
     fn operator_aegis_role_column_round_trips_through_from_claim() {
         for role in [AegisRole::Admin, AegisRole::Operator, AegisRole::Readonly] {
             let identity = operator(role.clone());
-            let (aegis_role_col, zaru_tier) = identity_claim_columns(&identity);
-
-            assert_eq!(zaru_tier, None, "operator must not populate zaru_tier");
-            let aegis_role_col = aegis_role_col.expect("operator must populate aegis_role");
+            let aegis_role_col = stored_role(&identity).expect("operator must populate aegis_role");
 
             let parsed = AegisRole::from_claim(&aegis_role_col).unwrap_or_else(|| {
                 panic!("AegisRole::from_claim({aegis_role_col:?}) returned None")
@@ -944,7 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn service_account_and_tenant_user_populate_neither_column() {
+    fn service_account_and_tenant_user_store_no_role() {
         let svc = UserIdentity {
             sub: "svc-1".to_string(),
             realm_slug: "aegis-system".to_string(),
@@ -955,7 +884,7 @@ mod tests {
                 client_id: "aegis-sdk".to_string(),
             },
         };
-        assert_eq!(identity_claim_columns(&svc), (None, None));
+        assert_eq!(stored_role(&svc), None);
 
         let tenant_user = UserIdentity {
             sub: "tu-1".to_string(),
@@ -967,7 +896,7 @@ mod tests {
                 tenant_slug: "acme".to_string(),
             },
         };
-        assert_eq!(identity_claim_columns(&tenant_user), (None, None));
+        assert_eq!(stored_role(&tenant_user), None);
     }
 
     /// AEGIS ADR-129 D14 and the Update's U7: `validate` answers
