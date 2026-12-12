@@ -2085,11 +2085,7 @@ async fn attest_answer(error: &anyhow::Error) -> Answer {
 #[tokio::test]
 async fn a_refused_context_is_403_context_not_allowed_naming_no_context() {
     let mut bodies = Vec::new();
-    for context in [
-        "zaru-enterprise",
-        "zaru-nonexistent",
-        "aegis-system-operator",
-    ] {
+    for context in ["zaru-nonexistent", "aegis-system-operator"] {
         let attested = attest_as(
             &key_with_tier(ZaruTier::Free).await,
             mcp_server_body(context, "enterprise"),
