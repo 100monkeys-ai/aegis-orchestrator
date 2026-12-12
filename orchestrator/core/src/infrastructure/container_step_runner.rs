@@ -23,7 +23,8 @@ use crate::application::volume_manager::VolumeService;
 use crate::domain::events::{ContainerRunEvent, ContainerRunFailureReason};
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::runtime::{
-    ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner, InstanceId,
+    ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner,
+    ContainerVolumeMount, InstanceId,
 };
 use crate::domain::secrets::AccessContext;
 use crate::domain::volume::VolumeId;
@@ -1135,29 +1136,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         // Transition attached volumes back to Available so they can be reused
         // or deleted. Best-effort: warn and continue on failure.
         if let Some(ref volume_service) = self.volume_service {
-            let instance_id = InstanceId::new(container_id.clone());
-            for vm in &config.volumes {
-                if let Ok(uuid) = uuid::Uuid::parse_str(&vm.name) {
-                    let volume_id = VolumeId(uuid);
-                    if let Err(e) = volume_service
-                        .detach_volume(volume_id, instance_id.clone())
-                        .await
-                    {
-                        warn!(
-                            volume_id = %volume_id,
-                            container_id = %container_id,
-                            error = %e,
-                            "Failed to detach volume after execution — volume may remain in Attached state"
-                        );
-                    } else {
-                        debug!(
-                            volume_id = %volume_id,
-                            container_id = %container_id,
-                            "Volume detached after execution"
-                        );
-                    }
-                }
-            }
+            detach_after_step(volume_service.as_ref(), &config.volumes, &container_id).await;
         }
 
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -1471,6 +1450,54 @@ fn unrecognised_registry_credentials_message(value: &str) -> String {
         "unrecognised registry_credentials format ({shape}); \
          expected 'env:VAR_NAME' or 'secret:engine/path'"
     )
+}
+
+/// Detach the volumes a step was handed (section 10d of `run_step`), as many
+/// as are attached. The runner attaches no volume: a volume that is not
+/// attached (a git step's binding volume, a person's volume, `Available` or
+/// `Detached`) is already detached, and asking to detach it again only
+/// failed (storage-faults (c), 2026-12-12). Best effort: a failure is
+/// logged and the rest are detached.
+pub(crate) async fn detach_after_step(
+    volume_service: &dyn VolumeService,
+    volumes: &[ContainerVolumeMount],
+    container_id: &str,
+) {
+    let instance_id = InstanceId::new(container_id.to_string());
+    for vm in volumes {
+        let Ok(uuid) = uuid::Uuid::parse_str(&vm.name) else {
+            continue;
+        };
+        let volume_id = VolumeId(uuid);
+        match volume_service.get_volume(volume_id).await {
+            Ok(volume) if !volume.can_detach() => {
+                debug!(
+                    volume_id = %volume_id,
+                    status = ?volume.status,
+                    "Volume not attached; nothing to detach after execution"
+                );
+                continue;
+            }
+            _ => {}
+        }
+        if let Err(e) = volume_service
+            .detach_volume(volume_id, instance_id.clone())
+            .await
+        {
+            warn!(
+                volume_id = %volume_id,
+                container_id = %container_id,
+                error = %e,
+                "Failed to detach volume after execution — volume may remain in Attached state"
+            );
+        } else {
+            debug!(
+                volume_id = %volume_id,
+                container_id = %container_id,
+                "Volume detached after execution"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2112,5 +2139,148 @@ mod tests {
             !published.iter().any(|e| holds_any_part_of(e, &secret)),
             "an event published for the step holds its standard input"
         );
+    }
+
+    mod detach_after_step {
+        use super::super::detach_after_step;
+        use crate::application::volume_manager::VolumeService;
+        use crate::domain::agent::VolumeSpec;
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::runtime::{ContainerVolumeMount, InstanceId};
+        use crate::domain::volume::{
+            AccessMode, FilerEndpoint, StorageClass, TenantId, Volume, VolumeBackend, VolumeId,
+            VolumeMount, VolumeOwnership, VolumeStatus,
+        };
+        use anyhow::Result;
+        use async_trait::async_trait;
+        use std::path::PathBuf;
+
+        /// Volumes by id, recording every detach asked of them.
+        struct Held {
+            volumes: Vec<Volume>,
+            detached: parking_lot::Mutex<Vec<VolumeId>>,
+        }
+
+        #[async_trait]
+        impl VolumeService for Held {
+            async fn create_volume(
+                &self,
+                _: String,
+                _: TenantId,
+                _: StorageClass,
+                _: u64,
+                _: VolumeOwnership,
+            ) -> Result<VolumeId> {
+                anyhow::bail!("not in this test")
+            }
+            async fn get_volume(&self, id: VolumeId) -> Result<Volume> {
+                self.volumes
+                    .iter()
+                    .find(|v| v.id == id)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("volume {id} not found"))
+            }
+            async fn list_volumes_by_tenant(&self, _: TenantId) -> Result<Vec<Volume>> {
+                Ok(vec![])
+            }
+            async fn list_volumes_by_ownership(&self, _: &VolumeOwnership) -> Result<Vec<Volume>> {
+                Ok(vec![])
+            }
+            async fn attach_volume(
+                &self,
+                _: VolumeId,
+                _: InstanceId,
+                _: PathBuf,
+                _: AccessMode,
+            ) -> Result<VolumeMount> {
+                anyhow::bail!("not in this test")
+            }
+            async fn detach_volume(&self, volume_id: VolumeId, _: InstanceId) -> Result<()> {
+                let volume = self.get_volume(volume_id).await?;
+                if !volume.can_detach() {
+                    anyhow::bail!("Volume {volume_id} cannot be detached in current state");
+                }
+                self.detached.lock().push(volume_id);
+                Ok(())
+            }
+            async fn delete_volume(&self, _: VolumeId) -> Result<()> {
+                anyhow::bail!("not in this test")
+            }
+            async fn get_volume_usage(&self, _: VolumeId) -> Result<u64> {
+                anyhow::bail!("not in this test")
+            }
+            async fn cleanup_expired_volumes(&self) -> Result<usize> {
+                Ok(0)
+            }
+            async fn create_volumes_for_execution(
+                &self,
+                _: ExecutionId,
+                _: TenantId,
+                _: &[VolumeSpec],
+                _: &str,
+            ) -> Result<Vec<Volume>> {
+                anyhow::bail!("not in this test")
+            }
+            async fn persist_external_volume(
+                &self,
+                _: VolumeId,
+                _: String,
+                _: TenantId,
+                _: String,
+                _: u64,
+                _: VolumeOwnership,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        fn volume(status: VolumeStatus) -> Volume {
+            let mut volume = Volume::new(
+                "v".to_string(),
+                TenantId::default(),
+                StorageClass::persistent(),
+                VolumeBackend::SeaweedFS {
+                    filer_endpoint: FilerEndpoint::new("http://filer:8888").unwrap(),
+                    remote_path: "/aegis/volumes/v".to_string(),
+                },
+                1000,
+                VolumeOwnership::persistent("owner"),
+            )
+            .unwrap();
+            volume.status = status;
+            volume
+        }
+
+        fn mounted(volume: &Volume) -> ContainerVolumeMount {
+            ContainerVolumeMount {
+                name: volume.id.0.to_string(),
+                mount_path: "/workspace".to_string(),
+                read_only: false,
+            }
+        }
+
+        /// `storage-faults` (c): the runner asked to detach the git step's
+        /// binding volume, `Available` because nothing attached it, and the
+        /// refusal was logged as a failure after every step. A volume not
+        /// attached is not detached again; an attached one is.
+        #[tokio::test]
+        async fn only_an_attached_volume_is_detached_after_a_step() {
+            let available = volume(VolumeStatus::Available);
+            let detached = volume(VolumeStatus::Detached);
+            let attached = volume(VolumeStatus::Attached);
+            let service = Held {
+                volumes: vec![available.clone(), detached.clone(), attached.clone()],
+                detached: parking_lot::Mutex::new(Vec::new()),
+            };
+
+            detach_after_step(
+                &service,
+                &[mounted(&available), mounted(&detached), mounted(&attached)],
+                "step-container",
+            )
+            .await;
+
+            assert_eq!(*service.detached.lock(), vec![attached.id]);
+        }
     }
 }
