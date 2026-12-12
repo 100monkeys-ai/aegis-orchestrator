@@ -1432,7 +1432,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // orphans a prior crash left): a node duty, since what it reaps is this
     // node's own Podman (ADR-152 D2.4). The reaper publishes the failure
     // events of an execution it ends because it outlived its bound (ADR-040,
-    // Update of 2026-10-04).
+    // Update of 2026-10-04). Each pass first ends this process's executions
+    // still unfinished past their deadline, container or none (ADR-040,
+    // Update of 2026-12-12).
     {
         let reaper_runtime = runtime.clone();
         let reaper_execution_repo = execution_repo.clone();
@@ -1463,6 +1465,28 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 async move {
                     if first_run.swap(false, std::sync::atomic::Ordering::SeqCst) {
                         tracing::info!("Running startup orphan container cleanup");
+                    }
+                    // ADR-040, Update of 2026-12-12: every execution of this
+                    // process still unfinished past its deadline is ended
+                    // first, container or none, so its container (if any)
+                    // is removed in the pass below.
+                    match aegis_orchestrator_core::application::execution::fail_executions_past_their_deadline(
+                        reaper_execution_repo.as_ref(),
+                        &reaper_event_bus,
+                        chrono::Utc::now(),
+                    )
+                    .await
+                    {
+                        Ok(ended) if ended.is_empty() => {}
+                        Ok(ended) => tracing::warn!(
+                            count = ended.len(),
+                            "Ended {} execution(s) still unfinished past their deadline",
+                            ended.len()
+                        ),
+                        Err(e) => tracing::error!(
+                            error = %e,
+                            "The sweep of executions past their deadline failed; the next pass retries"
+                        ),
                     }
                     let mut attempt_states = attempt_states.lock().await;
                     match cleanup_orphaned_agent_containers(

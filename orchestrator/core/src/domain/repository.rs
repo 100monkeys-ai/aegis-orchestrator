@@ -555,9 +555,10 @@ pub trait ExecutionRepository: Send + Sync {
 
     /// The executions an earlier orchestrator process left `pending` or
     /// `running`, newest first: outside a cluster every such execution of
-    /// every tenant; on a cluster node only those an earlier incarnation of
-    /// this node owns, which the current incarnation takes (ADR-152 D5.6),
-    /// never another live node's.
+    /// every tenant; on a cluster node those an earlier incarnation of this
+    /// node owns and those no process owns (written outside the cluster),
+    /// which the current incarnation takes (ADR-152 D5.6, Update of
+    /// 2026-12-12), never another live node's.
     ///
     /// Called once, at start-up, by the pass that ends them
     /// ([`crate::application::execution::fail_executions_cut_by_restart`]).
@@ -588,6 +589,18 @@ pub trait ExecutionRepository: Send + Sync {
     async fn take_unfinished_left_by_earlier_process(
         &self,
     ) -> Result<Vec<Execution>, RepositoryError> {
+        Err(RepositoryError::Unknown(
+            "this execution repository does not list unfinished executions".to_string(),
+        ))
+    }
+
+    /// The executions this process may end that are still `pending` or
+    /// `running`: outside a cluster every such execution of every tenant; on
+    /// a cluster node those its current incarnation owns at epoch 0 (ADR-152
+    /// D5.2), never a peer's or an earlier incarnation's. The sweep of
+    /// executions past their deadline reads them (ADR-040, Update of
+    /// 2026-12-12).
+    async fn unfinished_of_this_process(&self) -> Result<Vec<Execution>, RepositoryError> {
         Err(RepositoryError::Unknown(
             "this execution repository does not list unfinished executions".to_string(),
         ))
