@@ -1,48 +1,29 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! # Stimulus HTTP Handlers (BC-8 — ADR-021)
-//!
-//! Two endpoints:
+//! # Webhook HTTP Handler (BC-8 — ADR-021)
 //!
 //! | Method | Path | Auth | Handler |
 //! |--------|------|------|---------|
-//! | `POST` | `/v1/stimuli` | IAM/OIDC Bearer JWT | [`ingest_stimulus_handler`] |
-//! | `POST` | `/v1/webhooks/{source}` | HMAC-SHA256 (`X-Aegis-Signature`) | [`webhook_handler`] |
+//! | `POST` | `/v1/webhooks/{source}` | Stripe's signature, or the registered source's HMAC | [`webhook_handler`] |
 //!
-//! Both endpoints:
-//! - Return `202 Accepted` with `{ stimulus_id, workflow_execution_id }` and `Location` header
-//! - Return `409 Conflict` for idempotent duplicates
-//! - Return `422 Unprocessable Entity` for low-confidence classification
-//! - Return `503 Service Unavailable` if stimulus service is not wired in app state
+//! A source no workspace registered is refused with `401 secret_not_found`.
 
 use axum::{
-    extract::{Extension, Request, State},
+    extract::{Request, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
 use serde_json::json;
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 use tracing::{info, warn};
 
 use crate::daemon::state::AppState;
-use aegis_orchestrator_core::application::stimulus::StimulusError;
-use aegis_orchestrator_core::domain::iam::UserIdentity;
-use aegis_orchestrator_core::domain::stimulus::{Stimulus, StimulusSource};
 use aegis_orchestrator_core::presentation::webhook_guard::{WebhookAuthError, WebhookHmacGuard};
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Request body types
 // ──────────────────────────────────────────────────────────────────────────────
-
-/// Request body for `POST /v1/stimuli`.
-#[derive(Debug, serde::Deserialize)]
-pub(crate) struct IngestStimulusBody {
-    /// Raw stimulus content (JSON, plain text, or base64-encoded binary).
-    pub(crate) content: String,
-    /// Optional idempotency key to prevent duplicate processing.
-    pub(crate) idempotency_key: Option<String>,
-}
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -119,108 +100,9 @@ pub(crate) fn verify_stripe_signature(
     }
 }
 
-/// Headers that callers may attempt to use to spoof the stimulus
-/// tenant. These are stripped before forwarding into the domain so that
-/// downstream code can never accidentally trust them. The
-/// authoritative tenant comes from the JWT (authenticated path) or
-/// the `(tenant, source)` HMAC registration (webhook path) — see
-/// audit 002 §4.1 / §4.23 / §4.35.
-const UNTRUSTED_TENANT_HEADERS: &[&str] = &["x-aegis-tenant", "x-tenant-id"];
-
-fn axum_headers_to_map(headers: &HeaderMap) -> HashMap<String, String> {
-    headers
-        .iter()
-        .filter_map(|(k, v)| {
-            let name = k.as_str();
-            if UNTRUSTED_TENANT_HEADERS
-                .iter()
-                .any(|untrusted| untrusted.eq_ignore_ascii_case(name))
-            {
-                return None;
-            }
-            v.to_str()
-                .ok()
-                .map(|val| (name.to_string(), val.to_string()))
-        })
-        .collect()
-}
-
-fn stimulus_error_response(e: StimulusError) -> (StatusCode, axum::Json<serde_json::Value>) {
-    let status = match e.http_status() {
-        409 => StatusCode::CONFLICT,
-        422 => StatusCode::UNPROCESSABLE_ENTITY,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    let body = json!({
-        "error": e.error_code(),
-        "message": e.to_string(),
-    });
-    (status, Json(body))
-}
-
-fn workflow_execution_logs_location(workflow_execution_id: &str) -> String {
-    format!("/v1/workflows/executions/{workflow_execution_id}/logs")
-}
-
 // ──────────────────────────────────────────────────────────────────────────────
 // Handlers
 // ──────────────────────────────────────────────────────────────────────────────
-
-/// `POST /v1/stimuli` — Authenticated (IAM/OIDC Bearer JWT)
-///
-/// Accepts a stimulus from any authenticated caller. Auth is enforced by the
-/// upstream middleware layer.
-///
-/// Returns `202 Accepted` with `{ stimulus_id, workflow_execution_id }`.
-pub(crate) async fn ingest_stimulus_handler(
-    State(state): State<Arc<AppState>>,
-    identity: Option<Extension<UserIdentity>>,
-    headers: HeaderMap,
-    Json(body): Json<IngestStimulusBody>,
-) -> impl IntoResponse {
-    let stimulus_service = match &state.stimulus_service {
-        Some(svc) => svc.clone(),
-        None => {
-            warn!("StimulusService not configured; rejecting POST /v1/stimuli");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "stimulus_service_unavailable", "message": "Stimulus service is not configured" })),
-            ).into_response();
-        }
-    };
-
-    let stimulus = Stimulus::new(StimulusSource::HttpApi, body.content)
-        .with_headers(axum_headers_to_map(&headers));
-    let stimulus = if let Some(key) = body.idempotency_key {
-        stimulus.with_idempotency_key(key)
-    } else {
-        stimulus
-    };
-
-    let caller_identity = identity.map(|ext| ext.0);
-    match stimulus_service.ingest(stimulus, caller_identity).await {
-        Ok(resp) => {
-            let location = workflow_execution_logs_location(&resp.workflow_execution_id);
-            let mut response_headers = HeaderMap::new();
-            if let Ok(loc_val) = location.parse() {
-                response_headers.insert(axum::http::header::LOCATION, loc_val);
-            }
-            (
-                StatusCode::ACCEPTED,
-                response_headers,
-                Json(json!({
-                    "stimulus_id": resp.stimulus_id.to_string(),
-                    "workflow_execution_id": resp.workflow_execution_id,
-                })),
-            )
-                .into_response()
-        }
-        Err(e) => {
-            let (status, body) = stimulus_error_response(e);
-            (status, body).into_response()
-        }
-    }
-}
 
 /// `POST /v1/webhooks/{source}` — HMAC-SHA256 verified
 ///
@@ -663,10 +545,8 @@ mod stripe_signature_tests {
             .find("pub(crate) fn verify_stripe_signature")
             .expect("verify_stripe_signature must exist");
         let fn_body = &src[fn_start..];
-        let fn_end = fn_body
-            .find("\nfn axum_headers_to_map")
-            .or_else(|| fn_body.find("\n}\n\nfn "))
-            .unwrap_or(fn_body.len());
+        // The function ends at the first closing brace in column 0.
+        let fn_end = fn_body.find("\n}\n").expect("verify_stripe_signature ends");
         let fn_body = &fn_body[..fn_end];
         assert!(
             fn_body.contains("ct_eq("),
