@@ -29,7 +29,7 @@ use crate::domain::schedule::{
 use crate::domain::tenant::TenantId;
 
 const SCHEDULE_COLUMNS: &str = "id, tenant_id, owner_sub, owner_realm, owner_kind, \
-     owner_zaru_tier, name, target_kind, target, target_version, intent, input, attachments, \
+     name, target_kind, target, target_version, intent, input, attachments, \
      repositories, contexts, run_at, cron, timezone, jitter_seconds, state, paused_reason, \
      temporal_schedule_id, created_at, updated_at, deleted_at, profile_id";
 
@@ -136,7 +136,6 @@ fn hydrate_schedule(row: &PgRow) -> Result<Schedule, RepositoryError> {
             realm: column(row, "owner_realm")?,
             kind: OwnerKind::parse(&owner_kind)
                 .ok_or_else(|| unknown("owner_kind", &owner_kind))?,
-            zaru_tier: column(row, "owner_zaru_tier")?,
         },
         name: column(row, "name")?,
         target_kind: TargetKind::parse(&target_kind)
@@ -204,14 +203,13 @@ impl ScheduleRepository for PostgresScheduleRepository {
         let (run_at, cron, timezone, jitter) = timing_columns(&s.timing);
         sqlx::query(&format!(
             "INSERT INTO schedules ({SCHEDULE_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, \
-             $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)"
+             $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)"
         ))
         .bind(s.id.0)
         .bind(s.tenant_id.as_str())
         .bind(&s.owner.sub)
         .bind(&s.owner.realm)
         .bind(s.owner.kind.as_str())
-        .bind(&s.owner.zaru_tier)
         .bind(&s.name)
         .bind(s.target_kind.as_str())
         .bind(&s.target)
@@ -241,17 +239,16 @@ impl ScheduleRepository for PostgresScheduleRepository {
         let (run_at, cron, timezone, jitter) = timing_columns(&s.timing);
         let done = sqlx::query(
             "UPDATE schedules SET owner_sub = $2, owner_realm = $3, owner_kind = $4, \
-             owner_zaru_tier = $5, name = $6, target_kind = $7, target = $8, target_version = $9, \
-             intent = $10, input = $11, attachments = $12, repositories = $13, contexts = $14, \
-             run_at = $15, cron = $16, timezone = $17, jitter_seconds = $18, state = $19, \
-             paused_reason = $20, updated_at = $21, deleted_at = $22, profile_id = $23 \
+             name = $5, target_kind = $6, target = $7, target_version = $8, \
+             intent = $9, input = $10, attachments = $11, repositories = $12, contexts = $13, \
+             run_at = $14, cron = $15, timezone = $16, jitter_seconds = $17, state = $18, \
+             paused_reason = $19, updated_at = $20, deleted_at = $21, profile_id = $22 \
              WHERE id = $1",
         )
         .bind(s.id.0)
         .bind(&s.owner.sub)
         .bind(&s.owner.realm)
         .bind(s.owner.kind.as_str())
-        .bind(&s.owner.zaru_tier)
         .bind(&s.name)
         .bind(s.target_kind.as_str())
         .bind(&s.target)

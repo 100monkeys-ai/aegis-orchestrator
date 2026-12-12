@@ -226,6 +226,11 @@ pub struct ToolInvocationService {
     /// AEGIS ADR-129 D17: the execution store, for the all-tenant list an
     /// escalated `aegis.task.list` reads.
     execution_repository: Option<Arc<dyn repository::ExecutionRepository>>,
+    /// The one source of a person's tier (AEGIS ADR-081, Update of
+    /// 2026-12-12): every tier-gated tool reads the calling person's tier
+    /// from it. Unset on a node with no database, where a session's tier is
+    /// its security context's.
+    person_tiers: Option<Arc<dyn crate::application::person_tier::PersonTiers>>,
     /// AEGIS ADR-131: goals, their evaluation by `goal-judge`, and the
     /// `goal_id` of the four starting tools. `None` refuses every goal.
     goal_service: Option<Arc<crate::application::goal_service::GoalService>>,
@@ -282,5 +287,63 @@ impl ToolInvocationService {
     ) -> Self {
         self.schedule_service = Some(service);
         self
+    }
+}
+
+/// The tier a call is held to: the calling person's, which the facade
+/// resolved into the caller identity (AEGIS ADR-081, Update of 2026-12-12);
+/// for a session with no person, its SecurityContext's, `None` for a
+/// non-Zaru context.
+pub(super) fn caller_tier(
+    caller_identity: Option<&crate::domain::iam::UserIdentity>,
+    security_context: &crate::domain::security_context::SecurityContext,
+) -> Option<crate::domain::iam::ZaruTier> {
+    match caller_identity.map(|identity| &identity.identity_kind) {
+        Some(crate::domain::iam::IdentityKind::ConsumerUser { zaru_tier, .. }) => {
+            Some(zaru_tier.clone())
+        }
+        _ => crate::domain::iam::ZaruTier::from_security_context_name(&security_context.name),
+    }
+}
+
+#[cfg(test)]
+mod caller_tier_tests {
+    use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+    use crate::domain::security_context::SecurityContext;
+    use crate::domain::tenant::TenantId;
+
+    /// A Business person's session attested before they joined their team
+    /// still carries `zaru-free`: the tools offered and the gates read the
+    /// person's tier the facade resolved, not the context's name (AEGIS
+    /// ADR-081, Update of 2026-12-12).
+    #[test]
+    fn a_call_is_held_to_its_persons_tier_not_its_contexts_name() {
+        let context = SecurityContext {
+            name: "zaru-free".to_string(),
+            description: String::new(),
+            capabilities: vec![],
+            deny_list: vec![],
+            metadata: crate::domain::security_context::SecurityContextMetadata {
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+                version: 1,
+            },
+        };
+        let person = UserIdentity {
+            sub: "d7f81700-35d3-49b6-b237-c391ccc19035".to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Business,
+                tenant_id: TenantId::consumer(),
+            },
+        };
+        assert_eq!(
+            super::caller_tier(Some(&person), &context),
+            Some(ZaruTier::Business)
+        );
+        assert_eq!(super::caller_tier(None, &context), Some(ZaruTier::Free));
     }
 }

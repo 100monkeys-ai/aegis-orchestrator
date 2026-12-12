@@ -23,7 +23,6 @@ pub struct ApiKeyRow {
     pub status: String,
     pub tenant_id: String,
     pub aegis_role: Option<String>,
-    pub zaru_tier: Option<String>,
     /// The profile chosen for the key (Zaru ADR-0071 D3): the only
     /// connections a call on the key reaches. `None` reaches none.
     pub profile_id: Option<Uuid>,
@@ -43,7 +42,6 @@ pub struct CreateApiKeyRow {
     pub expires_at: Option<DateTime<Utc>>,
     pub tenant_id: String,
     pub aegis_role: Option<String>,
-    pub zaru_tier: Option<String>,
     /// The profile chosen at creation, if any (Zaru ADR-0071 D3).
     pub profile_id: Option<Uuid>,
     /// The workspace the key acts in (migration 073).
@@ -76,14 +74,13 @@ impl PostgresApiKeyRepository {
             status: row.get("status"),
             tenant_id: row.get("tenant_id"),
             aegis_role: row.get("aegis_role"),
-            zaru_tier: row.get("zaru_tier"),
             profile_id: row.get("profile_id"),
             workspace_tenant_id: row.get("workspace_tenant_id"),
         }
     }
 
     /// Column list shared by all SELECT queries.
-    const SELECT_COLS: &str = "id, user_id, name, key_hash, scopes, expires_at, last_used_at, created_at, status, tenant_id, aegis_role, zaru_tier, profile_id, workspace_tenant_id";
+    const SELECT_COLS: &str = "id, user_id, name, key_hash, scopes, expires_at, last_used_at, created_at, status, tenant_id, aegis_role, profile_id, workspace_tenant_id";
 
     /// List all API keys belonging to `user_id`, newest first.
     pub async fn list_for_user(&self, user_id: &str) -> Result<Vec<ApiKeyRow>, sqlx::Error> {
@@ -121,8 +118,8 @@ impl PostgresApiKeyRepository {
     /// Insert a new API key row and return the persisted record.
     pub async fn create(&self, row: &CreateApiKeyRow) -> Result<ApiKeyRow, sqlx::Error> {
         let sql = format!(
-            r#"INSERT INTO api_keys (id, user_id, name, key_hash, scopes, expires_at, tenant_id, aegis_role, zaru_tier, profile_id, workspace_tenant_id)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            r#"INSERT INTO api_keys (id, user_id, name, key_hash, scopes, expires_at, tenant_id, aegis_role, profile_id, workspace_tenant_id)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                RETURNING {}"#,
             Self::SELECT_COLS
         );
@@ -135,7 +132,6 @@ impl PostgresApiKeyRepository {
             .bind(row.expires_at)
             .bind(&row.tenant_id)
             .bind(&row.aegis_role)
-            .bind(&row.zaru_tier)
             .bind(row.profile_id)
             .bind(&row.workspace_tenant_id)
             .fetch_one(&self.pool)

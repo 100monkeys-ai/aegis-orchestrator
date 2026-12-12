@@ -10,6 +10,7 @@ use axum::{middleware, Router};
 
 use aegis_orchestrator_core::presentation::webhook_guard::MAX_WEBHOOK_BODY_BYTES;
 
+use aegis_orchestrator_core::application::person_tier::PersonTiers;
 use aegis_orchestrator_core::domain::iam::IdentityProvider;
 
 use crate::daemon::api_key_identity::lookup_from_repo;
@@ -544,6 +545,7 @@ pub(crate) fn create_router(
         lookup_from_repo(
             app_state.api_key_repo.as_ref(),
             app_state.operator_escalations.as_ref(),
+            app_state.person_tiers.as_ref(),
         ),
     ));
 
@@ -557,6 +559,7 @@ pub(crate) fn create_router(
         api_keys: lookup_from_repo(
             app_state.api_key_repo.as_ref(),
             app_state.operator_escalations.as_ref(),
+            app_state.person_tiers.as_ref(),
         ),
     }));
 
@@ -578,13 +581,19 @@ pub(crate) fn create_router(
     // Extension) — inserts the resolved TenantId into request extensions and
     // enforces consumer team-switch authorization via MembershipRepository.
     let tenant_state = app_state.tenant_middleware_state();
-    apply_request_auth_layers(router, tenant_state, iam_service)
+    apply_request_auth_layers(
+        router,
+        tenant_state,
+        iam_service,
+        app_state.person_tiers.clone(),
+    )
 }
 
 /// Wrap `router` in the request authentication stack every daemon route
-/// sits behind: `tenant_context_middleware` inside, `iam_auth_middleware`
-/// outside (axum applies the last `.layer()` outermost, so the IAM layer
-/// runs first and inserts the `UserIdentity` the tenant layer reads).
+/// sits behind: `tenant_context_middleware` inside, then
+/// [`hold_identity_to_person_tier`], `iam_auth_middleware` outside (axum
+/// applies the last `.layer()` outermost, so the IAM layer runs first and
+/// inserts the `UserIdentity` the next two read).
 ///
 /// When `iam_service` is `None` — a node whose config has no `spec.iam`
 /// block, which `server.rs` refuses for production-labelled nodes — no
@@ -595,10 +604,15 @@ pub(crate) fn apply_request_auth_layers(
     router: Router,
     tenant_state: aegis_orchestrator_core::presentation::tenant_middleware::TenantMiddlewareState,
     iam_service: Option<Arc<dyn IdentityProvider>>,
+    person_tiers: Option<Arc<dyn PersonTiers>>,
 ) -> Router {
     let router = router.layer(middleware::from_fn_with_state(
         tenant_state,
         aegis_orchestrator_core::presentation::tenant_middleware::tenant_context_middleware,
+    ));
+    let router = router.layer(middleware::from_fn_with_state(
+        person_tiers,
+        hold_identity_to_person_tier,
     ));
 
     if let Some(iam_service) = iam_service {
@@ -609,6 +623,41 @@ pub(crate) fn apply_request_auth_layers(
     } else {
         router
     }
+}
+
+/// Hold the request's consumer identity to its person's tier (AEGIS ADR-081,
+/// Update of 2026-12-12): every limit a handler reads from the identity is
+/// then the person's, whatever the token's `zaru_tier` claim says. A tier
+/// that cannot be read refuses the request 503 rather than guess one. On a
+/// node with no database (no resolver), the identity is unchanged.
+pub(crate) async fn hold_identity_to_person_tier(
+    axum::extract::State(person_tiers): axum::extract::State<Option<Arc<dyn PersonTiers>>>,
+    mut request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if let (Some(tiers), Some(identity)) = (
+        person_tiers.as_deref(),
+        request
+            .extensions_mut()
+            .get_mut::<aegis_orchestrator_core::domain::iam::UserIdentity>(),
+    ) {
+        if let Err(e) =
+            aegis_orchestrator_core::application::person_tier::hold_to_person_tier(tiers, identity)
+                .await
+        {
+            tracing::warn!(error = %e, "the caller's tier could not be read");
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({
+                    "error": "tier_unavailable",
+                    "message": "Your plan could not be read. Try again shortly."
+                })),
+            )
+                .into_response();
+        }
+    }
+    next.run(request).await
 }
 
 #[cfg(test)]
@@ -680,5 +729,70 @@ mod tests {
             !source.contains("/v1/webhooks/keycloak"),
             "/v1/webhooks/keycloak is served by a handler of its own"
         );
+    }
+
+    /// A person signed in with a token whose `zaru_tier` claim says Free,
+    /// who is a Business team's member: every REST handler sees Business
+    /// (AEGIS ADR-081, Update of 2026-12-12).
+    #[tokio::test]
+    async fn a_rest_caller_is_held_to_the_persons_tier_not_the_claim() {
+        use std::sync::Arc;
+
+        use aegis_orchestrator_core::application::person_tier::{PersonTierError, PersonTiers};
+        use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+        use aegis_orchestrator_core::domain::tenant::TenantId;
+        use axum::routing::get;
+        use axum::{middleware, Extension, Router};
+
+        const SUB: &str = "d7f81700-35d3-49b6-b237-c391ccc19035";
+        struct Business;
+        #[async_trait::async_trait]
+        impl PersonTiers for Business {
+            async fn tier_of(&self, _user_id: &str) -> Result<ZaruTier, PersonTierError> {
+                Ok(ZaruTier::Business)
+            }
+        }
+        async fn signed_in_free(
+            mut request: axum::extract::Request,
+            next: middleware::Next,
+        ) -> axum::response::Response {
+            request.extensions_mut().insert(UserIdentity {
+                sub: SUB.to_string(),
+                realm_slug: "zaru-consumer".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ConsumerUser {
+                    zaru_tier: ZaruTier::Free,
+                    tenant_id: TenantId::for_consumer_user(SUB).unwrap(),
+                },
+            });
+            next.run(request).await
+        }
+        async fn tier(Extension(identity): Extension<UserIdentity>) -> String {
+            match identity.identity_kind {
+                IdentityKind::ConsumerUser { zaru_tier, .. } => zaru_tier.to_claim_str().into(),
+                _ => "none".into(),
+            }
+        }
+
+        let tiers: Option<Arc<dyn PersonTiers>> = Some(Arc::new(Business));
+        let app = Router::new()
+            .route("/", get(tier))
+            .layer(middleware::from_fn_with_state(
+                tiers,
+                super::hold_identity_to_person_tier,
+            ))
+            .layer(middleware::from_fn(signed_in_free));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let seen = reqwest::get(format!("http://{addr}/"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(seen, "business");
     }
 }

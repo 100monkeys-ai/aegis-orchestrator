@@ -367,6 +367,7 @@ async fn authenticate_attest_request(
             lookup_from_repo(
                 state.api_key_repo.as_ref(),
                 state.operator_escalations.as_ref(),
+                state.person_tiers.as_ref(),
             )
             .as_deref(),
             raw,
@@ -399,7 +400,7 @@ async fn authenticate_attest_request(
             return None;
         }
     };
-    let validated = match iam.validate_token(raw).await {
+    let mut validated = match iam.validate_token(raw).await {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(
@@ -410,6 +411,23 @@ async fn authenticate_attest_request(
             return None;
         }
     };
+    // The person's tier, not the token's claim (AEGIS ADR-081, Update of
+    // 2026-12-12).
+    if let Some(tiers) = state.person_tiers.as_deref() {
+        if let Err(e) = aegis_orchestrator_core::application::person_tier::hold_to_person_tier(
+            tiers,
+            &mut validated.identity,
+        )
+        .await
+        {
+            tracing::warn!(
+                target: "aegis::seal::attest",
+                error = %e,
+                "the caller's tier could not be read; refusing the attestation"
+            );
+            return None;
+        }
+    }
     tracing::info!(
         target: "aegis::seal::attest",
         sub_prefix = %validated.identity.sub.chars().take(8).collect::<String>(),
@@ -527,9 +545,9 @@ pub(crate) struct AttestBinding {
     pub(crate) tenant_id: TenantId,
     pub(crate) realm: RealmKind,
     pub(crate) user_id: Option<String>,
-    /// The tier of the verified identity: a consumer's `zaru_tier` as its
-    /// identity provider signed it, or as its API key's row stores it; none
-    /// for any other identity, an escalated key included. The body's
+    /// The tier of the verified identity: a consumer's person's tier (AEGIS
+    /// ADR-081, Update of 2026-12-12), whatever credential it attested
+    /// with; none for any other identity, an escalated key included. The body's
     /// `zaru_tier` is never read (AEGIS ADR-035 — Updates, the
     /// attest-authority clauses).
     pub(crate) zaru_tier: Option<ZaruTier>,

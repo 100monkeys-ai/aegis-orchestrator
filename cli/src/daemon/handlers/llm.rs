@@ -356,6 +356,13 @@ models:
         > {
             Ok(None)
         }
+
+        async fn person_tier(
+            &self,
+            _user_id: &str,
+        ) -> Result<aegis_orchestrator_core::domain::iam::ZaruTier, String> {
+            Ok(aegis_orchestrator_core::domain::iam::ZaruTier::Free)
+        }
     }
 
     fn key_row(key: &str, status: &str, user: &str) -> ApiKeyRow {
@@ -374,7 +381,6 @@ models:
                 .as_str()
                 .to_string(),
             aegis_role: None,
-            zaru_tier: Some("free".to_string()),
             profile_id: None,
             workspace_tenant_id: TenantId::for_consumer_user(user)
                 .expect("per-user tenant id")

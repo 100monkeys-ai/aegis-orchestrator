@@ -125,6 +125,9 @@ pub struct ScheduleService {
     repo: Arc<dyn ScheduleRepository>,
     engine: Arc<dyn ScheduleEnginePort>,
     runs: Arc<dyn ScheduledRunPort>,
+    /// The owner's tier when a run starts (AEGIS ADR-081, Update of
+    /// 2026-12-12). Unset on a node with no database: Free.
+    person_tiers: Option<Arc<dyn crate::application::person_tier::PersonTiers>>,
 }
 
 fn engine_spec(schedule: &Schedule) -> TemporalScheduleSpec {
@@ -147,7 +150,34 @@ impl ScheduleService {
         engine: Arc<dyn ScheduleEnginePort>,
         runs: Arc<dyn ScheduledRunPort>,
     ) -> Self {
-        Self { repo, engine, runs }
+        Self {
+            repo,
+            engine,
+            runs,
+            person_tiers: None,
+        }
+    }
+
+    /// Start each run at its owner's tier now, read from the database.
+    pub fn with_person_tiers(
+        mut self,
+        tiers: Arc<dyn crate::application::person_tier::PersonTiers>,
+    ) -> Self {
+        self.person_tiers = Some(tiers);
+        self
+    }
+
+    /// The identity a run of `schedule` starts as: its owner, at the
+    /// owner's tier now.
+    async fn owner_identity(&self, schedule: &Schedule) -> Result<UserIdentity, String> {
+        let tier = match (&self.person_tiers, schedule.owner.kind) {
+            (Some(tiers), crate::domain::schedule::OwnerKind::ConsumerUser) => tiers
+                .tier_of(&schedule.owner.sub)
+                .await
+                .map_err(|e| e.to_string())?,
+            _ => crate::domain::iam::ZaruTier::Free,
+        };
+        schedule.owner.to_identity(&schedule.tenant_id, tier)
     }
 
     /// The schedule if `reader` may read it.
@@ -443,7 +473,7 @@ impl ScheduleService {
             return Ok(fire);
         }
 
-        let started = match schedule.owner.to_identity(&schedule.tenant_id) {
+        let started = match self.owner_identity(&schedule).await {
             Ok(owner) => self.runs.start(&schedule, &owner).await,
             Err(sentence) => Err(sentence),
         };
@@ -517,7 +547,7 @@ impl ScheduleService {
             return Err(ScheduleError::Overlap);
         }
 
-        let started = match schedule.owner.to_identity(&schedule.tenant_id) {
+        let started = match self.owner_identity(&schedule).await {
             Ok(owner) => self.runs.start(&schedule, &owner).await,
             Err(sentence) => Err(sentence),
         };

@@ -23,7 +23,9 @@ use std::sync::Arc;
 
 use chrono::Utc;
 
+use crate::application::person_tier::{tier_of_personal_tenant, PersonTiers};
 use crate::domain::events::TenantEvent;
+use crate::domain::iam::ZaruTier;
 use crate::domain::repository::{
     AgentRepository, ExecutionRepository, RepositoryError, TenantRepository,
 };
@@ -55,9 +57,10 @@ impl From<RepositoryError> for QuotaError {
 /// Resolve the tenant's tier from its `tenant_subscriptions` row.
 ///
 /// Returns the subscription tier when the subscription is Active or Trialing,
-/// otherwise falls back to [`TenantTier::Free`]. This is the single source of
-/// truth for tier resolution in quota enforcement — there is no longer a
-/// `tier` column on the `tenants` row.
+/// otherwise falls back to [`TenantTier::Free`]. Used for every tenant that
+/// is not a person's own; a person's own tenant is held to its person's tier
+/// ([`TenantQuotaService::resolve_tier`]). There is no `tier` column on the
+/// `tenants` row.
 pub(crate) async fn resolve_tier_from_subscription(
     billing_repo: &dyn BillingRepository,
     tenant_id: &TenantId,
@@ -72,9 +75,36 @@ pub(crate) async fn resolve_tier_from_subscription(
     })
 }
 
+/// A person's tier as the tenant tier its quotas are read for.
+fn tenant_tier_of(tier: ZaruTier) -> TenantTier {
+    match tier {
+        ZaruTier::Free => TenantTier::Free,
+        ZaruTier::Pro => TenantTier::Pro,
+        ZaruTier::Business => TenantTier::Business,
+        ZaruTier::Enterprise => TenantTier::Enterprise,
+    }
+}
+
+/// [`TenantQuotaService::resolve_tier`]: a person's own tenant is held to
+/// its person's tier, any other to its own subscription's.
+pub(crate) async fn quota_tier(
+    person_tiers: &dyn PersonTiers,
+    billing_repo: &dyn BillingRepository,
+    tenant_id: &TenantId,
+) -> Result<TenantTier, QuotaError> {
+    match tier_of_personal_tenant(person_tiers, tenant_id)
+        .await
+        .map_err(|e| QuotaError::Repository(e.to_string()))?
+    {
+        Some(tier) => Ok(tenant_tier_of(tier)),
+        None => resolve_tier_from_subscription(billing_repo, tenant_id).await,
+    }
+}
+
 pub struct TenantQuotaService {
     tenant_repo: Arc<dyn TenantRepository>,
     billing_repo: Arc<dyn BillingRepository>,
+    person_tiers: Arc<dyn PersonTiers>,
     agent_repo: Arc<dyn AgentRepository>,
     execution_repo: Arc<dyn ExecutionRepository>,
     event_bus: Arc<EventBus>,
@@ -84,6 +114,7 @@ impl TenantQuotaService {
     pub fn new(
         tenant_repo: Arc<dyn TenantRepository>,
         billing_repo: Arc<dyn BillingRepository>,
+        person_tiers: Arc<dyn PersonTiers>,
         agent_repo: Arc<dyn AgentRepository>,
         execution_repo: Arc<dyn ExecutionRepository>,
         event_bus: Arc<EventBus>,
@@ -91,19 +122,27 @@ impl TenantQuotaService {
         Self {
             tenant_repo,
             billing_repo,
+            person_tiers,
             agent_repo,
             execution_repo,
             event_bus,
         }
     }
 
-    /// Resolve the tenant's tier from its subscription row. When no
-    /// subscription exists or it is not Active/Trialing, fall back to Free.
+    /// The tier the tenant is held to. A person's own tenant (`u-{hex}`)
+    /// is held to its person's tier ([`crate::application::person_tier`]):
+    /// the highest of their own subscription and their active teams'. Any
+    /// other tenant is held to its own subscription's tier.
     pub(crate) async fn resolve_tier(
         &self,
         tenant_id: &TenantId,
     ) -> Result<TenantTier, QuotaError> {
-        resolve_tier_from_subscription(self.billing_repo.as_ref(), tenant_id).await
+        quota_tier(
+            self.person_tiers.as_ref(),
+            self.billing_repo.as_ref(),
+            tenant_id,
+        )
+        .await
     }
 
     /// Check whether deploying a new agent would exceed the tenant's `max_agents` quota.
@@ -392,4 +431,64 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires AgentRepository + ExecutionRepository fakes with full trait surface; tier-resolution logic covered above"]
     async fn check_agent_quota_end_to_end_reads_subscription_tier() {}
+
+    // ── A person's own tenant is held to its person's tier (AEGIS ADR-081,
+    //    Update of 2026-12-12) ─────────────────────────────────────────────
+
+    /// The person's tier as a table: a Business team's member, and a Free
+    /// person.
+    struct PersonTierTable;
+
+    #[async_trait]
+    impl crate::application::person_tier::PersonTiers for PersonTierTable {
+        async fn tier_of(
+            &self,
+            user_id: &str,
+        ) -> Result<crate::domain::iam::ZaruTier, crate::application::person_tier::PersonTierError>
+        {
+            Ok(match user_id {
+                BUSINESS_MEMBER => crate::domain::iam::ZaruTier::Business,
+                _ => crate::domain::iam::ZaruTier::Free,
+            })
+        }
+    }
+
+    const BUSINESS_MEMBER: &str = "44444444-2222-3333-4444-555555555555";
+    const FREE_PERSON: &str = "55555555-2222-3333-4444-555555555555";
+
+    /// A Business team's member, with no subscription of their own: their
+    /// personal tenant gets Business quotas.
+    #[tokio::test]
+    async fn a_business_members_personal_tenant_gets_business_quotas() {
+        let personal = TenantId::for_consumer_user(BUSINESS_MEMBER).unwrap();
+        let tier = quota_tier(&PersonTierTable, &FakeBillingRepo::default(), &personal)
+            .await
+            .unwrap();
+        assert_eq!(tier, TenantTier::Business);
+        assert_eq!(
+            TenantQuotas::for_tier(&tier).max_agents,
+            TenantQuotas::for_tier(&TenantTier::Business).max_agents
+        );
+    }
+
+    /// A Free person's personal tenant stays Free.
+    #[tokio::test]
+    async fn a_free_persons_personal_tenant_stays_free() {
+        let personal = TenantId::for_consumer_user(FREE_PERSON).unwrap();
+        let tier = quota_tier(&PersonTierTable, &FakeBillingRepo::default(), &personal)
+            .await
+            .unwrap();
+        assert_eq!(tier, TenantTier::Free);
+        assert_eq!(TenantQuotas::for_tier(&tier).max_agents, 5);
+    }
+
+    /// A team's tenant is held to its own subscription, not to any person.
+    #[tokio::test]
+    async fn a_team_tenant_is_held_to_its_own_subscription() {
+        let team = TenantId::new("t-0123456789abcdef0123456789abcdef").unwrap();
+        let billing = FakeBillingRepo::default();
+        billing.set(&team, TenantTier::Pro, SubscriptionStatus::Active);
+        let tier = quota_tier(&PersonTierTable, &billing, &team).await.unwrap();
+        assert_eq!(tier, TenantTier::Pro);
+    }
 }
