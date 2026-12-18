@@ -4577,7 +4577,11 @@ impl CredentialManagementService for StandardCredentialManagementService {
         binding.revoke();
         self.repo.save(&binding).await?;
 
-        // Delete the secret from OpenBao — ignore NotFound errors (already gone).
+        // Deleting the binding owes its secret's delete in the same
+        // transaction (ADR-164, Update of 2026-12-10); a drain on any node
+        // does it until the vault confirms. The delete here is only the
+        // fast path: whatever it does not finish, the drain does.
+        self.repo.delete(binding_id).await?;
         let _ = self
             .secrets
             .delete_secret(
@@ -4586,8 +4590,6 @@ impl CredentialManagementService for StandardCredentialManagementService {
                 &AccessContext::system("aegis-credential-service"),
             )
             .await;
-
-        self.repo.delete(binding_id).await?;
 
         self.event_bus
             .publish_credential_event(CredentialEvent::CredentialRevoked {

@@ -1,0 +1,109 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! The pending vault deletes in PostgreSQL (migration 077; ADR-164, Update
+//! of 2026-12-10): written by the transaction that deletes the owning
+//! record ([`enqueue`]), claimed with `FOR UPDATE SKIP LOCKED` by any
+//! node's drain.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use sqlx::{PgConnection, PgPool, Row};
+use uuid::Uuid;
+
+use crate::application::vault_delete_outbox::{PendingVaultDelete, VaultDeleteQueue};
+
+pub const ENQUEUE_SQL: &str = "INSERT INTO pending_vault_deletes (mount, path, prefix) \
+     VALUES ($1, $2, $3) ON CONFLICT (mount, path, prefix) DO NOTHING";
+
+/// Due rows no live claim holds, taken for this node for the lease. The
+/// inner SELECT skips the rows another claim has locked, so two concurrent
+/// claims never return the same row.
+pub const CLAIM_SQL: &str = "UPDATE pending_vault_deletes p \
+     SET claimed_by = $1, claimed_until = $2 + make_interval(secs => $4), attempts = p.attempts + 1 \
+     FROM (SELECT id FROM pending_vault_deletes \
+           WHERE next_attempt_at <= $2 AND (claimed_until IS NULL OR claimed_until < $2) \
+           ORDER BY next_attempt_at, enqueued_at LIMIT $3 FOR UPDATE SKIP LOCKED) due \
+     WHERE p.id = due.id \
+     RETURNING p.id, p.mount, p.path, p.prefix, p.attempts - 1 AS attempts";
+
+pub const COMPLETE_SQL: &str = "DELETE FROM pending_vault_deletes WHERE id = $1";
+
+pub const RETRY_LATER_SQL: &str = "UPDATE pending_vault_deletes \
+     SET claimed_by = NULL, claimed_until = NULL, next_attempt_at = $3, last_error = $2 \
+     WHERE id = $1";
+
+/// Owe the delete of `path` in `mount` (every entry under it when
+/// `prefix`), in the caller's transaction.
+pub async fn enqueue(
+    conn: &mut PgConnection,
+    mount: &str,
+    path: &str,
+    prefix: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(ENQUEUE_SQL)
+        .bind(mount)
+        .bind(path)
+        .bind(prefix)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub struct PgVaultDeleteQueue {
+    pool: PgPool,
+}
+
+impl PgVaultDeleteQueue {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl VaultDeleteQueue for PgVaultDeleteQueue {
+    async fn claim(
+        &self,
+        node: &str,
+        limit: i64,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<PendingVaultDelete>> {
+        let rows = sqlx::query(CLAIM_SQL)
+            .bind(node)
+            .bind(now)
+            .bind(limit)
+            .bind(lease.as_secs_f64())
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| PendingVaultDelete {
+                id: r.get("id"),
+                mount: r.get("mount"),
+                path: r.get("path"),
+                prefix: r.get("prefix"),
+                attempts: r.get("attempts"),
+            })
+            .collect())
+    }
+
+    async fn complete(&self, id: Uuid) -> anyhow::Result<()> {
+        sqlx::query(COMPLETE_SQL)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn retry_later(&self, id: Uuid, error: &str, next: DateTime<Utc>) -> anyhow::Result<()> {
+        sqlx::query(RETRY_LATER_SQL)
+            .bind(id)
+            .bind(error)
+            .bind(next)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}

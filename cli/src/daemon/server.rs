@@ -2727,6 +2727,39 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 ),
             ),
         );
+        // The vault deletes owed by deleted records are done by every node,
+        // each claiming its own rows (migration 077).
+        let drain = Arc::new(
+            aegis_orchestrator_core::application::vault_delete_outbox::VaultDeleteDrain::new(
+                secrets_manager.secret_store(),
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::repositories::postgres_vault_delete_queue::PgVaultDeleteQueue::new(
+                        pool.clone(),
+                    ),
+                ),
+                config.spec.node.id.clone(),
+            ),
+        );
+        duty_runner.register_node_duty(
+            "vault-delete-drain",
+            aegis_orchestrator_core::application::cluster::DutySchedule::every(
+                aegis_orchestrator_core::application::vault_delete_outbox::DRAIN_INTERVAL,
+            ),
+            move || {
+                let drain = drain.clone();
+                async move {
+                    match drain.drain_once(chrono::Utc::now()).await {
+                        Ok(report) if report.retried > 0 => warn!(
+                            retried = report.retried,
+                            completed = report.completed,
+                            "vault deletes owed could not all be done; each is retried after its backoff"
+                        ),
+                        Ok(_) => {}
+                        Err(e) => warn!(error = %e, "the vault delete drain could not run"),
+                    }
+                }
+            },
+        );
         duty_runner.register(
             aegis_orchestrator_core::domain::cluster_membership::ClusterDutyName::VAULT_ORPHAN_REPORT,
             aegis_orchestrator_core::application::cluster::DutySchedule::every(

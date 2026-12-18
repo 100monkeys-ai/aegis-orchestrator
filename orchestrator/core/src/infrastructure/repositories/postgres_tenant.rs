@@ -139,6 +139,10 @@ impl TenantRepository for PostgresTenantRepository {
             None
         };
 
+        let failed = |e: sqlx::Error| {
+            RepositoryError::Database(format!("Failed to update tenant status: {e}"))
+        };
+        let mut tx = self.pool.begin().await.map_err(failed)?;
         sqlx::query(
             r#"
             UPDATE tenants
@@ -149,9 +153,19 @@ impl TenantRepository for PostgresTenantRepository {
         .bind(slug.as_str())
         .bind(status_to_str(status))
         .bind(deleted_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| RepositoryError::Database(format!("Failed to update tenant status: {e}")))?;
+        .map_err(failed)?;
+        // A deleted tenant's whole tree in the vault is owed in the same
+        // transaction (migration 077).
+        if matches!(status, TenantStatus::Deleted) {
+            if let Some((mount, path)) = crate::application::vault_delete_outbox::owned_tree(slug) {
+                super::postgres_vault_delete_queue::enqueue(&mut tx, &mount, &path, true)
+                    .await
+                    .map_err(failed)?;
+            }
+        }
+        tx.commit().await.map_err(failed)?;
 
         Ok(())
     }

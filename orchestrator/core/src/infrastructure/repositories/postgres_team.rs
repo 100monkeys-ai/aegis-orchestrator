@@ -206,11 +206,26 @@ impl TeamRepository for PgTeamRepository {
     }
 
     async fn delete(&self, id: &TeamId) -> Result<(), RepositoryError> {
-        sqlx::query("DELETE FROM teams WHERE id = $1")
-            .bind(id.0)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        // The team's whole tree in the vault is owed in the same transaction
+        // (migration 077).
+        let db = |e: sqlx::Error| RepositoryError::Database(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let gone: Option<String> =
+            sqlx::query_scalar("DELETE FROM teams WHERE id = $1 RETURNING tenant_id")
+                .bind(id.0)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db)?;
+        if let Some(tree) = gone
+            .and_then(|t| TenantId::from_string(&t).ok())
+            .as_ref()
+            .and_then(crate::application::vault_delete_outbox::owned_tree)
+        {
+            super::postgres_vault_delete_queue::enqueue(&mut tx, &tree.0, &tree.1, true)
+                .await
+                .map_err(db)?;
+        }
+        tx.commit().await.map_err(db)?;
         Ok(())
     }
 }

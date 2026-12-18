@@ -39,7 +39,7 @@ pub struct WebhookSourceService {
 /// Where a source's secret lives: `webhooks/<name>` in the tenant's own
 /// store (a team's under its `teams/<tenant>/`, a person's under
 /// `users/<tenant>/`).
-fn secret_path(tenant: &TenantId, name: &str) -> SecretPath {
+pub fn secret_path(tenant: &TenantId, name: &str) -> SecretPath {
     let inner = if tenant.as_str().starts_with("u-") {
         format!("users/{}/webhooks/{name}", tenant.as_str())
     } else {

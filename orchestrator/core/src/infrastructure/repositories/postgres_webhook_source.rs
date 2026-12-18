@@ -107,13 +107,28 @@ impl WebhookSourceRepository for PgWebhookSourceRepository {
     }
 
     async fn delete(&self, tenant: &TenantId, name: &str) -> Result<bool, RepositoryError> {
+        // The source's secret is owed in the same transaction (migration 077).
+        let mut tx = self.pool.begin().await.map_err(db)?;
         let done = sqlx::query(DELETE_SQL)
             .bind(tenant.as_str())
             .bind(name)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db)?;
-        Ok(done.rows_affected() > 0)
+        let deleted = done.rows_affected() > 0;
+        if deleted {
+            let at = crate::application::webhook_source_service::secret_path(tenant, name);
+            super::postgres_vault_delete_queue::enqueue(
+                &mut tx,
+                &at.effective_mount(),
+                &at.path,
+                false,
+            )
+            .await
+            .map_err(db)?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(deleted)
     }
 
     async fn tenants_for(&self, name: &str) -> Result<Vec<TenantId>, RepositoryError> {
