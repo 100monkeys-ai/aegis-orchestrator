@@ -135,6 +135,11 @@ pub fn router(state: EdgeApiState) -> Router {
                 .put(update_provider_state)
                 .delete(archive_provider_state),
         )
+        .route("/v1/provider-states/{name}/plan", post(plan_provider_state))
+        .route(
+            "/v1/provider-states/{name}/apply",
+            post(apply_provider_state),
+        )
         .route(
             "/v1/provider-registrations",
             get(list_provider_registrations).post(create_provider_registration),
@@ -1308,7 +1313,7 @@ mod tests {
     async fn every_edge_and_state_action_route_runs_an_envelope_through_seal() {
         use crate::api::rest::sealed::SEALED_ROUTES;
         const VALUE: &str = "11111111-2222-3333-4444-555555555555";
-        assert_eq!(SEALED_ROUTES.len(), 30);
+        assert_eq!(SEALED_ROUTES.len(), 32);
         for route in SEALED_ROUTES {
             let uri = route
                 .path
@@ -1364,7 +1369,7 @@ mod tests {
     async fn every_edge_and_state_action_route_refuses_a_bearer_without_an_envelope() {
         use crate::api::rest::sealed::SEALED_ROUTES;
         const VALUE: &str = "11111111-2222-3333-4444-555555555555";
-        assert_eq!(SEALED_ROUTES.len(), 30);
+        assert_eq!(SEALED_ROUTES.len(), 32);
         for route in SEALED_ROUTES {
             let uri = route
                 .path
@@ -1453,6 +1458,54 @@ mod tests {
             plain_paths.is_empty(),
             "bearer paths remain: {plain_paths:?}"
         );
+    }
+
+    /// A provider state is planned and applied over REST as a host state
+    /// is (ADR-157 D11): the route takes a SEAL envelope calling
+    /// `aegis.provider_state.plan` or `apply` with its name, and runs it
+    /// through the tool's pipeline, where the apply's approval card is.
+    #[tokio::test]
+    async fn a_provider_state_is_planned_and_applied_through_seal() {
+        for (uri, tool) in [
+            (
+                "/v1/provider-states/edge-lb/plan",
+                "aegis.provider_state.plan",
+            ),
+            (
+                "/v1/provider-states/edge-lb/apply",
+                "aegis.provider_state.apply",
+            ),
+        ] {
+            let pipeline = Arc::new(RecordingPipeline::default());
+            let status = send(
+                sealed_router(pipeline.clone()),
+                "POST",
+                uri,
+                envelope(tool, serde_json::json!({ "name": "edge-lb" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "POST {uri} did not run {tool}");
+            let calls = pipeline.calls.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "POST {uri} ran {} sealed calls",
+                calls.len()
+            );
+            assert_eq!(calls[0]["params"]["name"], tool, "POST {uri}");
+
+            // Signed for another state, it never reaches the pipeline.
+            let pipeline = Arc::new(RecordingPipeline::default());
+            let status = send(
+                sealed_router(pipeline.clone()),
+                "POST",
+                uri,
+                envelope(tool, serde_json::json!({ "name": "platform-dns" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{tool} at {uri}");
+            assert!(pipeline.calls.lock().unwrap().is_empty());
+        }
     }
 
     /// The workspace's vault is listed, written and deleted through SEAL:
@@ -2197,6 +2250,39 @@ async fn apply_host_state(
     route_action(
         s.sealed.as_deref(),
         "aegis.host_state.apply",
+        &[("name", name.as_str())],
+        &body,
+    )
+    .await
+}
+
+/// `aegis.provider_state.plan` over REST: the route takes a SEAL envelope
+/// calling the tool and runs it through the tool's pipeline.
+async fn plan_provider_state(
+    State(s): State<EdgeApiState>,
+    Path(name): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    route_action(
+        s.sealed.as_deref(),
+        "aegis.provider_state.plan",
+        &[("name", name.as_str())],
+        &body,
+    )
+    .await
+}
+
+/// `aegis.provider_state.apply` over REST: the route takes a SEAL envelope
+/// calling the tool and runs it through the tool's pipeline, where its
+/// approval card is.
+async fn apply_provider_state(
+    State(s): State<EdgeApiState>,
+    Path(name): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    route_action(
+        s.sealed.as_deref(),
+        "aegis.provider_state.apply",
         &[("name", name.as_str())],
         &body,
     )

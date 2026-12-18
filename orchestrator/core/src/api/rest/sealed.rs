@@ -115,6 +115,8 @@ pub const SEALED_ROUTES: &[SealedRoute] = &[
     route("POST", "/v1/provider-states/validate", "aegis.provider_state.validate", None),
     route("PUT", "/v1/provider-states/{name}", "aegis.provider_state.update", Some("name")),
     route("DELETE", "/v1/provider-states/{name}", "aegis.provider_state.archive", Some("name")),
+    route("POST", "/v1/provider-states/{name}/plan", "aegis.provider_state.plan", Some("name")),
+    route("POST", "/v1/provider-states/{name}/apply", "aegis.provider_state.apply", Some("name")),
     route("POST", "/v1/provider-registrations", "aegis.provider_state.provider.put", None),
     route("PUT", "/v1/provider-registrations/{name}", "aegis.provider_state.provider.put", Some("registration.name")),
     route("DELETE", "/v1/provider-registrations/{name}", "aegis.provider_state.provider.delete", Some("name")),
@@ -528,6 +530,14 @@ mod tests {
         assert_eq!(
             found("DELETE", "/v1/edge/spokes/abc"),
             Some("aegis.edge.spoke.delete")
+        );
+        assert_eq!(
+            found("POST", "/v1/provider-states/edge-lb/plan"),
+            Some("aegis.provider_state.plan")
+        );
+        assert_eq!(
+            found("POST", "/v1/provider-states/edge-lb/apply"),
+            Some("aegis.provider_state.apply")
         );
         // The workspace's vault (Jeshua, 2026-12-14: secrets management in
         // The Vault): the routes beside `/v1/vault/machine-read`.
