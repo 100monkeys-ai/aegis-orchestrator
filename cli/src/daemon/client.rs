@@ -31,6 +31,9 @@ pub struct DaemonClient {
     base_url: String,
     /// Bearer key for the daemon. Prints redacted.
     auth_key: Option<aegis_orchestrator_core::domain::secrets::SensitiveString>,
+    /// The team tenant the calls act in, sent as `X-Tenant-Id`; `None` is
+    /// the caller's own workspace.
+    tenant: Option<String>,
 }
 
 impl DaemonClient {
@@ -50,6 +53,7 @@ impl DaemonClient {
             client,
             base_url,
             auth_key: None,
+            tenant: None,
         })
     }
 
@@ -58,12 +62,29 @@ impl DaemonClient {
         self
     }
 
-    fn request(
+    /// Act in the team workspace `tenant` (a `t-…` tenant id), sent as
+    /// `X-Tenant-Id` on every call; the orchestrator checks the caller is a
+    /// member before it acts there. `None`, or a value that is not a team's
+    /// tenant id, sends no header: the caller's own workspace.
+    pub fn with_tenant(mut self, tenant: Option<String>) -> Self {
+        self.tenant = tenant.filter(|t| t.starts_with("t-"));
+        self
+    }
+
+    /// The API's base URL, e.g. `https://api.myzaru.com:443`.
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub(crate) fn request(
         &self,
         method: reqwest::Method,
         url: impl reqwest::IntoUrl,
     ) -> reqwest::RequestBuilder {
-        let builder = self.client.request(method, url);
+        let mut builder = self.client.request(method, url);
+        if let Some(ref tenant) = self.tenant {
+            builder = builder.header("X-Tenant-Id", tenant);
+        }
         if let Some(ref key) = self.auth_key {
             // Read to send as the bearer header.
             builder.header(
@@ -427,79 +448,6 @@ impl DaemonClient {
                 None
             }
         }))
-    }
-
-    // ── Secrets ──────────────────────────────────────────────────────────────
-
-    pub async fn put_secret(&self, path: &str, data: serde_json::Value) -> Result<()> {
-        let url = format!("{}/v1/secrets/{}", self.base_url, path);
-        let response = self
-            .request(reqwest::Method::PUT, &url)
-            .json(&data)
-            .send()
-            .await
-            .context("Failed to write secret")?;
-
-        if !response.status().is_success() {
-            let err = response.text().await.unwrap_or_default();
-            anyhow::bail!("Failed to write secret at '{path}': {err}");
-        }
-        Ok(())
-    }
-
-    pub async fn get_secret(&self, path: &str) -> Result<serde_json::Value> {
-        let url = format!("{}/v1/secrets/{}", self.base_url, path);
-        let response = self
-            .request(reqwest::Method::GET, &url)
-            .send()
-            .await
-            .context("Failed to read secret")?;
-
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            anyhow::bail!("Secret not found at '{path}'");
-        }
-        if !response.status().is_success() {
-            let err = response.text().await.unwrap_or_default();
-            anyhow::bail!("Failed to read secret at '{path}': {err}");
-        }
-        response
-            .json()
-            .await
-            .context("Failed to parse secret response")
-    }
-
-    /// The platform's secret paths, `{"paths": [...], "count": n}`.
-    pub async fn list_secrets(&self) -> Result<serde_json::Value> {
-        let url = format!("{}/v1/secrets", self.base_url);
-        let response = self
-            .request(reqwest::Method::GET, &url)
-            .send()
-            .await
-            .context("Failed to list secrets")?;
-
-        if !response.status().is_success() {
-            let err = response.text().await.unwrap_or_default();
-            anyhow::bail!("Failed to list secrets: {err}");
-        }
-        response
-            .json()
-            .await
-            .context("Failed to parse list response")
-    }
-
-    pub async fn delete_secret(&self, path: &str) -> Result<()> {
-        let url = format!("{}/v1/secrets/{}", self.base_url, path);
-        let response = self
-            .request(reqwest::Method::DELETE, &url)
-            .send()
-            .await
-            .context("Failed to delete secret")?;
-
-        if !response.status().is_success() {
-            let err = response.text().await.unwrap_or_default();
-            anyhow::bail!("Failed to delete secret at '{path}': {err}");
-        }
-        Ok(())
     }
 
     // ── Credentials ───────────────────────────────────────────────────────────
@@ -1601,6 +1549,55 @@ mod debug_tests {
             auth.as_deref(),
             Some("Bearer Mk7-daemon-client-bearer-marker"),
             "the daemon client presented a different bearer token than the key given"
+        );
+    }
+
+    type SeenTenant = std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>;
+
+    async fn record_tenant(
+        axum::extract::State(seen): axum::extract::State<SeenTenant>,
+        headers: axum::http::HeaderMap,
+    ) -> axum::Json<serde_json::Value> {
+        seen.lock().unwrap().push(
+            headers
+                .get("x-tenant-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+        );
+        axum::Json(serde_json::json!([]))
+    }
+
+    /// In a team workspace every call names the team's tenant as
+    /// `X-Tenant-Id` (decision D5); in the person's own, none.
+    #[tokio::test]
+    async fn daemon_client_names_the_team_workspace_on_every_call() {
+        let seen: SeenTenant = Default::default();
+        let app = axum::Router::new()
+            .route("/v1/agents", axum::routing::get(record_tenant))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let team = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+        for tenant in [
+            Some(team.to_string()),
+            None,
+            Some("u-not-a-team".to_string()),
+        ] {
+            super::DaemonClient::new("127.0.0.1", addr.port())
+                .unwrap()
+                .with_auth("k".to_string())
+                .with_tenant(tenant)
+                .list_agents()
+                .await
+                .expect("served");
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Some(team.to_string()), None, None],
+            "the team workspace was not named, or a value that is not a team's was sent"
         );
     }
 

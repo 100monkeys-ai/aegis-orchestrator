@@ -17,7 +17,9 @@ use crate::output::{render_serialized, OutputFormat};
 
 #[derive(Debug, Subcommand)]
 pub enum AuthCommand {
-    /// Authenticate with an AEGIS environment using your browser.
+    /// Authenticate with an AEGIS environment using your browser: as a
+    /// person (your own and your teams' workspaces), or with `--operator`
+    /// as a platform operator.
     Login {
         /// Environment hostname (e.g. dev.100monkeys.ai).
         /// Auth endpoint is derived as `https://auth.<hostname>`, API as `https://api.<hostname>`.
@@ -27,6 +29,10 @@ pub enum AuthCommand {
         /// Exit non-zero if not already authenticated (for CI/CD pipelines).
         #[arg(long)]
         non_interactive: bool,
+        /// Sign in as a platform operator (the aegis-system realm) instead
+        /// of as a person (the zaru-consumer realm).
+        #[arg(long)]
+        operator: bool,
     },
     /// Revoke the current session and clear local credentials.
     Logout,
@@ -46,11 +52,12 @@ pub async fn handle_command(command: AuthCommand, output_format: OutputFormat) -
         AuthCommand::Login {
             env,
             non_interactive,
+            operator,
         } => {
             let env = env
                 .or_else(crate::auth::env::aegis_env)
                 .unwrap_or_else(|| "dev.100monkeys.ai".to_string());
-            login(&env, non_interactive).await
+            login(&env, non_interactive, auth::Realm::for_login(operator)).await
         }
         AuthCommand::Logout => logout().await,
         AuthCommand::Status => status(output_format).await,
@@ -59,7 +66,7 @@ pub async fn handle_command(command: AuthCommand, output_format: OutputFormat) -
     }
 }
 
-async fn login(env: &str, non_interactive: bool) -> Result<()> {
+async fn login(env: &str, non_interactive: bool, realm: auth::Realm) -> Result<()> {
     if non_interactive {
         match auth::require_key().await {
             Ok(_) => {
@@ -70,8 +77,13 @@ async fn login(env: &str, non_interactive: bool) -> Result<()> {
         }
     }
 
-    println!("{} Authenticating with {}...", "»".dimmed(), env.cyan());
-    let profile = auth::run_device_flow(env).await?;
+    println!(
+        "{} Authenticating with {} ({})...",
+        "»".dimmed(),
+        env.cyan(),
+        realm.slug()
+    );
+    let profile = auth::run_device_flow(env, realm).await?;
     let profile_name = profile.name.clone();
     let roles = profile.roles.join(", ");
 
@@ -110,9 +122,13 @@ async fn logout() -> Result<()> {
 }
 
 async fn revoke_session(profile: &auth::AegisProfile) -> Result<()> {
+    // The session is ended on the realm it was signed in on.
     let url = format!(
-        "https://auth.{}/realms/aegis-system/protocol/openid-connect/logout",
-        profile.env
+        "{}/logout",
+        auth::realm::oidc_base(
+            &format!("https://auth.{}", profile.env),
+            auth::Realm::from_slug(&profile.realm)?,
+        )
     );
     revoke_session_at(&url, profile).await
 }
@@ -143,6 +159,8 @@ async fn revoke_session_at(url: &str, profile: &auth::AegisProfile) -> Result<()
 struct StatusOutput {
     profile: String,
     env: String,
+    realm: String,
+    workspace: String,
     roles: Vec<String>,
     expires_at: String,
     scope_count: usize,
@@ -166,6 +184,11 @@ async fn status(output_format: OutputFormat) -> Result<()> {
     let output = StatusOutput {
         profile: profile.name.clone(),
         env: profile.env.clone(),
+        realm: profile.realm.clone(),
+        workspace: profile
+            .workspace
+            .clone()
+            .unwrap_or_else(|| "personal".to_string()),
         roles: profile.roles.clone(),
         expires_at: profile.expires_at.to_rfc3339(),
         scope_count: profile.scopes.len(),
@@ -177,6 +200,8 @@ async fn status(output_format: OutputFormat) -> Result<()> {
 
     println!("{:14} {}", "Profile:".dimmed(), output.profile.bold());
     println!("{:14} {}", "Environment:".dimmed(), output.env.cyan());
+    println!("{:14} {}", "Realm:".dimmed(), output.realm);
+    println!("{:14} {}", "Workspace:".dimmed(), output.workspace);
     println!("{:14} {}", "Roles:".dimmed(), output.roles.join(", "));
     println!("{:14} {}", "Expires:".dimmed(), output.expires_at);
     println!("{:14} {}", "Scopes:".dimmed(), output.scope_count);
@@ -248,6 +273,8 @@ mod logout_tests {
         let profile = auth::AegisProfile {
             name: "default".to_string(),
             env: "dev.example.com".to_string(),
+            realm: "aegis-system".to_string(),
+            workspace: None,
             client_id: "aegis-cli".to_string(),
             access_key: "access".into(),
             refresh_key: "Mk7-logout-refresh-marker".into(),

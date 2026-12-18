@@ -48,6 +48,7 @@ pub mod own_server_scope_suffix;
 pub(crate) mod ports;
 pub mod relay_server;
 pub(crate) mod router;
+pub mod seal_client;
 pub mod server;
 pub(crate) mod state;
 pub(crate) mod temporal_helpers;

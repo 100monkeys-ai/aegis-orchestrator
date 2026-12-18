@@ -11,6 +11,15 @@ pub struct AegisProfile {
     pub name: String,
     /// Environment hostname, e.g. "dev.100monkeys.ai"
     pub env: String,
+    /// The Keycloak realm the session was signed in on: `zaru-consumer` for
+    /// a person (the default), `aegis-system` for an operator
+    /// (`aegis auth login --operator`). Refresh and logout use it.
+    pub realm: String,
+    /// The team workspace the CLI acts in, by its tenant id (`t-…`), sent
+    /// as `X-Tenant-Id`; `None` is the person's own workspace. Chosen with
+    /// `aegis workspace use`; the orchestrator checks the membership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     pub client_id: String,
     /// The session's access token. Prints redacted; stored as the bare string.
     pub access_key: aegis_orchestrator_core::domain::secrets::SensitiveString,
@@ -41,7 +50,8 @@ pub fn load_store() -> Result<AuthStore> {
     }
     let raw = std::fs::read(&path).context("Failed to read ~/.aegis/auth.json")?;
     let decrypted = decrypt_store(&raw)?;
-    serde_json::from_slice(&decrypted).context("Failed to parse auth store")
+    serde_json::from_slice(&decrypted)
+        .context("Failed to read the stored session; run 'aegis auth login' again")
 }
 
 pub fn save_store(store: &AuthStore) -> Result<()> {
@@ -134,7 +144,7 @@ mod tests {
 
     /// A profile as `~/.aegis/auth.json` stores it. Captured from the derived
     /// serde form while the keys were `String`s.
-    const PROFILE_FIXTURE: &str = r#"{"name":"default","env":"dev.example.com","client_id":"aegis-cli","access_key":"Mk7-profile-access-key-marker","refresh_key":"Mk7-profile-refresh-key-marker","expires_at":"2026-09-28T00:00:00Z","roles":["user"],"scopes":["openid"]}"#;
+    const PROFILE_FIXTURE: &str = r#"{"name":"default","env":"dev.example.com","realm":"zaru-consumer","workspace":"t-465fa94f-36a6-464b-b82d-88f2bc07b03e","client_id":"aegis-cli","access_key":"Mk7-profile-access-key-marker","refresh_key":"Mk7-profile-refresh-key-marker","expires_at":"2026-09-28T00:00:00Z","roles":["user"],"scopes":["openid"]}"#;
 
     #[test]
     fn aegis_profile_debug_does_not_print_the_keys() {

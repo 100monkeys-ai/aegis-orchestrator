@@ -29,7 +29,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::commands::builtins;
-use crate::daemon::{check_daemon_running, DaemonClient, DaemonStatus};
+use crate::daemon::DaemonClient;
 use crate::output::{render_serialized, structured_output_unsupported, OutputFormat};
 
 const WORKFLOW_GENERATOR_WORKFLOW_NAME: &str = builtins::WORKFLOW_GENERATOR_WORKFLOW_NAME;
@@ -524,28 +524,6 @@ async fn deploy_workflow(
     port: u16,
     output_format: OutputFormat,
 ) -> Result<()> {
-    // Check daemon is running
-    let daemon_status = check_daemon_running(host, port).await;
-    match daemon_status {
-        Ok(DaemonStatus::Running { .. }) => {}
-        Ok(DaemonStatus::Unhealthy { pid, error }) => {
-            println!(
-                "{}",
-                format!("⚠ Daemon is running (PID: {pid}) but unhealthy: {error}").yellow()
-            );
-            println!("Run 'aegis daemon status' for more info.");
-            return Ok(());
-        }
-        _ => {
-            println!(
-                "{}",
-                "Workflow deployment requires the daemon to be running.".red()
-            );
-            println!("Run 'aegis daemon start' to start the daemon.");
-            return Ok(());
-        }
-    }
-
     if !output_format.is_structured() {
         println!("{}", "📤 Deploying workflow...".cyan());
         println!("   File: {}", file.display());
@@ -566,8 +544,7 @@ async fn deploy_workflow(
     let workflow_name = workflow.metadata.name.clone();
 
     // Deploy via daemon API
-    let auth_key = crate::auth::require_key().await?;
-    let client = DaemonClient::new(host, port)?.with_auth(auth_key);
+    let client = crate::auth::api_client(host, port).await?;
     client
         .deploy_workflow_with_force_and_scope(&file, force, scope.as_deref())
         .await
@@ -599,20 +576,6 @@ async fn run_workflow(
     port: u16,
     output_format: OutputFormat,
 ) -> Result<()> {
-    // Check daemon is running
-    let daemon_status = check_daemon_running(host, port).await;
-    match daemon_status {
-        Ok(DaemonStatus::Running { .. }) => {}
-        _ => {
-            println!(
-                "{}",
-                "Workflow execution requires the daemon to be running.".red()
-            );
-            println!("Run 'aegis daemon start' to start the daemon.");
-            return Ok(());
-        }
-    }
-
     // Parse input parameters
     let mut input_params = serde_json::Map::new();
 
@@ -658,8 +621,7 @@ async fn run_workflow(
     }
 
     // Start execution via daemon API
-    let auth_key = crate::auth::require_key().await?;
-    let client = DaemonClient::new(host, port)?.with_auth(auth_key);
+    let client = crate::auth::api_client(host, port).await?;
     let blackboard = parse_optional_object_input(request.blackboard, "workflow blackboard").await?;
     let execution_id = client
         .run_workflow(
@@ -812,35 +774,13 @@ async fn generate_workflow(
         return structured_output_unsupported("aegis workflow generate --follow", output_format);
     }
 
-    let daemon_status = check_daemon_running(host, port).await;
-    match daemon_status {
-        Ok(DaemonStatus::Running { .. }) => {}
-        Ok(DaemonStatus::Unhealthy { pid, error }) => {
-            println!(
-                "{}",
-                format!("⚠ Daemon is running (PID: {pid}) but unhealthy: {error}").yellow()
-            );
-            println!("Run 'aegis daemon status' for more info.");
-            return Ok(());
-        }
-        _ => {
-            println!(
-                "{}",
-                "Workflow generation requires the daemon to be running.".red()
-            );
-            println!("Run 'aegis daemon start' to start the daemon.");
-            return Ok(());
-        }
-    }
-
     let templates_root = builtins::resolve_templates_root(config_path);
     let generated_root = builtins::resolve_generated_root(config_path);
     let generated_workflows_root = generated_root.join("workflows");
     let generated_agents_root = generated_root.join("agents");
     builtins::sync_generator_templates_to_disk(&templates_root)?;
 
-    let auth_key = crate::auth::require_key().await?;
-    let client = DaemonClient::new(host, port)?.with_auth(auth_key);
+    let client = crate::auth::api_client(host, port).await?;
     // Ensure built-ins are deployed (but don't force overwrite unless it's an update)
     builtins::deploy_all_builtins(&client, false).await?;
 
@@ -916,22 +856,7 @@ async fn list_workflows(
     port: u16,
     output_format: OutputFormat,
 ) -> Result<()> {
-    // Check daemon is running
-    let daemon_status = check_daemon_running(host, port).await;
-    match daemon_status {
-        Ok(DaemonStatus::Running { .. }) => {}
-        _ => {
-            println!(
-                "{}",
-                "Listing workflows requires the daemon to be running.".red()
-            );
-            println!("Run 'aegis daemon start' to start the daemon.");
-            return Ok(());
-        }
-    }
-
-    let auth_key = crate::auth::require_key().await?;
-    let client = DaemonClient::new(host, port)?.with_auth(auth_key);
+    let client = crate::auth::api_client(host, port).await?;
     let workflows = client
         .list_workflows_with_scope(scope.as_deref(), visible)
         .await
@@ -1023,19 +948,6 @@ async fn change_workflow_scope(
     port: u16,
     output_format: OutputFormat,
 ) -> Result<()> {
-    let daemon_status = check_daemon_running(host, port).await;
-    match daemon_status {
-        Ok(DaemonStatus::Running { .. }) => {}
-        _ => {
-            println!(
-                "{}",
-                "Workflow scope changes require the daemon to be running.".red()
-            );
-            println!("Run 'aegis daemon start' to start the daemon.");
-            return Ok(());
-        }
-    }
-
     if !output_format.is_structured() {
         let action = if direction == "promote" {
             "Promoting"
@@ -1049,8 +961,7 @@ async fn change_workflow_scope(
         println!();
     }
 
-    let auth_key = crate::auth::require_key().await?;
-    let client = DaemonClient::new(host, port)?.with_auth(auth_key);
+    let client = crate::auth::api_client(host, port).await?;
     let result = client
         .change_workflow_scope(&name_or_id, &to)
         .await
@@ -1093,21 +1004,7 @@ async fn list_workflow_executions(
     port: u16,
     output_format: OutputFormat,
 ) -> Result<()> {
-    let daemon_status = check_daemon_running(host, port).await;
-    match daemon_status {
-        Ok(DaemonStatus::Running { .. }) => {}
-        _ => {
-            println!(
-                "{}",
-                "Listing workflow executions requires the daemon to be running.".red()
-            );
-            println!("Run 'aegis daemon start' to start the daemon.");
-            return Ok(());
-        }
-    }
-
-    let auth_key = crate::auth::require_key().await?;
-    let client = DaemonClient::new(host, port)?.with_auth(auth_key);
+    let client = crate::auth::api_client(host, port).await?;
     let workflow_id = match workflow {
         Some(ref raw) if Uuid::parse_str(raw).is_ok() => Some(Uuid::parse_str(raw)?),
         Some(raw) => client
@@ -1192,22 +1089,7 @@ async fn describe_workflow(
     host: &str,
     port: u16,
 ) -> Result<()> {
-    // Check daemon is running
-    let daemon_status = check_daemon_running(host, port).await;
-    match daemon_status {
-        Ok(DaemonStatus::Running { .. }) => {}
-        _ => {
-            println!(
-                "{}",
-                "Describing workflows requires the daemon to be running.".red()
-            );
-            println!("Run 'aegis daemon start' to start the daemon.");
-            return Ok(());
-        }
-    }
-
-    let auth_key = crate::auth::require_key().await?;
-    let client = DaemonClient::new(host, port)?.with_auth(auth_key);
+    let client = crate::auth::api_client(host, port).await?;
     let value = client
         .describe_workflow(&name)
         .await
@@ -1236,20 +1118,6 @@ async fn stream_workflow_logs(
     host: &str,
     port: u16,
 ) -> Result<()> {
-    // Check daemon is running
-    let daemon_status = check_daemon_running(host, port).await;
-    match daemon_status {
-        Ok(DaemonStatus::Running { .. }) => {}
-        _ => {
-            println!(
-                "{}",
-                "Streaming logs requires the daemon to be running.".red()
-            );
-            println!("Run 'aegis daemon start' to start the daemon.");
-            return Ok(());
-        }
-    }
-
     println!("{}", "📡 Streaming workflow logs...".cyan());
     println!("   Execution ID: {execution_id}");
     if transitions_only {
@@ -1263,8 +1131,7 @@ async fn stream_workflow_logs(
     }
     println!();
 
-    let auth_key = crate::auth::require_key().await?;
-    let client = DaemonClient::new(host, port)?.with_auth(auth_key);
+    let client = crate::auth::api_client(host, port).await?;
     let options = crate::daemon::client::WorkflowLogOptions {
         transitions_only,
         errors_only,
@@ -1298,21 +1165,7 @@ async fn get_workflow_execution(
     port: u16,
     output_format: OutputFormat,
 ) -> Result<()> {
-    let daemon_status = check_daemon_running(host, port).await;
-    match daemon_status {
-        Ok(DaemonStatus::Running { .. }) => {}
-        _ => {
-            println!(
-                "{}",
-                "Workflow execution status requires the daemon to be running.".red()
-            );
-            println!("Run 'aegis daemon start' to start the daemon.");
-            return Ok(());
-        }
-    }
-
-    let auth_key = crate::auth::require_key().await?;
-    let client = DaemonClient::new(host, port)?.with_auth(auth_key);
+    let client = crate::auth::api_client(host, port).await?;
     let execution = client
         .get_workflow_execution(execution_id)
         .await
@@ -1349,8 +1202,7 @@ async fn signal_workflow_execution(
     port: u16,
     output_format: OutputFormat,
 ) -> Result<()> {
-    let auth_key = crate::auth::require_key().await?;
-    let client = DaemonClient::new(host, port)?.with_auth(auth_key);
+    let client = crate::auth::api_client(host, port).await?;
     client
         .signal_workflow_execution(execution_id, &response)
         .await
@@ -1379,8 +1231,7 @@ async fn cancel_workflow_execution(
     port: u16,
     output_format: OutputFormat,
 ) -> Result<()> {
-    let auth_key = crate::auth::require_key().await?;
-    let client = DaemonClient::new(host, port)?.with_auth(auth_key);
+    let client = crate::auth::api_client(host, port).await?;
     client
         .cancel_workflow_execution(execution_id)
         .await
@@ -1409,8 +1260,7 @@ async fn remove_workflow_execution(
     port: u16,
     output_format: OutputFormat,
 ) -> Result<()> {
-    let auth_key = crate::auth::require_key().await?;
-    let client = DaemonClient::new(host, port)?.with_auth(auth_key);
+    let client = crate::auth::api_client(host, port).await?;
     client
         .remove_workflow_execution(execution_id)
         .await
@@ -1441,20 +1291,6 @@ async fn delete_workflow(
     port: u16,
     output_format: OutputFormat,
 ) -> Result<()> {
-    // Check daemon is running
-    let daemon_status = check_daemon_running(host, port).await;
-    match daemon_status {
-        Ok(DaemonStatus::Running { .. }) => {}
-        _ => {
-            println!(
-                "{}",
-                "Deleting workflows requires the daemon to be running.".red()
-            );
-            println!("Run 'aegis daemon start' to start the daemon.");
-            return Ok(());
-        }
-    }
-
     // Confirmation prompt — run blocking stdin/stdout I/O on a dedicated
     // thread so we don't park the Tokio executor while waiting for user input.
     if output_format.is_structured() && !skip_confirmation {
@@ -1492,8 +1328,7 @@ async fn delete_workflow(
         }
     }
 
-    let auth_key = crate::auth::require_key().await?;
-    let client = DaemonClient::new(host, port)?.with_auth(auth_key);
+    let client = crate::auth::api_client(host, port).await?;
     client
         .delete_workflow(&name)
         .await

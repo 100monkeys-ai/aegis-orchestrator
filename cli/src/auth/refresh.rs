@@ -5,6 +5,7 @@ use chrono::Utc;
 use serde::Deserialize;
 
 use super::profile::AegisProfile;
+use super::realm::{oidc_base, Realm};
 
 const CLIENT_ID: &str = "aegis-cli";
 
@@ -18,12 +19,16 @@ struct TokenResponse {
     error_description: Option<String>,
 }
 
+/// The OpenID Connect endpoints of the realm `profile` was signed in on.
+pub(crate) fn profile_oidc_base(profile: &AegisProfile) -> Result<String> {
+    Ok(oidc_base(
+        &format!("https://auth.{}", profile.env),
+        Realm::from_slug(&profile.realm)?,
+    ))
+}
+
 pub async fn refresh_token(profile: &AegisProfile) -> Result<AegisProfile> {
-    let auth_base = format!(
-        "https://auth.{}/realms/aegis-system/protocol/openid-connect",
-        profile.env
-    );
-    refresh_token_at(&auth_base, profile).await
+    refresh_token_at(&profile_oidc_base(profile)?, profile).await
 }
 
 /// Refresh against the OpenID Connect endpoints under `auth_base`.
@@ -76,15 +81,15 @@ pub(crate) async fn refresh_token_at(
         .split_whitespace()
         .map(String::from)
         .collect();
-    let roles: Vec<String> = scopes
-        .iter()
-        .filter(|s| s.starts_with("aegis:"))
-        .cloned()
-        .collect();
+    let roles = super::device_flow::roles_of_access_token(&access_key);
 
+    // Keycloak issues a new refresh token on every refresh; it is kept in
+    // place of the old one.
     Ok(AegisProfile {
         name: profile.name.clone(),
         env: profile.env.clone(),
+        realm: profile.realm.clone(),
+        workspace: profile.workspace.clone(),
         client_id: profile.client_id.clone(),
         access_key: access_key.into(),
         refresh_key: refresh_key.into(),
@@ -133,6 +138,8 @@ mod tests {
         let profile = AegisProfile {
             name: "default".to_string(),
             env: "dev.example.com".to_string(),
+            realm: "aegis-system".to_string(),
+            workspace: None,
             client_id: "aegis-cli".to_string(),
             access_key: "old-access".into(),
             refresh_key: "Mk7-refresh-grant-marker".into(),
@@ -155,5 +162,60 @@ mod tests {
             Some("Mk7-refresh-grant-marker"),
             "the refresh grant carried a different refresh token than the one held"
         );
+    }
+
+    fn consumer_profile() -> AegisProfile {
+        AegisProfile {
+            name: "myzaru.com".to_string(),
+            env: "myzaru.com".to_string(),
+            realm: "zaru-consumer".to_string(),
+            workspace: Some("t-465fa94f-36a6-464b-b82d-88f2bc07b03e".to_string()),
+            client_id: "aegis-cli".to_string(),
+            access_key: "old-access".into(),
+            refresh_key: "Mk7-consumer-refresh-marker".into(),
+            expires_at: Utc::now(),
+            roles: vec![],
+            scopes: vec![],
+        }
+    }
+
+    /// A person's session refreshes on the realm it was signed in on, never
+    /// the operator realm.
+    #[test]
+    fn a_persons_session_refreshes_on_the_consumer_realm() {
+        assert_eq!(
+            profile_oidc_base(&consumer_profile()).unwrap(),
+            "https://auth.myzaru.com/realms/zaru-consumer/protocol/openid-connect"
+        );
+    }
+
+    /// The refreshed session keeps its realm and its workspace, and the new
+    /// refresh token in place of the old one.
+    #[tokio::test]
+    async fn a_refresh_keeps_the_realm_and_workspace_and_the_new_refresh_token() {
+        let seen: Seen = Default::default();
+        let app = axum::Router::new()
+            .route(
+                "/realms/zaru-consumer/protocol/openid-connect/token",
+                axum::routing::post(token_endpoint),
+            )
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let refreshed = refresh_token_at(
+            &format!("http://{addr}/realms/zaru-consumer/protocol/openid-connect"),
+            &consumer_profile(),
+        )
+        .await
+        .expect("the refresh is granted");
+        assert_eq!(refreshed.realm, "zaru-consumer");
+        assert_eq!(
+            refreshed.workspace.as_deref(),
+            Some("t-465fa94f-36a6-464b-b82d-88f2bc07b03e")
+        );
+        assert_eq!(refreshed.refresh_key.expose(), "new-refresh");
     }
 }
