@@ -36,6 +36,37 @@ pub struct PostgresCredentialBindingRepository {
 }
 
 impl PostgresCredentialBindingRepository {
+    /// Attaches to each of `bindings` its grants, in the order they were
+    /// granted, in one statement for all of them: from a member every
+    /// statement is a WAN round trip (AEGIS ADR-152). None when `bindings`
+    /// is empty.
+    async fn attach_grants(&self, bindings: &mut [UserCredentialBinding]) -> anyhow::Result<()> {
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<Uuid> = bindings.iter().map(|b| b.id.0).collect();
+        let rows = sqlx::query(
+            "SELECT * FROM credential_grants WHERE binding_id = ANY($1) ORDER BY granted_at",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to load grants for {} bindings: {e}", ids.len()))?;
+        let mut by_binding: std::collections::HashMap<Uuid, Vec<CredentialGrant>> =
+            std::collections::HashMap::new();
+        for row in &rows {
+            let grant = hydrate_grant(row)?;
+            by_binding
+                .entry(grant.binding_id.0)
+                .or_default()
+                .push(grant);
+        }
+        for binding in bindings {
+            binding.grants = by_binding.remove(&binding.id.0).unwrap_or_default();
+        }
+        Ok(())
+    }
+
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
@@ -446,21 +477,9 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
             return Ok(None);
         };
 
-        let mut binding = hydrate_binding(&row)?;
-
-        // Attach grants
-        let grant_rows = sqlx::query(
-            "SELECT * FROM credential_grants WHERE binding_id = $1 ORDER BY granted_at",
-        )
-        .bind(id.0)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to load grants for binding {}: {e}", id))?;
-
-        for row in &grant_rows {
-            binding.grants.push(hydrate_grant(row)?);
-        }
-
+        let mut binding = [hydrate_binding(&row)?];
+        self.attach_grants(&mut binding).await?;
+        let [binding] = binding;
         Ok(Some(binding))
     }
 
@@ -480,20 +499,11 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
                 tenant_id.as_str()
             )
         })?;
-        let mut bindings = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let mut binding = hydrate_binding(row)?;
-            let grant_rows = sqlx::query(
-                "SELECT * FROM credential_grants WHERE binding_id = $1 ORDER BY granted_at",
-            )
-            .bind(binding.id.0)
-            .fetch_all(&self.pool)
-            .await?;
-            for grant in &grant_rows {
-                binding.grants.push(hydrate_grant(grant)?);
-            }
-            bindings.push(binding);
-        }
+        let mut bindings = rows
+            .iter()
+            .map(hydrate_binding)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        self.attach_grants(&mut bindings).await?;
         Ok(bindings)
     }
 
@@ -537,26 +547,11 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
             )
         })?;
 
-        let mut bindings = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let mut binding = hydrate_binding(row)?;
-            let grant_rows = sqlx::query(
-                "SELECT * FROM credential_grants WHERE binding_id = $1 ORDER BY granted_at",
-            )
-            .bind(binding.id.0)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!("Failed to load grants for binding {}: {e}", binding.id)
-            })?;
-
-            for grow in &grant_rows {
-                binding.grants.push(hydrate_grant(grow)?);
-            }
-
-            bindings.push(binding);
-        }
-
+        let mut bindings = rows
+            .iter()
+            .map(hydrate_binding)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        self.attach_grants(&mut bindings).await?;
         Ok(bindings)
     }
 
