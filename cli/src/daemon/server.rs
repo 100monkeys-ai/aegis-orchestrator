@@ -2474,6 +2474,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             aegis_orchestrator_core::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository::new(),
         ),
     };
+    let standing_choices = tool_approval_repo.clone();
     let tool_approval_service = Arc::new(
         aegis_orchestrator_core::application::tool_approval_service::ToolApprovalService::new(
             tool_approval_repo,
@@ -2792,6 +2793,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         let listing: std::sync::Arc<dyn aegis_orchestrator_core::domain::own_mcp::OwnMcpListing> =
             tool_invocation_service.clone();
         let _ = credentials.set_own_mcp_listing(std::sync::Arc::downgrade(&listing));
+        // AEGIS ADR-137 R10: a renamed own server keeps its standing choices.
+        let _ = credentials.set_approval_policies(standing_choices.clone());
     }
 
     info!(path = %generated_artifacts_root.display(), "Generated manifests will be written to configured path");

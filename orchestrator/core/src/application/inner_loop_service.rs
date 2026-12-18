@@ -155,6 +155,10 @@ struct ExecutionContext {
     tool_call_requirement: ToolCallRequirement,
     /// Whether a text answer was already sent back once for that requirement.
     tool_call_reminded: bool,
+    /// The servers whose failed or stale listing this try already told its
+    /// model and its log, as `<server>/<binding>/<code>`
+    /// (own-servers-antifragile (d)).
+    listing_told: Vec<String>,
     /// How many messages of `conversation` an earlier generation's
     /// `LlmInteraction` already showed (AEGIS ADR-131 U34d): the next one's
     /// prompt is the messages after them.
@@ -708,6 +712,70 @@ impl InnerLoopService {
             .await;
     }
 
+    /// own-servers-antifragile (d), AEGIS ADR-137 R6, R8: each server the
+    /// run chose whose tools could not be listed, and each own server
+    /// answered from its last good listing, is told to the run's model (a
+    /// note in its conversation) and to the run's log (a console line), once
+    /// per try for each server, binding and reason: never only the
+    /// operator's log.
+    async fn tell_listing_failures(
+        &self,
+        execution_id: ExecutionId,
+        ctx: &mut ExecutionContext,
+        listing: &crate::application::tool_invocation_service::ContextToolListing,
+    ) {
+        let mut notes = Vec::new();
+        for unlisted in &listing.unlisted {
+            let key = format!(
+                "{}/{}/{}",
+                unlisted.server, unlisted.binding_id, unlisted.code
+            );
+            if ctx.listing_told.contains(&key) {
+                continue;
+            }
+            ctx.listing_told.push(key);
+            notes.push(format!(
+                "The '{}' server's tools could not be listed for this run ({}): {} Its tools are not offered now; do not say the server is not connected.",
+                unlisted.server, unlisted.code, unlisted.message
+            ));
+        }
+        for stale in &listing.stale {
+            let key = format!("{}/{}/{}/stale", stale.server, stale.binding_id, stale.code);
+            if ctx.listing_told.contains(&key) {
+                continue;
+            }
+            ctx.listing_told.push(key);
+            notes.push(format!(
+                "The '{}' server's tools are offered from its listing of {} seconds ago: listing it now was refused ({}): {} A call to it may be refused the same way.",
+                stale.server, stale.age_seconds, stale.code, stale.message
+            ));
+        }
+        if !notes.is_empty() {
+            self.tell_run(execution_id, ctx, notes.join("\n")).await;
+        }
+    }
+
+    /// `note` in the run's conversation, as the platform's note to the
+    /// model, and in the run's log as a console line.
+    async fn tell_run(&self, execution_id: ExecutionId, ctx: &mut ExecutionContext, note: String) {
+        self.execution_service
+            .record_execution_event(ExecutionEvent::ConsoleOutput {
+                execution_id,
+                agent_id: ctx.agent_id,
+                iteration_number: ctx.iteration_number,
+                stream: "stderr".to_string(),
+                content: format!("[aegis] {note}"),
+                timestamp: chrono::Utc::now(),
+            })
+            .await;
+        ctx.conversation.push(ConversationMessage {
+            role: "user".to_string(),
+            content: format!("Platform note (not from the person): {note}"),
+            tool_call_id: None,
+            tool_calls: None,
+        });
+    }
+
     /// Publish one tool call of the try as it was decided (AEGIS ADR-131
     /// U34): `call_index` is its step's place in the trajectory.
     #[allow(clippy::too_many_arguments)]
@@ -1030,6 +1098,7 @@ impl InnerLoopService {
                         pending_command: None,
                         tool_call_requirement,
                         tool_call_reminded: false,
+                        listing_told: Vec::new(),
                         conversation_shown: 0,
                         attachment_parts,
                     },
@@ -1149,16 +1218,37 @@ impl InnerLoopService {
             // The run's own list (AEGIS ADR-132 G5, H4): with the remote
             // servers' tools its person bound and granted this agent; every
             // other tool as the agent's context list gives it.
-            let available_tools = self
+            let execution_id = ExecutionId(uuid::Uuid::parse_str(execution_id_str)?);
+            let available_tools = match self
                 .tool_invocation_service
-                .get_available_tools_for_agent_run(
+                .agent_run_listing(
                     &ctx.tenant_id,
                     ctx.agent_id,
-                    ExecutionId(uuid::Uuid::parse_str(execution_id_str)?),
+                    execution_id,
                     &ctx.security_context_name,
                 )
                 .await
-                .unwrap_or_default();
+            {
+                Ok(listing) => {
+                    self.tell_listing_failures(execution_id, &mut ctx, &listing)
+                        .await;
+                    listing.tools
+                }
+                Err(e) => {
+                    // own-servers-antifragile (d): a run whose tools could
+                    // not be listed says so in its own log and to its model.
+                    tracing::warn!(execution_id = %execution_id_str, error = %e, "an agent run's tools could not be listed");
+                    let note = format!(
+                        "The platform could not list this run's tools just now ({}). This step has none; say so if the task needs one.",
+                        e.refusal().message
+                    );
+                    if !ctx.listing_told.iter().any(|told| told == "*") {
+                        ctx.listing_told.push("*".to_string());
+                        self.tell_run(execution_id, &mut ctx, note).await;
+                    }
+                    Vec::new()
+                }
+            };
 
             let tool_schemas: Vec<Value> = available_tools
                 .iter()

@@ -124,6 +124,35 @@ const GATEWAY_INVOKE_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct ContextToolListing {
     pub tools: Vec<crate::infrastructure::tool_router::ToolMetadata>,
     pub unlisted: Vec<UnlistedServer>,
+    /// Each chosen own server whose tools are answered from its last good
+    /// listing because listing it now failed or it asked to wait: told, never
+    /// passed off as a fresh listing (own-servers-antifragile (b)).
+    pub stale: Vec<StaleListing>,
+}
+
+/// A chosen own server answered from its last good listing: the server, the
+/// binding, when that listing was made and how old it is, and why it was not
+/// listed now (the R6 code and sentence, and the server's wait when it gave
+/// one).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StaleListing {
+    pub server: String,
+    pub binding_id: String,
+    pub listed_at: chrono::DateTime<chrono::Utc>,
+    pub age_seconds: u64,
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
+}
+
+/// The own servers' part of a listing: their tools, each that could not be
+/// listed, and each answered from its last good listing.
+#[derive(Debug, Clone, Default)]
+pub(super) struct OwnServersListing {
+    pub tools: Vec<crate::infrastructure::tool_router::ToolMetadata>,
+    pub unlisted: Vec<UnlistedServer>,
+    pub stale: Vec<StaleListing>,
 }
 
 /// The chosen remote servers' tools, and each chosen binding whose tools
@@ -141,6 +170,10 @@ pub struct UnlistedServer {
     pub binding_id: String,
     pub code: String,
     pub message: String,
+    /// The seconds the server asked the caller to wait before listing it
+    /// again, when it said (a rate limit's `Retry-After`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
 }
 
 impl ToolInvocationService {
@@ -352,6 +385,23 @@ impl ToolInvocationService {
         execution_id: crate::domain::execution::ExecutionId,
         security_context_name: &str,
     ) -> Result<Vec<crate::infrastructure::tool_router::ToolMetadata>, SealSessionError> {
+        self.agent_run_listing(tenant_id, agent_id, execution_id, security_context_name)
+            .await
+            .map(|listing| listing.tools)
+    }
+
+    /// [`Self::get_available_tools_for_agent_run`], and beside the tools
+    /// each server the run chose whose tools could not be listed, and each
+    /// own server answered from its last good listing, each with its reason
+    /// (AEGIS ADR-137 R6, R8; own-servers-antifragile (d)): the run tells
+    /// its model and its log, never only the operator's.
+    pub async fn agent_run_listing(
+        &self,
+        tenant_id: &TenantId,
+        agent_id: AgentId,
+        execution_id: crate::domain::execution::ExecutionId,
+        security_context_name: &str,
+    ) -> Result<ContextToolListing, SealSessionError> {
         let agent = self
             .agent_lifecycle
             .get_agent_visible(tenant_id, agent_id)
@@ -396,7 +446,7 @@ impl ToolInvocationService {
             })
             .collect();
         if declared_tools.is_empty() && filled_contexts.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ContextToolListing::default());
         }
         let security_context = self
             .security_context_repo
@@ -413,6 +463,7 @@ impl ToolInvocationService {
             self.tool_router.list_tools().await.map_err(|e| {
                 SealSessionError::InternalError(format!("Failed to list tools: {e}"))
             })?;
+        let mut unlisted = Vec::new();
         if self.seal_gateway_url.is_some() {
             let acting = GatewayActing {
                 user_id: execution
@@ -426,22 +477,47 @@ impl ToolInvocationService {
             // AEGIS ADR-150 V5: a run's listing reads its bindings' values
             // for the run, and each use is recorded.
             let run = execution.is_some().then_some(execution_id);
+            let (bound_servers, bound_unlisted) = self.bound_servers(tenant_id, &acting, run).await;
+            unlisted.extend(bound_unlisted);
+            let bound_names: Vec<String> = bound_servers
+                .iter()
+                .map(|bound| bound.server.clone())
+                .collect();
             let listing = ListToolsRequest {
                 tenant_id: tenant_id.as_str().to_string(),
                 acting: Some(acting.to_proto()),
-                bound_servers: self.bound_servers(tenant_id, &acting, run).await.0,
+                bound_servers,
             };
             match self
                 .list_gateway_tools(listing, GATEWAY_LIST_TOOLS_TIMEOUT)
                 .await
             {
                 Ok(listed) => tools.extend(listed.into_iter().map(Self::gateway_tool_metadata)),
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "SEAL gateway tool enumeration for an agent's run failed; proceeding with built-in tools only"
-                ),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "SEAL gateway tool enumeration for an agent's run failed; proceeding with built-in tools only"
+                    );
+                    // Each server the run chose went unlisted with it.
+                    let refusal = listing_refusal(&e).unwrap_or_else(|| ListingRefusal {
+                        code: "UPSTREAM_UNAVAILABLE".to_string(),
+                        message: crate::domain::seal_session::UPSTREAM_UNAVAILABLE_MESSAGE
+                            .to_string(),
+                        retry_after_seconds: None,
+                    });
+                    unlisted.extend(bound_names.into_iter().map(|server| UnlistedServer {
+                        server,
+                        binding_id: String::new(),
+                        code: refusal.code.clone(),
+                        message: refusal.message.clone(),
+                        retry_after_seconds: refusal.retry_after_seconds,
+                    }));
+                }
             }
-            tools.extend(self.listed_per_binding(tenant_id, &acting, run).await.0);
+            let (per_binding, per_binding_unlisted) =
+                self.listed_per_binding(tenant_id, &acting, run).await;
+            tools.extend(per_binding);
+            unlisted.extend(per_binding_unlisted);
         }
         let person = execution
             .as_ref()
@@ -455,10 +531,9 @@ impl ToolInvocationService {
                     .and_then(|execution| execution.input.profile()),
             )
             .await;
-        // A run's listing has no channel for a server it could not list;
-        // the failure is logged where it happens and the call of that
-        // server's tool answers its own refusal.
-        let (own_tools, _unlisted) = self
+        // own-servers-antifragile (d): a server the run could not list is
+        // answered to the run with its reason, beside the operator's log.
+        let own = self
             .listed_own_mcp_tools(
                 tenant_id,
                 person,
@@ -467,7 +542,8 @@ impl ToolInvocationService {
                 own_families.as_deref(),
             )
             .await;
-        tools.extend(own_tools);
+        tools.extend(own.tools);
+        unlisted.extend(own.unlisted);
         let mut tools: Vec<_> = tools
             .into_iter()
             .filter(|tool| {
@@ -493,7 +569,11 @@ impl ToolInvocationService {
         }
         self.name_chosen_mailboxes(tenant_id, person, &contexts_of_run, &mut tools)
             .await;
-        Ok(tools)
+        Ok(ContextToolListing {
+            tools,
+            unlisted,
+            stale: own.stale,
+        })
     }
 
     /// AEGIS ADR-140 D7: keep only the tools `profile` admits, read now as
@@ -1578,7 +1658,7 @@ impl ToolInvocationService {
         // named, one listing per binding, and only a server this context
         // and the profile admit. R6: one that cannot be listed is answered
         // with its reason.
-        let (own_tools, own_unlisted) = self
+        let own = self
             .listed_own_mcp_tools(
                 &session.tenant_id,
                 session.user_id.as_deref(),
@@ -1587,8 +1667,8 @@ impl ToolInvocationService {
                 own_families.as_deref(),
             )
             .await;
-        listed.extend(own_tools);
-        unlisted.extend(own_unlisted);
+        listed.extend(own.tools);
+        unlisted.extend(own.unlisted);
         // AEGIS ADR-140 D7: and only those the profile admits.
         if let Some(profile) = profile {
             self.narrow_by_profile(
@@ -1602,6 +1682,7 @@ impl ToolInvocationService {
         Ok(ContextToolListing {
             tools: listed,
             unlisted,
+            stale: own.stale,
         })
     }
 
@@ -1629,8 +1710,11 @@ impl ToolInvocationService {
     /// not name the server, and another person's personal binding list
     /// nothing and are not dialled. The secret JSON is not on the request.
     /// Each binding whose tools could not be listed, its binding unreadable
-    /// or its listing refused, is answered in the second list with its
-    /// reason (R6), and logged.
+    /// or its listing refused, is answered in `unlisted` with its reason
+    /// (R6), and logged; one whose last good listing stands in for it, in
+    /// `stale` with that listing's age (own-servers-antifragile (b),
+    /// [`super::own_listings`]): a binding listed well within the last
+    /// minute, or whose server asked to wait, is not dialled.
     async fn listed_own_mcp_tools(
         &self,
         tenant_id: &TenantId,
@@ -1638,21 +1722,18 @@ impl ToolInvocationService {
         security_context: &crate::domain::security_context::SecurityContext,
         choices: &serde_json::Map<String, Value>,
         admitted_families: Option<&[String]>,
-    ) -> (
-        Vec<crate::infrastructure::tool_router::ToolMetadata>,
-        Vec<UnlistedServer>,
-    ) {
+    ) -> OwnServersListing {
+        use super::own_listings::{ListingKey, ListingPlan};
+        let mut answer = OwnServersListing::default();
         if !self.admits_own_servers(&security_context.name) {
-            return (Vec::new(), Vec::new());
+            return answer;
         }
         let (Some(user_id), Some(source)) = (user_id, self.tool_credentials.as_ref()) else {
-            return (Vec::new(), Vec::new());
+            return answer;
         };
         if self.seal_gateway_url.is_none() || !self.gateway_channel_is_confidential() {
-            return (Vec::new(), Vec::new());
+            return answer;
         }
-        let mut listed = Vec::new();
-        let mut unlisted = Vec::new();
         for (server, choice) in choices {
             if self.remote_tool_servers.iter().any(|name| name == server)
                 || crate::infrastructure::tool_router::is_builtin_family(server)
@@ -1677,7 +1758,7 @@ impl ToolInvocationService {
                             error = %e,
                             "an own server's binding could not be read; its tools are not listed"
                         );
-                        unlisted.push(unlisted_server(
+                        answer.unlisted.push(unlisted_server(
                             server,
                             &id,
                             &SealSessionError::InternalError(e.to_string()),
@@ -1685,42 +1766,116 @@ impl ToolInvocationService {
                         continue;
                     }
                 };
-                let request = ListToolsRequest {
-                    tenant_id: tenant_id.as_str().to_string(),
-                    acting: Some(ActingIdentity {
-                        user_id: user_id.to_string(),
-                        agent_id: String::new(),
-                        workflow_id: String::new(),
-                    }),
-                    bound_servers: vec![crate::infrastructure::seal_gateway_proto::BoundServer {
-                        server: server.clone(),
-                        credential: None,
-                        server_url: handover.server_url,
-                        credential_headers: handover
-                            .headers
-                            .iter()
-                            .map(|(name, value)| {
-                                crate::infrastructure::seal_gateway_proto::Header {
-                                    name: name.clone(),
-                                    value: value.clone(),
-                                }
-                            })
-                            .collect(),
-                    }],
+                let key = ListingKey {
+                    binding_id: id.0.to_string(),
+                    server: server.clone(),
+                    server_url: handover.server_url.clone(),
                 };
-                let tools = match self
-                    .list_gateway_tools(request, GATEWAY_LIST_TOOLS_TIMEOUT)
-                    .await
-                {
-                    Ok(tools) => tools,
-                    Err(e) => {
-                        tracing::warn!(
+                let now = chrono::Utc::now();
+                let tools = match self.own_listings.plan(&key, now) {
+                    ListingPlan::Fresh(tools) => tools,
+                    ListingPlan::Held { refusal, last_good } => {
+                        tracing::info!(
                             server = %server,
-                            error = %e,
-                            "SEAL gateway tool enumeration of an own server failed; its tools are not listed"
+                            code = %refusal.code,
+                            retry_after_seconds = ?refusal.retry_after_seconds,
+                            "an own server asked to wait; it is not dialled before then"
                         );
-                        unlisted.push(unlisted_server(server, &id, &e));
-                        continue;
+                        match last_good {
+                            Some((tools, at)) => {
+                                answer
+                                    .stale
+                                    .push(stale_listing(server, &id, at, now, refusal));
+                                tools
+                            }
+                            None => {
+                                answer.unlisted.push(UnlistedServer {
+                                    server: server.clone(),
+                                    binding_id: id.0.to_string(),
+                                    code: refusal.code,
+                                    message: refusal.message,
+                                    retry_after_seconds: refusal.retry_after_seconds,
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    ListingPlan::Dial => {
+                        let request = ListToolsRequest {
+                            tenant_id: tenant_id.as_str().to_string(),
+                            acting: Some(ActingIdentity {
+                                user_id: user_id.to_string(),
+                                agent_id: String::new(),
+                                workflow_id: String::new(),
+                            }),
+                            bound_servers: vec![
+                                crate::infrastructure::seal_gateway_proto::BoundServer {
+                                    server: server.clone(),
+                                    credential: None,
+                                    server_url: handover.server_url,
+                                    credential_headers: handover
+                                        .headers
+                                        .iter()
+                                        .map(|(name, value)| {
+                                            crate::infrastructure::seal_gateway_proto::Header {
+                                                name: name.clone(),
+                                                value: value.clone(),
+                                            }
+                                        })
+                                        .collect(),
+                                },
+                            ],
+                        };
+                        match self
+                            .list_gateway_tools(request, GATEWAY_LIST_TOOLS_TIMEOUT)
+                            .await
+                        {
+                            Ok(tools) => {
+                                let own: Vec<ToolSummary> = tools
+                                    .into_iter()
+                                    .filter(|item| {
+                                        self.own_server_family(&item.name) == Some(server.as_str())
+                                    })
+                                    .collect();
+                                self.own_listings.listed(key, own.clone(), now);
+                                own
+                            }
+                            Err(e) => {
+                                let unlisted = unlisted_server(server, &id, &e);
+                                let refusal = ListingRefusal {
+                                    code: unlisted.code.clone(),
+                                    message: unlisted.message.clone(),
+                                    retry_after_seconds: unlisted.retry_after_seconds,
+                                };
+                                let kept = match listing_refusal(&e) {
+                                    Some(refusal) => self.own_listings.refused(key, &refusal, now),
+                                    None => self.own_listings.last_good(&key, now),
+                                };
+                                match kept {
+                                    Some((tools, at)) => {
+                                        tracing::warn!(
+                                            server = %server,
+                                            error = %e,
+                                            listed_at = %at,
+                                            "SEAL gateway tool enumeration of an own server failed; its last good listing is answered, marked with its age"
+                                        );
+                                        answer
+                                            .stale
+                                            .push(stale_listing(server, &id, at, now, refusal));
+                                        tools
+                                    }
+                                    None => {
+                                        tracing::warn!(
+                                            server = %server,
+                                            error = %e,
+                                            "SEAL gateway tool enumeration of an own server failed; its tools are not listed"
+                                        );
+                                        answer.unlisted.push(unlisted);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                     }
                 };
                 for item in tools {
@@ -1730,11 +1885,11 @@ impl ToolInvocationService {
                     if !self.permits_tool(security_context, &item.name) {
                         continue;
                     }
-                    listed.push(Self::gateway_tool_metadata(item));
+                    answer.tools.push(Self::gateway_tool_metadata(item));
                 }
             }
         }
-        (listed, unlisted)
+        answer
     }
 
     /// The tools of each remote server `choices` names with a binding,
@@ -2347,6 +2502,10 @@ pub(super) fn gateway_url_is_tls(gateway_url: &str) -> bool {
 /// AEGIS ADR-035 R5 code; the status message is the caller-facing text.
 pub(super) const REFUSAL_CODE_METADATA: &str = "seal-refusal-code";
 
+/// The gRPC metadata key in which the gateway relays the seconds a
+/// rate-limited remote server asked the caller to wait (AEGIS ADR-137 R6).
+pub(super) const RETRY_AFTER_METADATA: &str = "seal-retry-after";
+
 /// The answer for a tool nothing serves: the caller's tool name, never the
 /// node's tool list.
 pub(super) fn tool_not_found(tool_name: &str) -> SealSessionError {
@@ -2384,20 +2543,87 @@ fn unlisted_server(
     binding: &crate::domain::credential::CredentialBindingId,
     error: &SealSessionError,
 ) -> UnlistedServer {
-    let (code, message) = match error {
-        SealSessionError::UpstreamUnavailable(sentence) => {
-            ("UPSTREAM_UNAVAILABLE".to_string(), sentence.clone())
+    let refusal = listing_refusal(error).unwrap_or_else(|| {
+        let refusal = error.refusal();
+        ListingRefusal {
+            code: refusal.code.to_string(),
+            message: refusal.message,
+            retry_after_seconds: None,
         }
-        other => {
-            let refusal = other.refusal();
-            (refusal.code.to_string(), refusal.message)
-        }
-    };
+    });
     UnlistedServer {
         server: server.to_string(),
         binding_id: binding.0.to_string(),
-        code,
-        message,
+        code: refusal.code,
+        message: refusal.message,
+        retry_after_seconds: refusal.retry_after_seconds,
+    }
+}
+
+/// `server`'s binding `binding` answered from its listing made at `at`, by
+/// `refusal`, the reason it was not listed `now`.
+fn stale_listing(
+    server: &str,
+    binding: &crate::domain::credential::CredentialBindingId,
+    at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+    refusal: ListingRefusal,
+) -> StaleListing {
+    StaleListing {
+        server: server.to_string(),
+        binding_id: binding.0.to_string(),
+        listed_at: at,
+        age_seconds: (now - at).num_seconds().max(0) as u64,
+        code: refusal.code,
+        message: refusal.message,
+        retry_after_seconds: refusal.retry_after_seconds,
+    }
+}
+
+/// A listing the gateway refused with an R6 code: the code, the gateway's
+/// caller-facing sentence, and the seconds the server asked the caller to
+/// wait when it said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ListingRefusal {
+    pub code: String,
+    pub message: String,
+    pub retry_after_seconds: Option<u64>,
+}
+
+/// The gateway's refusal of a listing, by its R6 code and sentence (AEGIS
+/// ADR-137 R6): kept as the gateway answered it, a rate limit as
+/// `RATE_LIMIT_EXCEEDED` with its wait, an upstream failure with the
+/// gateway's own sentence. `None` for a failure the gateway did not answer
+/// with a code (no gateway, a connect failure, a timeout): the platform did
+/// not reach the gateway, which is not the server's refusal.
+pub(super) fn listing_refusal(error: &SealSessionError) -> Option<ListingRefusal> {
+    match error {
+        SealSessionError::UpstreamUnavailable(sentence) => Some(ListingRefusal {
+            code: "UPSTREAM_UNAVAILABLE".to_string(),
+            message: sentence.clone(),
+            retry_after_seconds: None,
+        }),
+        SealSessionError::Answered {
+            answer:
+                CallerAnswer::RemoteRateLimited {
+                    message,
+                    retry_after_seconds,
+                },
+            ..
+        } => Some(ListingRefusal {
+            code: "RATE_LIMIT_EXCEEDED".to_string(),
+            message: message.clone(),
+            retry_after_seconds: *retry_after_seconds,
+        }),
+        SealSessionError::InternalError(_) | SealSessionError::ConfigurationError(_) => None,
+        other => {
+            let refusal = other.refusal();
+            Some(ListingRefusal {
+                code: refusal.code.to_string(),
+                message: refusal.message,
+                retry_after_seconds: None,
+            })
+        }
     }
 }
 
@@ -2450,11 +2676,27 @@ pub(super) fn gateway_refusal(
                 .answered(CallerAnswer::NotFound(message))
         }
         Some("INVALID_ARGUMENTS") => SealSessionError::InvalidArguments(message),
-        Some("RATE_LIMIT_EXCEEDED") | Some("UPSTREAM_UNAVAILABLE") => {
-            SealSessionError::UpstreamUnavailable(message)
+        // AEGIS ADR-137 R6: the inner loop still reads a rate limit as the
+        // upstream's failure it may wait out; the caller reads the gateway's
+        // own code, sentence and wait.
+        Some("RATE_LIMIT_EXCEEDED") => {
+            let retry_after_seconds = status
+                .metadata()
+                .get(RETRY_AFTER_METADATA)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse().ok());
+            SealSessionError::UpstreamUnavailable(message.clone()).answered(
+                CallerAnswer::RemoteRateLimited {
+                    message,
+                    retry_after_seconds,
+                },
+            )
         }
+        Some("UPSTREAM_UNAVAILABLE") => SealSessionError::UpstreamUnavailable(message),
+        // ADR-137 R5: the gateway's sentence names the server and why it
+        // could not be reached, and is the caller's to read.
         Some("SERVICE_UNAVAILABLE") => SealSessionError::InternalError(detail())
-            .answered(CallerAnswer::Internal(InternalFailure::Unavailable)),
+            .answered(CallerAnswer::RemoteUnreachable(message)),
         _ => SealSessionError::InternalError(format!(
             "seal tooling gateway {rpc} failed ({:?}): {message}",
             status.code()
@@ -2791,7 +3033,19 @@ impl crate::domain::own_mcp::OwnMcpListing for ToolInvocationService {
                     description: tool.description,
                 })
                 .collect()),
-            Err(_) => Err(OwnMcpListFailure::Unreachable),
+            // AEGIS ADR-137 R6, R7: the gateway's refusal is the vault's to
+            // show by its code and sentence; only a gateway the platform
+            // did not reach is "unreachable".
+            Err(e) => match listing_refusal(&e) {
+                Some(refusal) => Err(OwnMcpListFailure::Refused {
+                    code: refusal.code,
+                    text: refusal.message,
+                }),
+                None => {
+                    tracing::warn!(server = %request.server, error = %e, "an own server's listing did not reach the gateway");
+                    Err(OwnMcpListFailure::Unreachable)
+                }
+            },
         }
     }
 }

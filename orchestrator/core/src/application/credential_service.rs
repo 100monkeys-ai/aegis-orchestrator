@@ -2346,6 +2346,11 @@ pub struct StandardCredentialManagementService {
     /// and nothing is written.
     own_mcp_listing:
         std::sync::OnceLock<std::sync::Weak<dyn crate::domain::own_mcp::OwnMcpListing>>,
+    /// The standing choices of the approval gate, which a renamed own server
+    /// carries to its new tool names (AEGIS ADR-137 R10). Unset: a rename
+    /// leaves them, and says so in the operator's log.
+    approval_policies:
+        std::sync::OnceLock<Arc<dyn crate::domain::tool_approval::ToolApprovalRepository>>,
 }
 
 impl StandardCredentialManagementService {
@@ -2381,6 +2386,7 @@ impl StandardCredentialManagementService {
             vault_audit: None,
             team_repo: None,
             own_mcp_listing: std::sync::OnceLock::new(),
+            approval_policies: std::sync::OnceLock::new(),
         }
     }
 
@@ -2408,6 +2414,7 @@ impl StandardCredentialManagementService {
             vault_audit: None,
             team_repo: None,
             own_mcp_listing: std::sync::OnceLock::new(),
+            approval_policies: std::sync::OnceLock::new(),
         }
     }
 
@@ -2452,6 +2459,51 @@ impl StandardCredentialManagementService {
     pub fn with_team_repo(mut self, repo: Arc<dyn crate::domain::team::TeamRepository>) -> Self {
         self.team_repo = Some(repo);
         self
+    }
+
+    /// AEGIS ADR-137 R10 (own-servers-antifragile (e)): the standing
+    /// choices made on `binding`'s tools under its former name `from` now
+    /// name its tools under its new name. A failure is the operator's to
+    /// see; the rename stands and the choices are asked again.
+    async fn carry_standing_choices(&self, binding: &UserCredentialBinding, from: &str) {
+        let to = binding.provider.as_str();
+        let Some(policies) = self.approval_policies.get() else {
+            tracing::error!(
+                binding = %binding.id.0,
+                from,
+                to,
+                "an own server was renamed and no approval store is wired; its standing choices still name its former tools"
+            );
+            return;
+        };
+        match policies
+            .rename_binding_policies(&binding.id.0.to_string(), from, to)
+            .await
+        {
+            Ok(renamed) => tracing::info!(
+                binding = %binding.id.0,
+                from,
+                to,
+                renamed,
+                "an own server was renamed; its standing choices now name its new tools"
+            ),
+            Err(e) => tracing::error!(
+                binding = %binding.id.0,
+                from,
+                to,
+                error = %e,
+                "an own server was renamed and its standing choices could not be carried; each of its tools asks again"
+            ),
+        }
+    }
+
+    /// Hand the service the approval gate's standing choices, which a
+    /// renamed own server carries to its new tool names. Set once.
+    pub fn set_approval_policies(
+        &self,
+        policies: Arc<dyn crate::domain::tool_approval::ToolApprovalRepository>,
+    ) -> bool {
+        self.approval_policies.set(policies).is_ok()
     }
 
     /// Hand the service the gateway listing used before an own MCP server
@@ -2701,9 +2753,10 @@ impl StandardCredentialManagementService {
                 Err(OwnMcpRefusal::Unprocessable(listing_empty(stage, host)))
             }
             Ok(tools) => Ok(tools),
-            Err(OwnMcpListFailure::Refused { code, text }) => Err(OwnMcpRefusal::Unprocessable(
-                listing_refused(stage, host, &code, &text),
-            )),
+            Err(OwnMcpListFailure::Refused { code, text }) => Err(OwnMcpRefusal::ListingRefused {
+                sentence: listing_refused(stage, host, &code, &text),
+                code,
+            }),
             Err(OwnMcpListFailure::Unreachable) => Err(OwnMcpRefusal::GatewayUnreachable(stage)),
         }
     }
@@ -3598,6 +3651,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
             (prepared, binding.metadata.reach.clone())
         };
 
+        let renamed_from = (prepared.name != binding.provider.as_str())
+            .then(|| binding.provider.as_str().to_string());
         binding.provider = CredentialProvider::new(prepared.name);
         binding.metadata.label = prepared.label;
         binding.metadata.service_url = Some(prepared.url);
@@ -3609,6 +3664,9 @@ impl CredentialManagementService for StandardCredentialManagementService {
             .save(&binding)
             .await
             .map_err(|_| OwnMcpRefusal::Unavailable)?;
+        if let Some(from) = renamed_from {
+            self.carry_standing_choices(&binding, &from).await;
+        }
         Ok(binding)
     }
 

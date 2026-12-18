@@ -767,6 +767,26 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         .await?;
         Ok(done.rows_affected() == 1)
     }
+
+    async fn rename_binding_policies(
+        &self,
+        binding_id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<u64, RepositoryError> {
+        let done = sqlx::query(
+            "UPDATE tool_approval_policies \
+             SET tool_name = $3 || '.' || substr(tool_name, length($2) + 2) \
+             WHERE binding_id = $1 AND revoked_at IS NULL \
+             AND left(tool_name, length($2) + 1) = $2 || '.'",
+        )
+        .bind(binding_id)
+        .bind(from)
+        .bind(to)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected())
+    }
 }
 
 /// In-process form of [`ToolApprovalRepository`], with the same rules as
@@ -1030,5 +1050,25 @@ impl ToolApprovalRepository for InMemoryToolApprovalRepository {
             }
             _ => Ok(false),
         }
+    }
+
+    async fn rename_binding_policies(
+        &self,
+        binding_id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<u64, RepositoryError> {
+        let prefix = format!("{from}.");
+        let mut renamed = 0;
+        for policy in self.policies.write().await.values_mut() {
+            if policy.binding_id.as_deref() != Some(binding_id) || policy.revoked_at.is_some() {
+                continue;
+            }
+            if let Some(tool) = policy.tool_name.strip_prefix(&prefix) {
+                policy.tool_name = format!("{to}.{tool}");
+                renamed += 1;
+            }
+        }
+        Ok(renamed)
     }
 }

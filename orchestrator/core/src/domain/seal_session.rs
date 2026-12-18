@@ -214,6 +214,17 @@ pub enum CallerAnswer {
     /// message is its text, any echo of the credential replaced (422
     /// `REMOTE_TOOL_ERROR`).
     RemoteToolError(String),
+    /// The remote server is limiting requests (429 `RATE_LIMIT_EXCEEDED`,
+    /// AEGIS ADR-137 R6): the gateway's sentence, and the seconds the server
+    /// asked the caller to wait when it said.
+    RemoteRateLimited {
+        message: String,
+        retry_after_seconds: Option<u64>,
+    },
+    /// The remote server could not be reached from the platform (503
+    /// `SERVICE_UNAVAILABLE`, ADR-137 R5): the gateway's sentence, which
+    /// names the server and the reason and never a credential.
+    RemoteUnreachable(String),
     /// A call that would carry a credential found no confidential channel to
     /// the SEAL gateway (503 `CREDENTIAL_CHANNEL_NOT_CONFIDENTIAL`, an
     /// internal class: the caller reads the fixed sentence, the operator's
@@ -511,6 +522,12 @@ impl CallerAnswer {
                 SealRefusal::caller(403, "CREDENTIAL_REJECTED", message.clone())
             }
             Self::RemoteToolError(m) => SealRefusal::caller(422, "REMOTE_TOOL_ERROR", m.clone()),
+            Self::RemoteRateLimited { message, .. } => {
+                SealRefusal::caller(429, "RATE_LIMIT_EXCEEDED", message.clone())
+            }
+            Self::RemoteUnreachable(m) => {
+                SealRefusal::caller(503, "SERVICE_UNAVAILABLE", m.clone())
+            }
             Self::CredentialChannelNotConfidential => SealRefusal {
                 code: "CREDENTIAL_CHANNEL_NOT_CONFIDENTIAL",
                 ..SealRefusal::internal(InternalFailure::Unavailable)
