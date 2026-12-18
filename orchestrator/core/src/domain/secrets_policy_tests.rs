@@ -476,14 +476,27 @@ async fn another_person_cannot_read_a_persons_credential() {
     assert!(seen.is_none(), "Bob saw Alice's binding");
 }
 
-/// An organisation's, a team's and the system tenant's secrets resolve as
-/// they did before this change; only a person's tenant (`u-<hex>`) and the
-/// realm's own tenant use the realm's mount.
+/// An organisation's and the system tenant's secrets keep their own mounts;
+/// a person's tenant (`u-<hex>`), a team's (`t-<id>`, under
+/// `teams/<tenant>/`) and the realm's own tenant use the realm's mount, as
+/// the deployed policy admits.
 #[test]
-fn organisation_team_and_system_tenants_resolve_as_before() {
+fn each_kind_of_tenant_resolves_to_the_mount_the_policy_admits() {
+    let team = SecretPath::for_tenant(TenantId::new("t-0b6c2f4e").unwrap(), "kv", "x");
+    assert_eq!(
+        (
+            team.namespace.as_str(),
+            team.effective_mount().as_str(),
+            team.path.as_str()
+        ),
+        (
+            "tenant-zaru-consumer",
+            "tenant-zaru-consumer/kv",
+            "teams/t-0b6c2f4e/x"
+        )
+    );
     let cases = [
         ("acme", "tenant-acme", "tenant-acme/kv"),
-        ("t-0b6c2f4e", "tenant-t-0b6c2f4e", "tenant-t-0b6c2f4e/kv"),
         (
             "zaru-consumer",
             "tenant-zaru-consumer",
@@ -580,6 +593,33 @@ async fn secrets_policy_admits_a_declared_clients_secrets_in_the_realm_mount() {
         .is_none_or(|e| !e.contains("403"))
     {
         failures.push("tenant-u-x/kv/data/clients/anything was not refused 403".to_string());
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A team's secrets (its credential bindings, its host-state secrets, its
+/// workspace secrets) are kept in the realm's mount under
+/// `teams/<tenant>/`; the deployed policy admits writing, reading, listing
+/// and deleting them there.
+#[tokio::test]
+async fn secrets_policy_admits_a_teams_secrets_in_the_realm_mount() {
+    let store = PolicyEnforcingStore::new();
+    let team = TenantId::new("t-0b6c2f4e").unwrap();
+    let mut failures = Vec::new();
+    for rel in ["host-states/hubs/ring", "secrets/github/deploy"] {
+        let p = SecretPath::for_tenant(team.clone(), "kv", rel);
+        let engine = p.effective_mount();
+        let mut secret = HashMap::new();
+        secret.insert("value".to_string(), SensitiveString::new("v"));
+        if let Err(e) = store.write(&engine, &p.path, secret).await {
+            failures.push(format!("write {rel} refused: {e}"));
+        }
+        if let Err(e) = store.read(&engine, &p.path).await {
+            failures.push(format!("read {rel} refused: {e}"));
+        }
+        if let Err(e) = store.delete(&engine, &p.path).await {
+            failures.push(format!("delete {rel} refused: {e}"));
+        }
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }

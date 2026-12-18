@@ -1312,3 +1312,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "secrets_policy_tests.rs"]
+mod policy_tests;
