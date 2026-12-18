@@ -9,7 +9,7 @@ use anyhow::Result;
 use clap::Subcommand;
 use serde_json::{json, Map, Value};
 
-use crate::daemon::seal_client::{security_context_of, SealSession};
+use crate::daemon::seal_client::SealSession;
 use crate::output::{render_serialized, OutputFormat};
 
 #[derive(Debug, Subcommand)]
@@ -114,12 +114,7 @@ pub(crate) async fn session(
     port: u16,
     workspace: Option<String>,
 ) -> Result<SealSession> {
-    let key = crate::auth::require_key().await?;
-    let context = security_context_of(&key)?;
-    let client = crate::daemon::DaemonClient::new(host, port)?
-        .with_auth(key)
-        .with_tenant(workspace);
-    SealSession::attest(client, &context).await
+    crate::daemon::seal_client::person_session(host, port, workspace).await
 }
 
 pub(crate) fn refused(tool: &str, answer: &Value) -> Result<()> {

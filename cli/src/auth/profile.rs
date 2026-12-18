@@ -28,6 +28,61 @@ pub struct AegisProfile {
     pub expires_at: DateTime<Utc>,
     pub roles: Vec<String>,
     pub scopes: Vec<String>,
+    /// How the session signed in: the browser's device flow (the default),
+    /// or an `aegis_*` API key (`aegis auth login --api-key`), held in
+    /// `access_key` and never refreshed.
+    #[serde(default, skip_serializing_if = "LoginKind::is_device")]
+    pub login: LoginKind,
+    /// The profile chosen with `aegis profile use` in each workspace, keyed
+    /// by the team's tenant id or `personal`, named in every tool call made
+    /// in that workspace as `_meta.profile`. A workspace with no entry names
+    /// none, and the account's defaults (or an API key's own profile) apply.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub chosen_profiles: std::collections::BTreeMap<String, ChosenProfile>,
+}
+
+/// How a session signed in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginKind {
+    /// The browser's device flow: a person's access and refresh tokens.
+    #[default]
+    Device,
+    /// An `aegis_*` API key: its stored profile governs every call.
+    ApiKey,
+}
+
+impl LoginKind {
+    pub fn is_device(&self) -> bool {
+        matches!(self, Self::Device)
+    }
+
+    /// The kind as `aegis status` names it.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Device => "device session",
+            Self::ApiKey => "API key",
+        }
+    }
+}
+
+/// A profile chosen with `aegis profile use`: its id, which calls name, and
+/// its name when it was read, for display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChosenProfile {
+    pub id: uuid::Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl ChosenProfile {
+    /// `<name> (<id>)`, or the id alone.
+    pub fn label(&self) -> String {
+        match &self.name {
+            Some(name) => format!("{name} ({})", self.id),
+            None => self.id.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -169,5 +224,44 @@ mod tests {
     fn aegis_profile_stored_form_is_unchanged() {
         let profile: AegisProfile = serde_json::from_str(PROFILE_FIXTURE).unwrap();
         assert_eq!(serde_json::to_string(&profile).unwrap(), PROFILE_FIXTURE);
+    }
+
+    /// A session holds the profile chosen with `aegis profile use` per
+    /// workspace, keyed by the team's tenant id or `personal`, by id and
+    /// name, and how it signed in; all are kept as stored.
+    #[test]
+    fn a_session_keeps_each_workspaces_profile_and_its_login_kind() {
+        let mut profile: AegisProfile = serde_json::from_str(PROFILE_FIXTURE).unwrap();
+        assert_eq!(profile.login, LoginKind::Device);
+        assert!(profile.chosen_profiles.is_empty());
+        profile.login = LoginKind::ApiKey;
+        let team = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+        profile.chosen_profiles.insert(
+            team.to_string(),
+            ChosenProfile {
+                id: uuid::Uuid::parse_str("5b0c1d2e-3f40-4152-8364-758697a8b9ca").unwrap(),
+                name: Some("Fundraising".to_string()),
+            },
+        );
+        profile.chosen_profiles.insert(
+            "personal".to_string(),
+            ChosenProfile {
+                id: uuid::Uuid::parse_str("07993000-0000-4000-8000-000000000000").unwrap(),
+                name: None,
+            },
+        );
+        let stored = serde_json::to_string(&profile).unwrap();
+        let read: AegisProfile = serde_json::from_str(&stored).unwrap();
+        assert_eq!(read.login, LoginKind::ApiKey);
+        assert_eq!(read.chosen_profiles, profile.chosen_profiles);
+        let value: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(value["login"], "api_key");
+        assert_eq!(
+            value["chosen_profiles"],
+            serde_json::json!({
+                team: {"id": "5b0c1d2e-3f40-4152-8364-758697a8b9ca", "name": "Fundraising"},
+                "personal": {"id": "07993000-0000-4000-8000-000000000000"},
+            })
+        );
     }
 }

@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 
 use aegis_orchestrator_core::domain::secrets::SensitiveString;
 
-use crate::daemon::seal_client::{security_context_of, SealSession};
+use crate::daemon::seal_client::SealSession;
 use crate::output::{render_serialized, OutputFormat};
 
 /// The store a secret is kept in.
@@ -318,12 +318,7 @@ pub(crate) fn empty_listing(path: &str, store: SecretStore, workspace: &str) -> 
 }
 
 async fn session_for(host: &str, port: u16) -> Result<SealSession> {
-    let key = crate::auth::require_key().await?;
-    let context = security_context_of(&key)?;
-    let client = crate::daemon::DaemonClient::new(host, port)?
-        .with_auth(key)
-        .with_tenant(crate::auth::selected_workspace()?);
-    SealSession::attest(client, &context).await
+    crate::daemon::seal_client::person_session(host, port, crate::auth::selected_workspace()?).await
 }
 
 pub async fn handle_command(

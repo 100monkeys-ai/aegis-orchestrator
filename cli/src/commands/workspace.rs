@@ -179,11 +179,17 @@ pub async fn handle_command(
         WorkspaceCommand::Use { name } => {
             let workspace = resolve_workspace(&name, &teams)?;
             crate::auth::set_workspace(workspace.clone())?;
-            println!(
-                "{} Acting in {}.",
-                "✓".green(),
-                label_of(workspace.as_deref(), &teams).cyan()
-            );
+            let label = label_of(workspace.as_deref(), &teams);
+            println!("{} Acting in {}.", "✓".green(), label.cyan());
+            // Each workspace keeps its own profile: the one chosen there
+            // applies, and a workspace with none says so.
+            if let Some(session) = crate::auth::active_profile()? {
+                if let Some(notice) =
+                    crate::auth::switch_notice(&session, workspace.as_deref(), &label)
+                {
+                    println!("{notice}");
+                }
+            }
             Ok(())
         }
     }

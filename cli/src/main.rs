@@ -193,6 +193,14 @@ enum Commands {
         command: AuthCommand,
     },
 
+    /// Choose the profile the CLI's tool calls name: one of yours, made in
+    /// Zaru under Settings, Profiles.
+    #[command(name = "profile")]
+    Profile {
+        #[command(subcommand)]
+        command: commands::profile::ProfileCommand,
+    },
+
     /// Choose the workspace the CLI acts in: your own or a team's.
     #[command(name = "workspace")]
     Workspace {
@@ -372,6 +380,9 @@ async fn main() -> Result<()> {
         Some(Commands::Auth { command }) => {
             commands::auth::handle_command(command, cli.output).await
         }
+        Some(Commands::Profile { command }) => {
+            commands::profile::handle_command(command, &api_host, api_port, cli.output).await
+        }
         Some(Commands::Workspace { command }) => {
             commands::workspace::handle_command(command, &api_host, api_port, cli.output).await
         }
@@ -410,7 +421,15 @@ async fn main() -> Result<()> {
             }
         }
         Some(Commands::Status { args }) => {
-            commands::status::run(args, cli.config, &local_host, local_port, cli.output).await
+            commands::status::run(
+                args,
+                cli.config,
+                &local_host,
+                local_port,
+                (&api_host, api_port),
+                cli.output,
+            )
+            .await
         }
         Some(Commands::Uninstall { args }) => {
             if cli.output.is_structured() {

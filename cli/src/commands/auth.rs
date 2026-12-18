@@ -31,17 +31,25 @@ pub enum AuthCommand {
         non_interactive: bool,
         /// Sign in as a platform operator (the aegis-system realm) instead
         /// of as a person (the zaru-consumer realm).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "api_key")]
         operator: bool,
+        /// Sign in with an `aegis_*` API key made in Zaru, under Settings,
+        /// API keys, instead of the browser. The key is read from the
+        /// AEGIS_API_KEY environment variable, else from stdin (prompted
+        /// without echo at a terminal); never from the command line. The
+        /// key's own profile governs every call.
+        #[arg(long)]
+        api_key: bool,
     },
     /// Revoke the current session and clear local credentials.
     Logout,
     /// Show the current authentication status.
     Status,
-    /// Switch to a different stored auth profile.
+    /// Switch to a different stored session, by the name `aegis auth
+    /// status` shows.
     Switch {
-        /// Profile name to activate.
-        profile: String,
+        /// The session to activate.
+        session: String,
     },
     /// Print the current access key to stdout (for scripting).
     Token,
@@ -53,13 +61,18 @@ pub async fn handle_command(command: AuthCommand, output_format: OutputFormat) -
             env,
             non_interactive,
             operator,
+            api_key,
         } => {
             let env = login_env(env, crate::auth::env::aegis_env());
-            login(&env, non_interactive, auth::Realm::for_login(operator)).await
+            if api_key {
+                login_with_api_key(&env).await
+            } else {
+                login(&env, non_interactive, auth::Realm::for_login(operator)).await
+            }
         }
         AuthCommand::Logout => logout().await,
         AuthCommand::Status => status(output_format).await,
-        AuthCommand::Switch { profile } => switch_profile(&profile),
+        AuthCommand::Switch { session } => switch_profile(&session),
         AuthCommand::Token => print_token().await,
     }
 }
@@ -95,16 +108,105 @@ async fn login(env: &str, non_interactive: bool, realm: auth::Realm) -> Result<(
     let profile_name = profile.name.clone();
     let roles = profile.roles.join(", ");
 
-    let mut store = auth::load_store().unwrap_or_default();
-    store.profiles.insert(profile_name.clone(), profile);
-    store.active_profile = profile_name.clone();
-    auth::save_store(&store)?;
+    keep_session(profile)?;
 
     println!(
-        "{} Authenticated. Profile: {} ({})",
+        "{} Authenticated. Session: {} ({})",
         "✓".green(),
         profile_name.bold(),
         roles.cyan()
+    );
+    Ok(())
+}
+
+/// Store `session` as the active one. A profile chosen with `aegis profile
+/// use` on the session it replaces is kept, so a new sign-in never drops
+/// it and widens what the CLI's calls may reach.
+fn keep_session(mut session: auth::AegisProfile) -> Result<()> {
+    let mut store = auth::load_store().unwrap_or_default();
+    if let Some(previous) = store.profiles.get(&session.name) {
+        session.chosen_profiles = previous.chosen_profiles.clone();
+    }
+    let name = session.name.clone();
+    store.profiles.insert(name.clone(), session);
+    store.active_profile = name;
+    auth::save_store(&store)
+}
+
+/// The environment variable `aegis auth login --api-key` reads the key from.
+pub(crate) const API_KEY_ENV: &str = "AEGIS_API_KEY";
+
+/// The API key to sign in with: `from_env` (AEGIS_API_KEY) when set and not
+/// empty, else the first line of `stdin`. A value that is not an `aegis_*`
+/// key is refused, and the refusal never shows it.
+pub(crate) fn read_api_key(
+    from_env: Option<String>,
+    stdin: &mut dyn std::io::BufRead,
+) -> Result<aegis_orchestrator_core::domain::secrets::SensitiveString> {
+    let key = match from_env.filter(|v| !v.trim().is_empty()) {
+        Some(key) => key.trim().to_string(),
+        None => {
+            let mut line = String::new();
+            stdin.read_line(&mut line)?;
+            line.trim().to_string()
+        }
+    };
+    if key.is_empty() {
+        anyhow::bail!("No API key was given: set {API_KEY_ENV}, or pipe the key to stdin.");
+    }
+    if !key.starts_with("aegis_") {
+        anyhow::bail!(
+            "That is not an AEGIS API key: a key starts with aegis_. Make one in Zaru, under Settings, API keys."
+        );
+    }
+    Ok(key.into())
+}
+
+/// Read the API key: from AEGIS_API_KEY, else from stdin, prompted without
+/// echo when stdin is a terminal.
+fn api_key_from_caller() -> Result<aegis_orchestrator_core::domain::secrets::SensitiveString> {
+    use std::io::IsTerminal;
+    let from_env = std::env::var(API_KEY_ENV).ok();
+    if from_env.as_deref().is_some_and(|v| !v.trim().is_empty()) || !std::io::stdin().is_terminal()
+    {
+        return read_api_key(from_env, &mut std::io::stdin().lock());
+    }
+    let typed = dialoguer::Password::new()
+        .with_prompt("API key")
+        .interact()?;
+    read_api_key(None, &mut std::io::Cursor::new(typed.into_bytes()))
+}
+
+/// `aegis auth login --api-key`: check the key with the environment's API
+/// and store it as the active session.
+async fn login_with_api_key(env: &str) -> Result<()> {
+    let key = api_key_from_caller()?;
+    let (host, port) = auth::api_target_from(None, None, Some(env));
+    // Read to present as the bearer of the check, which never shows it.
+    let client = crate::daemon::DaemonClient::new(&host, port)?.with_auth(key.expose().to_string());
+    let facts = crate::daemon::seal_client::validate_api_key(&client).await?;
+    keep_session(auth::AegisProfile {
+        name: env.to_string(),
+        env: env.to_string(),
+        realm: auth::Realm::Person.slug().to_string(),
+        workspace: None,
+        client_id: "aegis-cli".to_string(),
+        access_key: key,
+        refresh_key: String::new().into(),
+        expires_at: chrono::Utc::now(),
+        roles: vec![],
+        scopes: vec![],
+        login: auth::LoginKind::ApiKey,
+        chosen_profiles: Default::default(),
+    })?;
+    println!(
+        "{} Signed in to {} with an API key. The key's profile: {}.",
+        "✓".green(),
+        env.cyan(),
+        facts
+            .profile
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "none".to_string())
     );
     Ok(())
 }
@@ -122,6 +224,14 @@ async fn logout() -> Result<()> {
     store.active_profile = store.profiles.keys().next().cloned().unwrap_or_default();
     auth::save_store(&store)?;
 
+    if profile.login == auth::LoginKind::ApiKey {
+        println!(
+            "{} Logged out of {}. The API key itself is still valid until you revoke it in Zaru, under Settings, API keys.",
+            "✓".green(),
+            profile_name.cyan()
+        );
+        return Ok(());
+    }
     // Best-effort revocation
     let _ = revoke_session(&profile).await;
 
@@ -165,7 +275,9 @@ async fn revoke_session_at(url: &str, profile: &auth::AegisProfile) -> Result<()
 
 #[derive(Serialize)]
 struct StatusOutput {
-    profile: String,
+    session: String,
+    login: auth::LoginKind,
+    profile: Option<auth::ChosenProfile>,
     env: String,
     realm: String,
     workspace: String,
@@ -190,7 +302,9 @@ async fn status(output_format: OutputFormat) -> Result<()> {
     })?;
 
     let output = StatusOutput {
-        profile: profile.name.clone(),
+        session: profile.name.clone(),
+        login: profile.login,
+        profile: auth::profile_in(profile, auth::selected_workspace()?.as_deref()),
         env: profile.env.clone(),
         realm: profile.realm.clone(),
         workspace: profile
@@ -206,12 +320,24 @@ async fn status(output_format: OutputFormat) -> Result<()> {
         return render_serialized(output_format, &output);
     }
 
-    println!("{:14} {}", "Profile:".dimmed(), output.profile.bold());
+    println!("{:14} {}", "Session:".dimmed(), output.session.bold());
+    println!("{:14} {}", "Login:".dimmed(), output.login.label());
+    println!(
+        "{:14} {}",
+        "Profile:".dimmed(),
+        output
+            .profile
+            .as_ref()
+            .map(auth::ChosenProfile::label)
+            .unwrap_or_else(|| crate::commands::status::NO_PROFILE.to_string())
+    );
     println!("{:14} {}", "Environment:".dimmed(), output.env.cyan());
     println!("{:14} {}", "Realm:".dimmed(), output.realm);
     println!("{:14} {}", "Workspace:".dimmed(), output.workspace);
     println!("{:14} {}", "Roles:".dimmed(), output.roles.join(", "));
-    println!("{:14} {}", "Expires:".dimmed(), output.expires_at);
+    if output.login == auth::LoginKind::Device {
+        println!("{:14} {}", "Expires:".dimmed(), output.expires_at);
+    }
     println!("{:14} {}", "Scopes:".dimmed(), output.scope_count);
     Ok(())
 }
@@ -221,7 +347,7 @@ fn switch_profile(profile_name: &str) -> Result<()> {
     if !store.profiles.contains_key(profile_name) {
         let available: Vec<&String> = store.profiles.keys().collect();
         anyhow::bail!(
-            "Profile '{}' not found. Available: {}",
+            "Session '{}' not found. Available: {}",
             profile_name,
             available
                 .iter()
@@ -233,7 +359,7 @@ fn switch_profile(profile_name: &str) -> Result<()> {
     store.active_profile = profile_name.to_string();
     auth::save_store(&store)?;
     println!(
-        "{} Switched to profile '{}'.",
+        "{} Switched to session '{}'.",
         "✓".green(),
         profile_name.cyan()
     );
@@ -289,6 +415,8 @@ mod logout_tests {
             expires_at: chrono::Utc::now(),
             roles: vec![],
             scopes: vec![],
+            login: Default::default(),
+            chosen_profiles: Default::default(),
         };
 
         revoke_session_at(
@@ -330,5 +458,61 @@ mod tests {
             login_env(None, Some("other.example".into())),
             "other.example"
         );
+    }
+
+    /// `aegis auth login --api-key` reads the key from `AEGIS_API_KEY`, else
+    /// from stdin, never from the command line.
+    #[test]
+    fn the_api_key_is_read_from_the_environment_else_stdin() {
+        let mut stdin = std::io::Cursor::new(b"aegis_Mk7-stdin-marker\n".to_vec());
+        assert_eq!(
+            read_api_key(Some("aegis_Mk7-env-marker".to_string()), &mut stdin)
+                .unwrap()
+                .expose(),
+            "aegis_Mk7-env-marker"
+        );
+        let mut stdin = std::io::Cursor::new(b"  aegis_Mk7-stdin-marker \n".to_vec());
+        assert_eq!(
+            read_api_key(None, &mut stdin).unwrap().expose(),
+            "aegis_Mk7-stdin-marker"
+        );
+        let mut stdin = std::io::Cursor::new(b"aegis_Mk7-stdin-marker\n".to_vec());
+        assert_eq!(
+            read_api_key(Some(String::new()), &mut stdin)
+                .unwrap()
+                .expose(),
+            "aegis_Mk7-stdin-marker",
+            "an empty AEGIS_API_KEY names no key"
+        );
+    }
+
+    /// A value that is not an `aegis_*` key is refused, and the refusal never
+    /// shows the value.
+    #[test]
+    fn a_value_that_is_not_a_key_is_refused_without_echoing_it() {
+        let mut stdin = std::io::Cursor::new(b"Mk7-not-a-key-marker\n".to_vec());
+        let err = read_api_key(None, &mut stdin).unwrap_err().to_string();
+        assert!(!err.contains("Mk7-not-a-key-marker"), "{err}");
+        assert!(err.contains("aegis_"), "{err}");
+        let mut empty = std::io::Cursor::new(Vec::new());
+        assert!(read_api_key(None, &mut empty).is_err());
+    }
+
+    /// `--api-key` takes no value on the command line.
+    #[test]
+    fn api_key_is_a_switch_not_a_value() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: AuthCommand,
+        }
+        let parsed = Cli::try_parse_from(["aegis", "login", "--api-key"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            AuthCommand::Login { api_key: true, .. }
+        ));
+        assert!(Cli::try_parse_from(["aegis", "login", "--api-key", "aegis_x"]).is_err());
+        assert!(Cli::try_parse_from(["aegis", "login", "--api-key=aegis_x"]).is_err());
     }
 }

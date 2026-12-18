@@ -225,6 +225,8 @@ pub(crate) async fn run_device_flow_at(
             expires_at,
             roles,
             scopes,
+            login: Default::default(),
+            chosen_profiles: Default::default(),
         });
     }
 }

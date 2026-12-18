@@ -86,16 +86,12 @@ pub(crate) async fn refresh_token_at(
     // Keycloak issues a new refresh token on every refresh; it is kept in
     // place of the old one.
     Ok(AegisProfile {
-        name: profile.name.clone(),
-        env: profile.env.clone(),
-        realm: profile.realm.clone(),
-        workspace: profile.workspace.clone(),
-        client_id: profile.client_id.clone(),
         access_key: access_key.into(),
         refresh_key: refresh_key.into(),
         expires_at,
         roles,
         scopes,
+        ..profile.clone()
     })
 }
 
@@ -146,6 +142,8 @@ mod tests {
             expires_at: Utc::now(),
             roles: vec![],
             scopes: vec![],
+            login: Default::default(),
+            chosen_profiles: Default::default(),
         };
 
         refresh_token_at(
@@ -176,6 +174,8 @@ mod tests {
             expires_at: Utc::now(),
             roles: vec![],
             scopes: vec![],
+            login: Default::default(),
+            chosen_profiles: Default::default(),
         }
     }
 

@@ -6,7 +6,7 @@ mod profile;
 pub mod realm;
 mod refresh;
 
-pub use profile::{load_store, save_store, AegisProfile};
+pub use profile::{load_store, save_store, AegisProfile, ChosenProfile, LoginKind};
 pub use realm::Realm;
 
 /// The local daemon's address, which a command reaches when it names no
@@ -128,6 +128,9 @@ pub fn set_workspace(workspace: Option<String>) -> Result<()> {
 /// A client of the API at `host`:`port`, presenting the session's key and,
 /// in a team workspace, its tenant as `X-Tenant-Id`.
 pub async fn api_client(host: &str, port: u16) -> Result<crate::daemon::DaemonClient> {
+    if let Some(refusal) = active_profile()?.and_then(|p| rest_refusal(p.login)) {
+        anyhow::bail!(refusal);
+    }
     let key = require_key().await?;
     Ok(crate::daemon::DaemonClient::new(host, port)?
         .with_auth(key)
@@ -158,10 +161,8 @@ pub async fn require_key() -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("Not authenticated. Run 'aegis auth login'."))?
         .clone();
 
-    // Read here: the key is handed to the caller, which presents it as a
-    // bearer token (or, for `aegis auth token`, prints it on request).
-    if chrono::Utc::now() < profile.expires_at {
-        return Ok(profile.access_key.expose().to_string());
+    if let Some(key) = stored_key(&profile, chrono::Utc::now()) {
+        return Ok(key);
     }
 
     // Silent refresh
@@ -169,6 +170,151 @@ pub async fn require_key() -> Result<String> {
     store.profiles.insert(profile_name, refreshed.clone());
     save_store(&store)?;
     Ok(refreshed.access_key.expose_owned())
+}
+
+/// The key a session presents as stored: an API key always (it is never
+/// refreshed), a device session's access token while it is valid; `None`
+/// when the access token has expired and must be refreshed.
+pub(crate) fn stored_key(
+    session: &AegisProfile,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    // Read here: the key is handed to the caller, which presents it as a
+    // bearer token (or, for `aegis auth token`, prints it on request).
+    (session.login == LoginKind::ApiKey || now < session.expires_at)
+        .then(|| session.access_key.expose().to_string())
+}
+
+/// Why a command on the REST API cannot run on a session signed in with
+/// `login`: the REST API takes a person's device session only, so an API
+/// key reaches the commands that call tools over SEAL and no other.
+pub(crate) fn rest_refusal(login: LoginKind) -> Option<&'static str> {
+    match login {
+        LoginKind::Device => None,
+        LoginKind::ApiKey => Some(
+            "This command uses the REST API, which takes a device session; an API-key session runs the commands that call tools (secret, host-state, provider-state, and the edge commands that call tools). Run 'aegis auth login' to sign in with your browser.",
+        ),
+    }
+}
+
+/// A profile as `GET /v1/profiles` lists it.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ListedProfile {
+    pub id: uuid::Uuid,
+    pub name: String,
+}
+
+/// The profile `named` names among `profiles`, by its name or its id. A
+/// name that is none of them is refused with the names there are.
+pub(crate) fn resolve_profile(named: &str, profiles: &[ListedProfile]) -> Result<ChosenProfile> {
+    let by_id = uuid::Uuid::parse_str(named).ok();
+    profiles
+        .iter()
+        .find(|p| Some(p.id) == by_id || p.name == named)
+        .map(|p| ChosenProfile {
+            id: p.id,
+            name: Some(p.name.clone()),
+        })
+        .ok_or_else(|| {
+            let names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+            if names.is_empty() {
+                anyhow::anyhow!(
+                    "{named:?} is not one of your profiles: this workspace has none. Make one in Zaru, under Settings, Profiles."
+                )
+            } else {
+                anyhow::anyhow!(
+                    "{named:?} is not one of your profiles: {}.",
+                    names.join(", ")
+                )
+            }
+        })
+}
+
+/// The key a workspace's chosen profile is stored under: the team's tenant
+/// id, or `personal` for the person's own workspace.
+fn workspace_key(workspace: Option<&str>) -> String {
+    workspace.unwrap_or("personal").to_string()
+}
+
+/// The profile chosen in `workspace` (`None` is the person's own), and only
+/// that workspace's: a workspace with no choice names none.
+pub(crate) fn profile_in(session: &AegisProfile, workspace: Option<&str>) -> Option<ChosenProfile> {
+    session
+        .chosen_profiles
+        .get(&workspace_key(workspace))
+        .cloned()
+}
+
+/// Choose `profile` in `workspace`; `None` clears that workspace's choice
+/// and no other.
+pub(crate) fn set_profile_in(
+    session: &mut AegisProfile,
+    workspace: Option<&str>,
+    profile: Option<ChosenProfile>,
+) {
+    let key = workspace_key(workspace);
+    match profile {
+        Some(profile) => {
+            session.chosen_profiles.insert(key, profile);
+        }
+        None => {
+            session.chosen_profiles.remove(&key);
+        }
+    }
+}
+
+/// The one line shown on switching to a workspace, `label` as a sentence
+/// reads it, with no profile chosen.
+pub(crate) fn no_profile_notice(label: &str) -> String {
+    format!(
+        "No profile chosen for {label}; the account's defaults apply. Choose one with `aegis profile use`."
+    )
+}
+
+/// What switching to `workspace` says about its profile: the notice when
+/// none is chosen there, else nothing.
+pub(crate) fn switch_notice(
+    session: &AegisProfile,
+    workspace: Option<&str>,
+    label: &str,
+) -> Option<String> {
+    profile_in(session, workspace)
+        .is_none()
+        .then(|| no_profile_notice(label))
+}
+
+/// The profile the active session's calls in `workspace` name.
+pub fn profile_for(workspace: Option<&str>) -> Result<Option<ChosenProfile>> {
+    Ok(active_profile()?.and_then(|p| profile_in(&p, workspace)))
+}
+
+/// The profile the active session's calls name in the workspace it acts
+/// in, chosen there with `aegis profile use`.
+pub fn selected_profile() -> Result<Option<ChosenProfile>> {
+    profile_for(selected_workspace()?.as_deref())
+}
+
+/// Store `profile` as the choice of the workspace the CLI acts in; `None`
+/// clears that workspace's choice only.
+pub fn set_profile(profile: Option<ChosenProfile>) -> Result<()> {
+    let workspace = selected_workspace()?;
+    let mut store = load_store()?;
+    let name = store.active_profile.clone();
+    let session = store
+        .profiles
+        .get_mut(&name)
+        .ok_or_else(|| anyhow::anyhow!("Not authenticated. Run 'aegis auth login'."))?;
+    set_profile_in(session, workspace.as_deref(), profile);
+    save_store(&store)
+}
+
+/// The Zaru web origin of the active session's environment, where a
+/// refusal's page is: `https://ask.<env>`.
+pub fn web_origin() -> Option<String> {
+    active_profile()
+        .ok()
+        .flatten()
+        .map(|p| format!("https://ask.{}", p.env))
 }
 
 pub use device_flow::run_device_flow;
@@ -254,5 +400,169 @@ mod tests {
             api_target_from(None, None, None),
             (LOCAL_HOST.to_string(), LOCAL_PORT)
         );
+    }
+
+    fn session(login: LoginKind, expires_at: chrono::DateTime<chrono::Utc>) -> AegisProfile {
+        AegisProfile {
+            name: "myzaru.com".to_string(),
+            env: "myzaru.com".to_string(),
+            realm: "zaru-consumer".to_string(),
+            workspace: None,
+            client_id: "aegis-cli".to_string(),
+            access_key: "aegis_Mk7-key-marker".into(),
+            refresh_key: "".into(),
+            expires_at,
+            roles: vec![],
+            scopes: vec![],
+            login,
+            chosen_profiles: Default::default(),
+        }
+    }
+
+    const OTHER_TEAM: &str = "t-00000000-0000-4000-8000-000000000000";
+
+    fn chosen(id: &str, name: &str) -> ChosenProfile {
+        ChosenProfile {
+            id: uuid::Uuid::parse_str(id).unwrap(),
+            name: Some(name.to_string()),
+        }
+    }
+
+    /// The profile chosen in one workspace is kept beside another's: each
+    /// workspace names its own, and switching keeps each tenant's choice.
+    #[test]
+    fn each_workspace_keeps_its_own_profile() {
+        let mut s = session(LoginKind::Device, chrono::Utc::now());
+        let fundraising = chosen("5b0c1d2e-3f40-4152-8364-758697a8b9ca", "Fundraising");
+        let monkeys = chosen("07993000-0000-4000-8000-000000000000", "100monkeys");
+        set_profile_in(&mut s, None, Some(fundraising.clone()));
+        set_profile_in(&mut s, Some(TEAM), Some(monkeys.clone()));
+        assert_eq!(profile_in(&s, None), Some(fundraising.clone()));
+        assert_eq!(profile_in(&s, Some(TEAM)), Some(monkeys.clone()));
+        // Switching away and back keeps each choice.
+        s.workspace = Some(TEAM.to_string());
+        assert_eq!(profile_in(&s, s.workspace.as_deref()), Some(monkeys));
+        s.workspace = None;
+        assert_eq!(
+            profile_in(&s, s.workspace.as_deref()),
+            Some(fundraising.clone())
+        );
+        // Clearing one workspace's choice leaves the other's.
+        set_profile_in(&mut s, Some(TEAM), None);
+        assert_eq!(profile_in(&s, Some(TEAM)), None);
+        assert_eq!(profile_in(&s, None), Some(fundraising));
+    }
+
+    /// A workspace with no choice of its own names no profile, whatever
+    /// another tenant chose: no call ever names another tenant's profile.
+    #[test]
+    fn a_workspace_never_names_another_tenants_profile() {
+        let mut s = session(LoginKind::Device, chrono::Utc::now());
+        set_profile_in(
+            &mut s,
+            Some(TEAM),
+            Some(chosen("07993000-0000-4000-8000-000000000000", "100monkeys")),
+        );
+        assert_eq!(profile_in(&s, Some(OTHER_TEAM)), None);
+        assert_eq!(profile_in(&s, None), None);
+        set_profile_in(
+            &mut s,
+            None,
+            Some(chosen(
+                "5b0c1d2e-3f40-4152-8364-758697a8b9ca",
+                "Fundraising",
+            )),
+        );
+        assert_eq!(profile_in(&s, Some(OTHER_TEAM)), None);
+    }
+
+    /// Switching to a workspace with no profile chosen says so in exactly one
+    /// line; one with a profile chosen says nothing more.
+    #[test]
+    fn switching_to_a_workspace_with_no_profile_prints_one_line() {
+        assert_eq!(
+            no_profile_notice("the team workspace 100monkeys.ai"),
+            "No profile chosen for the team workspace 100monkeys.ai; the account's defaults apply. Choose one with `aegis profile use`."
+        );
+        let mut s = session(LoginKind::Device, chrono::Utc::now());
+        let notice = switch_notice(&s, Some(TEAM), "the team workspace 100monkeys.ai")
+            .expect("a notice for a workspace with no profile");
+        assert!(!notice.contains('\n'), "{notice}");
+        assert_eq!(
+            notice,
+            no_profile_notice("the team workspace 100monkeys.ai")
+        );
+        set_profile_in(
+            &mut s,
+            Some(TEAM),
+            Some(chosen("07993000-0000-4000-8000-000000000000", "100monkeys")),
+        );
+        assert_eq!(
+            switch_notice(&s, Some(TEAM), "the team workspace 100monkeys.ai"),
+            None
+        );
+        assert!(switch_notice(&s, None, "your personal workspace").is_some());
+    }
+
+    /// An API key is presented as stored and never refreshed; a device
+    /// session's access token only while it is valid.
+    #[test]
+    fn an_api_key_is_presented_as_stored_and_never_refreshed() {
+        let past = chrono::Utc::now() - chrono::Duration::days(1);
+        assert_eq!(
+            stored_key(&session(LoginKind::ApiKey, past), chrono::Utc::now()).as_deref(),
+            Some("aegis_Mk7-key-marker")
+        );
+        assert_eq!(
+            stored_key(&session(LoginKind::Device, past), chrono::Utc::now()),
+            None
+        );
+    }
+
+    fn listed() -> Vec<ListedProfile> {
+        vec![
+            ListedProfile {
+                id: uuid::Uuid::parse_str("5b0c1d2e-3f40-4152-8364-758697a8b9ca").unwrap(),
+                name: "Fundraising".to_string(),
+            },
+            ListedProfile {
+                id: uuid::Uuid::parse_str("07993000-0000-4000-8000-000000000000").unwrap(),
+                name: "100monkeys".to_string(),
+            },
+        ]
+    }
+
+    /// `aegis profile use` names a profile by its name or its id, and keeps
+    /// both.
+    #[test]
+    fn a_profile_is_named_by_its_name_or_its_id() {
+        for named in ["Fundraising", "5b0c1d2e-3f40-4152-8364-758697a8b9ca"] {
+            let chosen = resolve_profile(named, &listed()).unwrap();
+            assert_eq!(
+                chosen.id.to_string(),
+                "5b0c1d2e-3f40-4152-8364-758697a8b9ca",
+                "{named}"
+            );
+            assert_eq!(chosen.name.as_deref(), Some("Fundraising"), "{named}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_no_profile_is_refused_with_the_names_there_are() {
+        let err = resolve_profile("Nope", &listed()).unwrap_err().to_string();
+        assert!(
+            err.contains("Fundraising") && err.contains("100monkeys"),
+            "{err}"
+        );
+        assert!(err.contains("Nope"), "{err}");
+    }
+
+    /// The REST API takes a device session only: an API-key session is told
+    /// so before a REST command is sent, rather than answered 401.
+    #[test]
+    fn an_api_key_session_is_told_rest_commands_take_a_device_session() {
+        let told = rest_refusal(LoginKind::ApiKey).expect("refused");
+        assert!(told.contains("aegis auth login"), "{told}");
+        assert!(rest_refusal(LoginKind::Device).is_none());
     }
 }
