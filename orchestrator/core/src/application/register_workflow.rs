@@ -156,6 +156,7 @@ impl StandardRegisterWorkflowUseCase {
 impl StandardRegisterWorkflowUseCase {
     /// The agent id of the judge `reference` names, by its agent id or its
     /// name, among the agents `tenant_id` sees; `None` when it names none.
+    /// A read that fails is an error, never `None`: the judge may be there.
     async fn resolve_judge(
         &self,
         tenant_id: &TenantId,
@@ -165,9 +166,8 @@ impl StandardRegisterWorkflowUseCase {
             let id = AgentId(id);
             return Ok(self
                 .agent_service
-                .get_agent_visible(tenant_id, id)
-                .await
-                .ok()
+                .find_agent_visible(tenant_id, id)
+                .await?
                 .map(|_| id));
         }
         self.agent_service
@@ -431,7 +431,12 @@ mod tests {
 
     /// Test fixture: resolves any agent name to a deterministic UUID.
     /// Returns `None` only when `name == "nonexistent-agent"` (for error-path tests).
-    struct TestAgentService;
+    /// `store_down`: every read of an agent by its id fails as a store
+    /// that cannot be reached does.
+    #[derive(Default)]
+    struct TestAgentService {
+        store_down: bool,
+    }
 
     #[async_trait]
     impl AgentLifecycleService for TestAgentService {
@@ -498,6 +503,9 @@ mod tests {
             _tenant_id: &TenantId,
             id: AgentId,
         ) -> anyhow::Result<Agent> {
+            if self.store_down {
+                anyhow::bail!("Repository error: the store cannot be reached");
+            }
             if id.0.to_string() != KNOWN_AGENT_ID {
                 anyhow::bail!("Agent {id} not found");
             }
@@ -519,6 +527,17 @@ spec:
             let mut agent = Agent::new(manifest);
             agent.id = id;
             Ok(agent)
+        }
+
+        async fn find_agent_visible(
+            &self,
+            tenant_id: &TenantId,
+            id: AgentId,
+        ) -> anyhow::Result<Option<Agent>> {
+            if self.store_down {
+                anyhow::bail!("Repository error: the store cannot be reached");
+            }
+            Ok(self.get_agent_visible(tenant_id, id).await.ok())
         }
 
         async fn lookup_agent_visible_for_tenant(
@@ -558,7 +577,7 @@ spec:
     const KNOWN_AGENT_ID: &str = "00000000-0000-0000-0000-000000000001";
 
     fn test_agent_service() -> Arc<dyn AgentLifecycleService> {
-        Arc::new(TestAgentService)
+        Arc::new(TestAgentService::default())
     }
 
     const VALID_WORKFLOW_YAML: &str = r#"
@@ -1279,6 +1298,36 @@ spec:
         assert!(
             err.to_string().contains("missing judge agents") && err.to_string().contains(unknown),
             "{err}"
+        );
+    }
+
+    /// A store that fails while a judge's id is read is a failure, told as
+    /// one. It is not a missing judge: the judge may well be there.
+    #[tokio::test]
+    async fn a_store_failure_reading_a_judge_id_is_not_told_as_a_missing_judge() {
+        let engine = Arc::new(RecordingEngine::new());
+        let service = StandardRegisterWorkflowUseCase::new(
+            Arc::new(InMemoryWorkflowRepository::new()),
+            Arc::new(tokio::sync::RwLock::new(Some(
+                engine.clone() as Arc<dyn WorkflowEnginePort>
+            ))),
+            Arc::new(EventBus::new(8)),
+            Arc::new(TestAgentService { store_down: true }),
+        );
+        let err = service
+            .register_workflow(&workflow_judged_by(KNOWN_AGENT_ID), false)
+            .await
+            .expect_err("a workflow whose judge cannot be read does not register");
+        let chain = format!("{err:#}");
+        assert!(
+            !chain.contains("missing judge agents")
+                && chain.contains("Failed to resolve judge agent")
+                && chain.contains("the store cannot be reached"),
+            "a store failure was told as a missing judge: {chain}"
+        );
+        assert!(
+            engine.calls().is_empty(),
+            "the worker was given a workflow whose judge could not be read"
         );
     }
 

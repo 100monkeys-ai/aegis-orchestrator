@@ -57,6 +57,17 @@ pub trait AgentLifecycleService: Send + Sync {
         self.get_agent_for_tenant(tenant_id, id).await
     }
 
+    /// [`Self::get_agent_visible`], answering `None` for an id that names no
+    /// agent the tenant sees and `Err` only when the read itself failed, so a
+    /// caller can tell an agent that is not there from a store that cannot
+    /// be reached.
+    ///
+    /// The default implementation cannot tell the two apart and answers
+    /// `None` for both; an implementation over a store overrides it.
+    async fn find_agent_visible(&self, tenant_id: &TenantId, id: AgentId) -> Result<Option<Agent>> {
+        Ok(self.get_agent_visible(tenant_id, id).await.ok())
+    }
+
     async fn update_agent_for_tenant(
         &self,
         tenant_id: &TenantId,
