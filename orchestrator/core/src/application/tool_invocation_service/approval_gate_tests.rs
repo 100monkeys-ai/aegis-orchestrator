@@ -19,6 +19,7 @@ use crate::domain::tool_approval::{
     ApprovalContract, ToolApprovalDecision, ToolApprovalId, ToolApprovalPolicyEffect,
     ToolApprovalRepository, ToolApprovalRequest, ToolApprovalStatus,
 };
+use crate::domain::workload_identity::WorkloadIdentityRepository;
 use crate::infrastructure::event_bus::DomainEvent;
 use crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository;
 use crate::infrastructure::repositories::InMemoryVolumeRepository;
@@ -358,6 +359,37 @@ pub(super) struct Harness {
     /// The secret tools' store and held values, over `secret_store`.
     secret_writes: Arc<crate::application::secret_write_service::SecretWriteService>,
     secret_store: Arc<crate::infrastructure::secrets_manager::TestSecretStore>,
+    /// The workload identity registry (AEGIS ADR-164 W1), its profiles, and
+    /// who manages which team.
+    identity_repo: Arc<crate::domain::workload_identity::InMemoryWorkloadIdentityRepository>,
+    identity_profiles:
+        Arc<crate::infrastructure::repositories::postgres_profile::InMemoryProfileRepository>,
+    team_managers: Arc<FakeTeamManagers>,
+}
+
+/// Who manages which team, as a test sets it.
+#[derive(Default)]
+pub(super) struct FakeTeamManagers(StdMutex<Vec<(String, String)>>);
+
+impl FakeTeamManagers {
+    fn set(&self, tenant: &TenantId, user: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((tenant.as_str().to_string(), user.to_string()));
+    }
+}
+
+#[async_trait]
+impl crate::application::workload_identity_service::TeamManagers for FakeTeamManagers {
+    async fn manages(&self, tenant: &TenantId, user_sub: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, u)| t == tenant.as_str() && u == user_sub))
+    }
 }
 
 async fn harness_with(tool_pattern: &str, repo: Arc<InMemoryToolApprovalRepository>) -> Harness {
@@ -531,6 +563,20 @@ async fn harness_of_agent(
     )
     .with_tool_approvals(approvals.clone())
     .with_secret_writes(secret_writes.clone());
+    let identity_repo =
+        Arc::new(crate::domain::workload_identity::InMemoryWorkloadIdentityRepository::new());
+    let identity_profiles = Arc::new(
+        crate::infrastructure::repositories::postgres_profile::InMemoryProfileRepository::new(),
+    );
+    let team_managers = Arc::new(FakeTeamManagers::default());
+    let service = service.with_workload_identity(Arc::new(
+        crate::application::workload_identity_service::WorkloadIdentityService::new(
+            identity_repo.clone(),
+            identity_profiles.clone(),
+            team_managers.clone(),
+            Some(API_ORIGIN.to_string()),
+        ),
+    ));
     Harness {
         service,
         sessions,
@@ -550,6 +596,9 @@ async fn harness_of_agent(
         target_agent: agent.id.to_string(),
         secret_writes,
         secret_store,
+        identity_repo,
+        identity_profiles,
+        team_managers,
     }
 }
 
@@ -2575,4 +2624,412 @@ async fn a_staged_value_is_outside_every_store_a_tenant_lists_or_reads() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// AEGIS ADR-164 W1, W1a, W2: the workload identity registry's changes, each
+// held for its person's answer on every call and written with its audit row.
+// ---------------------------------------------------------------------------
+
+const API_ORIGIN: &str = "https://api.test.example";
+const ISSUER_PUT: &str = "aegis.identity.issuer.put";
+const BINDING_PUT: &str = "aegis.identity.binding.put";
+const BINDING_DELETE: &str = "aegis.identity.binding.delete";
+const FORGE: &str = "https://forge.test.example";
+
+fn identity_issuer_args(tenant: &TenantId) -> Value {
+    json!({
+        "issuer": FORGE,
+        "name": "carbon-forge",
+        "jwks_url": format!("{FORGE}/.well-known/jwks.json"),
+        "kind": "generic",
+        "audience": format!("{API_ORIGIN}/tenants/{}", tenant.as_str()),
+        "algorithms": ["ES256"],
+    })
+}
+
+impl Harness {
+    /// A session of `USER` in `tenant`, as a person's own client attests one.
+    async fn session_in_tenant(&self, tenant: &TenantId) -> String {
+        let token = format!("token-{}", uuid::Uuid::new_v4());
+        let session = crate::domain::seal_session::SealSession::new(
+            self.agent_id,
+            ExecutionId::new(),
+            vec![],
+            token.clone(),
+            security_context("aegis.*"),
+            tenant.clone(),
+        )
+        .with_principal_metadata(Some(USER.to_string()), Some(USER.to_string()), None, None)
+        .with_attesting_credential(
+            crate::domain::seal_session::AttestingCredential::ApiKey { profile: None },
+        );
+        self.sessions.save(session).await.unwrap();
+        token
+    }
+
+    /// An active profile of `tenant`, owned by `USER`.
+    async fn identity_profile(&self, tenant: &TenantId) -> uuid::Uuid {
+        use crate::domain::profile::{Profile, ProfileId, ProfileRepository, ToolAllowList};
+        let now = chrono::Utc::now();
+        let profile = Profile {
+            id: ProfileId::new(),
+            tenant_id: tenant.clone(),
+            user_sub: USER.to_string(),
+            name: format!("ci-{}", uuid::Uuid::new_v4().simple()),
+            bindings: vec![],
+            tools: ToolAllowList(vec![]),
+            repository: None,
+            notes_workspace: None,
+            instructions: None,
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        };
+        self.identity_profiles.insert(&profile).await.unwrap();
+        profile.id.0
+    }
+
+    /// One identity change through the invoke route, in `tenant`.
+    async fn identity_call(
+        &self,
+        tenant: &TenantId,
+        tool: &str,
+        args: Value,
+    ) -> Result<Value, SealSessionError> {
+        let token = self.session_in_tenant(tenant).await;
+        self.route_tool(&token, tool, args, None).await
+    }
+
+    /// One identity change in the harness's tenant that must wait.
+    async fn pending_identity(&self, tool: &str, args: Value) -> ToolApprovalId {
+        let value = self
+            .identity_call(&self.tenant.clone(), tool, args)
+            .await
+            .expect("the change answers");
+        assert_eq!(value["status"], "approval_pending", "{value}");
+        ToolApprovalId::from_string(value["approval_id"].as_str().unwrap()).unwrap()
+    }
+
+    fn binding_args(&self, profile: uuid::Uuid, name: &str, paths: Value) -> Value {
+        json!({
+            "issuer": FORGE,
+            "name": name,
+            "claim_matches": { "sub": "workspace:aegis:archive:carbon-scratch" },
+            "profile": profile.to_string(),
+            "security_context": "gate-test-context",
+            "vault_paths": paths,
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_identity_put_is_held_and_applied_only_on_approval() {
+    let h = harness().await;
+    let id = h
+        .pending_identity(ISSUER_PUT, identity_issuer_args(&h.tenant))
+        .await;
+    assert!(
+        h.identity_repo
+            .list_issuers(&h.tenant)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the issuer was trusted before its approval"
+    );
+    let rows = h.rows().await;
+    assert!(rows[0].summary.contains(FORGE), "{}", rows[0].summary);
+
+    let decided = h
+        .decide(id, ToolApprovalDecision::Once)
+        .await
+        .expect("approved");
+    assert_eq!(decided.status, ToolApprovalStatus::ApprovedOnce);
+    let issuers = h.identity_repo.list_issuers(&h.tenant).await.unwrap();
+    assert_eq!(issuers.len(), 1, "{decided:?}");
+    assert_eq!(issuers[0].spec.issuer, FORGE);
+
+    let profile = h.identity_profile(&h.tenant).await;
+    let id = h
+        .pending_identity(
+            BINDING_PUT,
+            h.binding_args(profile, "archive-push", json!(["carbon/gitlab#token"])),
+        )
+        .await;
+    assert!(h
+        .identity_repo
+        .list_bindings(&h.tenant)
+        .await
+        .unwrap()
+        .is_empty());
+    h.decide(id, ToolApprovalDecision::Once).await.unwrap();
+    let bindings = h.identity_repo.list_bindings(&h.tenant).await.unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].revision, 1);
+
+    // A denied change changes nothing.
+    let id = h
+        .pending_identity(
+            BINDING_DELETE,
+            json!({ "issuer": FORGE, "name": "archive-push" }),
+        )
+        .await;
+    h.decide(id, ToolApprovalDecision::Deny).await.unwrap();
+    assert_eq!(
+        h.identity_repo
+            .list_bindings(&h.tenant)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_identity_change_takes_no_always_and_no_standing_allow_lets_one_through() {
+    let h = harness().await;
+    let id = h
+        .pending_identity(ISSUER_PUT, identity_issuer_args(&h.tenant))
+        .await;
+
+    let refused = h.decide(id, ToolApprovalDecision::Always).await;
+
+    assert!(
+        matches!(refused, Err(ToolApprovalError::NoStandingAllow(_))),
+        "{refused:?}"
+    );
+    assert_eq!(h.rows().await[0].status, ToolApprovalStatus::Pending);
+    assert!(h
+        .identity_repo
+        .list_issuers(&h.tenant)
+        .await
+        .unwrap()
+        .is_empty());
+
+    for tool in [
+        ISSUER_PUT,
+        "aegis.identity.issuer.delete",
+        BINDING_PUT,
+        BINDING_DELETE,
+    ] {
+        assert!(
+            !crate::domain::tool_approval::admits_standing_allow(tool),
+            "{tool} admits a standing allow"
+        );
+    }
+    // A standing allow stored for the tool anyway lets no change proceed.
+    h.repo
+        .insert_policy(&crate::domain::tool_approval::ToolApprovalPolicy {
+            id: crate::domain::tool_approval::ToolApprovalPolicyId::new(),
+            tenant_id: h.tenant.clone(),
+            user_sub: USER.to_string(),
+            tool_name: ISSUER_PUT.to_string(),
+            binding_id: None,
+            profile_id: None,
+            effect: ToolApprovalPolicyEffect::Allow,
+            created_at: chrono::Utc::now(),
+            created_by: USER.to_string(),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    h.pending_identity(ISSUER_PUT, identity_issuer_args(&h.tenant))
+        .await;
+    assert!(h
+        .identity_repo
+        .list_issuers(&h.tenant)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_non_manager_of_a_team_is_refused_an_identity_change() {
+    let h = harness().await;
+    let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+
+    let refused = h
+        .identity_call(&team, ISSUER_PUT, identity_issuer_args(&team))
+        .await;
+
+    assert!(
+        matches!(&refused, Err(SealSessionError::InvalidArguments(e))
+            if e.contains(crate::application::workload_identity_service::MANAGERS_ONLY)),
+        "{refused:?}"
+    );
+    assert!(
+        h.rows().await.is_empty(),
+        "a refused change reached a person"
+    );
+
+    h.team_managers.set(&team, USER);
+    let value = h
+        .identity_call(&team, ISSUER_PUT, identity_issuer_args(&team))
+        .await
+        .expect("a manager's change answers");
+    assert_eq!(value["status"], "approval_pending", "{value}");
+
+    // Another person's own workspace is no one else's to change.
+    let other = TenantId::for_consumer_user("user-2").unwrap();
+    let refused = h
+        .identity_call(&other, ISSUER_PUT, identity_issuer_args(&other))
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+}
+
+#[tokio::test]
+async fn an_identity_change_breaking_a_rule_never_reaches_a_person() {
+    let h = harness().await;
+    let mut cases = vec![];
+    let mut other_host = identity_issuer_args(&h.tenant);
+    other_host["jwks_url"] = json!("https://keys.evil.example/jwks.json");
+    cases.push((ISSUER_PUT, other_host));
+    let mut github_default = identity_issuer_args(&h.tenant);
+    github_default["audience"] = json!("https://github.com/100monkeys-ai");
+    cases.push((ISSUER_PUT, github_default));
+    let mut other_tenant = identity_issuer_args(&h.tenant);
+    other_tenant["audience"] = json!(format!("{API_ORIGIN}/tenants/t-someone-else"));
+    cases.push((ISSUER_PUT, other_tenant));
+    let mut smuggled = identity_issuer_args(&h.tenant);
+    smuggled["current"] = json!(null);
+    cases.push((ISSUER_PUT, smuggled));
+    for (tool, args) in cases {
+        let refused = h.identity_call(&h.tenant.clone(), tool, args.clone()).await;
+        assert!(refused.is_err(), "{args}: {refused:?}");
+    }
+
+    // An issuer to bind under.
+    let id = h
+        .pending_identity(ISSUER_PUT, identity_issuer_args(&h.tenant))
+        .await;
+    h.decide(id, ToolApprovalDecision::Once).await.unwrap();
+    let profile = h.identity_profile(&h.tenant).await;
+    let mut no_sub = h.binding_args(profile, "b", json!([]));
+    no_sub["claim_matches"] = json!({ "repository": "acme/app" });
+    let other_tenants_profile = h
+        .identity_profile(&TenantId::for_consumer_user("user-2").unwrap())
+        .await;
+    let mut cases = vec![
+        no_sub,
+        h.binding_args(profile, "b", json!(["/secrets/x#token"])),
+        h.binding_args(profile, "b", json!(["../u-other/x#token"])),
+        h.binding_args(profile, "b", json!(["a/%2e%2e/x#token"])),
+        h.binding_args(other_tenants_profile, "b", json!([])),
+        h.binding_args(uuid::Uuid::new_v4(), "b", json!([])),
+    ];
+    let mut unknown_context = h.binding_args(profile, "b", json!([]));
+    unknown_context["security_context"] = json!("no-such-context");
+    cases.push(unknown_context);
+    let before = h.rows().await.len();
+    for args in cases {
+        let refused = h
+            .identity_call(&h.tenant.clone(), BINDING_PUT, args.clone())
+            .await;
+        assert!(refused.is_err(), "{args}: {refused:?}");
+    }
+    assert_eq!(
+        h.rows().await.len(),
+        before,
+        "a refused change reached a person"
+    );
+}
+
+#[tokio::test]
+async fn an_approved_identity_change_is_audited_with_its_before_and_after_states() {
+    let h = harness().await;
+    let id = h
+        .pending_identity(ISSUER_PUT, identity_issuer_args(&h.tenant))
+        .await;
+    h.decide(id, ToolApprovalDecision::Once).await.unwrap();
+    let mut renamed = identity_issuer_args(&h.tenant);
+    renamed["name"] = json!("forge");
+    let id = h.pending_identity(ISSUER_PUT, renamed).await;
+    let card = &h.rows().await.into_iter().find(|r| r.id == id).unwrap();
+    assert!(
+        card.summary.contains("carbon-forge"),
+        "the card does not show the record as it stands: {}",
+        card.summary
+    );
+    h.decide(id, ToolApprovalDecision::Once).await.unwrap();
+
+    let profile = h.identity_profile(&h.tenant).await;
+    for paths in [json!(["carbon/gitlab#token"]), json!([])] {
+        let id = h
+            .pending_identity(BINDING_PUT, h.binding_args(profile, "archive-push", paths))
+            .await;
+        h.decide(id, ToolApprovalDecision::Once).await.unwrap();
+    }
+    let id = h
+        .pending_identity(
+            BINDING_DELETE,
+            json!({ "issuer": FORGE, "name": "archive-push" }),
+        )
+        .await;
+    h.decide(id, ToolApprovalDecision::Once).await.unwrap();
+
+    let rows = h.identity_repo.audit_rows();
+    let actions: Vec<_> = rows.iter().map(|r| r.action.as_str()).collect();
+    assert_eq!(
+        actions,
+        [
+            "identity.issuer_put",
+            "identity.issuer_put",
+            "identity.binding_put",
+            "identity.binding_put",
+            "identity.binding_deleted",
+        ]
+    );
+    assert!(rows.iter().all(|r| r.actor_id == USER));
+    assert_eq!(rows[0].before_state, None);
+    assert_eq!(
+        rows[1].before_state.as_ref().unwrap()["name"],
+        "carbon-forge"
+    );
+    assert_eq!(rows[1].after_state.as_ref().unwrap()["name"], "forge");
+    assert_eq!(
+        rows[3].before_state.as_ref().unwrap()["vault_paths"],
+        json!(["carbon/gitlab#token"])
+    );
+    assert_eq!(rows[3].before_state.as_ref().unwrap()["revision"], 1);
+    assert_eq!(
+        rows[3].after_state.as_ref().unwrap()["vault_paths"],
+        json!([])
+    );
+    assert_eq!(rows[3].after_state.as_ref().unwrap()["revision"], 2);
+    assert_eq!(rows[4].before_state.as_ref().unwrap()["revision"], 2);
+    assert_eq!(rows[4].after_state, None);
+}
+
+#[tokio::test]
+async fn a_runs_agent_cannot_change_a_workload_identity() {
+    let h = harness().await;
+    let refused = h
+        .call_as(h.execution, ISSUER_PUT, identity_issuer_args(&h.tenant))
+        .await;
+    assert!(
+        matches!(refused, Err(SealSessionError::InvalidArguments(_))),
+        "{refused:?}"
+    );
+    assert!(h.rows().await.is_empty());
+}
+
+#[tokio::test]
+async fn identity_list_answers_the_callers_issuers_and_bindings() {
+    let h = harness().await;
+    let id = h
+        .pending_identity(ISSUER_PUT, identity_issuer_args(&h.tenant))
+        .await;
+    h.decide(id, ToolApprovalDecision::Once).await.unwrap();
+    let listed = h
+        .identity_call(&h.tenant.clone(), "aegis.identity.list", json!({}))
+        .await
+        .expect("listed");
+    assert_eq!(listed["issuers"][0]["issuer"], FORGE, "{listed}");
+    assert_eq!(listed["bindings"], json!([]), "{listed}");
+    let other = TenantId::for_consumer_user("user-2").unwrap();
+    let theirs = h
+        .identity_call(&other, "aegis.identity.list", json!({}))
+        .await
+        .expect("listed");
+    assert_eq!(theirs["issuers"], json!([]), "{theirs}");
 }

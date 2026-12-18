@@ -90,6 +90,7 @@ pub use postgres_script::PostgresScriptRepository;
 pub use postgres_team::{PgMembershipRepository, PgTeamInvitationRepository, PgTeamRepository};
 pub mod postgres_workflow;
 pub mod postgres_workflow_execution;
+pub mod postgres_workload_identity;
 #[cfg(test)]
 pub(crate) mod test_db;
 

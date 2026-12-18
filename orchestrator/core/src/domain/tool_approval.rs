@@ -30,8 +30,17 @@ pub const PENDING_APPROVAL_TTL_HOURS: i64 = 72;
 
 /// The tools a person answers on every call: no standing allow is written
 /// for them, and none is honoured. A secret's write or delete changes what
-/// every later run reads, so each one is the person's own decision.
-pub const EACH_CALL_TOOLS: [&str; 2] = ["aegis.secret.write", "aegis.secret.delete"];
+/// every later run reads, and a workload identity's issuer or binding
+/// changes who may act in the workspace without a person (AEGIS ADR-164
+/// W2), so each one is the person's own decision.
+pub const EACH_CALL_TOOLS: [&str; 6] = [
+    "aegis.secret.write",
+    "aegis.secret.delete",
+    "aegis.identity.issuer.put",
+    "aegis.identity.issuer.delete",
+    "aegis.identity.binding.put",
+    "aegis.identity.binding.delete",
+];
 
 /// Whether a standing allow may be written for `tool_name`, or let its calls
 /// proceed: false for the [`EACH_CALL_TOOLS`].

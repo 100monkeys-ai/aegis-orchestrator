@@ -145,6 +145,20 @@ impl ApprovedCallRunner for ToolInvocationService {
                 return outcome;
             }
         }
+        // AEGIS ADR-164 W2: a workload identity change runs here, on its
+        // person's answer, every rule checked again; never through the
+        // dispatch of the tool.
+        if super::identity::identity_change(&request.tool_name).is_some() {
+            if !security_context.permits_tool_name(&request.tool_name) {
+                return Err(format!(
+                    "security context '{}' does not permit tool '{}'",
+                    security_context.name, request.tool_name
+                ));
+            }
+            if let Some(outcome) = self.identity_call_on_approval(request).await {
+                return outcome;
+            }
+        }
         match self
             .dispatch_after_gate(
                 &request.agent_id,

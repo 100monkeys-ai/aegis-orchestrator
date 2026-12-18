@@ -21,6 +21,7 @@ mod gateway;
 mod goal_tests;
 mod goals;
 mod host_states;
+mod identity;
 #[cfg(test)]
 mod mail_tools_tests;
 #[cfg(test)]
@@ -261,6 +262,10 @@ pub struct ToolInvocationService {
     /// The `aegis.secret.*` tools' store, and the values of writes waiting
     /// for their person. `None` answers every secret tool as unavailable.
     secret_writes: Option<Arc<crate::application::secret_write_service::SecretWriteService>>,
+    /// AEGIS ADR-164 W1, W2: the tenant's workload identity registry, for
+    /// the `aegis.identity.*` tools. `None` answers each as unavailable.
+    workload_identity:
+        Option<Arc<crate::application::workload_identity_service::WorkloadIdentityService>>,
     /// ADR-157 D11: the provider states a workflow plans and applies.
     provider_state_service:
         Option<Arc<crate::application::provider_state_service::ProviderStateService>>,

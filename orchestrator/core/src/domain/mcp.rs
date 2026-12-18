@@ -318,6 +318,50 @@ pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
         binding_argument: None,
         approval_summary: Some(&["store", "path", "field"]),
     },
+    // AEGIS ADR-164 W2: a workload identity change shows the whole record,
+    // as it is put and as it stands (`current`).
+    ApprovalDeclaration {
+        tool: "aegis.identity.issuer.put",
+        binding_argument: None,
+        approval_summary: Some(&[
+            "issuer",
+            "name",
+            "kind",
+            "jwks_url",
+            "audience",
+            "algorithms",
+            "max_token_lifetime_seconds",
+            "run_url_template",
+            "status",
+            "current",
+        ]),
+    },
+    ApprovalDeclaration {
+        tool: "aegis.identity.issuer.delete",
+        binding_argument: None,
+        approval_summary: Some(&["issuer", "current"]),
+    },
+    ApprovalDeclaration {
+        tool: "aegis.identity.binding.put",
+        binding_argument: None,
+        approval_summary: Some(&[
+            "issuer",
+            "name",
+            "claim_matches",
+            "allow_pull_request_refs",
+            "profile",
+            "security_context",
+            "vault_paths",
+            "token_ttl_seconds",
+            "status",
+            "current",
+        ]),
+    },
+    ApprovalDeclaration {
+        tool: "aegis.identity.binding.delete",
+        binding_argument: None,
+        approval_summary: Some(&["issuer", "name", "current"]),
+    },
     ApprovalDeclaration {
         tool: "mail.send",
         binding_argument: Some("mailbox"),
@@ -460,6 +504,23 @@ impl ToolInputContract {
             "aegis.secret.write" => &["store", "path", "field"],
             "aegis.secret.list" => &["store"],
             "aegis.secret.delete" => &["store", "path"],
+            "aegis.identity.issuer.put" => &[
+                "issuer",
+                "name",
+                "jwks_url",
+                "kind",
+                "audience",
+                "algorithms",
+            ],
+            "aegis.identity.issuer.delete" => &["issuer"],
+            "aegis.identity.binding.put" => &[
+                "issuer",
+                "name",
+                "claim_matches",
+                "profile",
+                "security_context",
+            ],
+            "aegis.identity.binding.delete" => &["issuer", "name"],
             "aegis.schedule.get"
             | "aegis.schedule.update"
             | "aegis.schedule.pause"

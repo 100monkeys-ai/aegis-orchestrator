@@ -315,6 +315,7 @@ impl ToolInvocationService {
             schedule_service: None,
             host_state_service: None,
             secret_writes: None,
+            workload_identity: None,
             provider_state_service: None,
             spoke_service: None,
             ring_service: None,
@@ -1197,6 +1198,22 @@ impl ToolInvocationService {
             )
             .await?;
 
+        // 4f. AEGIS ADR-164 W2: a workload identity change is checked here,
+        // before anything records it, and carries the record as it stands
+        // for its approval card.
+        if let Err(e) = self
+            .admit_identity_change(
+                &tool_name,
+                &mut args,
+                &tenant_id,
+                session.user_id.as_deref(),
+            )
+            .await
+        {
+            self.discard_secret_hold(&tenant_id, secret_hold).await;
+            return Err(e);
+        }
+
         // 5. Build caller identity from the session's user_id, if present.
         //    Its tier is the person's (AEGIS ADR-081, Update of 2026-12-12).
         let seal_caller_identity: Option<crate::domain::iam::UserIdentity> =
@@ -1581,7 +1598,9 @@ impl ToolInvocationService {
         // A secret's write or delete is its person's own call, made through
         // their session: an agent's arguments are kept with its iterations,
         // and a value must never be.
-        if super::secrets::changes_a_secret(&tool_name) {
+        if super::secrets::changes_a_secret(&tool_name)
+            || super::identity::identity_change(&tool_name).is_some()
+        {
             return Err(SealSessionError::InvalidArguments(format!(
                 "{tool_name} is a person's own call through their session; a run's agent cannot make it"
             )));
@@ -3918,6 +3937,14 @@ impl ToolInvocationService {
         if super::secrets::SECRET_TOOLS.contains(&tool_name) {
             return Some(
                 self.invoke_aegis_secret_tool(tool_name, args, tenant_scope)
+                    .await,
+            );
+        }
+        // AEGIS ADR-164 W2: the tenant's workload identities: listed, a
+        // change only on its person's answer.
+        if super::identity::IDENTITY_TOOLS.contains(&tool_name) {
+            return Some(
+                self.invoke_aegis_identity_tool(tool_name, tenant_scope)
                     .await,
             );
         }

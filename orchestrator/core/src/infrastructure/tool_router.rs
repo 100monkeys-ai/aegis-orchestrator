@@ -321,6 +321,11 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.secret.write", "Stores a secret's field in your workspace's vault: the workspace store (secrets/<path>, which a workflow step names as ((secret.PATH#FIELD))) or the host-state store (host-states/<path>, which a host state or a spoke names as path#field). Waits for your approval on every write; you see the path, the field, the value's length and its SHA-256 fingerprint, never the value, which is never logged, returned or read back.").requires_approval(),
     BuiltinToolDefinition::new("aegis.secret.list", "Lists the secrets one level under a path in your workspace's vault (the workspace or host-state store), and the field names of the secret at that path: names only, never a value.").skip_judge(),
     BuiltinToolDefinition::new("aegis.secret.delete", "Removes a secret's field, or the whole secret when no field is named, from your workspace's vault. Waits for your approval on every delete.").requires_approval(),
+    BuiltinToolDefinition::new("aegis.identity.list", "Lists your workspace's workload identities: the OIDC issuers it trusts (a CI system such as GitHub Actions) and the bindings under each, the claims a token must match and the profile, security context and vault paths it acts through. No secret is held in them.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.identity.issuer.put", "Trusts an OIDC issuer in your workspace, or replaces the one of the same issuer URL: its JWKS URL on the issuer's own host, its kind (github or generic), the audience its tokens must carry (your API origin's /tenants/<workspace id>), its algorithms (RS256, ES256) and its tokens' longest life. Waits for your approval on every change; a team's managers alone may make one.").requires_approval(),
+    BuiltinToolDefinition::new("aegis.identity.issuer.delete", "Stops trusting an OIDC issuer of your workspace, by its issuer URL, once it has no bindings. Waits for your approval on every change; a team's managers alone may make one.").requires_approval(),
+    BuiltinToolDefinition::new("aegis.identity.binding.put", "Binds the claims of an issuer's tokens to a profile, a security context and the vault paths an identity carrying them may read, or replaces the binding of the same name. A GitHub binding matches the numeric repository_id and repository_owner_id and a ref or environment; any other issuer's matches sub. Waits for your approval on every change; a team's managers alone may make one.").requires_approval(),
+    BuiltinToolDefinition::new("aegis.identity.binding.delete", "Removes a binding of one of your workspace's issuers, by the issuer URL and the binding's name. Waits for your approval on every change; a team's managers alone may make one.").requires_approval(),
     BuiltinToolDefinition::new("aegis.schedule.runs", "Lists a schedule's runs by schedule_id, newest first: each time it fired, its outcome and the execution it started.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.execute.intent", "Starts the intent-to-execution pipeline: discovers or generates an agent, writes code, executes in a container, and returns the formatted result."),
     BuiltinToolDefinition::new("aegis.execute.status", "Returns the current status of an intent-to-execution pipeline run.").read_only().skip_judge(),
@@ -730,6 +735,50 @@ impl ToolRouter {
                     "field": { "type": "string", "description": "Optional: the one field to remove; the whole secret by default." }
                 },
                 "required": ["store", "path"]
+            }),
+            "aegis.identity.list" => json!({ "type": "object", "properties": {} }),
+            "aegis.identity.issuer.put" => json!({
+                "type": "object",
+                "properties": {
+                    "issuer": { "type": "string", "description": "The exact iss of the issuer's tokens, an https URL, e.g. https://token.actions.githubusercontent.com." },
+                    "name": { "type": "string", "description": "Your label for it: letters, digits, '-', '_' or '.'." },
+                    "jwks_url": { "type": "string", "description": "Where its signing keys are published: https, on the issuer's own host." },
+                    "kind": { "type": "string", "enum": ["github", "generic"], "description": "github for GitHub Actions; generic for any other issuer, whose bindings match sub." },
+                    "audience": { "type": "string", "description": "The exact aud its tokens must carry: your API origin followed by /tenants/<workspace id>." },
+                    "algorithms": { "type": "array", "items": { "type": "string", "enum": ["RS256", "ES256"] }, "description": "The signing algorithms accepted." },
+                    "max_token_lifetime_seconds": { "type": "integer", "minimum": 1, "maximum": 3600, "description": "The longest its tokens may live. Default 3600." },
+                    "run_url_template": { "type": "string", "description": "Optional: an https URL with {claim} placeholders, shown on approval cards." },
+                    "status": { "type": "string", "enum": ["active", "disabled"], "description": "Default active." }
+                },
+                "required": ["issuer", "name", "jwks_url", "kind", "audience", "algorithms"]
+            }),
+            "aegis.identity.issuer.delete" => json!({
+                "type": "object",
+                "properties": { "issuer": { "type": "string", "description": "The issuer URL." } },
+                "required": ["issuer"]
+            }),
+            "aegis.identity.binding.put" => json!({
+                "type": "object",
+                "properties": {
+                    "issuer": { "type": "string", "description": "The issuer URL the binding is under." },
+                    "name": { "type": "string", "description": "The binding's name: letters, digits, '-', '_' or '.'." },
+                    "claim_matches": { "type": "object", "additionalProperties": { "type": ["string", "integer"] }, "description": "Claim name to the exact value a token must carry. GitHub: repository_id, repository_owner_id, and ref or environment. Any other issuer: sub." },
+                    "allow_pull_request_refs": { "type": "boolean", "description": "Admit tokens of pull request refs (refs/pull/...). Default false." },
+                    "profile": { "type": "string", "description": "The id of an active profile of your workspace, which bounds the identity's tools." },
+                    "security_context": { "type": "string", "description": "The one security context its sessions may attest under." },
+                    "vault_paths": { "type": "array", "items": { "type": "string" }, "description": "<path>#<field> entries under your workspace's secrets the identity may read." },
+                    "token_ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 900, "description": "How long an issued token lives. Default 300." },
+                    "status": { "type": "string", "enum": ["active", "disabled"], "description": "Default active." }
+                },
+                "required": ["issuer", "name", "claim_matches", "profile", "security_context"]
+            }),
+            "aegis.identity.binding.delete" => json!({
+                "type": "object",
+                "properties": {
+                    "issuer": { "type": "string", "description": "The issuer URL the binding is under." },
+                    "name": { "type": "string", "description": "The binding's name." }
+                },
+                "required": ["issuer", "name"]
             }),
             "aegis.edge.daemon.release" => json!({
                 "type": "object",
@@ -3669,6 +3718,8 @@ mod tests {
         "aegis.edge.ring.get",
         // A tenant's secret names, never a value.
         "aegis.secret.list",
+        // AEGIS ADR-164 W2: a tenant's workload identities, read only.
+        "aegis.identity.list",
     ];
 
     /// Pre-consolidation `EDGE_EXECUTOR_TOOLS` membership (frozen).
@@ -4307,6 +4358,10 @@ mod tests {
                     | "aegis.provider_state.apply"
                     | "aegis.secret.write"
                     | "aegis.secret.delete"
+                    | "aegis.identity.issuer.put"
+                    | "aegis.identity.issuer.delete"
+                    | "aegis.identity.binding.put"
+                    | "aegis.identity.binding.delete"
             );
             assert_eq!(
                 plain.requires_approval(def.name),

@@ -114,4 +114,5 @@ pub mod volume_usage;
 pub mod webhook_source;
 pub mod workflow;
 pub mod workflow_registry;
+pub mod workload_identity;
 pub mod workspace_secrets;

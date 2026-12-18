@@ -3096,6 +3096,49 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     tool_invocation_service_builder = tool_invocation_service_builder
         .with_tool_approvals(tool_approval_service)
         .with_secret_writes(secret_writes);
+    // AEGIS ADR-164 W1, W2: the workspace's workload identity registry, in
+    // PostgreSQL; a node without a database has none. A trusted issuer's
+    // audience names the deployment's API origin, `spec.workload_identity`.
+    if let Some(pool) = db_pool.as_ref() {
+        let api_origin = match config.spec.workload_identity.api_origin.as_deref() {
+            Some(raw) => {
+                let origin = resolve_env_value(raw)
+                    .context("spec.workload_identity.api_origin could not be resolved")?;
+                aegis_orchestrator_core::domain::workload_identity::validate_api_origin(&origin)
+                    .map_err(|e| anyhow::anyhow!("spec.workload_identity.api_origin: {e}"))?;
+                Some(origin)
+            }
+            None => {
+                tracing::warn!(
+                    "spec.workload_identity.api_origin is not set: no workspace can trust an OIDC issuer"
+                );
+                None
+            }
+        };
+        tool_invocation_service_builder = tool_invocation_service_builder.with_workload_identity(
+            Arc::new(
+                aegis_orchestrator_core::application::workload_identity_service::WorkloadIdentityService::new(
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::repositories::postgres_workload_identity::PostgresWorkloadIdentityRepository::new(pool.clone()),
+                    ),
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::repositories::postgres_profile::PostgresProfileRepository::new(pool.clone()),
+                    ),
+                    Arc::new(
+                        aegis_orchestrator_core::application::workload_identity_service::MembershipTeamManagers {
+                            teams: Arc::new(
+                                aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(pool.clone()),
+                            ),
+                            memberships: Arc::new(
+                                aegis_orchestrator_core::infrastructure::repositories::PgMembershipRepository::new(pool.clone()),
+                            ),
+                        },
+                    ),
+                    api_origin,
+                ),
+            ),
+        );
+    }
 
     // Keycloak Admin client — shared between TenantProvisioningService, the
     // colony handlers and the operator escalation's role lookup. Built before

@@ -257,7 +257,9 @@ pub struct NodeConfigSpec {
     pub vault: VaultConfig,
     /// `spec.workload_identity` (AEGIS ADR-164 W1): the deployment's public
     /// API origin, which also names this deployment as the issuer of its SEAL
-    /// security tokens (the JWKS roll). Absent: no public origin.
+    /// security tokens (the JWKS roll). A trusted issuer's tokens must carry
+    /// the audience `<api_origin>/tenants/<tenant id>`. Absent: no public origin,
+    /// and no issuer can be trusted.
     #[serde(default)]
     pub workload_identity: WorkloadIdentityConfig,
 }
@@ -3251,6 +3253,14 @@ impl NodeConfigManifest {
         }
 
         self.spec.goals.validate()?;
+
+        // AEGIS ADR-164 W1: the API origin a trusted issuer's audience names.
+        if let Some(origin) = &self.spec.workload_identity.api_origin {
+            if !origin.starts_with("env:") {
+                crate::domain::workload_identity::validate_api_origin(origin)
+                    .map_err(|e| anyhow::anyhow!("spec.workload_identity.api_origin: {e}"))?;
+            }
+        }
 
         // Validate OAuth providers (AEGIS ADR-125 D2)
         let mut seen_oauth_providers = std::collections::HashSet::new();
