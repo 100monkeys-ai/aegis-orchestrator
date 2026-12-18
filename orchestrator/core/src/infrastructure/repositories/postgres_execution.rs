@@ -134,17 +134,33 @@ pub const REQUEST_CANCEL_SQL: &str = r#"
             RETURNING owner_node_id
             "#;
 
-/// The restart pass on a cluster node (ADR-152 D5.6): this node's unfinished
-/// executions an earlier incarnation of it left, taken by the current
-/// incarnation so that its writes ending them apply.
+/// The restart pass on a cluster node (ADR-152 D5.6, and its Update of
+/// 2026-12-12): this node's unfinished executions an earlier incarnation of
+/// it left, and the unfinished executions no process owns (written by a
+/// process outside the cluster, which no cluster process supervises and
+/// adoption never reaches), taken by the current incarnation so that its
+/// writes ending them apply. A row two nodes race for is taken once: the
+/// second update re-reads it owned and skips it.
 pub const TAKE_OWN_UNFINISHED_SQL: &str = r#"
             UPDATE executions
-            SET owner_incarnation = $2
+            SET owner_node_id = $1, owner_incarnation = $2
+            WHERE status IN ('running', 'pending')
+              AND owner_epoch = 0
+              AND ((owner_node_id = $1 AND owner_incarnation < $2)
+                   OR owner_node_id IS NULL)
+            RETURNING id
+            "#;
+
+/// The sweep of executions past their deadline on a cluster node (ADR-040,
+/// Update of 2026-12-12): the unfinished executions the current incarnation
+/// owns at epoch 0, never a peer's or an earlier incarnation's.
+pub const OWN_UNFINISHED_SQL: &str = r#"
+            SELECT id FROM executions
             WHERE owner_node_id = $1
-              AND owner_incarnation < $2
+              AND owner_incarnation = $2
               AND owner_epoch = 0
               AND status IN ('running', 'pending')
-            RETURNING id
+            ORDER BY started_at DESC
             "#;
 
 #[async_trait]
@@ -1114,6 +1130,38 @@ impl ExecutionRepository for PostgresExecutionRepository {
             .map_err(|e| RepositoryError::Database(e.to_string()))?,
         };
 
+        self.executions_by_id(ids).await
+    }
+
+    async fn unfinished_of_this_process(&self) -> Result<Vec<Execution>, RepositoryError> {
+        let ids: Vec<uuid::Uuid> = match self.owner() {
+            Some(owner) => sqlx::query_scalar(OWN_UNFINISHED_SQL)
+                .bind(owner.node_id.0)
+                .bind(owner.incarnation.0)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| RepositoryError::Database(e.to_string()))?,
+            None => sqlx::query_scalar(
+                r#"
+                SELECT id FROM executions
+                WHERE status IN ('running', 'pending')
+                ORDER BY started_at DESC
+                "#,
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| RepositoryError::Database(e.to_string()))?,
+        };
+        self.executions_by_id(ids).await
+    }
+}
+
+impl PostgresExecutionRepository {
+    /// The executions of `ids`, in that order, skipping any gone meanwhile.
+    async fn executions_by_id(
+        &self,
+        ids: Vec<uuid::Uuid>,
+    ) -> Result<Vec<Execution>, RepositoryError> {
         let mut executions = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(execution) = self.find_by_id_unscoped(ExecutionId(id)).await? {

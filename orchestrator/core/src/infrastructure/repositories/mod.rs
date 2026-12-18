@@ -722,6 +722,11 @@ impl ExecutionRepository for InMemoryExecutionRepository {
         Ok(unfinished)
     }
 
+    /// Every unfinished execution: this repository has no owners.
+    async fn unfinished_of_this_process(&self) -> Result<Vec<Execution>, RepositoryError> {
+        self.take_unfinished_left_by_earlier_process().await
+    }
+
     async fn count_running(&self, tenant_id: &TenantId) -> Result<u64, RepositoryError> {
         let executions = self.executions.read().unwrap();
         let count = executions

@@ -23,7 +23,8 @@ use aegis_orchestrator_core::domain::execution::{Execution, ExecutionId, Executi
 use aegis_orchestrator_core::domain::repository::{ExecutionRepository, RepositoryError};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_execution::{
-    owned_save_sql, unowned_save_sql, PostgresExecutionRepository, TAKE_OWN_UNFINISHED_SQL,
+    owned_save_sql, unowned_save_sql, PostgresExecutionRepository, OWN_UNFINISHED_SQL,
+    TAKE_OWN_UNFINISHED_SQL,
 };
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
@@ -58,6 +59,7 @@ fn every_ownership_statement_and_migration_059_passes_pg_strict() {
         ("owned save", owned_save_sql()),
         ("unowned save", unowned_save_sql()),
         ("take own unfinished", TAKE_OWN_UNFINISHED_SQL.to_string()),
+        ("own unfinished", OWN_UNFINISHED_SQL.to_string()),
         ("migration 059", migration.sql.to_string()),
     ] {
         assert!(
@@ -321,6 +323,100 @@ async fn the_restart_pass_takes_only_what_this_nodes_earlier_incarnations_left()
             .is_empty(),
         "nothing is left a second time"
     );
+    db.drop().await;
+}
+
+/// A run no process owns was written by a process outside the cluster
+/// (before the deployment joined it): no cluster process supervises it and
+/// adoption never reaches it, so the restart pass of the first node to start
+/// takes and ends it (ADR-152, Update of 2026-12-12). Two nodes starting
+/// together take it once between them.
+#[tokio::test]
+async fn the_restart_pass_on_a_cluster_node_also_takes_runs_no_process_owns() {
+    let Some(db) = Db::new().await else { return };
+    let tenant = TenantId::for_consumer_user("owner-none").unwrap();
+    let standalone = PostgresExecutionRepository::new(db.pool.clone())
+        .with_ownership(Arc::new(ExecutionOwnership::default()));
+    let ownerless = running(&db.pool, &tenant).await;
+    standalone
+        .save_for_tenant(&tenant, &ownerless)
+        .await
+        .unwrap();
+    let (peer, _) = owned(&db.pool, process(NodeId::new(), 1));
+    let theirs = running(&db.pool, &tenant).await;
+    peer.save_for_tenant(&tenant, &theirs).await.unwrap();
+
+    let node = NodeId::new();
+    let (now, fenced) = owned(&db.pool, process(node, 1));
+    let (other, _) = owned(&db.pool, process(NodeId::new(), 1));
+    let (mine, theirs_taken) = tokio::join!(
+        now.take_unfinished_left_by_earlier_process(),
+        other.take_unfinished_left_by_earlier_process()
+    );
+    let (mine, theirs_taken) = (mine.unwrap(), theirs_taken.unwrap());
+    let taken: Vec<ExecutionId> = mine
+        .iter()
+        .chain(theirs_taken.iter())
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(
+        taken,
+        vec![ownerless.id],
+        "taken once, and never a live peer's"
+    );
+
+    if let Some(mut cut) = mine.into_iter().next() {
+        cut.fail_cut_by_restart();
+        now.save_for_tenant(&tenant, &cut).await.unwrap();
+        assert_eq!(
+            owner_of(&db.pool, ownerless.id).await,
+            (Some(node.0), Some(1), 0, "failed".to_string()),
+            "claimed by the taker, then ended by it"
+        );
+    }
+    assert_eq!(owner_of(&db.pool, theirs.id).await.3, "running");
+    assert!(fenced.lock().unwrap().is_empty());
+    db.drop().await;
+}
+
+/// The sweep of executions past their deadline reads only what this process
+/// may end: on a cluster node the unfinished runs its current incarnation
+/// owns, never a peer's, an earlier incarnation's or a finished one; outside
+/// a cluster every unfinished run.
+#[tokio::test]
+async fn the_sweep_reads_only_the_unfinished_runs_this_process_owns() {
+    let Some(db) = Db::new().await else { return };
+    let tenant = TenantId::for_consumer_user("owner-sweep").unwrap();
+    let node = NodeId::new();
+    let (before, _) = owned(&db.pool, process(node, 1));
+    let (me, _) = owned(&db.pool, process(node, 2));
+    let (peer, _) = owned(&db.pool, process(NodeId::new(), 1));
+    let earlier = running(&db.pool, &tenant).await;
+    let mine = running(&db.pool, &tenant).await;
+    let mut done = running(&db.pool, &tenant).await;
+    let theirs = running(&db.pool, &tenant).await;
+    before.save_for_tenant(&tenant, &earlier).await.unwrap();
+    me.save_for_tenant(&tenant, &mine).await.unwrap();
+    done.complete();
+    me.save_for_tenant(&tenant, &done).await.unwrap();
+    peer.save_for_tenant(&tenant, &theirs).await.unwrap();
+
+    let read = me.unfinished_of_this_process().await.unwrap();
+    assert_eq!(read.iter().map(|e| e.id).collect::<Vec<_>>(), vec![mine.id]);
+
+    let standalone = PostgresExecutionRepository::new(db.pool.clone())
+        .with_ownership(Arc::new(ExecutionOwnership::default()));
+    let mut all: Vec<_> = standalone
+        .unfinished_of_this_process()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id.0)
+        .collect();
+    all.sort();
+    let mut expected = vec![earlier.id.0, mine.id.0, theirs.id.0];
+    expected.sort();
+    assert_eq!(all, expected);
     db.drop().await;
 }
 

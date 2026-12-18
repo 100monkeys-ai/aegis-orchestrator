@@ -549,6 +549,33 @@ pub fn reaper_outlived_failure_reason(elapsed_seconds: i64, bound_seconds: u64) 
     )
 }
 
+/// The prefix of the reason an execution carries when the orchestrator's
+/// sweep ended it past its deadline ([`Execution::fail_past_deadline`];
+/// ADR-040, Update of 2026-12-12).
+pub const STALE_EXECUTION_FAILURE_PREFIX: &str = "The orchestrator ended this execution";
+
+/// The reason an execution carries when the sweep ended it: it was still
+/// `was` (pending or running) `elapsed_seconds` after it started, past its
+/// `bound_seconds` (`recorded` false when none was recorded and the node's
+/// default applied) and [`REAPER_MARGIN_SECONDS`].
+pub fn stale_execution_failure_reason(
+    was: &str,
+    elapsed_seconds: i64,
+    bound_seconds: u64,
+    recorded: bool,
+) -> String {
+    let default = if recorded {
+        ""
+    } else {
+        " (the default; none was recorded)"
+    };
+    format!(
+        "{STALE_EXECUTION_FAILURE_PREFIX}: it was still {was} {elapsed_seconds} s after it started, \
+         past its execution bound of {bound_seconds} s{default} and the margin of \
+         {REAPER_MARGIN_SECONDS} s, and no supervisor had ended it"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionStatus {
     Pending,
@@ -1255,6 +1282,49 @@ impl Execution {
         Some(self.fail_with_iteration_in_flight(reaper_outlived_failure_reason(elapsed, bound)))
     }
 
+    /// The latest this execution can still be running: its `started_at` plus
+    /// its recorded bound, or the node's
+    /// [`DEFAULT_EXECUTION_TIMEOUT_SECONDS`](crate::domain::supervisor::DEFAULT_EXECUTION_TIMEOUT_SECONDS)
+    /// when none was recorded, plus [`REAPER_MARGIN_SECONDS`]. The same
+    /// instant every wait on the execution gives up at
+    /// ([`crate::domain::goal::execution_wait_bound`]).
+    pub fn deadline(&self) -> DateTime<Utc> {
+        crate::domain::goal::execution_wait_bound(self.started_at, self.timeout_seconds)
+    }
+
+    /// Whether this execution is still pending or running at or after its
+    /// [`Self::deadline`], whatever it holds: a container or none, a recorded
+    /// bound or none, an iteration or none (ADR-040, Update of 2026-12-12).
+    pub fn past_deadline(&self, now: DateTime<Utc>) -> bool {
+        matches!(
+            self.status,
+            ExecutionStatus::Pending | ExecutionStatus::Running
+        ) && now >= self.deadline()
+    }
+
+    /// End, as failed, an execution still unfinished past its deadline
+    /// ([`Self::past_deadline`]): the iteration in flight, if any, and the
+    /// execution fail with [`stale_execution_failure_reason`]. Returns
+    /// `Some(failed iteration number or None)` when it ended the execution,
+    /// and `None`, leaving it exactly as it is, when it is not past its
+    /// deadline at `now`.
+    pub fn fail_past_deadline(&mut self, now: DateTime<Utc>) -> Option<Option<u8>> {
+        if !self.past_deadline(now) {
+            return None;
+        }
+        let was = match self.status {
+            ExecutionStatus::Pending => "pending",
+            _ => "running",
+        };
+        let bound = self
+            .timeout_seconds
+            .unwrap_or(crate::domain::supervisor::DEFAULT_EXECUTION_TIMEOUT_SECONDS);
+        let elapsed = (now - self.started_at).num_seconds();
+        let reason =
+            stale_execution_failure_reason(was, elapsed, bound, self.timeout_seconds.is_some());
+        Some(self.fail_with_iteration_in_flight(reason))
+    }
+
     /// Fail the iteration in flight (running or refining), if any, and the
     /// execution, with one reason; returns the number of the iteration failed.
     fn fail_with_iteration_in_flight(&mut self, reason: String) -> Option<u8> {
@@ -1849,6 +1919,95 @@ mod tests {
         assert_eq!(exec.status, ExecutionStatus::Completed);
         assert_eq!(exec.ended_at, before);
         assert!(exec.error.is_none());
+    }
+
+    // ── The deadline of an unfinished execution (ADR-040, Update of 2026-12-12) ─
+
+    /// A pending execution with no bound and no iteration, started `ago`
+    /// seconds before `now`: the record a start leaves when it fails between
+    /// its first save and its start.
+    fn pending_started(now: DateTime<Utc>, ago: i64, bound: Option<u64>) -> Execution {
+        let mut exec = Execution::new(
+            AgentId::new(),
+            make_input("task"),
+            3,
+            "aegis-system-operator".to_string(),
+        );
+        exec.started_at = now - chrono::Duration::seconds(ago);
+        exec.timeout_seconds = bound;
+        exec
+    }
+
+    #[test]
+    fn a_pending_execution_with_no_recorded_bound_is_ended_past_the_default_deadline() {
+        let now = Utc::now();
+        let mut exec = pending_started(now, 1800 + 600, None);
+        assert!(exec.past_deadline(now));
+
+        assert_eq!(
+            exec.fail_past_deadline(now),
+            Some(None),
+            "ended, no iteration"
+        );
+        assert_eq!(exec.status, ExecutionStatus::Failed);
+        assert!(exec.ended_at.is_some());
+        let error = exec
+            .error
+            .clone()
+            .expect("the execution carries the reason");
+        assert!(error.starts_with(STALE_EXECUTION_FAILURE_PREFIX), "{error}");
+        assert!(error.contains("still pending 2400 s"), "{error}");
+        assert!(
+            error.contains("bound of 1800 s (the default; none was recorded)"),
+            "{error}"
+        );
+        assert!(error.contains("margin of 600 s"), "{error}");
+    }
+
+    #[test]
+    fn a_running_execution_past_its_recorded_bound_is_ended_with_or_without_a_container() {
+        let now = Utc::now();
+        let mut exec = running_with_bound(now, 60 + 600, Some(60));
+        assert!(exec.past_deadline(now));
+
+        assert_eq!(exec.fail_past_deadline(now), Some(Some(1)));
+        assert_eq!(exec.status, ExecutionStatus::Failed);
+        let error = exec.error.clone().unwrap();
+        assert!(error.contains("still running 660 s"), "{error}");
+        assert!(error.contains("execution bound of 60 s and"), "{error}");
+        assert_eq!(
+            exec.iterations().last().unwrap().status,
+            IterationStatus::Failed
+        );
+    }
+
+    #[test]
+    fn an_unfinished_execution_inside_its_deadline_is_left_as_it_is() {
+        let now = Utc::now();
+        for mut exec in [
+            pending_started(now, 1800 + 600 - 1, None),
+            pending_started(now, 60 + 600 - 1, Some(60)),
+            running_with_bound(now, 60 + 600 - 1, Some(60)),
+            running_with_bound(now, 1800 + 600 - 1, None),
+        ] {
+            let status = exec.status.clone();
+            assert!(!exec.past_deadline(now));
+            assert_eq!(exec.fail_past_deadline(now), None);
+            assert_eq!(exec.status, status);
+            assert!(exec.error.is_none());
+        }
+    }
+
+    #[test]
+    fn an_ended_execution_is_never_ended_again_past_its_deadline() {
+        let now = Utc::now();
+        let mut exec = running_with_bound(now, 100_000, None);
+        exec.complete();
+        let before = exec.ended_at;
+        assert!(!exec.past_deadline(now));
+        assert_eq!(exec.fail_past_deadline(now), None);
+        assert_eq!(exec.status, ExecutionStatus::Completed);
+        assert_eq!(exec.ended_at, before);
     }
 
     // ── Produced files (AEGIS ADR-005, Update of 2026-10-06, O3) ──────────────
