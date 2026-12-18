@@ -10,7 +10,7 @@ use aegis_orchestrator_core::{
         execution::StandardExecutionService, file_operations_service::FileOperationsService,
         lifecycle::StandardAgentLifecycleService,
         register_workflow::StandardRegisterWorkflowUseCase, schedule_service::ScheduleService,
-        start_workflow_execution::StandardStartWorkflowExecutionUseCase, stimulus::StimulusService,
+        start_workflow_execution::StandardStartWorkflowExecutionUseCase,
         user_volume_service::UserVolumeService, CorrelatedActivityStreamService,
     },
     domain::{
@@ -107,8 +107,6 @@ pub(crate) struct AppState {
     /// replayed delivery starts no run. Remembered for 30 days.
     pub(crate) webhook_deliveries:
         Arc<dyn aegis_orchestrator_core::infrastructure::seal::nonce_store::NonceStore>,
-    /// BC-8: Stimulus routing and webhook ingestion service (ADR-021). Optional until wired.
-    pub(crate) stimulus_service: Option<Arc<dyn StimulusService>>,
     pub(crate) user_volume_service: Arc<UserVolumeService>,
     pub(crate) file_operations_service: Arc<FileOperationsService>,
     /// BC-7 Git Repository Binding service (ADR-081). Optional until

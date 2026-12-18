@@ -3619,7 +3619,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 ),
             ),
         },
-        stimulus_service: None,
         user_volume_service,
         file_operations_service,
         git_repo_service,
