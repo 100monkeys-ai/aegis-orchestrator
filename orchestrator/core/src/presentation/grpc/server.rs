@@ -3122,7 +3122,7 @@ mod tests {
             .run_repository_action(Request::new(RunRepositoryActionRequest {
                 workflow_execution_id: uuid::Uuid::new_v4().to_string(),
                 action: "diff".to_string(),
-                message: None,
+                ..Default::default()
             }))
             .await
             .expect_err("a node with no tool invocation service answered a step");
@@ -3132,7 +3132,7 @@ mod tests {
             .run_repository_action(Request::new(RunRepositoryActionRequest {
                 workflow_execution_id: "not-a-run".to_string(),
                 action: "diff".to_string(),
-                message: None,
+                ..Default::default()
             }))
             .await
             .expect_err("a malformed workflow execution id was accepted");
