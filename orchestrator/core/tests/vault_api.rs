@@ -252,7 +252,7 @@ impl Harness {
 }
 
 #[test]
-fn the_audit_actions_are_v7s_ten_and_v10s_three() {
+fn the_audit_actions_are_v7s_ten_v10s_three_and_the_database_querys_one() {
     let names: Vec<_> = VaultAction::ALL.iter().map(|a| a.as_str()).collect();
     assert_eq!(
         names,
@@ -270,6 +270,7 @@ fn the_audit_actions_are_v7s_ten_and_v10s_three() {
             "vault.client_secret_written",
             "vault.client_secret_read",
             "vault.client_secret_deleted",
+            "vault.workspace_secret_used",
         ]
     );
 }

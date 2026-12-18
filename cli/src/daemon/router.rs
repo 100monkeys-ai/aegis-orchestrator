@@ -499,6 +499,18 @@ pub(crate) fn create_router(
         audit: vault_audit.clone(),
     }));
 
+    // A team workspace's read-only database query: the connection URL is a
+    // workspace secret read inside the orchestrator and never answered, and
+    // each query writes a vault audit row.
+    let router = router.merge(crate::daemon::handlers::db_query::db_query_router(
+        crate::daemon::handlers::db_query::DbQueryState {
+            secrets_manager: app_state.secrets_manager.clone(),
+            audit: vault_audit.clone(),
+            teams: app_state.team_repo.clone(),
+            memberships: app_state.membership_repo.clone(),
+        },
+    ));
+
     // Listing the platform's secret paths (AEGIS ADR-150 V8), over its own
     // narrow state beside `GET /v1/secrets/{path}`.
     let router = router.merge(secrets_list_router(SecretsListState {

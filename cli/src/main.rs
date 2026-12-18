@@ -209,6 +209,13 @@ enum Commands {
         command: commands::profile::ProfileCommand,
     },
 
+    /// Query the database of the team workspace you act in, read-only.
+    #[command(name = "db")]
+    Db {
+        #[command(subcommand)]
+        command: commands::db::DbCommand,
+    },
+
     /// Choose the workspace the CLI acts in: your own or a team's.
     #[command(name = "workspace")]
     Workspace {
@@ -393,6 +400,9 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Profile { command }) => {
             commands::profile::handle_command(command, &api_host, api_port, cli.output).await
+        }
+        Some(Commands::Db { command }) => {
+            commands::db::handle_command(command, &api_host, api_port, cli.output).await
         }
         Some(Commands::Workspace { command }) => {
             commands::workspace::handle_command(command, &api_host, api_port, cli.output).await

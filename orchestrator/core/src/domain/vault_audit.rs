@@ -22,8 +22,9 @@
 use async_trait::async_trait;
 use serde::Serialize;
 
-/// What was done to the vault: the ten actions of AEGIS ADR-150 V7 and the
-/// three of V10, as `admin_audit_log.action` spells them.
+/// What was done to the vault: the ten actions of AEGIS ADR-150 V7, the
+/// three of V10 and the database query's one, as `admin_audit_log.action`
+/// spells them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VaultAction {
     /// A key binding's value answered to its owner (V3).
@@ -53,11 +54,14 @@ pub enum VaultAction {
     ClientSecretRead,
     /// A declared client's secret deleted (V10).
     ClientSecretDeleted,
+    /// A workspace secret's value used inside the orchestrator, never
+    /// answered: a team's read-only database query (`POST /v1/db/query`).
+    WorkspaceSecretUsed,
 }
 
 impl VaultAction {
-    /// Every action, in the order of V7 and then V10.
-    pub const ALL: [VaultAction; 13] = [
+    /// Every action, in the order of V7, then V10, then the database query's.
+    pub const ALL: [VaultAction; 14] = [
         VaultAction::ValueRead,
         VaultAction::ValueRefused,
         VaultAction::BindingStored,
@@ -71,6 +75,7 @@ impl VaultAction {
         VaultAction::ClientSecretWritten,
         VaultAction::ClientSecretRead,
         VaultAction::ClientSecretDeleted,
+        VaultAction::WorkspaceSecretUsed,
     ];
 
     /// The action as `admin_audit_log.action` stores it.
@@ -89,6 +94,7 @@ impl VaultAction {
             VaultAction::ClientSecretWritten => "vault.client_secret_written",
             VaultAction::ClientSecretRead => "vault.client_secret_read",
             VaultAction::ClientSecretDeleted => "vault.client_secret_deleted",
+            VaultAction::WorkspaceSecretUsed => "vault.workspace_secret_used",
         }
     }
 }

@@ -13,6 +13,7 @@ pub mod builtins;
 pub mod config;
 pub mod credential;
 pub mod daemon;
+pub mod db;
 pub mod down;
 pub mod edge;
 pub mod fuse_daemon;
