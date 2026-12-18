@@ -15,8 +15,8 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use super::client::EdgeApiClient;
 use super::grpc;
+use crate::daemon::seal_client::SealSession;
 
 #[derive(Debug, Subcommand)]
 pub enum KeysCommand {
@@ -28,21 +28,35 @@ pub enum KeysCommand {
         #[arg(long)]
         force: bool,
     },
-    /// Operator-side revoke: `DELETE /v1/edge/hosts/{node_id}` which evicts
-    /// the daemon and disables further dispatches.
+    /// Operator-side revoke through the `aegis.edge.host.revoke` tool over
+    /// SEAL, in the workspace named with `--workspace`: evicts the daemon and
+    /// disables further dispatches.
     RevokeRemote { node_id: String },
 }
 
-pub async fn run(cmd: KeysCommand) -> Result<()> {
+pub async fn run(cmd: KeysCommand, host: &str, port: u16) -> Result<()> {
     match cmd {
         KeysCommand::Rotate { keep_old, force } => rotate(&keep_old, force).await,
         KeysCommand::RevokeRemote { node_id } => {
-            let client = EdgeApiClient::from_env()?;
-            client.delete(&format!("/v1/edge/hosts/{node_id}")).await?;
+            let workspace = crate::auth::explicit_workspace("aegis edge keys revoke-remote")?;
+            revoke_remote(
+                &super::spoke::session(host, port, workspace).await?,
+                &node_id,
+            )
+            .await?;
             println!("revoked {node_id}");
             Ok(())
         }
     }
+}
+
+/// Revoke the edge `node_id` on `session`.
+pub(crate) async fn revoke_remote(session: &SealSession, node_id: &str) -> Result<()> {
+    const TOOL: &str = "aegis.edge.host.revoke";
+    let answer = session
+        .call_tool(TOOL, serde_json::json!({ "node_id": node_id }))
+        .await?;
+    super::spoke::refused(TOOL, &answer)
 }
 
 async fn rotate(keep_old: &str, force: bool) -> Result<()> {
@@ -194,5 +208,28 @@ fn humanize(d: Duration) -> String {
         format!("{}m", secs / 60)
     } else {
         format!("{secs}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[tokio::test]
+    async fn a_remote_revoke_runs_the_host_revoke_tool_never_the_rest_route() {
+        fn revoked(_: &str, args: &Value) -> Value {
+            json!({"revoked": args["node_id"]})
+        }
+        let (seen, session) = super::super::seal_fake::session(revoked).await;
+        revoke_remote(&session, "n-1").await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.rest.is_empty(),
+            "a REST route was called: {:?}",
+            seen.rest
+        );
+        assert_eq!(seen.calls[0]["name"], "aegis.edge.host.revoke");
+        assert_eq!(seen.calls[0]["arguments"], json!({"node_id": "n-1"}));
     }
 }

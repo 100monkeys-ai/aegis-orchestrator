@@ -22,6 +22,8 @@ pub mod keys;
 pub mod logout;
 pub mod ls;
 pub mod ring;
+#[cfg(test)]
+mod seal_fake;
 pub mod selector;
 pub mod service;
 pub mod spoke;
@@ -95,12 +97,12 @@ pub async fn run(
         }) => daemon_release::run(a, api_host, api_port, output).await,
         EdgeCommand::Daemon(a) => daemon::run(a).await,
         EdgeCommand::Status(a) => status::run(a, output).await,
-        EdgeCommand::Logout(a) => logout::run(a).await,
+        EdgeCommand::Logout(a) => logout::run(a, api_host, api_port).await,
         EdgeCommand::Ls(a) => ls::run(a, output).await,
-        EdgeCommand::Tag(c) => tag::run(c).await,
-        EdgeCommand::Group(c) => group::run(c).await,
+        EdgeCommand::Tag(c) => tag::run(c, api_host, api_port).await,
+        EdgeCommand::Group(c) => group::run(c, api_host, api_port).await,
         EdgeCommand::Fleet(c) => fleet::run(c, output).await,
-        EdgeCommand::Keys(c) => keys::run(c).await,
+        EdgeCommand::Keys(c) => keys::run(c, api_host, api_port).await,
         EdgeCommand::Token(c) => token::run(c).await,
         EdgeCommand::Service(c) => service::run(c).await,
         EdgeCommand::Ring(c) => ring::run(c, api_host, api_port, output).await,
