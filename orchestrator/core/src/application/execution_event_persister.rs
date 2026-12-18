@@ -299,6 +299,10 @@ fn event_type_str(event: &ExecutionEvent) -> &'static str {
         // AEGIS ADR-141's Update of 2026-10-15: a workflow run's landing, a
         // row of the run as its siblings are.
         ExecutionEvent::RepositoryLanded { .. } => "repository_landed",
+        // A workflow state's output handler, on the run it belongs to.
+        ExecutionEvent::OutputHandlerStarted { .. } => "OutputHandlerStarted",
+        ExecutionEvent::OutputHandlerCompleted { .. } => "OutputHandlerCompleted",
+        ExecutionEvent::OutputHandlerFailed { .. } => "OutputHandlerFailed",
         _ => "ExecutionEvent",
     }
 }
@@ -869,6 +873,56 @@ mod tests {
                 (run, "repository_landed".to_string()),
             ],
             "the repository rows were stored as {stored:?}"
+        );
+    }
+
+    /// An output handler's start and outcome are stored under their own
+    /// names, so a workflow run's logs say what its handler did, with
+    /// `required: false` too.
+    #[tokio::test]
+    async fn output_handler_events_are_stored_with_their_names() {
+        let event_bus = Arc::new(EventBus::with_default_capacity());
+        let repo = Arc::new(RecordingRepo::new());
+        let persister = Arc::new(ExecutionEventPersister::new(
+            repo.clone(),
+            event_bus.clone(),
+        ));
+        let _h = persister.start();
+        let run = ExecutionId::new();
+        event_bus.publish_execution_event(ExecutionEvent::OutputHandlerStarted {
+            execution_id: run,
+            handler_type: "agent".to_string(),
+        });
+        event_bus.publish_execution_event(ExecutionEvent::OutputHandlerFailed {
+            execution_id: run,
+            handler_type: "agent".to_string(),
+            error: "Output handler agent 'echo' not found".to_string(),
+        });
+        event_bus.publish_execution_event(ExecutionEvent::OutputHandlerCompleted {
+            execution_id: run,
+            handler_type: "agent".to_string(),
+            result: None,
+        });
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
+        while repo.events.read().await.len() < 3 && tokio::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
+        }
+        let stored: Vec<(ExecutionId, String)> = repo
+            .events
+            .read()
+            .await
+            .iter()
+            .map(|(id, _, event_type, ..)| (*id, event_type.clone()))
+            .collect();
+        assert_eq!(
+            stored,
+            vec![
+                (run, "OutputHandlerStarted".to_string()),
+                (run, "OutputHandlerFailed".to_string()),
+                (run, "OutputHandlerCompleted".to_string()),
+            ],
+            "the output handler events were stored as {stored:?}"
         );
     }
 }

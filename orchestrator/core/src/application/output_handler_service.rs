@@ -132,11 +132,14 @@ impl OutputHandlerService for StandardOutputHandlerService {
     ) -> Result<Option<String>, OutputHandlerError> {
         let handler_type = config.handler_type_name();
 
-        // Use the parent execution ID for event correlation when available,
-        // otherwise generate a synthetic one for observability.
-        let correlation_id = parent_execution_id
-            .copied()
-            .unwrap_or_else(ExecutionId::new);
+        // The handler's start and outcome go on the workflow run it belongs
+        // to, so the run's logs say what its handler did, `required: false`
+        // included; outside a workflow, on the agent execution whose output
+        // it handles; with neither, on an id of their own.
+        let correlation_id = workflow_execution_id
+            .map(ExecutionId)
+            .or_else(|| parent_execution_id.copied())
+            .unwrap_or_default();
 
         self.event_bus
             .publish_execution_event(ExecutionEvent::OutputHandlerStarted {
@@ -1007,5 +1010,111 @@ mod tests {
             1,
             "no extra `&amp;` entities may be introduced by the renderer, got: {workflow_input}"
         );
+    }
+
+    /// A tenant's handler agent is found from its own tenant alone: from any
+    /// other tenant it is "not found", by its name and by its id, and no
+    /// execution starts.
+    #[tokio::test]
+    async fn another_tenants_output_handler_agent_is_not_found() {
+        let owner = TenantId::from_string("u-owner-tenant-12345").expect("valid tenant");
+        let caller = TenantId::from_string("u-caller-tenant-67890").expect("valid tenant");
+        let agent = test_agent("owners-formatter");
+        let by_id = agent.id.0.to_string();
+        for name_or_id in ["owners-formatter".to_string(), by_id] {
+            let lifecycle: Arc<dyn AgentLifecycleService> = Arc::new(OneAgentLifecycle {
+                agent: agent.clone(),
+                only_for: Some(owner.clone()),
+            });
+            let capturing = Arc::new(CapturingExecutionService::new(caller.clone()));
+            let exec_svc: Arc<dyn ExecutionService> = capturing.clone();
+
+            let error = invoke_agent_handler(
+                &exec_svc,
+                &lifecycle,
+                &name_or_id,
+                None,
+                "raw-final-output",
+                None,
+                Some(5),
+                None,
+                &caller,
+                Some(uuid::Uuid::new_v4()),
+            )
+            .await
+            .expect_err("another tenant's handler agent must not be found");
+            assert!(
+                error.to_string().contains("not found"),
+                "{name_or_id}: {error}"
+            );
+            assert!(
+                capturing.captured_inputs().is_empty(),
+                "{name_or_id}: an execution of another tenant's agent started"
+            );
+        }
+    }
+
+    /// The start and the outcome of a workflow state's output handler are
+    /// recorded on the workflow run the request names, whether the state had
+    /// an agent execution of its own or none and whether the handler ran or
+    /// failed, so the run's logs say what its handler did.
+    #[tokio::test]
+    async fn an_output_handlers_start_and_outcome_are_recorded_on_its_workflow_run() {
+        let tenant = TenantId::from_string("u-test-tenant-12345").expect("valid tenant");
+        for (handler_agent, outcome) in
+            [("test-formatter", "completed"), ("missing-agent", "failed")]
+        {
+            for parent in [None, Some(ExecutionId::new())] {
+                let run = uuid::Uuid::new_v4();
+                let event_bus = Arc::new(crate::infrastructure::event_bus::EventBus::new(64));
+                let mut events = event_bus.subscribe();
+                let service = StandardOutputHandlerService::new(
+                    Arc::new(CapturingExecutionService::new(tenant.clone())),
+                    Arc::new(OneAgentLifecycle {
+                        agent: test_agent("test-formatter"),
+                        only_for: None,
+                    }),
+                    event_bus.clone(),
+                );
+                let config = OutputHandlerConfig::Agent {
+                    agent_id: handler_agent.to_string(),
+                    input_template: None,
+                    timeout_seconds: Some(5),
+                    required: false,
+                };
+
+                let _ = service
+                    .invoke(
+                        &config,
+                        "raw-final-output",
+                        parent.as_ref(),
+                        &tenant,
+                        None,
+                        Some(run),
+                    )
+                    .await;
+
+                let mut recorded = Vec::new();
+                while let Ok(DomainEvent::Execution(event)) = events.try_recv() {
+                    match event {
+                        ExecutionEvent::OutputHandlerStarted { execution_id, .. } => {
+                            recorded.push(("started", execution_id))
+                        }
+                        ExecutionEvent::OutputHandlerCompleted { execution_id, .. } => {
+                            recorded.push(("completed", execution_id))
+                        }
+                        ExecutionEvent::OutputHandlerFailed { execution_id, .. } => {
+                            recorded.push(("failed", execution_id))
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(
+                    recorded,
+                    vec![("started", ExecutionId(run)), (outcome, ExecutionId(run))],
+                    "{handler_agent}, parent {parent:?}"
+                );
+            }
+        }
     }
 }
