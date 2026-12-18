@@ -35,6 +35,7 @@ mod trees;
 mod workflows;
 
 pub use facade::{GeneratedImageFile, ImageGenerateAnswer, ImageGenerateError, ImageGenerateStep};
+pub use gateway::{ContextToolListing, UnlistedServer};
 pub use schedules::{schedule_run_view, schedule_view};
 
 use anyhow::Result;
