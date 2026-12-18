@@ -17,10 +17,16 @@
 //! | PATCH  | /v1/edge/groups/{id}        | Update selector / pinned. |
 //! | DELETE | /v1/edge/groups/{id}        | Delete. |
 //! | POST   | /v1/edge/fleet/preview     | Resolve EdgeTarget without dispatch. |
-//! | POST   | /v1/edge/fleet/invoke      | Server-streamed per-node dispatch (SSE). |
+//! | POST   | /v1/edge/fleet/invoke      | Dispatch to the resolved fleet (sealed). |
 //! | POST   | /v1/edge/fleet/{id}/cancel  | Cancel a running fleet operation. |
 //! | GET    | /v1/edge/fleet/runs        | History (in-memory). |
 //! | GET    | /v1/edge/fleet/runs/{id}    | Single run detail. |
+//!
+//! Every action route (each route in
+//! [`SEALED_ROUTES`](crate::api::rest::sealed::SEALED_ROUTES)) takes only a
+//! SEAL envelope calling its tool and runs it through the tool's pipeline; a
+//! bearer without an envelope is refused `401 seal_envelope_required`. The
+//! reads and the fleet preview take the bearer.
 //!
 //! Effective tenant is resolved per ADR-100 / ADR-111 by
 //! `tenant_context_middleware`, which inserts a [`TenantId`] into the request
@@ -28,13 +34,12 @@
 //! NOT read any tenant header directly.
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 
-use crate::api::rest::sealed::{route_action, RouteGroup, Routed, SealedToolPipeline};
+use crate::api::rest::sealed::{route_action, SealedToolPipeline};
 use crate::domain::iam::{IdentityKind, UserIdentity};
 
 /// Local mirror of the daemon-layer `is_operator` helper. Edge handlers live
@@ -47,24 +52,11 @@ fn is_operator(identity: Option<&UserIdentity>) -> bool {
         Some(IdentityKind::Operator { .. })
     )
 }
-use prost_types::Struct;
 use serde::{Deserialize, Serialize};
-use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio_stream::wrappers::ReceiverStream;
-use tokio_stream::StreamExt;
 
-use crate::application::edge::dispatch_to_edge::DispatchToEdgeService;
-use crate::application::edge::fleet::dispatcher::{FleetDispatcher, FleetInvocation};
-use crate::application::edge::fleet::{
-    CancelFleetService, EdgeFleetResolver, FleetCancelAuthority,
-};
-use crate::application::edge::issue_enrollment_token::{EnrollmentCaller, EnrollmentTokenIssuer};
+use crate::application::edge::fleet::EdgeFleetResolver;
 use crate::application::edge::manage_groups::ManageGroupsService;
-use crate::application::edge::manage_tags::ManageTagsService;
-use crate::application::edge::revoke_edge::RevokeEdgeService;
-use crate::domain::cluster::{FleetCommandId, FleetDispatchPolicy};
 use crate::domain::edge::{EdgeGroupId, EdgeSelector, EdgeTarget};
 use crate::domain::shared_kernel::{NodeId, TenantId};
 use crate::infrastructure::edge::EdgeConnectionRegistry;
@@ -72,15 +64,9 @@ use crate::infrastructure::edge::EdgeConnectionRegistry;
 /// Bundle of edge services consumed by the router.
 #[derive(Clone)]
 pub struct EdgeApiState {
-    pub issue_token: Arc<dyn EnrollmentTokenIssuer>,
     pub edge_repo: Arc<dyn crate::domain::edge::EdgeDaemonRepository>,
     pub group_service: Arc<ManageGroupsService>,
-    pub tag_service: Arc<ManageTagsService>,
-    pub revoke_service: Arc<RevokeEdgeService>,
     pub resolver: Arc<EdgeFleetResolver>,
-    pub fleet_dispatcher: Arc<FleetDispatcher>,
-    pub fleet_cancel: Arc<CancelFleetService>,
-    pub dispatch_service: Arc<DispatchToEdgeService>,
     /// In-memory registry of currently-connected `ConnectEdge` streams.
     /// Used by the host projection to surface a live `connected` flag in
     /// `EdgeHostView` — instant and drift-free, independent of the
@@ -183,9 +169,6 @@ impl ApiError {
             message: msg.into(),
         }
     }
-    fn unauthorized(msg: impl Into<String>) -> Self {
-        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", msg)
-    }
     fn forbidden(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::FORBIDDEN, "forbidden", msg)
     }
@@ -212,88 +195,19 @@ impl IntoResponse for ApiError {
 
 // ── Enrollment tokens ──────────────────────────────────────────────────
 
-#[derive(Deserialize)]
-struct IssueTokenRequest {
-    issued_to: String,
-}
-
-#[derive(Serialize)]
-struct IssueTokenResponse {
-    // The token and the two strings that carry it. Serialised as the bare
-    // strings: this body is how the operator receives the token.
-    token: crate::domain::secrets::SensitiveString,
-    expires_at: String,
-    controller_endpoint: String,
-    qr_payload: crate::domain::secrets::SensitiveString,
-    command_hint: crate::domain::secrets::SensitiveString,
-}
-
-/// `aegis.edge.enrollment.issue` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.edge.enrollment.issue` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn post_enrollment_token(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::Edge,
         "aegis.edge.enrollment.issue",
         &[],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => match serde_json::from_value::<IssueTokenRequest>(body) {
-            Ok(body) => {
-                post_enrollment_token_plain(State(s), Extension(tenant), headers, Json(body))
-                    .await
-                    .into_response()
-            }
-            Err(e) => {
-                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
-            }
-        },
-    }
-}
-
-async fn post_enrollment_token_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    headers: HeaderMap,
-    Json(req): Json<IssueTokenRequest>,
-) -> Result<Json<IssueTokenResponse>, ApiError> {
-    // ADR-117: when this process is a Controller without local signing
-    // capability, `issue_token` is a `RelayGrpcEnrollmentTokenIssuer` that
-    // calls `NodeClusterService.IssueEnrollmentToken` on the Relay
-    // Coordinator. The user's Bearer token is forwarded as gRPC metadata
-    // so the Relay's per-handler `validate_grpc_request` authenticates the
-    // same `UserIdentity` / `effective_tenant`.
-    let bearer = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|s| s.to_string());
-    let issued = s
-        .issue_token
-        .issue(
-            &tenant,
-            &req.issued_to,
-            bearer
-                .as_deref()
-                .map_or(EnrollmentCaller::Unauthenticated, EnrollmentCaller::Bearer),
-        )
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(Json(IssueTokenResponse {
-        token: issued.token,
-        expires_at: issued.expires_at.to_rfc3339(),
-        controller_endpoint: issued.controller_endpoint,
-        qr_payload: issued.qr_payload,
-        command_hint: issued.command_hint,
-    }))
 }
 
 // ── Hosts ──────────────────────────────────────────────────────────────
@@ -392,140 +306,39 @@ async fn get_host(
     Ok(Json(host_view(&edge, &s.connection_registry)))
 }
 
-#[derive(Deserialize)]
-struct PatchHost {
-    /// Operator-mutable display label. Zaru's hosts list and detail page
-    /// surface this as the host's name; falls back to `edge-<short>` when
-    /// blank.
-    name: Option<String>,
-    /// Replace-semantics tag update — the supplied array becomes the row's
-    /// new tag set. Used by Zaru's `TagEditor`, which sends the final
-    /// computed array after each user edit. Mutually exclusive with
-    /// `add_tags` / `remove_tags`.
-    tags: Option<Vec<String>>,
-    add_tags: Option<Vec<String>>,
-    remove_tags: Option<Vec<String>>,
-}
-
-/// `aegis.edge.host.update` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.edge.host.update` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn patch_host(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::Edge,
         "aegis.edge.host.update",
         &[("node_id", id.as_str())],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => match serde_json::from_value::<PatchHost>(body) {
-            Ok(body) => patch_host_plain(State(s), Extension(tenant), Path(id), Json(body))
-                .await
-                .into_response(),
-            Err(e) => {
-                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
-            }
-        },
-    }
 }
 
-async fn patch_host_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    Path(id): Path<String>,
-    Json(body): Json<PatchHost>,
-) -> Result<Json<EdgeHostView>, ApiError> {
-    let nid = parse_node_id(&id)?;
-    // Replace-semantics `tags` is Zaru's TagEditor's: the client has
-    // already computed the final array.
-    let edge = s
-        .tag_service
-        .amend_host(
-            &tenant,
-            nid,
-            crate::application::edge::manage_tags::HostAmendment {
-                name: body.name,
-                tags: body.tags,
-                add_tags: body.add_tags,
-                remove_tags: body.remove_tags,
-            },
-        )
-        .await
-        .map_err(map_tags_err)?;
-    Ok(Json(host_view(&edge, &s.connection_registry)))
-}
-
-fn map_tags_err(e: crate::application::edge::manage_tags::ManageTagsError) -> ApiError {
-    use crate::application::edge::manage_tags::ManageTagsError;
-    match e {
-        ManageTagsError::NotFound => ApiError::not_found("edge"),
-        ManageTagsError::Repo(msg) => ApiError::internal(msg),
-        ManageTagsError::EmptyName => ApiError::bad_request("name must not be empty"),
-    }
-}
-
-fn map_revoke_err(e: crate::application::edge::revoke_edge::RevokeEdgeError) -> ApiError {
-    use crate::application::edge::revoke_edge::RevokeEdgeError;
-    match e {
-        RevokeEdgeError::NotFound => ApiError::not_found("edge"),
-        RevokeEdgeError::Repo(msg) => ApiError::internal(msg),
-    }
-}
-
-/// `aegis.edge.host.revoke` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.edge.host.revoke` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn delete_host(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::Edge,
         "aegis.edge.host.revoke",
         &[("node_id", id.as_str())],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(_) => delete_host_plain(State(s), Extension(tenant), Path(id))
-            .await
-            .into_response(),
-    }
-}
-
-async fn delete_host_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    let nid = parse_node_id(&id)?;
-    s.revoke_service
-        .revoke(&tenant, nid)
-        .await
-        .map_err(map_revoke_err)?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 // ── Groups ─────────────────────────────────────────────────────────────
-
-#[derive(Deserialize)]
-struct CreateGroup {
-    name: String,
-    selector: EdgeSelector,
-    #[serde(default)]
-    pinned_members: Vec<String>,
-    created_by: String,
-}
 
 #[derive(Serialize)]
 struct GroupView {
@@ -550,50 +363,13 @@ fn group_view(g: &crate::domain::edge::EdgeGroup) -> GroupView {
     }
 }
 
-/// `aegis.edge.group.create` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.edge.group.create` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn create_group(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
-        s.sealed.as_deref(),
-        RouteGroup::Edge,
-        "aegis.edge.group.create",
-        &[],
-        &body,
-    )
-    .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => match serde_json::from_value::<CreateGroup>(body) {
-            Ok(body) => create_group_plain(State(s), Extension(tenant), Json(body))
-                .await
-                .into_response(),
-            Err(e) => {
-                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
-            }
-        },
-    }
-}
-
-async fn create_group_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    Json(req): Json<CreateGroup>,
-) -> Result<Json<GroupView>, ApiError> {
-    let pinned: Vec<NodeId> = req
-        .pinned_members
-        .iter()
-        .filter_map(|s| NodeId::from_string(s).ok())
-        .collect();
-    let group = s
-        .group_service
-        .create(tenant, req.name, req.selector, pinned, req.created_by)
-        .await
-        .map_err(map_group_err)?;
-    Ok(Json(group_view(&group)))
+    route_action(s.sealed.as_deref(), "aegis.edge.group.create", &[], &body).await
 }
 
 async fn list_groups(
@@ -641,99 +417,36 @@ async fn get_group(
     Ok(Json(group_view(&g)))
 }
 
-#[derive(Deserialize)]
-struct PatchGroup {
-    name: Option<String>,
-    selector: Option<EdgeSelector>,
-    pinned_members: Option<Vec<String>>,
-}
-
-/// `aegis.edge.group.update` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.edge.group.update` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn patch_group(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::Edge,
         "aegis.edge.group.update",
         &[("group_id", id.as_str())],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => match serde_json::from_value::<PatchGroup>(body) {
-            Ok(body) => patch_group_plain(State(s), Extension(tenant), Path(id), Json(body))
-                .await
-                .into_response(),
-            Err(e) => {
-                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
-            }
-        },
-    }
 }
 
-async fn patch_group_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    Path(id): Path<String>,
-    Json(body): Json<PatchGroup>,
-) -> Result<Json<GroupView>, ApiError> {
-    let gid =
-        EdgeGroupId(uuid::Uuid::parse_str(&id).map_err(|e| ApiError::bad_request(e.to_string()))?);
-    let pinned = body.pinned_members.map(|p| {
-        p.iter()
-            .filter_map(|s| NodeId::from_string(s).ok())
-            .collect()
-    });
-    let updated = s
-        .group_service
-        .amend(&tenant, gid, body.name, body.selector, pinned)
-        .await
-        .map_err(map_group_err)?;
-    Ok(Json(group_view(&updated)))
-}
-
-/// `aegis.edge.group.delete` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.edge.group.delete` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn delete_group(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::Edge,
         "aegis.edge.group.delete",
         &[("group_id", id.as_str())],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(_) => delete_group_plain(State(s), Extension(tenant), Path(id))
-            .await
-            .into_response(),
-    }
-}
-
-async fn delete_group_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    let gid =
-        EdgeGroupId(uuid::Uuid::parse_str(&id).map_err(|e| ApiError::bad_request(e.to_string()))?);
-    s.group_service
-        .delete(&tenant, gid)
-        .await
-        .map_err(map_group_err)?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 fn map_group_err(e: crate::application::edge::manage_groups::ManageGroupError) -> ApiError {
@@ -773,145 +486,32 @@ async fn fleet_preview(
     }))
 }
 
-#[derive(Deserialize)]
-struct FleetInvokeRequest {
-    target: EdgeTarget,
-    tool_name: String,
-    args: serde_json::Value,
-    security_context_name: String,
-    #[serde(default)]
-    user_security_token: String,
-    #[serde(flatten)]
-    policy: crate::domain::edge_fleet::FleetPolicyChoice,
-}
-
-/// `aegis.edge.fleet.invoke` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.edge.fleet.invoke` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn fleet_invoke(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
-        s.sealed.as_deref(),
-        RouteGroup::Edge,
-        "aegis.edge.fleet.invoke",
-        &[],
-        &body,
-    )
-    .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => match serde_json::from_value::<FleetInvokeRequest>(body) {
-            Ok(body) => fleet_invoke_plain(State(s), Extension(tenant), headers, Json(body))
-                .await
-                .into_response(),
-            Err(e) => {
-                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
-            }
-        },
-    }
-}
-
-async fn fleet_invoke_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    headers: HeaderMap,
-    Json(req): Json<FleetInvokeRequest>,
-) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let resolved = s
-        .resolver
-        .resolve(&tenant, &req.target)
-        .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let policy = FleetDispatchPolicy::from_choice(&req.policy);
-    let args_struct: Struct = crate::application::edge::json_value_to_prost_struct(req.args)
-        .map_err(|e| ApiError::bad_request(format!("args must be JSON object: {e}")))?;
-    let inv = FleetInvocation {
-        fleet_command_id: FleetCommandId::new(),
-        tenant_id: tenant.clone(),
-        tool_name: req.tool_name,
-        args: args_struct,
-        security_context_name: req.security_context_name.clone(),
-        // The edge checks that the inner envelope names the same context
-        // as the command and carries the caller's token: the caller's own
-        // bearer unless the request names one.
-        user_seal_envelope: crate::infrastructure::aegis_cluster_proto::SealEnvelope {
-            user_security_token: if req.user_security_token.is_empty() {
-                bearer(&headers).unwrap_or_default()
-            } else {
-                req.user_security_token
-            },
-            tenant_id: tenant.as_str().to_string(),
-            security_context_name: req.security_context_name,
-            payload: None,
-            signature: vec![],
-        },
-        resolved,
-        policy,
-    };
-    let rx = s.fleet_dispatcher.clone().spawn(inv);
-    let stream = ReceiverStream::new(rx).map(|ev| {
-        Ok::<_, Infallible>(
-            Event::default()
-                .json_data(&ev)
-                .unwrap_or_else(|_| Event::default().data("{}")),
-        )
-    });
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default().interval(Duration::from_secs(15))))
+    route_action(s.sealed.as_deref(), "aegis.edge.fleet.invoke", &[], &body).await
 }
 
 /// Cancel a fleet command. Only the tenant that invoked it, or an
 /// operator whose role may write, may cancel it (ADR-117 §F; ADR-073 §3e,
 /// §12); anyone else is answered as for a command that does not exist.
-/// `aegis.edge.fleet.cancel` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.edge.fleet.cancel` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn fleet_cancel(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::Edge,
         "aegis.edge.fleet.cancel",
         &[("fleet_command_id", id.as_str())],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(_) => fleet_cancel_plain(State(s), Extension(tenant), identity, Path(id))
-            .await
-            .into_response(),
-    }
-}
-
-async fn fleet_cancel_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    let Some(Extension(identity)) = identity.as_ref() else {
-        return Err(ApiError::unauthorized("Authentication required"));
-    };
-    let Some(authority) = FleetCancelAuthority::for_identity(&identity.identity_kind, &tenant)
-    else {
-        return Err(ApiError::forbidden("Operator or Admin role required"));
-    };
-    let fleet_id = FleetCommandId(
-        uuid::Uuid::parse_str(&id).map_err(|e| ApiError::bad_request(e.to_string()))?,
-    );
-    let cancelled = s.fleet_cancel.cancel(fleet_id, authority).await;
-    if cancelled {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError::not_found("fleet command"))
-    }
 }
 
 #[derive(Serialize, Default)]
@@ -961,16 +561,8 @@ mod tests {
     //! contract: handlers consume the resolved tenant via
     //! `Extension<TenantId>` and never look at headers themselves.
     use super::*;
-    use crate::application::edge::dispatch_to_edge::DispatchToEdgeService;
-    use crate::application::edge::fleet::dispatcher::FleetDispatcher;
-    use crate::application::edge::fleet::registry::FleetRegistry;
-    use crate::application::edge::fleet::{CancelFleetService, EdgeFleetResolver};
-    use crate::application::edge::issue_enrollment_token::{
-        EnrollmentTokenIssuer, IssueEnrollmentToken, IssuedEnrollmentToken,
-    };
+    use crate::application::edge::fleet::EdgeFleetResolver;
     use crate::application::edge::manage_groups::ManageGroupsService;
-    use crate::application::edge::manage_tags::ManageTagsService;
-    use crate::application::edge::revoke_edge::RevokeEdgeService;
     use crate::domain::cluster::NodePeerStatus;
     use crate::domain::edge::{
         EdgeDaemon, EdgeDaemonRepository, EdgeGroup, EdgeGroupId, EdgeGroupRepoError,
@@ -978,7 +570,6 @@ mod tests {
     };
     use crate::domain::shared_kernel::TenantId;
     use crate::infrastructure::edge::EdgeConnectionRegistry;
-    use crate::infrastructure::secrets_manager::TestSecretStore;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use axum::middleware::{from_fn, Next};
@@ -1066,58 +657,7 @@ mod tests {
     }
 
     fn build_state() -> EdgeApiState {
-        let edge_repo: Arc<dyn EdgeDaemonRepository> = Arc::new(StubEdgeRepo);
-        let group_repo: Arc<dyn EdgeGroupRepository> = Arc::new(StubGroupRepo);
-        let conn_registry = EdgeConnectionRegistry::new();
-        let fleet_registry = FleetRegistry::new();
-        let secret_store = Arc::new(TestSecretStore::new());
-
-        let issue_token: Arc<dyn EnrollmentTokenIssuer> = Arc::new(IssueEnrollmentToken::new(
-            secret_store,
-            "test-issuer".into(),
-            "test-controller:443".into(),
-            "test-key".into(),
-        ));
-        let group_service = Arc::new(ManageGroupsService::new(group_repo.clone()));
-        let tag_service = Arc::new(ManageTagsService::new(edge_repo.clone()));
-        let revoke_service = Arc::new(RevokeEdgeService::new(
-            edge_repo.clone(),
-            conn_registry.clone(),
-        ));
-        let resolver = Arc::new(EdgeFleetResolver::new(
-            edge_repo.clone(),
-            group_repo.clone(),
-            conn_registry.clone(),
-            Arc::new(crate::domain::edge_spoke::InMemorySpokeRepository::default()),
-        ));
-        let dispatch_service = Arc::new(DispatchToEdgeService::new(
-            edge_repo.clone(),
-            conn_registry.clone(),
-        ));
-        let fleet_dispatcher = Arc::new(FleetDispatcher::new(
-            dispatch_service.clone(),
-            fleet_registry.clone(),
-        ));
-        let fleet_cancel = Arc::new(CancelFleetService::new(
-            fleet_registry,
-            conn_registry.clone(),
-        ));
-
-        EdgeApiState {
-            issue_token,
-            edge_repo,
-            group_service,
-            tag_service,
-            revoke_service,
-            resolver,
-            fleet_dispatcher,
-            fleet_cancel,
-            dispatch_service,
-            connection_registry: conn_registry,
-            host_states: None,
-            provider_states: None,
-            sealed: None,
-        }
+        build_state_with_repo_and_registry(Arc::new(StubEdgeRepo), EdgeConnectionRegistry::new())
     }
 
     /// Wrap the edge router with a synthetic middleware that mirrors
@@ -1235,116 +775,10 @@ mod tests {
         );
     }
 
-    /// Regression: ADR-117 SaaS topology. When the core orchestrator runs
-    /// alongside a Relay Coordinator (which holds the OpenBao signing
-    /// capability), the enrollment-token endpoint MUST proxy to the Relay
-    /// rather than attempt to sign locally. This test wires a stub proxy
-    /// issuer into `EdgeApiState` and asserts the handler dispatches to it
-    /// (forwarding the Bearer token + tenant for IAM continuity on the
-    /// Relay side).
-    #[tokio::test]
-    async fn enrollment_token_handler_dispatches_to_configured_issuer() {
-        use std::sync::Mutex;
-
-        struct CapturingIssuer {
-            captured: Mutex<Option<(String, String, Option<String>)>>,
-        }
-        #[async_trait::async_trait]
-        impl EnrollmentTokenIssuer for CapturingIssuer {
-            async fn issue(
-                &self,
-                tenant: &TenantId,
-                issued_to_sub: &str,
-                caller: EnrollmentCaller<'_>,
-            ) -> anyhow::Result<IssuedEnrollmentToken> {
-                let bearer = match caller {
-                    EnrollmentCaller::Bearer(token) => Some(token.to_string()),
-                    _ => None,
-                };
-                *self.captured.lock().unwrap() = Some((
-                    tenant.as_str().to_string(),
-                    issued_to_sub.to_string(),
-                    bearer,
-                ));
-                Ok(IssuedEnrollmentToken {
-                    token: "stub-token".into(),
-                    expires_at: chrono::Utc::now(),
-                    controller_endpoint: "relay.myzaru.com:443".into(),
-                    qr_payload: "aegis edge enroll stub-token".into(),
-                    command_hint: "aegis edge enroll stub-token".into(),
-                })
-            }
-        }
-
-        let issuer = Arc::new(CapturingIssuer {
-            captured: Mutex::new(None),
-        });
-        let mut state = build_state();
-        state.issue_token = issuer.clone();
-        let app = router(state).layer(from_fn(
-            |req: axum::extract::Request, next: Next| async move {
-                let tenant = req
-                    .headers()
-                    .get("X-Tenant-Id")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| TenantId::new(s).ok());
-                let mut req = req;
-                if let Some(t) = tenant {
-                    req.extensions_mut().insert(t);
-                }
-                next.run(req).await
-            },
-        ));
-
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/v1/edge/enrollment-tokens")
-            .header("X-Tenant-Id", "t-consumer")
-            .header("Authorization", "Bearer caller-jwt")
-            .header("Content-Type", "application/json")
-            .body(Body::from(r#"{"issued_to":"alice"}"#))
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        // The operator receives the token in this body: its wire form is
-        // pinned (expires_at is the clock, so it is checked for presence).
-        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let mut v: serde_json::Value = serde_json::from_slice(&body).expect("json body");
-        assert!(v["expires_at"].is_string(), "expires_at missing: {v}");
-        v.as_object_mut().unwrap().remove("expires_at");
-        assert_eq!(
-            v,
-            serde_json::json!({
-                "token": "stub-token",
-                "controller_endpoint": "relay.myzaru.com:443",
-                "qr_payload": "aegis edge enroll stub-token",
-                "command_hint": "aegis edge enroll stub-token",
-            })
-        );
-
-        let captured = issuer.captured.lock().unwrap().clone();
-        let (tenant, sub, bearer) = captured.expect("issuer must have been invoked");
-        assert_eq!(tenant, "t-consumer");
-        assert_eq!(sub, "alice");
-        assert_eq!(
-            bearer.as_deref(),
-            Some("caller-jwt"),
-            "Bearer token must be forwarded to the issuer for IAM continuity \
-             across the in-pod proxy hop (ADR-117)"
-        );
-    }
-
-    // ── Display-name regression suite ──────────────────────────────────
+    // ── Display-name projection ────────────────────────────────────────
     //
-    // Bug: PATCH /v1/edge/hosts/:id ignored a `name` field. Zaru's hosts
-    // list and detail page both surface the host display name, so the
-    // rename UX silently no-op'd before this fix. These tests pin the new
-    // contract: PATCH `{ "name": "new" }` updates the row, the next GET
-    // reflects the change, and the response shape carries `name` (not the
-    // legacy `node_id` / `tenant_id` only projection).
+    // The hosts list carries each host's display name as `name`, which the
+    // `aegis.edge.host.update` tool sets.
 
     /// In-memory EdgeDaemonRepository for round-trip + handler integration
     /// — separate from the trivial `StubEdgeRepo` above (which always
@@ -1444,48 +878,17 @@ mod tests {
         conn_registry: EdgeConnectionRegistry,
     ) -> EdgeApiState {
         let group_repo: Arc<dyn EdgeGroupRepository> = Arc::new(StubGroupRepo);
-        let fleet_registry = FleetRegistry::new();
-        let secret_store = Arc::new(TestSecretStore::new());
-        let issue_token: Arc<dyn EnrollmentTokenIssuer> = Arc::new(IssueEnrollmentToken::new(
-            secret_store,
-            "test-issuer".into(),
-            "test-controller:443".into(),
-            "test-key".into(),
-        ));
         let group_service = Arc::new(ManageGroupsService::new(group_repo.clone()));
-        let tag_service = Arc::new(ManageTagsService::new(edge_repo.clone()));
-        let revoke_service = Arc::new(RevokeEdgeService::new(
-            edge_repo.clone(),
-            conn_registry.clone(),
-        ));
         let resolver = Arc::new(EdgeFleetResolver::new(
             edge_repo.clone(),
-            group_repo.clone(),
+            group_repo,
             conn_registry.clone(),
             Arc::new(crate::domain::edge_spoke::InMemorySpokeRepository::default()),
         ));
-        let dispatch_service = Arc::new(DispatchToEdgeService::new(
-            edge_repo.clone(),
-            conn_registry.clone(),
-        ));
-        let fleet_dispatcher = Arc::new(FleetDispatcher::new(
-            dispatch_service.clone(),
-            fleet_registry.clone(),
-        ));
-        let fleet_cancel = Arc::new(CancelFleetService::new(
-            fleet_registry,
-            conn_registry.clone(),
-        ));
         EdgeApiState {
-            issue_token,
             edge_repo,
             group_service,
-            tag_service,
-            revoke_service,
             resolver,
-            fleet_dispatcher,
-            fleet_cancel,
-            dispatch_service,
             connection_registry: conn_registry,
             host_states: None,
             provider_states: None,
@@ -1525,45 +928,6 @@ mod tests {
             enrolled_at: chrono::Utc::now(),
             display_name: display_name.to_string(),
         }
-    }
-
-    /// Regression: ADR-117 friendly-name UX. PATCH `/v1/edge/hosts/:id`
-    /// with `{"name":"new"}` MUST persist the new display name and
-    /// reflect it in subsequent GETs / list responses. Before this fix
-    /// the handler accepted only `add_tags` / `remove_tags` and silently
-    /// ignored `name`.
-    #[tokio::test]
-    async fn patch_host_renames_via_name_field() {
-        let tenant = TenantId::new("t-consumer").unwrap();
-        let node_id = NodeId::new();
-        let repo = Arc::new(InMemoryEdgeRepo::new());
-        repo.seed(seed_edge(node_id, &tenant, "old-name")).await;
-        let app = router_with_repo(repo.clone());
-
-        let req = HttpRequest::builder()
-            .method("PATCH")
-            .uri(format!("/v1/edge/hosts/{}", node_id.0))
-            .header("X-Tenant-Id", "t-consumer")
-            .header("Content-Type", "application/json")
-            .body(Body::from(r#"{"name":"renamed-laptop"}"#))
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&body).expect("json body");
-        assert_eq!(
-            v.get("name").and_then(|x| x.as_str()),
-            Some("renamed-laptop"),
-            "PATCH response must echo the new display name"
-        );
-
-        let stored = repo.get(&node_id).await.unwrap().unwrap();
-        assert_eq!(
-            stored.display_name, "renamed-laptop",
-            "PATCH must persist the new display name to the repo"
-        );
     }
 
     /// Regression: hosts list MUST emit Zaru's canonical `id` + `name`
@@ -1632,37 +996,6 @@ mod tests {
             "blank display_name must fall back to edge-<short> (got {name:?})"
         );
         assert_eq!(name.len(), "edge-".len() + 8);
-    }
-
-    /// Regression: cross-tenant rename must 404 (not silently rename
-    /// another tenant's host).
-    #[tokio::test]
-    async fn patch_host_cross_tenant_returns_404() {
-        let tenant_a = TenantId::new("t-a").unwrap();
-        let _tenant_b = TenantId::new("t-b").unwrap();
-        let node_id = NodeId::new();
-        let repo = Arc::new(InMemoryEdgeRepo::new());
-        repo.seed(seed_edge(node_id, &tenant_a, "a-laptop")).await;
-        let app = router_with_repo(repo.clone());
-
-        let req = HttpRequest::builder()
-            .method("PATCH")
-            .uri(format!("/v1/edge/hosts/{}", node_id.0))
-            .header("X-Tenant-Id", "t-b")
-            .header("Content-Type", "application/json")
-            .body(Body::from(r#"{"name":"hostile-rename"}"#))
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::NOT_FOUND,
-            "tenant_b must not see — let alone rename — tenant_a's host"
-        );
-        let stored = repo.get(&node_id).await.unwrap().unwrap();
-        assert_eq!(
-            stored.display_name, "a-laptop",
-            "cross-tenant PATCH must not mutate the row"
-        );
     }
 
     // ── Connected-flag regression suite ────────────────────────────────
@@ -1738,245 +1071,6 @@ mod tests {
         );
     }
 
-    // ── Spokes (ADR-157 D10) ───────────────────────────────────────────
-
-    async fn post_spoke(
-        app: Router,
-        tenant: &str,
-        body: serde_json::Value,
-    ) -> (StatusCode, serde_json::Value) {
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/v1/edge/spokes")
-            .header("X-Tenant-Id", tenant)
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        let status = resp.status();
-        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap_or_default())
-    }
-
-    #[tokio::test]
-    async fn a_spoke_is_registered_only_with_a_pinned_host_key_and_its_own_tenants_hub() {
-        let tenant = TenantId::new("t-consumer").unwrap();
-        let other = TenantId::new("t-other").unwrap();
-        let repo = Arc::new(InMemoryEdgeRepo::new());
-        let hub = NodeId::new();
-        let mut hub_edge = seed_edge(hub, &tenant, "hub-1");
-        hub_edge.capabilities.local_tools = vec!["ssh-hub".into()];
-        repo.seed(hub_edge).await;
-        let plain = NodeId::new();
-        repo.seed(seed_edge(plain, &tenant, "plain")).await;
-        let foreign = NodeId::new();
-        let mut foreign_edge = seed_edge(foreign, &other, "foreign-hub");
-        foreign_edge.capabilities.local_tools = vec!["ssh-hub".into()];
-        repo.seed(foreign_edge).await;
-        let app = router_with_repo(repo);
-        let body = |hub: NodeId, host_key: &str| {
-            serde_json::json!({
-                "name": "appliance-1",
-                "hub": hub.to_string(),
-                "address": "10.121.0.9",
-                "user": "aegis",
-                "host_key": host_key,
-                "ssh_key": "ssh/appliance-1#private_key",
-                "tags": ["appliance"],
-            })
-        };
-        const KEY: &str =
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIazEu89wgQZ4bqs3d63QSMzYVa0MuJ2e2gKTKqu+UUO";
-
-        let (status, v) = post_spoke(app.clone(), "t-consumer", body(hub, "")).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "unpinned: {v}");
-        assert!(v.to_string().contains("host_key is required"), "{v}");
-
-        let (status, v) = post_spoke(app.clone(), "t-consumer", body(plain, KEY)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "not a hub: {v}");
-        assert!(v.to_string().contains("ssh-hub"), "{v}");
-
-        let (status, v) = post_spoke(app.clone(), "t-consumer", body(foreign, KEY)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "another tenant's hub: {v}");
-
-        let (status, v) = post_spoke(app.clone(), "t-consumer", body(hub, KEY)).await;
-        assert_eq!(status, StatusCode::OK, "{v}");
-        assert_eq!(v["host_key"], KEY);
-        assert_eq!(v["hub"], hub.to_string());
-        assert_eq!(v["port"], 22);
-
-        let req = HttpRequest::builder()
-            .method("GET")
-            .uri("/v1/edge/spokes")
-            .header("X-Tenant-Id", "t-other")
-            .body(Body::empty())
-            .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
-        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let listed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            listed,
-            serde_json::json!([]),
-            "another tenant sees no spoke"
-        );
-    }
-
-    // ── Revoke regression suite ────────────────────────────────────────
-    //
-    // Bug: clicking "Revoke" in Zaru's `/vault/edge-hosts` page surfaced
-    // a 204 from the orchestrator, but the host stayed in the list. The
-    // root cause was in `RevokeEdgeService`: it set `status = Unhealthy`
-    // instead of deleting the row, and `list_by_tenant` has no status
-    // filter — so the revoked host kept appearing in the UI and the
-    // operator perceived Revoke as a no-op. The fix hard-deletes the row
-    // and evicts any live `ConnectEdge` stream sender from
-    // `EdgeConnectionRegistry`; these tests pin the new contract end-to-
-    // end through the REST handler.
-
-    /// Regression: `DELETE /v1/edge/hosts/:id` MUST 204 and remove the
-    /// host from the next `GET /v1/edge/hosts` projection.
-    #[tokio::test]
-    async fn delete_host_removes_row_from_subsequent_list_by_tenant() {
-        let tenant = TenantId::new("t-consumer").unwrap();
-        let repo = Arc::new(InMemoryEdgeRepo::new());
-        let nid = NodeId::new();
-        repo.seed(seed_edge(nid, &tenant, "to-be-revoked")).await;
-        let app = router_with_repo(repo.clone());
-
-        let req = HttpRequest::builder()
-            .method("DELETE")
-            .uri(format!("/v1/edge/hosts/{}", nid.0))
-            .header("X-Tenant-Id", "t-consumer")
-            .body(Body::empty())
-            .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::NO_CONTENT,
-            "DELETE /v1/edge/hosts/:id must 204 on success"
-        );
-
-        // Repo round-trip: the row must be gone — not merely flagged as
-        // Unhealthy. A status flag would not help the UI because the
-        // list projection has no status filter.
-        assert!(
-            repo.get(&nid).await.unwrap().is_none(),
-            "DELETE must hard-delete the edge_daemons row"
-        );
-
-        // Wire-shape round-trip: the next GET /v1/edge/hosts must omit
-        // the revoked host. This is what Zaru's React Query cache
-        // refetches after the mutation invalidates `["edge","hosts"]`.
-        let list_req = HttpRequest::builder()
-            .method("GET")
-            .uri("/v1/edge/hosts")
-            .header("X-Tenant-Id", "t-consumer")
-            .body(Body::empty())
-            .unwrap();
-        let list_resp = app.oneshot(list_req).await.unwrap();
-        assert_eq!(list_resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(list_resp.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let arr = v.as_array().unwrap();
-        assert!(
-            arr.is_empty(),
-            "revoked host MUST disappear from GET /v1/edge/hosts \
-             (got {arr:?}) — Zaru's UI relies on the row being absent, \
-             not on a status string"
-        );
-    }
-
-    /// Regression: cross-tenant tag mutation via PATCH MUST 404 without
-    /// mutating the foreign tenant's tags. Returning 403 leaks resource
-    /// existence to the wrong tenant — see ADR-083 §4.5–§4.8 and
-    /// security audit 002 findings 4.33 / 4.37.7. Sibling fence to the
-    /// DELETE-cross-tenant regression below.
-    #[tokio::test]
-    async fn tags_cross_tenant_returns_404_and_keeps_state() {
-        let tenant_a = TenantId::new("t-a").unwrap();
-        let nid = NodeId::new();
-        let repo = Arc::new(InMemoryEdgeRepo::new());
-        let mut seeded = seed_edge(nid, &tenant_a, "a-laptop");
-        seeded.capabilities.tags = vec!["prod".to_string()];
-        repo.seed(seeded).await;
-        let app = router_with_repo(repo.clone());
-
-        // Cross-tenant `add_tags` via PATCH MUST 404.
-        let req = HttpRequest::builder()
-            .method("PATCH")
-            .uri(format!("/v1/edge/hosts/{}", nid.0))
-            .header("X-Tenant-Id", "t-b")
-            .header("Content-Type", "application/json")
-            .body(Body::from(r#"{"add_tags":["hostile"]}"#))
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::NOT_FOUND,
-            "cross-tenant add_tags must 404, not 403 — 403 leaks existence"
-        );
-        assert_eq!(
-            repo.get(&nid).await.unwrap().unwrap().capabilities.tags,
-            vec!["prod".to_string()],
-            "cross-tenant add_tags MUST NOT mutate the foreign tenant's tags"
-        );
-
-        // Cross-tenant `remove_tags` via PATCH MUST 404 too.
-        let app = router_with_repo(repo.clone());
-        let req = HttpRequest::builder()
-            .method("PATCH")
-            .uri(format!("/v1/edge/hosts/{}", nid.0))
-            .header("X-Tenant-Id", "t-b")
-            .header("Content-Type", "application/json")
-            .body(Body::from(r#"{"remove_tags":["prod"]}"#))
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::NOT_FOUND,
-            "cross-tenant remove_tags must 404, not 403"
-        );
-        assert_eq!(
-            repo.get(&nid).await.unwrap().unwrap().capabilities.tags,
-            vec!["prod".to_string()],
-            "cross-tenant remove_tags MUST NOT mutate the foreign tenant's tags"
-        );
-    }
-
-    /// Regression: cross-tenant DELETE MUST 404 without mutating the
-    /// foreign tenant's row. Tenant isolation parity with PATCH.
-    #[tokio::test]
-    async fn delete_host_cross_tenant_returns_404_and_keeps_row() {
-        let tenant_a = TenantId::new("t-a").unwrap();
-        let nid = NodeId::new();
-        let repo = Arc::new(InMemoryEdgeRepo::new());
-        repo.seed(seed_edge(nid, &tenant_a, "a-laptop")).await;
-        let app = router_with_repo(repo.clone());
-
-        let req = HttpRequest::builder()
-            .method("DELETE")
-            .uri(format!("/v1/edge/hosts/{}", nid.0))
-            .header("X-Tenant-Id", "t-b")
-            .body(Body::empty())
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::NOT_FOUND,
-            "tenant_b must not be able to revoke tenant_a's host"
-        );
-        assert!(
-            repo.get(&nid).await.unwrap().is_some(),
-            "cross-tenant DELETE MUST NOT remove the foreign tenant's row"
-        );
-    }
-
     /// Regression: hosts with no live ConnectEdge stream must report
     /// `connected: false` so the UI can render the wifi-cross icon.
     #[tokio::test]
@@ -2006,12 +1100,11 @@ mod tests {
         );
     }
 
-    /// ADR-157 D11, the Update of 2026-12-07: provider registrations over
-    /// REST. A workspace lists the platform's registrations with its own,
-    /// registers one on its own server, and a state naming a provider it
-    /// has not registered does not validate.
+    /// ADR-157 D11, the Update of 2026-12-07: provider registrations are
+    /// read over REST. A workspace lists the platform's registrations with
+    /// its own, and does not see another workspace's.
     #[tokio::test]
-    async fn provider_registrations_are_listed_registered_and_resolved_per_workspace() {
+    async fn provider_registrations_are_listed_and_read_per_workspace() {
         use crate::application::provider_state_service::ProviderStateService;
         use crate::domain::provider_registration::InMemoryProviderRegistrationRepository;
         use crate::domain::provider_state::InMemoryProviderStateRepository;
@@ -2020,13 +1113,24 @@ mod tests {
             "kinds": [{ "kind": "dns_record", "mode": "code", "tool": "execute", "generator": "cloudflare" }],
         }))
         .unwrap();
-        let mut state = build_state();
-        state.provider_states = Some(Arc::new(ProviderStateService::new(
+        let service = Arc::new(ProviderStateService::new(
             Arc::new(InMemoryProviderStateRepository::default()),
             Arc::new(InMemoryProviderRegistrationRepository::with_platform(vec![
                 cloudflare,
             ])),
-        )));
+        ));
+        let labels = serde_json::from_value(serde_json::json!({
+            "name": "gh-labels", "server": "github-ab12cd34",
+            "kinds": [{ "kind": "label", "mode": "tools", "identity": ["owner", "repo", "name"],
+                        "read": "get_label", "create": "create_label" }],
+        }))
+        .unwrap();
+        service
+            .save_provider(&TenantId::new("t-a").unwrap(), labels, "alice")
+            .await
+            .unwrap();
+        let mut state = build_state();
+        state.provider_states = Some(service);
         let app = router(state).layer(from_fn(
             |req: axum::extract::Request, next: Next| async move {
                 let tenant = req
@@ -2041,13 +1145,12 @@ mod tests {
                 next.run(req).await
             },
         ));
-        let call = |method: &str, uri: &str, tenant: &str, body: serde_json::Value| {
+        let get = |uri: &str, tenant: &str| {
             HttpRequest::builder()
-                .method(method)
+                .method("GET")
                 .uri(uri)
                 .header("X-Tenant-Id", tenant)
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
+                .body(Body::empty())
                 .unwrap()
         };
         let json_of = |resp: axum::response::Response| async move {
@@ -2060,37 +1163,10 @@ mod tests {
                 serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
             )
         };
-        let labels = serde_json::json!({
-            "name": "gh-labels", "server": "github-ab12cd34",
-            "kinds": [{ "kind": "label", "mode": "tools", "identity": ["owner", "repo", "name"],
-                        "read": "get_label", "create": "create_label" }],
-        });
-        let state_yaml = "apiVersion: 100monkeys.ai/v1\nkind: ProviderState\nmetadata: { name: l }\nspec:\n  provider: gh-labels\n  resources:\n    - { id: bug, kind: label, owner: acme, repo: web, name: bug }\n";
 
         let (status, v) = json_of(
             app.clone()
-                .oneshot(call(
-                    "POST",
-                    "/v1/provider-registrations",
-                    "t-a",
-                    labels.clone(),
-                ))
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{v}");
-        assert_eq!(v["scope"], "workspace");
-        assert_eq!(v["server"], "github-ab12cd34");
-
-        let (status, v) = json_of(
-            app.clone()
-                .oneshot(call(
-                    "GET",
-                    "/v1/provider-registrations",
-                    "t-a",
-                    serde_json::json!({}),
-                ))
+                .oneshot(get("/v1/provider-registrations", "t-a"))
                 .await
                 .unwrap(),
         )
@@ -2115,78 +1191,23 @@ mod tests {
             ]
         );
 
-        for (tenant, valid) in [("t-a", true), ("t-b", false)] {
-            let (status, v) = json_of(
-                app.clone()
-                    .oneshot(call(
-                        "POST",
-                        "/v1/provider-states/validate",
-                        tenant,
-                        serde_json::json!({ "manifest_yaml": state_yaml }),
-                    ))
-                    .await
-                    .unwrap(),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{v}");
-            assert_eq!(v["valid"], valid, "{tenant}: {v}");
-        }
+        let (status, v) = json_of(
+            app.clone()
+                .oneshot(get("/v1/provider-registrations/gh-labels", "t-a"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["server"], "github-ab12cd34");
+        assert_eq!(v["created_by"], "alice");
 
-        // A workspace takes no platform name and removes no platform row.
-        let mut taken = labels.clone();
-        taken["name"] = "cloudflare".into();
         let resp = app
             .clone()
-            .oneshot(call("POST", "/v1/provider-registrations", "t-a", taken))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::CONFLICT);
-        let resp = app
-            .clone()
-            .oneshot(call(
-                "DELETE",
-                "/v1/provider-registrations/cloudflare",
-                "t-a",
-                serde_json::json!({}),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        let mut bad = labels.clone();
-        bad["kinds"] = serde_json::json!([]);
-        let resp = app
-            .clone()
-            .oneshot(call(
-                "PUT",
-                "/v1/provider-registrations/gh-labels",
-                "t-a",
-                bad,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let resp = app
-            .clone()
-            .oneshot(call(
-                "GET",
-                "/v1/provider-registrations/gh-labels",
-                "t-b",
-                serde_json::json!({}),
-            ))
+            .oneshot(get("/v1/provider-registrations/gh-labels", "t-b"))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let resp = app
-            .clone()
-            .oneshot(call(
-                "DELETE",
-                "/v1/provider-registrations/gh-labels",
-                "t-a",
-                serde_json::json!({}),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     }
 
     // ── Seal-on-rest: the edge and state action routes ────────────────
@@ -2302,6 +1323,105 @@ mod tests {
         }
     }
 
+    /// Each edge and state action route, sent a bearer and no envelope, is
+    /// refused `401 seal_envelope_required`: whatever the body, with or
+    /// without a SEAL pipeline on the node, no route runs an effect of its
+    /// own and none hands the request to the pipeline.
+    #[tokio::test]
+    async fn every_edge_and_state_action_route_refuses_a_bearer_without_an_envelope() {
+        use crate::api::rest::sealed::SEALED_ROUTES;
+        const VALUE: &str = "11111111-2222-3333-4444-555555555555";
+        assert_eq!(SEALED_ROUTES.len(), 27);
+        for route in SEALED_ROUTES {
+            let uri = route
+                .path
+                .split('/')
+                .map(|segment| {
+                    if segment.starts_with('{') {
+                        VALUE
+                    } else {
+                        segment
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            // The body each route's bearer path read, and none.
+            let plain = serde_json::json!({
+                "name": VALUE,
+                "issued_to": "alice",
+                "manifest_yaml": "apiVersion: 100monkeys.ai/v1\n",
+            });
+            for (body, with_pipeline) in [
+                (Some(plain.clone()), true),
+                (None, true),
+                (Some(plain), false),
+                (None, false),
+            ] {
+                let pipeline = Arc::new(RecordingPipeline::default());
+                let app = if with_pipeline {
+                    sealed_router(pipeline.clone())
+                } else {
+                    let mut state = build_state();
+                    state.sealed = None;
+                    router(state).layer(from_fn(
+                        |mut req: axum::extract::Request, next: Next| async move {
+                            req.extensions_mut()
+                                .insert(TenantId::new("t-sealed").unwrap());
+                            next.run(req).await
+                        },
+                    ))
+                };
+                let req = HttpRequest::builder()
+                    .method(route.method)
+                    .uri(&uri)
+                    .header("Authorization", "Bearer caller-jwt")
+                    .header("content-type", "application/json")
+                    .body(match &body {
+                        Some(body) => Body::from(body.to_string()),
+                        None => Body::empty(),
+                    })
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                let method = route.method;
+                let given = if body.is_some() {
+                    "a plain body"
+                } else {
+                    "no body"
+                };
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "{method} {uri} with a bearer and {given} (pipeline: {with_pipeline}): {answer}"
+                );
+                assert_eq!(
+                    answer["error"], "seal_envelope_required",
+                    "{method} {uri} with a bearer and {given} (pipeline: {with_pipeline})"
+                );
+                assert!(
+                    pipeline.calls.lock().unwrap().is_empty(),
+                    "{method} {uri} ran a sealed call without an envelope"
+                );
+            }
+        }
+        // No route keeps a bearer path to fall back on.
+        let source = include_str!("edge.rs");
+        let plain_paths: Vec<&str> = source
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| line.starts_with("async fn ") || line.starts_with("fn "))
+            .filter(|line| line.contains("_plain("))
+            .collect();
+        assert!(
+            plain_paths.is_empty(),
+            "bearer paths remain: {plain_paths:?}"
+        );
+    }
+
     /// An envelope signed for another resource, or calling another tool,
     /// is refused before the pipeline runs.
     #[tokio::test]
@@ -2333,19 +1453,6 @@ mod tests {
 }
 
 // ── Host state (ADR-157 D2) ────────────────────────────────────────────
-
-fn bearer(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_string)
-}
-
-#[derive(Debug, Deserialize)]
-struct HostStateBody {
-    manifest_yaml: String,
-}
 
 #[derive(Debug, Serialize)]
 struct HostStateView {
@@ -2435,152 +1542,50 @@ async fn list_provider_states(
     Ok(Json(list.iter().map(provider_state_view).collect()))
 }
 
-/// `aegis.provider_state.create` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.provider_state.create` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn create_provider_state(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::States,
         "aegis.provider_state.create",
         &[],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => match serde_json::from_value::<HostStateBody>(body) {
-            Ok(body) => {
-                create_provider_state_plain(State(s), Extension(tenant), identity, Json(body))
-                    .await
-                    .into_response()
-            }
-            Err(e) => {
-                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
-            }
-        },
-    }
 }
 
-async fn create_provider_state_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
-    Json(body): Json<HostStateBody>,
-) -> Result<Json<ProviderStateView>, ApiError> {
-    let saved = provider_states(&s)?
-        .register(&tenant, &body.manifest_yaml, &actor(&identity))
-        .await
-        .map_err(provider_state_error)?;
-    Ok(Json(provider_state_view(&saved)))
-}
-
-/// `aegis.provider_state.update` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.provider_state.update` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn update_provider_state(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
     Path(name): Path<String>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::States,
         "aegis.provider_state.update",
         &[("name", name.as_str())],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => match serde_json::from_value::<HostStateBody>(body) {
-            Ok(body) => update_provider_state_plain(
-                State(s),
-                Extension(tenant),
-                identity,
-                Path(name),
-                Json(body),
-            )
-            .await
-            .into_response(),
-            Err(e) => {
-                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
-            }
-        },
-    }
 }
 
-async fn update_provider_state_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
-    Path(name): Path<String>,
-    Json(body): Json<HostStateBody>,
-) -> Result<Json<ProviderStateView>, ApiError> {
-    let manifest =
-        crate::domain::provider_state::ProviderStateManifest::from_yaml(&body.manifest_yaml)
-            .map_err(ApiError::bad_request)?;
-    if manifest.metadata.name != name {
-        return Err(ApiError::bad_request(format!(
-            "the manifest names {:?}, not {name:?}",
-            manifest.metadata.name
-        )));
-    }
-    let svc = provider_states(&s)?;
-    svc.get(&tenant, &name)
-        .await
-        .map_err(provider_state_error)?;
-    let saved = svc
-        .register(&tenant, &body.manifest_yaml, &actor(&identity))
-        .await
-        .map_err(provider_state_error)?;
-    Ok(Json(provider_state_view(&saved)))
-}
-
-/// `aegis.provider_state.validate` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.provider_state.validate` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn validate_provider_state(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::States,
         "aegis.provider_state.validate",
         &[],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => match serde_json::from_value::<HostStateBody>(body) {
-            Ok(body) => validate_provider_state_plain(State(s), Extension(tenant), Json(body))
-                .await
-                .into_response(),
-            Err(e) => {
-                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
-            }
-        },
-    }
-}
-
-async fn validate_provider_state_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    Json(body): Json<HostStateBody>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let problems = provider_states(&s)?
-        .validate(&tenant, &body.manifest_yaml)
-        .await;
-    Ok(Json(
-        serde_json::json!({ "valid": problems.is_empty(), "problems": problems }),
-    ))
 }
 
 // ── Provider registrations (ADR-157 D11, the Update of 2026-12-07) ────
@@ -2619,113 +1624,35 @@ async fn list_provider_registrations(
     Ok(Json(list.iter().map(provider_registration_view).collect()))
 }
 
-/// `aegis.provider_state.provider.put` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.provider_state.provider.put` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn create_provider_registration(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::States,
         "aegis.provider_state.provider.put",
         &[],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => match serde_json::from_value::<
-            crate::domain::provider_registration::ProviderRegistrationSpec,
-        >(body)
-        {
-            Ok(body) => create_provider_registration_plain(
-                State(s),
-                Extension(tenant),
-                identity,
-                Json(body),
-            )
-            .await
-            .into_response(),
-            Err(e) => {
-                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
-            }
-        },
-    }
 }
 
-async fn create_provider_registration_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
-    Json(spec): Json<crate::domain::provider_registration::ProviderRegistrationSpec>,
-) -> Result<Json<ProviderRegistrationView>, ApiError> {
-    let saved = provider_states(&s)?
-        .save_provider(&tenant, spec, &actor(&identity))
-        .await
-        .map_err(provider_state_error)?;
-    Ok(Json(provider_registration_view(&saved)))
-}
-
-/// `aegis.provider_state.provider.put` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.provider_state.provider.put` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn update_provider_registration(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
     Path(name): Path<String>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::States,
         "aegis.provider_state.provider.put",
         &[("registration.name", name.as_str())],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => match serde_json::from_value::<
-            crate::domain::provider_registration::ProviderRegistrationSpec,
-        >(body)
-        {
-            Ok(body) => update_provider_registration_plain(
-                State(s),
-                Extension(tenant),
-                identity,
-                Path(name),
-                Json(body),
-            )
-            .await
-            .into_response(),
-            Err(e) => {
-                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
-            }
-        },
-    }
-}
-
-async fn update_provider_registration_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
-    Path(name): Path<String>,
-    Json(spec): Json<crate::domain::provider_registration::ProviderRegistrationSpec>,
-) -> Result<Json<ProviderRegistrationView>, ApiError> {
-    if spec.name != name {
-        return Err(ApiError::bad_request(format!(
-            "the registration names {:?}, not {name:?}",
-            spec.name
-        )));
-    }
-    let saved = provider_states(&s)?
-        .save_provider(&tenant, spec, &actor(&identity))
-        .await
-        .map_err(provider_state_error)?;
-    Ok(Json(provider_registration_view(&saved)))
 }
 
 async fn get_provider_registration(
@@ -2740,42 +1667,20 @@ async fn get_provider_registration(
     Ok(Json(provider_registration_view(&r)))
 }
 
-/// `aegis.provider_state.provider.delete` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.provider_state.provider.delete` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn remove_provider_registration(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
     Path(name): Path<String>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::States,
         "aegis.provider_state.provider.delete",
         &[("name", name.as_str())],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(_) => {
-            remove_provider_registration_plain(State(s), Extension(tenant), Path(name))
-                .await
-                .into_response()
-        }
-    }
-}
-
-async fn remove_provider_registration_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    Path(name): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    provider_states(&s)?
-        .remove_provider(&tenant, &name)
-        .await
-        .map_err(provider_state_error)?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_provider_state(
@@ -2790,40 +1695,20 @@ async fn get_provider_state(
     Ok(Json(provider_state_view(&st)))
 }
 
-/// `aegis.provider_state.archive` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.provider_state.archive` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn archive_provider_state(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
     Path(name): Path<String>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::States,
         "aegis.provider_state.archive",
         &[("name", name.as_str())],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(_) => archive_provider_state_plain(State(s), Extension(tenant), Path(name))
-            .await
-            .into_response(),
-    }
-}
-
-async fn archive_provider_state_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    Path(name): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    provider_states(&s)?
-        .archive(&tenant, &name)
-        .await
-        .map_err(provider_state_error)?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 fn host_states(
@@ -2847,13 +1732,6 @@ fn host_state_error(e: crate::application::host_state_service::HostStateError) -
         // daemon.
         E::Enrolled(_) => ApiError::conflict(e.to_string()),
     }
-}
-
-fn actor(identity: &Option<Extension<UserIdentity>>) -> String {
-    identity
-        .as_ref()
-        .map(|i| i.0.sub.clone())
-        .unwrap_or_else(|| "unknown".into())
 }
 
 async fn list_host_states(
@@ -2927,47 +1805,13 @@ fn spoke_id(id: &str) -> Result<NodeId, ApiError> {
     NodeId::from_string(id).map_err(|_| ApiError::bad_request(format!("{id:?} is not a spoke id")))
 }
 
-/// `aegis.edge.spoke.register` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.edge.spoke.register` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn create_spoke(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
-        s.sealed.as_deref(),
-        RouteGroup::Edge,
-        "aegis.edge.spoke.register",
-        &[],
-        &body,
-    )
-    .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => {
-            match serde_json::from_value::<crate::domain::edge_spoke::SpokeRegistration>(body) {
-                Ok(body) => create_spoke_plain(State(s), Extension(tenant), identity, Json(body))
-                    .await
-                    .into_response(),
-                Err(e) => ApiError::bad_request(format!("the body could not be read: {e}"))
-                    .into_response(),
-            }
-        }
-    }
-}
-
-async fn create_spoke_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
-    Json(body): Json<crate::domain::edge_spoke::SpokeRegistration>,
-) -> Result<Json<SpokeView>, ApiError> {
-    let spoke = spokes(&s)
-        .register(&tenant, body, &actor(&identity))
-        .await
-        .map_err(spoke_error)?;
-    Ok(Json(spoke_view(&spoke)))
+    route_action(s.sealed.as_deref(), "aegis.edge.spoke.register", &[], &body).await
 }
 
 async fn list_spokes(
@@ -2990,40 +1834,20 @@ async fn get_spoke(
     Ok(Json(spoke_view(&spoke)))
 }
 
-/// `aegis.edge.spoke.delete` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.edge.spoke.delete` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn delete_spoke(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::Edge,
         "aegis.edge.spoke.delete",
         &[("spoke_id", id.as_str())],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(_) => delete_spoke_plain(State(s), Extension(tenant), Path(id))
-            .await
-            .into_response(),
-    }
-}
-
-async fn delete_spoke_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    spokes(&s)
-        .delete(&tenant, &spoke_id(&id)?)
-        .await
-        .map_err(spoke_error)?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 // ── Hub rings (ADR-157 Update R1 to R6) ────────────────────────────────
@@ -3059,49 +1883,13 @@ fn ring_id(id: &str) -> Result<uuid::Uuid, ApiError> {
     uuid::Uuid::parse_str(id).map_err(|_| ApiError::bad_request(format!("{id:?} is not a ring id")))
 }
 
-/// `aegis.edge.ring.declare` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.edge.ring.declare` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn declare_ring(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
-        s.sealed.as_deref(),
-        RouteGroup::Edge,
-        "aegis.edge.ring.declare",
-        &[],
-        &body,
-    )
-    .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => {
-            match serde_json::from_value::<crate::domain::edge_ring::HubRingDeclaration>(body) {
-                Ok(body) => declare_ring_plain(State(s), Extension(tenant), identity, Json(body))
-                    .await
-                    .into_response(),
-                Err(e) => ApiError::bad_request(format!("the body could not be read: {e}"))
-                    .into_response(),
-            }
-        }
-    }
-}
-
-async fn declare_ring_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
-    Json(body): Json<crate::domain::edge_ring::HubRingDeclaration>,
-) -> Result<Json<crate::application::edge::manage_rings::RingView>, ApiError> {
-    let state = rings(&s)?
-        .declare(&tenant, body, &actor(&identity))
-        .await
-        .map_err(ring_error)?;
-    Ok(Json(crate::application::edge::manage_rings::RingView::of(
-        &state,
-    )))
+    route_action(s.sealed.as_deref(), "aegis.edge.ring.declare", &[], &body).await
 }
 
 async fn list_rings(
@@ -3130,40 +1918,20 @@ async fn get_ring(
     )))
 }
 
-/// `aegis.edge.ring.delete` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.edge.ring.delete` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn delete_ring(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::Edge,
         "aegis.edge.ring.delete",
         &[("ring_id", id.as_str())],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(_) => delete_ring_plain(State(s), Extension(tenant), Path(id))
-            .await
-            .into_response(),
-    }
-}
-
-async fn delete_ring_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    rings(&s)?
-        .delete(&tenant, &ring_id(&id)?)
-        .await
-        .map_err(ring_error)?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn ring_moves(
@@ -3178,253 +1946,58 @@ async fn ring_moves(
     Ok(Json(moves))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BootstrapBody {
-    release: crate::domain::edge_spoke::DaemonRelease,
-    /// Bootstrap the spoke as a hub: its configuration declares `ssh-hub`
-    /// and its `host-admin` context allows `ssh.*`.
-    #[serde(default)]
-    ssh_hub: bool,
-}
-
 /// ADR-157 D10: the spoke's hub installs the release there and enrolls it
 /// in this tenant, with a token issued for this request alone.
-/// `aegis.edge.spoke.bootstrap` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.edge.spoke.bootstrap` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn bootstrap_spoke(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::Edge,
         "aegis.edge.spoke.bootstrap",
         &[("spoke_id", id.as_str())],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => match serde_json::from_value::<BootstrapBody>(body) {
-            Ok(body) => bootstrap_spoke_plain(
-                State(s),
-                Extension(tenant),
-                identity,
-                headers,
-                Path(id),
-                Json(body),
-            )
-            .await
-            .into_response(),
-            Err(e) => {
-                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
-            }
-        },
-    }
-}
-
-async fn bootstrap_spoke_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(body): Json<BootstrapBody>,
-) -> Result<Json<crate::application::host_state_service::HostRun>, ApiError> {
-    let token =
-        bearer(&headers).ok_or_else(|| ApiError::unauthorized("a bearer token is required"))?;
-    let spoke = spoke_id(&id)?;
-    // An enrolled spoke is refused before a token is issued for it.
-    host_states(&s)?
-        .bootstrap_target(&tenant, &spoke)
-        .await
-        .map_err(host_state_error)?;
-    let issued = s
-        .issue_token
-        .issue(&tenant, &actor(&identity), EnrollmentCaller::Bearer(&token))
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let host = host_states(&s)?
-        .bootstrap_spoke(
-            &tenant,
-            &spoke,
-            &body.release,
-            &issued.token,
-            body.ssh_hub,
-            &crate::application::host_state_service::HostStatePrincipal::Bearer(
-                crate::domain::secrets::SensitiveString::new(token),
-            ),
-        )
-        .await
-        .map_err(host_state_error)?;
-    Ok(Json(host))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReleaseBody {
-    target: EdgeTarget,
-    release: crate::domain::edge_spoke::DaemonRelease,
 }
 
 /// ADR-157 D10: replace the edge daemon of every host the target names, each
 /// by a different edge over SSH.
-/// `aegis.edge.daemon.release` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.edge.daemon.release` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn release_daemons(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
-        s.sealed.as_deref(),
-        RouteGroup::Edge,
-        "aegis.edge.daemon.release",
-        &[],
-        &body,
-    )
-    .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => match serde_json::from_value::<ReleaseBody>(body) {
-            Ok(body) => release_daemons_plain(State(s), Extension(tenant), headers, Json(body))
-                .await
-                .into_response(),
-            Err(e) => {
-                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
-            }
-        },
-    }
+    route_action(s.sealed.as_deref(), "aegis.edge.daemon.release", &[], &body).await
 }
 
-async fn release_daemons_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    headers: HeaderMap,
-    Json(body): Json<ReleaseBody>,
-) -> Result<Json<crate::application::host_state_service::HubRun>, ApiError> {
-    let token =
-        bearer(&headers).ok_or_else(|| ApiError::unauthorized("a bearer token is required"))?;
-    let run = host_states(&s)?
-        .release_daemons(
-            &tenant,
-            &body.target,
-            &body.release,
-            &crate::application::host_state_service::HostStatePrincipal::Bearer(
-                crate::domain::secrets::SensitiveString::new(token),
-            ),
-        )
-        .await
-        .map_err(host_state_error)?;
-    Ok(Json(run))
-}
-
-/// `aegis.host_state.create` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.host_state.create` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn create_host_state(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
-        s.sealed.as_deref(),
-        RouteGroup::States,
-        "aegis.host_state.create",
-        &[],
-        &body,
-    )
-    .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => match serde_json::from_value::<HostStateBody>(body) {
-            Ok(body) => create_host_state_plain(State(s), Extension(tenant), identity, Json(body))
-                .await
-                .into_response(),
-            Err(e) => {
-                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
-            }
-        },
-    }
+    route_action(s.sealed.as_deref(), "aegis.host_state.create", &[], &body).await
 }
 
-async fn create_host_state_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
-    Json(body): Json<HostStateBody>,
-) -> Result<Json<HostStateView>, ApiError> {
-    let saved = host_states(&s)?
-        .register(&tenant, &body.manifest_yaml, &actor(&identity))
-        .await
-        .map_err(host_state_error)?;
-    Ok(Json(host_state_view(&saved)))
-}
-
-/// `aegis.host_state.update` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.host_state.update` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn update_host_state(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
     Path(name): Path<String>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::States,
         "aegis.host_state.update",
         &[("name", name.as_str())],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => match serde_json::from_value::<HostStateBody>(body) {
-            Ok(body) => update_host_state_plain(
-                State(s),
-                Extension(tenant),
-                identity,
-                Path(name),
-                Json(body),
-            )
-            .await
-            .into_response(),
-            Err(e) => {
-                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
-            }
-        },
-    }
-}
-
-async fn update_host_state_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    identity: Option<Extension<UserIdentity>>,
-    Path(name): Path<String>,
-    Json(body): Json<HostStateBody>,
-) -> Result<Json<HostStateView>, ApiError> {
-    let manifest = crate::domain::host_state::HostStateManifest::parse(&body.manifest_yaml)
-        .map_err(|p| ApiError::bad_request(p.join("; ")))?;
-    if manifest.metadata.name != name {
-        return Err(ApiError::bad_request(format!(
-            "the manifest names {:?}, not {name:?}",
-            manifest.metadata.name
-        )));
-    }
-    let svc = host_states(&s)?;
-    svc.get(&tenant, &name).await.map_err(host_state_error)?;
-    let saved = svc
-        .register(&tenant, &body.manifest_yaml, &actor(&identity))
-        .await
-        .map_err(host_state_error)?;
-    Ok(Json(host_state_view(&saved)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -3460,35 +2033,13 @@ async fn get_host_state_secret(
     Ok(Json(serde_json::json!({ "path": path, "fields": fields })))
 }
 
-/// `aegis.host_state.validate` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.host_state.validate` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn validate_host_state(
     State(s): State<EdgeApiState>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
-        s.sealed.as_deref(),
-        RouteGroup::States,
-        "aegis.host_state.validate",
-        &[],
-        &body,
-    )
-    .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(body) => match serde_json::from_value::<HostStateBody>(body) {
-            Ok(body) => validate_host_state_plain(Json(body)).await.into_response(),
-            Err(e) => {
-                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
-            }
-        },
-    }
-}
-
-async fn validate_host_state_plain(Json(body): Json<HostStateBody>) -> Json<serde_json::Value> {
-    let problems =
-        crate::application::host_state_service::HostStateService::validate(&body.manifest_yaml);
-    Json(serde_json::json!({ "valid": problems.is_empty(), "problems": problems }))
+    route_action(s.sealed.as_deref(), "aegis.host_state.validate", &[], &body).await
 }
 
 async fn get_host_state(
@@ -3503,151 +2054,50 @@ async fn get_host_state(
     Ok(Json(host_state_view(&st)))
 }
 
-/// `aegis.host_state.archive` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.host_state.archive` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn archive_host_state(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
     Path(name): Path<String>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::States,
         "aegis.host_state.archive",
         &[("name", name.as_str())],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(_) => archive_host_state_plain(State(s), Extension(tenant), Path(name))
-            .await
-            .into_response(),
-    }
 }
 
-async fn archive_host_state_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    Path(name): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    host_states(&s)?
-        .archive(&tenant, &name)
-        .await
-        .map_err(host_state_error)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// `aegis.host_state.plan` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.host_state.plan` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn plan_host_state(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    headers: HeaderMap,
     Path(name): Path<String>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::States,
         "aegis.host_state.plan",
         &[("name", name.as_str())],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(_) => plan_host_state_plain(State(s), Extension(tenant), headers, Path(name))
-            .await
-            .into_response(),
-    }
 }
 
-async fn plan_host_state_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-) -> Result<Json<crate::application::host_state_service::HostStateRun>, ApiError> {
-    run_host_state(&s, &tenant, &headers, &name, true).await
-}
-
-/// `aegis.host_state.apply` over REST: a SEAL envelope runs the tool's pipeline; a plain
-/// body takes the bearer path while the route's group is not enforced.
+/// `aegis.host_state.apply` over REST: the route takes a SEAL envelope calling the
+/// tool and runs it through the tool's pipeline.
 async fn apply_host_state(
     State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    headers: HeaderMap,
     Path(name): Path<String>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    match route_action(
+    route_action(
         s.sealed.as_deref(),
-        RouteGroup::States,
         "aegis.host_state.apply",
         &[("name", name.as_str())],
         &body,
     )
     .await
-    {
-        Routed::Answered(answer) => answer,
-        Routed::Plain(_) => {
-            apply_host_state_plain(State(s), Extension(tenant), headers, Path(name))
-                .await
-                .into_response()
-        }
-    }
-}
-
-async fn apply_host_state_plain(
-    State(s): State<EdgeApiState>,
-    Extension(tenant): Extension<TenantId>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-) -> Result<Json<crate::application::host_state_service::HostStateRun>, ApiError> {
-    // The caller's `Idempotency-Key` makes a retry the same apply: hosts
-    // that applied are not run again (ADR-157 D6, Update of 2026-12-11).
-    let token =
-        bearer(&headers).ok_or_else(|| ApiError::unauthorized("a bearer token is required"))?;
-    let key = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|k| !k.is_empty() && k.len() <= 255);
-    let run = host_states(&s)?
-        .apply_split(
-            &tenant,
-            &name,
-            &crate::application::host_state_service::HostStatePrincipal::Bearer(
-                crate::domain::secrets::SensitiveString::new(token),
-            ),
-            key,
-        )
-        .await
-        .map_err(host_state_error)?;
-    Ok(Json(run))
-}
-
-async fn run_host_state(
-    s: &EdgeApiState,
-    tenant: &TenantId,
-    headers: &HeaderMap,
-    name: &str,
-    check: bool,
-) -> Result<Json<crate::application::host_state_service::HostStateRun>, ApiError> {
-    let token =
-        bearer(headers).ok_or_else(|| ApiError::unauthorized("a bearer token is required"))?;
-    let run = host_states(s)?
-        .run(
-            tenant,
-            name,
-            check,
-            &crate::application::host_state_service::HostStatePrincipal::Bearer(
-                crate::domain::secrets::SensitiveString::new(token),
-            ),
-        )
-        .await
-        .map_err(host_state_error)?;
-    Ok(Json(run))
 }

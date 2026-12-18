@@ -64,20 +64,19 @@ pub enum HostStateError {
 }
 
 /// A host whose edge daemon refuses an attested call: a daemon from before
-/// the attested hand-off, which an apply handed to another member needs.
-/// The plan reports it per host and the apply refuses the host with it.
-pub const OLD_DAEMON: &str = "This host's edge daemon is too old to take an apply handed to it \
-     by another member; upgrade the daemon on this host, then plan again.";
+/// the attested hand-off. Every plan and apply is attested, so the plan
+/// reports it per host and the apply refuses the host with it.
+pub const OLD_DAEMON: &str = "This host's edge daemon is too old to take an attested plan or \
+     apply; upgrade the daemon on this host, then run it again.";
 
 /// The daemon's own refusal of an attested call, as a daemon from before
 /// the attested hand-off words it.
 const OLD_DAEMON_REFUSAL: &str = "inner SealEnvelope missing user_security_token";
 
 /// Who a plan or an apply runs for, as the edge reads it (ADR-157 D12).
+/// Every caller is attested: a REST action arrives as a sealed call.
 #[derive(Debug, Clone)]
 pub enum HostStatePrincipal {
-    /// A REST caller: their own bearer token travels in the inner envelope.
-    Bearer(crate::domain::secrets::SensitiveString),
     /// A caller attested by the orchestrator: an MCP call (its SEAL
     /// session) or a workflow run (its run's authority). `via` names which,
     /// `reference` the session or run.
@@ -1411,29 +1410,24 @@ pub fn spoke_access(spoke: &Spoke, private_key: &str) -> Value {
     })
 }
 
-/// The inner envelope for `principal`: a bearer's token, or the
+/// The inner envelope for `principal`: no user token, and the
 /// orchestrator's attestation of the principal in its payload (D12).
 pub fn principal_envelope(
     principal: &HostStatePrincipal,
     tenant: &TenantId,
     context: String,
 ) -> SealEnvelope {
-    let (token, payload) = match principal {
-        HostStatePrincipal::Bearer(token) => (token.expose().to_string(), None),
-        HostStatePrincipal::Attested {
-            principal,
-            via,
-            reference,
-        } => (
-            String::new(),
-            crate::application::edge::json_value_to_prost_struct(serde_json::json!({
-                "attestation": { "via": via, "principal": principal, "reference": reference },
-            }))
-            .ok(),
-        ),
-    };
+    let HostStatePrincipal::Attested {
+        principal,
+        via,
+        reference,
+    } = principal;
+    let payload = crate::application::edge::json_value_to_prost_struct(serde_json::json!({
+        "attestation": { "via": via, "principal": principal, "reference": reference },
+    }))
+    .ok();
     SealEnvelope {
-        user_security_token: token,
+        user_security_token: String::new(),
         tenant_id: tenant.as_str().to_string(),
         security_context_name: context,
         payload,
@@ -1457,27 +1451,10 @@ fn host_run_of(row: &HostApply) -> HostRun {
     }
 }
 
-/// Who a run is for, by name: an attested principal, or the `sub` of a
-/// caller's bearer (already verified by the API that took it).
+/// Who a run is for, by name: the attested principal.
 pub fn principal_name(principal: &HostStatePrincipal) -> String {
-    match principal {
-        HostStatePrincipal::Attested { principal, .. } => principal.clone(),
-        HostStatePrincipal::Bearer(token) => {
-            use base64::Engine;
-            token
-                .expose()
-                .split('.')
-                .nth(1)
-                .and_then(|p| {
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .decode(p)
-                        .ok()
-                })
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .and_then(|c| c.get("sub").and_then(Value::as_str).map(str::to_string))
-                .unwrap_or_else(|| "unknown".into())
-        }
-    }
+    let HostStatePrincipal::Attested { principal, .. } = principal;
+    principal.clone()
 }
 
 fn summarise(
@@ -1517,19 +1494,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_bearer_travels_as_the_token_and_an_attestation_in_the_payload() {
+    fn an_attestation_travels_in_the_payload_with_no_user_token() {
         let tenant = TenantId::from_string("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
-        let bearer = principal_envelope(
-            &HostStatePrincipal::Bearer(crate::domain::secrets::SensitiveString::new(
-                "a.b.c".to_string(),
-            )),
-            &tenant,
-            "host-admin".into(),
-        );
-        assert_eq!(bearer.user_security_token, "a.b.c");
-        assert!(bearer.payload.is_none());
-        assert_eq!(bearer.security_context_name, "host-admin");
-
         let attested = principal_envelope(
             &HostStatePrincipal::Attested {
                 principal: "user-1".into(),
@@ -1540,6 +1506,7 @@ mod tests {
             "host-admin".into(),
         );
         assert!(attested.user_security_token.is_empty());
+        assert_eq!(attested.security_context_name, "host-admin");
         let json =
             crate::application::edge::prost_struct_to_json(attested.payload.as_ref().unwrap());
         assert_eq!(json["attestation"]["principal"], "user-1");
@@ -2758,14 +2725,6 @@ mod tests {
         (guard, task)
     }
 
-    /// A REST caller: their bearer, whose `sub` is `user-1`.
-    fn bearer() -> HostStatePrincipal {
-        // {"sub":"user-1"}
-        HostStatePrincipal::Bearer(crate::domain::secrets::SensitiveString::new(
-            "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.c2ln".to_string(),
-        ))
-    }
-
     #[tokio::test]
     async fn a_plan_names_every_host_whose_daemon_cannot_take_an_attested_hand_off() {
         let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
@@ -2778,7 +2737,7 @@ mod tests {
         let (gc, sc) = edge_answering(&p.w.registry, c, 0);
         let me = member(&p.w, serving, a, &p.store);
 
-        let plan = me.run(&tenant, "motd", true, &bearer()).await.unwrap();
+        let plan = me.run(&tenant, "motd", true, &principal()).await.unwrap();
 
         assert_eq!(plan.failed_hosts, 2, "{plan:?}");
         assert!(
@@ -2808,21 +2767,32 @@ mod tests {
         let p = platform(&tenant).await;
         let [a, b, c] = p.hosts;
         let [serving, on_b, on_c] = p.members;
-        let edges: Vec<_> = [a, b, c]
-            .iter()
-            .map(|h| old_daemon(&p.w.registry, *h))
-            .collect();
+        // A, the serving member's own host, runs an old daemon; B and C
+        // current ones.
+        let edges = [
+            old_daemon(&p.w.registry, a),
+            edge_answering(&p.w.registry, b, 0),
+            edge_answering(&p.w.registry, c, 0),
+        ];
         let me = member(&p.w, serving, a, &p.store);
         let peers = [
             draining(member(&p.w, on_b, b, &p.store)),
             draining(member(&p.w, on_c, c, &p.store)),
         ];
 
-        let run = me.run(&tenant, "motd", false, &bearer()).await.unwrap();
+        let run = me.run(&tenant, "motd", false, &principal()).await.unwrap();
 
-        // B and C are applied by the serving node with the caller's bearer;
-        // A, its own host, is handed off and reaches A's daemon attested.
+        // B and C are applied by the serving member; A, its own host, is
+        // handed off to a peer, and A's old daemon refuses the attested call.
         assert_eq!(run.failed_hosts, 1, "{run:?}");
+        for current in [b, c] {
+            let h = run
+                .hosts
+                .iter()
+                .find(|h| h.node_id == current.to_string())
+                .expect("each host is reported");
+            assert!(h.ok, "{h:?}");
+        }
         let own = run
             .hosts
             .iter()

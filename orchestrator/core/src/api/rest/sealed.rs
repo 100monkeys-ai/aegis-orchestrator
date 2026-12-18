@@ -12,10 +12,9 @@
 //! effect, whichever interface carried the call, and a refusal has the
 //! invoke route's shape ([`invoke_refusal_response`]).
 //!
-//! A route group's callers move onto envelopes one group at a time. Until a
-//! group is listed in [`ENFORCED`], a request without an envelope still
-//! takes the route's bearer path; once listed, it is refused with
-//! `401 seal_envelope_required`. Every group is listed by the move's end.
+//! A route has no bearer path: a request without an envelope, a bearer
+//! alone included, is refused `401 seal_envelope_required` before anything
+//! runs.
 
 use async_trait::async_trait;
 use axum::http::{HeaderMap, StatusCode};
@@ -62,31 +61,12 @@ impl SealedToolPipeline for ToolInvocationService {
     }
 }
 
-/// The REST route groups whose action routes move onto envelopes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouteGroup {
-    /// Edge spokes, rings, fleet and daemon releases.
-    Edge,
-    /// Host and provider states and registrations.
-    States,
-}
-
-/// The groups whose action routes take only a SEAL envelope.
-pub const ENFORCED: &[RouteGroup] = &[];
-
-impl RouteGroup {
-    pub fn enforced(self) -> bool {
-        ENFORCED.contains(&self)
-    }
-}
-
 /// A REST action route that takes a SEAL envelope.
 #[derive(Debug)]
 pub struct SealedRoute {
     pub method: &'static str,
     /// The route's template; `{x}` is one path segment.
     pub path: &'static str,
-    pub group: RouteGroup,
     pub tool: &'static str,
     /// The tool argument the path's segment fixes.
     pub bound: Option<&'static str>,
@@ -95,14 +75,12 @@ pub struct SealedRoute {
 const fn route(
     method: &'static str,
     path: &'static str,
-    group: RouteGroup,
     tool: &'static str,
     bound: Option<&'static str>,
 ) -> SealedRoute {
     SealedRoute {
         method,
         path,
-        group,
         tool,
         bound,
     }
@@ -112,38 +90,35 @@ const fn route(
 /// envelope is the credential: a request with no bearer reaches the route
 /// when its body is an envelope (ADR-157 Updates, 2026-12-12).
 #[rustfmt::skip]
-pub const SEALED_ROUTES: &[SealedRoute] = {
-    use RouteGroup::{Edge, States};
-    &[
-        route("POST", "/v1/edge/enrollment-tokens", Edge, "aegis.edge.enrollment.issue", None),
-        route("PATCH", "/v1/edge/hosts/{id}", Edge, "aegis.edge.host.update", Some("node_id")),
-        route("DELETE", "/v1/edge/hosts/{id}", Edge, "aegis.edge.host.revoke", Some("node_id")),
-        route("POST", "/v1/edge/groups", Edge, "aegis.edge.group.create", None),
-        route("PATCH", "/v1/edge/groups/{id}", Edge, "aegis.edge.group.update", Some("group_id")),
-        route("DELETE", "/v1/edge/groups/{id}", Edge, "aegis.edge.group.delete", Some("group_id")),
-        route("DELETE", "/v1/edge/rings/{id}", Edge, "aegis.edge.ring.delete", Some("ring_id")),
-        route("POST", "/v1/edge/spokes", Edge, "aegis.edge.spoke.register", None),
-        route("DELETE", "/v1/edge/spokes/{id}", Edge, "aegis.edge.spoke.delete", Some("spoke_id")),
-        route("POST", "/v1/edge/spokes/{id}/bootstrap", Edge, "aegis.edge.spoke.bootstrap", Some("spoke_id")),
-        route("POST", "/v1/edge/daemon-releases", Edge, "aegis.edge.daemon.release", None),
-        route("POST", "/v1/edge/rings", Edge, "aegis.edge.ring.declare", None),
-        route("POST", "/v1/edge/fleet/invoke", Edge, "aegis.edge.fleet.invoke", None),
-        route("POST", "/v1/edge/fleet/{id}/cancel", Edge, "aegis.edge.fleet.cancel", Some("fleet_command_id")),
-        route("POST", "/v1/host-states", States, "aegis.host_state.create", None),
-        route("POST", "/v1/host-states/validate", States, "aegis.host_state.validate", None),
-        route("PUT", "/v1/host-states/{name}", States, "aegis.host_state.update", Some("name")),
-        route("DELETE", "/v1/host-states/{name}", States, "aegis.host_state.archive", Some("name")),
-        route("POST", "/v1/host-states/{name}/plan", States, "aegis.host_state.plan", Some("name")),
-        route("POST", "/v1/host-states/{name}/apply", States, "aegis.host_state.apply", Some("name")),
-        route("POST", "/v1/provider-states", States, "aegis.provider_state.create", None),
-        route("POST", "/v1/provider-states/validate", States, "aegis.provider_state.validate", None),
-        route("PUT", "/v1/provider-states/{name}", States, "aegis.provider_state.update", Some("name")),
-        route("DELETE", "/v1/provider-states/{name}", States, "aegis.provider_state.archive", Some("name")),
-        route("POST", "/v1/provider-registrations", States, "aegis.provider_state.provider.put", None),
-        route("PUT", "/v1/provider-registrations/{name}", States, "aegis.provider_state.provider.put", Some("registration.name")),
-        route("DELETE", "/v1/provider-registrations/{name}", States, "aegis.provider_state.provider.delete", Some("name")),
-    ]
-};
+pub const SEALED_ROUTES: &[SealedRoute] = &[
+    route("POST", "/v1/edge/enrollment-tokens", "aegis.edge.enrollment.issue", None),
+    route("PATCH", "/v1/edge/hosts/{id}", "aegis.edge.host.update", Some("node_id")),
+    route("DELETE", "/v1/edge/hosts/{id}", "aegis.edge.host.revoke", Some("node_id")),
+    route("POST", "/v1/edge/groups", "aegis.edge.group.create", None),
+    route("PATCH", "/v1/edge/groups/{id}", "aegis.edge.group.update", Some("group_id")),
+    route("DELETE", "/v1/edge/groups/{id}", "aegis.edge.group.delete", Some("group_id")),
+    route("DELETE", "/v1/edge/rings/{id}", "aegis.edge.ring.delete", Some("ring_id")),
+    route("POST", "/v1/edge/spokes", "aegis.edge.spoke.register", None),
+    route("DELETE", "/v1/edge/spokes/{id}", "aegis.edge.spoke.delete", Some("spoke_id")),
+    route("POST", "/v1/edge/spokes/{id}/bootstrap", "aegis.edge.spoke.bootstrap", Some("spoke_id")),
+    route("POST", "/v1/edge/daemon-releases", "aegis.edge.daemon.release", None),
+    route("POST", "/v1/edge/rings", "aegis.edge.ring.declare", None),
+    route("POST", "/v1/edge/fleet/invoke", "aegis.edge.fleet.invoke", None),
+    route("POST", "/v1/edge/fleet/{id}/cancel", "aegis.edge.fleet.cancel", Some("fleet_command_id")),
+    route("POST", "/v1/host-states", "aegis.host_state.create", None),
+    route("POST", "/v1/host-states/validate", "aegis.host_state.validate", None),
+    route("PUT", "/v1/host-states/{name}", "aegis.host_state.update", Some("name")),
+    route("DELETE", "/v1/host-states/{name}", "aegis.host_state.archive", Some("name")),
+    route("POST", "/v1/host-states/{name}/plan", "aegis.host_state.plan", Some("name")),
+    route("POST", "/v1/host-states/{name}/apply", "aegis.host_state.apply", Some("name")),
+    route("POST", "/v1/provider-states", "aegis.provider_state.create", None),
+    route("POST", "/v1/provider-states/validate", "aegis.provider_state.validate", None),
+    route("PUT", "/v1/provider-states/{name}", "aegis.provider_state.update", Some("name")),
+    route("DELETE", "/v1/provider-states/{name}", "aegis.provider_state.archive", Some("name")),
+    route("POST", "/v1/provider-registrations", "aegis.provider_state.provider.put", None),
+    route("PUT", "/v1/provider-registrations/{name}", "aegis.provider_state.provider.put", Some("registration.name")),
+    route("DELETE", "/v1/provider-registrations/{name}", "aegis.provider_state.provider.delete", Some("name")),
+];
 
 /// The sealed action route a request's method and path name, if any.
 pub fn sealed_route(method: &str, path: &str) -> Option<&'static SealedRoute> {
@@ -179,14 +154,6 @@ pub async fn admit_envelope(request: axum::extract::Request) -> Option<axum::ext
         .then(|| axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes)))
 }
 
-/// What a REST action request carried.
-pub enum RestCall {
-    /// A SEAL envelope whose payload calls the route's tool.
-    Sealed(SealEnvelope),
-    /// No envelope: the route's bearer path, while its group is not enforced.
-    Bearer(Value),
-}
-
 /// Whether a JSON body is a SEAL envelope rather than a route's plain body.
 pub fn is_envelope(body: &Value) -> bool {
     ["protocol", "security_token", "signature", "payload"]
@@ -206,22 +173,15 @@ fn refused(status: StatusCode, code: &str, message: String) -> Refusal {
 /// Reads a REST action request for `tool`. `bound` names the tool arguments
 /// the route's path fixes, with the path's values: an envelope's arguments
 /// must carry each, equal, so an envelope signed for one resource is not
-/// replayed at another's URL.
-pub fn rest_call(
-    group: RouteGroup,
-    tool: &str,
-    bound: &[(&str, &str)],
-    body: Value,
-) -> Result<RestCall, Refusal> {
+/// replayed at another's URL. A body that is not an envelope is refused
+/// `401 seal_envelope_required`.
+pub fn rest_call(tool: &str, bound: &[(&str, &str)], body: Value) -> Result<SealEnvelope, Refusal> {
     if !is_envelope(&body) {
-        if group.enforced() {
-            return Err(refused(
-                StatusCode::UNAUTHORIZED,
-                "seal_envelope_required",
-                format!("this route takes a SEAL envelope calling {tool}"),
-            ));
-        }
-        return Ok(RestCall::Bearer(body));
+        return Err(refused(
+            StatusCode::UNAUTHORIZED,
+            "seal_envelope_required",
+            format!("this route takes a SEAL envelope calling {tool}"),
+        ));
     }
     let request: HttpSealEnvelope = serde_json::from_value(body).map_err(|e| {
         refused(
@@ -268,60 +228,50 @@ pub fn rest_call(
             ));
         }
     }
-    Ok(RestCall::Sealed(SealEnvelope {
+    Ok(SealEnvelope {
         protocol,
         security_token: request.security_token,
         signature: request.signature,
         payload: request.payload,
         timestamp,
-    }))
+    })
 }
 
-/// What a REST action route does with a request.
-pub enum Routed {
-    /// Answered here: the sealed call's result or refusal, or the request's
-    /// refusal.
-    Answered(Response),
-    /// No envelope, and the route's group is not enforced: the route's own
-    /// body for its bearer path, `null` when it had none.
-    Plain(Value),
-}
-
-/// Reads a REST action request for `tool` (see [`rest_call`]) and runs a
-/// sealed one through `pipeline`. A body that is not JSON is refused; an
-/// empty one is a plain `null`.
+/// Answers a REST action request for `tool` (see [`rest_call`]): a sealed
+/// call runs through `pipeline`; anything else is refused. A body that is
+/// not JSON is refused `400 malformed_body`; an empty one carries no
+/// envelope.
 pub async fn route_action(
     pipeline: Option<&dyn SealedToolPipeline>,
-    group: RouteGroup,
     tool: &str,
     bound: &[(&str, &str)],
     body: &[u8],
-) -> Routed {
+) -> Response {
     let body = if body.iter().all(u8::is_ascii_whitespace) {
         Value::Null
     } else {
         match serde_json::from_slice(body) {
             Ok(body) => body,
             Err(e) => {
-                return Routed::Answered(*refused(
+                return *refused(
                     StatusCode::BAD_REQUEST,
                     "malformed_body",
                     format!("the body is not JSON: {e}"),
-                ))
+                )
             }
         }
     };
-    match rest_call(group, tool, bound, body) {
-        Err(refusal) => Routed::Answered(*refusal),
-        Ok(RestCall::Bearer(body)) => Routed::Plain(body),
-        Ok(RestCall::Sealed(envelope)) => match pipeline {
-            Some(pipeline) => Routed::Answered(run_sealed(pipeline, envelope).await),
-            None => Routed::Answered(*refused(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "seal_unavailable",
-                format!("this node runs no SEAL pipeline for {tool}"),
-            )),
-        },
+    let envelope = match rest_call(tool, bound, body) {
+        Ok(envelope) => envelope,
+        Err(refusal) => return *refusal,
+    };
+    match pipeline {
+        Some(pipeline) => run_sealed(pipeline, envelope).await,
+        None => *refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "seal_unavailable",
+            format!("this node runs no SEAL pipeline for {tool}"),
+        ),
     }
 }
 
@@ -462,7 +412,7 @@ mod tests {
         })
     }
 
-    fn refusal_of(call: Result<RestCall, Refusal>) -> StatusCode {
+    fn refusal_of(call: Result<SealEnvelope, Refusal>) -> StatusCode {
         match call {
             Err(response) => response.status(),
             Ok(_) => panic!("the call was accepted"),
@@ -474,21 +424,21 @@ mod tests {
     #[test]
     fn an_envelope_calling_the_routes_tool_with_its_path_is_sealed() {
         let body = envelope(APPLY, json!({ "name": "web" }));
-        let call = rest_call(RouteGroup::States, APPLY, &[("name", "web")], body);
-        assert!(matches!(call, Ok(RestCall::Sealed(_))));
+        let call = rest_call(APPLY, &[("name", "web")], body);
+        assert!(matches!(call, Ok(_)));
     }
 
     #[test]
     fn an_envelope_for_another_tool_is_refused() {
         let body = envelope("aegis.host_state.plan", json!({ "name": "web" }));
-        let call = rest_call(RouteGroup::States, APPLY, &[("name", "web")], body);
+        let call = rest_call(APPLY, &[("name", "web")], body);
         assert_eq!(refusal_of(call), StatusCode::BAD_REQUEST);
     }
 
     #[test]
     fn an_envelope_signed_for_another_resource_is_refused() {
         let body = envelope(APPLY, json!({ "name": "db" }));
-        let call = rest_call(RouteGroup::States, APPLY, &[("name", "web")], body);
+        let call = rest_call(APPLY, &[("name", "web")], body);
         assert_eq!(refusal_of(call), StatusCode::BAD_REQUEST);
     }
 
@@ -496,7 +446,7 @@ mod tests {
     fn a_payload_that_is_not_a_tool_call_is_refused() {
         let mut body = envelope(APPLY, json!({ "name": "web" }));
         body["payload"]["method"] = json!("tools/list");
-        let call = rest_call(RouteGroup::States, APPLY, &[], body);
+        let call = rest_call(APPLY, &[], body);
         assert_eq!(refusal_of(call), StatusCode::BAD_REQUEST);
     }
 
@@ -504,19 +454,15 @@ mod tests {
     fn an_envelope_without_protocol_or_timestamp_is_refused() {
         let mut body = envelope(APPLY, json!({}));
         body["timestamp"] = Value::Null;
-        let call = rest_call(RouteGroup::States, APPLY, &[], body);
+        let call = rest_call(APPLY, &[], body);
         assert_eq!(refusal_of(call), StatusCode::BAD_REQUEST);
     }
 
     #[test]
-    fn a_plain_body_takes_the_bearer_path_only_while_its_group_is_not_enforced() {
-        for group in [RouteGroup::Edge, RouteGroup::States] {
-            let call = rest_call(group, APPLY, &[], json!({ "name": "web" }));
-            if group.enforced() {
-                assert_eq!(refusal_of(call), StatusCode::UNAUTHORIZED);
-            } else {
-                assert!(matches!(call, Ok(RestCall::Bearer(_))));
-            }
+    fn a_body_that_is_not_an_envelope_is_refused_seal_envelope_required() {
+        for body in [json!({ "name": "web" }), Value::Null] {
+            let call = rest_call(APPLY, &[], body);
+            assert_eq!(refusal_of(call), StatusCode::UNAUTHORIZED);
         }
     }
 
@@ -525,49 +471,43 @@ mod tests {
         const PUT: &str = "aegis.provider_state.provider.put";
         let bound = [("registration.name", "ovh")];
         let body = envelope(PUT, json!({ "registration": { "name": "ovh" } }));
-        assert!(matches!(
-            rest_call(RouteGroup::States, PUT, &bound, body),
-            Ok(RestCall::Sealed(_))
-        ));
+        assert!(matches!(rest_call(PUT, &bound, body), Ok(_)));
         let body = envelope(PUT, json!({ "registration": { "name": "gcp" } }));
         assert_eq!(
-            refusal_of(rest_call(RouteGroup::States, PUT, &bound, body)),
+            refusal_of(rest_call(PUT, &bound, body)),
             StatusCode::BAD_REQUEST
         );
     }
 
     #[tokio::test]
-    async fn a_routed_request_is_sealed_plain_or_refused() {
+    async fn a_routed_request_is_sealed_or_refused() {
         let pipeline = Pipeline::answering(Ok(json!({ "ok": true })));
         let sealed = envelope(APPLY, json!({ "name": "web" })).to_string();
         let bound = [("name", "web")];
-        match route_action(
-            Some(&pipeline),
-            RouteGroup::States,
-            APPLY,
-            &bound,
-            sealed.as_bytes(),
-        )
-        .await
-        {
-            Routed::Answered(r) => assert_eq!(r.status(), StatusCode::OK),
-            Routed::Plain(_) => panic!("an envelope took the bearer path"),
+        let status = |r: Response| r.status();
+        assert_eq!(
+            status(route_action(Some(&pipeline), APPLY, &bound, sealed.as_bytes()).await),
+            StatusCode::OK
+        );
+        assert_eq!(pipeline.seen.lock().unwrap().len(), 1);
+        for plain in [&b""[..], br#"{"name":"web"}"#] {
+            let r = route_action(Some(&pipeline), APPLY, &bound, plain).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+            let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"], "seal_envelope_required");
         }
         assert_eq!(pipeline.seen.lock().unwrap().len(), 1);
-        if !RouteGroup::States.enforced() {
-            assert!(matches!(
-                route_action(None, RouteGroup::States, APPLY, &bound, b"").await,
-                Routed::Plain(Value::Null)
-            ));
-        }
-        match route_action(None, RouteGroup::States, APPLY, &bound, b"{not json").await {
-            Routed::Answered(r) => assert_eq!(r.status(), StatusCode::BAD_REQUEST),
-            Routed::Plain(_) => panic!("a body that is not JSON was taken"),
-        }
-        match route_action(None, RouteGroup::States, APPLY, &bound, sealed.as_bytes()).await {
-            Routed::Answered(r) => assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE),
-            Routed::Plain(_) => panic!("an envelope took the bearer path"),
-        }
+        assert_eq!(
+            status(route_action(None, APPLY, &bound, b"{not json").await),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(route_action(None, APPLY, &bound, sealed.as_bytes()).await),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[test]
@@ -658,9 +598,9 @@ mod tests {
     fn sealed(arguments: Value) -> SealEnvelope {
         let mut body = envelope(APPLY, arguments);
         body["payload"]["params"]["_meta"] = json!({ "contexts": {} });
-        match rest_call(RouteGroup::States, APPLY, &[], body) {
-            Ok(RestCall::Sealed(envelope)) => envelope,
-            _ => panic!("not sealed"),
+        match rest_call(APPLY, &[], body) {
+            Ok(envelope) => envelope,
+            Err(_) => panic!("not sealed"),
         }
     }
 

@@ -580,11 +580,10 @@ impl ToolInvocationService {
                                 "`vars` must be a JSON object of strings",
                             );
                         };
-                        let actor = match principal {
-                            HostStatePrincipal::Attested { principal, .. } => principal.clone(),
-                            HostStatePrincipal::Bearer(_) => "rest".to_string(),
-                        };
-                        if let Err(e) = service.set_vars(tenant, name, vars, &actor).await {
+                        let HostStatePrincipal::Attested {
+                            principal: actor, ..
+                        } = principal;
+                        if let Err(e) = service.set_vars(tenant, name, vars, actor).await {
                             return HostActionAnswer::refused(e.to_string());
                         }
                     }

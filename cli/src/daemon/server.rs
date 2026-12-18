@@ -3656,44 +3656,18 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     };
 
     // ADR-117 §F: assemble the `/v1/edge/*` REST surface from the edge
-    // components built above (one EdgeConnectionRegistry per process). The
-    // enrollment-token issuer is shared with the tool-invocation service; the
-    // group, tag and revoke services are local to this bundle.
+    // components built above (one EdgeConnectionRegistry per process). Its
+    // action routes run through the tool-invocation service's SEAL
+    // pipeline; the reads use the repositories and the resolver.
     let edge_api_state: Option<aegis_orchestrator_core::api::rest::edge::EdgeApiState> =
         edge_components.as_ref().map(
-            |(
-                edge_repo,
-                group_repo,
-                conn_registry,
-                dispatch_service,
-                resolver,
-                fleet_dispatcher,
-                fleet_cancel,
-            )| {
+            |(edge_repo, group_repo, conn_registry, _dispatch, resolver, _fleet, _cancel)| {
                 use aegis_orchestrator_core::application::edge::manage_groups::ManageGroupsService;
-                use aegis_orchestrator_core::application::edge::manage_tags::ManageTagsService;
-                use aegis_orchestrator_core::application::edge::revoke_edge::RevokeEdgeService;
-
-                let issue_token = enrollment_token_issuer
-                    .clone()
-                    .expect("the issuer is built whenever the edge components are");
-                let group_service = Arc::new(ManageGroupsService::new(group_repo.clone()));
-                let tag_service = Arc::new(ManageTagsService::new(edge_repo.clone()));
-                let revoke_service = Arc::new(RevokeEdgeService::new(
-                    edge_repo.clone(),
-                    conn_registry.clone(),
-                ));
 
                 aegis_orchestrator_core::api::rest::edge::EdgeApiState {
-                    issue_token,
                     edge_repo: edge_repo.clone(),
-                    group_service,
-                    tag_service,
-                    revoke_service,
+                    group_service: Arc::new(ManageGroupsService::new(group_repo.clone())),
                     resolver: resolver.clone(),
-                    fleet_dispatcher: fleet_dispatcher.clone(),
-                    fleet_cancel: fleet_cancel.clone(),
-                    dispatch_service: dispatch_service.clone(),
                     connection_registry: conn_registry.clone(),
                     // ADR-157 D2: the one host state service.
                     host_states: host_state_service.clone(),
