@@ -37,6 +37,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 // ── Aggregate Root: IdentityRealm ────────────────────────────────────────────
+/// The client scope every MCP client connected by OAuth holds (Zaru
+/// ADR-0088 O4): its token is a connection's.
+pub const CONNECTION_SCOPE: &str = "zaru-mcp";
+
+/// Whether a token's `scope` claim makes it a connection's.
+pub fn is_connection_scope(scope: &str) -> bool {
+    scope.split_whitespace().any(|s| s == CONNECTION_SCOPE)
+}
 
 /// Represents a configured OIDC realm known to the AEGIS platform.
 /// Each realm corresponds to a secret-backend namespace (ADR-034 alignment).

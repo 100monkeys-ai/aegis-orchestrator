@@ -16,7 +16,7 @@ use super::{connection_attest, ConnectionAttest};
 use crate::daemon::handlers::mcp_connections::McpConnectionStore;
 use crate::daemon::handlers::test_key_workspaces::{own, MEMBER};
 use crate::daemon::handlers::test_mcp_connections::Connections;
-use crate::daemon::handlers::test_support::consumer;
+use crate::daemon::handlers::test_support::{consumer, tenant_user};
 
 const CLIENT: &str = "6a1f2c3d-0000-4000-8000-00000000c11e";
 
@@ -120,4 +120,16 @@ async fn zaru_webs_token_is_no_connection() {
         ConnectionAttest::NotAConnection
     ));
     assert!(store.rows.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_realm_users_connection_whose_membership_is_unconfirmed_does_not_attest() {
+    let store = Connections::default();
+    let identity = tenant_user("realm-person", "t-00000000-0000-4000-8000-0000000000bb");
+    let claims = json!({"sub": "realm-person", "azp": CLIENT,
+        "iat": Utc::now().timestamp(), "scope": "zaru-mcp"});
+    assert!(matches!(
+        connection_attest(Some(&store), None, &identity, &claims).await,
+        ConnectionAttest::Refused
+    ));
 }

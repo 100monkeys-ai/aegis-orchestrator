@@ -928,6 +928,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     audience: resolve_env_value(&realm.audience)
                         .unwrap_or_else(|_| realm.audience.clone()),
                     kind: resolve_env_value(&realm.kind).unwrap_or_else(|_| realm.kind.clone()),
+                    first_party_clients: realm.first_party_clients.clone(),
                 })
                 .collect();
             let resolved_iam = IamConfig {

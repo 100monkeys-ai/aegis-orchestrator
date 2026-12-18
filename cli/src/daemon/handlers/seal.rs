@@ -492,7 +492,7 @@ pub(crate) async fn connection_attest(
                 },
             )
         }
-        Ok(ConnectionLookup::Revoked) => ConnectionAttest::Refused,
+        Ok(ConnectionLookup::Revoked | ConnectionLookup::NotAMember) => ConnectionAttest::Refused,
         Err(e) => {
             tracing::warn!(target: "aegis::seal::attest", error = %e, "a connection could not be resolved");
             ConnectionAttest::Refused

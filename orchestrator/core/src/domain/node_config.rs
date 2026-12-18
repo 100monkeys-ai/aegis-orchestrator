@@ -1933,8 +1933,19 @@ pub struct IamRealmConfig {
     pub jwks_uri: SensitiveUrl,
     /// Expected "aud" claim value for tokens from this realm
     pub audience: String,
-    /// Realm classification: "system", "consumer", or "tenant"
+    /// Realm classification: "system", "consumer", or "tenant". A `tenant`
+    /// entry whose slug is `tenant-*` stands for every team realm: its
+    /// `issuer_url` and `jwks_uri` hold `tenant-*` where the realm's name
+    /// goes, and such a realm's token is accepted only as an MCP
+    /// connection's (Zaru ADR-0088 Q4).
     pub kind: String,
+    /// The realm's own clients (`azp`). When set, a token of any other
+    /// client is accepted only as an MCP connection's (`scope` holding
+    /// `zaru-mcp`): anonymous dynamic registration lets any client obtain a
+    /// person's token, and one registered without the connection scope must
+    /// not act as the person's own session (Zaru ADR-0088 O3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub first_party_clients: Vec<String>,
 }
 
 /// Custom claim names for OIDC attribute mappers.
