@@ -89,6 +89,9 @@ pub struct EphemeralCliEngine {
     /// registration per volume, and the first step to end would otherwise
     /// deregister a second one still running (AEGIS ADR-136 G11b).
     volume_locks: Mutex<HashMap<VolumeId, Arc<tokio::sync::Mutex<()>>>>,
+    /// How many paths one checkout writes before it records them
+    /// ([`CHECKOUT_BATCH`]).
+    checkout_batch: usize,
 }
 
 /// What the daemon logs at start when no network is configured for git
@@ -171,6 +174,7 @@ impl EphemeralCliEngine {
             paths: EphemeralCliPaths::default(),
             step_network: None,
             volume_locks: Mutex::new(HashMap::new()),
+            checkout_batch: CHECKOUT_BATCH,
         }
     }
 
@@ -191,6 +195,13 @@ impl EphemeralCliEngine {
     /// use it to run the step's script in directories of their own.
     pub fn with_paths(mut self, paths: EphemeralCliPaths) -> Self {
         self.paths = paths;
+        self
+    }
+
+    /// Check out `batch` paths at a time ([`CHECKOUT_BATCH`] unless set);
+    /// tests use a small batch to stop a checkout between two.
+    pub fn with_checkout_batch(mut self, batch: usize) -> Self {
+        self.checkout_batch = batch.max(1);
         self
     }
 
@@ -216,13 +227,16 @@ impl EphemeralCliEngine {
         // known key.
         let host_keys =
             host_keys_for(&clone_url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
-        let step = clone_step(
+        let step = sync_step(
             &self.paths,
-            binding,
+            &binding.git_ref,
+            binding.sparse_paths.as_deref(),
             &clone_url,
             credential.as_ref(),
             shallow,
+            true,
             host_keys.as_deref(),
+            self.checkout_batch,
         )?;
         let result = self
             .run_git_step(
@@ -250,12 +264,16 @@ impl EphemeralCliEngine {
         let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
         let secrets = credential_secrets(credential.as_ref());
         let host_keys = host_keys_for(&url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
-        let step = fetch_step(
+        let step = sync_step(
             &self.paths,
             &binding.git_ref,
+            binding.sparse_paths.as_deref(),
             &url,
             credential.as_ref(),
+            false,
+            false,
             host_keys.as_deref(),
+            self.checkout_batch,
         )?;
         let result = self
             .run_git_step(
@@ -839,67 +857,75 @@ pub(crate) fn git_step_entrypoint(kill_after: std::time::Duration) -> Vec<String
     ]
 }
 
-/// Build the clone step (see [`step_prelude`]).
-fn clone_step(
-    paths: &EphemeralCliPaths,
-    binding: &GitRepoBinding,
-    clone_url: &str,
-    credential: Option<&ResolvedCredential>,
-    shallow: bool,
-    host_keys: Option<&[SshHostKey]>,
-) -> Result<GitStep, CloneError> {
-    let dest = tree_path(paths);
-    let (mut s, stdin, git_options) = step_prelude(paths, clone_url, credential, host_keys)?;
-    let ref_flag = match &binding.git_ref {
-        GitRef::Branch(name) | GitRef::Tag(name) => format!(" --branch {}", shell_escape(name)),
-        GitRef::Commit(_) => String::new(),
-    };
-    let depth_flag = if shallow { " --depth=1" } else { "" };
-    // A clone interrupted before may have left a part of the tree; the
-    // binding's volume is its own, so the clone starts from none.
-    s.push_str(&format!("rm -rf {dest}\n"));
-    s.push_str(&format!(
-        "g{git_options} clone{depth_flag} --filter=blob:limit=10M{ref_flag} -- {} {dest}\n",
-        shell_escape(clone_url)
-    ));
-    if let GitRef::Commit(sha) = &binding.git_ref {
-        s.push_str(&format!("g -C {dest} checkout {}\n", shell_escape(sha)));
-    }
-    if let Some(sparse) = &binding.sparse_paths {
-        let escaped: Vec<String> = sparse.iter().map(|p| shell_escape(p)).collect();
-        s.push_str(&format!(
-            "g -C {dest} sparse-checkout set --cone {}\n",
-            escaped.join(" ")
-        ));
-    }
-    s.push_str(&format!("g -C {dest} rev-parse HEAD\n"));
-    Ok(GitStep { script: s, stdin })
-}
+/// How many paths one checkout of a git step writes before it records them
+/// in the tree's index: what a step stopped mid-way keeps for its retry.
+pub const CHECKOUT_BATCH: usize = 100;
 
-/// Build the fetch step: `origin` pointed at `url`, the ref fetched, and
-/// HEAD detached at it with the tree checked out, as the in-process path
-/// does (a commit already present is not fetched).
-fn fetch_step(
+/// Build the step that brings the binding's tree to its ref, for a clone
+/// and a refresh alike (see [`step_prelude`]):
+///
+/// - a tree that is a repository is kept, whatever stopped the step before
+///   (its timeout, a storage fault); one that is not is made anew;
+/// - `origin` is pointed at `url` and the ref fetched, at depth 1 when
+///   `shallow` and nothing is checked out yet, blobs over 10 MiB left on
+///   the remote as `git clone --filter=blob:limit=10M` leaves them;
+/// - the binding's sparse paths, when it has any, are set before anything
+///   is written, so nothing outside them ever is;
+/// - every path whose index entry differs from the ref's is checked out,
+///   `batch` paths at a time, each batch recorded in the index as it
+///   ends. A step stopped mid-way keeps every batch it ended, and its
+///   retry writes only the rest (`storage-faults`, 2026-12-13, binding
+///   `07676368`: a checkout writes the index only when it ends, so each
+///   try of one that outlived its step wrote the same files again from the
+///   first, and never finished);
+/// - HEAD is moved to the ref, which writes nothing more: on the branch
+///   when `on_branch` and the ref is one, as `git clone` leaves it, else
+///   detached at it.
+#[allow(clippy::too_many_arguments)]
+fn sync_step(
     paths: &EphemeralCliPaths,
     git_ref: &GitRef,
+    sparse_paths: Option<&[String]>,
     url: &str,
     credential: Option<&ResolvedCredential>,
+    shallow: bool,
+    on_branch: bool,
     host_keys: Option<&[SshHostKey]>,
+    batch: usize,
 ) -> Result<GitStep, CloneError> {
+    let dest = tree_path(paths);
     let (mut s, stdin, git_options) = step_prelude(paths, url, credential, host_keys)?;
-    s.push_str(&format!("cd {}\n", tree_path(paths)));
-    // A git step runs alone on its binding's tree: the binding is
-    // `Refreshing`, and a refresh is refused while a run holds it. A lock
-    // file found now was left by a git process that died with an earlier
-    // step (a clone stopped by a storage fault, a step stopped by its
-    // timeout), and would fail this one (`storage-faults`, 2026-12-12,
+    s.push_str(&format!(
+        "if ! g -C {dest} rev-parse --git-dir >/dev/null 2>&1; then rm -rf {dest}; g init -q {dest}; fi\n"
+    ));
+    s.push_str(&format!("cd {dest}\n"));
+    // A git step runs alone on its binding's tree: the binding is cloning
+    // or `Refreshing`, and a refresh is refused while a run holds it. A
+    // lock file found now was left by a git process that died with an
+    // earlier step (a clone stopped by a storage fault, a step stopped by
+    // its timeout), and would fail this one (`storage-faults`, 2026-12-12,
     // binding `07676368`), so it is removed.
     s.push_str("find .git -name '*.lock' -type f -delete 2>/dev/null || true\n");
     s.push_str(&point_origin_script(url));
+    s.push_str(
+        "g config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'\n\
+         g config core.repositoryformatversion 1\n\
+         g config extensions.partialClone origin\n\
+         g config remote.origin.promisor true\n\
+         g config remote.origin.partialclonefilter blob:limit=10M\n",
+    );
+    if shallow {
+        s.push_str(
+            "if g rev-parse -q --verify HEAD >/dev/null; then depth=; else depth=--depth=1; fi\n",
+        );
+    } else {
+        s.push_str("depth=\n");
+    }
+    let fetch = format!("g{git_options} fetch --quiet $depth --filter=blob:limit=10M origin");
     match git_ref {
         GitRef::Branch(name) => {
             s.push_str(&format!(
-                "g{git_options} fetch origin {}\n",
+                "{fetch} {}\n",
                 shell_escape(&format!("+refs/heads/{name}:refs/remotes/origin/{name}"))
             ));
             s.push_str(&format!(
@@ -909,7 +935,7 @@ fn fetch_step(
         }
         GitRef::Tag(name) => {
             s.push_str(&format!(
-                "g{git_options} fetch origin {}\n",
+                "{fetch} {}\n",
                 shell_escape(&format!("+refs/tags/{name}:refs/tags/{name}"))
             ));
             s.push_str(&format!(
@@ -921,12 +947,45 @@ fn fetch_step(
             let commit = shell_escape(&format!("{sha}^{{commit}}"));
             s.push_str(&format!(
                 "if ! g cat-file -e {commit} 2>/dev/null; then \
-                 g{git_options} fetch origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'; fi\n"
+                 {fetch} '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'; fi\n"
             ));
             s.push_str(&format!("target=$(g rev-parse --verify {commit})\n"));
         }
     }
-    s.push_str("g checkout --quiet --force --detach \"$target\"\ng rev-parse HEAD\n");
+
+    // The paths written in batches: the sparse paths when the binding has
+    // any (the files at the top of the tree come with the final checkout),
+    // else the whole tree.
+    let scope = match sparse_paths {
+        Some(sparse) if !sparse.is_empty() => {
+            let escaped: Vec<String> = sparse.iter().map(|p| shell_escape(p)).collect();
+            let escaped = escaped.join(" ");
+            s.push_str(&format!("g sparse-checkout set --cone {escaped}\n"));
+            escaped
+        }
+        _ => {
+            s.push_str("g sparse-checkout disable 2>/dev/null || true\n");
+            String::new()
+        }
+    };
+    s.push_str(&format!(
+        "g --literal-pathspecs diff-index -R --cached -z --name-only --diff-filter=AMT \"$target\" -- {scope} > \"$scratch/todo\"\n"
+    ));
+    s.push_str(&format!(
+        "xargs -0 -r -n {batch} git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsmonitor=false --literal-pathspecs checkout --quiet --force \"$target\" -- < \"$scratch/todo\"\n"
+    ));
+    match git_ref {
+        GitRef::Branch(name) if on_branch => {
+            let upstream = shell_escape(&format!("origin/{name}"));
+            let name = shell_escape(name);
+            s.push_str(&format!(
+                "g checkout --quiet --force -B {name} \"$target\"\n\
+                 g branch --quiet --set-upstream-to={upstream} {name}\n"
+            ));
+        }
+        _ => s.push_str("g checkout --quiet --force --detach \"$target\"\n"),
+    }
+    s.push_str("g rev-parse HEAD\n");
     Ok(GitStep { script: s, stdin })
 }
 
@@ -2248,18 +2307,21 @@ mod tests {
         ];
         for (arm, credential) in arms {
             let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
-            let step = clone_step(
+            let step = sync_step(
                 &EphemeralCliPaths::default(),
-                &binding,
+                &binding.git_ref,
+                None,
                 &url,
                 credential.as_ref(),
                 true,
+                true,
                 None,
+                CHECKOUT_BATCH,
             )
             .unwrap();
             assert!(
                 step.script
-                    .contains(" -- 'https://github.com/owner/repo.git' '/workspace/repo'"),
+                    .contains("g remote set-url origin 'https://github.com/owner/repo.git'"),
                 "{arm}: the clone command does not name the URL without user info:\n{}",
                 step.script
             );
@@ -3179,6 +3241,188 @@ mod credential_tests {
         assert!(
             !git_dir.join("index.lock").exists(),
             "the stale index lock is still there"
+        );
+    }
+
+    /// The files a git step writes into a tree, a sorted list of
+    /// (path, inode, modification time): a file written again has a new
+    /// inode or time.
+    fn written(tree: &std::path::Path, files: &[&str]) -> Vec<(String, u64, i64, i64)> {
+        use std::os::unix::fs::MetadataExt;
+        files
+            .iter()
+            .map(|f| {
+                let m = std::fs::metadata(tree.join(f)).unwrap();
+                (f.to_string(), m.ino(), m.mtime(), m.mtime_nsec())
+            })
+            .collect()
+    }
+
+    /// A directory holding a `git` that is killed (`SIGKILL`) when it is
+    /// asked to write `c/1`, before it writes anything, and is the host's
+    /// git otherwise: put first on a step's `PATH`, the step is killed when
+    /// its checkout reaches `c/`, as a step is when its timeout ends it.
+    fn git_killed_at_c(dir: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let real = std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let real = String::from_utf8(real.stdout).unwrap().trim().to_string();
+        let bin = dir.join("killing-git");
+        std::fs::create_dir_all(&bin).unwrap();
+        let git = bin.join("git");
+        std::fs::write(
+            &git,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = c/1 ] && kill -9 $$; done\nexec {real} \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    /// An engine whose git steps run on the host's shell in `dirs`, `batch`
+    /// paths to a checkout, with `runner`.
+    fn engine_in(dirs: &std::path::Path, runner: HostShellRunner) -> EphemeralCliEngine {
+        let workspace = dirs.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let scratch = dirs.join("scratch").join("aegis-git");
+        std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+        EphemeralCliEngine::new(Arc::new(runner), Arc::new(NfsVolumeRegistry::new()))
+            .with_paths(EphemeralCliPaths {
+                workspace: workspace.display().to_string(),
+                scratch: scratch.display().to_string(),
+            })
+            .with_checkout_batch(2)
+    }
+
+    const SPREAD: [(&str, &str); 10] = [
+        ("a/1", "a1\n"),
+        ("a/2", "a2\n"),
+        ("a/3", "a3\n"),
+        ("a/4", "a4\n"),
+        ("b/1", "b1\n"),
+        ("b/2", "b2\n"),
+        ("b/3", "b3\n"),
+        ("b/4", "b4\n"),
+        ("c/1", "c1\n"),
+        ("c/2", "c2\n"),
+    ];
+
+    /// A clone whose checkout stops mid-way keeps what it wrote: retried,
+    /// it writes only the files not yet written, and ends as a whole
+    /// clone would (`storage-faults`, 2026-12-13, binding `07676368`: each
+    /// try of a checkout that outlived its step wrote the same files again
+    /// from the first, and never finished).
+    #[tokio::test]
+    async fn a_checkout_stopped_mid_way_writes_only_the_unwritten_files_when_retried() {
+        let secret = marker("Kq");
+        let server = GitTestServer::start(USER, &secret);
+        let head = server.add_files(&SPREAD);
+        let dirs = tempfile::tempdir().unwrap();
+        let tree = dirs.path().join("ws/repo");
+        let killing = git_killed_at_c(dirs.path());
+        let engine = engine_in(
+            dirs.path(),
+            HostShellRunner::new().with_env("PATH", &killing.display().to_string()),
+        );
+        let volume = seaweed_volume();
+        let b = binding(&server.url(), &volume, ephemeral());
+
+        let stopped = engine
+            .clone_into_volume(&b, &volume, pat(&secret), false)
+            .await;
+        assert!(stopped.is_err(), "the clone was not stopped at c/");
+        let kept = ["README.md", "a/1", "a/2", "a/3", "a/4", "b/1", "b/2", "b/3"];
+        let before = written(&tree, &kept);
+
+        let retried = engine_in(dirs.path(), HostShellRunner::new())
+            .clone_into_volume(&b, &volume, pat(&secret), false)
+            .await;
+
+        assert_eq!(retried.map_err(|e| e.to_string()), Ok(head));
+        assert_eq!(
+            written(&tree, &kept),
+            before,
+            "a file the stopped checkout wrote was written again"
+        );
+        for (file, content) in SPREAD {
+            assert_eq!(
+                std::fs::read_to_string(tree.join(file)).unwrap(),
+                content,
+                "{file}"
+            );
+        }
+        let status = std::process::Command::new("git")
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .current_dir(&tree)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&status.stdout),
+            "",
+            "the retried clone is not a clean checkout"
+        );
+        let branch = std::process::Command::new("git")
+            .args(["symbolic-ref", "--short", "HEAD"])
+            .current_dir(&tree)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&branch.stdout).trim(),
+            "main",
+            "a clone of a branch is on that branch, as git clone leaves it"
+        );
+    }
+
+    /// The same with the binding's sparse paths: nothing outside them is
+    /// ever written, and the retry writes only what the stopped checkout
+    /// had not.
+    #[tokio::test]
+    async fn a_sparse_checkout_stopped_mid_way_writes_only_its_unwritten_files_when_retried() {
+        let secret = marker("Kq");
+        let server = GitTestServer::start(USER, &secret);
+        let head = server.add_files(&SPREAD);
+        let dirs = tempfile::tempdir().unwrap();
+        let tree = dirs.path().join("ws/repo");
+        let killing = git_killed_at_c(dirs.path());
+        let engine = engine_in(
+            dirs.path(),
+            HostShellRunner::new().with_env("PATH", &killing.display().to_string()),
+        );
+        let volume = seaweed_volume();
+        let mut b = binding(&server.url(), &volume, ephemeral());
+        b.sparse_paths = Some(vec!["a".to_string(), "c".to_string()]);
+
+        let stopped = engine
+            .clone_into_volume(&b, &volume, pat(&secret), false)
+            .await;
+        assert!(stopped.is_err(), "the clone was not stopped at c/");
+        assert!(
+            !tree.join("b").exists(),
+            "a path outside the sparse paths was written"
+        );
+        let kept = ["a/1", "a/2", "a/3", "a/4"];
+        let before = written(&tree, &kept);
+
+        let retried = engine_in(dirs.path(), HostShellRunner::new())
+            .clone_into_volume(&b, &volume, pat(&secret), false)
+            .await;
+
+        assert_eq!(retried.map_err(|e| e.to_string()), Ok(head));
+        assert_eq!(
+            written(&tree, &kept),
+            before,
+            "a file the stopped checkout wrote was written again"
+        );
+        assert_eq!(std::fs::read_to_string(tree.join("c/1")).unwrap(), "c1\n");
+        assert_eq!(std::fs::read_to_string(tree.join("c/2")).unwrap(), "c2\n");
+        assert!(tree.join("README.md").exists(), "the cone's top-level file");
+        assert!(
+            !tree.join("b").exists(),
+            "a path outside the sparse paths was written"
         );
     }
 

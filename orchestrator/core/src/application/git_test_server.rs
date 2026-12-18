@@ -134,6 +134,22 @@ impl GitTestServer {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
 
+    /// Commit `files` (path, content), making their directories, on `main`
+    /// and serve it; returns the commit's id.
+    pub(crate) fn add_files(&self, files: &[(&str, &str)]) -> String {
+        let work = self.root.path().join("work");
+        for (file, content) in files {
+            let path = work.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+            run_git(&work, &["add", file]);
+        }
+        run_git(&work, &["commit", "-m", "files"]);
+        let bare = self.root.path().join("repo.git");
+        run_git(&work, &["push", bare.to_str().unwrap(), "main"]);
+        self.head()
+    }
+
     /// The id of `main` in the served repository.
     pub(crate) fn head(&self) -> String {
         let out = Command::new("git")
