@@ -1814,6 +1814,22 @@ impl ToolInvocationService {
             .map(AgentId)
             .unwrap_or_default();
 
+        // Each judge is waited for as long as its own manifest bounds its
+        // execution (`spec.security.resources.timeout`, the supervisor's
+        // default when it gives none): the supervisor ends a judge there, so
+        // no judge is called timed out while it may still answer.
+        let mut judge_bound_seconds = 0;
+        for (judge_id, _) in &judges {
+            let judge = self
+                .agent_lifecycle
+                .get_agent_visible(tenant_id, *judge_id)
+                .await
+                .map_err(|e| {
+                    SealSessionError::NotFound(format!("Judge agent '{judge_id}' not found: {e}"))
+                })?;
+            judge_bound_seconds = judge_bound_seconds.max(judge.manifest.execution_bound_seconds());
+        }
+
         // A judge that fails is the manifest's semantic validation failing,
         // answered in the words the judges' failure gives.
         let semantic_consensus = match validation_service
@@ -1831,7 +1847,7 @@ impl ToolInvocationService {
                     min_judges_required: 1,
                     confidence_weighting: Some(ConfidenceWeighting::default()),
                 }),
-                90,
+                judge_bound_seconds,
                 500,
                 tenant_id,
                 &crate::application::validation_service::JudgeAttribution::workflow_step(Some(run)),

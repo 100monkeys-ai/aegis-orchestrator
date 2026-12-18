@@ -1985,8 +1985,13 @@ async fn workflow_create_refuses_a_tenant_the_caller_cannot_name() {
 /// unscoped lookup answers none. A top-level judge start succeeds; the judge
 /// then completes with [`PASSING_JUDGE_VERDICT`], or fails when
 /// `judge_fails`.
+#[derive(Default)]
 struct ChatSessionJudgeExecutionService {
     judge_fails: bool,
+    /// How long the judge takes to give its verdict, on tokio's clock: it
+    /// reads running until then. `None`: at once.
+    judge_takes: Option<std::time::Duration>,
+    started: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 #[async_trait]
@@ -1998,6 +2003,7 @@ impl ExecutionService for ChatSessionJudgeExecutionService {
         _: String,
         _: Option<&crate::domain::iam::UserIdentity>,
     ) -> Result<ExecutionId> {
+        *self.started.lock().unwrap() = Some(tokio::time::Instant::now());
         Ok(ExecutionId::new())
     }
     async fn start_execution_with_id(
@@ -2008,6 +2014,7 @@ impl ExecutionService for ChatSessionJudgeExecutionService {
         security_context_name: String,
         identity: Option<&crate::domain::iam::UserIdentity>,
     ) -> Result<ExecutionId> {
+        *self.started.lock().unwrap() = Some(tokio::time::Instant::now());
         PassingJudgeExecutionService
             .start_execution_with_id(
                 execution_id,
@@ -2031,6 +2038,27 @@ impl ExecutionService for ChatSessionJudgeExecutionService {
         tenant_id: &TenantId,
         id: ExecutionId,
     ) -> Result<Execution> {
+        let started = *self.started.lock().unwrap();
+        if let (Some(takes), Some(started)) = (self.judge_takes, started) {
+            if started.elapsed() < takes {
+                let mut running = Execution::new(
+                    AgentId::new(),
+                    ExecutionInput {
+                        intent: None,
+                        input: serde_json::Value::Null,
+                        workspace_volume_id: None,
+                        workspace_volume_mount_path: None,
+                        workspace_remote_path: None,
+                        workflow_execution_id: None,
+                        attachments: Vec::new(),
+                    },
+                    3,
+                    "aegis-system-operator".to_string(),
+                );
+                running.start();
+                return Ok(running);
+            }
+        }
         let mut exec = PassingJudgeExecutionService
             .get_execution_for_tenant(tenant_id, id)
             .await?;
@@ -2120,7 +2148,7 @@ async fn workflow_create_from_a_chat_session_with_an_unstored_execution_id_deplo
     let repository = Arc::new(InMemoryWorkflowRepository::new());
     let (service, starts) = workflow_creating_service_judged_by(
         repository.clone(),
-        Arc::new(ChatSessionJudgeExecutionService { judge_fails: false }),
+        Arc::new(ChatSessionJudgeExecutionService::default()),
         test_agent_with_tools(&[]),
         None,
     );
@@ -2162,12 +2190,86 @@ async fn workflow_create_from_a_chat_session_with_an_unstored_execution_id_deplo
     );
 }
 
+/// A judge whose own manifest bounds it at 300 s, as `code-quality-judge`'s
+/// does, and whose model takes 120 s to answer, as the `judge` alias does at
+/// times: the create run's step waits for it within its own bound and
+/// registers the workflow, never ending it as timed out at 90 s.
+#[tokio::test(start_paused = true)]
+async fn workflow_create_waits_for_each_judge_within_its_own_bound() {
+    let repository = Arc::new(InMemoryWorkflowRepository::new());
+    let mut judge = test_agent_with_tools(&[]);
+    judge.manifest = serde_yaml::from_str(
+        r#"
+apiVersion: 100monkeys.ai/v1
+kind: Agent
+metadata:
+  name: test-agent
+  version: "1.0.0"
+spec:
+  runtime:
+    language: python
+    version: "3.11"
+    isolation: inherit
+    model: judge
+  tools: []
+  security:
+    resources:
+      timeout: "300s"
+"#,
+    )
+    .unwrap();
+    let (service, starts) = workflow_creating_service_judged_by(
+        repository.clone(),
+        Arc::new(ChatSessionJudgeExecutionService {
+            judge_takes: Some(std::time::Duration::from_secs(120)),
+            ..Default::default()
+        }),
+        judge,
+        None,
+    );
+    let alice = TenantId::for_consumer_user("alice-sub").unwrap();
+
+    let mut args = serde_json::json!({
+        "manifest_yaml": test_workflow_manifest_yaml("judged-slowly-flow"),
+        "judge_agents": ["test-agent"],
+    });
+    let result = service
+        .create_through_its_run(
+            &starts,
+            &mut args,
+            ExecutionId::new(),
+            AgentId::new(),
+            1,
+            &[],
+            None,
+            &consumer_tenant_scope(alice.clone()),
+        )
+        .await
+        .unwrap();
+
+    let ToolInvocationResult::Direct(payload) = result else {
+        panic!("expected direct payload");
+    };
+    assert_eq!(payload["deployed"], true, "payload: {payload}");
+    assert!(
+        repository
+            .find_by_name_for_tenant(&alice, "judged-slowly-flow")
+            .await
+            .unwrap()
+            .is_some(),
+        "the workflow is registered once its judge answers"
+    );
+}
+
 #[tokio::test]
 async fn workflow_create_answers_a_failed_judge_as_a_failed_semantic_validation() {
     let repository = Arc::new(InMemoryWorkflowRepository::new());
     let (service, starts) = workflow_creating_service_judged_by(
         repository.clone(),
-        Arc::new(ChatSessionJudgeExecutionService { judge_fails: true }),
+        Arc::new(ChatSessionJudgeExecutionService {
+            judge_fails: true,
+            ..Default::default()
+        }),
         test_agent_with_tools(&[]),
         None,
     );

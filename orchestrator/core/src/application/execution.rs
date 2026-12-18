@@ -55,7 +55,6 @@ use crate::domain::repository::ExecutionRepository;
 use crate::domain::runtime::RuntimeError;
 use crate::domain::supervisor::{
     DeclaredOutputReader, OutputHead, OutputLocation, Supervisor, SupervisorObserver,
-    DEFAULT_EXECUTION_TIMEOUT_SECONDS,
 };
 use crate::domain::volume::{
     AccessMode, FilerEndpoint, TenantId, VolumeId, VolumeMount, VolumeOwnership,
@@ -549,19 +548,6 @@ pub async fn fail_execution_outlived_bound(
         "Container reaper ended an execution that outlived its bound: failed"
     );
     Ok(true)
-}
-
-/// The supervisor's bound on an execution of this agent, in seconds: the
-/// manifest's `spec.security.resources.timeout`, or
-/// [`DEFAULT_EXECUTION_TIMEOUT_SECONDS`]; the value `Supervisor::run_loop`
-/// enforces, recorded on the execution when it starts.
-fn execution_timeout_seconds(manifest: &crate::domain::agent::AgentManifest) -> u64 {
-    manifest
-        .spec
-        .security
-        .as_ref()
-        .and_then(|security| security.resources.parse_timeout_seconds())
-        .unwrap_or(DEFAULT_EXECUTION_TIMEOUT_SECONDS)
 }
 
 /// The execution's record, for the supervisor's task to write its ending on,
@@ -9749,7 +9735,7 @@ impl StandardExecutionService {
         );
         // The supervisor's bound on this execution, recorded from its first
         // save, so every record of it carries its deadline (ADR-040).
-        execution.timeout_seconds = Some(execution_timeout_seconds(&agent.manifest));
+        execution.timeout_seconds = Some(agent.manifest.execution_bound_seconds());
 
         // Persist the acting person's sub for later recovery by the dispatch
         // gateway: never a service account's (AEGIS ADR-132's Update, G2).
@@ -10162,7 +10148,7 @@ impl StandardExecutionService {
         }
 
         // Convert resource limits from domain format to runtime format
-        let execution_timeout_seconds = execution_timeout_seconds(&agent.manifest);
+        let execution_timeout_seconds = agent.manifest.execution_bound_seconds();
         let resources = if let Some(security) = &agent.manifest.spec.security {
             crate::domain::runtime::ResourceLimits {
                 cpu_millis: Some(security.resources.cpu),
@@ -11125,7 +11111,7 @@ impl ExecutionService for StandardExecutionService {
             agent.manifest.spec.runtime.model.clone(),
         );
 
-        let execution_timeout_seconds = execution_timeout_seconds(&agent.manifest);
+        let execution_timeout_seconds = agent.manifest.execution_bound_seconds();
         let resources = if let Some(security) = &agent.manifest.spec.security {
             crate::domain::runtime::ResourceLimits {
                 cpu_millis: Some(security.resources.cpu),

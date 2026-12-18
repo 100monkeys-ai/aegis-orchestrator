@@ -1231,6 +1231,18 @@ impl Agent {
 }
 
 impl AgentManifest {
+    /// The supervisor's bound on an execution of this agent, in seconds: its
+    /// `spec.security.resources.timeout`, or
+    /// [`DEFAULT_EXECUTION_TIMEOUT_SECONDS`](crate::domain::supervisor::DEFAULT_EXECUTION_TIMEOUT_SECONDS)
+    /// when it gives none. `Supervisor::run_loop` ends the execution there.
+    pub fn execution_bound_seconds(&self) -> u64 {
+        self.spec
+            .security
+            .as_ref()
+            .and_then(|security| security.resources.parse_timeout_seconds())
+            .unwrap_or(crate::domain::supervisor::DEFAULT_EXECUTION_TIMEOUT_SECONDS)
+    }
+
     /// How many tries an execution of this agent runs at most: its
     /// `spec.execution`'s [`ExecutionStrategy::tries`], or the default
     /// strategy's when the manifest has none.
