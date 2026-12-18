@@ -1,0 +1,343 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! The `cloudflare` generator's code, run (AEGIS ADR-157 D11): each test
+//! runs one resource's generated code under `node` against a fake
+//! `cloudflare.request` that answers as Cloudflare's API does, and reads
+//! what the code answered and which requests it sent.
+//!
+//! A read Cloudflare failed or answered without a list is the object's
+//! failure, with Cloudflare's errors; it is never read as "nothing there",
+//! so a plan never says "would create" and an apply never writes an object
+//! it could not read. A custom domain is read by its hostname, as
+//! Cloudflare's API filters it; a list is read to its last page, whether
+//! `result_info` gives `total_pages` or only `per_page` and `total_count`.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use serde_json::{json, Value};
+
+use super::*;
+use crate::domain::provider_registration::{ProviderCall, CLOUDFLARE_KINDS};
+
+const ACCOUNT: &str = "7f696bea9939feff1d6d2d902be9bc3c";
+const ZONE_ID: &str = "cb72aa219d0fcecea5b0d0403a780f92";
+
+fn cloudflare() -> ProviderRegistrationSpec {
+    serde_json::from_value(json!({
+        "name": "cloudflare",
+        "server": "cloudflare",
+        "kinds": CLOUDFLARE_KINDS
+            .iter()
+            .map(|k| json!({ "kind": k, "mode": "code", "tool": "execute", "generator": "cloudflare" }))
+            .collect::<Vec<_>>(),
+    }))
+    .unwrap()
+}
+
+/// The generated code of the one resource `resource` (a YAML flow map) in
+/// a state of the account, planned (`check`) or applied.
+fn code_of(resource: &str, check: bool) -> String {
+    let yaml = format!(
+        "apiVersion: 100monkeys.ai/v1\nkind: ProviderState\nmetadata: {{ name: t }}\nspec:\n  provider: cloudflare\n  account_id: {ACCOUNT}\n  resources:\n    - {resource}\n"
+    );
+    let m = ProviderStateManifest::parse(&yaml, Some(&cloudflare())).expect("valid");
+    let calls = m.calls(&cloudflare(), check);
+    let (_, call) = calls.into_iter().last().expect("one call");
+    match call {
+        ProviderCall::Execute { args, .. } => args["code"].as_str().unwrap().to_string(),
+        other => panic!("expected an execute call, got {other:?}"),
+    }
+}
+
+/// What the code answered and the requests it sent, `"METHOD path"` each.
+struct Ran {
+    out: Value,
+    sent: Vec<String>,
+}
+
+impl Ran {
+    fn status(&self) -> &str {
+        self.out["status"].as_str().unwrap_or_default()
+    }
+    fn diff(&self) -> &str {
+        self.out["diff"].as_str().unwrap_or_default()
+    }
+    fn wrote(&self) -> bool {
+        self.sent.iter().any(|s| !s.starts_with("GET "))
+    }
+}
+
+/// The fake API: each rule `{method?, path, query?, answer | pages}`
+/// answers a request whose path (without its query) is `path`, whose query
+/// holds every pair of `query`, and whose method is `method` (GET when
+/// absent); `pages` answers by the `page` parameter (1 when absent). The
+/// first rule that matches answers; a request no rule matches is answered
+/// as Cloudflare answers an unknown route, which `cloudflare.request`
+/// throws for.
+const HARNESS: &str = r#"
+const rules = JSON.parse(process.argv[process.argv.length - 1]);
+const sent = [];
+globalThis.cloudflare = {
+  request: async ({ method, path }) => {
+    sent.push(method + " " + path);
+    const url = new URL("https://api.cloudflare.com/client/v4" + path);
+    const bare = url.pathname.replace("/client/v4", "");
+    const rule = rules.find((r) => (r.method || "GET") === method && r.path === bare
+      && Object.entries(r.query || {}).every(([k, v]) => url.searchParams.get(k) === v));
+    if (!rule) throw new Error("Cloudflare API error: " + method + " " + path + " returned HTTP 404.");
+    if (rule.pages) return rule.pages[url.searchParams.get("page") || "1"] ?? { success: true, result: [], result_info: {} };
+    return rule.answer;
+  },
+};
+let code = "";
+process.stdin.on("data", (d) => (code += d));
+process.stdin.on("end", async () => {
+  const fn = eval(code);
+  const out = await fn();
+  console.log(JSON.stringify({ out, sent }));
+});
+"#;
+
+fn run(code: &str, rules: Value) -> Ran {
+    let mut child = Command::new("node")
+        .arg("-e")
+        .arg(HARNESS)
+        .arg(rules.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("node runs the generated code (the test needs node on PATH)");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(code.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "the code threw: {}\n{code}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let answer: Value = serde_json::from_slice(&output.stdout).expect("one JSON line");
+    Ran {
+        out: answer["out"].clone(),
+        sent: answer["sent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect(),
+    }
+}
+
+fn ok(result: Value) -> Value {
+    json!({ "success": true, "errors": [], "messages": [], "result": result })
+}
+
+fn refused() -> Value {
+    json!({ "success": false, "errors": [{ "code": 10000, "message": "Authentication error" }], "messages": [], "result": null })
+}
+
+fn zone_rule() -> Value {
+    json!({ "path": "/zones", "query": { "name": "myzaru.com" }, "answer": ok(json!([{ "id": ZONE_ID, "name": "myzaru.com" }])) })
+}
+
+const ASK_STAGING: &str = "{ id: ask-staging, kind: worker_domain, zone: myzaru.com, hostname: ask-staging.myzaru.com, service: zaru-web-staging }";
+
+fn ask_staging_domain() -> Value {
+    json!({
+        "id": "dom-1", "hostname": "ask-staging.myzaru.com", "service": "zaru-web-staging",
+        "environment": "production", "zone_name": "myzaru.com", "zone_id": ZONE_ID
+    })
+}
+
+/// The coordinator's finding: the custom domain exists, and Cloudflare
+/// answers it to a read by its hostname; the plan finds it in place. An
+/// unfiltered list that does not hold it is never what decides.
+#[test]
+fn a_worker_domain_is_read_by_its_hostname_and_found_in_place() {
+    let domains = format!("/accounts/{ACCOUNT}/workers/domains");
+    let ran = run(
+        &code_of(ASK_STAGING, true),
+        json!([
+            { "path": domains, "query": { "hostname": "ask-staging.myzaru.com" }, "answer": ok(json!([ask_staging_domain()])) },
+            { "path": domains, "answer": ok(json!([])) },
+        ]),
+    );
+    assert_eq!(
+        (ran.status(), ran.diff()),
+        ("ok", "in place"),
+        "{:?}",
+        ran.sent
+    );
+    assert!(
+        ran.sent
+            .iter()
+            .any(|s| s.starts_with(&format!("GET {domains}?"))
+                && s.contains("hostname=ask-staging.myzaru.com")),
+        "the domain was not read by its hostname: {:?}",
+        ran.sent
+    );
+}
+
+/// A refused read fails the object with Cloudflare's errors, planned or
+/// applied, and an apply writes nothing.
+#[test]
+fn a_refused_read_fails_the_object_with_cloudflares_errors() {
+    let domains = format!("/accounts/{ACCOUNT}/workers/domains");
+    for check in [true, false] {
+        let ran = run(
+            &code_of(ASK_STAGING, check),
+            json!([{ "path": domains, "answer": refused() }]),
+        );
+        assert_eq!(ran.status(), "failed", "check {check}: {}", ran.out);
+        assert!(ran.diff().contains("Authentication error"), "{}", ran.out);
+        assert!(!ran.diff().contains("would create"), "{}", ran.out);
+        assert!(!ran.wrote(), "check {check}: wrote {:?}", ran.sent);
+    }
+}
+
+/// An answer with no list (`result` null or not an array) is not an empty
+/// list: the object fails and nothing is written.
+#[test]
+fn an_answer_without_a_list_fails_the_object() {
+    let domains = format!("/accounts/{ACCOUNT}/workers/domains");
+    for answer in [
+        json!({ "success": true, "result": null }),
+        json!({ "success": true, "result": { "id": "x" } }),
+        json!({ "errors": [] }),
+    ] {
+        let ran = run(
+            &code_of(ASK_STAGING, false),
+            json!([{ "path": domains, "answer": answer }]),
+        );
+        assert_eq!(ran.status(), "failed", "{answer}: {}", ran.out);
+        assert!(!ran.wrote(), "{answer}: wrote {:?}", ran.sent);
+    }
+}
+
+/// A list whose `result_info` gives `per_page` and `total_count` but no
+/// `total_pages` is read to its last page.
+#[test]
+fn a_list_without_total_pages_is_read_to_its_last_page() {
+    let projects = format!("/accounts/{ACCOUNT}/pages/projects");
+    let info = json!({ "page": 1, "per_page": 2, "count": 2, "total_count": 3 });
+    let ran = run(
+        &code_of(
+            "{ id: m, kind: pages_project, name: zaru-marketing, production_branch: main }",
+            true,
+        ),
+        json!([{ "path": projects, "pages": {
+            "1": { "success": true, "result": [{ "name": "aegis-docs" }, { "name": "100monkeys" }], "result_info": info },
+            "2": { "success": true, "result": [{ "name": "zaru-marketing", "production_branch": "main" }],
+                   "result_info": { "page": 2, "per_page": 2, "count": 1, "total_count": 3 } },
+        } }]),
+    );
+    assert_eq!(
+        (ran.status(), ran.diff()),
+        ("ok", "in place"),
+        "{:?}",
+        ran.sent
+    );
+}
+
+/// A list that ignores `page` and answers everything each time is read
+/// once: the second page repeats the first and ends the read.
+#[test]
+fn a_list_that_ignores_page_is_not_read_twice() {
+    let projects = format!("/accounts/{ACCOUNT}/pages/projects");
+    let all = json!({ "success": true, "result": [{ "name": "zaru-marketing", "production_branch": "main" }, { "name": "aegis-docs" }],
+                      "result_info": { "per_page": 2 } });
+    let ran = run(
+        &code_of(
+            "{ id: m, kind: pages_project, name: zaru-marketing, production_branch: main }",
+            true,
+        ),
+        json!([{ "path": projects, "answer": all }]),
+    );
+    assert_eq!(
+        (ran.status(), ran.diff()),
+        ("ok", "in place"),
+        "{:?}",
+        ran.sent
+    );
+}
+
+/// A worker route still plans in place from its zone's routes.
+#[test]
+fn a_worker_route_plans_in_place() {
+    let ran = run(
+        &code_of(
+            "{ id: ask, kind: worker_route, zone: myzaru.com, pattern: \"ask.myzaru.com/*\", script: zaru-web-production }",
+            true,
+        ),
+        json!([
+            zone_rule(),
+            { "path": format!("/zones/{ZONE_ID}/workers/routes"), "answer": ok(json!([
+                { "id": "r-1", "pattern": "ask.myzaru.com/*", "script": "zaru-web-production" }
+            ])) },
+        ]),
+    );
+    assert_eq!(
+        (ran.status(), ran.diff()),
+        ("ok", "in place"),
+        "{}",
+        ran.out
+    );
+}
+
+/// A refused zone lookup fails the object with Cloudflare's errors, not
+/// "no zone".
+#[test]
+fn a_refused_zone_lookup_fails_with_cloudflares_errors() {
+    let ran = run(
+        &code_of(
+            "{ id: ask, kind: worker_route, zone: myzaru.com, pattern: \"ask.myzaru.com/*\", script: zaru-web-production }",
+            true,
+        ),
+        json!([{ "path": "/zones", "answer": refused() }]),
+    );
+    assert_eq!(ran.status(), "failed", "{}", ran.out);
+    assert!(ran.diff().contains("Authentication error"), "{}", ran.out);
+}
+
+/// A DNS record whose records read was refused fails; it is never "would
+/// create", and an apply writes nothing.
+#[test]
+fn a_dns_record_whose_read_failed_is_not_created() {
+    let record = "{ id: api, kind: dns_record, zone: myzaru.com, type: CNAME, name: api.myzaru.com, content: lb.myzaru.com, proxied: true }";
+    for (check, answer) in [
+        (true, refused()),
+        (false, refused()),
+        (false, json!({ "success": true, "result": null })),
+    ] {
+        let ran = run(
+            &code_of(record, check),
+            json!([
+                zone_rule(),
+                { "path": format!("/zones/{ZONE_ID}/dns_records"), "answer": answer },
+            ]),
+        );
+        assert_eq!(ran.status(), "failed", "{answer}: {}", ran.out);
+        assert!(!ran.wrote(), "{answer}: wrote {:?}", ran.sent);
+    }
+}
+
+/// A Load Balancing monitor whose list read was refused fails with
+/// Cloudflare's errors; it is never created.
+#[test]
+fn a_load_balancing_object_whose_read_failed_is_not_created() {
+    let monitor = "{ id: m, kind: lb_monitor, description: edge readiness, type: https }";
+    for check in [true, false] {
+        let ran = run(
+            &code_of(monitor, check),
+            json!([{ "path": format!("/accounts/{ACCOUNT}/load_balancers/monitors"), "answer": refused() }]),
+        );
+        assert_eq!(ran.status(), "failed", "check {check}: {}", ran.out);
+        assert!(ran.diff().contains("Authentication error"), "{}", ran.out);
+        assert!(!ran.wrote(), "wrote {:?}", ran.sent);
+    }
+}

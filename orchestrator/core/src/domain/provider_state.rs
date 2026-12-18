@@ -435,20 +435,28 @@ impl ApiObject {
         format!(
             r#"async () => {{
   const want = {want};
+  let readError = "";
+  const listed = (what, res) => {{
+    if (res && res.success !== false && Array.isArray(res.result)) return res.result;
+    readError = ("reading " + what + " failed: " + JSON.stringify(res && Array.isArray(res.errors) && res.errors.length ? res.errors : res)).slice(0, 600);
+    return null;
+  }};
   let base;
   if (want.scope === "zone") {{
-    const zones = await cloudflare.request({{ method: "GET", path: "/zones?name=" + encodeURIComponent(want.zone) }});
-    const zone = (zones.result || [])[0];
+    const zones = listed("the zone " + want.zone, await cloudflare.request({{ method: "GET", path: "/zones?name=" + encodeURIComponent(want.zone) }}));
+    if (!zones) return {{ status: "failed", diff: readError }};
+    const zone = zones[0];
     if (!zone) return {{ status: "failed", diff: "no zone " + want.zone }};
     base = "/zones/" + zone.id + "/" + want.collection;
   }} else {{
     base = "/accounts/" + want.account + "/" + want.collection;
   }}
   const named = async (path, field, name) => {{
-    const all = await cloudflare.request({{ method: "GET", path }});
-    return (all.result || []).filter((o) => o[field] === name);
+    const all = listed(path, await cloudflare.request({{ method: "GET", path }}));
+    return all && all.filter((o) => o[field] === name);
   }};
   const found = await named(base, want.name_field, want.name);
+  if (!found) return {{ status: "failed", diff: readError }};
   if (found.length > 1) return {{ status: "failed", diff: found.length + " objects named " + want.name + "; declare one" }};
   const have = found[0];
   if (!want.present) {{
@@ -464,7 +472,7 @@ impl ApiObject {
       if (v.$ref) {{
         const r = v.$ref;
         const hits = await named("/accounts/" + want.account + "/" + r.collection, r.name_field, r.name);
-        if (hits.length === 1) return hits[0].id;
+        if (hits && hits.length === 1) return hits[0].id;
         missing.push(r.name);
         return "<" + r.name + ">";
       }}
@@ -480,6 +488,7 @@ impl ApiObject {
     return v;
   }};
   const body = await resolve(want.body);
+  if (readError) return {{ status: "failed", diff: readError }};
   if (missing.length && !want.check) return {{ status: "failed", diff: "no " + missing.join(", ") + " yet: apply the objects it refers to first" }};
   const project = (h, w) => {{
     if (Array.isArray(w)) return (Array.isArray(h) ? h : []).map((x, i) => project(x, w[i] === undefined ? w[0] : w[i]));
@@ -524,6 +533,10 @@ pub struct CfObject {
     single: bool,
     /// The fields that name the object in its collection.
     key: Value,
+    /// Query parameters the list is read with, where Cloudflare's API
+    /// filters by the key (a custom domain by its hostname); the key is
+    /// still matched on what it answers.
+    filter: Value,
     /// The field whose value a write's `{id}` is.
     id_field: &'static str,
     body: Value,
@@ -615,6 +628,7 @@ impl CfObject {
                     list: "workers/routes".into(),
                     single: false,
                     key: json!({ "pattern": pattern }),
+                    filter: Value::Null,
                     id_field: "id",
                     body: declared(&["zone"]),
                     create: Some(("POST", "")),
@@ -648,6 +662,7 @@ impl CfObject {
                     list: "workers/domains".into(),
                     single: false,
                     key: json!({ "hostname": hostname }),
+                    filter: json!({ "hostname": hostname }),
                     id_field: "id",
                     body,
                     create: Some(("PUT", "")),
@@ -668,6 +683,7 @@ impl CfObject {
                     list: format!("workers/scripts/{script}/script-settings"),
                     single: true,
                     key: Value::Null,
+                    filter: Value::Null,
                     id_field: "id",
                     body: declared(&["script"]),
                     create: None,
@@ -693,6 +709,7 @@ impl CfObject {
                     list: "pages/projects".into(),
                     single: false,
                     key: json!({ "name": name }),
+                    filter: Value::Null,
                     id_field: "name",
                     body: declared(&[]),
                     create: Some(("POST", "")),
@@ -720,6 +737,7 @@ impl CfObject {
                     list: format!("pages/projects/{project}/domains"),
                     single: false,
                     key: json!({ "name": name }),
+                    filter: Value::Null,
                     id_field: "name",
                     body: declared(&["project"]),
                     create: Some(("POST", "")),
@@ -746,6 +764,7 @@ impl CfObject {
             "list": self.list,
             "single": self.single,
             "key": self.key,
+            "filter": self.filter,
             "id_field": self.id_field,
             "body": self.body,
             "create": request(self.create),
@@ -757,10 +776,17 @@ impl CfObject {
         format!(
             r#"async () => {{
   const want = {want};
+  let readError = "";
+  const listed = (what, res) => {{
+    if (res && res.success !== false && Array.isArray(res.result)) return res.result;
+    readError = ("reading " + what + " failed: " + JSON.stringify(res && Array.isArray(res.errors) && res.errors.length ? res.errors : res)).slice(0, 600);
+    return null;
+  }};
   let base;
   if (want.scope === "zone") {{
-    const zones = await cloudflare.request({{ method: "GET", path: "/zones?name=" + encodeURIComponent(want.zone) }});
-    const zone = (zones.result || [])[0];
+    const zones = listed("the zone " + want.zone, await cloudflare.request({{ method: "GET", path: "/zones?name=" + encodeURIComponent(want.zone) }}));
+    if (!zones) return {{ status: "failed", diff: readError }};
+    const zone = zones[0];
     if (!zone) return {{ status: "failed", diff: "no zone " + want.zone }};
     base = "/zones/" + zone.id + "/" + want.list;
   }} else {{
@@ -769,22 +795,35 @@ impl CfObject {
   const label = want.key ? Object.values(want.key).join(" ") : want.list;
   const listAll = async (path) => {{
     const out = [];
+    const seen = new Set();
     for (let page = 1; page <= 100; page++) {{
-      const all = await cloudflare.request({{ method: "GET", path: path + (path.includes("?") ? "&" : "?") + "page=" + page }});
-      const items = Array.isArray(all.result) ? all.result : [];
-      out.push(...items);
-      const info = all.result_info || {{}};
-      if (items.length === 0 || !info.total_pages || page >= info.total_pages) break;
+      const answer = await cloudflare.request({{ method: "GET", path: page === 1 ? path : path + (path.includes("?") ? "&" : "?") + "page=" + page }});
+      const items = listed(want.list, answer);
+      if (!items) return null;
+      const fresh = items.filter((o) => !seen.has(JSON.stringify(o)));
+      if (fresh.length === 0) break;
+      for (const o of fresh) seen.add(JSON.stringify(o));
+      out.push(...fresh);
+      const info = answer.result_info || {{}};
+      if (info.total_pages) {{
+        if (page >= info.total_pages) break;
+      }} else if (info.total_count) {{
+        if (out.length >= info.total_count) break;
+      }} else if (!(info.per_page && items.length >= info.per_page)) break;
     }}
     return out;
   }};
   let have;
   if (want.single) {{
     const one = await cloudflare.request({{ method: "GET", path: base }});
+    if (!one || one.success === false) return {{ status: "failed", diff: ("reading " + want.list + " failed: " + JSON.stringify(one && one.errors ? one.errors : one)).slice(0, 600) }};
     have = one.result;
     if (!have) return {{ status: "failed", diff: "nothing at " + want.list + "; deploy it first" }};
   }} else {{
-    const found = (await listAll(base)).filter((o) => Object.entries(want.key).every(([k, v]) => o[k] === v));
+    const filter = new URLSearchParams(want.filter || {{}}).toString();
+    const listedAll = await listAll(filter ? base + "?" + filter : base);
+    if (!listedAll) return {{ status: "failed", diff: readError }};
+    const found = listedAll.filter((o) => Object.entries(want.key).every(([k, v]) => o[k] === v));
     if (found.length > 1) return {{ status: "failed", diff: found.length + " objects match " + label + "; declare one" }};
     have = found[0];
   }}
@@ -907,12 +946,19 @@ impl DnsRecord {
         format!(
             r#"async () => {{
   const want = {want};
-  const zones = await cloudflare.request({{ method: "GET", path: "/zones?name=" + encodeURIComponent(want.zone) }});
-  const zone = (zones.result || [])[0];
+  let readError = "";
+  const listed = (what, res) => {{
+    if (res && res.success !== false && Array.isArray(res.result)) return res.result;
+    readError = ("reading " + what + " failed: " + JSON.stringify(res && Array.isArray(res.errors) && res.errors.length ? res.errors : res)).slice(0, 600);
+    return null;
+  }};
+  const zones = listed("the zone " + want.zone, await cloudflare.request({{ method: "GET", path: "/zones?name=" + encodeURIComponent(want.zone) }}));
+  if (!zones) return {{ status: "failed", diff: readError }};
+  const zone = zones[0];
   if (!zone) return {{ status: "failed", diff: "no zone " + want.zone }};
   const base = "/zones/" + zone.id + "/dns_records";
-  const found = await cloudflare.request({{ method: "GET", path: base + "?type=" + want.type + "&name=" + encodeURIComponent(want.name) }});
-  const records = found.result || [];
+  const records = listed(want.name, await cloudflare.request({{ method: "GET", path: base + "?type=" + want.type + "&name=" + encodeURIComponent(want.name) }}));
+  if (!records) return {{ status: "failed", diff: readError }};
   if (records.length > 1) return {{ status: "failed", diff: records.length + " " + want.type + " records named " + want.name + "; declare one" }};
   const have = records[0];
   if (!want.present) {{
@@ -1243,3 +1289,7 @@ spec:
 #[cfg(test)]
 #[path = "provider_state_cloudflare_tests.rs"]
 mod cloudflare_tests;
+
+#[cfg(test)]
+#[path = "provider_state_cloudflare_read_tests.rs"]
+mod cloudflare_read_tests;
