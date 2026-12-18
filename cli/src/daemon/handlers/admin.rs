@@ -526,12 +526,16 @@ pub(crate) struct UserUsageRecordRequest {
 pub(crate) async fn record_user_rate_limit_usage_handler(
     State(state): State<Arc<AppState>>,
     identity: Option<Extension<UserIdentity>>,
+    headers: axum::http::HeaderMap,
     body: Result<Json<UserUsageRecordRequest>, JsonRejection>,
 ) -> axum::response::Response {
     user_usage_record_response(
         state.rate_limit_override_repo.as_deref(),
         state.rate_limit_enforcer.as_deref(),
         identity.map(|Extension(id)| id),
+        headers
+            .get("idempotency-key")
+            .map(|v| v.to_str().unwrap_or("")),
         body,
     )
     .await
@@ -549,6 +553,7 @@ pub(crate) async fn user_usage_record_response(
     repo: Option<&RateLimitOverrideRepository>,
     enforcer: Option<&dyn RateLimitEnforcer>,
     identity: Option<UserIdentity>,
+    _idempotency_key: Option<&str>,
     body: Result<Json<UserUsageRecordRequest>, JsonRejection>,
 ) -> axum::response::Response {
     let Some(identity) = identity.filter(|id| !id.sub.trim().is_empty()) else {

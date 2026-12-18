@@ -247,11 +247,25 @@ use axum::Json;
 use std::sync::Arc;
 
 /// Record `llm_calls` and `llm_tokens` for `identity` through the route's
-/// answer and return its status and JSON body. The enforcer is the daemon's
-/// composite, as `AppState` carries it, on the repository's database.
+/// answer, as a report of its own (a fresh `Idempotency-Key`), and return
+/// its status and JSON body.
 async fn record(
     repo: Option<&RateLimitOverrideRepository>,
     identity: Option<UserIdentity>,
+    llm_calls: u64,
+    llm_tokens: u64,
+) -> (StatusCode, serde_json::Value) {
+    let key = uuid::Uuid::new_v4().to_string();
+    record_keyed(repo, identity, Some(&key), llm_calls, llm_tokens).await
+}
+
+/// [`record`] under the report's `Idempotency-Key` as given. The enforcer
+/// is the daemon's composite, as `AppState` carries it, on the repository's
+/// database.
+async fn record_keyed(
+    repo: Option<&RateLimitOverrideRepository>,
+    identity: Option<UserIdentity>,
+    idempotency_key: Option<&str>,
     llm_calls: u64,
     llm_tokens: u64,
 ) -> (StatusCode, serde_json::Value) {
@@ -265,6 +279,7 @@ async fn record(
         repo,
         enforcer.as_ref().map(|e| e as &dyn RateLimitEnforcer),
         identity,
+        idempotency_key,
         Ok(Json(UserUsageRecordRequest {
             llm_calls,
             llm_tokens,
@@ -706,5 +721,184 @@ async fn a_row_of_the_sliding_form_reads_on_the_card_as_a_closed_window() {
     let daily = item_json(&items, "llm_token", "daily");
     assert_eq!(daily["current_count"], 0, "the old row's window has closed");
     assert_eq!(daily["resets_at"], serde_json::Value::Null);
+    db.remove().await;
+}
+
+// ----------------------------------------------------------------------
+// A report is charged once (Zaru ADR-0064 D3, durable): the client retries
+// a report under its `Idempotency-Key`, and the receipt of a charged report
+// is stored in the charge's own transaction.
+// ----------------------------------------------------------------------
+
+/// The receipts stored for `identity` under `key`.
+async fn receipts(pool: &PgPool, identity: &UserIdentity, key: &str) -> i64 {
+    let scope = RateLimitScope::User {
+        tenant_id: resolve_effective_tenant(Some(identity), None),
+        user_id: identity.sub.clone(),
+    };
+    let (scope_type, scope_id) = PostgresWindowEnforcer::scope_parts(&scope);
+    sqlx::query_as::<_, (i64,)>(
+        "SELECT COUNT(*) FROM usage_report_receipts \
+         WHERE scope_type = $1 AND scope_id = $2 AND idempotency_key = $3",
+    )
+    .bind(scope_type)
+    .bind(&scope_id)
+    .bind(key)
+    .fetch_one(pool)
+    .await
+    .expect("count the receipts")
+    .0
+}
+
+#[tokio::test]
+async fn a_replayed_report_answers_200_and_is_charged_once() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = RateLimitOverrideRepository::new(db.pool.clone());
+    let alice = consumer("receipt-alice");
+    let key = "conv-1:1765630000000:call-1";
+
+    for attempt in 1..=3 {
+        let (status, body) =
+            record_keyed(Some(&repo), Some(alice.clone()), Some(key), 1, 120).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "attempt {attempt} of one report: {body}"
+        );
+    }
+    // A second report of the same person, under its own key, is charged.
+    let (status, body) = record_keyed(
+        Some(&repo),
+        Some(alice.clone()),
+        Some("conv-1:1765630000000:call-2"),
+        1,
+        80,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let items = user_rate_limit_usage(&repo, &alice)
+        .await
+        .expect("read the usage");
+    for bucket in ["hourly", "daily", "weekly", "monthly"] {
+        assert_eq!(
+            count(&items, "llm_call", bucket),
+            2,
+            "one report sent three times and a second report read as 2 calls in the {bucket} window"
+        );
+        assert_eq!(
+            count(&items, "llm_token", bucket),
+            200,
+            "one report sent three times and a second report read as 120 + 80 tokens in the {bucket} window"
+        );
+    }
+    assert_eq!(
+        receipts(&db.pool, &alice, key).await,
+        1,
+        "the report has one receipt"
+    );
+    db.remove().await;
+}
+
+#[tokio::test]
+async fn one_key_names_one_persons_report() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = RateLimitOverrideRepository::new(db.pool.clone());
+    let alice = consumer("receipt-alice");
+    let bob = consumer("receipt-bob");
+    let key = "conv-1:1765630000000:call-1";
+
+    for who in [&alice, &bob] {
+        let (status, body) = record_keyed(Some(&repo), Some(who.clone()), Some(key), 1, 10).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    for who in [&alice, &bob] {
+        let items = user_rate_limit_usage(&repo, who)
+            .await
+            .expect("read the usage");
+        assert_eq!(
+            count(&items, "llm_call", "hourly"),
+            1,
+            "{}'s report is charged although another person's report used the same key",
+            who.sub
+        );
+    }
+    db.remove().await;
+}
+
+#[tokio::test]
+async fn a_report_with_no_or_a_malformed_idempotency_key_is_refused() {
+    let alice = consumer("receipt-alice");
+    let long = "k".repeat(201);
+    for key in [None, Some(""), Some("   "), Some(long.as_str())] {
+        let (status, body) = record_keyed(None, Some(alice.clone()), key, 1, 1).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "a report under Idempotency-Key {key:?} is refused: {body}"
+        );
+        assert_eq!(
+            body["error"],
+            "an Idempotency-Key of 1 to 200 visible characters is required"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_charge_and_its_receipt_commit_or_roll_back_together() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = RateLimitOverrideRepository::new(db.pool.clone());
+    let alice = consumer("receipt-alice");
+    let key = "conv-1:1765630000000:call-1";
+
+    // The store fails the token charge, after the call charge was written in
+    // the same report.
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_llm_token() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF NEW.resource_type = 'llm_token' THEN RAISE EXCEPTION 'the store is down'; END IF; \
+         RETURN NEW; END $$; \
+         CREATE TRIGGER refuse_llm_token BEFORE INSERT OR UPDATE ON rate_limit_counters \
+         FOR EACH ROW EXECUTE FUNCTION refuse_llm_token();",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("install the failing store");
+
+    let (status, body) = record_keyed(Some(&repo), Some(alice.clone()), Some(key), 1, 120).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let (calls,) = sqlx::query_as::<_, (i64,)>(
+        "SELECT COALESCE(SUM(counter), 0)::BIGINT FROM rate_limit_counters WHERE resource_type = 'llm_call'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("sum the call charges");
+    assert_eq!(
+        calls, 0,
+        "a report whose token charge failed left its call charge stored"
+    );
+    assert_eq!(
+        receipts(&db.pool, &alice, key).await,
+        0,
+        "a report whose charge failed left a receipt, so its retry would never be charged"
+    );
+
+    sqlx::raw_sql("DROP TRIGGER refuse_llm_token ON rate_limit_counters")
+        .execute(&db.pool)
+        .await
+        .expect("restore the store");
+    let (status, body) = record_keyed(Some(&repo), Some(alice.clone()), Some(key), 1, 120).await;
+    assert_eq!(status, StatusCode::OK, "the retry is charged: {body}");
+    let items = user_rate_limit_usage(&repo, &alice)
+        .await
+        .expect("read the usage");
+    assert_eq!(count(&items, "llm_call", "hourly"), 1);
+    assert_eq!(count(&items, "llm_token", "hourly"), 120);
+    assert_eq!(receipts(&db.pool, &alice, key).await, 1);
     db.remove().await;
 }
