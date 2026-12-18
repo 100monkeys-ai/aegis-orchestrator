@@ -645,6 +645,34 @@ mod tests {
         );
     }
 
+    /// The most a mount passes on in one write, its gathered bytes at the
+    /// threshold and one more kernel write, reaches the orchestrator in one
+    /// message: the service is built as the orchestrator builds it.
+    #[tokio::test]
+    async fn the_largest_write_a_mount_passes_on_reaches_the_orchestrator() {
+        let recording = Arc::new(Recording::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let service = FsalServiceServer::new(Recorder(recording.clone()));
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let backend = GrpcFsalBackend::connect(&format!("http://{address}"))
+            .await
+            .unwrap();
+        let handle = AegisFileHandle::new(ExecutionId::new(), VolumeId::new(), "/big");
+        let largest = vec![7u8; super::super::write_buffer::WRITE_BUFFER_FLUSH_AT + 128 * 1024];
+        let written = backend
+            .write(&handle, "/big", &FsalAccessPolicy::default(), 0, &largest)
+            .await;
+        assert_eq!(written.map_err(|e| e.to_string()), Ok(largest.len()));
+        assert_eq!(recording.writes.lock().len(), 1);
+    }
+
     /// An error the orchestrator answers is not a lost connection: it is
     /// reported, not sent again.
     #[test]

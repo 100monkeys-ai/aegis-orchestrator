@@ -25,6 +25,7 @@ use crate::domain::volume::VolumeId;
 use super::fsal_backend::{DirectFsalBackend, FsalBackend};
 
 use super::inode_table::{InodeTable, ROOT_INODE};
+use super::write_buffer::{WriteBuffers, WRITE_BUFFER_FLUSH_AT};
 
 use fuser::{
     AccessFlags, BsdFileFlags, Config as FuseConfig, Errno, FileAttr, FileHandle,
@@ -362,6 +363,7 @@ impl FuseFsalDaemon {
             last_completed_op_at: last_completed_op_at.clone(),
             in_flight_ops: in_flight_ops.clone(),
             degraded: degraded.clone(),
+            buffers: WriteBuffers::new(WRITE_BUFFER_FLUSH_AT),
         };
 
         // Spawn per-mount supervisor task. Detects stuck ops and marks the
@@ -489,6 +491,9 @@ struct FuseFsal {
     /// Once `true`, every callback short-circuits to EIO. Set by the supervisor
     /// task when ops have been stuck longer than [`STUCK_OP_THRESHOLD_MS`].
     degraded: Arc<AtomicBool>,
+    /// Each file's written bytes not yet passed on to the backend
+    /// (`write_buffer`).
+    buffers: WriteBuffers,
 }
 
 /// RAII guard that increments `in_flight_ops` on construction and updates
@@ -666,7 +671,7 @@ impl FuseFsal {
         )) {
             Ok(attrs) => {
                 metrics::counter!("aegis_fuse_operations_total", "operation" => "lookup", "result" => "success").increment(1);
-                Ok(self.convert_attrs(&attrs, child_ino))
+                Ok(self.with_pending_length(child_ino, self.convert_attrs(&attrs, child_ino)))
             }
             Err(e) => {
                 // Path exists (lookup succeeded) but stat failed — may be a race
@@ -732,6 +737,7 @@ impl FuseFsal {
     fn read_data(&self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
         debug!(ino = ino, offset = offset, size = size, "FUSE READ");
 
+        self.flush_file(ino)?;
         let (handle, path) = self.resolve_inode(ino).ok_or(Errno::ENOENT)?;
 
         match self.block_on(self.backend.read(
@@ -824,7 +830,7 @@ impl FuseFsal {
         )) {
             Ok(attrs) => {
                 metrics::counter!("aegis_fuse_operations_total", "operation" => "getattr", "result" => "success").increment(1);
-                Ok(self.convert_attrs(&attrs, ino))
+                Ok(self.with_pending_length(ino, self.convert_attrs(&attrs, ino)))
             }
             Err(e) => {
                 warn!(error = %e, ino = ino, path = %path, "FUSE getattr failed");
@@ -839,16 +845,34 @@ impl FuseFsal {
     fn write_data(&self, ino: u64, offset: u64, data: &[u8]) -> Result<u32, Errno> {
         debug!(ino = ino, offset = offset, len = data.len(), "FUSE WRITE");
 
-        let (handle, path) = self.resolve_inode(ino).ok_or(Errno::ENOENT)?;
+        self.resolve_inode(ino).ok_or(Errno::ENOENT)?;
+        self.buffers
+            .write(ino, offset, data, |at, bytes| self.pass_on(ino, at, bytes))?;
+        metrics::counter!("aegis_fuse_bytes_written_total").increment(data.len() as u64);
+        Ok(data.len() as u32)
+    }
 
+    /// Pass `data`, gathered for the inode `ino`, on to the backend at
+    /// `offset`, by the path the inode names now.
+    fn pass_on(&self, ino: u64, offset: u64, data: &[u8]) -> Result<(), Errno> {
+        let (handle, path) = self.resolve_inode(ino).ok_or(Errno::ENOENT)?;
         match self.block_on(
             self.backend
                 .write(&handle, &path, &self.context.policy, offset, data),
         ) {
-            Ok(bytes_written) => {
+            Ok(written) if written == data.len() => {
                 metrics::counter!("aegis_fuse_operations_total", "operation" => "write", "result" => "success").increment(1);
-                metrics::counter!("aegis_fuse_bytes_written_total").increment(bytes_written as u64);
-                Ok(bytes_written as u32)
+                Ok(())
+            }
+            Ok(written) => {
+                error!(
+                    ino = ino,
+                    written = written,
+                    len = data.len(),
+                    "FUSE write passed on short"
+                );
+                metrics::counter!("aegis_fuse_operations_total", "operation" => "write", "result" => "error").increment(1);
+                Err(Errno::EIO)
             }
             Err(e) => {
                 error!(error = %e, ino = ino, "FUSE write failed");
@@ -856,6 +880,28 @@ impl FuseFsal {
                 Err(fsal_error_to_errno(&e))
             }
         }
+    }
+
+    /// Pass the inode `ino`'s gathered bytes on: on `fsync`, on close, and
+    /// before anything else reads or sets the file.
+    fn flush_file(&self, ino: u64) -> Result<(), Errno> {
+        self.buffers
+            .flush(ino, |offset, data| self.pass_on(ino, offset, data))
+    }
+
+    /// Pass every file's gathered bytes on: before a rename, and at unmount.
+    fn flush_all_files(&self) -> Result<(), Errno> {
+        self.buffers
+            .flush_all(|ino, offset, data| self.pass_on(ino, offset, data))
+    }
+
+    /// `attr` of the inode `ino`, its length including its gathered bytes.
+    fn with_pending_length(&self, ino: u64, mut attr: FileAttr) -> FileAttr {
+        if let Some(end) = self.buffers.pending_end(ino) {
+            attr.size = attr.size.max(end);
+            attr.blocks = attr.size.div_ceil(512);
+        }
+        attr
     }
 
     /// SETATTR of the inode `ino`: a `size` sets the file's length through
@@ -874,6 +920,7 @@ impl FuseFsal {
         }
 
         let (handle, path) = self.resolve_inode(ino).ok_or(Errno::ENOENT)?;
+        self.flush_file(ino)?;
 
         if let Some(size) = size {
             if let Err(e) =
@@ -981,6 +1028,12 @@ impl FuseFsal {
             self.context.workflow_execution_id,
         )) {
             Ok(()) => {
+                if let Some(ino) = self
+                    .inode_table
+                    .find_by_path_hash(self.handle_for(&file_path).path_hash)
+                {
+                    self.buffers.discard(ino);
+                }
                 self.inode_table.forget(&file_path);
                 metrics::counter!("aegis_fuse_operations_total", "operation" => "unlink", "result" => "success").increment(1);
                 Ok(())
@@ -1066,6 +1119,11 @@ impl FuseFsal {
 
         let from_path = Self::child_path(&from_parent_path, name);
         let to_path = Self::child_path(&to_parent_path, newname);
+
+        // The storage moves what it holds: every file's gathered bytes are
+        // there first, the moved file's and those of any file under a moved
+        // directory.
+        self.flush_all_files()?;
 
         match self.block_on(self.backend.rename(
             self.context.execution_id,
@@ -1404,26 +1462,65 @@ impl Filesystem for FuseFsal {
         _lock_owner: LockOwner,
         reply: fuser::ReplyEmpty,
     ) {
-        // All FSAL writes are synchronous — the gRPC call to the storage
-        // backend completes before the FUSE write callback returns. There are
-        // no pending writes to drain, so flush is a no-op success.
+        // Every close of a file descriptor: the file's gathered bytes are
+        // passed on, and an error doing so is the error `close(2)` answers.
         let ino: u64 = ino.into();
-        debug!(ino = ino, "FUSE FLUSH (synchronous write path — no-op)");
-        metrics::counter!("aegis_fuse_operations_total", "operation" => "flush", "result" => "success").increment(1);
-        reply.ok();
+        debug!(ino = ino, "FUSE FLUSH");
+        let _guard = OpGuard::enter(self);
+        match self.flush_file(ino) {
+            Ok(()) => {
+                metrics::counter!("aegis_fuse_operations_total", "operation" => "flush", "result" => "success").increment(1);
+                reply.ok();
+            }
+            Err(errno) => {
+                metrics::counter!("aegis_fuse_operations_total", "operation" => "flush", "result" => "error").increment(1);
+                reply.error(errno);
+            }
+        }
+    }
+
+    fn fsync(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: fuser::ReplyEmpty,
+    ) {
+        let ino: u64 = ino.into();
+        debug!(ino = ino, "FUSE FSYNC");
+        let _guard = OpGuard::enter(self);
+        match self.flush_file(ino) {
+            Ok(()) => reply.ok(),
+            Err(errno) => reply.error(errno),
+        }
     }
 
     fn release(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         _fh: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         _flush: bool,
         reply: fuser::ReplyEmpty,
     ) {
-        reply.ok();
+        // The last close of the file: `flush` has passed its bytes on; any
+        // written since, through a descriptor shared by `mmap` or `fork`,
+        // are passed on here.
+        let _guard = OpGuard::enter(self);
+        match self.flush_file(ino.into()) {
+            Ok(()) => reply.ok(),
+            Err(errno) => reply.error(errno),
+        }
+    }
+
+    fn destroy(&mut self) {
+        // The mount is going away: every file's gathered bytes are passed on.
+        if let Err(errno) = self.flush_all_files() {
+            error!(errno = ?errno, "FUSE unmount could not pass written bytes on");
+        }
     }
 
     fn access(&self, _req: &Request, _ino: INodeNo, _mask: AccessFlags, reply: fuser::ReplyEmpty) {
@@ -1622,6 +1719,7 @@ mod tests {
             last_completed_op_at: Arc::new(AtomicU64::new(0)),
             in_flight_ops: Arc::new(AtomicU32::new(0)),
             degraded: Arc::new(AtomicBool::new(false)),
+            buffers: WriteBuffers::new(WRITE_BUFFER_FLUSH_AT),
         }
     }
 
@@ -1928,6 +2026,7 @@ mod tests {
             last_completed_op_at: Arc::new(AtomicU64::new(0)),
             in_flight_ops: Arc::new(AtomicU32::new(0)),
             degraded: Arc::new(AtomicBool::new(false)),
+            buffers: WriteBuffers::new(WRITE_BUFFER_FLUSH_AT),
         };
 
         mount
@@ -2053,6 +2152,7 @@ mod tests {
             last_completed_op_at: Arc::new(AtomicU64::new(0)),
             in_flight_ops: Arc::new(AtomicU32::new(0)),
             degraded: Arc::new(AtomicBool::new(false)),
+            buffers: WriteBuffers::new(WRITE_BUFFER_FLUSH_AT),
         };
 
         let ino: u64 = mount
@@ -2197,6 +2297,7 @@ mod handle_tests {
                 last_completed_op_at: Arc::new(AtomicU64::new(0)),
                 in_flight_ops: Arc::new(AtomicU32::new(0)),
                 degraded: Arc::new(AtomicBool::new(false)),
+                buffers: WriteBuffers::new(WRITE_BUFFER_FLUSH_AT),
             };
 
             Self {
@@ -2622,6 +2723,7 @@ mod inode_tests {
                 last_completed_op_at: Arc::new(AtomicU64::new(0)),
                 in_flight_ops: Arc::new(AtomicU32::new(0)),
                 degraded: Arc::new(AtomicBool::new(false)),
+                buffers: WriteBuffers::new(WRITE_BUFFER_FLUSH_AT),
             };
             Self { _rt: rt, mount }
         }
@@ -2794,5 +2896,470 @@ mod inode_tests {
             mount.lookup_entry(ROOT_INODE, "lib").is_err(),
             "lib is still there after its RMDIR"
         );
+    }
+
+    /// Per-file write buffering (`storage-faults`, 2026-12-12): what a
+    /// file's writes leave in storage, through a mount over a backend held
+    /// in memory.
+    mod write_buffering {
+        use super::*;
+        use crate::domain::storage::FileType;
+        use std::sync::Mutex as StdMutex;
+
+        /// Files in memory, recording every write passed on to them.
+        #[derive(Default)]
+        struct Files {
+            bytes: StdMutex<HashMap<String, Vec<u8>>>,
+            writes: StdMutex<Vec<(String, u64, usize)>>,
+            /// Refuse every write, as storage over its quota does.
+            refuse: AtomicBool,
+        }
+
+        impl Files {
+            fn of(&self, path: &str) -> Option<Vec<u8>> {
+                self.bytes.lock().unwrap().get(path).cloned()
+            }
+            fn writes_to(&self, path: &str) -> usize {
+                self.writes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(p, _, _)| p == path)
+                    .count()
+            }
+        }
+
+        struct MemoryBackend(Arc<Files>);
+
+        fn attributes_of(size: u64, file_type: FileType) -> FileAttributes {
+            FileAttributes {
+                file_type,
+                size,
+                mtime: 0,
+                atime: 0,
+                ctime: 0,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                nlink: 1,
+            }
+        }
+
+        #[async_trait]
+        impl FsalBackend for MemoryBackend {
+            async fn getattr(
+                &self,
+                _: ExecutionId,
+                _: VolumeId,
+                path: &str,
+                _: u32,
+                _: u32,
+                _: Option<uuid::Uuid>,
+            ) -> Result<FileAttributes, FsalError> {
+                self.0
+                    .of(path)
+                    .map(|b| attributes_of(b.len() as u64, FileType::File))
+                    .ok_or_else(|| {
+                        FsalError::Storage(crate::domain::storage::StorageError::FileNotFound(
+                            path.to_string(),
+                        ))
+                    })
+            }
+            async fn lookup(
+                &self,
+                handle: &AegisFileHandle,
+                parent_path: &str,
+                name: &str,
+            ) -> Result<AegisFileHandle, FsalError> {
+                let path = FuseFsal::child_path(parent_path, name);
+                self.0
+                    .of(&path)
+                    .map(|_| {
+                        AegisFileHandle::new(
+                            *handle.execution_id().unwrap(),
+                            handle.volume_id,
+                            &path,
+                        )
+                    })
+                    .ok_or_else(|| {
+                        FsalError::Storage(crate::domain::storage::StorageError::FileNotFound(
+                            path.to_string(),
+                        ))
+                    })
+            }
+            async fn readdir(
+                &self,
+                _: ExecutionId,
+                _: VolumeId,
+                _: &str,
+                _: &FsalAccessPolicy,
+                _: Option<uuid::Uuid>,
+            ) -> Result<Vec<DirEntry>, FsalError> {
+                Ok(Vec::new())
+            }
+            async fn read(
+                &self,
+                _: &AegisFileHandle,
+                path: &str,
+                _: &FsalAccessPolicy,
+                offset: u64,
+                size: usize,
+            ) -> Result<Vec<u8>, FsalError> {
+                let bytes = self.0.of(path).unwrap_or_default();
+                let start = (offset as usize).min(bytes.len());
+                let end = (start + size).min(bytes.len());
+                Ok(bytes[start..end].to_vec())
+            }
+            async fn write(
+                &self,
+                _: &AegisFileHandle,
+                path: &str,
+                _: &FsalAccessPolicy,
+                offset: u64,
+                data: &[u8],
+            ) -> Result<usize, FsalError> {
+                if self.0.refuse.load(Ordering::SeqCst) {
+                    return Err(FsalError::QuotaExceeded {
+                        requested_bytes: data.len() as u64,
+                        available_bytes: 0,
+                    });
+                }
+                let mut files = self.0.bytes.lock().unwrap();
+                let bytes = files.entry(path.to_string()).or_default();
+                let end = offset as usize + data.len();
+                if bytes.len() < end {
+                    bytes.resize(end, 0);
+                }
+                bytes[offset as usize..end].copy_from_slice(data);
+                self.0
+                    .writes
+                    .lock()
+                    .unwrap()
+                    .push((path.to_string(), offset, data.len()));
+                Ok(data.len())
+            }
+            async fn truncate(
+                &self,
+                _: &AegisFileHandle,
+                path: &str,
+                _: &FsalAccessPolicy,
+                size: u64,
+            ) -> Result<(), FsalError> {
+                self.0
+                    .bytes
+                    .lock()
+                    .unwrap()
+                    .entry(path.to_string())
+                    .or_default()
+                    .resize(size as usize, 0);
+                Ok(())
+            }
+            async fn create_file(
+                &self,
+                execution_id: ExecutionId,
+                volume_id: VolumeId,
+                path: &str,
+                _: &FsalAccessPolicy,
+                _: Option<uuid::Uuid>,
+            ) -> Result<AegisFileHandle, FsalError> {
+                self.0
+                    .bytes
+                    .lock()
+                    .unwrap()
+                    .insert(path.to_string(), Vec::new());
+                Ok(AegisFileHandle::new(execution_id, volume_id, path))
+            }
+            async fn create_directory(
+                &self,
+                _: ExecutionId,
+                _: VolumeId,
+                _: &str,
+                _: &FsalAccessPolicy,
+                _: Option<uuid::Uuid>,
+            ) -> Result<(), FsalError> {
+                Ok(())
+            }
+            async fn delete_file(
+                &self,
+                _: ExecutionId,
+                _: VolumeId,
+                path: &str,
+                _: &FsalAccessPolicy,
+                _: Option<uuid::Uuid>,
+            ) -> Result<(), FsalError> {
+                self.0.bytes.lock().unwrap().remove(path);
+                Ok(())
+            }
+            async fn delete_directory(
+                &self,
+                _: ExecutionId,
+                _: VolumeId,
+                _: &str,
+                _: &FsalAccessPolicy,
+                _: Option<uuid::Uuid>,
+            ) -> Result<(), FsalError> {
+                Ok(())
+            }
+            async fn rename(
+                &self,
+                _: ExecutionId,
+                _: VolumeId,
+                from_path: &str,
+                to_path: &str,
+                _: &FsalAccessPolicy,
+                _: Option<uuid::Uuid>,
+            ) -> Result<(), FsalError> {
+                let mut files = self.0.bytes.lock().unwrap();
+                let moved = files.remove(from_path).ok_or_else(|| {
+                    FsalError::Storage(crate::domain::storage::StorageError::FileNotFound(
+                        from_path.to_string(),
+                    ))
+                })?;
+                files.insert(to_path.to_string(), moved);
+                Ok(())
+            }
+        }
+
+        /// A mount over `files`, passing a file's gathered bytes on at
+        /// `flush_at`.
+        fn mount_over(
+            files: &Arc<Files>,
+            rt: &tokio::runtime::Runtime,
+            flush_at: usize,
+        ) -> FuseFsal {
+            FuseFsal {
+                backend: Arc::new(MemoryBackend(files.clone())),
+                context: FuseVolumeContext {
+                    execution_id: ExecutionId::new(),
+                    volume_id: VolumeId::new(),
+                    workflow_execution_id: None,
+                    container_uid: 0,
+                    container_gid: 0,
+                    policy: FsalAccessPolicy {
+                        read: vec!["/*".to_string()],
+                        write: vec!["/*".to_string()],
+                    },
+                },
+                inode_table: Arc::new(InodeTable::new()),
+                runtime: rt.handle().clone(),
+                last_completed_op_at: Arc::new(AtomicU64::new(0)),
+                in_flight_ops: Arc::new(AtomicU32::new(0)),
+                degraded: Arc::new(AtomicBool::new(false)),
+                buffers: WriteBuffers::new(flush_at),
+            }
+        }
+
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("runtime")
+        }
+
+        /// A pseudo-random sequence, the same on every run.
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self, below: u64) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (self.0 >> 33) % below.max(1)
+            }
+        }
+
+        /// The checkout of `storage-faults`: a 12.4 MB file arrived as 759
+        /// writes of 16 KiB, each a round trip. Written in 16 KiB pieces, a
+        /// file reaches storage in a few writes, byte for byte.
+        #[test]
+        fn a_file_written_in_small_pieces_reaches_storage_in_a_few_writes() {
+            let rt = runtime();
+            let files = Arc::new(Files::default());
+            let mount = mount_over(&files, &rt, WRITE_BUFFER_FLUSH_AT);
+            let ino = mount
+                .create_entry(ROOT_INODE, "catalog.json")
+                .unwrap()
+                .ino
+                .0;
+            let mut want = Vec::new();
+            for i in 0..759u64 {
+                let piece: Vec<u8> = (0..16 * 1024).map(|j| ((i * 31 + j) % 251) as u8).collect();
+                assert_eq!(
+                    mount.write_data(ino, i * 16 * 1024, &piece).unwrap(),
+                    piece.len() as u32
+                );
+                want.extend_from_slice(&piece);
+            }
+            mount
+                .flush_file(ino)
+                .expect("the close passes every byte on");
+            assert_eq!(files.of("/catalog.json").unwrap(), want);
+            let writes = files.writes_to("/catalog.json");
+            let at_most = want.len().div_ceil(WRITE_BUFFER_FLUSH_AT);
+            assert!(
+                writes <= at_most,
+                "759 writes of 16 KiB reached storage as {writes} writes, not at most {at_most}"
+            );
+        }
+
+        /// Random writes at random offsets, overlapping one another, with
+        /// truncates between them: every read through the mount, and the
+        /// file in storage after its close, are what was written.
+        #[test]
+        fn random_overlapping_writes_and_truncates_read_back_as_written() {
+            let rt = runtime();
+            let files = Arc::new(Files::default());
+            let mount = mount_over(&files, &rt, 4096);
+            let ino = mount.create_entry(ROOT_INODE, "random.bin").unwrap().ino.0;
+            let mut model: Vec<u8> = Vec::new();
+            let mut rng = Lcg(0x5eed);
+            for step in 0..2000u64 {
+                match rng.next(10) {
+                    0 => {
+                        let size = rng.next(20_000);
+                        mount.set_attributes(ino, Some(size)).unwrap();
+                        model.resize(size as usize, 0);
+                    }
+                    1 | 2 => {
+                        let offset = rng.next(model.len() as u64 + 1);
+                        let size = rng.next(5000) as u32 + 1;
+                        let read = mount.read_data(ino, offset, size).unwrap();
+                        let end = (offset as usize + size as usize).min(model.len());
+                        assert_eq!(read, model[offset as usize..end], "read {step} differs");
+                    }
+                    3 => {
+                        let size = mount.attributes(ino).unwrap().size;
+                        assert_eq!(size, model.len() as u64, "length at step {step} differs");
+                    }
+                    _ => {
+                        // Mostly continuing the last write, sometimes not.
+                        let offset = if rng.next(3) == 0 {
+                            rng.next(model.len() as u64 + 2000)
+                        } else {
+                            model.len() as u64
+                        };
+                        let len = rng.next(3000) as usize + 1;
+                        let data: Vec<u8> = (0..len).map(|_| rng.next(256) as u8).collect();
+                        mount.write_data(ino, offset, &data).unwrap();
+                        let end = offset as usize + len;
+                        if model.len() < end {
+                            model.resize(end, 0);
+                        }
+                        model[offset as usize..end].copy_from_slice(&data);
+                    }
+                }
+            }
+            mount.flush_file(ino).unwrap();
+            assert_eq!(files.of("/random.bin").unwrap(), model);
+        }
+
+        /// A process that dies before closing a file loses only that file's
+        /// bytes not yet passed on: a closed file, a synced file, and the
+        /// bytes of the open file passed on at the threshold are all in
+        /// storage.
+        #[test]
+        fn a_crash_before_close_loses_only_the_unflushed_bytes_of_that_file() {
+            let rt = runtime();
+            let files = Arc::new(Files::default());
+            let mount = mount_over(&files, &rt, 64 * 1024);
+
+            let closed = mount.create_entry(ROOT_INODE, "closed").unwrap().ino.0;
+            mount.write_data(closed, 0, &[1; 10_000]).unwrap();
+            mount.write_data(closed, 10_000, &[2; 10_000]).unwrap();
+            mount.flush_file(closed).unwrap();
+
+            let synced = mount.create_entry(ROOT_INODE, "synced").unwrap().ino.0;
+            mount.write_data(synced, 0, &[3; 5_000]).unwrap();
+            mount.flush_file(synced).unwrap(); // fsync
+
+            let open = mount.create_entry(ROOT_INODE, "open").unwrap().ino.0;
+            for i in 0..5u64 {
+                mount
+                    .write_data(open, i * 16 * 1024, &[4; 16 * 1024])
+                    .unwrap();
+            }
+            // 80 KiB written: the first 64 KiB reached the threshold and were
+            // passed on; the last 16 KiB were not.
+
+            drop(mount); // the process dies: no close, no unmount
+
+            assert_eq!(
+                files.of("/closed").unwrap(),
+                [[1u8; 10_000], [2u8; 10_000]].concat()
+            );
+            assert_eq!(files.of("/synced").unwrap(), vec![3u8; 5_000]);
+            assert_eq!(files.of("/open").unwrap(), vec![4u8; 64 * 1024]);
+        }
+
+        /// What `fsync` and close promise is unchanged: when the storage
+        /// refuses the bytes, the flush answers the error.
+        #[test]
+        fn a_flush_answers_the_error_storage_answered() {
+            let rt = runtime();
+            let files = Arc::new(Files::default());
+            let mount = mount_over(&files, &rt, WRITE_BUFFER_FLUSH_AT);
+            let ino = mount.create_entry(ROOT_INODE, "full").unwrap().ino.0;
+            files.refuse.store(true, Ordering::SeqCst);
+            mount.write_data(ino, 0, b"no room").unwrap();
+            assert_eq!(
+                mount.flush_file(ino).err().map(i32::from),
+                Some(i32::from(Errno::ENOSPC))
+            );
+        }
+
+        /// A file's length and reads through the mount include its bytes not
+        /// yet passed on.
+        #[test]
+        fn a_files_length_and_reads_include_its_gathered_bytes() {
+            let rt = runtime();
+            let files = Arc::new(Files::default());
+            let mount = mount_over(&files, &rt, WRITE_BUFFER_FLUSH_AT);
+            let ino = mount.create_entry(ROOT_INODE, "f").unwrap().ino.0;
+            mount.write_data(ino, 0, b"hello ").unwrap();
+            mount.write_data(ino, 6, b"world").unwrap();
+            assert_eq!(mount.attributes(ino).unwrap().size, 11);
+            assert_eq!(mount.lookup_entry(ROOT_INODE, "f").unwrap().size, 11);
+            assert_eq!(mount.read_data(ino, 0, 64).unwrap(), b"hello world");
+        }
+
+        /// Renamed before its close (git's lock files are), a file keeps its
+        /// bytes; removed before it, its bytes are never written.
+        #[test]
+        fn a_renamed_file_keeps_its_bytes_and_a_removed_one_writes_none() {
+            let rt = runtime();
+            let files = Arc::new(Files::default());
+            let mount = mount_over(&files, &rt, WRITE_BUFFER_FLUSH_AT);
+            let ino = mount.create_entry(ROOT_INODE, "index.lock").unwrap().ino.0;
+            mount.write_data(ino, 0, b"index bytes").unwrap();
+            mount
+                .rename_entry(ROOT_INODE, "index.lock", ROOT_INODE, "index")
+                .unwrap();
+            mount.flush_file(ino).unwrap();
+            assert_eq!(files.of("/index").unwrap(), b"index bytes");
+            assert!(files.of("/index.lock").is_none());
+
+            let gone = mount.create_entry(ROOT_INODE, "gone").unwrap().ino.0;
+            mount.write_data(gone, 0, b"never").unwrap();
+            mount.remove_file(ROOT_INODE, "gone").unwrap();
+            mount.flush_all_files().unwrap();
+            assert!(files.of("/gone").is_none());
+            assert_eq!(files.writes_to("/gone"), 0);
+        }
+
+        /// Unmounted, a mount passes every file's gathered bytes on.
+        #[test]
+        fn an_unmount_passes_every_files_bytes_on() {
+            let rt = runtime();
+            let files = Arc::new(Files::default());
+            let mount = mount_over(&files, &rt, WRITE_BUFFER_FLUSH_AT);
+            let a = mount.create_entry(ROOT_INODE, "a").unwrap().ino.0;
+            let b = mount.create_entry(ROOT_INODE, "b").unwrap().ino.0;
+            mount.write_data(a, 0, b"aaa").unwrap();
+            mount.write_data(b, 0, b"bbb").unwrap();
+            mount.flush_all_files().unwrap();
+            assert_eq!(files.of("/a").unwrap(), b"aaa");
+            assert_eq!(files.of("/b").unwrap(), b"bbb");
+        }
     }
 }

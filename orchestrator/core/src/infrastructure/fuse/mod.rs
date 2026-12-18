@@ -35,3 +35,4 @@ pub mod daemon;
 pub mod fsal_backend;
 pub mod grpc_backend;
 mod inode_table;
+mod write_buffer;
