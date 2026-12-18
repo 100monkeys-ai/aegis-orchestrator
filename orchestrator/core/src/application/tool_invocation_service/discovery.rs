@@ -14,6 +14,7 @@ impl ToolInvocationService {
         &self,
         args: &mut Value,
         security_context: &crate::domain::security_context::SecurityContext,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
         _scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         // ADR-097: enforce tenant scope BEFORE consulting infrastructure so a
@@ -72,9 +73,10 @@ impl ToolInvocationService {
             include_platform_templates: include_templates,
         };
 
-        // Derive tier from the caller's SecurityContext name.
-        // Non-Zaru contexts (operators, service accounts) get Enterprise-level results.
-        let tier = crate::domain::iam::ZaruTier::from_security_context_name(&security_context.name)
+        // A person's search is held to their tier (AEGIS ADR-081, Update of
+        // 2026-12-12); a session with no person to its SecurityContext's, a
+        // non-Zaru context (operators, service accounts) at Enterprise level.
+        let tier = super::caller_tier(caller_identity, security_context)
             .unwrap_or(crate::domain::iam::ZaruTier::Enterprise);
 
         let response = discovery
@@ -141,6 +143,7 @@ impl ToolInvocationService {
         &self,
         args: &mut Value,
         security_context: &crate::domain::security_context::SecurityContext,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
         _scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         // ADR-097: enforce tenant scope BEFORE consulting infrastructure so a
@@ -195,9 +198,10 @@ impl ToolInvocationService {
             include_platform_templates: include_templates,
         };
 
-        // Derive tier from the caller's SecurityContext name.
-        // Non-Zaru contexts (operators, service accounts) get Enterprise-level results.
-        let tier = crate::domain::iam::ZaruTier::from_security_context_name(&security_context.name)
+        // A person's search is held to their tier (AEGIS ADR-081, Update of
+        // 2026-12-12); a session with no person to its SecurityContext's, a
+        // non-Zaru context (operators, service accounts) at Enterprise level.
+        let tier = super::caller_tier(caller_identity, security_context)
             .unwrap_or(crate::domain::iam::ZaruTier::Enterprise);
 
         let response = discovery

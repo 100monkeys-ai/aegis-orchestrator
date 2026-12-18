@@ -239,6 +239,7 @@ impl ToolInvocationService {
             run_profiles: None,
             operator_escalations: None,
             execution_repository: None,
+            person_tiers: None,
             goal_service: None,
             schedule_service: None,
             host_state_service: None,
@@ -393,6 +394,35 @@ impl ToolInvocationService {
     ) -> Self {
         self.operator_escalations = Some(service);
         self
+    }
+
+    /// AEGIS ADR-081, Update of 2026-12-12: read a calling person's tier
+    /// from the database, the one place it is decided.
+    pub fn with_person_tiers(
+        mut self,
+        tiers: Arc<dyn crate::application::person_tier::PersonTiers>,
+    ) -> Self {
+        self.person_tiers = Some(tiers);
+        self
+    }
+
+    /// The tier a call by `user_id` under `security_context` is held to: the
+    /// person's tier (AEGIS ADR-081, Update of 2026-12-12). On a node with
+    /// no database to read it from, the security context's tier, else Free.
+    pub(super) async fn person_tier(
+        &self,
+        user_id: &str,
+        security_context: &crate::domain::security_context::SecurityContext,
+    ) -> Result<crate::domain::iam::ZaruTier, SealSessionError> {
+        match &self.person_tiers {
+            Some(tiers) => tiers.tier_of(user_id).await.map_err(|e| {
+                SealSessionError::InternalError(format!("resolving the caller's tier: {e}"))
+            }),
+            None => Ok(crate::domain::iam::ZaruTier::from_security_context_name(
+                &security_context.name,
+            )
+            .unwrap_or(crate::domain::iam::ZaruTier::Free)),
+        }
     }
 
     /// AEGIS ADR-129 D17: the execution store the escalated all-tenant
@@ -979,23 +1009,22 @@ impl ToolInvocationService {
             .await?;
 
         // 5. Build caller identity from the session's user_id, if present.
-        let seal_caller_identity: Option<crate::domain::iam::UserIdentity> = session
-            .user_id
-            .as_ref()
-            .map(|uid| crate::domain::iam::UserIdentity {
-                sub: uid.clone(),
-                realm_slug: "zaru-consumer".to_string(),
-                email: None,
-                email_verified: false,
-                name: None,
-                identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
-                    zaru_tier: crate::domain::iam::ZaruTier::from_security_context_name(
-                        &security_context.name,
-                    )
-                    .unwrap_or(crate::domain::iam::ZaruTier::Free),
-                    tenant_id: tenant_id.clone(),
-                },
-            });
+        //    Its tier is the person's (AEGIS ADR-081, Update of 2026-12-12).
+        let seal_caller_identity: Option<crate::domain::iam::UserIdentity> =
+            match session.user_id.as_ref() {
+                Some(uid) => Some(crate::domain::iam::UserIdentity {
+                    sub: uid.clone(),
+                    realm_slug: "zaru-consumer".to_string(),
+                    email: None,
+                    email_verified: false,
+                    name: None,
+                    identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
+                        zaru_tier: self.person_tier(uid, &security_context).await?,
+                        tenant_id: tenant_id.clone(),
+                    },
+                }),
+                None => None,
+            };
 
         // 6. Build the authoritative TenantScope for this dispatch from the
         //    SEAL session's tenant + the reconstructed identity kind.
@@ -1378,7 +1407,8 @@ impl ToolInvocationService {
         // workflow's starter, and a service account with no workflow records
         // none (AEGIS ADR-132's Update, G2; `execution::person_sub`). A row
         // written before that rule may still hold the worker's subject.
-        let caller_identity: Option<crate::domain::iam::UserIdentity> = execution
+        // Its tier is set below, once the security context is loaded.
+        let mut caller_identity: Option<crate::domain::iam::UserIdentity> = execution
             .initiating_user_sub
             .as_ref()
             .map(|sub| crate::domain::iam::UserIdentity {
@@ -1415,6 +1445,23 @@ impl ToolInvocationService {
                     crate::domain::seal_session::InternalFailure::Server,
                 ))
             })?;
+
+        // The person's tier (AEGIS ADR-081, Update of 2026-12-12).
+        if let Some(identity) = caller_identity.as_mut() {
+            let tier = self
+                .person_tier(&identity.sub, &security_context)
+                .await
+                .map_err(|e| {
+                    e.answered(crate::domain::seal_session::CallerAnswer::Internal(
+                        crate::domain::seal_session::InternalFailure::Server,
+                    ))
+                })?;
+            if let crate::domain::iam::IdentityKind::ConsumerUser { zaru_tier, .. } =
+                &mut identity.identity_kind
+            {
+                *zaru_tier = tier;
+            }
+        }
 
         // Build the authoritative TenantScope for this internal dispatch from
         // the parent execution's tenant + the reconstructed caller identity.
@@ -3691,12 +3738,22 @@ impl ToolInvocationService {
                 Some(self.invoke_aegis_tools_search(args, security_context).await)
             }
             "aegis.agent.search" => Some(
-                self.invoke_aegis_agent_search_tool(args, security_context, tenant_scope)
-                    .await,
+                self.invoke_aegis_agent_search_tool(
+                    args,
+                    security_context,
+                    caller_identity,
+                    tenant_scope,
+                )
+                .await,
             ),
             "aegis.workflow.search" => Some(
-                self.invoke_aegis_workflow_search_tool(args, security_context, tenant_scope)
-                    .await,
+                self.invoke_aegis_workflow_search_tool(
+                    args,
+                    security_context,
+                    caller_identity,
+                    tenant_scope,
+                )
+                .await,
             ),
             "aegis.execute.intent" => Some(
                 self.invoke_aegis_execute_intent_for_goal(

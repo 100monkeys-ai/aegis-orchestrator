@@ -1,0 +1,159 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! # A person's tier: the one place it is decided
+//!
+//! Every limit and feature gate derived from a person's Zaru tier (git
+//! repository bindings, scripts, volumes and storage, canvas sessions, tool
+//! discovery, SEAL rate limits, the agent and execution quotas of a person's
+//! own tenant) resolves the tier here, from the database, at the moment it
+//! is needed (AEGIS ADR-081, Update of 2026-12-12).
+//!
+//! The rule is ADR-111 Phase 3's effective tier: the highest of the person's
+//! own subscription (their `u-{hex}` tenant's, when Active or Trialing) and
+//! the tier of every active team they are an active member of. So a limit
+//! set by a Business team reaches its members' personal workspaces.
+//! Jeshua, 2026-12-12: "I think all limits should trickle down from business
+//! to personal accounts." and "We may tighten this in the future, but for
+//! now it makes it coherent."
+//!
+//! A tier stored beside a credential when it was issued is never read for a
+//! limit: it goes stale the moment the person's subscription or memberships
+//! change. A Keycloak `zaru_tier` claim is the same rule's output written for
+//! clients ([`super::effective_tier_service`]); the orchestrator reads the
+//! database instead.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+use crate::domain::repository::RepositoryError;
+use crate::domain::team::{MembershipRepository, TeamRepository, TeamStatus};
+use crate::domain::tenancy::TenantTier;
+use crate::domain::tenant::TenantId;
+use crate::infrastructure::repositories::BillingRepository;
+
+/// Why a person's tier could not be resolved. A caller refuses the request
+/// rather than guess a tier.
+#[derive(Debug, thiserror::Error)]
+pub enum PersonTierError {
+    #[error("the person's tier could not be read: {0}")]
+    Repository(String),
+    #[error("not a person's id: {0}")]
+    NotAPerson(String),
+}
+
+impl From<RepositoryError> for PersonTierError {
+    fn from(e: RepositoryError) -> Self {
+        PersonTierError::Repository(e.to_string())
+    }
+}
+
+/// The source of a person's tier. Production is [`RepositoryPersonTiers`];
+/// tests substitute a table.
+#[async_trait]
+pub trait PersonTiers: Send + Sync {
+    /// The person's tier: the highest of their own subscription and their
+    /// active teams' tiers.
+    async fn tier_of(&self, user_id: &str) -> Result<ZaruTier, PersonTierError>;
+}
+
+/// Hold `identity` to its person's tier: a consumer's `zaru_tier`, whatever
+/// its credential carried (a token's claim), becomes the tier read now.
+/// Any other identity is unchanged.
+pub async fn hold_to_person_tier(
+    tiers: &dyn PersonTiers,
+    identity: &mut UserIdentity,
+) -> Result<(), PersonTierError> {
+    if let IdentityKind::ConsumerUser { zaru_tier, .. } = &mut identity.identity_kind {
+        *zaru_tier = tiers.tier_of(&identity.sub).await?;
+    }
+    Ok(())
+}
+
+/// The tier a person's own tenant (`u-{hex}`) is held to: its person's tier.
+/// `None` for any other tenant (a team's, an enterprise realm's, the
+/// system's), whose tier is its own subscription's.
+pub async fn tier_of_personal_tenant(
+    tiers: &dyn PersonTiers,
+    tenant_id: &TenantId,
+) -> Result<Option<ZaruTier>, PersonTierError> {
+    match tenant_id.consumer_user_sub() {
+        Some(user_id) => tiers.tier_of(&user_id).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The database's answer: the person's subscription, their memberships and
+/// their teams.
+pub struct RepositoryPersonTiers {
+    team_repo: Arc<dyn TeamRepository>,
+    membership_repo: Arc<dyn MembershipRepository>,
+    billing_repo: Arc<dyn BillingRepository>,
+}
+
+impl RepositoryPersonTiers {
+    pub fn new(
+        team_repo: Arc<dyn TeamRepository>,
+        membership_repo: Arc<dyn MembershipRepository>,
+        billing_repo: Arc<dyn BillingRepository>,
+    ) -> Self {
+        Self {
+            team_repo,
+            membership_repo,
+            billing_repo,
+        }
+    }
+}
+
+#[async_trait]
+impl PersonTiers for RepositoryPersonTiers {
+    async fn tier_of(&self, user_id: &str) -> Result<ZaruTier, PersonTierError> {
+        effective_tier(
+            self.team_repo.as_ref(),
+            self.membership_repo.as_ref(),
+            self.billing_repo.as_ref(),
+            user_id,
+        )
+        .await
+        .map(zaru_tier_of)
+    }
+}
+
+/// The rule (ADR-111 Phase 3): the person's own subscription tier, raised
+/// to the tier of each active team they are an active member of. Shared by
+/// [`RepositoryPersonTiers`] and the Keycloak claim's recompute, so the claim
+/// and every limit follow one rule.
+pub(crate) async fn effective_tier(
+    team_repo: &dyn TeamRepository,
+    membership_repo: &dyn MembershipRepository,
+    billing_repo: &dyn BillingRepository,
+    user_id: &str,
+) -> Result<TenantTier, PersonTierError> {
+    let personal_tenant = TenantId::for_consumer_user(user_id)
+        .map_err(|e| PersonTierError::NotAPerson(format!("{user_id}: {e}")))?;
+    let mut effective = match billing_repo.get_subscription(&personal_tenant).await? {
+        Some(sub) if sub.status.is_active_or_trialing() => sub.tier,
+        _ => TenantTier::Free,
+    };
+    for membership in membership_repo.find_active_for_user(user_id).await? {
+        let Some(team) = team_repo.find_by_id(&membership.team_id).await? else {
+            continue; // a dangling membership
+        };
+        if team.status == TeamStatus::Active && team.tier > effective {
+            effective = team.tier;
+        }
+    }
+    Ok(effective)
+}
+
+/// A tenant tier as the Zaru tier a person's limits are read for. The
+/// system tier is unlimited, as Enterprise is.
+pub fn zaru_tier_of(tier: TenantTier) -> ZaruTier {
+    match tier {
+        TenantTier::Free => ZaruTier::Free,
+        TenantTier::Pro => ZaruTier::Pro,
+        TenantTier::Business => ZaruTier::Business,
+        TenantTier::Enterprise | TenantTier::System => ZaruTier::Enterprise,
+    }
+}

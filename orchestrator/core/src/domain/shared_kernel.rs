@@ -220,6 +220,24 @@ impl TenantId {
         Self::new(slug)
     }
 
+    /// The person whose own tenant this is: the inverse of
+    /// [`Self::for_consumer_user`] for a `u-{32 hex}` slug, as the
+    /// hyphenated id that function was given. `None` for every other tenant.
+    pub fn consumer_user_sub(&self) -> Option<String> {
+        let hex = self.0.strip_prefix("u-")?;
+        if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(format!(
+            "{}-{}-{}-{}-{}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        ))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -290,4 +308,26 @@ pub enum TenantIdError {
     InvalidIssuerUrl(String),
     #[error("tenant id length {len} exceeds RFC-1123 label limit of 63 characters")]
     InvalidLength { len: usize },
+}
+
+#[cfg(test)]
+mod person_tenant_tests {
+    use super::TenantId;
+
+    /// A person's own tenant names its person; no other tenant does.
+    #[test]
+    fn a_personal_tenant_names_its_person() {
+        let sub = "d7f81700-35d3-49b6-b237-c391ccc19035";
+        let tenant = TenantId::for_consumer_user(sub).unwrap();
+        assert_eq!(tenant.consumer_user_sub().as_deref(), Some(sub));
+        for other in ["zaru-consumer", "aegis-system", "t-1234", "u-not-hex"] {
+            assert_eq!(
+                TenantId::from_realm_slug(other)
+                    .map(|t| t.consumer_user_sub())
+                    .unwrap_or(None),
+                None,
+                "{other}"
+            );
+        }
+    }
 }

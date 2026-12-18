@@ -180,6 +180,7 @@ pub(crate) async fn serve_with_teams(
             event_bus: Arc::new(EventBus::new(16)),
         },
         iam,
+        None,
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

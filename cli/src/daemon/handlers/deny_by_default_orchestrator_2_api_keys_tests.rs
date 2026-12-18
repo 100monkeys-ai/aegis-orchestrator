@@ -59,7 +59,6 @@ impl ApiKeyStore for Keys {
             status: "active".into(),
             tenant_id: row.tenant_id.clone(),
             aegis_role: row.aegis_role.clone(),
-            zaru_tier: row.zaru_tier.clone(),
             profile_id: row.profile_id,
             workspace_tenant_id: row.workspace_tenant_id.clone(),
         };

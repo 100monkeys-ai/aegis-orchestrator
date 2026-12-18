@@ -206,7 +206,10 @@ async fn e_a_schedules_fire_with_neither_profile_nor_contexts_reaches_no_connect
         None,
         None,
     );
-    let as_owner = schedule.owner.to_identity(&schedule.tenant_id).unwrap();
+    let as_owner = schedule
+        .owner
+        .to_identity(&schedule.tenant_id, ZaruTier::Pro)
+        .unwrap();
     starter.start(&schedule, &as_owner).await.expect("started");
     let input = f.runs.started.lock().unwrap()[0].input.clone();
     let mut wrong = Vec::new();

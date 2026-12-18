@@ -356,7 +356,24 @@ async fn registered_delivery(
             (StatusCode::OK, Json(json!({ "ignored": why }))).into_response()
         }
         Delivery::Start { workflow, input } => {
-            let owner = match registered.owner.to_identity(&guard.tenant_id) {
+            // The owner acts at their tier now (AEGIS ADR-081, Update of
+            // 2026-12-12).
+            let tier =
+                match (state.person_tiers.as_deref(), registered.owner.kind) {
+                    (
+                        Some(tiers),
+                        aegis_orchestrator_core::domain::schedule::OwnerKind::ConsumerUser,
+                    ) => match tiers.tier_of(&registered.owner.sub).await {
+                        Ok(tier) => tier,
+                        Err(e) => return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": "source_owner_tier", "message": e.to_string() })),
+                        )
+                            .into_response(),
+                    },
+                    _ => aegis_orchestrator_core::domain::iam::ZaruTier::Free,
+                };
+            let owner = match registered.owner.to_identity(&guard.tenant_id, tier) {
                 Ok(o) => o,
                 Err(e) => {
                     return (

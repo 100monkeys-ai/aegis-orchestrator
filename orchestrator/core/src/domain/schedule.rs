@@ -504,14 +504,14 @@ impl OwnerKind {
 }
 
 /// The owner's identity projection, as an API key keeps it: enough to act
-/// as the person without a live token (N1, N7).
+/// as the person without a live token (N1, N7). It keeps no tier: a run acts
+/// at its person's tier when it starts (AEGIS ADR-081, Update of
+/// 2026-12-12).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleOwner {
     pub sub: String,
     pub realm: String,
     pub kind: OwnerKind,
-    /// The consumer's tier claim (`free`, `pro`, …); `None` for a tenant user.
-    pub zaru_tier: Option<String>,
 }
 
 impl ScheduleOwner {
@@ -519,17 +519,15 @@ impl ScheduleOwner {
     /// no person is refused (N3).
     pub fn from_identity(identity: &UserIdentity) -> Result<Self, String> {
         match &identity.identity_kind {
-            IdentityKind::ConsumerUser { zaru_tier, .. } => Ok(Self {
+            IdentityKind::ConsumerUser { .. } => Ok(Self {
                 sub: identity.sub.clone(),
                 realm: identity.realm_slug.clone(),
                 kind: OwnerKind::ConsumerUser,
-                zaru_tier: Some(zaru_tier.to_claim_str().to_string()),
             }),
             IdentityKind::TenantUser { .. } => Ok(Self {
                 sub: identity.sub.clone(),
                 realm: identity.realm_slug.clone(),
                 kind: OwnerKind::TenantUser,
-                zaru_tier: None,
             }),
             IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. } => {
                 Err(OWNER_REFUSAL.to_string())
@@ -538,15 +536,16 @@ impl ScheduleOwner {
     }
 
     /// The owner's identity, rebuilt from the projection for a run started
-    /// in `tenant` (N7, N8).
-    pub fn to_identity(&self, tenant: &TenantId) -> Result<UserIdentity, String> {
+    /// in `tenant` (N7, N8); a consumer acts at `person_tier`, the person's
+    /// tier now ([`crate::application::person_tier`]).
+    pub fn to_identity(
+        &self,
+        tenant: &TenantId,
+        person_tier: ZaruTier,
+    ) -> Result<UserIdentity, String> {
         let identity_kind = match self.kind {
             OwnerKind::ConsumerUser => IdentityKind::ConsumerUser {
-                zaru_tier: self
-                    .zaru_tier
-                    .as_deref()
-                    .and_then(ZaruTier::from_claim)
-                    .unwrap_or(ZaruTier::Free),
+                zaru_tier: person_tier,
                 tenant_id: tenant.clone(),
             },
             OwnerKind::TenantUser => IdentityKind::TenantUser {
@@ -1255,7 +1254,7 @@ mod tests {
         );
         let rebuilt = schedule
             .owner
-            .to_identity(&schedule.tenant_id)
+            .to_identity(&schedule.tenant_id, ZaruTier::Pro)
             .expect("rebuilds");
         assert_eq!(rebuilt.sub, "owner");
         assert!(matches!(

@@ -231,12 +231,11 @@ impl ZaruTier {
 
     /// Convert to the canonical bare claim string (`"free"`, `"pro"`, …).
     ///
-    /// This is the inverse of [`ZaruTier::from_claim`] and is the value that
-    /// must be persisted in the `api_keys.zaru_tier` column so that
-    /// `identity_from_api_key` can round-trip it back into a `ZaruTier`.
-    /// Do **NOT** use [`ZaruTier::to_security_context_name`] for column
-    /// storage — that returns the `zaru-`-prefixed SEAL SecurityContext name
-    /// and will fail to parse on read-back.
+    /// This is the inverse of [`ZaruTier::from_claim`]: the value a token's
+    /// `zaru_tier` claim and the API-key validate answer carry. Do **NOT**
+    /// use [`ZaruTier::to_security_context_name`] for a claim — that returns
+    /// the `zaru-`-prefixed SEAL SecurityContext name and will fail to parse
+    /// on read-back.
     pub fn to_claim_str(&self) -> &'static str {
         match self {
             ZaruTier::Free => "free",
@@ -474,13 +473,10 @@ mod tests {
         assert_eq!(AegisRole::from_claim("unknown"), None);
     }
 
-    /// Regression for: `create_api_key_handler` was storing
-    /// `zaru_tier.to_security_context_name()` (e.g. `"zaru-pro"`) in the
-    /// `api_keys.zaru_tier` column, but `identity_from_api_key` reads it
-    /// back through `ZaruTier::from_claim`, which expects the bare claim
-    /// (`"pro"`). The mismatch silently degraded every consumer API key to
-    /// `ZaruTier::Free` and produced a malformed `"zaru-zaru-free"`
-    /// SecurityContext lookup → 401. This test pins the bare-claim contract.
+    /// The bare claim (`"pro"`), never the SecurityContext name
+    /// (`"zaru-pro"`), round-trips through `ZaruTier::from_claim`: a claim
+    /// written with the name once degraded every reader to
+    /// `ZaruTier::Free` and a malformed `"zaru-zaru-free"` context.
     #[test]
     fn zaru_tier_to_claim_str_roundtrips_via_from_claim() {
         for tier in [

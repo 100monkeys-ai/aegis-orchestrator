@@ -326,7 +326,6 @@ async fn create_writes_the_row_then_the_temporal_schedule() {
     );
     assert_eq!(schedule.state, ScheduleState::Active);
     assert_eq!(schedule.owner.sub, "owner");
-    assert_eq!(schedule.owner.zaru_tier.as_deref(), Some("pro"));
 }
 
 /// N5: when Temporal refuses, the row is taken back and the caller is told
@@ -1064,7 +1063,10 @@ async fn an_agent_run_starts_as_the_owner_with_the_schedules_choices() {
     let agent = AgentId::new();
     let starter = ServiceRunStarter::new(executions.clone(), Arc::new(OneAgent(agent)), None, None);
     let schedule = scheduled("agent", "mail-triage");
-    let owner = schedule.owner.to_identity(&schedule.tenant_id).unwrap();
+    let owner = schedule
+        .owner
+        .to_identity(&schedule.tenant_id, ZaruTier::Pro)
+        .unwrap();
     starter.start(&schedule, &owner).await.expect("started");
 
     let started = executions.started.lock().unwrap();
@@ -1101,7 +1103,10 @@ async fn an_unknown_agent_refuses_the_start() {
         None,
     );
     let schedule = scheduled("agent", "gone-agent");
-    let owner = schedule.owner.to_identity(&schedule.tenant_id).unwrap();
+    let owner = schedule
+        .owner
+        .to_identity(&schedule.tenant_id, ZaruTier::Pro)
+        .unwrap();
     assert_eq!(
         starter.start(&schedule, &owner).await,
         Err("Agent 'gone-agent' not found".to_string())
@@ -1120,7 +1125,10 @@ async fn a_workflow_run_starts_as_the_owner_with_the_schedules_choices() {
         None,
     );
     let schedule = scheduled("workflow", "email-inbox-triage");
-    let owner = schedule.owner.to_identity(&schedule.tenant_id).unwrap();
+    let owner = schedule
+        .owner
+        .to_identity(&schedule.tenant_id, ZaruTier::Pro)
+        .unwrap();
     starter.start(&schedule, &owner).await.expect("started");
     let started = workflows.started.lock().unwrap();
     let (tenant, request, identity) = &started[0];
@@ -1439,7 +1447,10 @@ async fn a_schedule_on_a_profile_fires_a_run_on_it_and_one_with_both_is_refused(
         None,
         None,
     );
-    let owner = schedule.owner.to_identity(&schedule.tenant_id).unwrap();
+    let owner = schedule
+        .owner
+        .to_identity(&schedule.tenant_id, ZaruTier::Pro)
+        .unwrap();
     starter.start(&schedule, &owner).await.expect("started");
     let started = executions.started.lock().unwrap();
     assert_eq!(

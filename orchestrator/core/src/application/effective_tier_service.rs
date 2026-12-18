@@ -45,7 +45,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::domain::events::DriftEvent;
-use crate::domain::team::{MembershipRepository, TeamId, TeamRepository, TeamStatus};
+use crate::domain::team::{MembershipRepository, TeamId, TeamRepository};
 use crate::domain::tenancy::TenantTier;
 use crate::domain::tenant::TenantId;
 use crate::infrastructure::event_bus::EventBus;
@@ -279,56 +279,20 @@ impl EffectiveTierService for StandardEffectiveTierService {
         Ok(effective)
     }
 
-    /// Compute (but do not sync) the effective tier for `user_id` from the
-    /// personal subscription + active colony memberships. Extracted as a pure
-    /// function for unit-testability and read-only authorization checks.
+    /// Compute (but do not sync) the effective tier for `user_id`: the one
+    /// rule every limit also reads, [`crate::application::person_tier`].
     async fn compute_effective_tier(
         &self,
         user_id: &str,
     ) -> Result<TenantTier, EffectiveTierError> {
-        // 1. Personal tier: look up the per-user consumer tenant subscription.
-        //    If none exists (free user) or the status is not Active/Trialing,
-        //    default to Free.
-        let personal_tenant = TenantId::for_consumer_user(user_id).map_err(|e| {
-            EffectiveTierError::Repository(format!("for_consumer_user({user_id}): {e}"))
-        })?;
-        let personal_tier = match self
-            .billing_repo
-            .get_subscription(&personal_tenant)
-            .await
-            .map_err(|e| EffectiveTierError::Repository(format!("get_subscription: {e}")))?
-        {
-            Some(sub) if sub.status.is_active_or_trialing() => sub.tier,
-            _ => TenantTier::Free,
-        };
-
-        // 2. Colony tiers: iterate active memberships, excluding suspended colonies.
-        let memberships = self
-            .membership_repo
-            .find_active_for_user(user_id)
-            .await
-            .map_err(|e| EffectiveTierError::Repository(format!("find_active_for_user: {e}")))?;
-
-        let mut effective = personal_tier;
-        for m in memberships {
-            let team = match self
-                .team_repo
-                .find_by_id(&m.team_id)
-                .await
-                .map_err(|e| EffectiveTierError::Repository(format!("team find_by_id: {e}")))?
-            {
-                Some(t) => t,
-                None => continue, // dangling membership — skip
-            };
-            if team.status != TeamStatus::Active {
-                continue;
-            }
-            if team.tier > effective {
-                effective = team.tier;
-            }
-        }
-
-        Ok(effective)
+        crate::application::person_tier::effective_tier(
+            self.team_repo.as_ref(),
+            self.membership_repo.as_ref(),
+            self.billing_repo.as_ref(),
+            user_id,
+        )
+        .await
+        .map_err(|e| EffectiveTierError::Repository(e.to_string()))
     }
 
     async fn recompute_for_team(&self, team_id: &TeamId) -> Result<(), EffectiveTierError> {
@@ -385,7 +349,9 @@ mod tests {
 
     use crate::domain::billing::{SubscriptionStatus, TenantSubscription};
     use crate::domain::repository::RepositoryError;
-    use crate::domain::team::{Membership, MembershipRole, MembershipStatus, Team, TeamSlug};
+    use crate::domain::team::{
+        Membership, MembershipRole, MembershipStatus, Team, TeamSlug, TeamStatus,
+    };
 
     // ── In-memory fakes ─────────────────────────────────────────────────────
 
@@ -858,5 +824,116 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(users, expected);
+    }
+
+    // ── A person's tier, as every limit reads it (AEGIS ADR-081, Update of
+    //    2026-12-12) ─────────────────────────────────────────────────────────
+
+    fn person_tiers(
+        team_repo: Arc<FakeTeamRepo>,
+        membership_repo: Arc<FakeMembershipRepo>,
+        billing_repo: Arc<FakeBillingRepo>,
+    ) -> crate::application::person_tier::RepositoryPersonTiers {
+        crate::application::person_tier::RepositoryPersonTiers::new(
+            team_repo,
+            membership_repo,
+            billing_repo,
+        )
+    }
+
+    /// Jeshua, 2026-12-12: "I think all limits should trickle down from
+    /// business to personal accounts." A person with no subscription of
+    /// their own in an active Business team is Business, and so is their
+    /// personal tenant: 20 git bindings, not Free's 1.
+    #[tokio::test]
+    async fn a_business_teams_member_is_business_in_their_personal_tenant() {
+        use crate::application::person_tier::{tier_of_personal_tenant, PersonTiers};
+        use crate::domain::git_repo_tier_limits::GitRepoTierLimits;
+        use crate::domain::iam::ZaruTier;
+        let team_repo = Arc::new(FakeTeamRepo::default());
+        let membership_repo = Arc::new(FakeMembershipRepo::default());
+        let team = mk_team(TenantTier::Business, TeamStatus::Active);
+        team_repo.save(&team).await.unwrap();
+        membership_repo.insert(mk_active_membership(team.id, USER_ID));
+        let tiers = person_tiers(
+            team_repo,
+            membership_repo,
+            Arc::new(FakeBillingRepo::default()),
+        );
+
+        assert_eq!(tiers.tier_of(USER_ID).await.unwrap(), ZaruTier::Business);
+        let personal = TenantId::for_consumer_user(USER_ID).unwrap();
+        let tier = tier_of_personal_tenant(&tiers, &personal)
+            .await
+            .unwrap()
+            .expect("a person's own tenant is held to its person's tier");
+        assert_eq!(tier, ZaruTier::Business);
+        assert_eq!(GitRepoTierLimits::for_tier(tier).max_bindings, Some(20));
+    }
+
+    /// A Free person in no team stays Free: one git binding.
+    #[tokio::test]
+    async fn a_free_person_in_no_team_stays_free() {
+        use crate::application::person_tier::PersonTiers;
+        use crate::domain::git_repo_tier_limits::GitRepoTierLimits;
+        use crate::domain::iam::ZaruTier;
+        let tiers = person_tiers(
+            Arc::new(FakeTeamRepo::default()),
+            Arc::new(FakeMembershipRepo::default()),
+            Arc::new(FakeBillingRepo::default()),
+        );
+        let tier = tiers.tier_of(USER_ID).await.unwrap();
+        assert_eq!(tier, ZaruTier::Free);
+        assert_eq!(GitRepoTierLimits::for_tier(tier).max_bindings, Some(1));
+    }
+
+    /// A suspended team lifts no one; a lapsed own subscription counts as
+    /// none.
+    #[tokio::test]
+    async fn a_suspended_team_and_a_lapsed_subscription_lift_no_one() {
+        use crate::application::person_tier::PersonTiers;
+        use crate::domain::iam::ZaruTier;
+        let team_repo = Arc::new(FakeTeamRepo::default());
+        let membership_repo = Arc::new(FakeMembershipRepo::default());
+        let billing_repo = Arc::new(FakeBillingRepo::default());
+        let team = mk_team(TenantTier::Business, TeamStatus::Suspended);
+        team_repo.save(&team).await.unwrap();
+        membership_repo.insert(mk_active_membership(team.id, USER_ID));
+        billing_repo.set(
+            &TenantId::for_consumer_user(USER_ID).unwrap(),
+            TenantTier::Pro,
+            SubscriptionStatus::Canceled,
+        );
+        let tiers = person_tiers(team_repo, membership_repo, billing_repo);
+        assert_eq!(tiers.tier_of(USER_ID).await.unwrap(), ZaruTier::Free);
+    }
+
+    /// The Keycloak claim's recompute and every limit read one rule.
+    #[tokio::test]
+    async fn the_claim_and_the_limits_read_one_rule() {
+        use crate::application::person_tier::{zaru_tier_of, PersonTiers};
+        let team_repo = Arc::new(FakeTeamRepo::default());
+        let membership_repo = Arc::new(FakeMembershipRepo::default());
+        let billing_repo = Arc::new(FakeBillingRepo::default());
+        let team = mk_team(TenantTier::Enterprise, TeamStatus::Active);
+        team_repo.save(&team).await.unwrap();
+        membership_repo.insert(mk_active_membership(team.id, USER_ID));
+        billing_repo.set(
+            &TenantId::for_consumer_user(USER_ID).unwrap(),
+            TenantTier::Pro,
+            SubscriptionStatus::Active,
+        );
+        let svc = build_service(
+            team_repo.clone(),
+            membership_repo.clone(),
+            billing_repo.clone(),
+            Arc::new(RecordingTierSync::default()),
+        );
+        let claim = svc.compute_effective_tier(USER_ID).await.unwrap();
+        let limits = person_tiers(team_repo, membership_repo, billing_repo)
+            .tier_of(USER_ID)
+            .await
+            .unwrap();
+        assert_eq!(zaru_tier_of(claim), limits);
     }
 }

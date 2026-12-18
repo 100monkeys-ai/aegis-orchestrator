@@ -5114,7 +5114,7 @@ async fn aegis_agent_search_rejects_cross_tenant_args() {
     });
 
     let err = service
-        .invoke_aegis_agent_search_tool(&mut args, &context, &scope)
+        .invoke_aegis_agent_search_tool(&mut args, &context, None, &scope)
         .await
         .expect_err("cross-tenant request must be rejected");
 
@@ -5146,7 +5146,7 @@ async fn aegis_workflow_search_rejects_cross_tenant_args() {
     });
 
     let err = service
-        .invoke_aegis_workflow_search_tool(&mut args, &context, &scope)
+        .invoke_aegis_workflow_search_tool(&mut args, &context, None, &scope)
         .await
         .expect_err("cross-tenant request must be rejected");
 

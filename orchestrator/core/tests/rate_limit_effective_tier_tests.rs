@@ -541,7 +541,6 @@ async fn a_pro_subscribers_schedule_stored_at_free_starts_after_11_today() {
         Utc::now(),
     )
     .unwrap();
-    assert_eq!(schedule.owner.zaru_tier.as_deref(), Some("free"));
     store.insert(&schedule).await.unwrap();
 
     let fire = service

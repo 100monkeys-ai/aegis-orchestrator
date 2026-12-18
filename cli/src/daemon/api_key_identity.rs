@@ -12,10 +12,16 @@
 //! ADR-129 D14); [`resolve_api_key`] also returns the key's id, its home
 //! tenant and the escalation, which `/v1/seal/attest` binds the session to
 //! (the record's Update U1). A role-bearing key is unchanged (D15).
+//!
+//! A person's key acts at the person's tier, read when the key is used
+//! ([`aegis_orchestrator_core::application::person_tier`], AEGIS ADR-081's
+//! Update of 2026-12-12): a key stores no tier, so a change of subscription
+//! or team reaches every key its person holds.
 
 use std::sync::Arc;
 
 use aegis_orchestrator_core::application::operator_escalation_service::OperatorEscalationService;
+use aegis_orchestrator_core::application::person_tier::PersonTiers;
 use aegis_orchestrator_core::domain::iam::{AegisRole, IdentityKind, UserIdentity, ZaruTier};
 use aegis_orchestrator_core::domain::operator_escalation::OperatorEscalation;
 use aegis_orchestrator_core::domain::tenant::TenantId;
@@ -25,9 +31,10 @@ use uuid::Uuid;
 
 use crate::daemon::handlers::api_keys::hash_key;
 
-/// The two queries the lookup makes: the active, unexpired `api_keys` row
-/// with this SHA-256 hash, and the active operator escalation of a key (AEGIS
-/// ADR-129 D14). Implemented by [`DaemonApiKeyLookup`]; handler tests
+/// The three queries the lookup makes: the active, unexpired `api_keys` row
+/// with this SHA-256 hash, the active operator escalation of a key (AEGIS
+/// ADR-129 D14), and the tier of the key's person (AEGIS ADR-081, Update of
+/// 2026-12-12). Implemented by [`DaemonApiKeyLookup`]; handler tests
 /// substitute a table.
 #[async_trait::async_trait]
 pub(crate) trait ApiKeyLookup: Send + Sync {
@@ -36,14 +43,17 @@ pub(crate) trait ApiKeyLookup: Send + Sync {
         &self,
         api_key_id: Uuid,
     ) -> Result<Option<OperatorEscalation>, String>;
+    async fn person_tier(&self, user_id: &str) -> Result<ZaruTier, String>;
 }
 
 /// The daemon's lookup: [`PostgresApiKeyRepository`], whose
 /// `find_by_key_hash` filters revoked and expired rows in SQL, and the
-/// operator escalation service, absent on a node without a database.
+/// operator escalation service, absent on a node without a database, and
+/// the persons' tiers.
 pub(crate) struct DaemonApiKeyLookup {
     keys: Arc<PostgresApiKeyRepository>,
     escalations: Option<Arc<OperatorEscalationService>>,
+    person_tiers: Arc<dyn PersonTiers>,
 }
 
 #[async_trait::async_trait]
@@ -67,18 +77,28 @@ impl ApiKeyLookup for DaemonApiKeyLookup {
             None => Ok(None),
         }
     }
+
+    async fn person_tier(&self, user_id: &str) -> Result<ZaruTier, String> {
+        self.person_tiers
+            .tier_of(user_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
 
-/// The daemon's lookup, from `AppState::api_key_repo` (absent when the node
-/// has no database) and `AppState::operator_escalations`.
+/// The daemon's lookup, from `AppState::api_key_repo` and
+/// `AppState::person_tiers` (both absent when the node has no database) and
+/// `AppState::operator_escalations`.
 pub(crate) fn lookup_from_repo(
     repo: Option<&Arc<PostgresApiKeyRepository>>,
     escalations: Option<&Arc<OperatorEscalationService>>,
+    person_tiers: Option<&Arc<dyn PersonTiers>>,
 ) -> Option<Arc<dyn ApiKeyLookup>> {
-    repo.map(|keys| {
+    repo.zip(person_tiers).map(|(keys, person_tiers)| {
         Arc::new(DaemonApiKeyLookup {
             keys: keys.clone(),
             escalations: escalations.cloned(),
+            person_tiers: person_tiers.clone(),
         }) as Arc<dyn ApiKeyLookup>
     })
 }
@@ -174,7 +194,6 @@ pub(crate) async fn resolve_api_key(
         user_id = %row.user_id,
         tenant_id = %row.tenant_id,
         has_aegis_role = row.aegis_role.is_some(),
-        has_zaru_tier = row.zaru_tier.is_some(),
         "API key row found"
     );
     let escalation = if row.aegis_role.is_none() {
@@ -230,11 +249,18 @@ pub(crate) async fn resolve_api_key(
                 return None;
             }
         };
-        let zaru_tier = row
-            .zaru_tier
-            .as_deref()
-            .and_then(ZaruTier::from_claim)
-            .unwrap_or(ZaruTier::Free);
+        let zaru_tier = match repo.person_tier(&row.user_id).await {
+            Ok(tier) => tier,
+            Err(e) => {
+                tracing::warn!(
+                    target: "aegis::auth::api_key",
+                    key_prefix = %prefix,
+                    error = %e,
+                    "the key's person's tier could not be read; refusing the key"
+                );
+                return None;
+            }
+        };
         IdentityKind::ConsumerUser {
             zaru_tier,
             tenant_id,
@@ -295,6 +321,11 @@ pub(crate) mod test_keys {
                 None => Ok(None),
             }
         }
+
+        /// Every person in the table is on Pro.
+        async fn person_tier(&self, _user_id: &str) -> Result<ZaruTier, String> {
+            Ok(ZaruTier::Pro)
+        }
     }
 
     /// An active row for `key`, created by `user` in `tenant`, with
@@ -317,11 +348,6 @@ pub(crate) mod test_keys {
             status: "active".to_string(),
             tenant_id: tenant.to_string(),
             aegis_role: aegis_role.map(str::to_string),
-            zaru_tier: if aegis_role.is_some() {
-                None
-            } else {
-                Some("pro".to_string())
-            },
             profile_id: None,
             workspace_tenant_id: tenant.to_string(),
         }
@@ -436,5 +462,81 @@ mod tests {
         );
         assert!(resolved.has_stored_role);
         assert!(resolved.escalation.is_none());
+    }
+
+    /// A person whose tier is not the one their key was made under: a
+    /// Business team's member. Their key acts at Business (AEGIS ADR-081,
+    /// Update of 2026-12-12), so a git binding is held to 20, not 1.
+    struct BusinessPerson(KeyTable);
+
+    #[async_trait::async_trait]
+    impl ApiKeyLookup for BusinessPerson {
+        async fn find_active_by_hash(&self, key_hash: &str) -> Result<Option<ApiKeyRow>, String> {
+            self.0.find_active_by_hash(key_hash).await
+        }
+        async fn active_escalation(
+            &self,
+            api_key_id: Uuid,
+        ) -> Result<Option<OperatorEscalation>, String> {
+            self.0.active_escalation(api_key_id).await
+        }
+        async fn person_tier(&self, user_id: &str) -> Result<ZaruTier, String> {
+            Ok(if user_id == CONSUMER_SUB {
+                ZaruTier::Business
+            } else {
+                ZaruTier::Free
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_persons_key_acts_at_the_persons_tier() {
+        use aegis_orchestrator_core::application::git_repo_service::zaru_tier_of;
+        use aegis_orchestrator_core::domain::git_repo_tier_limits::GitRepoTierLimits;
+        let lookup = BusinessPerson(KeyTable {
+            rows: vec![
+                key_row(CONSUMER_KEY, CONSUMER_SUB, &tenant(), None),
+                key_row("aegis_free-key", "free-person", &tenant(), None),
+            ],
+            escalations: None,
+        });
+
+        let business = identity_from_api_key(Some(&lookup), CONSUMER_KEY)
+            .await
+            .expect("the key resolves");
+        assert!(matches!(
+            business.identity_kind,
+            IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Business,
+                ..
+            }
+        ));
+        assert_eq!(
+            GitRepoTierLimits::for_tier(zaru_tier_of(Some(&business))).max_bindings,
+            Some(20)
+        );
+
+        let free = identity_from_api_key(Some(&lookup), "aegis_free-key")
+            .await
+            .expect("the key resolves");
+        assert_eq!(
+            GitRepoTierLimits::for_tier(zaru_tier_of(Some(&free))).max_bindings,
+            Some(1)
+        );
+    }
+
+    /// The validate answer, which the Zaru MCP server attests with, names
+    /// the person's tier now.
+    #[tokio::test]
+    async fn validate_answers_the_persons_tier() {
+        let lookup = BusinessPerson(KeyTable {
+            rows: vec![key_row(CONSUMER_KEY, CONSUMER_SUB, &tenant(), None)],
+            escalations: None,
+        });
+        let (status, body) =
+            crate::daemon::handlers::api_keys::validate_answer(Some(&lookup), None, CONSUMER_KEY)
+                .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body["zaru_tier"], "business");
     }
 }

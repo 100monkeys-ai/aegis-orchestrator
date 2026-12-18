@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::application::tool_approval_service::{ApprovedCallRunner, ToolApprovalError};
-use crate::domain::iam::{IdentityKind, TenantScope, UserIdentity, ZaruTier};
+use crate::domain::iam::{IdentityKind, TenantScope, UserIdentity};
 use crate::domain::tool_approval::{ToolApprovalId, ToolApprovalRequest};
 
 #[async_trait::async_trait]
@@ -48,8 +48,11 @@ impl ApprovedCallRunner for ToolInvocationService {
             email_verified: false,
             name: None,
             identity_kind: IdentityKind::ConsumerUser {
-                zaru_tier: ZaruTier::from_security_context_name(&security_context.name)
-                    .unwrap_or(ZaruTier::Free),
+                // The person's tier now (AEGIS ADR-081, Update of 2026-12-12).
+                zaru_tier: self
+                    .person_tier(&request.user_sub, &security_context)
+                    .await
+                    .map_err(|e| e.to_string())?,
                 tenant_id: request.tenant_id.clone(),
             },
         };
