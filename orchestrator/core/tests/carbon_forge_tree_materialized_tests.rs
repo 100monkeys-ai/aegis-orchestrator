@@ -26,7 +26,7 @@
 //! | X2: a refused mint refuses the run before it is persisted | `execution_token_refused_mint_refuses_the_run_before_it_is_persisted` |
 //! | X4: the terminal event revokes the child and deletes its secret | `execution_token_terminal_event_revokes_the_child_and_deletes_its_secret` |
 //! | X3: the child's secret is in no record or event | `execution_token_secret_is_in_no_serialized_execution_record_or_event` |
-//! | Carbon SCM R5.33a: the mint names the run's workflow | `execution_token_mint_names_the_run_s_workflow` |
+//! | Carbon Forge ADR-0222: the mint sends no `workflow` argument | `execution_token_mint_sends_no_workflow_argument` |
 
 mod carbon_forge_support;
 
@@ -422,11 +422,10 @@ async fn execution_token_is_minted_with_the_binding_before_the_tree_and_carries_
             "workspace_id": WORKSPACE,
             "tree_path": TREE_PATH,
             "lane_label": lane_of(run),
-            "workflow": "carbon-forge-start",
             "tools": ["blobs.get", "cortex.ground", "trees.materialize"],
             "lifetime_seconds": 86400
         }),
-        "X2: the mint does not name the run, its tree, its lane, its workflow, its declared tools and a day"
+        "X2: the mint does not name the run, its tree, its lane, its declared tools and a day"
     );
     assert!(
         started.binding.holds_child(run),
@@ -434,13 +433,14 @@ async fn execution_token_is_minted_with_the_binding_before_the_tree_and_carries_
     );
 }
 
-/// Carbon SCM R5.33a: a landing rule's gate is satisfied by a live
-/// approval from an execution of the gate workflow, and Carbon Forge knows
-/// the execution's workflow by the name its token was minted with. So a
-/// run of the workflow `ci` mints its token naming `ci`, beside the run,
-/// its tree and its lane, every other argument as the X2 test has them.
+/// Carbon Forge ADR-0222: `tokens.mint_execution` declares no `workflow`
+/// argument and refuses one it does not declare. A run's workflow reaches
+/// Carbon Forge only in what AEGIS signs for the mint, never as a name the
+/// caller asserts. So a run of the workflow `ci` mints its token with its
+/// run, tree and lane and no `workflow`, every other argument as the X2 test
+/// has them.
 #[tokio::test]
-async fn execution_token_mint_names_the_run_s_workflow() {
+async fn execution_token_mint_sends_no_workflow_argument() {
     let started = start_workflow_answering(workflow_named("ci"), README_BEFORE, |_| {}).await;
     let run = run_of(&started);
     let calls = calls_of(&started.calls);
@@ -451,6 +451,11 @@ async fn execution_token_mint_names_the_run_s_workflow() {
         .collect();
     assert_eq!(mints.len(), 1, "X2: the run's token was not minted once");
     assert_eq!(
+        mints[0].get("workflow"),
+        None,
+        "ADR-0222: the mint sent the undeclared argument `workflow`, which Carbon Forge refuses"
+    );
+    assert_eq!(
         mints[0],
         &json!({
             "execution_id": run,
@@ -458,11 +463,10 @@ async fn execution_token_mint_names_the_run_s_workflow() {
             "workspace_id": WORKSPACE,
             "tree_path": TREE_PATH,
             "lane_label": lane_of(run),
-            "workflow": "ci",
             "tools": ["blobs.get", "cortex.ground", "trees.materialize"],
             "lifetime_seconds": 86400
         }),
-        "R5.33a: the mint of a run of the workflow ci does not name ci beside its run, tree and lane"
+        "X2: the mint's arguments are not the run, its tree, its lane, its tools and its lifetime"
     );
 }
 
