@@ -364,7 +364,11 @@ pub(crate) async fn end_executions_cut_by_restart(
 pub(crate) fn pg_connect_options(
     url: &SensitiveUrl,
 ) -> std::result::Result<sqlx::postgres::PgConnectOptions, sqlx::Error> {
-    url.expose().parse()
+    use sqlx::ConnectOptions;
+    // Every statement's time, at TRACE, for `aegis_db_statement_duration_seconds`
+    // (`db_timing`); the log output's own filter keeps it out of the log.
+    let options: sqlx::postgres::PgConnectOptions = url.expose().parse()?;
+    Ok(options.log_statements(log::LevelFilter::Trace))
 }
 
 /// How long a pooled connection may sit unused before the pool checks it
@@ -400,6 +404,9 @@ pub(crate) fn core_pool_options_checking_after(
         .idle_timeout(POOL_IDLE_TIMEOUT)
         .max_lifetime(POOL_MAX_LIFETIME)
         .test_before_acquire(false)
+        // Every acquire's wait, at TRACE, for
+        // `aegis_db_pool_acquire_duration_seconds` (`db_timing`).
+        .acquire_time_level(log::LevelFilter::Trace)
         .before_acquire(move |conn, meta| {
             Box::pin(async move {
                 if meta.idle_for >= check_after {

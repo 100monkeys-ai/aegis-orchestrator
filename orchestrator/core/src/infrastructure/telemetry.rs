@@ -36,19 +36,7 @@ pub fn init_metrics(
         anyhow::anyhow!("Invalid metrics bind_address={bind_address} port={port}: {e}")
     })?;
 
-    PrometheusBuilder::new()
-        .with_http_listener(addr)
-        .set_buckets_for_metric(
-            Matcher::Suffix("_duration_seconds".to_string()),
-            &[
-                0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
-            ],
-        )?
-        .set_buckets_for_metric(
-            Matcher::Full("aegis_iteration_count".to_string()),
-            &[1.0, 2.0, 3.0, 5.0, 8.0, 10.0],
-        )?
-        .install()?;
+    prometheus_builder()?.with_http_listener(addr).install()?;
 
     // Register node metadata gauge
     metrics::gauge!(
@@ -86,6 +74,30 @@ pub fn node_info_labels(
         metrics::Label::new("version", version.to_string()),
         metrics::Label::new("commit", commit.unwrap_or("unknown").to_string()),
     ]
+}
+
+/// The exporter's histogram buckets, by metric name. A full-name matcher
+/// wins over a prefix, and a prefix over a suffix.
+pub fn prometheus_builder() -> anyhow::Result<PrometheusBuilder> {
+    Ok(PrometheusBuilder::new()
+        // Database timings: under a millisecond to a member's local pool,
+        // tens of ms across the WAN to the database (ADR-152).
+        .set_buckets_for_metric(
+            Matcher::Prefix("aegis_db_".to_string()),
+            &[
+                0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0,
+            ],
+        )?
+        .set_buckets_for_metric(
+            Matcher::Suffix("_duration_seconds".to_string()),
+            &[
+                0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+            ],
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("aegis_iteration_count".to_string()),
+            &[1.0, 2.0, 3.0, 5.0, 8.0, 10.0],
+        )?)
 }
 
 /// Registers the four intent execution pipeline metric descriptors defined in
@@ -352,5 +364,33 @@ mod tests {
         let results = [RELAY_RESULT_SUCCESS, RELAY_RESULT_ERROR];
         assert_eq!(directions.len(), 2);
         assert_eq!(results.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod db_bucket_tests {
+    /// A database timing is mostly under 5 ms from a member near its
+    /// database, and tens of ms over the WAN (ADR-152, PlanetScale about 33
+    /// ms away): its histograms resolve below 5 ms.
+    #[test]
+    fn database_timings_have_sub_five_millisecond_buckets() {
+        let recorder = super::prometheus_builder().unwrap().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            metrics::histogram!("aegis_db_statement_duration_seconds", "operation" => "select")
+                .record(0.0007);
+            metrics::histogram!("aegis_db_pool_acquire_duration_seconds").record(0.0007);
+        });
+        let scrape = handle.render();
+        for name in [
+            "aegis_db_statement_duration_seconds_bucket{operation=\"select\",le=\"0.001\"} 1",
+            "aegis_db_pool_acquire_duration_seconds_bucket{le=\"0.001\"} 1",
+            "aegis_db_pool_acquire_duration_seconds_bucket{le=\"0.0005\"} 0",
+        ] {
+            assert!(
+                scrape.contains(name),
+                "no `{name}` in the scrape:\n{scrape}"
+            );
+        }
     }
 }

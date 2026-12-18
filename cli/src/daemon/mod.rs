@@ -32,6 +32,7 @@ pub(crate) mod cluster_membership;
 pub(crate) mod container_helpers;
 #[cfg(test)]
 mod credential_log_tests;
+pub mod db_timing;
 pub mod edge_host;
 pub mod edge_hub;
 pub mod edge_lifecycle;

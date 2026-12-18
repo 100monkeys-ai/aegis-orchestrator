@@ -40,7 +40,7 @@ use opentelemetry_sdk::logs::SdkLoggerProvider;
 use std::path::PathBuf;
 use std::time::Duration;
 use tracing::{info, warn};
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
+use tracing_subscriber::{filter::FilterExt, layer::SubscriberExt, util::SubscriberInitExt, Layer};
 
 mod auth;
 mod commands;
@@ -454,9 +454,13 @@ async fn main() -> Result<()> {
 
 /// Initialize tracing subscriber for logging
 fn init_logging(level: &str, config: Option<&LoggingConfig>) -> Result<Option<SdkLoggerProvider>> {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .or_else(|_| tracing_subscriber::EnvFilter::try_new(level))
-        .context("Failed to create log filter")?;
+    // Each layer carries its own filter, so the database timing layer sees
+    // sqlx's TRACE timings that the log output and its export leave out.
+    let log_filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .or_else(|_| tracing_subscriber::EnvFilter::try_new(level))
+            .context("Failed to create log filter")
+    };
 
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_target(false)
@@ -465,7 +469,9 @@ fn init_logging(level: &str, config: Option<&LoggingConfig>) -> Result<Option<Sd
         .with_line_number(false)
         .compact();
 
-    let subscriber = tracing_subscriber::registry().with(filter).with(fmt_layer);
+    let subscriber = tracing_subscriber::registry()
+        .with(fmt_layer.with_filter(log_filter()?))
+        .with(daemon::db_timing::db_timing_layer());
 
     if let Some(cfg) = config {
         if let Some(endpoint) = &cfg.otlp_endpoint {
@@ -556,7 +562,7 @@ fn init_logging(level: &str, config: Option<&LoggingConfig>) -> Result<Option<Sd
             let min_level_filter = tracing_subscriber::EnvFilter::new(&cfg.min_level);
 
             subscriber
-                .with(otlp_layer.with_filter(min_level_filter))
+                .with(otlp_layer.with_filter(log_filter()?.and(min_level_filter)))
                 .init();
 
             return Ok(Some(provider));

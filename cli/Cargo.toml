@@ -58,6 +58,8 @@ dotenvy = "0.15"
 # Logging
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+# The level type sqlx's pool and statement logging take (sqlx 0.8 speaks `log`).
+log = "0.4"
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 opentelemetry = { workspace = true }
