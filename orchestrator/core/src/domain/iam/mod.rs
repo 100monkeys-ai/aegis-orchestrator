@@ -365,6 +365,30 @@ pub trait IdentityProvider: Send + Sync {
     fn known_realms(&self) -> Vec<IdentityRealm>;
 }
 
+// ── Domain Service: RealmFamilyDirectory ──────────────────────────────────
+
+/// The tenant or team a realm family's realm stands for (Zaru ADR-0088 Q4):
+/// `tenant-{slug}` an Enterprise tenant's realm, `team-{slug}` an
+/// Enterprise team's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FamilyRealmOwner<'a> {
+    Tenant(&'a str),
+    Team(&'a str),
+}
+
+/// Which tenants and teams this deployment holds, asked before a realm
+/// family's keys are fetched. The slug of a family realm comes from a token
+/// not yet verified, so it is checked against the tenants and teams held
+/// here: a made-up slug is refused with no request to Keycloak.
+#[async_trait]
+pub trait RealmFamilyDirectory: Send + Sync {
+    /// Whether the tenant or team is held here. Never calls Keycloak.
+    async fn holds(
+        &self,
+        owner: FamilyRealmOwner<'_>,
+    ) -> Result<bool, crate::domain::repository::RepositoryError>;
+}
+
 // ── Error Type ───────────────────────────────────────────────────────────────
 
 /// Errors from IAM token validation and identity resolution.

@@ -1068,6 +1068,27 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             // YAML-load path.
             let svc = StandardIamService::new(&resolved_iam, event_bus.clone())
                 .map_err(|e| anyhow::anyhow!("IAM service initialization failed: {e}"))?;
+            // A tenant-* or team-* realm's slug is checked against the
+            // tenants and teams held here before its keys are fetched (Zaru
+            // ADR-0088 Q4). With no database, every family realm's token is
+            // refused.
+            let svc = match db_pool.as_ref() {
+                Some(pool) => svc.with_family_directory(Arc::new(
+                    aegis_orchestrator_core::infrastructure::iam::RepositoryRealmFamilyDirectory::new(
+                        Arc::new(
+                            aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::PostgresTenantRepository::new(
+                                pool.clone(),
+                            ),
+                        ),
+                        Arc::new(
+                            aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
+                                pool.clone(),
+                            ),
+                        ),
+                    ),
+                )),
+                None => svc,
+            };
             Some(Arc::new(svc) as Arc<dyn IdentityProvider>)
         }
         None => None,

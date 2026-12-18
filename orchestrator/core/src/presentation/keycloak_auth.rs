@@ -592,3 +592,121 @@ mod request_path_logging_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod connection_resolve_route_tests {
+    use super::*;
+    use crate::domain::iam::{FamilyRealmOwner, RealmFamilyDirectory};
+    use crate::domain::node_config::{IamClaimsConfig, IamConfig, IamRealmConfig};
+    use crate::domain::repository::RepositoryError;
+    use crate::infrastructure::event_bus::EventBus;
+    use crate::infrastructure::iam::StandardIamService;
+    use base64::Engine;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::util::ServiceExt;
+
+    /// A deployment holding no tenant and no team.
+    struct NoTenantsOrTeams;
+
+    #[async_trait::async_trait]
+    impl RealmFamilyDirectory for NoTenantsOrTeams {
+        async fn holds(&self, _: FamilyRealmOwner<'_>) -> Result<bool, RepositoryError> {
+            Ok(false)
+        }
+    }
+
+    /// A connection-shaped token nobody signed, naming `iss`.
+    fn forged(iss: &str) -> String {
+        let part = |value: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+        };
+        format!(
+            "{}.{}.{}",
+            part(serde_json::json!({ "alg": "RS256", "typ": "JWT", "kid": "forged" })),
+            part(serde_json::json!({
+                "iss": iss,
+                "sub": "anyone",
+                "aud": "aegis-orchestrator",
+                "iat": 1_700_000_000_i64,
+                "exp": 4_102_444_800_i64,
+                "azp": "any-client",
+                "scope": "openid zaru-mcp",
+            })),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("not-a-signature"),
+        )
+    }
+
+    /// The Zaru MCP server sends a token it has not verified to the
+    /// connection resolve route. A forged token of a made-up tenant or team
+    /// realm is refused there before any request to Keycloak, and the
+    /// handler never runs (Zaru ADR-0088 Q4).
+    #[tokio::test]
+    async fn a_forged_family_token_on_the_resolve_route_reaches_neither_keycloak_nor_the_handler() {
+        let mut keycloak = mockito::Server::new_async().await;
+        let any_fetch = keycloak
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let family = |prefix: &str| IamRealmConfig {
+            slug: format!("{prefix}*"),
+            issuer_url: format!("https://auth.example.com/realms/{prefix}*").into(),
+            jwks_uri: format!(
+                "{}/realms/{prefix}*/protocol/openid-connect/certs",
+                keycloak.url()
+            )
+            .into(),
+            audience: "aegis-orchestrator".to_string(),
+            kind: "tenant".to_string(),
+            first_party_clients: vec![],
+        };
+        let config = IamConfig {
+            realms: vec![family("tenant-"), family("team-")],
+            jwks_cache_ttl_seconds: 300,
+            claims: IamClaimsConfig::default(),
+            keycloak_admin: None,
+            operator_escalation: Default::default(),
+        };
+        let iam = StandardIamService::new(&config, Arc::new(EventBus::with_default_capacity()))
+            .expect("the family config must build")
+            .with_family_directory(Arc::new(NoTenantsOrTeams));
+        let iam = Arc::new(iam) as Arc<dyn IdentityProvider>;
+
+        let reached = Arc::new(AtomicUsize::new(0));
+        let handler_reached = reached.clone();
+        let app = axum::Router::new()
+            .route(
+                CONNECTION_RESOLVE_PATH,
+                axum::routing::post(move || {
+                    let reached = handler_reached.clone();
+                    async move {
+                        reached.fetch_add(1, Ordering::SeqCst);
+                        "resolved"
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                iam,
+                iam_auth_middleware,
+            ));
+
+        for i in 0..20 {
+            for prefix in ["tenant", "team"] {
+                let token = forged(&format!(
+                    "https://auth.example.com/realms/{prefix}-made-up-{i}"
+                ));
+                let request = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(CONNECTION_RESOLVE_PATH)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap();
+                let status = app.clone().oneshot(request).await.unwrap().status();
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{prefix}-made-up-{i}");
+            }
+        }
+        assert_eq!(reached.load(Ordering::SeqCst), 0, "the handler never ran");
+        any_fetch.assert_async().await;
+    }
+}

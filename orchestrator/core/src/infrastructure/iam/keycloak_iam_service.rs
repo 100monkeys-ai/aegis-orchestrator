@@ -15,8 +15,8 @@
 
 use crate::domain::events::IamEvent;
 use crate::domain::iam::{
-    AegisRole, IamError, IdentityKind, IdentityProvider, IdentityRealm, RealmKind, UserIdentity,
-    ValidatedIdentityToken, ZaruTier,
+    AegisRole, FamilyRealmOwner, IamError, IdentityKind, IdentityProvider, IdentityRealm,
+    RealmFamilyDirectory, RealmKind, UserIdentity, ValidatedIdentityToken, ZaruTier,
 };
 use crate::domain::node_config::{IamClaimsConfig, IamConfig, IamRealmConfig};
 use crate::domain::secrets::SensitiveUrl;
@@ -216,6 +216,10 @@ pub struct StandardIamService {
     /// the configured Keycloak, trusted for MCP connections only (Zaru
     /// ADR-0088 Q4).
     families: Vec<RealmFamily>,
+    /// The tenants and teams this deployment holds: a family realm's slug
+    /// is checked here before its keys are fetched. Absent, every family
+    /// realm's token is refused.
+    family_directory: Option<Arc<dyn RealmFamilyDirectory>>,
     /// Realm slug → its own clients; a token of another client is accepted
     /// only as an MCP connection's (Zaru ADR-0088 O3). Absent or empty: any.
     first_party_clients: HashMap<String, Vec<String>>,
@@ -284,12 +288,57 @@ impl StandardIamService {
             realms,
             issuer_to_realm,
             families,
+            family_directory: None,
             first_party_clients,
             jwks_cache: Arc::new(RwLock::new(HashMap::new())),
             http_client,
             claims_config: config.claims.clone(),
             event_bus,
             cache_ttl: Duration::from_secs(config.jwks_cache_ttl_seconds),
+        })
+    }
+
+    /// Check every realm family's slug against `directory`, the tenants and
+    /// teams this deployment holds, before any of its keys are fetched.
+    pub fn with_family_directory(mut self, directory: Arc<dyn RealmFamilyDirectory>) -> Self {
+        self.family_directory = Some(directory);
+        self
+    }
+
+    /// Refuse a realm family's realm whose tenant or team this deployment
+    /// does not hold, before its keys are fetched (Zaru ADR-0088 Q4). The
+    /// slug comes from a token not yet verified, so a made-up one must cost
+    /// no request to Keycloak.
+    async fn require_held_family_realm(&self, realm: &IdentityRealm) -> Result<(), IamError> {
+        let slug = realm.realm_slug.as_str();
+        let owner = if let Some(tenant) = slug.strip_prefix("tenant-") {
+            Some(FamilyRealmOwner::Tenant(tenant))
+        } else {
+            slug.strip_prefix("team-").map(FamilyRealmOwner::Team)
+        };
+        let held = match (owner, &self.family_directory) {
+            (Some(owner), Some(directory)) => {
+                directory
+                    .holds(owner)
+                    .await
+                    .map_err(|e| IamError::JwksFetchFailed {
+                        realm: realm.realm_slug.clone(),
+                        reason: format!("the realm's tenant or team could not be checked: {e}"),
+                    })?
+            }
+            _ => false,
+        };
+        if held {
+            return Ok(());
+        }
+        self.event_bus
+            .publish_iam_event(IamEvent::TokenValidationFailed {
+                realm_slug: None,
+                reason: format!("No tenant or team holds realm {}", realm.realm_slug),
+                attempted_at: Utc::now(),
+            });
+        Err(IamError::UnknownIssuer {
+            issuer: realm.issuer_url.clone(),
         })
     }
 
@@ -674,6 +723,12 @@ impl IdentityProvider for StandardIamService {
                 issuer: unvalidated.iss.clone(),
             }
         })?;
+
+        // 3a. A realm family's realm only for a tenant or team held here,
+        // checked before any request to Keycloak.
+        if of_family {
+            self.require_held_family_realm(&realm).await?;
+        }
 
         // 4. Get JWKS for this realm
         let realm = &realm;
@@ -2232,6 +2287,24 @@ mod tests {
     const DCR_CLIENT: &str = "6a1f2c3d-0000-4000-8000-00000000c11e";
     const TENANT_ISSUER: &str = "https://auth.example.com/realms/tenant-t-acme";
 
+    /// The tenants (`tenant-{slug}`) and teams (`team-{slug}`) a test
+    /// deployment holds.
+    struct HeldRealms(Vec<&'static str>);
+
+    #[async_trait]
+    impl RealmFamilyDirectory for HeldRealms {
+        async fn holds(
+            &self,
+            owner: FamilyRealmOwner<'_>,
+        ) -> Result<bool, crate::domain::repository::RepositoryError> {
+            let realm = match owner {
+                FamilyRealmOwner::Tenant(slug) => format!("tenant-{slug}"),
+                FamilyRealmOwner::Team(slug) => format!("team-{slug}"),
+            };
+            Ok(self.0.iter().any(|held| *held == realm))
+        }
+    }
+
     /// zaru-consumer with its own clients named, and the team realm family.
     fn test_service_with_mcp_realms() -> StandardIamService {
         let config = IamConfig {
@@ -2271,7 +2344,12 @@ mod tests {
             operator_escalation: Default::default(),
         };
         let event_bus = Arc::new(EventBus::with_default_capacity());
-        StandardIamService::new(&config, event_bus).expect("the MCP realm config must build")
+        StandardIamService::new(&config, event_bus)
+            .expect("the MCP realm config must build")
+            .with_family_directory(Arc::new(HeldRealms(vec![
+                "tenant-t-acme",
+                "team-t-00000000-0000-4000-8000-0000000000aa",
+            ])))
     }
 
     /// The consumer realm's keys, and the team realm `tenant-t-acme`'s
@@ -2495,5 +2573,132 @@ mod tests {
             .validate_token(&token)
             .await
             .expect("no first-party list: unchanged");
+    }
+
+    // ── A realm family's slug is checked against the tenants and teams this
+    //    deployment holds before any JWKS fetch (Zaru ADR-0088 Q4) ─────────
+
+    /// The tenant and team realm families, their keys served from `jwks_base`.
+    fn test_service_with_family_jwks(jwks_base: &str) -> StandardIamService {
+        let family = |prefix: &str| IamRealmConfig {
+            slug: format!("{prefix}*"),
+            issuer_url: format!("https://auth.example.com/realms/{prefix}*").into(),
+            jwks_uri: format!("{jwks_base}/realms/{prefix}*/protocol/openid-connect/certs").into(),
+            audience: TEST_AUDIENCE.to_string(),
+            kind: "tenant".to_string(),
+            first_party_clients: vec![],
+        };
+        let config = IamConfig {
+            realms: vec![family("tenant-"), family("team-")],
+            jwks_cache_ttl_seconds: 300,
+            claims: IamClaimsConfig::default(),
+            keycloak_admin: None,
+            operator_escalation: Default::default(),
+        };
+        let event_bus = Arc::new(EventBus::with_default_capacity());
+        StandardIamService::new(&config, event_bus)
+            .expect("the family config must build")
+            .with_family_directory(Arc::new(HeldRealms(vec![
+                "team-t-00000000-0000-4000-8000-0000000000aa",
+            ])))
+    }
+
+    #[tokio::test]
+    async fn with_no_directory_every_family_realm_is_refused_unfetched() {
+        let mut keycloak = mockito::Server::new_async().await;
+        let any_fetch = keycloak
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let config = IamConfig {
+            realms: vec![IamRealmConfig {
+                slug: "team-*".to_string(),
+                issuer_url: "https://auth.example.com/realms/team-*".into(),
+                jwks_uri: format!(
+                    "{}/realms/team-*/protocol/openid-connect/certs",
+                    keycloak.url()
+                )
+                .into(),
+                audience: TEST_AUDIENCE.to_string(),
+                kind: "tenant".to_string(),
+                first_party_clients: vec![],
+            }],
+            jwks_cache_ttl_seconds: 300,
+            claims: IamClaimsConfig::default(),
+            keycloak_admin: None,
+            operator_escalation: Default::default(),
+        };
+        let event_bus = Arc::new(EventBus::with_default_capacity());
+        let service = StandardIamService::new(&config, event_bus).expect("the config must build");
+        let iss = format!("https://auth.example.com/realms/team-{TEAM}");
+        let token = sign_with_kid(token_claims(&iss, DCR_CLIENT, "openid zaru-mcp"), TEAM_KID);
+        let err = service
+            .validate_token(&token)
+            .await
+            .expect_err("no directory, no family realm");
+        assert!(matches!(err, IamError::UnknownIssuer { .. }), "got {err:?}");
+        any_fetch.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn made_up_family_slugs_cause_no_jwks_fetch() {
+        let mut keycloak = mockito::Server::new_async().await;
+        let any_fetch = keycloak
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let service = test_service_with_family_jwks(&keycloak.url());
+        for i in 0..50 {
+            for prefix in ["tenant", "team"] {
+                let iss = format!("https://auth.example.com/realms/{prefix}-made-up-{i}");
+                let token =
+                    sign_with_kid(token_claims(&iss, DCR_CLIENT, "openid zaru-mcp"), "any-kid");
+                let err = service
+                    .validate_token(&token)
+                    .await
+                    .expect_err("a realm of no tenant or team is not trusted");
+                assert!(
+                    matches!(err, IamError::UnknownIssuer { .. }),
+                    "{iss}: got {err:?}"
+                );
+            }
+        }
+        any_fetch.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_held_teams_realm_still_verifies_against_its_fetched_keys() {
+        let mut keycloak = mockito::Server::new_async().await;
+        let jwks = serde_json::json!({
+            "keys": [{
+                "kty": "RSA",
+                "kid": TEAM_KID,
+                "n": TEST_JWK_N,
+                "e": TEST_JWK_E,
+                "alg": "RS256",
+                "use": "sig",
+            }]
+        });
+        let team_fetch = keycloak
+            .mock(
+                "GET",
+                format!("/realms/team-{TEAM}/protocol/openid-connect/certs").as_str(),
+            )
+            .with_header("content-type", "application/json")
+            .with_body(jwks.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let service = test_service_with_family_jwks(&keycloak.url());
+        let iss = format!("https://auth.example.com/realms/team-{TEAM}");
+        let token = sign_with_kid(token_claims(&iss, DCR_CLIENT, "openid zaru-mcp"), TEAM_KID);
+        let validated = service
+            .validate_token(&token)
+            .await
+            .expect("a held team's connection token verifies");
+        assert_eq!(validated.identity.realm_slug, format!("team-{TEAM}"));
+        team_fetch.assert_async().await;
     }
 }
