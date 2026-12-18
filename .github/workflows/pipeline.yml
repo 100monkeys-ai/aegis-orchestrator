@@ -256,16 +256,16 @@ jobs:
         working-directory: aegis-orchestrator
         run: bats tests/install
 
-  # ── Stage 2: Build + Publish (only after ALL checks pass) ──────────────────
-  build-deploy:
-    name: Build & Publish
-    needs: [fmt, clippy, test, doc, shell]
+  # ── Stage 1b: the release binary, built alongside the checks ──────────────
+  # Compiling it takes as long as the tests, so it starts with them rather
+  # than after them; publishing below still waits for every check.
+  build:
+    name: Build release binary
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-22.04
 
     permissions:
       contents: read
-      packages: write
 
     steps:
       - name: Ensure TMPDIR
@@ -293,15 +293,55 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev
 
-      # Build the release binary using the persistent cargo cache
       - name: Build release binary
         working-directory: aegis-orchestrator
         run: cargo build --release --bin aegis --locked
 
+      - name: Upload release binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aegis-release-binary
+          path: aegis-orchestrator/target/release/aegis
+          if-no-files-found: error
+          retention-days: 1
+
+  # ── Stage 2: Publish (only after ALL checks pass and the binary is built) ──
+  build-deploy:
+    name: Build & Publish
+    needs: [fmt, clippy, test, doc, shell, build]
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-22.04
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Ensure TMPDIR
+        run: mkdir -p /home/runner/_work/_tmp
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: aegis-orchestrator
+          clean: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: 100monkeys-ai/aegis-proto
+          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          path: aegis-proto
+          clean: false
+
+      - name: Download release binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: aegis-release-binary
+          path: release-binary
+
       # Build the runtime Docker image locally with Podman
       - name: Build runtime image
         run: |
-          cp aegis-orchestrator/target/release/aegis ./aegis
+          install -m 0755 release-binary/aegis ./aegis
           podman build \
             -f aegis-orchestrator/docker/Dockerfile.runtime-slim \
             -t ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest \
