@@ -760,6 +760,7 @@ async fn harness(setup: Setup) -> Harness {
                 started_at: chrono::Utc::now(),
                 last_transition_at: chrono::Utc::now(),
                 initiating_user_sub: Some(USER.to_string()),
+                initiating_identity_kind: None,
             };
             crate::domain::repository::WorkflowExecutionRepository::save_for_tenant(
                 workflow_executions.as_ref(),

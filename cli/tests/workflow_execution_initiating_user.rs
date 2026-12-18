@@ -99,6 +99,20 @@ impl TestDb {
             .unwrap_or_else(|e| panic!("migration {version}: {e}"));
     }
 
+    /// Applies every shipped migration from `version` on, as an upgrade
+    /// of a database at `version - 1` does.
+    async fn upgrade_from(&self, version: i64) {
+        let mut versions: Vec<i64> = MIGRATOR
+            .iter()
+            .map(|m| m.version)
+            .filter(|v| *v >= version)
+            .collect();
+        versions.sort_unstable();
+        for v in versions {
+            self.apply(v).await;
+        }
+    }
+
     async fn remove(self) {
         self.pool.close().await;
         sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
@@ -137,6 +151,7 @@ fn execution(workflow: Uuid, starter: Option<&str>) -> WorkflowExecution {
         started_at: now,
         last_transition_at: now,
         initiating_user_sub: starter.map(str::to_string),
+        initiating_identity_kind: None,
     }
 }
 
@@ -181,6 +196,42 @@ async fn the_starter_round_trips_and_a_later_save_without_one_leaves_it() {
     db.remove().await;
 }
 
+/// AEGIS security-audits/015: the starter's identity kind round-trips, and a
+/// later save from an aggregate that carries none leaves it.
+#[tokio::test]
+async fn the_starters_identity_kind_round_trips_and_a_later_save_without_one_leaves_it() {
+    let Some(db) = TestDb::create(None).await else {
+        return;
+    };
+    let repo = PostgresWorkflowExecutionRepository::new(db.pool.clone());
+    let tenant = TenantId::new(TENANT).unwrap();
+    let workflow = insert_workflow(&db.pool).await;
+    let kind = aegis_orchestrator_core::domain::iam::IdentityKind::TenantUser {
+        tenant_slug: "acme".to_string(),
+    };
+
+    let mut started = execution(workflow, Some("u-tenant"));
+    started.initiating_identity_kind = Some(kind.clone());
+    repo.save_for_tenant(&tenant, &started).await.unwrap();
+    let read = repo
+        .find_by_id_for_tenant(&tenant, started.id)
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(read.initiating_identity_kind.as_ref(), Some(&kind));
+
+    started.initiating_identity_kind = None;
+    started.status = ExecutionStatus::Completed;
+    repo.save_for_tenant(&tenant, &started).await.unwrap();
+    let read = repo
+        .find_by_id_for_tenant(&tenant, started.id)
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(read.initiating_identity_kind, Some(kind));
+    db.remove().await;
+}
+
 #[tokio::test]
 async fn a_row_from_before_migration_041_reads_as_it_did_with_no_starter() {
     let Some(db) = TestDb::create(Some(41)).await else {
@@ -200,7 +251,7 @@ async fn a_row_from_before_migration_041_reads_as_it_did_with_no_starter() {
     .await
     .unwrap();
 
-    db.apply(41).await;
+    db.upgrade_from(41).await;
 
     let repo = PostgresWorkflowExecutionRepository::new(db.pool.clone());
     let read = repo

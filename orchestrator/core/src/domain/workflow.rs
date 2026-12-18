@@ -1938,6 +1938,15 @@ pub struct WorkflowExecution {
     /// row written before migration 041.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initiating_user_sub: Option<String>,
+
+    /// What kind of identity started this workflow execution, when a person
+    /// did: a tenant user, a consumer or an operator, never a service
+    /// account (AEGIS security-audits/015). An agent state the worker starts
+    /// is judged as this kind, so a manifest's `aegis-tenant-*` context runs
+    /// only for a workflow a tenant user started. `None` for a
+    /// system-started workflow and for a row written before migration 097.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiating_identity_kind: Option<crate::domain::iam::IdentityKind>,
 }
 
 impl WorkflowExecution {
@@ -1958,6 +1967,7 @@ impl WorkflowExecution {
             started_at: now,
             last_transition_at: now,
             initiating_user_sub: None,
+            initiating_identity_kind: None,
         }
     }
 

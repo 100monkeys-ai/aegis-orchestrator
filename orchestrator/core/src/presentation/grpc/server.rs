@@ -789,6 +789,12 @@ impl AegisRuntime for AegisRuntimeService {
                 DEFAULT_VALIDATION_TIMEOUT_SECS, // 300 second timeout
                 DEFAULT_VALIDATION_POLL_INTERVAL_MS, // 1000ms poll interval
                 &tenant_id,
+                // The worker names the workflow execution as the judged
+                // execution; a judge started top-level acts for its starter
+                // (AEGIS security-audits/015, C).
+                &crate::application::validation_service::JudgeAttribution::workflow_step(Some(
+                    exec_id.0,
+                )),
             )
             .await
         {
@@ -1702,6 +1708,17 @@ impl AegisRuntime for AegisRuntimeService {
             )
         };
 
+        // The workflow execution the handler belongs to (aegis-proto #41), so
+        // a handler with no parent acts for its starter (AEGIS
+        // security-audits/015, D).
+        let workflow_execution_id = req
+            .workflow_execution_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(uuid::Uuid::parse_str)
+            .transpose()
+            .map_err(|e| Status::invalid_argument(format!("Invalid workflow_execution_id: {e}")))?;
+
         match svc
             .invoke(
                 &handler_config,
@@ -1709,6 +1726,7 @@ impl AegisRuntime for AegisRuntimeService {
                 parent_execution_id.as_ref(),
                 &tenant_id,
                 req.intent.as_deref(),
+                workflow_execution_id,
             )
             .await
         {
@@ -3483,6 +3501,7 @@ mod tests {
                 _parent_execution_id: Option<&ExecutionId>,
                 _tenant_id: &TenantId,
                 _intent: Option<&str>,
+                _workflow_execution_id: Option<uuid::Uuid>,
             ) -> std::result::Result<Option<String>, OutputHandlerError> {
                 Ok(Some("stub-result".to_string()))
             }
@@ -3599,6 +3618,7 @@ mod tests {
                 parent_execution_id: Option<&ExecutionId>,
                 _tenant_id: &TenantId,
                 _intent: Option<&str>,
+                _workflow_execution_id: Option<uuid::Uuid>,
             ) -> std::result::Result<Option<String>, OutputHandlerError> {
                 assert!(
                     parent_execution_id.is_none(),
@@ -3653,6 +3673,75 @@ mod tests {
         }
     }
 
+    /// AEGIS security-audits/015, D: the workflow execution id the worker
+    /// sends (aegis-proto #41) reaches the output handler service, so a
+    /// handler with no parent acts for that workflow's starter.
+    #[tokio::test]
+    async fn invoke_output_handler_passes_the_workflow_execution_id_it_is_sent() {
+        use crate::application::output_handler_service::{
+            OutputHandlerError, OutputHandlerService,
+        };
+        use crate::domain::output_handler::OutputHandlerConfig;
+
+        struct RecordsWorkflow(Mutex<Vec<Option<uuid::Uuid>>>);
+        #[async_trait]
+        impl OutputHandlerService for RecordsWorkflow {
+            async fn invoke(
+                &self,
+                _config: &OutputHandlerConfig,
+                _final_output: &str,
+                _parent_execution_id: Option<&ExecutionId>,
+                _tenant_id: &TenantId,
+                _intent: Option<&str>,
+                workflow_execution_id: Option<uuid::Uuid>,
+            ) -> std::result::Result<Option<String>, OutputHandlerError> {
+                self.0.lock().unwrap().push(workflow_execution_id);
+                Ok(Some("ok".to_string()))
+            }
+        }
+
+        let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+            execution_id: ExecutionId::new(),
+            stream_events: Vec::new(),
+            persisted_execution: None,
+            tenant_lookups: Mutex::new(Vec::new()),
+        });
+        let validation_service = test_validation_service(execution_service.clone());
+        let handler = Arc::new(RecordsWorkflow(Mutex::new(Vec::new())));
+        let service = AegisRuntimeService::new(execution_service, validation_service)
+            .with_output_handler_service(handler.clone());
+        let workflow_execution_id = uuid::Uuid::new_v4();
+
+        for (sent, expected) in [
+            (
+                Some(workflow_execution_id.to_string()),
+                Some(workflow_execution_id),
+            ),
+            (Some(String::new()), None),
+            (None, None),
+        ] {
+            service
+                .invoke_output_handler(Request::new(InvokeOutputHandlerRequest {
+                    execution_id: String::new(),
+                    tenant_id: TenantId::system().to_string(),
+                    final_output: "hello".to_string(),
+                    handler_config_json: serde_json::json!({
+                        "type": "webhook",
+                        "url": "http://localhost:9999/hook",
+                        "method": "POST",
+                        "headers": {},
+                        "required": false
+                    })
+                    .to_string(),
+                    intent: None,
+                    workflow_execution_id: sent,
+                }))
+                .await
+                .expect("the handler runs");
+            assert_eq!(handler.0.lock().unwrap().pop(), Some(expected));
+        }
+    }
+
     /// Regression: when a valid agent execution ID is provided, it must be
     /// passed as `Some(&ExecutionId)` to the output handler service.
     #[tokio::test]
@@ -3677,6 +3766,7 @@ mod tests {
                 parent_execution_id: Option<&ExecutionId>,
                 _tenant_id: &TenantId,
                 _intent: Option<&str>,
+                _workflow_execution_id: Option<uuid::Uuid>,
             ) -> std::result::Result<Option<String>, OutputHandlerError> {
                 let parent = parent_execution_id.expect(
                     "non-empty execution_id in gRPC request must be passed as Some to invoke()",
@@ -4048,6 +4138,7 @@ mod tests {
                 _parent_execution_id: Option<&ExecutionId>,
                 tenant_id: &TenantId,
                 _intent: Option<&str>,
+                _workflow_execution_id: Option<uuid::Uuid>,
             ) -> std::result::Result<Option<String>, OutputHandlerError> {
                 self.tenants.lock().unwrap().push(tenant_id.to_string());
                 Ok(Some("dispatched".to_string()))

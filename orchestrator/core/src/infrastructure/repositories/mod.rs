@@ -1776,6 +1776,7 @@ mod tests {
             started_at: chrono::DateTime::from_timestamp(started_secs, 0).unwrap(),
             last_transition_at: chrono::DateTime::from_timestamp(started_secs, 0).unwrap(),
             initiating_user_sub: None,
+            initiating_identity_kind: None,
         }
     }
 

@@ -159,6 +159,7 @@ pub(crate) async fn execute_temporal_workflow_handler(
     Json(mut request): Json<StartWorkflowExecutionRequest>,
 ) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
     scope_guard.require("workflow:run")?;
+    workflow_run_caller(identity.as_ref().map(|identity| &identity.0), &mut request)?;
     // Audit 002 §4.8: NEVER trust body-supplied `tenant_id`. The authenticated
     // JWT identity is the only source of truth for the executing tenant.
     // A body that carries `tenant_id` for tenant-B while the JWT belongs to
@@ -215,6 +216,25 @@ pub(crate) async fn execute_temporal_workflow_handler(
 /// overwritten* with the JWT-derived tenant. Returning early without
 /// overwriting (e.g. via `get_or_insert_with`) lets a tenant-A caller
 /// execute under tenant-B's quota and security context.
+/// A workflow run acts as its caller, in the caller's context (AEGIS
+/// security-audits/015, G): the body's `security_context_name` is never
+/// trusted, and a run with no identity is answered 401.
+fn workflow_run_caller(
+    identity: Option<&UserIdentity>,
+    request: &mut StartWorkflowExecutionRequest,
+) -> Result<(), (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    let identity = identity.ok_or_else(|| {
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::Json(
+                serde_json::json!({"error": "a workflow run needs an authenticated caller"}),
+            ),
+        )
+    })?;
+    request.security_context_name = Some(identity.to_security_context_name());
+    Ok(())
+}
+
 fn resolve_execute_tenant(
     identity: Option<&UserIdentity>,
     workspace: Option<&TenantId>,
@@ -773,6 +793,54 @@ mod tests {
     use super::*;
     use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
     use aegis_orchestrator_core::domain::tenant::TenantId;
+
+    fn run_naming_context(context: Option<&str>) -> StartWorkflowExecutionRequest {
+        StartWorkflowExecutionRequest {
+            workflow_id: "outreach".to_string(),
+            input: serde_json::json!({}),
+            blackboard: None,
+            version: None,
+            tenant_id: None,
+            security_context_name: context.map(str::to_string),
+            intent: None,
+        }
+    }
+
+    /// AEGIS security-audits/015, G: a workflow run with no identity is
+    /// refused, never run in the operator's context.
+    #[test]
+    fn workflow_run_without_identity_is_refused() {
+        let mut request = run_naming_context(None);
+        let (status, _) =
+            workflow_run_caller(None, &mut request).expect_err("a run with no identity is refused");
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    /// AEGIS security-audits/015, G: the body's context is not trusted; the
+    /// run takes its caller's, whatever the body names or omits.
+    #[test]
+    fn a_body_security_context_is_not_trusted() {
+        let consumer = consumer_user_identity("u-consumer");
+        let tenant_user = tenant_user_identity("acme");
+        for (caller, expected) in [
+            (&consumer, "zaru-free"),
+            (&tenant_user, "aegis-tenant-user"),
+        ] {
+            for named in [
+                Some("aegis-system-operator"),
+                Some("aegis-tenant-user"),
+                None,
+            ] {
+                let mut request = run_naming_context(named);
+                workflow_run_caller(Some(caller), &mut request).unwrap();
+                assert_eq!(
+                    request.security_context_name.as_deref(),
+                    Some(expected),
+                    "{named:?}"
+                );
+            }
+        }
+    }
 
     fn tenant_user_identity(slug: &str) -> UserIdentity {
         UserIdentity {

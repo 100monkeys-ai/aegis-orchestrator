@@ -889,6 +889,11 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
         // states run act for this person (AEGIS ADR-132's Update, G2).
         workflow_execution.initiating_user_sub =
             crate::application::execution::person_sub(identity);
+        // And what kind of person (AEGIS security-audits/015), so a state's
+        // manifest naming the tenant users' context is judged by its starter.
+        workflow_execution.initiating_identity_kind = identity
+            .filter(|identity| crate::application::execution::person_sub(Some(identity)).is_some())
+            .map(|identity| identity.identity_kind.clone());
 
         // Step 3: Merge initial blackboard if provided
         if let Some(blackboard_map) = normalized_blackboard.clone() {
@@ -1327,6 +1332,10 @@ mod tests {
     }
 
     async fn started_by(identity: Option<&UserIdentity>) -> Option<String> {
+        started_record(identity).await.initiating_user_sub
+    }
+
+    async fn started_record(identity: Option<&UserIdentity>) -> WorkflowExecution {
         let workflow = build_test_workflow("outreach");
         let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
         workflow_repo
@@ -1365,7 +1374,36 @@ mod tests {
             .await
             .unwrap()
             .expect("the workflow execution is stored")
-            .initiating_user_sub
+    }
+
+    /// AEGIS security-audits/015: a workflow execution records what kind of
+    /// person started it, so a state's manifest naming the tenant users'
+    /// context is judged by its starter; a service account or no caller
+    /// records none.
+    #[tokio::test]
+    async fn a_workflow_execution_records_its_starters_identity_kind() {
+        let tenant_user_kind = crate::domain::iam::IdentityKind::TenantUser {
+            tenant_slug: "acme".to_string(),
+        };
+        let tenant_user = identity("u-tenant", tenant_user_kind.clone());
+        assert_eq!(
+            started_record(Some(&tenant_user))
+                .await
+                .initiating_identity_kind,
+            Some(tenant_user_kind)
+        );
+
+        let worker = identity(
+            "service-account-aegis-temporal-worker",
+            crate::domain::iam::IdentityKind::ServiceAccount {
+                client_id: "aegis-temporal-worker".to_string(),
+            },
+        );
+        assert_eq!(
+            started_record(Some(&worker)).await.initiating_identity_kind,
+            None
+        );
+        assert_eq!(started_record(None).await.initiating_identity_kind, None);
     }
 
     /// AEGIS ADR-132's Update, G2: a workflow execution records the person

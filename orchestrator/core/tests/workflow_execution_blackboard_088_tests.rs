@@ -25,8 +25,8 @@ use aegis_orchestrator_core::domain::repository::{
 };
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::{
-    StateKind, StateName, TransitionCondition, TransitionRule, Workflow, WorkflowExecution,
-    WorkflowMetadata, WorkflowSpec, WorkflowState,
+    StateKind, StateName, TransitionCondition, TransitionRule, Workflow, WorkflowMetadata,
+    WorkflowSpec, WorkflowState,
 };
 use aegis_orchestrator_core::infrastructure::repositories::postgres_workflow::PostgresWorkflowRepository;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_workflow_execution::PostgresWorkflowExecutionRepository;
@@ -121,21 +121,43 @@ fn build_workflow(name: &str) -> Workflow {
     .unwrap()
 }
 
-/// A stored execution whose blackboard column holds `blackboard` exactly.
+/// A stored execution whose blackboard column holds `blackboard` exactly,
+/// written as the code before 088 wrote it.
 async fn stored_with(pool: &PgPool, workflow: &Workflow, blackboard: &Value) -> uuid::Uuid {
-    let tenant_id = TenantId::consumer();
-    let execution = WorkflowExecution::new(workflow, ExecutionId::new(), json!({}));
-    PostgresWorkflowExecutionRepository::new(pool.clone())
-        .save_for_tenant(&tenant_id, &execution)
-        .await
-        .expect("save an execution");
-    sqlx::query("UPDATE workflow_executions SET blackboard = $2 WHERE id = $1")
-        .bind(execution.id.0)
-        .bind(blackboard)
-        .execute(pool)
-        .await
-        .expect("store the blackboard as the old code did");
-    execution.id.0
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workflow_executions (id, tenant_id, workflow_id, temporal_workflow_id, \
+         temporal_run_id, input_params, status, current_state, blackboard, started_at) \
+         VALUES ($1, $2, $3, 't', 'r', '{}', 'running', 'START', $4, NOW())",
+    )
+    .bind(id)
+    .bind(TenantId::consumer().as_str())
+    .bind(workflow.id.0)
+    .bind(blackboard)
+    .execute(pool)
+    .await
+    .expect("store an execution as the old code did");
+    id
+}
+
+/// Applies every migration after 088, as an upgrade does.
+async fn upgrade_past_088(db: &TestDb) {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../cli/migrations");
+    let mut migrations: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "sql"))
+        .filter(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            name.as_str() >= "089"
+        })
+        .collect();
+    migrations.sort();
+    for migration in migrations {
+        db.apply(&std::fs::read_to_string(&migration).unwrap())
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", migration.display()));
+    }
 }
 
 async fn blackboard_of(pool: &PgPool, id: uuid::Uuid) -> Value {
@@ -264,7 +286,8 @@ async fn migration_088_flattens_every_depth_newer_keys_winning_and_keeps_the_ori
             .unwrap();
     assert_eq!(backups, 7, "one copy per execution");
 
-    // The loader reads the flattened rows as they are.
+    // The loader of an upgraded database reads the flattened rows as they are.
+    upgrade_past_088(&db).await;
     let loaded = PostgresWorkflowExecutionRepository::new(pool.clone())
         .find_by_id_for_tenant(&TenantId::consumer(), ExecutionId(depth_9))
         .await

@@ -799,6 +799,7 @@ async fn run_with_input(w: &World, sub: &str, input: Value) -> uuid::Uuid {
         started_at: now,
         last_transition_at: now,
         initiating_user_sub: Some(sub.to_string()),
+        initiating_identity_kind: None,
     };
     w.runs.save_for_tenant(&tenant(sub), &run).await.unwrap();
     id.0

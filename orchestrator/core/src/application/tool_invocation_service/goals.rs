@@ -1072,6 +1072,7 @@ mod step_facts_tests {
             started_at: now,
             last_transition_at: now,
             initiating_user_sub: Some(USER.to_string()),
+            initiating_identity_kind: None,
         }
     }
 

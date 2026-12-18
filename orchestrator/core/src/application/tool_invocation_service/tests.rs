@@ -1153,6 +1153,7 @@ async fn workflow_create_semantic_validation_rejects_ambiguous_thresholded_succe
             AgentId::new(),
             1,
             &[],
+            None,
             &test_tenant_scope(),
         )
         .await
@@ -1429,6 +1430,7 @@ async fn workflow_create_registers_for_the_callers_tenant() {
             AgentId::new(),
             1,
             &[],
+            None,
             &consumer_tenant_scope(alice.clone()),
         )
         .await
@@ -1488,6 +1490,7 @@ async fn workflow_create_is_judged_by_a_judge_of_the_callers_own_workspace() {
             AgentId::new(),
             1,
             &[],
+            None,
             &consumer_tenant_scope(alice),
         )
         .await
@@ -1525,6 +1528,7 @@ async fn workflow_create_takes_a_judge_by_its_agent_id() {
             AgentId::new(),
             1,
             &[],
+            None,
             &consumer_tenant_scope(alice),
         )
         .await
@@ -1558,6 +1562,7 @@ async fn workflow_create_refuses_a_tenant_the_caller_cannot_name() {
             AgentId::new(),
             1,
             &[],
+            None,
             &consumer_tenant_scope(alice.clone()),
         )
         .await
@@ -1759,6 +1764,7 @@ async fn workflow_create_from_a_chat_session_with_an_unstored_execution_id_deplo
             AgentId::new(),
             1,
             &[],
+            None,
             &consumer_tenant_scope(alice.clone()),
         )
         .await
@@ -1802,6 +1808,7 @@ async fn workflow_create_answers_a_failed_judge_as_a_failed_semantic_validation(
             AgentId::new(),
             1,
             &[],
+            None,
             &consumer_tenant_scope(alice.clone()),
         )
         .await

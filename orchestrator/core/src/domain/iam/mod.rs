@@ -129,7 +129,10 @@ impl UserIdentity {
     /// Derive the SEAL SecurityContext name from this identity (ADR-083).
     ///
     /// - Consumer users map to their Zaru tier context (`zaru-free`, `zaru-pro`, …).
-    /// - Operators and service accounts map to `aegis-system-operator`.
+    /// - Operators map to `aegis-system-operator`.
+    /// - Service accounts, such as the Temporal worker and the orchestrator's
+    ///   own services, map to `aegis-system-agent-runtime`, never the
+    ///   operator's (AEGIS security-audits/015).
     /// - Tenant users map to their own context, `aegis-tenant-user`, never
     ///   the operator's (AEGIS security-audits/014).
     pub fn to_security_context_name(&self) -> String {
@@ -137,12 +140,29 @@ impl UserIdentity {
             IdentityKind::ConsumerUser { zaru_tier, .. } => {
                 zaru_tier.to_security_context_name().to_string()
             }
-            IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. } => {
-                "aegis-system-operator".to_string()
-            }
+            IdentityKind::Operator { .. } => "aegis-system-operator".to_string(),
+            IdentityKind::ServiceAccount { .. } => "aegis-system-agent-runtime".to_string(),
             IdentityKind::TenantUser { .. } => {
                 crate::domain::security_context::TENANT_USER_CONTEXT.to_string()
             }
+        }
+    }
+
+    /// A service of the orchestrator's own that starts executions for no
+    /// person, such as `aegis-judge` and `aegis-output-handler` (AEGIS
+    /// security-audits/015): a service account of the `aegis-system` realm
+    /// named by `client_id`, which needs no client in the identity provider.
+    /// Its executions are always given their context explicitly.
+    pub fn internal_service(client_id: &str) -> Self {
+        Self {
+            sub: format!("service-account-{client_id}"),
+            realm_slug: "aegis-system".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: IdentityKind::ServiceAccount {
+                client_id: client_id.to_string(),
+            },
         }
     }
 
@@ -610,23 +630,48 @@ mod tests {
         assert_eq!(tenant_user.to_security_context_name(), "aegis-tenant-user");
     }
 
-    /// Guard: the operator's, the service account's and the consumer's
-    /// mappings are unchanged.
+    /// AEGIS security-audits/015: a service account, such as the Temporal
+    /// worker or an internal service, maps to the agent runtime's context,
+    /// never the operator's.
     #[test]
-    fn operator_service_account_and_consumer_mappings_are_unchanged() {
+    fn a_service_account_maps_to_agent_runtime_never_operator() {
+        for identity in [
+            identity_of(IdentityKind::ServiceAccount {
+                client_id: "aegis-temporal-worker".to_string(),
+            }),
+            UserIdentity::internal_service("aegis-judge"),
+            UserIdentity::internal_service("aegis-output-handler"),
+        ] {
+            assert_eq!(
+                identity.to_security_context_name(),
+                "aegis-system-agent-runtime"
+            );
+        }
+    }
+
+    /// An internal service is a service account of the system realm named
+    /// by its client id.
+    #[test]
+    fn an_internal_service_is_a_system_service_account() {
+        let judge = UserIdentity::internal_service("aegis-judge");
+        assert_eq!(
+            judge.identity_kind,
+            IdentityKind::ServiceAccount {
+                client_id: "aegis-judge".to_string()
+            }
+        );
+        assert_eq!(judge.realm_kind(), RealmKind::System);
+    }
+
+    /// Guard: the operator's and the consumer's mappings are unchanged.
+    #[test]
+    fn operator_and_consumer_mappings_are_unchanged() {
         for role in [AegisRole::Admin, AegisRole::Operator, AegisRole::Readonly] {
             assert_eq!(
                 identity_of(IdentityKind::Operator { aegis_role: role }).to_security_context_name(),
                 "aegis-system-operator"
             );
         }
-        assert_eq!(
-            identity_of(IdentityKind::ServiceAccount {
-                client_id: "aegis-temporal-worker".to_string(),
-            })
-            .to_security_context_name(),
-            "aegis-system-operator"
-        );
         assert_eq!(
             identity_of(IdentityKind::ConsumerUser {
                 zaru_tier: ZaruTier::Enterprise,

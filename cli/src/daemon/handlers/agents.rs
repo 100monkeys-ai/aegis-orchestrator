@@ -232,6 +232,21 @@ fn agent_write_refusal_status(error: &anyhow::Error) -> StatusCode {
     }
 }
 
+/// The context a REST execute starts in: the caller's (ADR-083). A request
+/// with no identity is answered 401 (AEGIS security-audits/015, A).
+fn execute_security_context(
+    identity: Option<&UserIdentity>,
+) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
+    identity
+        .map(|identity| identity.to_security_context_name())
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({"error": "an execution needs an authenticated caller"})),
+            )
+        })
+}
+
 pub(crate) async fn execute_agent_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
@@ -303,10 +318,7 @@ pub(crate) async fn execute_agent_handler(
     };
 
     // ADR-083: derive security context from authenticated identity
-    let security_context_name = identity
-        .as_ref()
-        .map(|ext| ext.0.to_security_context_name())
-        .unwrap_or_else(|| "aegis-system-operator".to_string());
+    let security_context_name = execute_security_context(identity.as_ref().map(|ext| &ext.0))?;
 
     match state
         .execution_service
@@ -1026,6 +1038,37 @@ pub(crate) async fn update_agent_scope_handler(
 
 #[cfg(test)]
 mod tests {
+    /// AEGIS security-audits/015, A: an execute with no identity is
+    /// answered 401, never started in the operator's context.
+    #[test]
+    fn execute_without_identity_is_refused_401() {
+        let (status, _) = super::execute_security_context(None)
+            .expect_err("an execute with no identity is refused");
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    /// AEGIS security-audits/015, A: a consumer's execute still starts in
+    /// its tier's context.
+    #[test]
+    fn execute_with_consumer_identity_still_starts_in_its_tier_context() {
+        use aegis_orchestrator_core::domain::iam::{IdentityKind, ZaruTier};
+        let consumer = UserIdentity {
+            sub: "u-consumer".to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Pro,
+                tenant_id: aegis_orchestrator_core::domain::tenant::TenantId::consumer(),
+            },
+        };
+        assert_eq!(
+            super::execute_security_context(Some(&consumer)).unwrap(),
+            "zaru-pro"
+        );
+    }
+
     use super::*;
     use crate::daemon::handlers::global_scope_identities::{
         assert_refused, consumer, non_operators, operator,

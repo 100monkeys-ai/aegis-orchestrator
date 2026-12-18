@@ -448,15 +448,7 @@ async fn registered_delivery(
                         .into_response()
                 }
             };
-            let request = aegis_orchestrator_core::application::start_workflow_execution::StartWorkflowExecutionRequest {
-                workflow_id: workflow.clone(),
-                input,
-                blackboard: None,
-                version: None,
-                tenant_id: Some(guard.tenant_id.clone()),
-                security_context_name: None,
-                intent: None,
-            };
+            let request = webhook_start_request(workflow.clone(), input, &guard.tenant_id);
             match state
                 .start_workflow_execution_use_case
                 .start_execution_for_tenant(&guard.tenant_id, request, Some(&owner))
@@ -478,6 +470,45 @@ async fn registered_delivery(
                     .into_response(),
             }
         }
+    }
+}
+
+/// The start a registered webhook delivery asks for: the source's workflow in
+/// the source's tenant, its agent states in the agent runtime's context, as
+/// a schedule's are (AEGIS security-audits/015, F). The run acts as the
+/// source's owner, the identity it is started with; the context is never
+/// derived from that owner.
+fn webhook_start_request(
+    workflow: String,
+    input: serde_json::Value,
+    tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+) -> aegis_orchestrator_core::application::start_workflow_execution::StartWorkflowExecutionRequest {
+    aegis_orchestrator_core::application::start_workflow_execution::StartWorkflowExecutionRequest {
+        workflow_id: workflow,
+        input,
+        blackboard: None,
+        version: None,
+        tenant_id: Some(tenant_id.clone()),
+        security_context_name: Some("aegis-system-agent-runtime".to_string()),
+        intent: None,
+    }
+}
+
+#[cfg(test)]
+mod webhook_start_tests {
+    use super::*;
+
+    /// AEGIS security-audits/015, F: a webhook-started workflow's agent
+    /// states run in the agent runtime's context, not the operator's.
+    #[test]
+    fn a_webhook_started_workflows_agent_states_run_as_the_owner_in_agent_runtime_not_operator() {
+        let tenant = aegis_orchestrator_core::domain::tenant::TenantId::consumer();
+        let request = webhook_start_request("triage".to_string(), serde_json::json!({}), &tenant);
+        assert_eq!(
+            request.security_context_name.as_deref(),
+            Some("aegis-system-agent-runtime")
+        );
+        assert_eq!(request.tenant_id, Some(tenant));
     }
 }
 

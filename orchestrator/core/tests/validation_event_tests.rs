@@ -368,6 +368,7 @@ async fn test_validation_event_streaming() {
                 60,   // timeout_seconds
                 500,  // poll_interval_ms
                 &TenantId::system(),
+                &aegis_orchestrator_core::application::validation_service::JudgeAttribution::workflow_step(None),
             )
             .await
     });
@@ -427,6 +428,9 @@ struct StoredExecutionsService {
     stored: std::collections::HashSet<ExecutionId>,
     child_starts: std::sync::Mutex<Vec<ExecutionId>>,
     top_level_starts: std::sync::Mutex<Vec<(ExecutionInput, String)>>,
+    /// The identity each top-level start was made by.
+    top_level_callers:
+        std::sync::Mutex<Vec<Option<aegis_orchestrator_core::domain::iam::UserIdentity>>>,
 }
 
 impl StoredExecutionsService {
@@ -435,6 +439,7 @@ impl StoredExecutionsService {
             stored: stored.iter().copied().collect(),
             child_starts: std::sync::Mutex::new(Vec::new()),
             top_level_starts: std::sync::Mutex::new(Vec::new()),
+            top_level_callers: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -458,8 +463,12 @@ impl ExecutionService for StoredExecutionsService {
         _agent_id: AgentId,
         input: ExecutionInput,
         security_context_name: String,
-        _identity: Option<&aegis_orchestrator_core::domain::iam::UserIdentity>,
+        identity: Option<&aegis_orchestrator_core::domain::iam::UserIdentity>,
     ) -> anyhow::Result<ExecutionId> {
+        self.top_level_callers
+            .lock()
+            .unwrap()
+            .push(identity.cloned());
         self.top_level_starts
             .lock()
             .unwrap()
@@ -607,6 +616,7 @@ async fn a_judge_whose_parent_is_in_no_repository_runs_top_level_in_the_callers_
             5,
             10,
             &tenant,
+            &aegis_orchestrator_core::application::validation_service::JudgeAttribution::workflow_step(None),
         )
         .await
         .expect("a judge of an unstored parent must still reach a consensus");
@@ -623,6 +633,98 @@ async fn a_judge_whose_parent_is_in_no_repository_runs_top_level_in_the_callers_
         "the top-level judge runs in the caller's tenant: {:?}",
         input.input
     );
+}
+
+/// Run one judge of an unstored parent with `attribution`; answers the
+/// top-level start's input, context and caller.
+async fn top_level_judge_start(
+    attribution: aegis_orchestrator_core::application::validation_service::JudgeAttribution,
+) -> (
+    ExecutionInput,
+    String,
+    Option<aegis_orchestrator_core::domain::iam::UserIdentity>,
+) {
+    let exec_service = Arc::new(StoredExecutionsService::new(&[]));
+    let val_service = ValidationService::new(
+        Arc::new(EventBus::with_default_capacity()),
+        exec_service.clone(),
+        Arc::new(MockAgentLifecycleService),
+    );
+    val_service
+        .validate_with_judges(
+            ExecutionId::new(),
+            AgentId::new(),
+            0,
+            judged_request(),
+            vec![(AgentId::new(), 1.0)],
+            None,
+            5,
+            10,
+            &TenantId::for_consumer_user("alice-sub").unwrap(),
+            &attribution,
+        )
+        .await
+        .expect("the judge reaches a consensus");
+    let (input, context) = exec_service.top_level_starts.lock().unwrap()[0].clone();
+    let caller = exec_service.top_level_callers.lock().unwrap()[0].clone();
+    (input, context, caller)
+}
+
+/// AEGIS security-audits/015, C: a workflow state's judge, whose parent is
+/// the workflow execution and so stored nowhere, starts top-level in the
+/// agent runtime's context, by the judge service, naming the workflow
+/// execution, so it acts for the workflow's starter, never as the operator.
+#[tokio::test]
+async fn a_workflow_state_judge_runs_top_level_in_agent_runtime_as_the_workflow_starter() {
+    use aegis_orchestrator_core::application::validation_service::JudgeAttribution;
+    let workflow_execution_id = uuid::Uuid::new_v4();
+    let (input, context, caller) =
+        top_level_judge_start(JudgeAttribution::workflow_step(Some(workflow_execution_id))).await;
+    assert_eq!(context, "aegis-system-agent-runtime");
+    assert_eq!(input.workflow_execution_id, Some(workflow_execution_id));
+    let caller = caller.expect("the judge is started by an identity");
+    assert_eq!(caller.sub, "service-account-aegis-judge");
+}
+
+/// AEGIS security-audits/015, C: a judge no person stands behind runs as the
+/// service identity `aegis-judge`, and is started, not refused.
+#[tokio::test]
+async fn a_judge_with_no_person_runs_as_service_identity_aegis_judge_and_is_not_refused() {
+    use aegis_orchestrator_core::application::validation_service::JudgeAttribution;
+    use aegis_orchestrator_core::domain::iam::IdentityKind;
+    let (input, context, caller) =
+        top_level_judge_start(JudgeAttribution::workflow_step(None)).await;
+    assert_eq!(context, "aegis-system-agent-runtime");
+    assert_eq!(input.workflow_execution_id, None);
+    assert_eq!(
+        caller.map(|c| c.identity_kind),
+        Some(IdentityKind::ServiceAccount {
+            client_id: "aegis-judge".to_string()
+        })
+    );
+}
+
+/// AEGIS security-audits/015, C: `aegis.workflow.create`'s judges, asked for
+/// from a chat session whose execution id is stored nowhere, run as the
+/// caller.
+#[tokio::test]
+async fn workflow_create_judges_from_a_chat_session_run_as_the_caller() {
+    use aegis_orchestrator_core::application::validation_service::JudgeAttribution;
+    use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+    let person = UserIdentity {
+        sub: "alice-sub".to_string(),
+        realm_slug: "zaru-consumer".to_string(),
+        email: None,
+        email_verified: false,
+        name: None,
+        identity_kind: IdentityKind::ConsumerUser {
+            zaru_tier: ZaruTier::Pro,
+            tenant_id: TenantId::for_consumer_user("alice-sub").unwrap(),
+        },
+    };
+    let (_input, context, caller) = top_level_judge_start(JudgeAttribution::caller(person)).await;
+    assert_eq!(context, "aegis-system-agent-runtime");
+    assert_eq!(caller.map(|c| c.sub).as_deref(), Some("alice-sub"));
 }
 
 #[tokio::test]
@@ -646,6 +748,7 @@ async fn a_judge_whose_parent_is_stored_stays_its_child() {
             5,
             10,
             &TenantId::system(),
+            &aegis_orchestrator_core::application::validation_service::JudgeAttribution::workflow_step(None),
         )
         .await
         .expect("a judge of a stored parent reaches a consensus");

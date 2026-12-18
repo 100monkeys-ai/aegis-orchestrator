@@ -26,11 +26,19 @@ pub struct ForwardExecutionRequest {
     /// The tenant the forwarding node authorised the caller for.
     pub tenant_id: TenantId,
     pub security_context_name: String,
-    /// The vouched caller; `None` for a system start.
+    /// The vouched caller. A forward without one is refused (AEGIS
+    /// security-audits/015, K): every start names who it acts as.
     pub caller: Option<UserIdentity>,
 }
 
 /// What a forward did.
+/// The forward's vouched caller (AEGIS security-audits/015, K).
+pub fn require_vouched_caller(caller: Option<&UserIdentity>) -> Result<()> {
+    caller
+        .map(|_| ())
+        .ok_or_else(|| anyhow!("a forwarded execution names no caller"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardOutcome {
     /// This node claimed the execution and runs it.
@@ -65,6 +73,7 @@ impl ForwardExecutionUseCase {
         let input: ExecutionInput = serde_json::from_str(&req.input)
             .map_err(|e| anyhow!("invalid execution input: {e}"))?;
         require_authorised_tenant(&input, &req.tenant_id)?;
+        require_vouched_caller(req.caller.as_ref())?;
         if self
             .execution_service
             .get_execution_for_tenant(&req.tenant_id, req.execution_id)
@@ -96,6 +105,14 @@ mod tests {
             v["tenant_id"] = serde_json::json!(t);
         }
         serde_json::from_value(serde_json::json!({ "intent": null, "input": v })).unwrap()
+    }
+
+    /// AEGIS security-audits/015, K: a forward names who it acts as.
+    #[test]
+    fn a_forward_without_a_caller_is_refused() {
+        assert!(require_vouched_caller(None).is_err());
+        let caller = UserIdentity::internal_service("aegis-judge");
+        assert!(require_vouched_caller(Some(&caller)).is_ok());
     }
 
     #[test]

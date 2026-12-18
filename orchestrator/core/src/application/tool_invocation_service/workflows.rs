@@ -1586,6 +1586,7 @@ impl ToolInvocationService {
     /// register it in the caller's tenant, resolved from the scope as
     /// `aegis.workflow.update` resolves it; a tenant the caller may not name
     /// is refused before anything is validated or registered.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn invoke_aegis_workflow_create_tool(
         &self,
         args: &mut Value,
@@ -1593,6 +1594,7 @@ impl ToolInvocationService {
         agent_id: AgentId,
         iteration_number: u8,
         tool_audit_history: &[TrajectoryStep],
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
         _scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         let manifest_yaml = args
@@ -1780,6 +1782,16 @@ impl ToolInvocationService {
                 90,
                 500,
                 &tenant_id,
+                // The judges act as the tool's caller (AEGIS
+                // security-audits/015, C); with none, as the judge service.
+                &caller_identity.cloned().map_or_else(
+                    || {
+                        crate::application::validation_service::JudgeAttribution::workflow_step(
+                            None,
+                        )
+                    },
+                    crate::application::validation_service::JudgeAttribution::caller,
+                ),
             )
             .await
         {
