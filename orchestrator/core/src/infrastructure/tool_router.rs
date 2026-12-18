@@ -237,7 +237,7 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.agent.generate", "Generates an Agent manifest from a natural-language intent."),
     BuiltinToolDefinition::new("aegis.agent.logs", "Retrieve agent-level activity log snapshot.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.agent.search", "Semantic search over deployed agents by natural-language query.").read_only().skip_judge(),
-    BuiltinToolDefinition::new("aegis.workflow.create", "Performs strict deterministic and semantic workflow validation, then registers on pass.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.workflow.create", "Checks a workflow manifest at once (it parses, has no cycle, and its judges exist), then starts a run that judges it and registers it on pass. Answers at once with that run's execution_id; the workflow is not registered yet. Call aegis.workflow.wait with that execution_id and timeout_seconds 45, again while it answers timed_out: true. When the run ends, its blackboard's outcome is created, with the workflow's name and version, or not_created, with the reason.").skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.list", "Lists currently registered workflows and metadata.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.validate", "Validate a workflow manifest against the schema.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.update", "Updates an existing Workflow manifest in the registry.").skip_judge(),
@@ -4388,5 +4388,23 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// `aegis.workflow.create` answers at once with the run that judges and
+    /// registers the manifest: its description and its answer tell a caller,
+    /// a model that may not know the flow, to call `aegis.workflow.wait`
+    /// with that run's `execution_id`.
+    #[test]
+    fn workflow_create_tells_its_caller_to_wait_on_the_run() {
+        let create = ToolRouter::builtin_dispatchers()
+            .into_iter()
+            .find(|d| d.name == "aegis.workflow.create")
+            .expect("aegis.workflow.create is a builtin");
+        assert!(
+            create.description.contains("aegis.workflow.wait")
+                && create.description.contains("execution_id"),
+            "{}",
+            create.description
+        );
     }
 }

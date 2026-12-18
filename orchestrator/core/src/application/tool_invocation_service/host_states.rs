@@ -300,6 +300,9 @@ impl ToolInvocationService {
                 .provider_state_run(tenant, run, &args, action == "provider_state_plan")
                 .await;
         }
+        if action == "workflow_create" {
+            return self.workflow_create_run(tenant, run, &args).await;
+        }
         if self.host_state_service.is_none() {
             return HostActionAnswer::refused(NO_HOST_STATES);
         }
@@ -1065,6 +1068,124 @@ impl ToolInvocationService {
     }
 }
 
+impl ToolInvocationService {
+    /// A run's `workflow_create`, the step of the run `aegis.workflow.create`
+    /// starts: `request`, the tool's arguments as one JSON object, checked,
+    /// judged as part of the run and registered in the run's tenant when its
+    /// judges pass it. A manifest not registered fails the step with the
+    /// reason.
+    async fn workflow_create_run(
+        &self,
+        tenant: &TenantId,
+        run: uuid::Uuid,
+        args: &serde_json::Map<String, Value>,
+    ) -> HostActionAnswer {
+        if let Err(refused) = self.the_platforms_create_run(tenant, run).await {
+            return refused;
+        }
+        let Some(request) = arg_json(args, "request") else {
+            return HostActionAnswer::refused("`request` is required");
+        };
+        let request = match super::workflows::WorkflowCreateRequest::from_args(&request) {
+            Ok(request) => request,
+            Err(e) => return HostActionAnswer::refused(e.to_string()),
+        };
+        match self
+            .judge_and_register_workflow(tenant, run, &request)
+            .await
+        {
+            Ok(answer) => workflow_create_answer(answer),
+            Err(e) => HostActionAnswer::refused(e.to_string()),
+        }
+    }
+}
+
+impl ToolInvocationService {
+    /// `run` is a run in `tenant` of the platform's
+    /// [`WORKFLOW_CREATE_WORKFLOW_NAME`](super::workflows::WORKFLOW_CREATE_WORKFLOW_NAME),
+    /// the run `aegis.workflow.create` starts once its caller passed the
+    /// tool's admission and its checks. Any other run, a tenant's own
+    /// workflow of that name among them, may not register a workflow by it.
+    async fn the_platforms_create_run(
+        &self,
+        tenant: &TenantId,
+        run: uuid::Uuid,
+    ) -> Result<(), HostActionAnswer> {
+        let name = super::workflows::WORKFLOW_CREATE_WORKFLOW_NAME;
+        let Some(executions) = self.workflow_execution_repo.as_ref() else {
+            return Err(HostActionAnswer::refused(
+                "the workflow execution store is not configured",
+            ));
+        };
+        let execution = match executions
+            .find_by_id_for_tenant(tenant, crate::domain::execution::ExecutionId(run))
+            .await
+        {
+            Ok(Some(execution)) => execution,
+            Ok(None) => return Err(HostActionAnswer::refused(format!("no workflow run {run}"))),
+            Err(e) => return Err(HostActionAnswer::refused(e.to_string())),
+        };
+        let Some(workflows) = self.workflow_repository.as_ref() else {
+            return Err(HostActionAnswer::refused(
+                "the workflow registry is not configured",
+            ));
+        };
+        match workflows
+            .find_by_id_for_tenant(&TenantId::system(), execution.workflow_id)
+            .await
+        {
+            Ok(Some(workflow)) if workflow.metadata.name == name => Ok(()),
+            Ok(_) => Err(HostActionAnswer::refused(format!(
+                "workflow_create runs only as the step of the platform's {name}, the run aegis.workflow.create starts; call aegis.workflow.create to create a workflow"
+            ))),
+            Err(e) => Err(HostActionAnswer::refused(e.to_string())),
+        }
+    }
+}
+
+/// `aegis.workflow.create`'s answer as the step's: done when it registered
+/// the workflow, else failed with the reason it gives.
+fn workflow_create_answer(answer: Value) -> HostActionAnswer {
+    if answer.get("deployed").and_then(Value::as_bool) == Some(true) {
+        return HostActionAnswer {
+            ok: true,
+            result: answer,
+            sentence: None,
+        };
+    }
+    let text = |value: &Value| value.as_str().map(str::to_string);
+    let semantic = &answer["semantic_validation"];
+    let sentence = text(&answer["error"])
+        .or_else(|| text(&answer["deterministic_validation"]["error"]))
+        .or_else(|| text(&semantic["error"]))
+        .or_else(|| {
+            semantic.get("score").map(|score| {
+                format!(
+                    "its judges scored it {score} with confidence {}, below min_score {} or min_confidence {}",
+                    semantic["confidence"],
+                    semantic["thresholds"]["min_score"],
+                    semantic["thresholds"]["min_confidence"],
+                )
+            })
+        })
+        .or_else(|| {
+            answer["errors"].as_array().map(|errors| {
+                errors
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+        })
+        .filter(|sentence| !sentence.is_empty())
+        .unwrap_or_else(|| "the workflow was not registered".to_string());
+    HostActionAnswer {
+        ok: false,
+        result: answer,
+        sentence: Some(format!("not created: {sentence}")),
+    }
+}
+
 #[cfg(test)]
 mod host_action_tests {
     use super::*;
@@ -1126,6 +1247,7 @@ mod host_action_tests {
             ("tool_call", true),
             ("provider_state_plan", false),
             ("provider_state_apply", true),
+            ("workflow_create", false),
         ] {
             let action = ActionName::from_literal(name).expect(name);
             assert_eq!(action.as_str(), name);

@@ -107,15 +107,16 @@ fn workflow_creator_validates_an_update_as_it_validates_a_create() {
     );
 }
 
-/// `aegis.workflow.create` answers `"status": "conflict"` for a workflow that
-/// already exists; the agent takes the update path rather than stopping.
+/// A create run of a workflow whose version is already registered ends
+/// `not_created` with that reason; the agent takes the update path rather
+/// than stopping.
 #[test]
 fn workflow_creator_takes_the_update_path_on_a_create_conflict() {
     let text = instruction(WORKFLOW_CREATOR_AGENT_TEMPLATE);
     assert!(
         sentences(&text)
             .iter()
-            .any(|sentence| sentence.contains("\"status\": \"conflict\"")
+            .any(|sentence| sentence.contains("already registered")
                 && sentence.contains("update path")),
         "workflow-creator-validator-agent stops on a create conflict instead of updating"
     );

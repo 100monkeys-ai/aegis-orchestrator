@@ -1,0 +1,52 @@
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: builtin-workflow-create
+  version: "1.0.0"
+  description: The run aegis.workflow.create starts. It judges a workflow manifest and registers it in your workspace when its judges pass it.
+  labels:
+    category: platform
+    type: builtin-create
+  input_schema:
+    type: object
+    properties:
+      request:
+        type: string
+        description: The arguments of aegis.workflow.create, as one JSON object
+    required:
+      - request
+spec:
+  initial_state: CREATE
+  states:
+    # The manifest is checked again, judged as part of this run and
+    # registered in the run's workspace when its judges pass it.
+    CREATE:
+      kind: Action
+      action: workflow_create
+      args:
+        request: "{{{input.request}}}"
+      transitions:
+        - condition: on_success
+          target: CREATED
+        - condition: on_failure
+          target: NOT_CREATED
+
+    CREATED:
+      kind: Action
+      action: update_blackboard
+      args:
+        outcome: "created"
+        workflow_id: "{{CREATE.output.result.workflow.workflow_id}}"
+        name: "{{CREATE.output.result.workflow.name}}"
+        version: "{{CREATE.output.result.workflow.version}}"
+      transitions: []
+
+    # Not registered: the manifest was refused by its checks or its judges,
+    # or its registration failed. The reason says which.
+    NOT_CREATED:
+      kind: Action
+      action: update_blackboard
+      args:
+        outcome: "not_created"
+        reason: "{{{CREATE.output.sentence}}}"
+      transitions: []

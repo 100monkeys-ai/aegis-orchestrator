@@ -126,12 +126,18 @@ spec:
          was created in the current generation flow.
          If the workflow manifest requires additional judge agents, ensure those resolved names are
          passed through `judge_agents` explicitly.
-         If `aegis.workflow.create` answers "status": "conflict", the workflow already exists: take
-         the update path above for it, starting from step 1.
+         `aegis.workflow.create` answers at once, with "status": "started" and an `execution_id`: the
+         workflow is not registered yet, its judges are judging it. Then call `aegis.workflow.wait` with the `execution_id` it answers
+         and "timeout_seconds": 45, and call it again while it answers "timed_out": true. When the run
+         ends, its blackboard's `outcome` is "created", with the workflow's `name` and `version`, or
+         "not_created", with the `reason`. Report the workflow created only on "created". On
+         "not_created", repair the manifest from the reason and re-run steps 3–5; if the reason says
+         the version is already registered, the workflow already exists: take the update path above
+         for it, starting from step 1.
          Do not call `aegis.workflow.create` or `aegis.workflow.update` from a draft manifest, a
          partially composed manifest, or a manifest that has not been schema-validated in the current run.
          Do not treat the deployment call as a way to discover schema or dependency problems.
-         Preserve the exact validated YAML and any returned `manifest_path` from the tool response.
+         Preserve the exact validated YAML you submitted.
       Skipping, reordering, or collapsing steps 1–5 is a policy violation and will cause judge rejection.
 
       When a workflow references judge agents, resolve them first and verify each name exists before
@@ -203,6 +209,7 @@ spec:
     - aegis.schema.get
     - aegis.schema.validate
     - aegis.workflow.create
+    - aegis.workflow.wait
     - aegis.workflow.list
     - aegis.workflow.update
     - aegis.workflow.export

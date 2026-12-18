@@ -1299,6 +1299,10 @@ pub enum ActionName {
     /// object's difference, stopping at the first that fails; waits at the
     /// approval gate as the run's person (AEGIS ADR-157 D11).
     ProviderStateApply,
+    /// Judges the workflow manifest of `request`, `aegis.workflow.create`'s
+    /// arguments as one JSON object, and registers it in the run's tenant
+    /// when its judges pass it: the step of the run that tool starts.
+    WorkflowCreate,
 }
 
 /// Where `image_generate` writes its files when a state names no `path`.
@@ -1342,7 +1346,7 @@ pub enum ActionNeed {
 
 impl ActionName {
     /// Every action, in the order the refusal lists them.
-    pub const ALL: [ActionName; 21] = [
+    pub const ALL: [ActionName; 22] = [
         ActionName::UpdateBlackboard,
         ActionName::RepositoryDiff,
         ActionName::RepositoryCommit,
@@ -1364,6 +1368,7 @@ impl ActionName {
         ActionName::ToolCall,
         ActionName::ProviderStatePlan,
         ActionName::ProviderStateApply,
+        ActionName::WorkflowCreate,
     ];
 
     /// The literal a manifest writes.
@@ -1390,6 +1395,7 @@ impl ActionName {
             ActionName::ToolCall => "tool_call",
             ActionName::ProviderStatePlan => "provider_state_plan",
             ActionName::ProviderStateApply => "provider_state_apply",
+            ActionName::WorkflowCreate => "workflow_create",
         }
     }
 
@@ -1464,6 +1470,7 @@ impl ActionName {
             ActionName::ProviderStatePlan | ActionName::ProviderStateApply => {
                 ActionArguments::Required(&["name"])
             }
+            ActionName::WorkflowCreate => ActionArguments::Required(&["request"]),
         }
     }
 
@@ -1490,7 +1497,8 @@ impl ActionName {
             | ActionName::HttpCheck
             | ActionName::ToolCall
             | ActionName::ProviderStatePlan
-            | ActionName::ProviderStateApply => ActionNeed::Nothing,
+            | ActionName::ProviderStateApply
+            | ActionName::WorkflowCreate => ActionNeed::Nothing,
         }
     }
 
