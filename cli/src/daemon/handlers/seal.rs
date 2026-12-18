@@ -15,6 +15,9 @@ use aegis_orchestrator_core::application::ports::ContainerNotOfExecution;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, RealmKind, UserIdentity, ZaruTier};
 use aegis_orchestrator_core::domain::shared_kernel::ExecutionId;
 use aegis_orchestrator_core::domain::tenant::TenantId;
+use aegis_orchestrator_core::presentation::tenant_middleware::{
+    consumer_team_tenant, TeamTenantRefusal, TenantMiddlewareState,
+};
 
 use aegis_orchestrator_core::domain::operator_escalation::OperatorEscalation;
 use aegis_orchestrator_core::domain::seal_session::{
@@ -152,6 +155,9 @@ fn identity_tenant(identity: &UserIdentity) -> TenantId {
 ///
 /// # Resolution rules
 ///
+/// The caller's canonical tenant is `acting` when the request switched to a
+/// team tenant ([`attest_team_tenant`], ADR-111), else the identity's own.
+///
 /// 1. No identity → [`AttestTenantError::Unauthenticated`] (fail closed).
 /// 2. `request.execution_id` present and non-empty (an empty string is read
 ///    as absent):
@@ -173,6 +179,7 @@ fn identity_tenant(identity: &UserIdentity) -> TenantId {
 pub(crate) async fn resolve_attest_tenant<F, Fut>(
     lookup_execution_tenant: F,
     identity: Option<&UserIdentity>,
+    acting: Option<&TenantId>,
     request: &HttpAttestationRequest,
 ) -> Result<TenantId, AttestTenantError>
 where
@@ -190,7 +197,7 @@ where
             return Err(AttestTenantError::Unauthenticated);
         }
     };
-    let canonical = identity_tenant(identity);
+    let canonical = acting.cloned().unwrap_or_else(|| identity_tenant(identity));
     let delegating = may_delegate(identity);
 
     // (2) execution_id branch — verify the execution's tenant matches. A
@@ -449,11 +456,52 @@ pub(crate) struct AttestBinding {
     pub(crate) escalation: Option<SealOperatorEscalation>,
 }
 
+/// The team tenant a consumer's or tenant user's request acts in when it
+/// names one in `X-Tenant-Id` (AEGIS ADR-111; Zaru ADR-0085 W3): the tenant
+/// middleware's own decision, [`consumer_team_tenant`], since this route and
+/// `/v1/seal/tools` are exempt from that middleware. An Active member of the
+/// team acts in its tenant and the switch is audited; any other value, and a
+/// suspended colony, is refused as the middleware refuses it (the same
+/// status and body), never attested in the caller's own tenant. `Ok(None)`
+/// with no header, no authenticated caller (refused later), a key holding an
+/// operator escalation (bound to its home tenant, ADR-129 D14), or a service
+/// account or operator (who name a tenant in the body, ADR-100).
+pub(crate) async fn attest_team_tenant(
+    switch: &TenantMiddlewareState,
+    caller: Option<&AttestCaller>,
+    method: &axum::http::Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Result<Option<TenantId>, TeamTenantRefusal> {
+    let Some(caller) = caller.filter(|caller| caller.escalation.is_none()) else {
+        return Ok(None);
+    };
+    let Some(requested) = headers.get("x-tenant-id").and_then(|v| v.to_str().ok()) else {
+        return Ok(None);
+    };
+    match caller.identity.identity_kind {
+        IdentityKind::ConsumerUser { .. } | IdentityKind::TenantUser { .. } => {
+            consumer_team_tenant(
+                switch,
+                &caller.identity,
+                &identity_tenant(&caller.identity),
+                requested,
+                method,
+                path,
+            )
+            .await
+            .map(Some)
+        }
+        IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. } => Ok(None),
+    }
+}
+
 /// Resolve what the session is attested as (AEGIS ADR-129 D14). An escalated
 /// key attests on its home tenant, as its consumer `sub`, in the system realm
 /// (so `aegis-system-operator` is admitted by the context ownership check),
 /// bound to the escalation, whatever the body names. Every other caller
-/// resolves as [`resolve_attest_tenant`] says, in its own realm: a key with
+/// resolves as [`resolve_attest_tenant`] says, in `acting` (the team tenant
+/// [`attest_team_tenant`] switched to) or its own tenant, in its own realm: a key with
 /// no stored role and no escalation stays a consumer and is refused the
 /// operator context; a role-bearing key is unchanged (D15).
 ///
@@ -464,6 +512,7 @@ pub(crate) struct AttestBinding {
 pub(crate) async fn attest_binding<F, Fut>(
     lookup_execution_tenant: F,
     caller: Option<&AttestCaller>,
+    acting: Option<&TenantId>,
     request: &HttpAttestationRequest,
 ) -> Result<AttestBinding, AttestTenantError>
 where
@@ -495,7 +544,8 @@ where
         });
     }
     let identity = caller.map(|c| &c.identity);
-    let tenant_id = resolve_attest_tenant(lookup_execution_tenant, identity, request).await?;
+    let tenant_id =
+        resolve_attest_tenant(lookup_execution_tenant, identity, acting, request).await?;
     // `resolve_attest_tenant` refuses a caller with no identity, so one is
     // present here.
     let identity = identity.ok_or(AttestTenantError::Unauthenticated)?;
@@ -580,6 +630,19 @@ pub(crate) async fn attest_seal_handler(
         None => (None, AttestingCredential::ApiKey { profile: None }),
     };
 
+    let acting = match attest_team_tenant(
+        &state.tenant_middleware_state(),
+        caller.as_ref(),
+        &axum::http::Method::POST,
+        "/v1/seal/attest",
+        &headers,
+    )
+    .await
+    {
+        Ok(acting) => acting,
+        Err(refusal) => return refusal.into_response(),
+    };
+
     let lookup = |exec_id: ExecutionId| {
         let svc = state.execution_service.clone();
         async move {
@@ -589,7 +652,7 @@ pub(crate) async fn attest_seal_handler(
                 .map_err(|_| ())
         }
     };
-    let binding = match attest_binding(lookup, caller.as_ref(), &request).await {
+    let binding = match attest_binding(lookup, caller.as_ref(), acting.as_ref(), &request).await {
         Ok(b) => b,
         Err(err) => {
             return (
@@ -1059,8 +1122,22 @@ pub(crate) async fn list_seal_tools_handler(
                 tenant_id: None,
                 task_summary: None,
             };
+            let acting = match attest_team_tenant(
+                &state.tenant_middleware_state(),
+                Some(&caller),
+                &axum::http::Method::GET,
+                "/v1/seal/tools",
+                &headers,
+            )
+            .await
+            {
+                Ok(acting) => acting,
+                Err(refusal) => return refusal.into_response(),
+            };
             let no_execution = |_: ExecutionId| async { Err::<TenantId, ()>(()) };
-            let person = match attest_binding(no_execution, Some(&caller), &request).await {
+            let binding =
+                attest_binding(no_execution, Some(&caller), acting.as_ref(), &request).await;
+            let person = match binding {
                 Ok(binding) => listing_person(&binding, security_context),
                 Err(err) => Err(err.message()),
             };
@@ -1237,7 +1314,7 @@ mod attest_tenant_resolution_tests {
     async fn consumer_user_with_no_explicit_args_resolves_to_personal_tenant() {
         let identity = consumer_identity("user-alpha");
         let expected = TenantId::for_consumer_user("user-alpha").unwrap();
-        let result = resolve_attest_tenant(lookup_unused(), Some(&identity), &req())
+        let result = resolve_attest_tenant(lookup_unused(), Some(&identity), None, &req())
             .await
             .unwrap();
         assert_eq!(result, expected);
@@ -1262,7 +1339,7 @@ mod attest_tenant_resolution_tests {
                 .as_str()
                 .to_string(),
         );
-        let result = resolve_attest_tenant(lookup_unused(), Some(&identity), &request)
+        let result = resolve_attest_tenant(lookup_unused(), Some(&identity), None, &request)
             .await
             .unwrap();
         let expected = TenantId::for_consumer_user("user-alpha").unwrap();
@@ -1275,7 +1352,7 @@ mod attest_tenant_resolution_tests {
         let mut request = req();
         let target = TenantId::for_consumer_user("user-target").unwrap();
         request.tenant_id = Some(target.as_str().to_string());
-        let result = resolve_attest_tenant(lookup_unused(), Some(&identity), &request)
+        let result = resolve_attest_tenant(lookup_unused(), Some(&identity), None, &request)
             .await
             .unwrap();
         assert_eq!(result, target);
@@ -1293,7 +1370,7 @@ mod attest_tenant_resolution_tests {
         let mut request = req();
         let target = TenantId::for_consumer_user("user-target").unwrap();
         request.tenant_id = Some(target.as_str().to_string());
-        let result = resolve_attest_tenant(lookup_unused(), Some(&identity), &request)
+        let result = resolve_attest_tenant(lookup_unused(), Some(&identity), None, &request)
             .await
             .unwrap();
         assert_ne!(result, TenantId::system());
@@ -1309,6 +1386,7 @@ mod attest_tenant_resolution_tests {
         let result = resolve_attest_tenant(
             lookup_returning(own_tenant.clone()),
             Some(&identity),
+            None,
             &request,
         )
         .await
@@ -1325,9 +1403,14 @@ mod attest_tenant_resolution_tests {
         let victim_tenant = TenantId::for_consumer_user("user-victim").unwrap();
         let mut request = req();
         request.execution_id = Some(uuid::Uuid::new_v4().to_string());
-        let err = resolve_attest_tenant(lookup_returning(victim_tenant), Some(&identity), &request)
-            .await
-            .unwrap_err();
+        let err = resolve_attest_tenant(
+            lookup_returning(victim_tenant),
+            Some(&identity),
+            None,
+            &request,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, AttestTenantError::TenantMismatch { .. }));
     }
 
@@ -1336,7 +1419,7 @@ mod attest_tenant_resolution_tests {
         let identity = consumer_identity("user-alpha");
         let mut request = req();
         request.execution_id = Some(uuid::Uuid::new_v4().to_string());
-        let err = resolve_attest_tenant(lookup_missing(), Some(&identity), &request)
+        let err = resolve_attest_tenant(lookup_missing(), Some(&identity), None, &request)
             .await
             .unwrap_err();
         assert_eq!(err, AttestTenantError::ExecutionNotFound);
@@ -1348,7 +1431,7 @@ mod attest_tenant_resolution_tests {
         let mut request = req();
         let target = TenantId::for_consumer_user("user-target").unwrap();
         request.tenant_id = Some(target.as_str().to_string());
-        let result = resolve_attest_tenant(lookup_unused(), Some(&identity), &request)
+        let result = resolve_attest_tenant(lookup_unused(), Some(&identity), None, &request)
             .await
             .unwrap();
         assert_eq!(result, target);
@@ -1357,7 +1440,7 @@ mod attest_tenant_resolution_tests {
     #[tokio::test]
     async fn operator_without_target_is_rejected() {
         let identity = operator_identity();
-        let err = resolve_attest_tenant(lookup_unused(), Some(&identity), &req())
+        let err = resolve_attest_tenant(lookup_unused(), Some(&identity), None, &req())
             .await
             .unwrap_err();
         assert_eq!(err, AttestTenantError::OperatorMissingTarget);
@@ -1369,7 +1452,7 @@ mod attest_tenant_resolution_tests {
     /// `TenantId::consumer()`; post-fix it returns an Unauthenticated error.
     #[tokio::test]
     async fn no_identity_fails_closed_unauthenticated() {
-        let err = resolve_attest_tenant(lookup_unused(), None, &req())
+        let err = resolve_attest_tenant(lookup_unused(), None, None, &req())
             .await
             .unwrap_err();
         assert_eq!(err, AttestTenantError::Unauthenticated);
@@ -1452,9 +1535,14 @@ mod operator_escalation_attest_tests {
             },
             escalation: Some((e.clone(), home().as_str().to_string())),
         };
-        let binding = attest_binding(no_lookup(), Some(&caller), &req("aegis-system-operator"))
-            .await
-            .expect("an escalated key attests; no OperatorMissingTarget");
+        let binding = attest_binding(
+            no_lookup(),
+            Some(&caller),
+            None,
+            &req("aegis-system-operator"),
+        )
+        .await
+        .expect("an escalated key attests; no OperatorMissingTarget");
         assert_eq!(
             binding,
             AttestBinding {
@@ -1495,9 +1583,14 @@ mod operator_escalation_attest_tests {
             },
             escalation: None,
         };
-        let binding = attest_binding(no_lookup(), Some(&caller), &req("aegis-system-operator"))
-            .await
-            .unwrap();
+        let binding = attest_binding(
+            no_lookup(),
+            Some(&caller),
+            None,
+            &req("aegis-system-operator"),
+        )
+        .await
+        .unwrap();
         assert_eq!(binding.realm, RealmKind::Consumer);
         assert_eq!(binding.tenant_id, home());
         assert!(binding.escalation.is_none());
@@ -1520,6 +1613,10 @@ mod attest_invoke_tests;
 #[cfg(test)]
 #[path = "seal_attest_execution_binding_tests.rs"]
 mod attest_execution_binding_tests;
+
+#[cfg(test)]
+#[path = "seal_attest_team_tests.rs"]
+mod seal_attest_team_tests;
 
 #[cfg(test)]
 mod envelope_wire_tests {

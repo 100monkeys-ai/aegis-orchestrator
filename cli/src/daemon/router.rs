@@ -561,12 +561,7 @@ pub(crate) fn create_router(
     // Tenant-context middleware (ADR-056, ADR-111 §Tenant-Context Header
     // Extension) — inserts the resolved TenantId into request extensions and
     // enforces consumer team-switch authorization via MembershipRepository.
-    let tenant_state =
-        aegis_orchestrator_core::presentation::tenant_middleware::TenantMiddlewareState {
-            team_repo: app_state.team_repo.clone(),
-            membership_repo: app_state.membership_repo.clone(),
-            event_bus: app_state.event_bus.clone(),
-        };
+    let tenant_state = app_state.tenant_middleware_state();
     apply_request_auth_layers(router, tenant_state, iam_service)
 }
 

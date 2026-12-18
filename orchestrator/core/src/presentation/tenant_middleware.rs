@@ -123,6 +123,40 @@ async fn suspension_gate(
     path: &str,
     tenant_id: &TenantId,
 ) -> Option<Response> {
+    suspended_colony(state, method, path, tenant_id)
+        .await
+        .map(IntoResponse::into_response)
+}
+
+/// A suspended team colony a request may not act in (ADR-111): answered
+/// 402 `colony_suspended` naming the team and its tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuspendedColony {
+    team_id: crate::domain::team::TeamId,
+    tenant_id: TenantId,
+}
+
+impl IntoResponse for SuspendedColony {
+    fn into_response(self) -> Response {
+        let body = serde_json::json!({
+            "error": "colony_suspended",
+            "team_id": self.team_id,
+            "tenant_id": self.tenant_id,
+            "reason": "owner_subscription_below_business",
+            "remediation": "Team owner must restore a Business or Enterprise subscription."
+        });
+        (StatusCode::PAYMENT_REQUIRED, Json(body)).into_response()
+    }
+}
+
+/// The suspended colony `tenant_id` is, when a request to `method` `path`
+/// outside the recovery allowlist may not act in it; `None` otherwise.
+async fn suspended_colony(
+    state: &TenantMiddlewareState,
+    method: &Method,
+    path: &str,
+    tenant_id: &TenantId,
+) -> Option<SuspendedColony> {
     if !tenant_id.is_team() {
         return None;
     }
@@ -131,16 +165,10 @@ async fn suspension_gate(
     }
     let team_repo = state.team_repo.as_ref()?;
     match team_repo.find_by_tenant_id(tenant_id).await {
-        Ok(Some(team)) if team.status == TeamStatus::Suspended => {
-            let body = serde_json::json!({
-                "error": "colony_suspended",
-                "team_id": team.id,
-                "tenant_id": tenant_id,
-                "reason": "owner_subscription_below_business",
-                "remediation": "Team owner must restore a Business or Enterprise subscription."
-            });
-            Some((StatusCode::PAYMENT_REQUIRED, Json(body)).into_response())
-        }
+        Ok(Some(team)) if team.status == TeamStatus::Suspended => Some(SuspendedColony {
+            team_id: team.id,
+            tenant_id: tenant_id.clone(),
+        }),
         Ok(_) => None,
         Err(e) => {
             tracing::warn!(
@@ -151,6 +179,151 @@ async fn suspension_gate(
             None
         }
     }
+}
+
+/// Why a consumer's or tenant user's `X-Tenant-Id` team switch is refused
+/// (ADR-111 §Tenant-Context Header Extension).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamSwitchRefusal {
+    /// The header is not a `t-{uuid}` team slug.
+    NotATeam,
+    /// No such team, the caller is not an Active member of it, or the team
+    /// domain is not wired on this node. One answer for all three, so the
+    /// refusal does not say whether the team exists.
+    NotAMember,
+    /// The team or membership lookup failed.
+    Internal,
+}
+
+impl IntoResponse for TeamSwitchRefusal {
+    fn into_response(self) -> Response {
+        match self {
+            TeamSwitchRefusal::NotATeam => forbid(
+                "forbidden_tenant_switch",
+                "Consumers may only switch tenant context to teams they belong to.",
+            ),
+            TeamSwitchRefusal::NotAMember => forbid(
+                "not_a_team_member",
+                "You are not an active member of this team.",
+            ),
+            TeamSwitchRefusal::Internal => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "internal" })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+/// The ADR-111 consumer team switch: the tenant a consumer or tenant user
+/// acts in when their request names `requested` in `X-Tenant-Id`. Only a
+/// `t-{uuid}` team slug of a team the caller is an Active member of is
+/// honoured; the switch is published as [`TeamEvent::TenantContextSwitched`]
+/// from `base_tenant`. Anything else is refused, never served in the
+/// caller's own tenant.
+///
+/// Read only through [`consumer_team_tenant`], which adds the colony
+/// suspension gate.
+async fn consumer_team_switch(
+    state: &TenantMiddlewareState,
+    identity: &UserIdentity,
+    base_tenant: &TenantId,
+    requested: &str,
+) -> Result<TenantId, TeamSwitchRefusal> {
+    let team_slug = TeamSlug::parse(requested).map_err(|_| TeamSwitchRefusal::NotATeam)?;
+    let (Some(team_repo), Some(membership_repo)) =
+        (state.team_repo.as_ref(), state.membership_repo.as_ref())
+    else {
+        // Team domain not wired on this node: refuse rather than silently
+        // fall back to the JWT tenant, which would hide the misconfiguration.
+        return Err(TeamSwitchRefusal::NotAMember);
+    };
+    let team = match team_repo.find_by_slug(&team_slug).await {
+        Ok(Some(team)) => team,
+        // Don't leak existence.
+        Ok(None) => return Err(TeamSwitchRefusal::NotAMember),
+        Err(e) => {
+            tracing::error!(error = %e, "team_repo.find_by_slug failed");
+            return Err(TeamSwitchRefusal::Internal);
+        }
+    };
+    match membership_repo
+        .is_active_member(&identity.sub, &team.id)
+        .await
+    {
+        Ok(true) => {
+            let target_tenant = team.tenant_id.clone();
+            tracing::info!(
+                user_sub = %identity.sub,
+                source_tenant = %base_tenant,
+                target_tenant = %target_tenant,
+                team_id = %team.id,
+                "Consumer tenant-context switch"
+            );
+            state
+                .event_bus
+                .publish_team_event(TeamEvent::TenantContextSwitched {
+                    caller_user_id: identity.sub.clone(),
+                    from_tenant_id: base_tenant.clone(),
+                    to_tenant_id: target_tenant.clone(),
+                    via_header: "X-Tenant-Id".to_string(),
+                    switched_at: Utc::now(),
+                });
+            Ok(target_tenant)
+        }
+        Ok(false) => Err(TeamSwitchRefusal::NotAMember),
+        Err(e) => {
+            tracing::error!(error = %e, "membership_repo.is_active_member failed");
+            Err(TeamSwitchRefusal::Internal)
+        }
+    }
+}
+
+/// Why a consumer's or tenant user's request may not act in the team it
+/// names in `X-Tenant-Id`: the switch is refused, or the colony is
+/// suspended. Answered as the tenant middleware answers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TeamTenantRefusal {
+    /// The switch into the team is refused.
+    Switch(TeamSwitchRefusal),
+    /// The team is a suspended colony.
+    Suspended(SuspendedColony),
+}
+
+impl IntoResponse for TeamTenantRefusal {
+    fn into_response(self) -> Response {
+        match self {
+            TeamTenantRefusal::Switch(refusal) => refusal.into_response(),
+            TeamTenantRefusal::Suspended(colony) => colony.into_response(),
+        }
+    }
+}
+
+/// The tenant a consumer or tenant user acts in when their request to
+/// `method` `path` names `requested` in `X-Tenant-Id`: the ADR-111 switch
+/// into a team they are an Active member of, then the colony suspension
+/// gate on that team (402 for a suspended colony outside the recovery
+/// allowlist). `Err` is the answer the
+/// request gets, never a fallback to the caller's own tenant.
+///
+/// The one decision for every route that honours the header: this
+/// middleware, and `/v1/seal/attest` and `/v1/seal/tools`, which are exempt
+/// from it and resolve the caller themselves.
+pub async fn consumer_team_tenant(
+    state: &TenantMiddlewareState,
+    identity: &UserIdentity,
+    base_tenant: &TenantId,
+    requested: &str,
+    method: &Method,
+    path: &str,
+) -> Result<TenantId, TeamTenantRefusal> {
+    let target_tenant = consumer_team_switch(state, identity, base_tenant, requested)
+        .await
+        .map_err(TeamTenantRefusal::Switch)?;
+    if let Some(colony) = suspended_colony(state, method, path, &target_tenant).await {
+        return Err(TeamTenantRefusal::Suspended(colony));
+    }
+    Ok(target_tenant)
 }
 
 /// TenantContext middleware.
@@ -267,93 +440,15 @@ pub async fn tenant_context_middleware(
             }
             IdentityKind::ConsumerUser { .. } | IdentityKind::TenantUser { .. } => {
                 // ADR-111: consumer team-switch.
-                //
-                // Consumers MAY only switch to a `t-{uuid}` team slug they
-                // are an Active member of. Any other value is a forbidden
-                // tenant switch.
-                let team_slug = match TeamSlug::parse(&header_val) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        return forbid(
-                            "forbidden_tenant_switch",
-                            "Consumers may only switch tenant context to teams they belong to.",
-                        );
-                    }
-                };
-
-                let (Some(team_repo), Some(membership_repo)) =
-                    (state.team_repo.as_ref(), state.membership_repo.as_ref())
-                else {
-                    // Team domain not wired on this node — refuse rather than
-                    // silently fall back to the JWT tenant, which would hide
-                    // the misconfiguration.
-                    return forbid(
-                        "not_a_team_member",
-                        "You are not an active member of this team.",
-                    );
-                };
-
-                let team = match team_repo.find_by_slug(&team_slug).await {
-                    Ok(Some(team)) => team,
-                    Ok(None) => {
-                        // Don't leak existence.
-                        return forbid(
-                            "not_a_team_member",
-                            "You are not an active member of this team.",
-                        );
-                    }
-                    Err(e) => {
-                        tracing::error!(error = %e, "team_repo.find_by_slug failed");
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(serde_json::json!({ "error": "internal" })),
-                        )
-                            .into_response();
-                    }
-                };
-
-                match membership_repo.is_active_member(&id.sub, &team.id).await {
-                    Ok(true) => {
-                        let target_tenant = team.tenant_id.clone();
-                        tracing::info!(
-                            user_sub = %id.sub,
-                            source_tenant = %base_tenant,
-                            target_tenant = %target_tenant,
-                            team_id = %team.id,
-                            "Consumer tenant-context switch"
-                        );
-                        state
-                            .event_bus
-                            .publish_team_event(TeamEvent::TenantContextSwitched {
-                                caller_user_id: id.sub.clone(),
-                                from_tenant_id: base_tenant.clone(),
-                                to_tenant_id: target_tenant.clone(),
-                                via_header: "X-Tenant-Id".to_string(),
-                                switched_at: Utc::now(),
-                            });
-                        if let Some(gate) =
-                            suspension_gate(&state, &method, &path, &target_tenant).await
-                        {
-                            return gate;
-                        }
+                match consumer_team_tenant(&state, &id, &base_tenant, &header_val, &method, &path)
+                    .await
+                {
+                    Ok(target_tenant) => {
                         let mut request = request;
                         request.extensions_mut().insert(target_tenant);
                         return next.run(request).await;
                     }
-                    Ok(false) => {
-                        return forbid(
-                            "not_a_team_member",
-                            "You are not an active member of this team.",
-                        );
-                    }
-                    Err(e) => {
-                        tracing::error!(error = %e, "membership_repo.is_active_member failed");
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(serde_json::json!({ "error": "internal" })),
-                        )
-                            .into_response();
-                    }
+                    Err(refusal) => return refusal.into_response(),
                 }
             }
             IdentityKind::Operator { .. } => {
