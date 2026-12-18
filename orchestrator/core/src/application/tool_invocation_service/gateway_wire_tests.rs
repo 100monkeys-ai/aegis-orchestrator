@@ -4589,8 +4589,8 @@ async fn a_conversations_gated_call_stores_its_contexts_and_its_approved_rerun_s
     );
 }
 
-/// `USER`'s one profile over the chosen `github` binding, its list empty
-/// (every tool the security context admits for it).
+/// `USER`'s one profile over the chosen `github` binding, its list naming
+/// the family (every `github` tool the security context admits).
 struct GithubProfile {
     id: uuid::Uuid,
     binding: CredentialBindingId,
@@ -4626,7 +4626,9 @@ impl crate::application::profile_service::RunProfiles for GithubProfile {
             return Err(crate::application::profile_service::ProfileError::NotFound);
         }
         Ok(crate::application::profile_service::ProfileAdmission {
-            tools: crate::domain::profile::ToolAllowList(Vec::new()),
+            tools: crate::domain::profile::ToolAllowList(vec![
+                crate::domain::profile::ToolPattern::parse("github.*").unwrap(),
+            ]),
             families: vec![GITHUB.to_string()],
         })
     }
@@ -4919,10 +4921,11 @@ async fn a_persons_tool_list_answers_the_context_tools_when_the_bound_listing_ti
 }
 
 /// The profile an API key carries: `carbon-forge` with one binding, its
-/// tools not narrowed.
+/// list naming the family and the aegis tools in `aegis`.
 struct CarbonForgeProfile {
     id: uuid::Uuid,
     binding: CredentialBindingId,
+    aegis: Vec<String>,
 }
 
 #[async_trait]
@@ -4955,7 +4958,12 @@ impl crate::application::profile_service::RunProfiles for CarbonForgeProfile {
             return Err(crate::application::profile_service::ProfileError::NotFound);
         }
         Ok(crate::application::profile_service::ProfileAdmission {
-            tools: crate::domain::profile::ToolAllowList(Vec::new()),
+            tools: crate::domain::profile::ToolAllowList(
+                std::iter::once(format!("{CARBON_FORGE}.*"))
+                    .chain(self.aegis.iter().cloned())
+                    .map(|raw| crate::domain::profile::ToolPattern::parse(&raw).unwrap())
+                    .collect(),
+            ),
             families: vec![CARBON_FORGE.to_string()],
         })
     }
@@ -4973,17 +4981,22 @@ async fn an_api_keys_tool_list_answers_the_context_tools_when_the_bound_listing_
     let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
     let vault = Vault::new("https://token.example.test/token");
     let (mut h, binding) = carbon_forge_harness(&url, &tls, &vault).await;
-    let profile = uuid::Uuid::new_v4();
-    h.service = h.service.with_profiles(Arc::new(CarbonForgeProfile {
-        id: profile,
-        binding,
-    }));
     let context = names(
         &h.service
             .get_available_tools_for_context(CONTEXT)
             .await
             .unwrap(),
     );
+    let profile = uuid::Uuid::new_v4();
+    h.service = h.service.with_profiles(Arc::new(CarbonForgeProfile {
+        id: profile,
+        binding,
+        aegis: context
+            .iter()
+            .filter(|name| name.starts_with("aegis."))
+            .cloned()
+            .collect(),
+    }));
 
     let answer = past_the_listing_timeout(
         &listed_bound,
@@ -5056,6 +5069,7 @@ async fn an_answered_bound_listing_still_adds_the_bound_servers_tools() {
     h.service = h.service.with_profiles(Arc::new(CarbonForgeProfile {
         id: profile,
         binding,
+        aegis: Vec::new(),
     }));
     let lookup = format!("{CARBON_FORGE}.lookup");
 
@@ -6034,7 +6048,9 @@ impl crate::application::profile_service::RunProfiles for MailOnlyProfile {
             return Err(crate::application::profile_service::ProfileError::NotFound);
         }
         Ok(crate::application::profile_service::ProfileAdmission {
-            tools: crate::domain::profile::ToolAllowList(Vec::new()),
+            tools: crate::domain::profile::ToolAllowList(vec![
+                crate::domain::profile::ToolPattern::parse("mail.*").unwrap(),
+            ]),
             families: vec!["mail".to_string()],
         })
     }
@@ -6414,8 +6430,8 @@ impl crate::application::profile_service::RunProfiles for AcmeProfile {
 /// AEGIS ADR-158 Update (profile-own-server-tools): a profile narrows an
 /// own server's tools one by one, as it narrows every other family. A
 /// profile naming the server lists, and admits a call of, only the tools
-/// its allow-list admits: an exact name, the server's `<family>.*`, or,
-/// with the empty list, every tool. Before, an own server's tools passed
+/// its allow-list admits: an exact name or the server's `<family>.*`; the
+/// empty list admits none of them. Before, an own server's tools passed
 /// on the family alone and the allow-list was never read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_profile_narrows_an_own_servers_tools_one_by_one() {
@@ -6481,7 +6497,7 @@ async fn a_profile_narrows_an_own_servers_tools_one_by_one() {
         (vec!["acme.other-tool"], false),
         (vec![listed], true),
         (vec!["acme.*"], true),
-        (vec![], true),
+        (vec![], false),
     ] {
         let profile = uuid::Uuid::new_v4();
         h.service = h.service.with_profiles(Arc::new(AcmeProfile {

@@ -84,6 +84,9 @@ pub(crate) struct BuiltinToolDefinition {
     edge_executor: bool,
     fleet_capable: bool,
     requires_approval: bool,
+    /// The tool only reads: no call of it changes anything (P1: only such
+    /// a tool may be in the `platform` preset).
+    read_only: bool,
 }
 
 impl BuiltinToolDefinition {
@@ -95,7 +98,14 @@ impl BuiltinToolDefinition {
             edge_executor: false,
             fleet_capable: false,
             requires_approval: false,
+            read_only: false,
         }
+    }
+
+    /// Mark a tool that only reads (P1).
+    const fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     const fn skip_judge(mut self) -> Self {
@@ -193,54 +203,54 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("calendar.update", "Changes an event of a calendar of a connected calendar account that the account organises: only the title, start, end, description, location or attendees given; attendees given replace the list. A repeating event cannot be changed. Attendees may be sent an invitation or an update by the calendar's server. Waits for the person's approval before anything is changed.").requires_approval(),
     BuiltinToolDefinition::new("calendar.delete", "Deletes an event of a calendar of a connected calendar account that the account organises. A repeating event cannot be deleted. Waits for the person's approval before anything is changed.").requires_approval(),
     BuiltinToolDefinition::new("calendar.respond", "Answers an invitation to an event of a calendar of a connected calendar account: accepted, declined or tentative, as the account's attendee answer. Waits for the person's approval before anything is changed.").requires_approval(),
-    BuiltinToolDefinition::new("aegis.git.list", "Lists the caller's git repository bindings (redacted): each binding's id, repository URL, ref, state and label. A workflow run on a repository names a binding by its id in repositories.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.git.status", "Shows one of your run's repositories: its work branch, whether the tree is clean or changed, and the commit HEAD is on.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.git.diff", "Shows the changes in one of your run's repositories as a unified diff: unstaged by default, or what is staged.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.git.list", "Lists the caller's git repository bindings (redacted): each binding's id, repository URL, ref, state and label. A workflow run on a repository names a binding by its id in repositories.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.git.status", "Shows one of your run's repositories: its work branch, whether the tree is clean or changed, and the commit HEAD is on.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.git.diff", "Shows the changes in one of your run's repositories as a unified diff: unstaged by default, or what is staged.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.git.commit", "Stages every change in one of your run's repositories and commits it on the run's work branch."),
     BuiltinToolDefinition::new("aegis.git.push", "Pushes the run's work branch of one of your run's repositories to its origin, never with force. Only that branch is pushed."),
     BuiltinToolDefinition::new("aegis.git.land", "Lands a workflow run's work branch on its repository's branch as a fast-forward: pushes the work branch to its origin, then the branch, never with force. Answered only for a workflow's own landing step, after the person's approval.").requires_approval(),
     BuiltinToolDefinition::new("aegis.tree.land", "Lands a carbon-forge run's lane on its Carbon Forge tree as one changeset. Answered only for a workflow's own landing step, after the person's approval.").requires_approval(),
     BuiltinToolDefinition::new("aegis.archive.push", "Queues the push of a carbon-deploy run's Carbon Forge tree's git archive to its remote. Answered only for a workflow's own push step, after the person's approval.").requires_approval(),
-    BuiltinToolDefinition::new("aegis.schema.get", "Returns the canonical JSON Schema for a manifest kind (agent or workflow).").skip_judge(),
-    BuiltinToolDefinition::new("aegis.schema.validate", "Validates a manifest YAML string against its canonical JSON Schema.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.schema.get", "Returns the canonical JSON Schema for a manifest kind (agent or workflow).").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.schema.validate", "Validates a manifest YAML string against its canonical JSON Schema.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.agent.create", "Parses, validates, and deploys an Agent manifest to the registry.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.agent.list", "Lists currently deployed agents and metadata.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.agent.list", "Lists currently deployed agents and metadata.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.agent.update", "Updates an existing Agent manifest in the registry.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.agent.export", "Exports an Agent manifest by name.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.agent.export", "Exports an Agent manifest by name.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.agent.delete", "Removes a deployed agent from the registry by UUID.").skip_judge(),
     BuiltinToolDefinition::new("aegis.agent.generate", "Generates an Agent manifest from a natural-language intent."),
-    BuiltinToolDefinition::new("aegis.agent.logs", "Retrieve agent-level activity log snapshot.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.agent.search", "Semantic search over deployed agents by natural-language query.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.agent.logs", "Retrieve agent-level activity log snapshot.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.agent.search", "Semantic search over deployed agents by natural-language query.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.create", "Performs strict deterministic and semantic workflow validation, then registers on pass.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.workflow.list", "Lists currently registered workflows and metadata.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.workflow.validate", "Validate a workflow manifest against the schema.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.workflow.list", "Lists currently registered workflows and metadata.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.workflow.validate", "Validate a workflow manifest against the schema.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.update", "Updates an existing Workflow manifest in the registry.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.workflow.export", "Exports a Workflow manifest by name.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.workflow.export", "Exports a Workflow manifest by name.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.delete", "Removes a registered workflow from the registry by workflow name (not UUID)."),
     BuiltinToolDefinition::new("aegis.workflow.run", "Executes a registered workflow by name with optional input parameters."),
     BuiltinToolDefinition::new("aegis.workflow.generate", "Generates a Workflow manifest from a natural-language objective."),
-    BuiltinToolDefinition::new("aegis.workflow.logs", "Returns paginated workflow execution events.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.workflow.wait", "Polls a workflow execution until it reaches a terminal state and returns the result.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.workflow.logs", "Returns paginated workflow execution events.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.workflow.wait", "Polls a workflow execution until it reaches a terminal state and returns the result.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.cancel", "Cancel one running workflow execution by its id. The person's goal stays open, so you can start the corrected run next. To end the whole request, call aegis.goal.cancel.").skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.signal", "Send human input response to a paused workflow execution.").skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.remove", "Remove a workflow execution record.").skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.promote", "Promote a workflow from user scope to tenant scope."),
     BuiltinToolDefinition::new("aegis.workflow.demote", "Demote a workflow from tenant scope to user scope."),
-    BuiltinToolDefinition::new("aegis.workflow.executions.list", "Lists workflow executions, optionally filtered.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.workflow.executions.get", "Returns details of a specific workflow execution.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.workflow.status", "Returns current status of a workflow execution.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.workflow.search", "Semantic search over registered workflows.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.workflow.executions.list", "Lists workflow executions, optionally filtered.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.workflow.executions.get", "Returns details of a specific workflow execution.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.workflow.status", "Returns current status of a workflow execution.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.workflow.search", "Semantic search over registered workflows.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.task.execute", "Starts a new agent execution (task) by agent UUID or name."),
-    BuiltinToolDefinition::new("aegis.task.status", "Returns the current status and output of an execution by UUID.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.task.list", "Lists recent executions, optionally filtered by agent.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.task.status", "Returns the current status and output of an execution by UUID.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.task.list", "Lists recent executions, optionally filtered by agent.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.task.cancel", "Cancel one running agent execution by its id. The person's goal stays open, so you can start the corrected execution next. To end the whole request, call aegis.goal.cancel."),
     BuiltinToolDefinition::new("aegis.task.remove", "Removes a completed or failed execution record by UUID."),
-    BuiltinToolDefinition::new("aegis.task.logs", "Returns paginated execution events for a task by UUID.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.task.wait", "Polls an execution until it reaches a terminal state and returns the result.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.agent.wait", "Alias for aegis.task.wait. Blocks until an agent execution completes.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.task.logs", "Returns paginated execution events for a task by UUID.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.task.wait", "Polls an execution until it reaches a terminal state and returns the result.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.agent.wait", "Alias for aegis.task.wait. Blocks until an agent execution completes.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.schedule.create", "Creates a schedule that starts an agent or a workflow as you, once at a time (at) or on a recurrence (cron, timezone, jitter_seconds). Anything a run would send waits for your approval."),
-    BuiltinToolDefinition::new("aegis.schedule.list", "Lists your schedules with their state, next run and last run.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.schedule.get", "Returns one of your schedules by schedule_id, with its state, next run and last run.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.schedule.list", "Lists your schedules with their state, next run and last run.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.schedule.get", "Returns one of your schedules by schedule_id, with its state, next run and last run.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.schedule.update", "Updates a schedule by schedule_id: only the fields given, and its time (at or recurrence) replaced when one is given."),
     BuiltinToolDefinition::new("aegis.schedule.pause", "Pauses a schedule by schedule_id: it starts nothing until it is resumed."),
     BuiltinToolDefinition::new("aegis.schedule.resume", "Resumes a paused schedule by schedule_id."),
@@ -285,24 +295,24 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.secret.write", "Stores a secret's field in your workspace's vault: the workspace store (secrets/<path>, which a workflow step names as ((secret.PATH#FIELD))) or the host-state store (host-states/<path>, which a host state or a spoke names as path#field). Waits for your approval on every write; you see the path, the field, the value's length and its SHA-256 fingerprint, never the value, which is never logged, returned or read back.").requires_approval(),
     BuiltinToolDefinition::new("aegis.secret.list", "Lists the secrets one level under a path in your workspace's vault (the workspace or host-state store), and the field names of the secret at that path: names only, never a value.").skip_judge(),
     BuiltinToolDefinition::new("aegis.secret.delete", "Removes a secret's field, or the whole secret when no field is named, from your workspace's vault. Waits for your approval on every delete.").requires_approval(),
-    BuiltinToolDefinition::new("aegis.schedule.runs", "Lists a schedule's runs by schedule_id, newest first: each time it fired, its outcome and the execution it started.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.schedule.runs", "Lists a schedule's runs by schedule_id, newest first: each time it fired, its outcome and the execution it started.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.execute.intent", "Starts the intent-to-execution pipeline: discovers or generates an agent, writes code, executes in a container, and returns the formatted result."),
-    BuiltinToolDefinition::new("aegis.execute.status", "Returns the current status of an intent-to-execution pipeline run.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.execute.wait", "Alias for aegis.workflow.wait. Blocks until pipeline execution completes.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.tools.list", "List all MCP tools available to your security context with pagination and optional source/category filtering.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.tools.search", "Search for MCP tools by keyword, name pattern, source, category, or tags. Returns tools matching your query within your security context.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.execute.status", "Returns the current status of an intent-to-execution pipeline run.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.execute.wait", "Alias for aegis.workflow.wait. Blocks until pipeline execution completes.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.tools.list", "List all MCP tools available to your security context with pagination and optional source/category filtering.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.tools.search", "Search for MCP tools by keyword, name pattern, source, category, or tags. Returns tools matching your query within your security context.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.system.info", "Returns system version, status, and capabilities.").skip_judge(),
     BuiltinToolDefinition::new("aegis.system.config", "Returns the current node configuration.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.runtime.list", "List all supported standard runtime environments (language/version pairs). Call this before creating an agent manifest to ensure the declared runtime is valid.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.execution.file", "Read a file from a completed execution's workspace volume. Use this to retrieve output files after an agent or task execution finishes. Given volume_id, it reads the file from that volume of yours, such as an image aegis.image.generate saved.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.attachment.read", "Read the contents of a file attached to a chat message. Returns the file content (UTF-8 text or base64-encoded bytes for binary), MIME type, size, and SHA-256 digest. Tenant-scoped and read-only.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.runtime.list", "List all supported standard runtime environments (language/version pairs). Call this before creating an agent manifest to ensure the declared runtime is valid.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.execution.file", "Read a file from a completed execution's workspace volume. Use this to retrieve output files after an agent or task execution finishes. Given volume_id, it reads the file from that volume of yours, such as an image aegis.image.generate saved.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.attachment.read", "Read the contents of a file attached to a chat message. Returns the file content (UTF-8 text or base64-encoded bytes for binary), MIME type, size, and SHA-256 digest. Tenant-scoped and read-only.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.edge.fleet.list", "Resolve an edge fleet target (selector / group / @node / all) and return the matched node ids without dispatching. Operator-tier.").skip_judge().edge_executor(),
     BuiltinToolDefinition::new("aegis.edge.fleet.invoke", "Dispatch a tool to a fleet of edge daemons (selector / group / @node / all) under a dispatch policy (mode, failure_policy, require_min_targets, deadline_secs). Answers once the run ends: each host's outcome and output, the hosts skipped, and the reason when it was cancelled. Operator-tier, fleet-capable.").skip_judge().edge_executor().fleet_capable(),
     BuiltinToolDefinition::new("aegis.edge.fleet.cancel", "Cancel an in-flight fleet operation by fleet_command_id. Operator-tier.").skip_judge().edge_executor(),
-    BuiltinToolDefinition::new("aegis.approval.status", "Returns the status of a tool call that waited for its user's approval (approval_pending, approved_once, approved_always, denied, expired, auto_allowed, auto_denied) and, once it ran, its result. Only the call's own user can read it.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.approval.status", "Returns the status of a tool call that waited for its user's approval (approval_pending, approved_once, approved_always, denied, expired, auto_allowed, auto_denied) and, once it ran, its result. Only the call's own user can read it.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.goal.create", "Hold the user's request as a goal that the executions started for it are bound to. Called by the turn, never by a model.").skip_judge(),
     BuiltinToolDefinition::new("aegis.goal.evaluate", "Judge the goal after an execution turn with the built-in judge agent goal-judge, and answer whether a round is granted. Blocks at most 45 s, answering judging until the verdict is in. Called by the turn, never by a model.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.goal.status", "The goal, its bound executions with their states, and every verdict. Read-only.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.goal.status", "The goal, its bound executions with their states, and every verdict. Read-only.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.goal.cancel", "End the person's whole request: no further round, every execution still running for it cancelled, and the goal closed cancelled with the reason given. Call it only when the person asks to stop. To stop one execution and go on, cancel that execution instead.").skip_judge(),
     BuiltinToolDefinition::new("aegis.document.render", "Render a document from Markdown or plain text into a file the person downloads: pdf, docx, html or md. Answers the file's path, size_bytes and format, and the execution_id that holds it; give that id to aegis.execution.file to read the file.").skip_judge(),
 ];
@@ -3007,6 +3017,12 @@ impl ToolRouter {
     /// capability entry of the node configuration (a builtin dispatcher's, or
     /// a `spec.tool_capabilities` entry whose pattern matches) carries
     /// `requires_approval: true`. Any mark gates; none can clear another.
+    /// Whether `tool_name` is a built-in tool marked read-only on its
+    /// definition (P1).
+    pub fn builtin_is_read_only(tool_name: &str) -> bool {
+        BuiltinToolDefinition::lookup(tool_name).is_some_and(|d| d.read_only)
+    }
+
     pub fn requires_approval(&self, tool_name: &str) -> bool {
         if BuiltinToolDefinition::lookup(tool_name).is_some_and(|d| d.requires_approval) {
             return true;

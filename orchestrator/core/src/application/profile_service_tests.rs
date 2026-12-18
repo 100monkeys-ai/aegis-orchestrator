@@ -247,11 +247,23 @@ async fn harness() -> Harness {
     Harness { service, held, b }
 }
 
-fn draft(value: Value) -> ProfileDraft {
+/// A draft; one that names no `tools` confirms its empty list (P1), as the
+/// tests written before P1 made profiles without tools.
+fn draft(mut value: Value) -> ProfileDraft {
+    if value.get("tools").is_none() {
+        value["confirm_none"] = Value::Bool(true);
+    }
     serde_json::from_value(value).expect("the draft parses")
 }
 
-fn patch(value: Value) -> ProfilePatch {
+/// A patch; one of a profile whose list may be empty confirms it (P1).
+fn patch(mut value: Value) -> ProfilePatch {
+    if value
+        .get("tools")
+        .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
+    {
+        value["confirm_none"] = Value::Bool(true);
+    }
     serde_json::from_value(value).expect("the patch parses")
 }
 
@@ -699,7 +711,7 @@ async fn a_run_on_a_profile_is_given_its_active_bindings_per_server() {
         ("calendar.create", false),
         ("github.create_issue", false),
         ("web.search", true),
-        ("aegis.task.execute", true),
+        ("aegis.task.execute", false),
     ] {
         if admission.admits(tool) != admitted {
             complaints.push(format!("{tool} admitted: {}", admission.admits(tool)));
@@ -761,7 +773,12 @@ async fn deleting_a_profile_revokes_its_standing_choices() {
         .create(
             &owner,
             &tenant,
-            draft(json!({ "name": "Fundraising", "bindings": [id_of(&h.b.gmail)], "tools": [] })),
+            draft(json!({
+                "name": "Fundraising",
+                "bindings": [id_of(&h.b.gmail)],
+                "tools": [],
+                "confirm_none": true,
+            })),
         )
         .await
         .unwrap();
@@ -1001,5 +1018,701 @@ async fn a_profile_keeps_an_own_servers_tools_by_name_or_family() {
                 .await
         ),
         narrow_refusal("acme-a1.read")
+    );
+}
+
+// ── The aegis family, governed by every profile (P1, least permissions) ──
+
+/// The admission a run reads of a profile whose list is `tools`, over a
+/// mailbox.
+fn admission(tools: &[&str]) -> super::ProfileAdmission {
+    super::ProfileAdmission {
+        tools: crate::domain::profile::ToolAllowList(
+            tools
+                .iter()
+                .map(|t| crate::domain::profile::ToolPattern::parse(t).unwrap())
+                .collect(),
+        ),
+        families: vec!["mail".to_string()],
+    }
+}
+
+/// An `aegis.` tool is admitted only by its exact name: None with no
+/// `aegis` name (the empty list included), Selected for exact names; there
+/// is no All.
+#[test]
+fn every_profile_governs_the_aegis_family() {
+    let mut wrong = Vec::new();
+    for (tools, tool, admitted) in [
+        (&[][..], "aegis.host_state.apply", false),
+        (&["mail.*"][..], "aegis.host_state.apply", false),
+        (
+            &["aegis.host_state.plan"][..],
+            "aegis.host_state.plan",
+            true,
+        ),
+        (
+            &["aegis.host_state.plan"][..],
+            "aegis.host_state.apply",
+            false,
+        ),
+        // The aegis family is granted by name only: a stored `aegis.*`
+        // (which validation refuses) admits nothing.
+        (&["aegis.*"][..], "aegis.host_state.plan", false),
+        (&["aegis.*"][..], "aegis.host_state.apply", false),
+    ] {
+        let a = admission(tools);
+        if a.admits(tool) != admitted || !a.governs(tool) {
+            wrong.push(format!(
+                "{tools:?} {tool}: governs {}, admits {}",
+                a.governs(tool),
+                a.admits(tool)
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "the aegis family was answered wrongly: {wrong:?}"
+    );
+}
+
+/// There is no All: the empty list admits nothing the profile governs, a
+/// bound family absent from the list included; `<family>.*` admits its
+/// family. A family the profile binds nothing of is the security context's
+/// alone.
+#[test]
+fn an_empty_list_admits_nothing() {
+    let empty = admission(&[]);
+    assert!(
+        !empty.admits("mail.send") && !empty.admits("aegis.task.list"),
+        "the empty list admitted a governed tool"
+    );
+    let mail = admission(&["mail.*"]);
+    assert!(mail.admits("mail.send"), "mail.* refused mail.send");
+    assert!(!mail.governs("github.create_issue") && mail.admits("github.create_issue"));
+    let narrowed = admission(&["aegis.task.list"]);
+    assert!(
+        !narrowed.admits("mail.send"),
+        "a list naming only aegis.task.list admitted mail.send"
+    );
+}
+
+/// A profile service over the real tool router's catalogue and a plan
+/// that admits `aegis.*` and the mail tools.
+async fn aegis_harness() -> Harness {
+    aegis_harness_on(Arc::new(InMemoryProfileRepository::new())).await
+}
+
+/// [`aegis_harness`] over `repo`.
+async fn aegis_harness_on(repo: Arc<InMemoryProfileRepository>) -> Harness {
+    let b = bindings();
+    let held = Arc::new(HeldBindings(Mutex::new(vec![b.imap.clone()])));
+    let contexts = InMemorySecurityContextRepository::new();
+    contexts
+        .save(SecurityContext {
+            name: "zaru-free".into(),
+            description: "test".into(),
+            capabilities: ["mail.*", "aegis.*"].into_iter().map(capability).collect(),
+            deny_list: Vec::new(),
+            metadata: SecurityContextMetadata {
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                version: 1,
+            },
+        })
+        .await
+        .unwrap();
+    let router = Arc::new(crate::infrastructure::tool_router::ToolRouter::new(
+        crate::infrastructure::tool_router::ToolRouter::builtin_dispatchers(),
+    ));
+    let service = ProfileService::new(
+        repo,
+        held.clone(),
+        Arc::new(contexts),
+        Arc::new(super::RouterToolCatalogue::new(router, &[])),
+        None,
+    );
+    Harness { service, held, b }
+}
+
+/// `available-tools` always offers the `aegis` family the plan admits,
+/// with no binding needed: each built-in tool with `family: "aegis"` and
+/// `gated` as the router marks it, and never `aegis.*`: there is no All.
+#[tokio::test]
+async fn available_tools_offers_the_aegis_family_with_its_gate() {
+    let h = aegis_harness().await;
+    let (owner, tenant) = (person(OWNER), tenant_of(OWNER));
+    let tools = h
+        .service
+        .available_tools(&owner, &tenant, &json!([]))
+        .await
+        .expect("answered");
+    let entry = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t.name == name)
+            .map(|t| (t.family.clone(), t.gated))
+    };
+    assert_eq!(
+        (
+            entry("aegis.secret.write"),
+            entry("aegis.secret.list"),
+            entry("aegis.host_state.apply").map(|(f, _)| f),
+            entry("aegis.*").map(|(f, _)| f),
+        ),
+        (
+            Some(("aegis".to_string(), true)),
+            Some(("aegis".to_string(), false)),
+            Some("aegis".to_string()),
+            None,
+        ),
+        "the aegis family was not offered with its gate: {tools:?}"
+    );
+}
+
+/// A person grants `aegis` tools by naming them: an `aegis` pattern the
+/// plan admits is accepted on create and on patch; one the plan does not
+/// admit is refused with D2's sentence.
+#[tokio::test]
+async fn an_aegis_pattern_the_plan_admits_is_accepted() {
+    let h = aegis_harness().await;
+    let (owner, tenant) = (person(OWNER), tenant_of(OWNER));
+    let made = h
+        .service
+        .create(
+            &owner,
+            &tenant,
+            draft(json!({"name": "Ops", "tools": ["aegis.host_state.plan"]})),
+        )
+        .await
+        .expect("an aegis tool the plan admits is accepted");
+    h.service
+        .update(
+            &owner,
+            &tenant,
+            &made.profile.id,
+            patch(json!({"tools": ["aegis.task.list", "aegis.secret.list"]})),
+        )
+        .await
+        .expect("aegis tools by name are accepted on patch");
+    let plain = harness().await;
+    assert_eq!(
+        refused(
+            plain
+                .service
+                .create(
+                    &owner,
+                    &tenant,
+                    draft(json!({"name": "Ops", "tools": ["aegis.host_state.plan"]})),
+                )
+                .await
+        ),
+        narrow_refusal("aegis.host_state.plan")
+    );
+}
+
+/// The grant for profile 07993000 ("100monkeys"), as its PATCH body sends
+/// it: each family of its bindings as `<family>.*`, and aegis tools by name.
+const GRANT_07993000: &[&str] = &[
+    "mail.*",
+    "calendar.*",
+    "carbon-forge.*",
+    "github.*",
+    "hugging-face-d7f81700.*",
+    "context7-d7f81700.*",
+    "@aegis:plumbing",
+    "aegis.agent.create",
+    "aegis.agent.update",
+    "aegis.agent.generate",
+    "aegis.workflow.create",
+    "aegis.workflow.update",
+    "aegis.workflow.generate",
+    "aegis.task.execute",
+    "aegis.task.cancel",
+    "aegis.execute.intent",
+    "aegis.workflow.run",
+    "aegis.workflow.cancel",
+    "aegis.workflow.signal",
+    "aegis.goal.create",
+    "aegis.goal.cancel",
+    "aegis.goal.evaluate",
+    "aegis.schedule.create",
+    "aegis.schedule.update",
+    "aegis.schedule.delete",
+    "aegis.schedule.pause",
+    "aegis.schedule.resume",
+    "aegis.image.generate",
+    "aegis.document.render",
+    "aegis.edge.daemon.release",
+    "aegis.edge.spoke.list",
+    "aegis.edge.spoke.get",
+    "aegis.edge.spoke.register",
+    "aegis.edge.spoke.delete",
+    "aegis.edge.spoke.bootstrap",
+    "aegis.edge.fleet.invoke",
+    "aegis.edge.fleet.cancel",
+    "aegis.edge.fleet.list",
+    "aegis.edge.ring.list",
+    "aegis.edge.ring.get",
+    "aegis.edge.ring.declare",
+    "aegis.edge.host.update",
+    "aegis.edge.host.revoke",
+    "aegis.edge.group.create",
+    "aegis.edge.group.update",
+    "aegis.edge.group.delete",
+    "aegis.edge.enrollment.issue",
+    "aegis.host_state.list",
+    "aegis.host_state.get",
+    "aegis.host_state.validate",
+    "aegis.host_state.plan",
+    "aegis.host_state.create",
+    "aegis.host_state.update",
+    "aegis.host_state.apply",
+    "aegis.host_state.archive",
+    "aegis.provider_state.list",
+    "aegis.provider_state.get",
+    "aegis.provider_state.validate",
+    "aegis.provider_state.plan",
+    "aegis.provider_state.create",
+    "aegis.provider_state.update",
+    "aegis.provider_state.apply",
+    "aegis.provider_state.archive",
+    "aegis.provider_state.provider.list",
+    "aegis.provider_state.provider.get",
+    "aegis.provider_state.provider.put",
+    "aegis.provider_state.provider.delete",
+    "aegis.secret.list",
+    "aegis.git.commit",
+    "aegis.git.push",
+];
+
+/// The grant admits a tool of each of its bindings' families and every
+/// aegis tool it names, and no aegis tool it leaves out.
+#[test]
+fn the_07993000_grant_admits_its_families_and_named_aegis_tools_only() {
+    let grant = admission(GRANT_07993000);
+    let grant = super::ProfileAdmission {
+        families: [
+            "mail",
+            "calendar",
+            "google",
+            "google-calendar",
+            "carbon-forge",
+            "github",
+            "hugging-face-d7f81700",
+            "context7-d7f81700",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+        ..grant
+    };
+    let mut wrong: Vec<String> = [
+        "mail.send",
+        "calendar.create",
+        "carbon-forge.pages_read",
+        "github.create_issue",
+        "hugging-face-d7f81700.hub_repo_details",
+        "context7-d7f81700.query-docs",
+    ]
+    .into_iter()
+    .chain(
+        GRANT_07993000
+            .iter()
+            .copied()
+            .filter(|t| t.starts_with("aegis.")),
+    )
+    .chain(
+        crate::domain::aegis_presets::PRESETS
+            .iter()
+            .filter(|p| p.key == "platform")
+            .flat_map(|p| p.tools.iter().copied()),
+    )
+    .filter(|tool| !grant.admits(tool))
+    .map(|tool| format!("{tool} refused"))
+    .collect();
+    for tool in ["aegis.secret.write", "aegis.agent.delete"] {
+        if grant.admits(tool) {
+            wrong.push(format!("{tool} admitted"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "the 07993000 grant answered wrongly: {wrong:?}"
+    );
+}
+
+/// `available-tools` names the preset of each `aegis` tool it offers, and
+/// none for a tool no preset holds or of another family.
+#[tokio::test]
+async fn available_tools_carries_each_aegis_tools_preset() {
+    let h = aegis_harness().await;
+    let (owner, tenant) = (person(OWNER), tenant_of(OWNER));
+    let tools = h
+        .service
+        .available_tools(&owner, &tenant, &json!([id_of(&h.b.imap)]))
+        .await
+        .expect("answered");
+    let preset = |name: &str| tools.iter().find(|t| t.name == name).map(|t| t.preset);
+    assert_eq!(
+        [
+            preset("aegis.task.list"),
+            preset("aegis.workflow.create"),
+            preset("aegis.task.execute"),
+            preset("aegis.host_state.apply"),
+            preset("aegis.secret.write"),
+            preset("aegis.agent.delete"),
+            preset("mail.send"),
+        ],
+        [
+            Some(Some("platform")),
+            Some(Some("authoring")),
+            Some(Some("run")),
+            Some(Some("infrastructure")),
+            Some(Some("secrets")),
+            Some(None),
+            Some(None),
+        ],
+        "available-tools did not carry each tool's preset"
+    );
+}
+
+/// Every change of a profile's tools is audited: who, when, the list
+/// before and after, and the `source` its PATCH gave; a PATCH that leaves
+/// the tools as they were records nothing.
+#[tokio::test]
+async fn a_change_of_tools_is_audited_with_its_source() {
+    let repo = Arc::new(InMemoryProfileRepository::new());
+    let h = aegis_harness_on(repo.clone()).await;
+    let (owner, tenant) = (person(OWNER), tenant_of(OWNER));
+    let made = h
+        .service
+        .create(
+            &owner,
+            &tenant,
+            draft(json!({"name": "Ops", "tools": ["aegis.task.list"]})),
+        )
+        .await
+        .expect("made");
+    let id = made.profile.id;
+    h.service
+        .update(
+            &owner,
+            &tenant,
+            &id,
+            patch(json!({
+                "tools": ["aegis.task.list", "aegis.task.execute"],
+                "source": {"conversation_id": "c-1", "refusal_tool": "aegis.task.execute"},
+            })),
+        )
+        .await
+        .expect("granted");
+    h.service
+        .update(&owner, &tenant, &id, patch(json!({"name": "Ops 2"})))
+        .await
+        .expect("renamed");
+    let changes: Vec<_> = repo
+        .tools_changes()
+        .await
+        .into_iter()
+        .map(|c| (c.profile_id, c.actor_sub, c.before, c.after, c.source))
+        .collect();
+    assert_eq!(
+        changes,
+        vec![
+            (
+                id,
+                OWNER.to_string(),
+                Vec::<String>::new(),
+                vec!["aegis.task.list".to_string()],
+                None
+            ),
+            (
+                id,
+                OWNER.to_string(),
+                vec!["aegis.task.list".to_string()],
+                vec![
+                    "aegis.task.list".to_string(),
+                    "aegis.task.execute".to_string()
+                ],
+                Some(crate::domain::profile::ProfileChangeSource {
+                    conversation_id: Some("c-1".into()),
+                    refusal_tool: Some("aegis.task.execute".into()),
+                })
+            ),
+        ],
+        "the tools changes were not audited as made"
+    );
+}
+
+/// A Business owner whose tier admits mail and `aegis.task.list`, and
+/// whose runs' context (`aegis-system-agent-runtime`) also admits
+/// `aegis.attachment.read`.
+async fn runs_harness() -> (Harness, UserIdentity) {
+    let b = bindings();
+    let held = Arc::new(HeldBindings(Mutex::new(vec![b.imap.clone()])));
+    let contexts = InMemorySecurityContextRepository::new();
+    for (name, patterns) in [
+        ("zaru-business", &["mail.*", "aegis.task.list"][..]),
+        (
+            crate::domain::schedule::SCHEDULED_RUN_SECURITY_CONTEXT,
+            &["aegis.attachment.read", "aegis.task.list"][..],
+        ),
+    ] {
+        contexts
+            .save(SecurityContext {
+                name: name.into(),
+                description: "test".into(),
+                capabilities: patterns.iter().copied().map(capability).collect(),
+                deny_list: Vec::new(),
+                metadata: SecurityContextMetadata {
+                    created_at: Utc::now(),
+                    updated_at: Utc::now(),
+                    version: 1,
+                },
+            })
+            .await
+            .unwrap();
+    }
+    let router = Arc::new(crate::infrastructure::tool_router::ToolRouter::new(
+        crate::infrastructure::tool_router::ToolRouter::builtin_dispatchers(),
+    ));
+    let service = ProfileService::new(
+        Arc::new(InMemoryProfileRepository::new()),
+        held.clone(),
+        Arc::new(contexts),
+        Arc::new(super::RouterToolCatalogue::new(router, &[])),
+        None,
+    );
+    let mut owner = person(OWNER);
+    owner.identity_kind = IdentityKind::ConsumerUser {
+        zaru_tier: ZaruTier::Business,
+        tenant_id: tenant_of(OWNER),
+    };
+    (Harness { service, held, b }, owner)
+}
+
+/// A profile listing an `aegis` tool only its owner's runs' context admits
+/// saves; one neither context admits is refused with D2's sentence.
+#[tokio::test]
+async fn a_profile_may_hold_a_tool_only_its_owners_runs_admit() {
+    let (h, owner) = runs_harness().await;
+    let tenant = tenant_of(OWNER);
+    h.service
+        .create(
+            &owner,
+            &tenant,
+            draft(json!({"name": "Runs", "tools": ["aegis.attachment.read"]})),
+        )
+        .await
+        .expect("a tool the owner's runs admit is accepted");
+    assert_eq!(
+        refused(
+            h.service
+                .create(
+                    &owner,
+                    &tenant,
+                    draft(json!({"name": "Neither", "tools": ["aegis.secret.write"]})),
+                )
+                .await
+        ),
+        narrow_refusal("aegis.secret.write")
+    );
+}
+
+/// `available-tools` offers a tool only the owner's runs admit with
+/// `runs_only`; one the tier admits without it.
+#[tokio::test]
+async fn available_tools_marks_a_tool_only_runs_admit() {
+    let (h, owner) = runs_harness().await;
+    let tools = h
+        .service
+        .available_tools(&owner, &tenant_of(OWNER), &json!([]))
+        .await
+        .expect("answered");
+    let runs_only = |name: &str| tools.iter().find(|t| t.name == name).map(|t| t.runs_only);
+    assert_eq!(
+        (
+            runs_only("aegis.attachment.read"),
+            runs_only("aegis.task.list"),
+            runs_only("aegis.secret.write"),
+        ),
+        (Some(true), Some(false), None),
+        "{tools:?}"
+    );
+}
+
+// ── No All: the server refuses an empty list, `*` and aegis families ──
+
+/// A top-level `*` and any `aegis` family pattern are refused, each with
+/// its sentence; a connection's `<family>.*` stays allowed.
+#[tokio::test]
+async fn every_tool_and_aegis_families_are_refused() {
+    let h = aegis_harness().await;
+    let (owner, tenant) = (person(OWNER), tenant_of(OWNER));
+    let mailbox = json!([id_of(&h.b.imap)]);
+    let mut wrong = Vec::new();
+    for (pattern, sentence) in [
+        ("*", crate::domain::profile::EVERY_TOOL_REFUSAL.to_string()),
+        (
+            "aegis.*",
+            crate::domain::profile::aegis_family_refusal("aegis.*"),
+        ),
+        (
+            "aegis.edge.*",
+            crate::domain::profile::aegis_family_refusal("aegis.edge.*"),
+        ),
+    ] {
+        let answer = h
+            .service
+            .create(
+                &owner,
+                &tenant,
+                draft(json!({"name": pattern, "bindings": mailbox, "tools": ["mail.*", pattern]})),
+            )
+            .await;
+        match answer {
+            Err(ProfileError::Refused(said)) if said == sentence => {}
+            other => wrong.push(format!("{pattern}: {other:?}")),
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "not refused with their sentences: {wrong:?}"
+    );
+    h.service
+        .create(
+            &owner,
+            &tenant,
+            draft(json!({"name": "Mail", "bindings": mailbox, "tools": ["mail.*"]})),
+        )
+        .await
+        .expect("a connection's family pattern is allowed");
+}
+
+/// A create or a change that leaves `tools` empty is refused unless it
+/// carries `confirm_none: true`.
+#[tokio::test]
+async fn an_empty_list_is_saved_only_when_confirmed() {
+    let h = aegis_harness().await;
+    let (owner, tenant) = (person(OWNER), tenant_of(OWNER));
+    let unconfirmed = |value: Value| -> ProfileDraft { serde_json::from_value(value).unwrap() };
+    assert_eq!(
+        refused(
+            h.service
+                .create(&owner, &tenant, unconfirmed(json!({"name": "None"})))
+                .await
+        ),
+        crate::domain::profile::EMPTY_TOOLS_REFUSAL
+    );
+    h.service
+        .create(
+            &owner,
+            &tenant,
+            unconfirmed(json!({"name": "None", "confirm_none": true})),
+        )
+        .await
+        .expect("an empty list confirmed is saved");
+    let made = h
+        .service
+        .create(
+            &owner,
+            &tenant,
+            draft(json!({"name": "Some", "tools": ["aegis.task.list"]})),
+        )
+        .await
+        .expect("made");
+    assert_eq!(
+        refused(
+            h.service
+                .update(
+                    &owner,
+                    &tenant,
+                    &made.profile.id,
+                    serde_json::from_value(json!({"tools": []})).unwrap(),
+                )
+                .await
+        ),
+        crate::domain::profile::EMPTY_TOOLS_REFUSAL
+    );
+    let emptied = h
+        .service
+        .update(
+            &owner,
+            &tenant,
+            &made.profile.id,
+            serde_json::from_value(json!({"tools": [], "confirm_none": true})).unwrap(),
+        )
+        .await
+        .expect("an empty list confirmed is kept");
+    assert!(emptied.profile.tools.0.is_empty());
+}
+
+// ── The live preset `@aegis:plumbing` ──
+
+/// `@aegis:plumbing` saves when every `platform` member is admitted by the
+/// owner's tier or their runs' context; otherwise D2's sentence names it.
+#[tokio::test]
+async fn the_live_plumbing_preset_saves_only_when_every_member_is_admitted() {
+    let h = aegis_harness().await;
+    h.service
+        .create(
+            &person(OWNER),
+            &tenant_of(OWNER),
+            draft(json!({"name": "Plumbing", "tools": ["@aegis:plumbing"]})),
+        )
+        .await
+        .expect("plumbing saves when every member is admitted");
+    let (narrow, owner) = runs_harness().await;
+    assert_eq!(
+        refused(
+            narrow
+                .service
+                .create(
+                    &owner,
+                    &tenant_of(OWNER),
+                    draft(json!({"name": "Plumbing", "tools": ["@aegis:plumbing"]})),
+                )
+                .await
+        ),
+        narrow_refusal("@aegis:plumbing")
+    );
+    assert_eq!(
+        refused(
+            h.service
+                .create(
+                    &person(OWNER),
+                    &tenant_of(OWNER),
+                    draft(json!({"name": "Run", "tools": ["@aegis:run"]})),
+                )
+                .await
+        ),
+        crate::domain::profile::live_preset_refusal("@aegis:run")
+    );
+}
+
+/// `available-tools` offers the live preset as one entry: `family:
+/// "aegis"`, its members now.
+#[tokio::test]
+async fn available_tools_offers_the_live_plumbing_preset() {
+    let h = aegis_harness().await;
+    let tools = h
+        .service
+        .available_tools(&person(OWNER), &tenant_of(OWNER), &json!([]))
+        .await
+        .expect("answered");
+    let live = tools
+        .iter()
+        .find(|t| t.name == "@aegis:plumbing")
+        .map(|t| (t.family.clone(), t.preset, t.members.clone()));
+    let platform: Vec<String> = crate::domain::aegis_presets::PRESETS
+        .iter()
+        .find(|p| p.key == "platform")
+        .map(|p| p.tools.iter().map(|t| t.to_string()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        live,
+        Some(("aegis".to_string(), Some("platform"), Some(platform))),
+        "{tools:?}"
     );
 }

@@ -29,8 +29,9 @@ pub(super) const APPROVAL_WAITS_IN_ZARU_WEB: &str =
 /// Why a run's or a conversation's profile refused a governed tool (AEGIS
 /// ADR-140 D7; Zaru ADR-0070 D1 (d)).
 enum ProfileRefusal {
-    /// The profile's list does not admit the tool.
-    NotAdmitted,
+    /// The profile's list does not admit the tool; for an `aegis.` tool,
+    /// what the person is offered to grant it (P1).
+    NotAdmitted(Option<Box<crate::domain::aegis_presets::AegisAccess>>),
     /// The profile is not the person's or was deleted.
     Gone,
     /// The profile could not be read; the sentence says why.
@@ -41,8 +42,8 @@ impl ProfileRefusal {
     /// The refusal's sentence, a run's or a conversation's.
     fn sentence(&self, in_run: bool) -> String {
         match self {
-            Self::NotAdmitted if in_run => crate::domain::execution::PROFILE_NOT_ADMITTED,
-            Self::NotAdmitted => crate::domain::execution::PROFILE_NOT_ADMITTED_IN_CONVERSATION,
+            Self::NotAdmitted(_) if in_run => crate::domain::execution::PROFILE_NOT_ADMITTED,
+            Self::NotAdmitted(_) => crate::domain::execution::PROFILE_NOT_ADMITTED_IN_CONVERSATION,
             Self::Gone => crate::domain::execution::PROFILE_GONE,
             Self::Other(sentence) => sentence,
         }
@@ -56,10 +57,15 @@ impl ProfileRefusal {
     fn into_error(self, profile: uuid::Uuid, in_run: bool) -> SealSessionError {
         let sentence = self.sentence(in_run);
         match self {
-            Self::NotAdmitted => SealSessionError::InvalidArguments(sentence.clone()).answered(
-                CallerAnswer::ToolNotInProfile(sentence)
-                    .needing(RefusalNeeds::profile(Some(profile))),
-            ),
+            Self::NotAdmitted(access) => {
+                let needs = RefusalNeeds::profile(Some(profile));
+                let needs = match access {
+                    Some(access) => needs.with_aegis_access(access),
+                    None => needs,
+                };
+                SealSessionError::InvalidArguments(sentence.clone())
+                    .answered(CallerAnswer::ToolNotInProfile(sentence).needing(needs))
+            }
             Self::Gone => profile_gone(),
             Self::Other(_) => SealSessionError::InvalidArguments(sentence),
         }
@@ -2647,7 +2653,24 @@ impl ToolInvocationService {
         };
         let unreadable = match read {
             Ok(admission) if self.profile_admits(&admission, tool_name) => return Ok(()),
-            Ok(_) => return Err(ProfileRefusal::NotAdmitted),
+            Ok(admission) => {
+                // P1: an aegis tool's refusal offers its grant.
+                let access = if crate::domain::aegis_presets::is_aegis_tool(tool_name) {
+                    let name = match self.run_profiles.as_ref() {
+                        Some(profiles) => profiles.name_of(tenant_id, person, profile).await,
+                        None => None,
+                    };
+                    Some(Box::new(crate::domain::aegis_presets::AegisAccess::new(
+                        tool_name,
+                        profile,
+                        name,
+                        !admission.tools.has_aegis_entry(),
+                    )))
+                } else {
+                    None
+                };
+                return Err(ProfileRefusal::NotAdmitted(access));
+            }
             Err(ProfileError::NotFound) => ProfileRefusal::Gone,
             Err(ProfileError::Refused(sentence)) => ProfileRefusal::Other(sentence),
             Err(e) => ProfileRefusal::Other(format!("reading the run's profile failed: {e}")),
@@ -2665,6 +2688,7 @@ impl ToolInvocationService {
         };
         let governed = tool_name.contains('.')
             && (family == crate::application::profile_service::MAIL_FAMILY
+                || family == crate::domain::aegis_presets::AEGIS_FAMILY
                 || family == crate::application::profile_service::CALENDAR_FAMILY
                 || self.own_server_family(tool_name).is_some()
                 || contexts.servers().any(|(server, _)| server == family));

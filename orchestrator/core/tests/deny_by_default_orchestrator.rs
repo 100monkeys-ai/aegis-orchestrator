@@ -49,6 +49,7 @@ fn profiles_page() -> Option<RefusalNeeds> {
     Some(RefusalNeeds {
         family: "profile".to_string(),
         page: "/vault/profiles".to_string(),
+        aegis_access: None,
     })
 }
 

@@ -302,6 +302,12 @@ pub struct SealRefusal {
 pub struct RefusalNeeds {
     pub family: String,
     pub page: String,
+    /// Beside a profile's refusal of an `aegis.` tool (P1): the tool, the
+    /// profile, its preset and whether one click grants it, written flat
+    /// into `needs` (`kind: "aegis_access"`). Boxed, so a refusal without
+    /// it costs one pointer: every tool's `Result` carries the error.
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub aegis_access: Option<Box<crate::domain::aegis_presets::AegisAccess>>,
 }
 
 /// The Zaru Web page where every connection family is connected (Zaru
@@ -319,6 +325,7 @@ impl RefusalNeeds {
         Self {
             family: family.to_string(),
             page: CONNECTIONS_PAGE.to_string(),
+            aegis_access: None,
         }
     }
 
@@ -331,6 +338,15 @@ impl RefusalNeeds {
                 Some(id) => format!("{PROFILES_PAGE}/{id}"),
                 None => PROFILES_PAGE.to_string(),
             },
+            aegis_access: None,
+        }
+    }
+
+    /// These needs with `access` beside them (P1).
+    pub fn with_aegis_access(self, access: Box<crate::domain::aegis_presets::AegisAccess>) -> Self {
+        Self {
+            aegis_access: Some(access),
+            ..self
         }
     }
 }
@@ -877,6 +893,18 @@ impl SealSession {
 mod tests {
     use super::*;
     use crate::domain::security_context::SecurityContextMetadata;
+
+    /// Every tool's `Result` carries [`SealSessionError`], so it stays
+    /// within clippy's `result_large_err` threshold (128 bytes): a large
+    /// payload of a refusal is boxed.
+    #[test]
+    fn the_error_stays_small_enough_to_return() {
+        assert!(
+            std::mem::size_of::<SealSessionError>() <= 128,
+            "SealSessionError is {} bytes",
+            std::mem::size_of::<SealSessionError>()
+        );
+    }
 
     #[test]
     fn seal_session_debug_does_not_print_the_security_token() {

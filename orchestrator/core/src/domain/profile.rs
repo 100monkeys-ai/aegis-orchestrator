@@ -14,9 +14,12 @@
 //! thing and never reach a run.
 //!
 //! D5: a run, a conversation or a schedule that carries raw bindings (the
-//! `contexts` map) is read as an implicit profile of those bindings with an
-//! empty allow-list: every tool the security context admits. Nothing here is
-//! built for it; [`ToolAllowList::admits`] states it for the empty list.
+//! `contexts` map) carries no profile, and no profile check runs for it.
+//!
+//! There is no All (P1, least permissions): a profile's empty allow-list
+//! admits nothing it governs, and the server refuses to save one unless the
+//! person confirms it (`confirm_none`). Every profile governs the `aegis`
+//! family, whose tools are admitted by exact name only.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -57,6 +60,41 @@ pub const PERSON_REFUSAL: &str =
     "Profiles belong to the person who made them; only that person can read or change them.";
 /// The answer of a node with no profile store.
 pub const UNAVAILABLE_REFUSAL: &str = "Profiles are not available on this node.";
+
+/// The refusal of a create or change that leaves a profile's `tools`
+/// empty without `confirm_none`: an empty list allows nothing.
+pub const EMPTY_TOOLS_REFUSAL: &str =
+    "A profile with no tools allows nothing. Choose its tools, or send \
+     'confirm_none': true to keep it allowing nothing.";
+/// The refusal of a top-level `*`: no profile allows every tool.
+pub const EVERY_TOOL_REFUSAL: &str =
+    "A profile cannot allow every tool. Choose its tools one by one, or \
+     a connection's tools as <family>.*";
+
+/// What an empty allow-list admits, as the profile routes say it (P1): a
+/// client tells this server from one where the empty list meant every tool.
+pub const EMPTY_MEANS: &str = "none";
+
+/// The one live preset a profile may hold: every aegis tool of the
+/// `platform` preset, now and later.
+pub const LIVE_PLUMBING: &str = "@aegis:plumbing";
+
+/// The refusal of an `@` entry other than [`LIVE_PLUMBING`].
+pub fn live_preset_refusal(raw: &str) -> String {
+    let shown: String = raw.chars().filter(|c| !c.is_control()).take(64).collect();
+    format!(
+        "'{shown}' is not something a profile can hold; the only live preset is @aegis:plumbing."
+    )
+}
+
+/// The refusal of an `aegis` family pattern (`aegis.*`, `aegis.edge.*`):
+/// the aegis tools are granted one by one.
+pub fn aegis_family_refusal(pattern: &str) -> String {
+    format!(
+        "The aegis tools are granted one by one; '{pattern}' is not allowed. Name each tool, \
+         such as aegis.task.list."
+    )
+}
 
 /// D2's sentence: a pattern that admits nothing the owner's plan allows for
 /// the profile's connections.
@@ -120,6 +158,9 @@ pub enum ToolPattern {
     Exact(String),
     /// Every tool whose name is `<family>.<something>`.
     Family(String),
+    /// `@aegis:plumbing`: every member of the `platform` preset, now and
+    /// later (P1); the only live preset.
+    LivePlumbing,
 }
 
 impl ToolPattern {
@@ -134,6 +175,13 @@ impl ToolPattern {
                             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
                 })
         };
+        if raw.starts_with('@') {
+            return if raw == LIVE_PLUMBING {
+                Ok(Self::LivePlumbing)
+            } else {
+                Err(live_preset_refusal(raw))
+            };
+        }
         match raw.strip_suffix(".*") {
             Some(family) if well_formed(family) => Ok(Self::Family(family.to_string())),
             Some(_) => Err(pattern_refusal(raw)),
@@ -147,6 +195,7 @@ impl ToolPattern {
         match self {
             Self::Exact(name) => name.clone(),
             Self::Family(family) => format!("{family}.*"),
+            Self::LivePlumbing => LIVE_PLUMBING.to_string(),
         }
     }
 
@@ -155,12 +204,25 @@ impl ToolPattern {
         match self {
             Self::Exact(name) => name.split('.').next().unwrap_or(name),
             Self::Family(family) => family.split('.').next().unwrap_or(family),
+            Self::LivePlumbing => crate::domain::aegis_presets::AEGIS_FAMILY,
+        }
+    }
+
+    /// Whether the pattern admits `tool_name`, `platform` being the
+    /// `platform` preset's members.
+    pub fn matches_in(&self, tool_name: &str, platform: &[&str]) -> bool {
+        match self {
+            Self::LivePlumbing => platform.contains(&tool_name),
+            _ => self.matches(tool_name),
         }
     }
 
     /// Whether the pattern admits `tool_name`.
     pub fn matches(&self, tool_name: &str) -> bool {
         match self {
+            Self::LivePlumbing => {
+                crate::domain::aegis_presets::platform_members().contains(&tool_name)
+            }
             Self::Exact(name) => name == tool_name,
             Self::Family(family) => tool_name
                 .strip_prefix(family.as_str())
@@ -170,18 +232,32 @@ impl ToolPattern {
     }
 }
 
-/// A profile's allow-list (D2): the empty list admits every tool the
-/// security context admits for the profile's connections; a non-empty list
-/// admits only what one of its patterns matches. It never admits what the
+/// A profile's allow-list (D2, P1): it admits only what one of its
+/// patterns matches; the empty list admits nothing. It never admits what the
 /// security context does not; that check is the dispatch's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolAllowList(pub Vec<ToolPattern>);
 
 impl ToolAllowList {
     /// Whether the list lets `tool_name` through to the security context's
-    /// own check.
+    /// own check: a pattern of it matches it. The empty list admits nothing;
+    /// an `aegis.` tool is admitted only by its exact name.
     pub fn admits(&self, tool_name: &str) -> bool {
-        self.0.is_empty() || self.0.iter().any(|p| p.matches(tool_name))
+        if crate::domain::aegis_presets::is_aegis_tool(tool_name) {
+            return self.0.iter().any(|p| match p {
+                ToolPattern::Exact(name) => name == tool_name,
+                ToolPattern::LivePlumbing => p.matches(tool_name),
+                ToolPattern::Family(_) => false,
+            });
+        }
+        self.0.iter().any(|p| p.matches(tool_name))
+    }
+
+    /// Whether the list holds any `aegis` entry.
+    pub fn has_aegis_entry(&self) -> bool {
+        self.0
+            .iter()
+            .any(|p| p.family() == crate::domain::aegis_presets::AEGIS_FAMILY)
     }
 
     /// The patterns as written, in order.
@@ -256,9 +332,41 @@ pub enum ProfileSave {
     NameTaken,
 }
 
+/// `admin_audit_log.action` of a change of a profile's tools.
+pub const TOOLS_CHANGED_ACTION: &str = "profile.tools.changed";
+
+/// Where a change of a profile's tools came from, as its PATCH says: the
+/// conversation and the refused tool whose grant card the person answered.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileChangeSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_tool: Option<String>,
+}
+
+/// One change of a profile's tools, as the audit records it: who, when,
+/// the list before and after, and where the change came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileToolsChange {
+    pub profile_id: ProfileId,
+    pub tenant_id: TenantId,
+    /// The person who made the change: the profile's owner.
+    pub actor_sub: String,
+    pub at: DateTime<Utc>,
+    /// The list before; empty for a profile just made.
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+    pub source: Option<ProfileChangeSource>,
+}
+
 /// Where profiles are kept.
 #[async_trait]
 pub trait ProfileRepository: Send + Sync {
+    /// Record a change of a profile's tools in the audit.
+    async fn record_tools_change(&self, change: &ProfileToolsChange)
+        -> Result<(), RepositoryError>;
+
     /// Store a new profile.
     async fn insert(&self, profile: &Profile) -> Result<ProfileSave, RepositoryError>;
 
@@ -331,17 +439,60 @@ mod tests {
         );
     }
 
-    /// D5: the empty allow-list (the implicit profile of raw bindings)
-    /// admits every tool; a non-empty one only what it lists.
+    /// There is no All: the empty allow-list admits nothing; a list admits
+    /// only what it lists, an aegis tool only by its exact name.
     #[test]
-    fn the_empty_allow_list_admits_everything() {
-        assert!(ToolAllowList::default().admits("mail.send"));
+    fn the_empty_allow_list_admits_nothing() {
+        assert!(!ToolAllowList::default().admits("mail.send"));
+        let aegis = ToolAllowList(vec![
+            ToolPattern::parse("aegis.*").unwrap(),
+            ToolPattern::parse("aegis.task.list").unwrap(),
+        ]);
+        assert!(aegis.admits("aegis.task.list") && !aegis.admits("aegis.task.execute"));
         let list = ToolAllowList(vec![ToolPattern::parse("mail.reply").unwrap()]);
         assert!(list.admits("mail.reply"));
         assert!(
             !list.admits("mail.send"),
             "a narrowed list admitted mail.send"
         );
+    }
+
+    /// `@aegis:plumbing` admits every member of the `platform` preset, a
+    /// member added later included, and nothing else.
+    #[test]
+    fn the_live_plumbing_preset_admits_its_members_now_and_later() {
+        let live = ToolPattern::parse(LIVE_PLUMBING).expect("@aegis:plumbing parses");
+        assert_eq!(
+            (live.as_string(), live.family()),
+            (LIVE_PLUMBING.to_string(), "aegis")
+        );
+        let list = ToolAllowList(vec![live.clone()]);
+        assert!(
+            list.admits("aegis.task.list"),
+            "plumbing refused a platform tool"
+        );
+        assert!(
+            !list.admits("aegis.task.execute"),
+            "plumbing admitted a run tool"
+        );
+        assert!(!list.admits("mail.send"));
+        let later = ["aegis.task.list", "aegis.new.read"];
+        assert!(
+            live.matches_in("aegis.new.read", &later),
+            "a member added later was refused"
+        );
+        assert!(!live.matches("aegis.new.read"));
+    }
+
+    /// Any `@` entry but `@aegis:plumbing` is refused with its sentence.
+    #[test]
+    fn another_at_entry_is_refused() {
+        for raw in ["@aegis:run", "@aegis:all", "@mail:all", "@"] {
+            assert_eq!(
+                ToolPattern::parse(raw).unwrap_err(),
+                live_preset_refusal(raw)
+            );
+        }
     }
 
     /// D1's bounds on the name, the instructions and the workspace.

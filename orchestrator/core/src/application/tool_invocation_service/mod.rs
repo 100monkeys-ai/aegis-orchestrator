@@ -24,6 +24,8 @@ mod mail_tools_tests;
 #[cfg(test)]
 mod operator_escalation_tests;
 mod own_listings;
+#[cfg(test)]
+mod profile_aegis_tests;
 mod provider_states;
 mod repository_args;
 mod runtime;

@@ -597,6 +597,7 @@ impl ToolInvocationService {
                 let family = tool.name.split('.').next().unwrap_or(&tool.name);
                 !(family == crate::application::profile_service::MAIL_FAMILY
                     || family == crate::application::profile_service::CALENDAR_FAMILY
+                    || family == crate::domain::aegis_presets::AEGIS_FAMILY
                     || self.remote_tool_of(&tool.name).is_some()
                     || self.own_server_family(&tool.name).is_some())
             }

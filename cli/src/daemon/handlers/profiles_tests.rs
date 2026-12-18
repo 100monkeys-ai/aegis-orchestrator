@@ -212,7 +212,7 @@ async fn the_owner_manages_a_profile_and_another_person_finds_none() {
         &base,
         &Method::PATCH,
         &path,
-        &Some(json!({"name": "Answers", "tools": []})),
+        &Some(json!({"name": "Answers", "tools": [], "confirm_none": true})),
         Some("owner"),
     )
     .await;
@@ -272,7 +272,56 @@ async fn available_tools_answers_the_plans_tools() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         body["tools"],
-        json!([{"name": "mail.reply", "description": "Replies in a thread.", "family": "mail", "gated": true}])
+        json!([{
+            "name": "mail.reply",
+            "description": "Replies in a thread.",
+            "family": "mail",
+            "gated": true,
+            "preset": null,
+            "runs_only": false,
+            "live": false,
+        }])
+    );
+}
+
+/// P1: the server says what an empty allow-list means, so a client can
+/// tell this server (`none`) from one where it meant every tool: at the
+/// top of `available-tools`, of a profile's GET and of the list.
+#[tokio::test]
+async fn the_answers_say_an_empty_list_means_none() {
+    let mailbox = mailbox();
+    let base = base(&mailbox).await;
+    let (_, made) = send(
+        &base,
+        &Method::POST,
+        "/v1/profiles",
+        &Some(json!({
+            "name": "Replies",
+            "bindings": [mailbox.id.0.to_string()],
+            "tools": ["mail.reply"],
+        })),
+        Some("owner"),
+    )
+    .await;
+    let id = made["profile"]["id"].as_str().expect("an id").to_string();
+    let mut answers = Vec::new();
+    for (method, path, body) in [
+        (
+            Method::POST,
+            "/v1/profiles/available-tools".to_string(),
+            Some(json!({"bindings": [mailbox.id.0.to_string()]})),
+        ),
+        (Method::GET, format!("/v1/profiles/{id}"), None),
+        (Method::GET, "/v1/profiles".to_string(), None),
+    ] {
+        let (status, answer) = send(&base, &method, &path, &body, Some("owner")).await;
+        answers.push((path, status, answer["empty_means"].clone()));
+    }
+    assert!(
+        answers
+            .iter()
+            .all(|(_, status, means)| *status == 200 && *means == json!("none")),
+        "an answer did not say the empty list means none: {answers:?}"
     );
 }
 
@@ -286,6 +335,9 @@ fn a_tool_carries_unlisted_only_with_a_reason() {
         family: "acme-1a2b3c4d".into(),
         gated: false,
         unlisted: unlisted.map(str::to_owned),
+        preset: None,
+        runs_only: false,
+        members: None,
     };
     assert_eq!(tool_view(&tool(None)).get("unlisted"), None);
     assert_eq!(

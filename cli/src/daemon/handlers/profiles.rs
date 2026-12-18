@@ -21,7 +21,9 @@ use aegis_orchestrator_core::application::profile_service::{
     AvailableTool, ProfileDraft, ProfileError, ProfilePatch, ProfileService, ProfileView,
 };
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
-use aegis_orchestrator_core::domain::profile::{ProfileId, PERSON_REFUSAL, UNAVAILABLE_REFUSAL};
+use aegis_orchestrator_core::domain::profile::{
+    ProfileId, EMPTY_MEANS, PERSON_REFUSAL, UNAVAILABLE_REFUSAL,
+};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 use axum::extract::{Extension, Path, State};
@@ -142,7 +144,13 @@ fn tool_view(tool: &AvailableTool) -> Value {
         "description": tool.description,
         "family": tool.family,
         "gated": tool.gated,
+        "preset": tool.preset,
+        "runs_only": tool.runs_only,
+        "live": tool.members.is_some(),
     });
+    if let Some(members) = &tool.members {
+        view["members"] = json!(members);
+    }
     if let Some(reason) = &tool.unlisted {
         view["unlisted"] = json!(reason);
     }
@@ -185,6 +193,7 @@ pub(crate) async fn list_profiles_handler(
     Ok(Json(json!({
         "count": views.len(),
         "profiles": views.iter().map(profile_view).collect::<Vec<_>>(),
+        "empty_means": EMPTY_MEANS,
     })))
 }
 
@@ -203,7 +212,10 @@ pub(crate) async fn get_profile_handler(
         .get(owner, &tenant_id, &id)
         .await
         .map_err(from_service_error)?;
-    Ok(Json(json!({ "profile": profile_view(&view) })))
+    Ok(Json(json!({
+        "profile": profile_view(&view),
+        "empty_means": EMPTY_MEANS,
+    })))
 }
 
 /// `PATCH /v1/profiles/{id}`.
@@ -261,6 +273,7 @@ pub(crate) async fn available_tools_handler(
     Ok(Json(json!({
         "count": tools.len(),
         "tools": tools.iter().map(tool_view).collect::<Vec<_>>(),
+        "empty_means": EMPTY_MEANS,
     })))
 }
 

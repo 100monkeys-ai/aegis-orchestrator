@@ -145,10 +145,13 @@ pub struct ProfileAdmission {
 
 impl ProfileAdmission {
     /// Whether the profile governs `tool_name`: its family (the name before
-    /// the first dot) is one of the profile's bindings' families (D2).
+    /// the first dot) is one of the profile's bindings' families (D2), or
+    /// `aegis`, which every profile governs (P1).
     pub fn governs(&self, tool_name: &str) -> bool {
         let family = tool_name.split('.').next().unwrap_or(tool_name);
-        tool_name.contains('.') && self.families.iter().any(|f| f == family)
+        tool_name.contains('.')
+            && (family == crate::domain::aegis_presets::AEGIS_FAMILY
+                || self.families.iter().any(|f| f == family))
     }
 
     /// Whether the profile lets `tool_name` through to the security
@@ -181,6 +184,17 @@ pub trait RunProfiles: Send + Sync {
         person: Option<&str>,
         id: Uuid,
     ) -> Result<ProfileAdmission, ProfileError>;
+
+    /// The profile's name, for a refusal that names it; `None` when it
+    /// cannot be read.
+    async fn name_of(
+        &self,
+        _tenant: &TenantId,
+        _person: Option<&str>,
+        _id: Uuid,
+    ) -> Option<String> {
+        None
+    }
 }
 
 /// Where deleting a profile revokes the standing choices made in it
@@ -301,6 +315,10 @@ pub struct ProfileDraft {
     pub notes_workspace: Option<String>,
     #[serde(default)]
     pub instructions: Option<String>,
+    /// Saves a profile whose `tools` is empty, which allows nothing;
+    /// without it an empty list is refused.
+    #[serde(default)]
+    pub confirm_none: bool,
 }
 
 /// What a person sends to change a profile (D3): any field; `bindings` and
@@ -319,6 +337,15 @@ pub struct ProfilePatch {
     pub notes_workspace: Option<Value>,
     #[serde(default, deserialize_with = "given")]
     pub instructions: Option<Value>,
+    /// Where a change of `tools` came from, for the audit: the
+    /// conversation and the refused tool whose grant card the person
+    /// answered. Never changes the profile.
+    #[serde(default)]
+    pub source: Option<crate::domain::profile::ProfileChangeSource>,
+    /// Keeps a profile whose `tools` is left empty, which allows nothing;
+    /// without it a change leaving the list empty is refused.
+    #[serde(default)]
+    pub confirm_none: bool,
 }
 
 /// One of a profile's bindings as a read answers it (D4).
@@ -350,6 +377,16 @@ pub struct AvailableTool {
     /// Why an own server's tools could not be listed: its `<family>.*`
     /// entry is then the only one offered for it.
     pub unlisted: Option<String>,
+    /// The `aegis` preset holding the tool
+    /// ([`crate::domain::aegis_presets`]); `None` for any other tool.
+    pub preset: Option<&'static str>,
+    /// An `aegis` tool the owner's tier context does not admit and the
+    /// context their runs execute in does: a profile may hold it, and only
+    /// a run uses it.
+    pub runs_only: bool,
+    /// A live preset's entry (`@aegis:plumbing`): its members now. `None`
+    /// for every other entry.
+    pub members: Option<Vec<String>>,
 }
 
 /// The families a binding's tools belong to (the grant's reading).
@@ -622,7 +659,21 @@ impl ProfileService {
             let raw = item
                 .as_str()
                 .ok_or_else(|| ProfileError::Refused(TOOLS_SHAPE_REFUSAL.to_string()))?;
+            // P1: no profile allows every tool, and the aegis tools are
+            // granted by name only.
+            if raw.trim() == "*" {
+                return Err(ProfileError::Refused(
+                    crate::domain::profile::EVERY_TOOL_REFUSAL.to_string(),
+                ));
+            }
             let pattern = ToolPattern::parse(raw.trim()).map_err(ProfileError::Refused)?;
+            if matches!(pattern, ToolPattern::Family(_))
+                && pattern.family() == crate::domain::aegis_presets::AEGIS_FAMILY
+            {
+                return Err(ProfileError::Refused(
+                    crate::domain::profile::aegis_family_refusal(&pattern.as_string()),
+                ));
+            }
             if !patterns.contains(&pattern) {
                 patterns.push(pattern);
             }
@@ -678,22 +729,78 @@ impl ProfileService {
     }
 
     /// D2: each pattern admits something the security context admits for
-    /// the families, else D2's sentence naming it.
+    /// the families, else D2's sentence naming it. An `aegis` tool (named
+    /// exactly) is admitted when the owner's context admits it, or the
+    /// context the owner's runs execute in (`runs`) does (P1).
     fn check_tools(
         tools: &ToolAllowList,
         families: &[String],
         context: Option<&SecurityContext>,
+        runs: Option<&SecurityContext>,
     ) -> Result<(), ProfileError> {
         for pattern in &tools.0 {
-            let admitted = families.iter().any(|f| f == pattern.family())
-                && context.is_some_and(|ctx| match pattern {
-                    ToolPattern::Exact(name) => ctx.permits_tool_name(name),
-                    ToolPattern::Family(family) => ctx.admits_some_tool_of(family),
-                });
+            let admitted = if pattern.family() == crate::domain::aegis_presets::AEGIS_FAMILY {
+                match pattern {
+                    ToolPattern::Exact(name) => {
+                        context.is_some_and(|ctx| ctx.permits_tool_name(name))
+                            || runs.is_some_and(|ctx| ctx.permits_tool_name(name))
+                    }
+                    ToolPattern::Family(_) => false,
+                    ToolPattern::LivePlumbing => crate::domain::aegis_presets::platform_members()
+                        .iter()
+                        .all(|name| {
+                            context.is_some_and(|ctx| ctx.permits_tool_name(name))
+                                || runs.is_some_and(|ctx| ctx.permits_tool_name(name))
+                        }),
+                }
+            } else {
+                families.iter().any(|f| f == pattern.family())
+                    && context.is_some_and(|ctx| match pattern {
+                        ToolPattern::Exact(name) => ctx.permits_tool_name(name),
+                        ToolPattern::Family(family) => ctx.admits_some_tool_of(family),
+                        ToolPattern::LivePlumbing => false,
+                    })
+            };
             if !admitted {
                 return Err(ProfileError::Refused(narrow_refusal(&pattern.as_string())));
             }
         }
+        Ok(())
+    }
+
+    /// The context the owner's runs execute in (P1): an `aegis` tool it
+    /// admits may be held by a profile, and only a run uses it.
+    async fn runs_context(&self) -> Result<Option<SecurityContext>, ProfileError> {
+        self.security_contexts
+            .find_by_name(crate::domain::schedule::SCHEDULED_RUN_SECURITY_CONTEXT)
+            .await
+            .map_err(|e| ProfileError::Repository(format!("security context lookup failed: {e}")))
+    }
+
+    /// Record a change of `profile`'s tools from `before` in the audit.
+    async fn audit_tools_change(
+        &self,
+        profile: &Profile,
+        actor: &str,
+        before: Vec<String>,
+        source: Option<crate::domain::profile::ProfileChangeSource>,
+    ) -> Result<(), ProfileError> {
+        let change = crate::domain::profile::ProfileToolsChange {
+            profile_id: profile.id,
+            tenant_id: profile.tenant_id.clone(),
+            actor_sub: actor.to_string(),
+            at: profile.updated_at,
+            before,
+            after: profile.tools.as_strings(),
+            source,
+        };
+        self.repo.record_tools_change(&change).await?;
+        tracing::info!(
+            profile = %profile.id,
+            actor,
+            tools = ?change.after,
+            "a profile's tools changed"
+        );
         Ok(())
     }
 
@@ -766,7 +873,13 @@ impl ProfileService {
             &tools,
             &Self::active_families(&bindings, &owned),
             context.as_ref(),
+            self.runs_context().await?.as_ref(),
         )?;
+        if tools.0.is_empty() && !draft.confirm_none {
+            return Err(ProfileError::Refused(
+                crate::domain::profile::EMPTY_TOOLS_REFUSAL.to_string(),
+            ));
+        }
         self.check_repository(tenant, repository).await?;
         self.name_free(tenant, &owner.sub, &name, None).await?;
         let now = Utc::now();
@@ -785,6 +898,10 @@ impl ProfileService {
             deleted_at: None,
         };
         Self::saved(self.repo.insert(&profile).await?)?;
+        if !profile.tools.0.is_empty() {
+            self.audit_tools_change(&profile, &owner.sub, Vec::new(), None)
+                .await?;
+        }
         Ok(Self::view(profile, &owned))
     }
 
@@ -836,6 +953,7 @@ impl ProfileService {
         patch: ProfilePatch,
     ) -> Result<ProfileView, ProfileError> {
         let mut profile = self.owned(owner, tenant, id).await?;
+        let before = profile.tools.as_strings();
         let owned = self.owner_bindings(tenant, &owner.sub).await?;
         if let Some(raw) = &patch.name {
             let raw = raw.as_str().unwrap_or_default();
@@ -857,6 +975,11 @@ impl ProfileService {
             profile.tools = Self::parse_tools(raw)?;
             recheck_tools = true;
         }
+        if profile.tools.0.is_empty() && !patch.confirm_none {
+            return Err(ProfileError::Refused(
+                crate::domain::profile::EMPTY_TOOLS_REFUSAL.to_string(),
+            ));
+        }
         if recheck_tools {
             let context = self.admitting_own_servers(
                 self.security_context(owner).await?,
@@ -867,6 +990,7 @@ impl ProfileService {
                 &profile.tools,
                 &Self::active_families(&profile.bindings, &owned),
                 context.as_ref(),
+                self.runs_context().await?.as_ref(),
             )?;
         }
         if let Some(raw) = &patch.repository {
@@ -902,6 +1026,10 @@ impl ProfileService {
             Ok(outcome) => Self::saved(outcome)?,
             Err(RepositoryError::NotFound(_)) => return Err(ProfileError::NotFound),
             Err(e) => return Err(e.into()),
+        }
+        if profile.tools.as_strings() != before {
+            self.audit_tools_change(&profile, &owner.sub, before, patch.source.clone())
+                .await?;
         }
         Ok(Self::view(profile, &owned))
     }
@@ -957,6 +1085,10 @@ impl ProfileService {
         // `<family>.*`, with the reason.
         let own_servers = self.admitted_own_servers(&context, &bindings, &owned);
         for family in Self::active_families(&bindings, &owned) {
+            // The aegis family is offered below, whatever the bindings.
+            if family == crate::domain::aegis_presets::AEGIS_FAMILY {
+                continue;
+            }
             if let Some((_, binding)) = own_servers.iter().find(|(f, _)| f == &family) {
                 let own = self.own_servers.get().expect("an own server was admitted");
                 let every = AvailableTool {
@@ -968,6 +1100,9 @@ impl ProfileService {
                     family: family.clone(),
                     gated: false,
                     unlisted: None,
+                    preset: None,
+                    runs_only: false,
+                    members: None,
                 };
                 match own
                     .own_server_tools(tenant, &owner.sub, &context, binding)
@@ -982,6 +1117,9 @@ impl ProfileService {
                                     description,
                                     family: family.clone(),
                                     unlisted: None,
+                                    preset: None,
+                                    runs_only: false,
+                                    members: None,
                                 });
                             }
                         }
@@ -1013,6 +1151,9 @@ impl ProfileService {
                             family: family.clone(),
                             gated: self.catalogue.requires_approval(name),
                             unlisted: None,
+                            preset: None,
+                            runs_only: false,
+                            members: None,
                         });
                     }
                 }
@@ -1026,6 +1167,9 @@ impl ProfileService {
                         family: family.clone(),
                         gated: self.catalogue.requires_approval(name),
                         unlisted: None,
+                        preset: None,
+                        runs_only: false,
+                        members: None,
                     });
                 }
             }
@@ -1037,8 +1181,59 @@ impl ProfileService {
                     family: family.clone(),
                     gated: false,
                     unlisted: None,
+                    preset: None,
+                    runs_only: false,
+                    members: None,
                 });
             }
+        }
+        // P1: every built-in aegis tool the owner's context admits, and
+        // `runs_only` each one only the context of the owner's runs admits;
+        // never `aegis.*`.
+        let runs = self.runs_context().await?;
+        for (name, description) in builtin
+            .iter()
+            .filter(|(name, _)| crate::domain::aegis_presets::is_aegis_tool(name))
+        {
+            let runs_only = if context.permits_tool_name(name) {
+                false
+            } else if runs.as_ref().is_some_and(|ctx| ctx.permits_tool_name(name)) {
+                true
+            } else {
+                continue;
+            };
+            if seen.insert(name.clone()) {
+                answered.push(AvailableTool {
+                    name: name.clone(),
+                    description: description.clone(),
+                    family: crate::domain::aegis_presets::AEGIS_FAMILY.to_string(),
+                    gated: self.catalogue.requires_approval(name),
+                    unlisted: None,
+                    preset: crate::domain::aegis_presets::preset_of(name),
+                    runs_only,
+                    members: None,
+                });
+            }
+        }
+        // The live preset, one entry, when every member of `platform` is
+        // admitted by the owner's context or their runs' (as a save checks).
+        let platform = crate::domain::aegis_presets::platform_members();
+        let every_member = platform.iter().all(|name| {
+            context.permits_tool_name(name)
+                || runs.as_ref().is_some_and(|ctx| ctx.permits_tool_name(name))
+        });
+        if every_member {
+            answered.push(AvailableTool {
+                name: crate::domain::profile::LIVE_PLUMBING.to_string(),
+                description: "Every read-only platform tool, including ones added later."
+                    .to_string(),
+                family: crate::domain::aegis_presets::AEGIS_FAMILY.to_string(),
+                gated: false,
+                unlisted: None,
+                preset: Some(crate::domain::aegis_presets::PLATFORM_PRESET),
+                runs_only: false,
+                members: Some(platform.iter().map(|name| name.to_string()).collect()),
+            });
         }
         Ok(answered)
     }
@@ -1087,6 +1282,13 @@ impl RunProfiles for ProfileService {
             families: Self::active_families(&profile.bindings, &owned),
             tools: profile.tools,
         })
+    }
+
+    async fn name_of(&self, tenant: &TenantId, person: Option<&str>, id: Uuid) -> Option<String> {
+        self.of_person(tenant, person, id)
+            .await
+            .ok()
+            .map(|p| p.name)
     }
 }
 

@@ -1081,13 +1081,35 @@ impl Harness {
     /// A session of `USER` for `execution`: a conversation's session when
     /// `execution` has no record, an agent's when it has one.
     pub(super) async fn session_for(&self, execution: ExecutionId) -> String {
+        self.session_keyed(execution, vec![]).await
+    }
+
+    /// [`Self::session_for`], its agent attested with `public_key`, so an
+    /// envelope signed by the matching key verifies.
+    pub(super) async fn session_keyed(
+        &self,
+        execution: ExecutionId,
+        public_key: Vec<u8>,
+    ) -> String {
+        self.session_in(execution, public_key, security_context("aegis.*"))
+            .await
+    }
+
+    /// A session of `USER` for `execution`, its agent attested with
+    /// `public_key`, evaluated against `context`.
+    pub(super) async fn session_in(
+        &self,
+        execution: ExecutionId,
+        public_key: Vec<u8>,
+        context: SecurityContext,
+    ) -> String {
         let token = format!("token-{}", uuid::Uuid::new_v4());
         let session = crate::domain::seal_session::SealSession::new(
             self.agent_id,
             execution,
-            vec![],
+            public_key,
             token.clone(),
-            security_context("aegis.*"),
+            context,
             self.tenant.clone(),
         )
         .with_principal_metadata(
@@ -1672,20 +1694,17 @@ mod profiles {
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
     }
 
-    /// D2, D7: the empty list admits what the security context admits; a
-    /// narrowing made while the run goes refuses its next call; a deleted
-    /// profile refuses the tools it governed; a tool the profile does not
-    /// govern (`web.search`) is never refused by it.
+    /// D2, D7: `mail.*` admits what the security context admits of the
+    /// family; a narrowing made while the run goes refuses its next call; a
+    /// deleted profile refuses the tools it governed; a tool the profile
+    /// does not govern (`web.search`) is never refused by it.
     #[tokio::test]
     async fn the_profile_is_read_at_each_call_and_governs_only_its_families() {
-        let h = profile_harness(&[]).await;
+        let h = profile_harness(&["mail.*"]).await;
         let mut complaints = Vec::new();
         let first = h.call(h.on_profile, "mail.send", send()).await;
         if outcome(&first) != "\"approval_pending\"" {
-            complaints.push(format!(
-                "the empty list: mail.send answered {}",
-                outcome(&first)
-            ));
+            complaints.push(format!("mail.*: mail.send answered {}", outcome(&first)));
         }
         h.narrow_to(&["mail.reply"]);
         let next = h.call(h.on_profile, "mail.send", send()).await;
@@ -1737,7 +1756,7 @@ mod profiles {
     /// profiles (no profile) keeps matching raw-binding calls.
     #[tokio::test]
     async fn a_standing_choice_matches_only_the_profile_or_the_raw_bindings_it_was_made_on() {
-        let h = profile_harness(&[]).await;
+        let h = profile_harness(&["mail.*"]).await;
         let mut complaints = Vec::new();
         let id = pending_id(h.call(h.on_profile, "mail.send", send()).await);
         h.approvals
@@ -1802,7 +1821,7 @@ mod profiles {
     /// names its own contexts starts on those.
     #[tokio::test]
     async fn a_start_inside_a_run_on_a_profile_starts_on_the_same_profile() {
-        let h = profile_harness(&[]).await;
+        let h = profile_harness(&["aegis.task.execute"]).await;
         let start = |extra: Value| {
             let mut args = json!({ "agent_id": h.target_agent, "input": { "note": "x" } });
             if let (Value::Object(args), Value::Object(extra)) = (&mut args, extra) {
@@ -1855,6 +1874,112 @@ mod profiles {
             names,
             vec!["mail.reply".to_string(), "web.search".to_string()],
             "the listing offered a tool the profile does not admit, or dropped one it does not govern"
+        );
+    }
+
+    /// P1 on the run path production takes: an agent's run under
+    /// `aegis-system-agent-runtime` whose record carries `profile`, calling
+    /// `aegis.attachment.read` through `invoke_tool_internal`. The profile is
+    /// read from the record (`profile_of_call`); the call is admitted when
+    /// the profile lists the tool and refused `TOOL_NOT_IN_PROFILE` when it
+    /// does not.
+    #[tokio::test]
+    async fn a_run_on_a_profile_reaches_a_runs_only_tool_only_when_listed() {
+        const TOOL: &str = "aegis.attachment.read";
+        async fn run_calling(tools: &[&str]) -> Result<ToolInvocationResult, SealSessionError> {
+            let runtime = crate::domain::schedule::SCHEDULED_RUN_SECURITY_CONTEXT;
+            let tenant = TenantId::for_consumer_user(USER).unwrap();
+            let agent = agent();
+            let agent_id = agent.id;
+            let profiles = Arc::new(Profiles {
+                id: uuid::Uuid::new_v4(),
+                tools: StdMutex::new(
+                    tools
+                        .iter()
+                        .map(|t| ToolPattern::parse(t).unwrap())
+                        .collect(),
+                ),
+                deleted: StdMutex::new(false),
+            });
+            let mut run = Execution::new_with_id(
+                ExecutionId::new(),
+                agent_id,
+                ExecutionInput {
+                    intent: None,
+                    input: json!({ "profile": profiles.id.to_string() }),
+                    workspace_volume_id: None,
+                    workspace_volume_mount_path: None,
+                    workspace_remote_path: None,
+                    workflow_execution_id: None,
+                    attachments: Vec::new(),
+                },
+                5,
+                runtime.to_string(),
+            );
+            run.tenant_id = tenant.clone();
+            run.initiating_user_sub = Some(USER.to_string());
+            let run_id = run.id;
+            let exec_service = Arc::new(RecordingExecutionService {
+                executions: [(run.id, run)].into_iter().collect(),
+                started: Arc::new(StdMutex::new(Vec::new())),
+            });
+            let contexts = Arc::new(
+                crate::infrastructure::security_context::InMemorySecurityContextRepository::new(),
+            );
+            let mut context = context_of(&[TOOL, "aegis.task.list"]);
+            context.name = runtime.to_string();
+            contexts.save(context).await.unwrap();
+            let storage_root =
+                std::env::temp_dir().join(format!("aegis-profile-tests-{}", uuid::Uuid::new_v4()));
+            let fsal = Arc::new(AegisFSAL::new(
+                Arc::new(LocalHostStorageProvider::new(&storage_root).unwrap()),
+                Arc::new(InMemoryVolumeRepository::new()),
+                Arc::new(parking_lot::RwLock::new(HashMap::new())),
+                Arc::new(NoOpPublisher),
+            ));
+            let event_bus = Arc::new(EventBus::new(1024));
+            let approvals = Arc::new(ToolApprovalService::new(
+                Arc::new(InMemoryToolApprovalRepository::new()),
+                event_bus.clone(),
+            ));
+            let service = ToolInvocationService::new(
+                Arc::new(InMemorySealSessionRepository::new()),
+                contexts,
+                Arc::new(SealMiddleware::new()),
+                Arc::new(ToolRouter::new(ToolRouter::builtin_dispatchers())),
+                fsal,
+                NfsVolumeRegistry::new(),
+                Arc::new(OneAgent(agent)),
+                exec_service,
+                Arc::new(crate::infrastructure::web_tools::ReqwestWebToolAdapter::unconfigured()),
+                event_bus,
+                None,
+            )
+            .with_tool_approvals(approvals)
+            .with_profiles(profiles);
+            service
+                .invoke_tool_internal(
+                    &agent_id,
+                    run_id,
+                    tenant,
+                    1,
+                    vec![],
+                    TOOL.to_string(),
+                    json!({ "attachment_id": "a-1" }),
+                )
+                .await
+        }
+        let not_in_profile = |answer: &Result<ToolInvocationResult, SealSessionError>| matches!(answer, Err(e) if e.refusal().code == "TOOL_NOT_IN_PROFILE");
+        let listed = run_calling(&[TOOL]).await;
+        assert!(
+            !not_in_profile(&listed)
+                && !matches!(listed, Err(SealSessionError::PolicyViolation(_))),
+            "a run on a profile listing {TOOL} was refused: {listed:?}"
+        );
+        let unlisted = run_calling(&["aegis.task.list"]).await;
+        assert!(
+            not_in_profile(&unlisted),
+            "a run on a profile not listing {TOOL} was not refused by it: {unlisted:?}"
         );
     }
 }

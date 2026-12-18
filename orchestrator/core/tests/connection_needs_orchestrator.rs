@@ -84,6 +84,7 @@ fn needs(family: &str, page: &str) -> Option<RefusalNeeds> {
     Some(RefusalNeeds {
         family: family.to_string(),
         page: page.to_string(),
+        aegis_access: None,
     })
 }
 
