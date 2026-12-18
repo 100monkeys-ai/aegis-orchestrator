@@ -75,7 +75,10 @@ pub(crate) async fn act(session: &SealSession, cmd: GroupCommand) -> Result<Valu
 
 pub async fn run(cmd: GroupCommand, host: &str, port: u16) -> Result<()> {
     if let GroupCommand::Ls = cmd {
-        let groups: Vec<GroupView> = EdgeApiClient::from_env()?.get("/v1/edge/groups").await?;
+        let groups: Vec<GroupView> = EdgeApiClient::for_session(host, port)
+            .await?
+            .get("/v1/edge/groups")
+            .await?;
         println!("{}", serde_json::to_string_pretty(&groups)?);
         return Ok(());
     }

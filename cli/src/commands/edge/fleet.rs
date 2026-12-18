@@ -190,13 +190,15 @@ pub async fn run(cmd: FleetCommand, host: &str, port: u16, output: OutputFormat)
     match cmd {
         FleetCommand::Preview { target } => {
             let parsed = selector::parse(&target)?;
-            let resp: PreviewResponse = EdgeApiClient::from_env()?
+            let resp: PreviewResponse = EdgeApiClient::for_session(host, port)
+                .await?
                 .post("/v1/edge/fleet/preview", &PreviewBody { target: parsed })
                 .await?;
             println!("{}", serde_json::to_string_pretty(&resp.resolved)?);
         }
         FleetCommand::Runs {} => {
-            let runs: Value = EdgeApiClient::from_env()?
+            let runs: Value = EdgeApiClient::for_session(host, port)
+                .await?
                 .get("/v1/edge/fleet/runs")
                 .await?;
             match output {

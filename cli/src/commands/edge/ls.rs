@@ -28,9 +28,9 @@ struct EdgeHostView {
     arch: String,
 }
 
-pub async fn run(args: LsArgs, output: OutputFormat) -> Result<()> {
+pub async fn run(args: LsArgs, host: &str, port: u16, output: OutputFormat) -> Result<()> {
     let _ = (&args.label, &args.connected); // ADR-117: server-side filters TBD
-    let client = EdgeApiClient::from_env()?;
+    let client = EdgeApiClient::for_session(host, port).await?;
     let hosts: Vec<EdgeHostView> = client.get("/v1/edge/hosts").await?;
 
     let filtered: Vec<&EdgeHostView> = hosts

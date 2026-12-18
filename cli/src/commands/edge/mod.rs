@@ -98,7 +98,7 @@ pub async fn run(
         EdgeCommand::Daemon(a) => daemon::run(a).await,
         EdgeCommand::Status(a) => status::run(a, output).await,
         EdgeCommand::Logout(a) => logout::run(a, api_host, api_port).await,
-        EdgeCommand::Ls(a) => ls::run(a, output).await,
+        EdgeCommand::Ls(a) => ls::run(a, api_host, api_port, output).await,
         EdgeCommand::Tag(c) => tag::run(c, api_host, api_port).await,
         EdgeCommand::Group(c) => group::run(c, api_host, api_port).await,
         EdgeCommand::Fleet(c) => fleet::run(c, api_host, api_port, output).await,
