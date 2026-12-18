@@ -5554,6 +5554,74 @@ async fn a_chosen_own_server_that_cannot_be_listed_is_answered_unlisted_with_its
     );
 }
 
+/// AEGIS ADR-137 R6, R8, Zaru ADR-0085 W3 (Zaru conversations 028bd229 and
+/// 0811e115, 2026-12-05 19:21Z and 19:37Z, context7 and Stripe chosen in a
+/// team workspace): a chosen own server whose binding this session cannot
+/// use in its tenant (stored in another tenant, here the team's, while the
+/// session acts in the person's own) is answered `unlisted` with a code and
+/// a sentence naming the session's tenant, never only left out. It was left
+/// out with no line at all, and the companion read only "missing from this
+/// turn's tool listing, ask again", which no retry changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chosen_own_server_this_session_cannot_use_in_its_tenant_is_answered_unlisted_with_the_tenant(
+) {
+    use crate::domain::own_mcp::OwnMcpListing;
+
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let listing: Arc<dyn OwnMcpListing> = Arc::new(OneToolListing);
+    assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        ..Setup::gateway(&url)
+    })
+    .await;
+    h.service.admit_own_servers(CONTEXT);
+    let team_tenant = crate::domain::team::TeamSlug::new(crate::domain::team::TeamId::new())
+        .to_tenant_id()
+        .unwrap();
+    let in_team = store_acme(&vault, &team_tenant, USER, "whoami").await;
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), PLAN_PATTERNS)
+        .await;
+    let meta = json!({ "contexts": { "acme": in_team.id.0.to_string() } });
+
+    let answered = h
+        .listing_with_meta(&token, Some(meta), "own-other-tenant")
+        .await
+        .expect("the conversation's listing answers");
+    assert!(
+        !names(&answered.tools)
+            .iter()
+            .any(|name| name.starts_with("acme.")),
+        "a server this session may not use was listed: {:?}",
+        names(&answered.tools)
+    );
+    let entry = answered
+        .unlisted
+        .iter()
+        .find(|u| u.server == "acme")
+        .unwrap_or_else(|| {
+            panic!(
+                "the chosen own server was left out with no reason: {:?}",
+                answered.unlisted
+            )
+        });
+    assert_eq!(entry.binding_id, in_team.id.0.to_string());
+    assert_eq!(entry.code, "CONNECTION_NOT_USABLE_HERE");
+    assert!(
+        entry.message.contains(h.tenant.as_str()),
+        "the sentence does not name the session's tenant: {}",
+        entry.message
+    );
+    assert!(
+        own_server_listings(&stub).is_empty(),
+        "a server this session may not use was dialled"
+    );
+}
+
 /// A harness with a TLS stub gateway, a vault, own servers admitted, and
 /// `acme` stored for USER; the stub, the harness, the binding and a session
 /// token.
