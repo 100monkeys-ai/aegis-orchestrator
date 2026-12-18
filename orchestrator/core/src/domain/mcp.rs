@@ -442,6 +442,11 @@ impl ToolInputContract {
             "aegis.edge.spoke.register" => {
                 &["name", "hub", "address", "user", "host_key", "ssh_key"]
             }
+            "aegis.edge.ring.delete" => &["ring_id"],
+            "aegis.edge.enrollment.issue" => &["issued_to"],
+            "aegis.edge.host.update" | "aegis.edge.host.revoke" => &["node_id"],
+            "aegis.edge.group.create" => &["name", "selector"],
+            "aegis.edge.group.update" | "aegis.edge.group.delete" => &["group_id"],
             "aegis.edge.spoke.get" | "aegis.edge.spoke.delete" => &["spoke_id"],
             "aegis.edge.spoke.bootstrap" => &["spoke_id", "release"],
             "aegis.edge.daemon.release" => &["target", "release"],

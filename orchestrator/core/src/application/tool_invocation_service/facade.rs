@@ -248,6 +248,9 @@ impl ToolInvocationService {
             spoke_service: None,
             ring_service: None,
             enrollment_token_issuer: None,
+            edge_groups: None,
+            edge_tags: None,
+            edge_revoke: None,
             image_generation: None,
             own_server_contexts: std::sync::Mutex::new(std::collections::HashSet::new()),
             node_wide_families: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -3505,6 +3508,7 @@ impl ToolInvocationService {
         // bootstrap through a hub, and its hub rings.
         if super::edge_spokes::EDGE_SPOKE_TOOLS.contains(&tool_name)
             || super::edge_spokes::EDGE_RING_TOOLS.contains(&tool_name)
+            || super::edge_spokes::EDGE_HOST_TOOLS.contains(&tool_name)
         {
             return Some(
                 self.invoke_aegis_edge_spoke_tool(

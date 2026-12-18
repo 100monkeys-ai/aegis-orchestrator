@@ -111,149 +111,37 @@ const fn route(
 /// Every REST action route that takes a SEAL envelope. On these, the
 /// envelope is the credential: a request with no bearer reaches the route
 /// when its body is an envelope (ADR-157 Updates, 2026-12-12).
+#[rustfmt::skip]
 pub const SEALED_ROUTES: &[SealedRoute] = {
     use RouteGroup::{Edge, States};
     &[
-        route(
-            "POST",
-            "/v1/edge/spokes",
-            Edge,
-            "aegis.edge.spoke.register",
-            None,
-        ),
-        route(
-            "DELETE",
-            "/v1/edge/spokes/{id}",
-            Edge,
-            "aegis.edge.spoke.delete",
-            Some("spoke_id"),
-        ),
-        route(
-            "POST",
-            "/v1/edge/spokes/{id}/bootstrap",
-            Edge,
-            "aegis.edge.spoke.bootstrap",
-            Some("spoke_id"),
-        ),
-        route(
-            "POST",
-            "/v1/edge/daemon-releases",
-            Edge,
-            "aegis.edge.daemon.release",
-            None,
-        ),
-        route(
-            "POST",
-            "/v1/edge/rings",
-            Edge,
-            "aegis.edge.ring.declare",
-            None,
-        ),
-        route(
-            "POST",
-            "/v1/edge/fleet/invoke",
-            Edge,
-            "aegis.edge.fleet.invoke",
-            None,
-        ),
-        route(
-            "POST",
-            "/v1/edge/fleet/{id}/cancel",
-            Edge,
-            "aegis.edge.fleet.cancel",
-            Some("fleet_command_id"),
-        ),
-        route(
-            "POST",
-            "/v1/host-states",
-            States,
-            "aegis.host_state.create",
-            None,
-        ),
-        route(
-            "POST",
-            "/v1/host-states/validate",
-            States,
-            "aegis.host_state.validate",
-            None,
-        ),
-        route(
-            "PUT",
-            "/v1/host-states/{name}",
-            States,
-            "aegis.host_state.update",
-            Some("name"),
-        ),
-        route(
-            "DELETE",
-            "/v1/host-states/{name}",
-            States,
-            "aegis.host_state.archive",
-            Some("name"),
-        ),
-        route(
-            "POST",
-            "/v1/host-states/{name}/plan",
-            States,
-            "aegis.host_state.plan",
-            Some("name"),
-        ),
-        route(
-            "POST",
-            "/v1/host-states/{name}/apply",
-            States,
-            "aegis.host_state.apply",
-            Some("name"),
-        ),
-        route(
-            "POST",
-            "/v1/provider-states",
-            States,
-            "aegis.provider_state.create",
-            None,
-        ),
-        route(
-            "POST",
-            "/v1/provider-states/validate",
-            States,
-            "aegis.provider_state.validate",
-            None,
-        ),
-        route(
-            "PUT",
-            "/v1/provider-states/{name}",
-            States,
-            "aegis.provider_state.update",
-            Some("name"),
-        ),
-        route(
-            "DELETE",
-            "/v1/provider-states/{name}",
-            States,
-            "aegis.provider_state.archive",
-            Some("name"),
-        ),
-        route(
-            "POST",
-            "/v1/provider-registrations",
-            States,
-            "aegis.provider_state.provider.put",
-            None,
-        ),
-        route(
-            "PUT",
-            "/v1/provider-registrations/{name}",
-            States,
-            "aegis.provider_state.provider.put",
-            Some("registration.name"),
-        ),
-        route(
-            "DELETE",
-            "/v1/provider-registrations/{name}",
-            States,
-            "aegis.provider_state.provider.delete",
-            Some("name"),
-        ),
+        route("POST", "/v1/edge/enrollment-tokens", Edge, "aegis.edge.enrollment.issue", None),
+        route("PATCH", "/v1/edge/hosts/{id}", Edge, "aegis.edge.host.update", Some("node_id")),
+        route("DELETE", "/v1/edge/hosts/{id}", Edge, "aegis.edge.host.revoke", Some("node_id")),
+        route("POST", "/v1/edge/groups", Edge, "aegis.edge.group.create", None),
+        route("PATCH", "/v1/edge/groups/{id}", Edge, "aegis.edge.group.update", Some("group_id")),
+        route("DELETE", "/v1/edge/groups/{id}", Edge, "aegis.edge.group.delete", Some("group_id")),
+        route("DELETE", "/v1/edge/rings/{id}", Edge, "aegis.edge.ring.delete", Some("ring_id")),
+        route("POST", "/v1/edge/spokes", Edge, "aegis.edge.spoke.register", None),
+        route("DELETE", "/v1/edge/spokes/{id}", Edge, "aegis.edge.spoke.delete", Some("spoke_id")),
+        route("POST", "/v1/edge/spokes/{id}/bootstrap", Edge, "aegis.edge.spoke.bootstrap", Some("spoke_id")),
+        route("POST", "/v1/edge/daemon-releases", Edge, "aegis.edge.daemon.release", None),
+        route("POST", "/v1/edge/rings", Edge, "aegis.edge.ring.declare", None),
+        route("POST", "/v1/edge/fleet/invoke", Edge, "aegis.edge.fleet.invoke", None),
+        route("POST", "/v1/edge/fleet/{id}/cancel", Edge, "aegis.edge.fleet.cancel", Some("fleet_command_id")),
+        route("POST", "/v1/host-states", States, "aegis.host_state.create", None),
+        route("POST", "/v1/host-states/validate", States, "aegis.host_state.validate", None),
+        route("PUT", "/v1/host-states/{name}", States, "aegis.host_state.update", Some("name")),
+        route("DELETE", "/v1/host-states/{name}", States, "aegis.host_state.archive", Some("name")),
+        route("POST", "/v1/host-states/{name}/plan", States, "aegis.host_state.plan", Some("name")),
+        route("POST", "/v1/host-states/{name}/apply", States, "aegis.host_state.apply", Some("name")),
+        route("POST", "/v1/provider-states", States, "aegis.provider_state.create", None),
+        route("POST", "/v1/provider-states/validate", States, "aegis.provider_state.validate", None),
+        route("PUT", "/v1/provider-states/{name}", States, "aegis.provider_state.update", Some("name")),
+        route("DELETE", "/v1/provider-states/{name}", States, "aegis.provider_state.archive", Some("name")),
+        route("POST", "/v1/provider-registrations", States, "aegis.provider_state.provider.put", None),
+        route("PUT", "/v1/provider-registrations/{name}", States, "aegis.provider_state.provider.put", Some("registration.name")),
+        route("DELETE", "/v1/provider-registrations/{name}", States, "aegis.provider_state.provider.delete", Some("name")),
     ]
 };
 
@@ -702,6 +590,39 @@ mod tests {
         assert_eq!(found("POST", "/v1/host-states/web/apply/x"), None);
         assert_eq!(found("POST", "/v1/host-states//apply"), None);
         assert_eq!(found("POST", "/v1/agents"), None);
+    }
+
+    /// Every sealed action route names a tool the orchestrator has, and
+    /// every edge or state action route the edge router serves is sealed
+    /// but the preview, which acts on nothing.
+    #[test]
+    fn every_sealed_route_names_a_builtin_tool() {
+        use crate::infrastructure::tool_router::BuiltinToolDefinition;
+        for route in SEALED_ROUTES {
+            assert!(
+                BuiltinToolDefinition::lookup(route.tool).is_some(),
+                "{} {} names {}, which is not a tool",
+                route.method,
+                route.path,
+                route.tool
+            );
+        }
+        for (method, path) in [
+            ("POST", "/v1/edge/enrollment-tokens"),
+            ("PATCH", "/v1/edge/hosts/{id}"),
+            ("DELETE", "/v1/edge/hosts/{id}"),
+            ("POST", "/v1/edge/groups"),
+            ("PATCH", "/v1/edge/groups/{id}"),
+            ("DELETE", "/v1/edge/groups/{id}"),
+            ("DELETE", "/v1/edge/rings/{id}"),
+        ] {
+            assert!(
+                SEALED_ROUTES
+                    .iter()
+                    .any(|r| r.method == method && r.path == path),
+                "{method} {path} is not sealed"
+            );
+        }
     }
 
     /// Records each call and answers with what it was given.

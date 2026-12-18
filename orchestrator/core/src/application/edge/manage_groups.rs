@@ -107,6 +107,29 @@ impl ManageGroupsService {
         Ok(group)
     }
 
+    /// Changes the tenant's group `id`: its name, selector and pinned
+    /// members, each only when given.
+    pub async fn amend(
+        &self,
+        tenant: &TenantId,
+        id: EdgeGroupId,
+        name: Option<String>,
+        selector: Option<EdgeSelector>,
+        pinned: Option<Vec<NodeId>>,
+    ) -> Result<EdgeGroup, ManageGroupError> {
+        let mut group = self.get(tenant, id).await?;
+        if let Some(name) = name {
+            group.name = name;
+        }
+        if let Some(selector) = selector {
+            group.selector = selector;
+        }
+        if let Some(pinned) = pinned {
+            group.pinned_members = pinned;
+        }
+        self.update(tenant, group).await
+    }
+
     pub async fn delete(&self, tenant: &TenantId, id: EdgeGroupId) -> Result<(), ManageGroupError> {
         let g = self
             .repo

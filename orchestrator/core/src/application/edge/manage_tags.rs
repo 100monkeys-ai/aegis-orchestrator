@@ -13,6 +13,18 @@ pub enum ManageTagsError {
     NotFound,
     #[error("repository error: {0}")]
     Repo(String),
+    #[error("name must not be empty")]
+    EmptyName,
+}
+
+/// A change to an enrolled edge: its display name and its tags. `tags`
+/// replaces them; `add_tags` and `remove_tags` then change them.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct HostAmendment {
+    pub name: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub add_tags: Option<Vec<String>>,
+    pub remove_tags: Option<Vec<String>>,
 }
 
 pub struct ManageTagsService {
@@ -22,6 +34,51 @@ pub struct ManageTagsService {
 impl ManageTagsService {
     pub fn new(edge_repo: Arc<dyn EdgeDaemonRepository>) -> Self {
         Self { edge_repo }
+    }
+
+    /// Applies `amendment` to the tenant's edge `node_id` and answers the
+    /// edge as it now is. Another tenant's edge is not found.
+    pub async fn amend_host(
+        &self,
+        tenant: &TenantId,
+        node_id: NodeId,
+        amendment: HostAmendment,
+    ) -> Result<crate::domain::edge::EdgeDaemon, ManageTagsError> {
+        let mut edge = self
+            .edge_repo
+            .get(&node_id)
+            .await
+            .map_err(|e| ManageTagsError::Repo(e.to_string()))?
+            .ok_or(ManageTagsError::NotFound)?;
+        if &edge.tenant_id != tenant {
+            // Tenant isolation: see `add_tags` below.
+            return Err(ManageTagsError::NotFound);
+        }
+        if let Some(name) = amendment.name {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(ManageTagsError::EmptyName);
+            }
+            self.edge_repo
+                .update_display_name(&node_id, trimmed)
+                .await
+                .map_err(|e| ManageTagsError::Repo(e.to_string()))?;
+            edge.display_name = trimmed.to_string();
+        }
+        if let Some(replacement) = amendment.tags {
+            self.edge_repo
+                .update_tags(&node_id, &replacement)
+                .await
+                .map_err(|e| ManageTagsError::Repo(e.to_string()))?;
+            edge.capabilities.tags = replacement;
+        }
+        if let Some(add) = amendment.add_tags {
+            edge.capabilities.tags = self.add_tags(tenant, node_id, add).await?;
+        }
+        if let Some(remove) = amendment.remove_tags {
+            edge.capabilities.tags = self.remove_tags(tenant, node_id, remove).await?;
+        }
+        Ok(edge)
     }
 
     pub async fn add_tags(
