@@ -329,6 +329,9 @@ pub(super) struct Harness {
     /// UUID (clause 3a).
     garbled_conversation_execution: ExecutionId,
     target_agent: String,
+    /// The secret tools' store and held values, over `secret_store`.
+    secret_writes: Arc<crate::application::secret_write_service::SecretWriteService>,
+    secret_store: Arc<crate::infrastructure::secrets_manager::TestSecretStore>,
 }
 
 async fn harness_with(tool_pattern: &str, repo: Arc<InMemoryToolApprovalRepository>) -> Harness {
@@ -407,7 +410,19 @@ async fn harness_gating(
         Arc::new(NoOpPublisher),
     ));
     let event_bus = Arc::new(EventBus::new(1024));
-    let approvals = Arc::new(ToolApprovalService::new(repo.clone(), event_bus.clone()));
+    let secret_store = Arc::new(crate::infrastructure::secrets_manager::TestSecretStore::new());
+    let secret_writes = Arc::new(
+        crate::application::secret_write_service::SecretWriteService::new(Arc::new(
+            crate::infrastructure::secrets_manager::SecretsManager::from_store(
+                secret_store.clone(),
+                event_bus.clone(),
+            ),
+        )),
+    );
+    let approvals = Arc::new(
+        ToolApprovalService::new(repo.clone(), event_bus.clone())
+            .with_held_values(secret_writes.clone()),
+    );
     let sessions = Arc::new(InMemorySealSessionRepository::new());
     let service = ToolInvocationService::new(
         sessions.clone(),
@@ -422,7 +437,8 @@ async fn harness_gating(
         event_bus.clone(),
         None,
     )
-    .with_tool_approvals(approvals.clone());
+    .with_tool_approvals(approvals.clone())
+    .with_secret_writes(secret_writes.clone());
     Harness {
         service,
         sessions,
@@ -438,6 +454,8 @@ async fn harness_gating(
         conversation_execution,
         garbled_conversation_execution,
         target_agent: agent.id.to_string(),
+        secret_writes,
+        secret_store,
     }
 }
 
@@ -1803,4 +1821,301 @@ mod profiles {
             "the listing offered a tool the profile does not admit, or dropped one it does not govern"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// aegis.secret.write: a secret's write runs only on its person's answer to
+// each call, and its value is never stored with the request, logged, shown
+// in an event or a summary, or answered
+// ---------------------------------------------------------------------------
+
+const SECRET_WRITE: &str = "aegis.secret.write";
+const SECRET_VALUE: &str = "s3cr3t-VALUE-never-shown-0f9e8d7c6b5a4f3e";
+
+/// Every log line written while it is the default subscriber.
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<StdMutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl CapturedLog {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+
+    fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
+        let writer = self.clone();
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish()
+    }
+}
+
+fn secret_args() -> Value {
+    json!({
+        "store": "host_state",
+        "path": "edge-hub",
+        "field": "ssh_private_key",
+        "value": SECRET_VALUE,
+    })
+}
+
+impl Harness {
+    /// The fields stored at `host-states/<path>` in the harness's tenant.
+    async fn stored_secret(&self, path: &str) -> Option<HashMap<String, String>> {
+        use crate::domain::secrets::SecretStore;
+        let at = crate::application::host_state_service::host_state_secret_path(&self.tenant, path);
+        self.secret_store
+            .read(&at.effective_mount(), &at.path)
+            .await
+            .ok()
+            .map(|fields| {
+                fields
+                    .into_iter()
+                    .map(|(k, v)| (k, v.expose().to_string()))
+                    .collect()
+            })
+    }
+
+    /// One write of `SECRET_VALUE` through the invoke route, as `USER`'s
+    /// conversation: its answer and the approval it waits on.
+    async fn write_secret(&self) -> (Value, ToolApprovalId) {
+        let token = self.session_for(ExecutionId::new()).await;
+        let value = self
+            .route_tool(&token, SECRET_WRITE, secret_args(), None)
+            .await
+            .expect("the write answers");
+        let id = ToolApprovalId::from_string(value["approval_id"].as_str().unwrap_or_default())
+            .unwrap_or_else(|_| panic!("the write waits for its person: {value}"));
+        (value, id)
+    }
+}
+
+#[tokio::test]
+async fn a_secret_write_waits_for_its_person_and_its_value_is_in_no_answer_request_event_or_log() {
+    let log = CapturedLog::default();
+    let _guard = tracing::subscriber::set_default(log.subscriber());
+    let h = harness().await;
+    let mut events = h.event_bus.subscribe();
+
+    let (value, _) = h.write_secret().await;
+
+    assert_eq!(value["status"], "approval_pending", "{value}");
+    assert_eq!(
+        h.stored_secret("edge-hub").await,
+        None,
+        "written before approval"
+    );
+    let rows = h.rows().await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let stored = &rows[0].arguments;
+    assert!(
+        stored.get("value").is_none(),
+        "the request stores the value: {stored}"
+    );
+    assert_eq!(stored["length"], json!(SECRET_VALUE.len()), "{stored}");
+    let sha = crate::application::secret_write_service::fingerprint(SECRET_VALUE);
+    assert_eq!(stored["sha256"], json!(sha), "{stored}");
+    for shown in ["host_state", "edge-hub", "ssh_private_key", sha.as_str()] {
+        assert!(
+            rows[0].summary.contains(shown),
+            "the summary lacks {shown}: {}",
+            rows[0].summary
+        );
+    }
+    assert_eq!(
+        h.secret_writes.held_count(),
+        1,
+        "the value is held for the answer"
+    );
+
+    let mut seen = vec![value.to_string(), format!("{rows:?}")];
+    while let Ok(event) = events.try_recv() {
+        seen.push(format!("{event:?}"));
+    }
+    let output = log.text();
+    assert!(
+        output.contains("pending"),
+        "precondition: the gate logged nothing, so nothing was tested:\n{output}"
+    );
+    seen.push(output);
+    for text in seen {
+        assert!(!text.contains(SECRET_VALUE), "the value leaked: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_once_approved_write_stores_the_held_value_beside_the_secrets_other_fields() {
+    let log = CapturedLog::default();
+    let _guard = tracing::subscriber::set_default(log.subscriber());
+    let h = harness().await;
+    h.secret_writes
+        .write(
+            &h.tenant,
+            crate::application::secret_write_service::SecretStoreKind::HostState,
+            "edge-hub",
+            "known_hosts",
+            "kept".to_string().into(),
+        )
+        .await
+        .expect("a field already stored");
+    let (_, id) = h.write_secret().await;
+
+    let decided = h
+        .decide(id, ToolApprovalDecision::Once)
+        .await
+        .expect("approved");
+
+    assert_eq!(decided.status, ToolApprovalStatus::ApprovedOnce);
+    let result = decided.result.clone().unwrap_or_default();
+    assert_eq!(result["written"], json!(true), "{decided:?}");
+    let stored = h
+        .stored_secret("edge-hub")
+        .await
+        .expect("the secret is stored");
+    assert_eq!(
+        stored.get("ssh_private_key").map(String::as_str),
+        Some(SECRET_VALUE)
+    );
+    assert_eq!(stored.get("known_hosts").map(String::as_str), Some("kept"));
+    assert_eq!(
+        h.secret_writes.held_count(),
+        0,
+        "the value is held after its write"
+    );
+    let token = h.session_for(ExecutionId::new()).await;
+    let listed = h
+        .route_tool(
+            &token,
+            "aegis.secret.list",
+            json!({ "store": "host_state", "path": "edge-hub" }),
+            None,
+        )
+        .await
+        .expect("the list answers");
+    let mut fields: Vec<String> =
+        serde_json::from_value(listed["fields"].clone()).unwrap_or_default();
+    fields.sort();
+    assert_eq!(fields, ["known_hosts", "ssh_private_key"], "{listed}");
+    for text in [
+        format!("{decided:?}"),
+        format!("{:?}", h.rows().await),
+        listed.to_string(),
+        log.text(),
+    ] {
+        assert!(!text.contains(SECRET_VALUE), "the value leaked: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_denied_write_drops_its_value_and_writes_nothing() {
+    let h = harness().await;
+    let (_, id) = h.write_secret().await;
+
+    h.decide(id, ToolApprovalDecision::Deny)
+        .await
+        .expect("denied");
+
+    assert_eq!(
+        h.secret_writes.held_count(),
+        0,
+        "the denied value is still held"
+    );
+    assert_eq!(h.stored_secret("edge-hub").await, None);
+}
+
+#[tokio::test]
+async fn an_expired_write_drops_its_value_and_writes_nothing() {
+    let h = harness().await;
+    let (_, id) = h.write_secret().await;
+
+    let expired = h
+        .approvals
+        .expire_stale(chrono::Utc::now() + chrono::Duration::hours(73))
+        .await
+        .expect("the sweep runs");
+
+    assert_eq!(expired, 1);
+    assert_eq!(
+        h.secret_writes.held_count(),
+        0,
+        "the expired value is still held"
+    );
+    assert!(h.decide(id, ToolApprovalDecision::Once).await.is_err());
+    assert_eq!(h.stored_secret("edge-hub").await, None);
+}
+
+#[tokio::test]
+async fn a_secret_write_takes_no_standing_allow_and_none_lets_one_through() {
+    let h = harness().await;
+    let (_, id) = h.write_secret().await;
+
+    let refused = h.decide(id, ToolApprovalDecision::Always).await;
+
+    assert!(
+        matches!(refused, Err(ToolApprovalError::NoStandingAllow(_))),
+        "{refused:?}"
+    );
+    assert_eq!(h.rows().await[0].status, ToolApprovalStatus::Pending);
+    assert_eq!(h.stored_secret("edge-hub").await, None);
+
+    // A standing allow stored for the tool anyway lets no write proceed.
+    h.repo
+        .insert_policy(&crate::domain::tool_approval::ToolApprovalPolicy {
+            id: crate::domain::tool_approval::ToolApprovalPolicyId::new(),
+            tenant_id: h.tenant.clone(),
+            user_sub: USER.to_string(),
+            tool_name: SECRET_WRITE.to_string(),
+            binding_id: None,
+            profile_id: None,
+            effect: ToolApprovalPolicyEffect::Allow,
+            created_at: chrono::Utc::now(),
+            created_by: USER.to_string(),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    let (value, _) = h.write_secret().await;
+    assert_eq!(value["status"], "approval_pending", "{value}");
+    assert_eq!(h.stored_secret("edge-hub").await, None);
+}
+
+#[tokio::test]
+async fn a_write_without_its_persons_answer_changes_nothing() {
+    let h = harness().await;
+
+    // An agent's run cannot make it: its arguments are kept with its run.
+    let refused = h.call_as(h.execution, SECRET_WRITE, secret_args()).await;
+    assert!(
+        refused.is_err(),
+        "an agent's run wrote a secret: {refused:?}"
+    );
+
+    // A caller cannot name a held value.
+    let token = h.session_for(ExecutionId::new()).await;
+    let mut forged = secret_args();
+    forged["value_hold"] = json!(uuid::Uuid::new_v4().to_string());
+    let refused = h.route_tool(&token, SECRET_WRITE, forged, None).await;
+    assert!(refused.is_err(), "a named hold was taken: {refused:?}");
+
+    assert_eq!(
+        h.secret_writes.held_count(),
+        0,
+        "a refused write's value is held"
+    );
+    assert_eq!(h.stored_secret("edge-hub").await, None);
+    assert!(
+        h.rows().await.is_empty(),
+        "a refused write asked its person"
+    );
 }

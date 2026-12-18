@@ -242,6 +242,7 @@ impl ToolInvocationService {
             goal_service: None,
             schedule_service: None,
             host_state_service: None,
+            secret_writes: None,
             provider_state_service: None,
             spoke_service: None,
             enrollment_token_issuer: None,
@@ -964,6 +965,16 @@ impl ToolInvocationService {
         ToolInputContract::validate(&tool_name, &args)
             .map_err(SealSessionError::InvalidArguments)?;
 
+        // 4e. A secret's write: its value is taken out of the arguments here,
+        // before the audit, the events, the judge or the gate see them, and
+        // held for its person's answer.
+        let secret_hold = self.hold_secret_value(
+            &tool_name,
+            &mut args,
+            &tenant_id,
+            session.user_id.as_deref(),
+        )?;
+
         // 5. Build caller identity from the session's user_id, if present.
         let seal_caller_identity: Option<crate::domain::iam::UserIdentity> = session
             .user_id
@@ -1002,8 +1013,13 @@ impl ToolInvocationService {
                     aegis_role: escalation.aegis_role.clone(),
                 },
             );
-            self.audit_escalated_call(escalation, &tool_name, &args, &tenant_scope)
-                .await?;
+            if let Err(e) = self
+                .audit_escalated_call(escalation, &tool_name, &args, &tenant_scope)
+                .await
+            {
+                self.discard_secret_hold(secret_hold);
+                return Err(e);
+            }
         }
 
         // 7. Delegate to unified dispatch core (iteration_number=0, empty audit history for SEAL path).
@@ -1022,7 +1038,9 @@ impl ToolInvocationService {
                 call_conversation.as_deref(),
                 call_profile,
             )
-            .await?;
+            .await;
+        self.settle_secret_hold(secret_hold, &result);
+        let result = result?;
 
         // 5. Map ToolInvocationResult to Value for SEAL return type.
         match result {
@@ -1326,6 +1344,14 @@ impl ToolInvocationService {
         tool_name: String,
         args: Value,
     ) -> Result<ToolInvocationResult, SealSessionError> {
+        // A secret's write or delete is its person's own call, made through
+        // their session: an agent's arguments are kept with its iterations,
+        // and a value must never be.
+        if super::secrets::changes_a_secret(&tool_name) {
+            return Err(SealSessionError::InvalidArguments(format!(
+                "{tool_name} is a person's own call through their session; a run's agent cannot make it"
+            )));
+        }
         // 1. Load the execution to obtain its security_context_name (ADR-083).
         // Use the unscoped lookup — the caller holds a trusted orchestrator-provisioned
         // ExecutionId. tenant_id is already provided by the caller.
@@ -3394,6 +3420,14 @@ impl ToolInvocationService {
                     tenant_scope,
                 )
                 .await,
+            );
+        }
+        // The tenant's secrets: names listed, a write or delete only on its
+        // person's answer.
+        if super::secrets::SECRET_TOOLS.contains(&tool_name) {
+            return Some(
+                self.invoke_aegis_secret_tool(tool_name, args, tenant_scope)
+                    .await,
             );
         }
         // AEGIS ADR-157 D10: the tenant's spokes, daemon release and

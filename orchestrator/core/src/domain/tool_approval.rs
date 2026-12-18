@@ -28,6 +28,17 @@ use crate::domain::tenant::TenantId;
 /// (ADR-126 D3).
 pub const PENDING_APPROVAL_TTL_HOURS: i64 = 72;
 
+/// The tools a person answers on every call: no standing allow is written
+/// for them, and none is honoured. A secret's write or delete changes what
+/// every later run reads, so each one is the person's own decision.
+pub const EACH_CALL_TOOLS: [&str; 2] = ["aegis.secret.write", "aegis.secret.delete"];
+
+/// Whether a standing allow may be written for `tool_name`, or let its calls
+/// proceed: false for the [`EACH_CALL_TOOLS`].
+pub fn admits_standing_allow(tool_name: &str) -> bool {
+    !EACH_CALL_TOOLS.contains(&tool_name)
+}
+
 /// The number of characters of each argument a summary carries (ADR-126
 /// D3, as its Update of 2026-10-04 clause 1 reads it).
 pub const SUMMARY_ARGUMENT_CHARS: usize = 2_000;

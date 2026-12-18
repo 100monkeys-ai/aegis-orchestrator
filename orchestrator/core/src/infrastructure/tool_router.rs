@@ -260,6 +260,9 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.edge.spoke.delete", "Removes one of your spokes by spoke_id. The host itself is not touched."),
     BuiltinToolDefinition::new("aegis.edge.spoke.bootstrap", "Bootstraps a spoke by spoke_id: its hub installs the edge daemon release (an https url and its sha256) there and enrolls it in your workspace, as a hub when ssh_hub is true. Waits for your approval.").requires_approval(),
     BuiltinToolDefinition::new("aegis.edge.daemon.release", "Installs an edge daemon release (an https url and its sha256) on every host the target names, one at a time, each by a hub that is not the daemon being replaced; stops at the first failure. Waits for your approval.").requires_approval(),
+    BuiltinToolDefinition::new("aegis.secret.write", "Stores a secret's field in your workspace's vault: the workspace store (secrets/<path>, which a workflow step names as ((secret.PATH#FIELD))) or the host-state store (host-states/<path>, which a host state or a spoke names as path#field). Waits for your approval on every write; you see the path, the field, the value's length and its SHA-256 fingerprint, never the value, which is never logged, returned or read back.").requires_approval(),
+    BuiltinToolDefinition::new("aegis.secret.list", "Lists the secrets one level under a path in your workspace's vault (the workspace or host-state store), and the field names of the secret at that path: names only, never a value.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.secret.delete", "Removes a secret's field, or the whole secret when no field is named, from your workspace's vault. Waits for your approval on every delete.").requires_approval(),
     BuiltinToolDefinition::new("aegis.schedule.runs", "Lists a schedule's runs by schedule_id, newest first: each time it fired, its outcome and the execution it started.").skip_judge(),
     BuiltinToolDefinition::new("aegis.execute.intent", "Starts the intent-to-execution pipeline: discovers or generates an agent, writes code, executes in a container, and returns the formatted result."),
     BuiltinToolDefinition::new("aegis.execute.status", "Returns the current status of an intent-to-execution pipeline run.").skip_judge(),
@@ -521,6 +524,33 @@ impl ToolRouter {
                     "ssh_hub": { "type": "boolean", "description": "Bootstrap the spoke as a hub: its configuration declares ssh-hub and its host-admin context allows ssh.*. Default false." }
                 },
                 "required": ["spoke_id", "release"]
+            }),
+            "aegis.secret.write" => json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string", "enum": ["workspace", "host_state"], "description": "workspace: secrets/<path>, named by a workflow step as ((secret.PATH#FIELD)). host_state: host-states/<path>, named by a host state or a spoke as path#field." },
+                    "path": { "type": "string", "description": "The secret's path: segments of letters, digits, '-', '_' or '.', joined by '/'." },
+                    "field": { "type": "string", "description": "The field: letters, digits, '-' or '_'. The secret's other fields are kept." },
+                    "value": { "type": "string", "description": "The value, at most 64 KiB. Held only until you answer the approval; never logged, returned or read back." }
+                },
+                "required": ["store", "path", "field", "value"]
+            }),
+            "aegis.secret.list" => json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string", "enum": ["workspace", "host_state"], "description": "Which store." },
+                    "path": { "type": "string", "description": "Optional: the path to list under, and whose field names to answer; the store's top by default." }
+                },
+                "required": ["store"]
+            }),
+            "aegis.secret.delete" => json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string", "enum": ["workspace", "host_state"], "description": "Which store." },
+                    "path": { "type": "string", "description": "The secret's path." },
+                    "field": { "type": "string", "description": "Optional: the one field to remove; the whole secret by default." }
+                },
+                "required": ["store", "path"]
             }),
             "aegis.edge.daemon.release" => json!({
                 "type": "object",
@@ -3370,6 +3400,8 @@ mod tests {
         // ADR-157 D10: a tenant's spokes, read only.
         "aegis.edge.spoke.list",
         "aegis.edge.spoke.get",
+        // A tenant's secret names, never a value.
+        "aegis.secret.list",
     ];
 
     /// Pre-consolidation `EDGE_EXECUTOR_TOOLS` membership (frozen).
@@ -3807,6 +3839,8 @@ mod tests {
                     | "aegis.archive.push"
                     | "aegis.edge.spoke.bootstrap"
                     | "aegis.edge.daemon.release"
+                    | "aegis.secret.write"
+                    | "aegis.secret.delete"
             );
             assert_eq!(
                 plain.requires_approval(def.name),

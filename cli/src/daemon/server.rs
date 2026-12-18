@@ -2668,12 +2668,21 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         ),
     };
     let standing_choices = tool_approval_repo.clone();
+    // The `aegis.secret.*` tools' store: a write's value waits here, in
+    // memory, for its person's answer, and is dropped when the request is
+    // settled without running.
+    let secret_writes = Arc::new(
+        aegis_orchestrator_core::application::secret_write_service::SecretWriteService::new(
+            secrets_manager.clone(),
+        ),
+    );
     let tool_approval_service = Arc::new(
         aegis_orchestrator_core::application::tool_approval_service::ToolApprovalService::new(
             tool_approval_repo,
             event_bus.clone(),
         )
-        .with_former_names(daemon_former_names(config.spec.seal_gateway.as_ref())),
+        .with_former_names(daemon_former_names(config.spec.seal_gateway.as_ref()))
+        .with_held_values(secret_writes.clone()),
     );
     {
         let sweeper = tool_approval_service.clone();
@@ -2695,8 +2704,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         tool_invocation_service_builder =
             tool_invocation_service_builder.with_profiles(profiles.clone());
     }
-    tool_invocation_service_builder =
-        tool_invocation_service_builder.with_tool_approvals(tool_approval_service);
+    tool_invocation_service_builder = tool_invocation_service_builder
+        .with_tool_approvals(tool_approval_service)
+        .with_secret_writes(secret_writes);
 
     // Keycloak Admin client — shared between TenantProvisioningService, the
     // colony handlers and the operator escalation's role lookup. Built before
