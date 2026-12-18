@@ -93,6 +93,7 @@ pub mod run_container_step;
 pub mod script_service;
 pub mod start_workflow_execution;
 pub mod stimulus;
+pub mod stimulus_router;
 pub mod storage_event_persister;
 pub mod storage_router;
 pub mod team_service;

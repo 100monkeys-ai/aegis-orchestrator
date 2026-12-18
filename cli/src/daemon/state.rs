@@ -106,6 +106,9 @@ pub(crate) struct AppState {
     pub(crate) webhook_sources: Option<
         Arc<aegis_orchestrator_core::application::webhook_source_service::WebhookSourceService>,
     >,
+    /// ADR-021: the stimulus router behind `POST /v1/stimuli`.
+    pub(crate) stimulus_router:
+        Arc<aegis_orchestrator_core::application::stimulus_router::StimulusRouter>,
     /// AEGIS ADR-157 D4: the webhook deliveries already accepted, so a
     /// replayed delivery starts no run. Remembered for 30 days.
     pub(crate) webhook_deliveries:

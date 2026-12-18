@@ -88,7 +88,7 @@ use crate::daemon::handlers::script::{
 use crate::daemon::handlers::seal::{
     attest_seal_handler, context_tools_seal_handler, invoke_seal_handler, list_seal_tools_handler,
 };
-use crate::daemon::handlers::stimulus::webhook_handler;
+use crate::daemon::handlers::stimulus::{ingest_stimulus_handler, webhook_handler};
 use crate::daemon::handlers::swarms::{get_swarm_handler, list_swarms_handler};
 use crate::daemon::handlers::tool_approvals::{tool_approvals_router, ToolApprovalsState};
 use crate::daemon::handlers::vault_client_secrets::{
@@ -233,7 +233,10 @@ pub(crate) fn create_router(
         .route("/v1/cluster/metrics", get(cluster_metrics_handler))
         .route("/v1/swarms", get(list_swarms_handler))
         .route("/v1/swarms/{swarm_id}", get(get_swarm_handler))
-        .route("/v1/stimuli", get(list_stimuli_handler))
+        .route(
+            "/v1/stimuli",
+            get(list_stimuli_handler).post(ingest_stimulus_handler),
+        )
         .route("/v1/stimuli/{stimulus_id}", get(get_stimulus_handler))
         .route(
             "/v1/workspace-secrets/{*path}",
@@ -682,21 +685,19 @@ pub(crate) async fn hold_identity_to_person_tier(
 
 #[cfg(test)]
 mod tests {
-    /// POST /v1/stimuli is not served: it read a stimulus service no build
-    /// configures and answered every request 503. Listing and reading
-    /// stimuli stay.
+    /// POST /v1/stimuli is the stimulus router (ADR-021): it is routed to
+    /// the handler that runs it, beside listing and reading stimuli.
     #[test]
-    fn stimuli_are_listed_and_read_but_not_posted() {
+    fn stimuli_are_posted_listed_and_read() {
         let src = include_str!("router.rs");
         let src = &src[..src.find("#[cfg(test)]").unwrap()];
-        let at = src.find("\"/v1/stimuli\"").expect("GET /v1/stimuli stays");
+        let at = src.find("\"/v1/stimuli\"").expect("/v1/stimuli is routed");
         let call = &src[at..at + src[at..].find(".route(").unwrap_or(src.len() - at)];
         assert!(call.contains("get(list_stimuli_handler)"), "{call}");
         assert!(
-            !call.contains(".post("),
-            "POST /v1/stimuli is routed: {call}"
+            call.contains(".post(ingest_stimulus_handler)"),
+            "POST /v1/stimuli is not routed to the stimulus router: {call}"
         );
-        assert!(!src.contains("ingest_stimulus_handler"));
     }
 
     /// The routes under `/v1/webhooks` are exempt from the bearer check

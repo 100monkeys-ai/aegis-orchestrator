@@ -3799,7 +3799,30 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     let request_tiers = tier_cache.map(|tiers| {
         tiers as Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>
     });
+    // ADR-021: POST /v1/stimuli. A key is held per (tenant, source, key) for
+    // 24 hours, in Postgres where there is one.
+    let stimulus_router = {
+        use aegis_orchestrator_core::application::stimulus_router::{
+            InMemoryStimulusReceipts, StimulusReceipts, StimulusRouter,
+        };
+        let receipts: Arc<dyn StimulusReceipts> = match db_pool.as_ref() {
+            Some(pool) => Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::postgres_stimulus_receipts::PostgresStimulusReceipts::new(pool.clone()),
+            ),
+            None => Arc::new(InMemoryStimulusReceipts::default()),
+        };
+        Arc::new(StimulusRouter::new(
+            receipts,
+            start_workflow_execution_use_case.clone(),
+            config
+                .spec
+                .zaru
+                .as_ref()
+                .and_then(|cfg| resolve_env_value(cfg.public_url.expose()).ok()),
+        ))
+    };
     let app_state = AppState {
+        stimulus_router,
         seal_jwks,
         request_tiers,
         team_access,

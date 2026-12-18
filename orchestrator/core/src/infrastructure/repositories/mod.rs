@@ -68,6 +68,7 @@ pub mod postgres_provider_state;
 pub mod postgres_realm;
 pub mod postgres_schedule;
 pub mod postgres_script;
+pub mod postgres_stimulus_receipts;
 pub mod postgres_storage_event;
 pub mod postgres_team;
 pub mod postgres_tenant;
