@@ -44,7 +44,7 @@ use crate::infrastructure::image_manager::{
 use async_trait::async_trait;
 use bollard::container::LogOutput;
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
-use bollard::models::{ContainerCreateBody, Mount, MountTypeEnum};
+use bollard::models::{ContainerCreateBody, Mount, MountType};
 use bollard::query_parameters::{
     CreateContainerOptions, KillContainerOptions, ListContainersOptionsBuilder, PruneImagesOptions,
     RemoveContainerOptions, RemoveVolumeOptions, StartContainerOptions, StatsOptions,
@@ -249,11 +249,13 @@ pub(crate) fn agent_container_body(
 /// says it was already stopped and 404 that it is gone. A kill after any of
 /// them only draws a 409 "can only kill running containers". Any other failure
 /// may have left it running, so the kill follows.
-pub(crate) fn kill_needed_after_stop(stop_result: &Result<(), bollard::errors::Error>) -> bool {
+pub(crate) fn kill_needed_after_stop(
+    stop_result: &Result<bollard::container::StopContainerResult, bollard::errors::Error>,
+) -> bool {
     match stop_result {
-        Ok(()) => false,
+        Ok(_) => false,
         Err(bollard::errors::Error::DockerResponseServerError { status_code, .. }) => {
-            !matches!(status_code, 304 | 404)
+            *status_code != 404
         }
         Err(_) => true,
     }
@@ -769,7 +771,14 @@ impl ContainerRuntime {
     /// user by name.
     async fn agent_container_identity(&self, config: &RuntimeConfig) -> (u32, u32) {
         let fallback = (config.container_uid, config.container_gid);
-        match self.docker.inspect_image(&config.image).await {
+        match self
+            .docker
+            .inspect_image(
+                &config.image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+        {
             Ok(image) => Self::container_process_identity(
                 image.config.and_then(|c| c.user).as_deref(),
                 fallback,
@@ -1410,7 +1419,7 @@ impl AgentRuntime for ContainerRuntime {
                             grpc_mounts.push(Mount {
                                 target: Some(container_path),
                                 source: Some(mountpoint),
-                                typ: Some(MountTypeEnum::BIND),
+                                typ: Some(MountType::BIND),
                                 read_only: Some(is_read_only),
                                 ..Default::default()
                             });
@@ -1527,7 +1536,7 @@ impl AgentRuntime for ContainerRuntime {
                                         Mount {
                                             target: Some(container_path),
                                             source: Some(mountpoint_path),
-                                            typ: Some(MountTypeEnum::BIND),
+                                            typ: Some(MountType::BIND),
                                             read_only: Some(is_read_only),
                                             ..Default::default()
                                         },
@@ -1605,7 +1614,7 @@ impl AgentRuntime for ContainerRuntime {
                         Mount {
                             target: Some(container_path),
                             source: Some(format!("aegis-vol-{}", volume_mount.volume_id)),
-                            typ: Some(MountTypeEnum::VOLUME),
+                            typ: Some(MountType::VOLUME),
                             read_only: Some(matches!(
                                 volume_mount.access_mode,
                                 crate::domain::volume::AccessMode::ReadOnly
@@ -2126,10 +2135,7 @@ impl AgentRuntime for ContainerRuntime {
             .await
             .map_err(|e| RuntimeError::InstanceNotFound(e.to_string()))?;
 
-        let state = inspect
-            .state
-            .and_then(|s| s.status)
-            .unwrap_or(bollard::models::ContainerStateStatusEnum::DEAD);
+        let state = container_state_name(&inspect);
 
         let (cpu, mem, uptime) = self
             .get_container_stats(id.as_str())
@@ -2138,7 +2144,7 @@ impl AgentRuntime for ContainerRuntime {
 
         Ok(InstanceStatus {
             id: id.clone(),
-            state: format!("{state:?}"),
+            state,
             uptime_seconds: uptime,
             memory_usage_mb: mem,
             cpu_usage_percent: cpu,
@@ -2146,9 +2152,51 @@ impl AgentRuntime for ContainerRuntime {
     }
 }
 
+/// The state a container's inspect reports, as `InstanceStatus` names it;
+/// a container that reports none is `DEAD`.
+fn container_state_name(inspect: &bollard::models::ContainerInspectResponse) -> String {
+    let state = inspect
+        .state
+        .as_ref()
+        .and_then(|s| s.status)
+        .unwrap_or(bollard::models::ContainerStateStatusEnum::DEAD);
+    format!("{state:?}")
+}
+
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
+    /// A Podman inspect answer for a container in `status`, trimmed to the
+    /// fields the state mapping reads.
+    fn podman_inspect(status: &str) -> String {
+        format!(
+            r#"{{"Id":"0b5c","State":{{"Status":"{status}","Running":false,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,"Pid":0,"ExitCode":0}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_container_podman_reports_stopped_is_stopped() {
+        let inspect: bollard::models::ContainerInspectResponse =
+            serde_json::from_str(&podman_inspect("stopped"))
+                .expect("Podman's 'stopped' state parses");
+        assert_eq!(super::container_state_name(&inspect), "STOPPED");
+    }
+
+    #[test]
+    fn a_container_podman_reports_stopping_is_stopping() {
+        let inspect: bollard::models::ContainerInspectResponse =
+            serde_json::from_str(&podman_inspect("stopping"))
+                .expect("Podman's 'stopping' state parses");
+        assert_eq!(super::container_state_name(&inspect), "STOPPING");
+    }
+
+    #[test]
+    fn a_container_with_no_state_is_dead() {
+        let inspect: bollard::models::ContainerInspectResponse =
+            serde_json::from_str(r#"{"Id":"0b5c"}"#).expect("parses");
+        assert_eq!(super::container_state_name(&inspect), "DEAD");
+    }
+
     use super::{
         ContainerEngine, ContainerRuntime, AEGIS_CONTAINER_KIND_LABEL, AEGIS_EXECUTION_ID_LABEL,
         AEGIS_KEEP_CONTAINER_ON_FAILURE_LABEL, AEGIS_MANAGED_LABEL, AEGIS_RUNTIME_LABEL,
@@ -3265,12 +3313,14 @@ mod tests {
             })
         };
         assert!(
-            !super::kill_needed_after_stop(&Ok(())),
+            !super::kill_needed_after_stop(&Ok(bollard::container::StopContainerResult::Stopped)),
             "after a clean stop"
         );
         assert!(
-            !super::kill_needed_after_stop(&server(304)),
-            "already stopped"
+            !super::kill_needed_after_stop(&Ok(
+                bollard::container::StopContainerResult::AlreadyStopped
+            )),
+            "already stopped (304)"
         );
         assert!(
             !super::kill_needed_after_stop(&server(404)),

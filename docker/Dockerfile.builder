@@ -29,11 +29,6 @@ COPY aegis-orchestrator/orchestrator/swarm/Cargo.toml ./aegis-orchestrator/orche
 COPY aegis-orchestrator/sdks/Cargo.toml ./aegis-orchestrator/sdks/
 COPY aegis-proto ./aegis-proto
 
-# Copy vendored bollard-stubs in full (patched for Podman "stopping" state);
-# it must be present before any cargo commands so bollard compiles against the
-# real stubs, not an empty placeholder.
-COPY aegis-orchestrator/orchestrator/vendor/bollard-stubs ./aegis-orchestrator/orchestrator/vendor/bollard-stubs
-
 # Download all crates (cached if Cargo.lock is unchanged)
 RUN cd aegis-orchestrator && cargo fetch --locked
 

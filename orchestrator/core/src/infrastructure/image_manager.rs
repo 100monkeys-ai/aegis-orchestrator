@@ -186,7 +186,14 @@ impl DockerImageManager for StandardDockerImageManager {
         );
 
         info!(image = %image, "image_inspect begin");
-        let image_exists = self.docker.inspect_image(image).await.is_ok();
+        let image_exists = self
+            .docker
+            .inspect_image(
+                image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+            .is_ok();
 
         let should_pull = match policy {
             ImagePullPolicy::Always => true,
