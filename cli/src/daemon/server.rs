@@ -210,7 +210,6 @@ use aegis_orchestrator_core::application::credential_service::{
 use aegis_orchestrator_core::domain::credential::CredentialBindingRepository;
 use aegis_orchestrator_core::domain::security_context::SecurityContextRepository;
 use aegis_orchestrator_core::infrastructure::repositories::PostgresCredentialBindingRepository;
-use aegis_orchestrator_core::presentation::webhook_guard::EnvWebhookSecretProvider;
 use aegis_orchestrator_swarm::infrastructure::StandardSwarmService;
 
 use super::operator_read_models::OperatorReadModelStore;
@@ -3595,7 +3594,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         }),
         credential_service,
         secrets_manager: secrets_manager.clone(),
-        webhook_secret_provider: Arc::new(EnvWebhookSecretProvider),
         webhook_sources: db_pool.as_ref().map(|pool| {
             Arc::new(
                 aegis_orchestrator_core::application::webhook_source_service::WebhookSourceService::new(

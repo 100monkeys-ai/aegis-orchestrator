@@ -26,7 +26,6 @@ use aegis_orchestrator_core::{
         event_bus::EventBus, iam::keycloak_admin_client::KeycloakAdminClient,
         secrets_manager::SecretsManager, temporal_client::TemporalClient, TemporalEventListener,
     },
-    presentation::webhook_guard::WebhookSecretProvider,
 };
 use aegis_orchestrator_swarm::infrastructure::StandardSwarmService;
 
@@ -99,8 +98,6 @@ pub(crate) struct AppState {
     pub(crate) credential_service: Option<Arc<dyn CredentialManagementService>>,
     /// Secrets manager for `/v1/secrets/*` admin endpoints (ADR-034).
     pub(crate) secrets_manager: Arc<SecretsManager>,
-    /// HMAC secret provider for webhook requests (ADR-021).
-    pub(crate) webhook_secret_provider: Arc<dyn WebhookSecretProvider>,
     /// AEGIS ADR-157 D4: the tenants' registered webhook sources; None
     /// without the database.
     pub(crate) webhook_sources: Option<
