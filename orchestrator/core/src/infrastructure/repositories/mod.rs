@@ -88,6 +88,8 @@ pub use postgres_script::PostgresScriptRepository;
 pub use postgres_team::{PgMembershipRepository, PgTeamInvitationRepository, PgTeamRepository};
 pub mod postgres_workflow;
 pub mod postgres_workflow_execution;
+#[cfg(test)]
+pub(crate) mod test_db;
 
 use crate::domain::agent::AgentStatus;
 use crate::domain::agent::{Agent, AgentId, AgentScope};

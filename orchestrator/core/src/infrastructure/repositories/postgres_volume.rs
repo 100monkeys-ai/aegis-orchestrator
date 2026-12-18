@@ -361,48 +361,14 @@ fn parse_volume_row(row: sqlx::postgres::PgRow) -> Result<Volume, RepositoryErro
 mod tests {
     use super::*;
     use crate::domain::execution::ExecutionId;
-    use sqlx::postgres::PgPoolOptions;
-
-    async fn connect_test_pool() -> Option<PgPool> {
-        let database_url = std::env::var("AEGIS_DATABASE_URL")
-            .or_else(|_| std::env::var("DATABASE_URL"))
-            .ok()?;
-
-        PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&database_url)
-            .await
-            .ok()
-    }
+    use crate::infrastructure::repositories::test_db::TestDb;
 
     #[tokio::test]
     async fn test_save_and_load_volume_with_local_tenant() {
-        let Some(pool) = connect_test_pool().await else {
-            eprintln!("Skipping Postgres volume repository test: DATABASE_URL/AEGIS_DATABASE_URL not set or unreachable");
+        let Some(db) = TestDb::migrated().await else {
             return;
         };
-
-        sqlx::query(
-            r#"
-            CREATE TEMP TABLE volumes (
-                id UUID PRIMARY KEY,
-                name TEXT NOT NULL,
-                tenant_id TEXT NOT NULL,
-                storage_class JSONB NOT NULL,
-                backend JSONB NOT NULL,
-                size_limit_bytes BIGINT NOT NULL,
-                status JSONB NOT NULL,
-                ownership JSONB NOT NULL,
-                created_at TIMESTAMPTZ NOT NULL,
-                attached_at TIMESTAMPTZ,
-                detached_at TIMESTAMPTZ,
-                expires_at TIMESTAMPTZ
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("Failed to create temp volumes table");
+        let pool = db.pool.clone();
 
         let repository = PostgresVolumeRepository::new(pool);
         let execution_id = ExecutionId::new();
@@ -441,41 +407,15 @@ mod tests {
         assert_eq!(loaded.tenant_id, TenantId::default());
         assert_eq!(loaded.backend, volume.backend);
         assert_eq!(loaded.ownership, volume.ownership);
-    }
-
-    async fn make_temp_volumes_table(pool: &PgPool) {
-        sqlx::query(
-            r#"
-            CREATE TEMP TABLE volumes (
-                id UUID PRIMARY KEY,
-                name TEXT NOT NULL,
-                tenant_id TEXT NOT NULL,
-                storage_class JSONB NOT NULL,
-                backend JSONB NOT NULL,
-                size_limit_bytes BIGINT NOT NULL,
-                status JSONB NOT NULL,
-                ownership JSONB NOT NULL,
-                created_at TIMESTAMPTZ NOT NULL,
-                attached_at TIMESTAMPTZ,
-                detached_at TIMESTAMPTZ,
-                expires_at TIMESTAMPTZ,
-                owner_user_id TEXT
-            )
-            "#,
-        )
-        .execute(pool)
-        .await
-        .expect("Failed to create temp volumes table");
+        db.drop().await;
     }
 
     #[tokio::test]
     async fn save_persistent_volume_populates_owner_user_id() {
-        let Some(pool) = connect_test_pool().await else {
-            eprintln!("Skipping: DATABASE_URL/AEGIS_DATABASE_URL not set or unreachable");
+        let Some(db) = TestDb::migrated().await else {
             return;
         };
-
-        make_temp_volumes_table(&pool).await;
+        let pool = db.pool.clone();
 
         let repository = PostgresVolumeRepository::new(pool.clone());
         let now = Utc::now();
@@ -516,16 +456,15 @@ mod tests {
             Some("user-123"),
             "Persistent volume must have owner_user_id populated"
         );
+        db.drop().await;
     }
 
     #[tokio::test]
     async fn save_execution_volume_owner_user_id_is_null() {
-        let Some(pool) = connect_test_pool().await else {
-            eprintln!("Skipping: DATABASE_URL/AEGIS_DATABASE_URL not set or unreachable");
+        let Some(db) = TestDb::migrated().await else {
             return;
         };
-
-        make_temp_volumes_table(&pool).await;
+        let pool = db.pool.clone();
 
         let repository = PostgresVolumeRepository::new(pool.clone());
         let execution_id = ExecutionId::new();
@@ -564,5 +503,6 @@ mod tests {
             owner_user_id.is_none(),
             "Execution volume must have NULL owner_user_id, got: {owner_user_id:?}"
         );
+        db.drop().await;
     }
 }

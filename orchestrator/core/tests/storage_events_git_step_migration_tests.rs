@@ -8,8 +8,10 @@
 //! 2026-12-12). Migration 082 gives the step a column of its own and holds
 //! every event to exactly one owner.
 //!
-//! Runs every migration in a fresh schema of the Postgres at
-//! `AEGIS_DATABASE_URL` (or `DATABASE_URL`); skipped without one.
+//! Runs every migration in a PostgreSQL database of its own, reached through
+//! PgBouncer in transaction mode (`test_db`: `AEGIS_TEST_POSTGRES_URL` and
+//! `AEGIS_TEST_PGBOUNCER_URL`; without them it does nothing and says so, and
+//! in CI it fails).
 //!
 //! # Architecture
 //!
@@ -21,54 +23,12 @@ use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::repository::StorageEventRepository;
 use aegis_orchestrator_core::domain::volume::VolumeId;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_storage_event::PostgresStorageEventRepository;
-use sqlx::postgres::{PgPool, PgPoolOptions};
-use sqlx::{Executor, Row};
+use sqlx::postgres::PgPool;
+use sqlx::Row;
 
-/// A pool whose every connection works in a fresh schema holding every
-/// migration, in order.
-async fn migrated_schema() -> Option<PgPool> {
-    let url = std::env::var("AEGIS_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .ok()?;
-    let schema = format!("gitstep_{}", uuid::Uuid::new_v4().simple());
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .ok()?;
-    admin
-        .execute(format!("CREATE SCHEMA {schema}").as_str())
-        .await
-        .expect("create schema");
-    let search_path = format!("SET search_path TO {schema}, public");
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .after_connect(move |conn, _| {
-            let sql = search_path.clone();
-            Box::pin(async move {
-                conn.execute(sql.as_str()).await?;
-                Ok(())
-            })
-        })
-        .connect(&url)
-        .await
-        .expect("connect in schema");
-
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../cli/migrations");
-    let mut migrations: Vec<_> = std::fs::read_dir(dir)
-        .expect("the migrations")
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "sql"))
-        .collect();
-    migrations.sort();
-    for migration in migrations {
-        let sql = std::fs::read_to_string(&migration).unwrap();
-        pool.execute(sql.as_str())
-            .await
-            .unwrap_or_else(|e| panic!("{}: {e}", migration.display()));
-    }
-    Some(pool)
-}
+#[path = "../src/infrastructure/repositories/test_db.rs"]
+mod test_db;
+use test_db::TestDb;
 
 async fn a_volume(pool: &PgPool) -> VolumeId {
     sqlx::query(
@@ -109,10 +69,10 @@ fn written(step: ExecutionId, volume_id: VolumeId) -> StorageEvent {
 /// insert that broke the execution foreign key is accepted.
 #[tokio::test]
 async fn a_git_steps_event_is_stored_under_the_step() {
-    let Some(pool) = migrated_schema().await else {
-        eprintln!("skipped: no AEGIS_DATABASE_URL or DATABASE_URL");
+    let Some(db) = TestDb::migrated().await else {
         return;
     };
+    let pool = db.pool.clone();
     let volume_id = a_volume(&pool).await;
     let step = ExecutionId::new();
     let repository = PostgresStorageEventRepository::new(pool.clone());
@@ -144,15 +104,16 @@ async fn a_git_steps_event_is_stored_under_the_step() {
         row.get::<Option<uuid::Uuid>, _>("git_step_id"),
         Some(step.0)
     );
+    db.drop().await;
 }
 
 /// Every event has exactly one owner: none, or two, is refused.
 #[tokio::test]
 async fn an_event_has_exactly_one_owner() {
-    let Some(pool) = migrated_schema().await else {
-        eprintln!("skipped: no AEGIS_DATABASE_URL or DATABASE_URL");
+    let Some(db) = TestDb::migrated().await else {
         return;
     };
+    let pool = db.pool.clone();
     let volume_id = a_volume(&pool).await;
     let insert = |workflow: Option<uuid::Uuid>, step: Option<uuid::Uuid>| {
         sqlx::query(
@@ -190,4 +151,5 @@ async fn an_event_has_exactly_one_owner() {
             .is_ok(),
         "an event owned by a git step alone was refused"
     );
+    db.drop().await;
 }

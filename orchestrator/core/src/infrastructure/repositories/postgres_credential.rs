@@ -734,9 +734,8 @@ mod provider_storage_tests {
         assert_eq!(str_to_provider("custom:gitlab").as_str(), "gitlab");
     }
 
-    /// Test (d) against PostgreSQL (`AEGIS_DATABASE_URL` or `DATABASE_URL`;
-    /// skipped without one), in a schema of its own with migrations 011 and
-    /// 035: an OAuth2 binding of the registry entry `google` round-trips as
+    /// Test (d) against PostgreSQL through PgBouncer, in a database of its
+    /// own holding every migration (`test_db`): an OAuth2 binding of the registry entry `google` round-trips as
     /// `google`; a row stored as `google_mail` reads back as `google_mail`;
     /// a row stored as `custom:gitlab` reads as `gitlab` and answers the
     /// grant query for `gitlab`.
@@ -747,63 +746,12 @@ mod provider_storage_tests {
             CredentialStatus, CredentialType, GrantTarget, UserCredentialBinding,
         };
         use crate::domain::secrets::SecretPath;
-        use sqlx::postgres::PgPoolOptions;
-        use sqlx::Executor;
 
-        let Ok(url) =
-            std::env::var("AEGIS_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL"))
+        let Some(db) = crate::infrastructure::repositories::test_db::TestDb::migrated().await
         else {
-            eprintln!("skipped: no AEGIS_DATABASE_URL or DATABASE_URL");
             return;
         };
-        let schema = format!("prov_{}", uuid::Uuid::new_v4().simple());
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await
-            .unwrap();
-        admin
-            .execute(format!("CREATE SCHEMA {schema}").as_str())
-            .await
-            .unwrap();
-        let search_path = format!("SET search_path TO {schema}, public");
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .after_connect(move |conn, _| {
-                let sql = search_path.clone();
-                Box::pin(async move {
-                    conn.execute(sql.as_str()).await?;
-                    Ok(())
-                })
-            })
-            .connect(&url)
-            .await
-            .unwrap();
-        pool.execute(include_str!(
-            "../../../../../cli/migrations/011_credential_bindings.sql"
-        ))
-        .await
-        .unwrap();
-        pool.execute(include_str!(
-            "../../../../../cli/migrations/035_credential_mailbox_settings.sql"
-        ))
-        .await
-        .unwrap();
-        pool.execute(include_str!(
-            "../../../../../cli/migrations/042_credential_binding_reach.sql"
-        ))
-        .await
-        .unwrap();
-        pool.execute(include_str!(
-            "../../../../../cli/migrations/047_credential_calendar_settings.sql"
-        ))
-        .await
-        .unwrap();
-        pool.execute(include_str!(
-            "../../../../../cli/migrations/069_credential_binding_template.sql"
-        ))
-        .await
-        .unwrap();
+        let pool = db.pool.clone();
         let repo = PostgresCredentialBindingRepository::new(pool.clone());
         let tenant = TenantId::for_consumer_user("owner-sub").unwrap();
         let binding = |provider: &str, credential_type: CredentialType| {
@@ -880,10 +828,6 @@ mod provider_storage_tests {
             .unwrap();
         assert_eq!(grants.len(), 1, "the old custom: row answers its name");
 
-        pool.close().await;
-        admin
-            .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
-            .await
-            .unwrap();
+        db.drop().await;
     }
 }

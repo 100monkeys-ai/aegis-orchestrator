@@ -4,6 +4,11 @@
 //!
 //! Redeploying the same tenant/name/version must preserve the canonical
 //! workflow UUID across both `workflows` and `workflow_definitions`.
+//!
+//! Runs every migration in a PostgreSQL database of its own, reached through
+//! PgBouncer in transaction mode (`test_db`: `AEGIS_TEST_POSTGRES_URL` and
+//! `AEGIS_TEST_PGBOUNCER_URL`; without them it does nothing and says so, and
+//! in CI it fails).
 
 use aegis_orchestrator_core::domain::repository::WorkflowRepository;
 use aegis_orchestrator_core::domain::tenant::TenantId;
@@ -12,71 +17,12 @@ use aegis_orchestrator_core::domain::workflow::{
     WorkflowMetadata, WorkflowSpec, WorkflowState,
 };
 use aegis_orchestrator_core::infrastructure::repositories::postgres_workflow::PostgresWorkflowRepository;
-use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::Row;
 use std::collections::HashMap;
 
-async fn connect_test_pool() -> Option<PgPool> {
-    let database_url = std::env::var("AEGIS_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .ok()?;
-
-    PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&database_url)
-        .await
-        .ok()
-}
-
-async fn setup_temp_tables(pool: &PgPool) {
-    sqlx::query(
-        r#"
-        CREATE TEMP TABLE IF NOT EXISTS workflows (
-            id UUID PRIMARY KEY,
-            tenant_id TEXT NOT NULL,
-            name TEXT NOT NULL,
-            version TEXT NOT NULL,
-            description TEXT,
-            yaml_source TEXT NOT NULL,
-            domain_json JSONB NOT NULL,
-            temporal_def_json JSONB NOT NULL,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            CONSTRAINT workflows_tenant_name_version_unique UNIQUE (tenant_id, name, version)
-        )
-        "#,
-    )
-    .execute(pool)
-    .await
-    .expect("Failed to create temp workflows table");
-
-    sqlx::query(
-        r#"
-        CREATE TEMP TABLE IF NOT EXISTS workflow_definitions (
-            workflow_id UUID PRIMARY KEY,
-            tenant_id TEXT NOT NULL,
-            name TEXT NOT NULL,
-            definition JSONB NOT NULL,
-            registered_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            version TEXT NOT NULL,
-            definition_hash TEXT NOT NULL
-        )
-        "#,
-    )
-    .execute(pool)
-    .await
-    .expect("Failed to create temp workflow_definitions table");
-
-    sqlx::query(
-        r#"
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_temp_workflow_definitions_tenant_name_version
-        ON workflow_definitions (tenant_id, name, version)
-        "#,
-    )
-    .execute(pool)
-    .await
-    .expect("Failed to create temp workflow_definitions unique index");
-}
+#[path = "../src/infrastructure/repositories/test_db.rs"]
+mod test_db;
+use test_db::TestDb;
 
 fn build_workflow_with_description(name: &str, description: Option<&str>) -> Workflow {
     let mut states = HashMap::new();
@@ -141,16 +87,25 @@ fn build_workflow(name: &str) -> Workflow {
     build_workflow_with_description(name, Some("initial description"))
 }
 
+/// A tenant row for `slug`: `workflows.tenant_id` references `tenants`, and
+/// only the consumer tenant ships with the migrations.
+async fn a_tenant(pool: &sqlx::PgPool, slug: &str) {
+    sqlx::query(
+        "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
+         VALUES ($1, $1, $1, $1) ON CONFLICT DO NOTHING",
+    )
+    .bind(slug)
+    .execute(pool)
+    .await
+    .expect("a tenant");
+}
+
 #[tokio::test]
 async fn workflow_repository_force_redeploy_keeps_workflow_tables_on_same_id() {
-    let Some(pool) = connect_test_pool().await else {
-        eprintln!(
-            "Skipping workflow registration contract test: DATABASE_URL/AEGIS_DATABASE_URL not set or unreachable"
-        );
+    let Some(db) = TestDb::migrated().await else {
         return;
     };
-
-    setup_temp_tables(&pool).await;
+    let pool = db.pool.clone();
 
     let tenant_id = TenantId::consumer();
     let original = build_workflow("copy-generator");
@@ -212,21 +167,18 @@ async fn workflow_repository_force_redeploy_keeps_workflow_tables_on_same_id() {
     assert_eq!(definition_payload_workflow_id, original_id.to_string());
     assert_eq!(description, Some("updated description".to_string()));
     assert_ne!(redeployed.id.to_string(), original_id.to_string());
+    db.drop().await;
 }
 
 #[tokio::test]
 async fn workflow_repository_force_redeploy_can_clear_description() {
-    let pool = match connect_test_pool().await {
-        Some(pool) => pool,
-        None => {
-            eprintln!("Skipping test: AEGIS_DATABASE_URL or DATABASE_URL not set or unreachable");
-            return;
-        }
+    let Some(db) = TestDb::migrated().await else {
+        return;
     };
-
-    setup_temp_tables(&pool).await;
+    let pool = db.pool.clone();
 
     let tenant_id = TenantId::new("test-tenant-clear-description").unwrap();
+    a_tenant(&pool, tenant_id.as_str()).await;
     let repo = PostgresWorkflowRepository::new_with_pool(pool.clone());
 
     let original =
@@ -287,4 +239,5 @@ async fn workflow_repository_force_redeploy_can_clear_description() {
     assert_eq!(definition_payload_workflow_id, original_id.to_string());
     assert_eq!(description, None);
     assert_ne!(redeployed.id.to_string(), original_id.to_string());
+    db.drop().await;
 }

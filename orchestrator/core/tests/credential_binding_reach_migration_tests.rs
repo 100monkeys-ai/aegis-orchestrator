@@ -4,10 +4,11 @@
 //! against a real PostgreSQL: an existing row is unchanged and reads back
 //! with no reach, and a binding's reach is stored and read back.
 //!
-//! Like the other Postgres contract tests in this directory, it runs when
-//! `AEGIS_DATABASE_URL` or `DATABASE_URL` names a reachable database and
-//! returns early otherwise, in a schema of its own, applying migrations
-//! 011, 035 and 042 from `cli/migrations/` exactly as written.
+//! It runs in a PostgreSQL database of its own, reached through PgBouncer in
+//! transaction mode (`test_db`: `AEGIS_TEST_POSTGRES_URL` and
+//! `AEGIS_TEST_PGBOUNCER_URL`; without them it does nothing and says so, and
+//! in CI it fails), applying migrations 011, 035 and 042 from
+//! `cli/migrations/` exactly as written.
 
 use aegis_orchestrator_core::domain::credential::{
     BindingReach, CredentialBindingId, CredentialBindingRepository, CredentialMetadata,
@@ -18,8 +19,12 @@ use aegis_orchestrator_core::domain::secrets::SecretPath;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::repositories::PostgresCredentialBindingRepository;
 use chrono::{SubsecRound, Utc};
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::postgres::PgPool;
 use sqlx::{Executor, Row};
+
+#[path = "../src/infrastructure/repositories/test_db.rs"]
+mod test_db;
+use test_db::TestDb;
 
 const MIGRATION_011: &str = include_str!("../../../cli/migrations/011_credential_bindings.sql");
 const MIGRATION_035: &str =
@@ -33,42 +38,12 @@ const MIGRATION_047: &str =
 const MIGRATION_069: &str =
     include_str!("../../../cli/migrations/069_credential_binding_template.sql");
 
-async fn pool_in_fresh_schema() -> Option<(PgPool, String)> {
-    let url = std::env::var("AEGIS_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .ok()?;
-    let schema = format!("reach_{}", uuid::Uuid::new_v4().simple());
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .ok()?;
-    admin
-        .execute(format!("CREATE SCHEMA {schema}").as_str())
-        .await
-        .expect("create schema");
-    let search_path = format!("SET search_path TO {schema}, public");
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .after_connect(move |conn, _| {
-            let sql = search_path.clone();
-            Box::pin(async move {
-                conn.execute(sql.as_str()).await?;
-                Ok(())
-            })
-        })
-        .connect(&url)
-        .await
-        .expect("connect in schema");
-    Some((pool, schema))
-}
-
 #[tokio::test]
 async fn migration_042_keeps_existing_rows_and_stores_a_bindings_reach() {
-    let Some((pool, schema)) = pool_in_fresh_schema().await else {
-        eprintln!("skipped: no AEGIS_DATABASE_URL or DATABASE_URL");
+    let Some(db) = TestDb::empty().await else {
         return;
     };
+    let pool = db.pool.clone();
     pool.execute(MIGRATION_011).await.expect("migration 011");
     pool.execute(MIGRATION_035).await.expect("migration 035");
 
@@ -185,7 +160,5 @@ async fn migration_042_keeps_existing_rows_and_stores_a_bindings_reach() {
             .get("reach");
     assert_eq!(stored["kind"], "apex");
 
-    pool.execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
-        .await
-        .expect("drop schema");
+    db.drop().await;
 }
