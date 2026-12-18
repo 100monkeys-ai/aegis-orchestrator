@@ -33,9 +33,13 @@ pub struct WebhookSourceSpec {
     /// hold.
     #[serde(default)]
     pub when: BTreeMap<String, String>,
-    /// The workflow's input: each key from a JSON pointer into the payload.
+    /// The workflow's input. A string starting with `/` is a JSON pointer
+    /// into the payload; an object or a list is built the same way, member
+    /// by member; any other value is taken as it is. So a source can
+    /// dispatch the run with its repository at the delivered commit:
+    /// `repositories: [{ url: "/repository/clone_url", ref: "/workflow_run/head_sha" }]`.
     #[serde(default)]
-    pub inputs: BTreeMap<String, String>,
+    pub inputs: BTreeMap<String, Value>,
 }
 
 fn default_event_header() -> String {
@@ -104,15 +108,8 @@ impl WebhookSourceSpec {
                 ));
             }
         }
-        for (key, pointer) in &self.inputs {
-            if key.is_empty() {
-                p.push("inputs: a key is empty".into());
-            }
-            if !pointer_ok(pointer) {
-                p.push(format!(
-                    "inputs.{key}: {pointer:?} must be a JSON pointer (\"/a/b\")"
-                ));
-            }
+        if self.inputs.keys().any(String::is_empty) {
+            p.push("inputs: a key is empty".into());
         }
         p
     }
@@ -148,12 +145,12 @@ impl WebhookSourceSpec {
             }
         }
         let mut input = serde_json::Map::new();
-        for (key, pointer) in &self.inputs {
-            match payload.pointer(pointer) {
-                Some(v) => {
-                    input.insert(key.clone(), v.clone());
+        for (key, template) in &self.inputs {
+            match build(template, payload) {
+                Ok(v) => {
+                    input.insert(key.clone(), v);
                 }
-                None => {
+                Err(pointer) => {
                     return Delivery::Ignored(format!(
                         "the delivery has no {pointer} for the input {key}"
                     ))
@@ -164,6 +161,27 @@ impl WebhookSourceSpec {
             workflow: self.workflow.clone(),
             input: Value::Object(input),
         }
+    }
+}
+
+/// `template` with each `/`-string replaced by the payload's value at that
+/// pointer; Err names a pointer the payload lacks.
+fn build(template: &Value, payload: &Value) -> Result<Value, String> {
+    match template {
+        Value::String(s) if s.starts_with('/') => {
+            payload.pointer(s).cloned().ok_or_else(|| s.clone())
+        }
+        Value::Array(a) => a
+            .iter()
+            .map(|x| build(x, payload))
+            .collect::<Result<_, _>>()
+            .map(Value::Array),
+        Value::Object(o) => o
+            .iter()
+            .map(|(k, x)| build(x, payload).map(|v| (k.clone(), v)))
+            .collect::<Result<serde_json::Map<_, _>, _>>()
+            .map(Value::Object),
+        other => Ok(other.clone()),
     }
 }
 
@@ -221,7 +239,7 @@ mod tests {
             when: BTreeMap::from([("/action".into(), "published".into())]),
             inputs: BTreeMap::from([(
                 "image_tag".into(),
-                "/registry_package/package_version/container_metadata/tag/name".into(),
+                json!("/registry_package/package_version/container_metadata/tag/name"),
             )]),
         }
     }
@@ -292,15 +310,41 @@ mod tests {
         ));
     }
 
+    /// A source dispatches the run with its repository at the delivered
+    /// commit: an object input built from pointers, with literals kept.
+    #[test]
+    fn an_input_may_be_built_from_the_payload() {
+        let mut s = worker_publish();
+        s.events = vec!["workflow_run".into()];
+        s.when = BTreeMap::from([("/workflow_run/conclusion".into(), "success".into())]);
+        s.inputs = BTreeMap::from([
+            (
+                "repositories".into(),
+                json!([{ "url": "/repository/clone_url", "ref": "/workflow_run/head_sha" }]),
+            ),
+            ("environment".into(), json!("production")),
+        ]);
+        let payload = json!({ "workflow_run": { "conclusion": "success", "head_sha": "abc123" },
+            "repository": { "clone_url": "https://github.com/o/r.git" } });
+        assert_eq!(
+            s.delivery(&headers("workflow_run"), &payload),
+            Delivery::Start {
+                workflow: "aegis-deploy".into(),
+                input: json!({ "environment": "production",
+                    "repositories": [{ "url": "https://github.com/o/r.git", "ref": "abc123" }] }),
+            }
+        );
+    }
+
     #[test]
     fn bad_sources_are_refused_with_every_problem() {
         let mut s = worker_publish();
         s.workflow = " ".into();
-        s.inputs.insert("x".into(), "no-slash".into());
+        s.inputs.insert(String::new(), json!("/x"));
         let p = s.problems("Bad_Name");
         assert!(p.iter().any(|x| x.contains("name")), "{p:?}");
         assert!(p.iter().any(|x| x.contains("workflow")), "{p:?}");
-        assert!(p.iter().any(|x| x.contains("inputs.x")), "{p:?}");
+        assert!(p.iter().any(|x| x.contains("a key is empty")), "{p:?}");
         assert!(worker_publish()
             .problems("aegis-temporal-worker")
             .is_empty());
