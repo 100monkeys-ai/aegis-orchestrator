@@ -181,7 +181,9 @@ pub(crate) async fn wait_for_answer(
         let response = client
             .request(
                 reqwest::Method::GET,
-                format!("{}/v1/tool-approvals?status=any", client.base_url()),
+                // No `status`: every request of the person (ADR-126 D4), decided
+                // or not; the route knows no `any`.
+                format!("{}/v1/tool-approvals", client.base_url()),
             )
             .send()
             .await
@@ -563,10 +565,27 @@ mod tests {
         }))
     }
 
+    /// As the orchestrator's `GET /v1/tool-approvals` answers
+    /// (`list_tool_approvals_handler`): no `status`, or an empty one, lists
+    /// every request; a status `ToolApprovalStatus::parse` does not know is
+    /// refused 400 "Unknown status '…'".
     async fn approvals(
         axum::extract::State(fake): axum::extract::State<Shared>,
         headers: axum::http::HeaderMap,
-    ) -> axum::Json<Value> {
+        axum::extract::Query(query): axum::extract::Query<
+            std::collections::HashMap<String, String>,
+        >,
+    ) -> Result<axum::Json<Value>, (axum::http::StatusCode, axum::Json<Value>)> {
+        if let Some(text) = query.get("status").filter(|t| !t.is_empty()) {
+            if aegis_orchestrator_core::domain::tool_approval::ToolApprovalStatus::parse(text)
+                .is_none()
+            {
+                return Err((
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"error": format!("Unknown status '{text}'")})),
+                ));
+            }
+        }
         let mut f = fake.lock().unwrap();
         f.seen
             .push(("/v1/tool-approvals".into(), tenant_of(&headers)));
@@ -577,7 +596,7 @@ mod tests {
             json!({"id": "ap-1", "status": "approved_once",
                    "result": {"written": true, "store": "workspace", "path": "secrets/github/deploy", "field": "token"}})
         };
-        axum::Json(json!({"requests": [view]}))
+        Ok(axum::Json(json!({"requests": [view]})))
     }
 
     /// A write in a team workspace is attested, called and waited for in
