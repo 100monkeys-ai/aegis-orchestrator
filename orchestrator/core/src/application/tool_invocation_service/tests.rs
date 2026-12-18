@@ -4198,6 +4198,7 @@ async fn list_tools_does_not_duplicate_when_dispatchers_present() {
 // ============================================================================
 
 mod edge_hub_tools;
+mod provider_state_tools;
 
 mod gateway_timeout_regression {
     use super::*;

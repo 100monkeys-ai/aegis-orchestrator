@@ -3422,6 +3422,22 @@ impl ToolInvocationService {
                 .await,
             );
         }
+        // AEGIS ADR-157 D11: the tenant's provider states and its provider
+        // registrations.
+        if super::provider_states::PROVIDER_STATE_TOOLS.contains(&tool_name) {
+            return Some(
+                self.invoke_aegis_provider_state_tool(
+                    tool_name,
+                    args,
+                    execution_id,
+                    agent_id,
+                    caller_identity,
+                    tenant_scope,
+                    call_contexts,
+                )
+                .await,
+            );
+        }
         // The tenant's secrets: names listed, a write or delete only on its
         // person's answer.
         if super::secrets::SECRET_TOOLS.contains(&tool_name) {
