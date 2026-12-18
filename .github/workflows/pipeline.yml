@@ -12,6 +12,8 @@ on:
     tags: ['*.*.*']
   pull_request:
     branches: [main]
+  # The merge queue's combined commit: the required checks run on it.
+  merge_group:
 
 env:
   CARGO_TERM_COLOR: always
