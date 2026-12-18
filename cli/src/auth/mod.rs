@@ -42,17 +42,55 @@ pub fn api_target(explicit_host: Option<&str>, explicit_port: Option<u16>) -> (S
     api_target_from(explicit_host, explicit_port, env.as_deref())
 }
 
-/// The workspace the CLI acts in: `AEGIS_WORKSPACE` when set (a team's
-/// tenant id, or `personal`), else the active session's choice; `None` is
-/// the person's own workspace.
-pub fn selected_workspace() -> Result<Option<String>> {
-    if let Some(named) = std::env::var("AEGIS_WORKSPACE")
-        .ok()
-        .filter(|v| !v.is_empty())
-    {
-        return Ok((named != "personal").then_some(named));
+/// The workspace named for this invocation by `--workspace` (whose clap
+/// argument also reads `AEGIS_WORKSPACE`), set once by `main`.
+static WORKSPACE_FLAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Record the workspace `--workspace` named; called once by `main`.
+pub fn set_workspace_flag(named: String) {
+    let _ = WORKSPACE_FLAG.set(named);
+}
+
+/// Whether `value` is a team's tenant id, `t-<uuid>`, as `aegis workspace
+/// list` shows it.
+fn is_team_tenant_id(value: &str) -> bool {
+    value
+        .strip_prefix("t-")
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
+/// The workspace to act in: `named` (from `--workspace` or
+/// `AEGIS_WORKSPACE`) when given, else the session's `stored` choice.
+/// `personal` is the person's own workspace (`None`); anything else named
+/// must be a team's tenant id, and is refused here otherwise rather than
+/// sent as `X-Tenant-Id`. Pure, for [`selected_workspace`].
+pub(crate) fn workspace_choice(
+    named: Option<&str>,
+    stored: Option<String>,
+) -> Result<Option<String>> {
+    match named.filter(|v| !v.is_empty()) {
+        None => Ok(stored),
+        Some("personal") => Ok(None),
+        Some(id) if is_team_tenant_id(id) => Ok(Some(id.to_string())),
+        Some(other) => anyhow::bail!(
+            "--workspace (or AEGIS_WORKSPACE) takes `personal` or a team's tenant id (t-...), as `aegis workspace list` shows it; `{other}` is neither."
+        ),
     }
-    Ok(active_profile()?.and_then(|p| p.workspace))
+}
+
+/// The workspace the CLI acts in: the one `--workspace` or
+/// `AEGIS_WORKSPACE` names for this invocation (`personal`, or a team's
+/// tenant id), else the active session's choice (`aegis workspace use`);
+/// `None` is the person's own workspace.
+pub fn selected_workspace() -> Result<Option<String>> {
+    let named = WORKSPACE_FLAG
+        .get()
+        .cloned()
+        .or_else(|| std::env::var("AEGIS_WORKSPACE").ok());
+    if named.as_deref().is_some_and(|v| !v.is_empty()) {
+        return workspace_choice(named.as_deref(), None);
+    }
+    workspace_choice(None, active_profile()?.and_then(|p| p.workspace))
 }
 
 /// Store `workspace` as the active session's choice.
@@ -135,6 +173,59 @@ mod tests {
             api_target_from(Some("http://10.0.0.5"), Some(9000), Some("myzaru.com")),
             ("http://10.0.0.5".to_string(), 9000)
         );
+    }
+
+    const TEAM: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+
+    /// `--workspace` (or `AEGIS_WORKSPACE`) chooses the workspace for one
+    /// invocation, over the session's stored choice.
+    #[test]
+    fn a_named_team_workspace_wins_over_the_stored_choice() {
+        assert_eq!(
+            workspace_choice(Some(TEAM), None).unwrap(),
+            Some(TEAM.to_string())
+        );
+        assert_eq!(
+            workspace_choice(
+                Some(TEAM),
+                Some("t-00000000-0000-4000-8000-000000000000".into())
+            )
+            .unwrap(),
+            Some(TEAM.to_string())
+        );
+    }
+
+    #[test]
+    fn personal_names_the_persons_own_workspace_over_a_stored_team() {
+        assert_eq!(
+            workspace_choice(Some("personal"), Some(TEAM.into())).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn with_no_workspace_named_the_stored_choice_stands() {
+        assert_eq!(
+            workspace_choice(None, Some(TEAM.into())).unwrap(),
+            Some(TEAM.to_string())
+        );
+        assert_eq!(workspace_choice(Some(""), None).unwrap(), None);
+    }
+
+    /// A value that is neither `personal` nor a team's tenant id is refused
+    /// here, rather than sent as `X-Tenant-Id` for the server to refuse.
+    #[test]
+    fn anything_but_personal_or_a_tenant_id_is_refused_with_the_forms_it_takes() {
+        for bad in [
+            "AEGIS Infrastructure",
+            "aegis-infrastructure",
+            "t-nope",
+            "u-123",
+        ] {
+            let err = workspace_choice(Some(bad), None).unwrap_err().to_string();
+            assert!(err.contains("personal"), "{err}");
+            assert!(err.contains("aegis workspace list"), "{err}");
+        }
     }
 
     #[test]
