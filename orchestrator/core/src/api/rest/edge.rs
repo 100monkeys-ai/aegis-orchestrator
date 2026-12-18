@@ -2770,7 +2770,27 @@ async fn apply_host_state(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<Json<crate::application::host_state_service::HostStateRun>, ApiError> {
-    run_host_state(&s, &tenant, &headers, &name, false).await
+    // The caller's `Idempotency-Key` makes a retry the same apply: hosts
+    // that applied are not run again (ADR-157 D6, Update of 2026-12-11).
+    let token =
+        bearer(&headers).ok_or_else(|| ApiError::unauthorized("a bearer token is required"))?;
+    let key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && k.len() <= 255);
+    let run = host_states(&s)?
+        .apply_split(
+            &tenant,
+            &name,
+            &crate::application::host_state_service::HostStatePrincipal::Bearer(
+                crate::domain::secrets::SensitiveString::new(token),
+            ),
+            key,
+        )
+        .await
+        .map_err(host_state_error)?;
+    Ok(Json(run))
 }
 
 async fn run_host_state(

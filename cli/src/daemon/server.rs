@@ -2643,13 +2643,35 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 .and_then(|id| {
                     aegis_orchestrator_core::domain::shared_kernel::NodeId::from_string(&id).ok()
                 });
-            Some(Arc::new(match own_host {
-                Some(edge) => {
+            // ADR-157 D6, Update of 2026-12-11: an apply is split by host;
+            // this node's own host is applied by the lowest live member off
+            // it, recorded here so every member can find it.
+            let store = Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::postgres_host_apply::PgHostApplyStore::new(
+                    pool.clone(),
+                ),
+            );
+            let me = aegis_orchestrator_core::domain::shared_kernel::NodeId::from_string(
+                &config.spec.node.id,
+            )
+            .ok();
+            let service = match (own_host, me) {
+                (Some(edge), Some(me)) => {
+                    use aegis_orchestrator_core::application::host_apply_handoff::HostApplyStore;
+                    if let Err(e) = store.record_member_host(me, edge).await {
+                        warn!(error = %e, "could not record this member's host; its own host's applies go unapplied until it is");
+                    }
+                    tracing::info!(host_edge = %edge, "This node's own host is applied by a member off it");
+                    service.with_own_host(edge).with_handoff(store, me)
+                }
+                (Some(edge), None) => {
                     tracing::info!(host_edge = %edge, "Host actions on this node's own host are refused");
                     service.with_own_host(edge)
                 }
-                None => service,
-            }))
+                (None, Some(me)) => service.with_handoff(store, me),
+                (None, None) => service,
+            };
+            Some(Arc::new(service))
         }
         _ => None,
     };
@@ -3102,6 +3124,25 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     if let Ok(tools) = tis.get_available_tools().await {
                         catalog.refresh_from(tools).await;
                         tracing::debug!("Tool catalog refreshed");
+                    }
+                }
+            },
+        );
+    }
+
+    // The host applies other members handed to this one (ADR-157 D6,
+    // Update of 2026-12-11): every node takes its own, every 2 s.
+    if let Some(service) = host_state_service.clone() {
+        duty_runner.register_node_duty(
+            "host-apply-handoff",
+            aegis_orchestrator_core::application::cluster::DutySchedule::every(
+                aegis_orchestrator_core::application::host_apply_handoff::DRAIN_INTERVAL,
+            ),
+            move || {
+                let service = service.clone();
+                async move {
+                    if let Err(e) = service.drain_handoffs().await {
+                        warn!(error = %e, "the host applies handed to this node could not be taken");
                     }
                 }
             },
