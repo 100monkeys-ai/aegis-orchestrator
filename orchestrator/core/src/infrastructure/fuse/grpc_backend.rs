@@ -83,9 +83,16 @@ fn parse_file_type(s: &str) -> FileType {
     }
 }
 
-/// Map a gRPC status to an FsalError.
+/// Map a gRPC status to an FsalError: NOT_FOUND, the orchestrator's answer
+/// for a path the volume does not hold, is a missing file; every other status
+/// is a failed storage call, never a missing file.
 fn grpc_to_fsal_error(status: tonic::Status) -> FsalError {
-    FsalError::Storage(StorageError::IoError(status.message().to_string()))
+    match status.code() {
+        tonic::Code::NotFound => {
+            FsalError::Storage(StorageError::FileNotFound(status.message().to_string()))
+        }
+        _ => FsalError::Storage(StorageError::IoError(status.message().to_string())),
+    }
 }
 
 /// Whether a call failed because the connection to the orchestrator was
@@ -680,5 +687,30 @@ mod tests {
         assert!(!connection_lost(&Status::permission_denied("no")));
         assert!(!connection_lost(&Status::unknown("the storage refused it")));
         assert!(connection_lost(&Status::unavailable("keepalive")));
+    }
+
+    /// The orchestrator answers a path the volume does not hold as NOT_FOUND;
+    /// the mount must hear it as a missing file, and every other refusal or
+    /// failure as what it is, never as a missing file.
+    #[test]
+    fn not_found_is_a_missing_file_and_nothing_else_is() {
+        assert!(matches!(
+            grpc_to_fsal_error(Status::not_found("/repo/absent")),
+            FsalError::Storage(StorageError::FileNotFound(_))
+        ));
+        for status in [
+            Status::internal("the filer did not answer"),
+            Status::unknown("reset"),
+            Status::permission_denied("no"),
+        ] {
+            assert!(
+                !matches!(
+                    grpc_to_fsal_error(status.clone()),
+                    FsalError::Storage(StorageError::FileNotFound(_))
+                        | FsalError::Storage(StorageError::NotFound(_))
+                ),
+                "{status:?} was heard as a missing file"
+            );
+        }
     }
 }

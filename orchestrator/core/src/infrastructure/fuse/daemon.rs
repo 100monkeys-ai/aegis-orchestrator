@@ -654,7 +654,7 @@ impl FuseFsal {
             .block_on(self.backend.lookup(&parent_handle, &parent_path, name))
             .map_err(|e| {
                 debug!(error = %e, "FUSE lookup failed");
-                Errno::ENOENT
+                fsal_error_to_errno(&e)
             })?;
 
         let child_path = Self::child_path(&parent_path, name);
@@ -674,12 +674,12 @@ impl FuseFsal {
                 Ok(self.with_pending_length(child_ino, self.convert_attrs(&attrs, child_ino)))
             }
             Err(e) => {
-                // Path exists (lookup succeeded) but stat failed — may be a race
-                // or the storage backend is lazily creating entries. Return ENOENT
-                // rather than EIO to allow retries.
+                // The FSAL's LOOKUP builds the child's handle without touching
+                // storage, so a name the volume does not hold surfaces here, as
+                // ENOENT; a stat that failed is EIO.
                 debug!(error = %e, path = %child_path, "FUSE lookup getattr failed");
                 metrics::counter!("aegis_fuse_operations_total", "operation" => "lookup", "result" => "error").increment(1);
-                Err(Errno::ENOENT)
+                Err(fsal_error_to_errno(&e))
             }
         }
     }
@@ -835,7 +835,7 @@ impl FuseFsal {
             Err(e) => {
                 warn!(error = %e, ino = ino, path = %path, "FUSE getattr failed");
                 metrics::counter!("aegis_fuse_operations_total", "operation" => "getattr", "result" => "error").increment(1);
-                Err(Errno::ENOENT)
+                Err(fsal_error_to_errno(&e))
             }
         }
     }
@@ -945,7 +945,7 @@ impl FuseFsal {
             self.context.workflow_execution_id,
         )) {
             Ok(attrs) => Ok(self.convert_attrs(&attrs, ino)),
-            Err(_) => Err(Errno::ENOENT),
+            Err(e) => Err(fsal_error_to_errno(&e)),
         }
     }
 
@@ -1535,13 +1535,21 @@ impl Filesystem for FuseFsal {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Map FSAL errors to fuser `Errno` values for FUSE responses.
+///
+/// A name the volume does not hold is ENOENT; a storage read that failed is
+/// EIO, never ENOENT, since git acts on "no such file" (it writes the file
+/// afresh, or treats a ref as absent).
 fn fsal_error_to_errno(e: &crate::domain::fsal::FsalError) -> Errno {
     use crate::domain::fsal::FsalError;
+    use crate::domain::storage::StorageError;
     match e {
         FsalError::UnauthorizedAccess { .. } => Errno::EACCES,
         FsalError::VolumeNotFound(_) => Errno::ENOENT,
         FsalError::VolumeNotAttached(_) => Errno::ENOENT,
         FsalError::PathSanitization(_) => Errno::EINVAL,
+        FsalError::Storage(StorageError::FileNotFound(_) | StorageError::NotFound(_)) => {
+            Errno::ENOENT
+        }
         FsalError::Storage(_) => Errno::EIO,
         FsalError::PolicyViolation(_) => Errno::EACCES,
         FsalError::InvalidFileHandle => Errno::ESTALE,
@@ -3360,6 +3368,233 @@ mod inode_tests {
             mount.flush_all_files().unwrap();
             assert_eq!(files.of("/a").unwrap(), b"aaa");
             assert_eq!(files.of("/b").unwrap(), b"bbb");
+        }
+    }
+}
+
+/// A LOOKUP's answer tells a name that does not exist from a storage read
+/// that failed: git treats ENOENT as "no such file" and acts on it, so a
+/// failed read must not be reported as one.
+#[cfg(test)]
+mod lookup_error_tests {
+    use super::*;
+    use crate::domain::execution::ExecutionId;
+    use crate::domain::fsal::{AegisFileHandle, FsalAccessPolicy, FsalError};
+    use crate::domain::storage::{DirEntry, FileAttributes, StorageError};
+    use crate::domain::volume::VolumeId;
+    use async_trait::async_trait;
+
+    /// A backend whose LOOKUP always answers (as the FSAL's does: it builds
+    /// the handle without touching storage) and whose GETATTR answers `/absent`
+    /// as missing, `/broken` as a failed storage read, anything else as a file.
+    struct Probing;
+
+    #[async_trait]
+    impl FsalBackend for Probing {
+        async fn getattr(
+            &self,
+            _: ExecutionId,
+            _: VolumeId,
+            path: &str,
+            _: u32,
+            _: u32,
+            _: Option<uuid::Uuid>,
+        ) -> Result<FileAttributes, FsalError> {
+            match path {
+                "/absent" => Err(FsalError::Storage(StorageError::FileNotFound(path.into()))),
+                "/broken" => Err(FsalError::Storage(StorageError::IoError(
+                    "the filer did not answer".into(),
+                ))),
+                _ => Ok(FileAttributes {
+                    file_type: FileType::File,
+                    size: 3,
+                    mtime: 0,
+                    atime: 0,
+                    ctime: 0,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    nlink: 1,
+                }),
+            }
+        }
+
+        async fn lookup(
+            &self,
+            parent: &AegisFileHandle,
+            parent_path: &str,
+            name: &str,
+        ) -> Result<AegisFileHandle, FsalError> {
+            let execution_id = *parent
+                .execution_context
+                .execution_id()
+                .expect("the mount's handles name its execution");
+            Ok(AegisFileHandle::new(
+                execution_id,
+                parent.volume_id,
+                &FuseFsal::child_path(parent_path, name),
+            ))
+        }
+
+        async fn readdir(
+            &self,
+            _: ExecutionId,
+            _: VolumeId,
+            _: &str,
+            _: &FsalAccessPolicy,
+            _: Option<uuid::Uuid>,
+        ) -> Result<Vec<DirEntry>, FsalError> {
+            unimplemented!("stub")
+        }
+
+        async fn read(
+            &self,
+            _: &AegisFileHandle,
+            _: &str,
+            _: &FsalAccessPolicy,
+            _: u64,
+            _: usize,
+        ) -> Result<Vec<u8>, FsalError> {
+            unimplemented!("stub")
+        }
+
+        async fn write(
+            &self,
+            _: &AegisFileHandle,
+            _: &str,
+            _: &FsalAccessPolicy,
+            _: u64,
+            _: &[u8],
+        ) -> Result<usize, FsalError> {
+            unimplemented!("stub")
+        }
+
+        async fn truncate(
+            &self,
+            _: &AegisFileHandle,
+            _: &str,
+            _: &FsalAccessPolicy,
+            _: u64,
+        ) -> Result<(), FsalError> {
+            unimplemented!("stub")
+        }
+
+        async fn create_file(
+            &self,
+            _: ExecutionId,
+            _: VolumeId,
+            _: &str,
+            _: &FsalAccessPolicy,
+            _: Option<uuid::Uuid>,
+        ) -> Result<AegisFileHandle, FsalError> {
+            unimplemented!("stub")
+        }
+
+        async fn create_directory(
+            &self,
+            _: ExecutionId,
+            _: VolumeId,
+            _: &str,
+            _: &FsalAccessPolicy,
+            _: Option<uuid::Uuid>,
+        ) -> Result<(), FsalError> {
+            unimplemented!("stub")
+        }
+
+        async fn delete_file(
+            &self,
+            _: ExecutionId,
+            _: VolumeId,
+            _: &str,
+            _: &FsalAccessPolicy,
+            _: Option<uuid::Uuid>,
+        ) -> Result<(), FsalError> {
+            unimplemented!("stub")
+        }
+
+        async fn delete_directory(
+            &self,
+            _: ExecutionId,
+            _: VolumeId,
+            _: &str,
+            _: &FsalAccessPolicy,
+            _: Option<uuid::Uuid>,
+        ) -> Result<(), FsalError> {
+            unimplemented!("stub")
+        }
+
+        async fn rename(
+            &self,
+            _: ExecutionId,
+            _: VolumeId,
+            _: &str,
+            _: &str,
+            _: &FsalAccessPolicy,
+            _: Option<uuid::Uuid>,
+        ) -> Result<(), FsalError> {
+            unimplemented!("stub")
+        }
+    }
+
+    fn mount(runtime: tokio::runtime::Handle) -> FuseFsal {
+        FuseFsal {
+            backend: Arc::new(Probing),
+            context: FuseVolumeContext {
+                execution_id: ExecutionId::new(),
+                volume_id: VolumeId::new(),
+                workflow_execution_id: None,
+                container_uid: 0,
+                container_gid: 0,
+                policy: FsalAccessPolicy::default(),
+            },
+            inode_table: Arc::new(InodeTable::new()),
+            runtime,
+            last_completed_op_at: Arc::new(AtomicU64::new(0)),
+            in_flight_ops: Arc::new(AtomicU32::new(0)),
+            degraded: Arc::new(AtomicBool::new(false)),
+            buffers: WriteBuffers::new(WRITE_BUFFER_FLUSH_AT),
+        }
+    }
+
+    #[test]
+    fn a_missing_name_is_enoent_and_a_failed_read_is_eio() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mount = mount(rt.handle().clone());
+        let answer = |name: &str| {
+            mount
+                .lookup_entry(ROOT_INODE, name)
+                .map(|attr| attr.size)
+                .map_err(|errno| format!("{errno:?}"))
+        };
+        assert_eq!(answer("present"), Ok(3));
+        assert_eq!(
+            answer("absent"),
+            Err(format!("{:?}", Errno::ENOENT)),
+            "a name the volume does not hold"
+        );
+        assert_eq!(
+            answer("broken"),
+            Err(format!("{:?}", Errno::EIO)),
+            "a storage read that failed was reported as a missing name"
+        );
+        // GETATTR of an inode the kernel holds answers the same way.
+        let handle = |path: &str| {
+            AegisFileHandle::new(mount.context.execution_id, mount.context.volume_id, path)
+        };
+        for (path, errno) in [("/absent", Errno::ENOENT), ("/broken", Errno::EIO)] {
+            let ino = mount.inode_table.allocate(handle(path), path.to_string());
+            assert_eq!(
+                mount
+                    .attributes(ino)
+                    .map(|attr| attr.size)
+                    .map_err(|e| format!("{e:?}")),
+                Err(format!("{errno:?}")),
+                "GETATTR of {path}"
+            );
         }
     }
 }

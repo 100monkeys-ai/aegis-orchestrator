@@ -310,6 +310,13 @@ pub struct AegisFSAL {
     /// workflow_execution_id in the NFS volume registry, avoiding DB ownership
     /// mutations on every ContainerRun step.
     volume_context_lookup: Option<Arc<dyn VolumeContextLookup>>,
+    /// How long a volume's row, read to authorize an operation of a held
+    /// registration, answers later operations of that registration.
+    authorization_ttl: std::time::Duration,
+    /// The volume rows read to authorize operations of held registrations,
+    /// by volume and execution, each with the registration's sequence and
+    /// when it was read. Only an allow fills it.
+    authorized: Arc<RwLock<HashMap<(VolumeId, ExecutionId), AuthorizedVolume>>>,
     /// The running usage count of every volume this FSAL writes, which the
     /// quota check reads (`volume_usage`).
     usage: Arc<VolumeUsageLedger>,
@@ -342,6 +349,39 @@ pub trait VolumeContextLookup: Send + Sync {
     fn lookup_remote_path(&self, _volume_id: VolumeId) -> Option<String> {
         None
     }
+
+    /// The sequence the registry gave the execution's registration of the
+    /// volume, unique to that registration: a re-registration is given a new
+    /// one. `None` when the execution holds none, or when the lookup does
+    /// not identify registrations, and then no authorization is cached.
+    fn registration_sequence(
+        &self,
+        _volume_id: VolumeId,
+        _execution_id: ExecutionId,
+    ) -> Option<u64> {
+        None
+    }
+}
+
+/// How long a volume's row, read to authorize an operation of a held
+/// registration, answers that registration's later operations.
+///
+/// The registration is checked live on every operation, so removing it
+/// refuses the next one at once. The TTL bounds a change to the row itself
+/// that reaches this process by no hook: a delete, a status change or an
+/// ownership change made on another host, or by the API on this one, is
+/// written to the shared database and announced to no other core. Five
+/// seconds keeps a stale allow that short while a checkout, about 20
+/// operations per file, reads the row once per five seconds instead of
+/// about nine times a second.
+pub const AUTHORIZED_VOLUME_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A volume row read to authorize an operation of one registration.
+#[derive(Clone)]
+struct AuthorizedVolume {
+    registration: u64,
+    read_at: std::time::Instant,
+    volume: Volume,
 }
 
 /// Borrowed read-only access to an existing volume, exposed under a distinct alias volume ID.
@@ -366,8 +406,17 @@ impl AegisFSAL {
             path_sanitizer: PathSanitizer::new(),
             event_publisher,
             volume_context_lookup: None,
+            authorization_ttl: AUTHORIZED_VOLUME_TTL,
+            authorized: Arc::new(RwLock::new(HashMap::new())),
             usage: Arc::new(VolumeUsageLedger::default()),
         }
+    }
+
+    /// Use `ttl` for the volume rows cached to authorize a registration's
+    /// operations (a test's short or long bound).
+    pub fn with_authorization_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.authorization_ttl = ttl;
+        self
     }
 
     /// Use `ledger` for the volumes' usage counts (a test's reconcile
@@ -526,13 +575,66 @@ impl AegisFSAL {
             return Ok(borrowed.source_volume);
         }
 
-        let volume = self
-            .volume_repository
-            .find_by_id(volume_id)
-            .await
-            .map_err(|_| FsalError::VolumeNotFound(volume_id))?
-            .ok_or(FsalError::VolumeNotFound(volume_id))?;
+        // The registration the caller holds, by its sequence: the key of a
+        // cached row. A caller that holds none reads the row every time.
+        let held = execution_id
+            .zip(self.volume_context_lookup.as_ref())
+            .and_then(|(eid, lookup)| {
+                lookup
+                    .registration_sequence(volume_id, eid)
+                    .map(|registration| (eid, registration))
+            });
+        let cached = held.and_then(|(eid, registration)| {
+            self.authorized
+                .read()
+                .get(&(volume_id, eid))
+                .filter(|entry| {
+                    entry.registration == registration
+                        && entry.read_at.elapsed() < self.authorization_ttl
+                })
+                .map(|entry| entry.volume.clone())
+        });
+        let from_cache = cached.is_some();
+        let volume = match cached {
+            Some(volume) => volume,
+            None => self
+                .volume_repository
+                .find_by_id(volume_id)
+                .await
+                .map_err(|_| FsalError::VolumeNotFound(volume_id))?
+                .ok_or(FsalError::VolumeNotFound(volume_id))?,
+        };
 
+        // Every check below runs on every operation, on a cached row as on
+        // a fresh one; only an allow is cached.
+        let granted = self
+            .grant(volume, execution_id, workflow_execution_id, volume_id)
+            .await?;
+        if let (false, Some((eid, registration))) = (from_cache, held) {
+            let mut authorized = self.authorized.write();
+            let ttl = self.authorization_ttl;
+            authorized.retain(|_, entry| entry.read_at.elapsed() < ttl);
+            authorized.insert(
+                (volume_id, eid),
+                AuthorizedVolume {
+                    registration,
+                    read_at: std::time::Instant::now(),
+                    volume: granted.clone(),
+                },
+            );
+        }
+        Ok(granted)
+    }
+
+    /// Whether `volume`'s row admits the caller: the volume is usable and
+    /// the caller is its owner, or holds a registration of it now.
+    async fn grant(
+        &self,
+        volume: Volume,
+        execution_id: Option<ExecutionId>,
+        workflow_execution_id: Option<uuid::Uuid>,
+        volume_id: VolumeId,
+    ) -> Result<Volume, FsalError> {
         // Check volume is in a usable state.
         // Volumes created for an execution start as Available and are never individually
         // transitioned to Attached (that state is used for explicit attach_volume calls).
@@ -2912,5 +3014,273 @@ mod tests {
             "a raced reconcile was read again before its interval"
         );
         assert_eq!(counted.counted().await, 60, "the running count holds");
+    }
+
+    /// A volume repository that counts its `find_by_id` reads.
+    struct CountedVolumes {
+        inner: InMemoryVolumeRepository,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountedVolumes {
+        fn reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::domain::repository::VolumeRepository for CountedVolumes {
+        async fn save(
+            &self,
+            volume: &Volume,
+        ) -> Result<(), crate::domain::repository::RepositoryError> {
+            self.inner.save(volume).await
+        }
+        async fn find_by_id(
+            &self,
+            id: VolumeId,
+        ) -> Result<Option<Volume>, crate::domain::repository::RepositoryError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.find_by_id(id).await
+        }
+        async fn find_by_tenant(
+            &self,
+            tenant_id: crate::domain::volume::TenantId,
+        ) -> Result<Vec<Volume>, crate::domain::repository::RepositoryError> {
+            self.inner.find_by_tenant(tenant_id).await
+        }
+        async fn find_expired(
+            &self,
+        ) -> Result<Vec<Volume>, crate::domain::repository::RepositoryError> {
+            self.inner.find_expired().await
+        }
+        async fn find_by_ownership(
+            &self,
+            ownership: &crate::domain::volume::VolumeOwnership,
+        ) -> Result<Vec<Volume>, crate::domain::repository::RepositoryError> {
+            self.inner.find_by_ownership(ownership).await
+        }
+        async fn delete(
+            &self,
+            id: VolumeId,
+        ) -> Result<(), crate::domain::repository::RepositoryError> {
+            self.inner.delete(id).await
+        }
+        async fn find_by_owner(
+            &self,
+            tenant_id: &crate::domain::volume::TenantId,
+            owner_user_id: &str,
+        ) -> Result<Vec<Volume>, crate::domain::repository::RepositoryError> {
+            self.inner.find_by_owner(tenant_id, owner_user_id).await
+        }
+        async fn count_by_owner(
+            &self,
+            tenant_id: &crate::domain::volume::TenantId,
+            owner_user_id: &str,
+        ) -> Result<u32, crate::domain::repository::RepositoryError> {
+            self.inner.count_by_owner(tenant_id, owner_user_id).await
+        }
+        async fn sum_allocated_size_by_owner(
+            &self,
+            tenant_id: &crate::domain::volume::TenantId,
+            owner_user_id: &str,
+        ) -> Result<u64, crate::domain::repository::RepositoryError> {
+            self.inner
+                .sum_allocated_size_by_owner(tenant_id, owner_user_id)
+                .await
+        }
+    }
+
+    /// Registrations as the registry holds them: each with the sequence it
+    /// was given, a re-registration a new one.
+    #[derive(Default)]
+    struct Registrations {
+        held: parking_lot::Mutex<HashMap<(VolumeId, ExecutionId), u64>>,
+        next: std::sync::atomic::AtomicU64,
+    }
+
+    impl Registrations {
+        fn register(&self, volume_id: VolumeId, execution_id: ExecutionId) {
+            let sequence = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.held.lock().insert((volume_id, execution_id), sequence);
+        }
+        fn deregister(&self, volume_id: VolumeId, execution_id: ExecutionId) {
+            self.held.lock().remove(&(volume_id, execution_id));
+        }
+    }
+
+    impl VolumeContextLookup for Registrations {
+        fn lookup_workflow_execution_id(&self, _volume_id: VolumeId) -> Option<uuid::Uuid> {
+            None
+        }
+        fn holds_registration(&self, volume_id: VolumeId, execution_id: ExecutionId) -> bool {
+            self.held.lock().contains_key(&(volume_id, execution_id))
+        }
+        fn registration_sequence(
+            &self,
+            volume_id: VolumeId,
+            execution_id: ExecutionId,
+        ) -> Option<u64> {
+            self.held.lock().get(&(volume_id, execution_id)).copied()
+        }
+    }
+
+    /// A person's volume in a counted repository, an FSAL over it with
+    /// `ttl` for its authorizations, and the registrations it consults.
+    async fn authorizing(
+        ttl: std::time::Duration,
+    ) -> (AegisFSAL, Arc<CountedVolumes>, Arc<Registrations>, Volume) {
+        let volume = make_available_persistent_volume("alice");
+        let volumes = Arc::new(CountedVolumes {
+            inner: InMemoryVolumeRepository::new(),
+            reads: Default::default(),
+        });
+        volumes.save(&volume).await.unwrap();
+        let registrations = Arc::new(Registrations::default());
+        let fsal = AegisFSAL::new(
+            Arc::new(NoopStorage),
+            volumes.clone() as Arc<dyn crate::domain::repository::VolumeRepository>,
+            Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            Arc::new(NoopPublisher),
+        )
+        .with_volume_context_lookup(registrations.clone())
+        .with_authorization_ttl(ttl);
+        (fsal, volumes, registrations, volume)
+    }
+
+    /// An operation that only authorizes: LOOKUP builds the child's handle
+    /// after the volume is authorized, and touches no storage.
+    async fn look_up(
+        fsal: &AegisFSAL,
+        execution_id: ExecutionId,
+        volume: &Volume,
+    ) -> Result<AegisFileHandle, FsalError> {
+        fsal.lookup(
+            &AegisFileHandle::new(execution_id, volume.id, "/"),
+            "/",
+            "README.md",
+        )
+        .await
+    }
+
+    const LONG: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// The 2026-12-13 Refresh: every LOOKUP and GETATTR read the volume's row
+    /// from PlanetScale before any storage work, about 20 reads per file
+    /// written. Within one registration and the TTL, the row is read once.
+    #[tokio::test]
+    async fn operations_of_a_held_registration_read_the_volume_once_within_the_ttl() {
+        let (fsal, volumes, registrations, volume) = authorizing(LONG).await;
+        let execution_id = ExecutionId::new();
+        registrations.register(volume.id, execution_id);
+        for _ in 0..20 {
+            look_up(&fsal, execution_id, &volume).await.unwrap();
+        }
+        assert_eq!(
+            volumes.reads(),
+            1,
+            "the volume's row was read per operation"
+        );
+    }
+
+    /// Revocation takes effect at once: once the registration is removed,
+    /// the next operation is refused, however fresh the cached row is.
+    #[tokio::test]
+    async fn removing_the_registration_refuses_the_next_operation_at_once() {
+        let (fsal, _volumes, registrations, volume) = authorizing(LONG).await;
+        let execution_id = ExecutionId::new();
+        registrations.register(volume.id, execution_id);
+        look_up(&fsal, execution_id, &volume).await.unwrap();
+
+        registrations.deregister(volume.id, execution_id);
+        let refused = look_up(&fsal, execution_id, &volume).await;
+        assert!(
+            matches!(refused, Err(FsalError::UnauthorizedAccess { .. })),
+            "an operation after the registration's removal was not refused: {refused:?}"
+        );
+    }
+
+    /// The cache is keyed on the registration itself: an execution that
+    /// registers the volume again reads the row again.
+    #[tokio::test]
+    async fn a_new_registration_reads_the_volume_again() {
+        let (fsal, volumes, registrations, volume) = authorizing(LONG).await;
+        let execution_id = ExecutionId::new();
+        registrations.register(volume.id, execution_id);
+        look_up(&fsal, execution_id, &volume).await.unwrap();
+        registrations.register(volume.id, execution_id);
+        look_up(&fsal, execution_id, &volume).await.unwrap();
+        assert_eq!(
+            volumes.reads(),
+            2,
+            "a new registration was answered from the old one's row"
+        );
+    }
+
+    /// A change to the volume's row that no hook reaches (another host's
+    /// delete, a status change) is seen once the TTL has passed: the TTL
+    /// bounds how long a stale allow can last.
+    #[tokio::test]
+    async fn a_change_to_the_volume_is_seen_once_the_ttl_has_passed() {
+        let ttl = std::time::Duration::from_millis(50);
+        for change in ["status", "delete"] {
+            let (fsal, volumes, registrations, volume) = authorizing(ttl).await;
+            let execution_id = ExecutionId::new();
+            registrations.register(volume.id, execution_id);
+            look_up(&fsal, execution_id, &volume).await.unwrap();
+            if change == "status" {
+                let mut deleting = volume.clone();
+                deleting.status = VolumeStatus::Deleting;
+                volumes.save(&deleting).await.unwrap();
+            } else {
+                volumes.delete(volume.id).await.unwrap();
+            }
+            tokio::time::sleep(ttl + std::time::Duration::from_millis(20)).await;
+            let refused = look_up(&fsal, execution_id, &volume).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(FsalError::VolumeNotAttached(_)) | Err(FsalError::VolumeNotFound(_))
+                ),
+                "after a {change} and the TTL, an operation was still allowed: {refused:?}"
+            );
+        }
+    }
+
+    /// A refusal is never cached: an operation refused for want of a
+    /// registration is allowed as soon as the registration is made, and
+    /// every refused operation reads the row again.
+    #[tokio::test]
+    async fn a_refusal_is_never_cached() {
+        let (fsal, volumes, registrations, volume) = authorizing(LONG).await;
+        let execution_id = ExecutionId::new();
+        for _ in 0..3 {
+            assert!(look_up(&fsal, execution_id, &volume).await.is_err());
+        }
+        assert_eq!(
+            volumes.reads(),
+            3,
+            "a refusal was answered without reading the row"
+        );
+        registrations.register(volume.id, execution_id);
+        look_up(&fsal, execution_id, &volume)
+            .await
+            .expect("a registration made after a refusal was not honoured at once");
+    }
+
+    /// Another execution's registration of the same volume authorizes only
+    /// that execution: the cached row is never an allow for a caller that
+    /// holds no registration.
+    #[tokio::test]
+    async fn a_cached_volume_is_no_allow_for_an_execution_without_a_registration() {
+        let (fsal, _volumes, registrations, volume) = authorizing(LONG).await;
+        let holder = ExecutionId::new();
+        registrations.register(volume.id, holder);
+        look_up(&fsal, holder, &volume).await.unwrap();
+        let stranger = look_up(&fsal, ExecutionId::new(), &volume).await;
+        assert!(
+            matches!(stranger, Err(FsalError::UnauthorizedAccess { .. })),
+            "an execution without a registration was allowed: {stranger:?}"
+        );
     }
 }

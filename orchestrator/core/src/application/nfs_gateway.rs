@@ -412,6 +412,13 @@ impl VolumeContextLookup for NfsVolumeRegistry {
         self.holds(volume_id, execution_id)
     }
 
+    fn registration_sequence(&self, volume_id: VolumeId, execution_id: ExecutionId) -> Option<u64> {
+        self.registrations
+            .read()
+            .get(&(volume_id, execution_id))
+            .map(|held| held.sequence)
+    }
+
     fn lookup_remote_path(&self, volume_id: VolumeId) -> Option<String> {
         self.lookup(volume_id)
             .map(|ctx| ctx.remote_path)
@@ -664,6 +671,32 @@ mod tests {
             mount_point: PathBuf::from(mount_point),
             remote_path: String::new(),
         }
+    }
+
+    /// A registration's sequence names that registration alone: AegisFSAL
+    /// keys the volume rows it caches to authorize operations on it, so a
+    /// re-registration must answer a new one and a removal none.
+    #[test]
+    fn a_registrations_sequence_is_its_own_and_ends_with_it() {
+        let registry = NfsVolumeRegistry::new();
+        let volume = VolumeId::new();
+        let (step, other) = (ExecutionId::new(), ExecutionId::new());
+        assert_eq!(registry.registration_sequence(volume, step), None);
+
+        registry.register(registration(volume, step, "/workspace"));
+        registry.register(registration(volume, other, "/workspace"));
+        let first = registry.registration_sequence(volume, step).expect("held");
+        assert_ne!(registry.registration_sequence(volume, other), Some(first));
+
+        registry.register(registration(volume, step, "/workspace"));
+        let second = registry.registration_sequence(volume, step).expect("held");
+        assert_ne!(first, second, "a re-registration kept the old sequence");
+
+        registry.deregister_execution(step);
+        assert_eq!(registry.registration_sequence(volume, step), None);
+        assert!(registry.registration_sequence(volume, other).is_some());
+        registry.deregister(volume);
+        assert_eq!(registry.registration_sequence(volume, other), None);
     }
 
     /// The Forge's CODE child and its judge child both mount the run's

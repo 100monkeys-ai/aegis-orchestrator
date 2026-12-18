@@ -2221,6 +2221,13 @@ fn fsal_error_to_status(e: crate::domain::fsal::FsalError) -> Status {
         }
         FsalError::PolicyViolation(_) => Status::permission_denied(e.to_string()),
         FsalError::PathSanitization(_) => Status::invalid_argument(e.to_string()),
+        // A path the volume does not hold (git probes for many): NOT_FOUND,
+        // which the mount hears as ENOENT. Any other storage failure stays
+        // INTERNAL, and the mount hears it as EIO.
+        FsalError::Storage(
+            crate::domain::storage::StorageError::FileNotFound(_)
+            | crate::domain::storage::StorageError::NotFound(_),
+        ) => Status::not_found(e.to_string()),
         _ => Status::internal(e.to_string()),
     }
 }
@@ -4681,5 +4688,30 @@ mod tests {
             }
             assert_eq!(*engine.starts.lock().unwrap(), accepted.len());
         }
+    }
+
+    /// A path the volume does not hold is NOT_FOUND, not INTERNAL: on the
+    /// 2026-12-13 Refresh, 1,675 GETATTRs of paths git probed for answered
+    /// INTERNAL. A storage failure stays INTERNAL.
+    #[test]
+    fn a_missing_path_is_not_found_and_a_storage_failure_is_internal() {
+        use crate::domain::fsal::FsalError;
+        use crate::domain::storage::StorageError;
+        for missing in [
+            StorageError::FileNotFound("/repo/absent".into()),
+            StorageError::NotFound("/repo/absent".into()),
+        ] {
+            assert_eq!(
+                fsal_error_to_status(FsalError::Storage(missing)).code(),
+                tonic::Code::NotFound
+            );
+        }
+        assert_eq!(
+            fsal_error_to_status(FsalError::Storage(StorageError::IoError(
+                "the filer did not answer".into()
+            )))
+            .code(),
+            tonic::Code::Internal
+        );
     }
 }
