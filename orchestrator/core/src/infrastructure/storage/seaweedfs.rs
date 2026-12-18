@@ -30,7 +30,10 @@ use reqwest::{multipart, Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use super::seaweedfs_chunks::{ChunkStepError, FilerChunks};
+use super::seaweedfs_metadata_cache::{Cached, MetadataCache};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Hard ceiling for any single response body materialised from SeaweedFS.
@@ -105,6 +108,37 @@ pub struct SeaweedFSAdapter {
     /// (`seaweedfs_chunks`). `None` when the filer URL names no port the
     /// gRPC port can be derived from.
     chunks: Option<FilerChunks>,
+
+    /// AegisFSAL's read cache of the filer's metadata
+    /// (`seaweedfs_metadata_cache`): live only while `follow_filer_events`
+    /// holds the filer's metadata subscription.
+    metadata: Arc<FilerMetadataCache>,
+
+    /// Whether the subscription that keeps `metadata` current has been
+    /// started (on the first read, inside the runtime).
+    following: AtomicBool,
+}
+
+type FilerMetadataCache = MetadataCache<FilerEntryMetadata, DirEntry>;
+
+/// Invalidates its paths in the metadata cache when dropped: at the end of
+/// a mutating call, whether it succeeded, failed or was cancelled, after the
+/// filer answered and before the caller resumes.
+struct Changes<'a> {
+    cache: &'a FilerMetadataCache,
+    paths: Vec<&'a str>,
+    trees: Vec<&'a str>,
+}
+
+impl Drop for Changes<'_> {
+    fn drop(&mut self) {
+        for p in &self.trees {
+            self.cache.invalidate_tree(p);
+        }
+        for p in &self.paths {
+            self.cache.invalidate(p);
+        }
+    }
 }
 
 impl SeaweedFSAdapter {
@@ -126,6 +160,8 @@ impl SeaweedFSAdapter {
             chunks: FilerChunks::for_filer_url(&filer_url, client.clone()),
             client,
             filer_url,
+            metadata: Arc::new(FilerMetadataCache::new()),
+            following: AtomicBool::new(false),
         }
     }
 
@@ -141,6 +177,47 @@ impl SeaweedFSAdapter {
             chunks: FilerChunks::for_filer_url(&filer_url, client.clone()),
             client,
             filer_url,
+            metadata: Arc::new(FilerMetadataCache::new()),
+            following: AtomicBool::new(false),
+        }
+    }
+
+    /// A cache already live and never subscribed, for tests of the adapter's
+    /// use of it.
+    #[cfg(test)]
+    fn with_live_cache(self) -> Self {
+        self.following.store(true, Ordering::SeqCst);
+        self.metadata.set_live(true);
+        self
+    }
+
+    /// Whether AegisFSAL's read cache of the filer's metadata answers: it
+    /// does only while the filer's metadata events are followed. Starts
+    /// following them if nothing has yet.
+    pub fn read_cache_live(&self) -> bool {
+        self.follow();
+        self.metadata.is_live()
+    }
+
+    /// Start following the filer's metadata events, once.
+    fn follow(&self) {
+        if self.following.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(endpoint) = self.chunks.as_ref().map(|c| c.endpoint().to_string()) else {
+            return;
+        };
+        let cache = Arc::downgrade(&self.metadata);
+        tokio::spawn(super::seaweedfs_metadata_events::follow_filer_events(
+            endpoint, cache,
+        ));
+    }
+
+    fn changes<'a>(&'a self, paths: Vec<&'a str>, trees: Vec<&'a str>) -> Changes<'a> {
+        Changes {
+            cache: &self.metadata,
+            paths,
+            trees,
         }
     }
 
@@ -345,6 +422,32 @@ impl SeaweedFSAdapter {
     /// a directory.
     async fn entry_metadata(&self, path: &str) -> Result<FilerEntryMetadata, StorageError> {
         if path.trim_matches('/').is_empty() {
+            return self.filer_entry_metadata(path).await;
+        }
+        self.follow();
+        match self.metadata.entry(path) {
+            Some(Cached::Present(entry)) => return Ok(entry),
+            Some(Cached::Absent) => return Err(StorageError::FileNotFound(path.to_string())),
+            None => {}
+        }
+        let ticket = self.metadata.ticket();
+        let answer = self.filer_entry_metadata(path).await;
+        match &answer {
+            Ok(entry) => self
+                .metadata
+                .put_entry(path, Cached::Present(entry.clone()), ticket),
+            Err(StorageError::FileNotFound(_)) => {
+                self.metadata.put_entry(path, Cached::Absent, ticket)
+            }
+            Err(_) => {}
+        }
+        answer
+    }
+
+    /// The filer's own entry for `path`, asked of the filer, never of the
+    /// cache: what a write decides on (`write_at` at 0, `truncate`).
+    async fn filer_entry_metadata(&self, path: &str) -> Result<FilerEntryMetadata, StorageError> {
+        if path.trim_matches('/').is_empty() {
             return Ok(FilerEntryMetadata {
                 mode: GO_MODE_DIR,
                 mtime: None,
@@ -377,6 +480,7 @@ impl SeaweedFSAdapter {
 #[async_trait]
 impl StorageProvider for SeaweedFSAdapter {
     async fn create_directory(&self, path: &str) -> Result<(), StorageError> {
+        let _changes = self.changes(vec![path], vec![]);
         // Validate path
         if !path.starts_with('/') {
             return Err(StorageError::InvalidPath(
@@ -421,6 +525,7 @@ impl StorageProvider for SeaweedFSAdapter {
     }
 
     async fn delete_directory(&self, path: &str) -> Result<(), StorageError> {
+        let _changes = self.changes(vec![], vec![path]);
         // Validate path
         if !path.starts_with('/') {
             return Err(StorageError::InvalidPath(
@@ -463,6 +568,7 @@ impl StorageProvider for SeaweedFSAdapter {
     }
 
     async fn set_quota(&self, path: &str, bytes: u64) -> Result<(), StorageError> {
+        let _changes = self.changes(vec![path], vec![]);
         // Validate path
         if !path.starts_with('/') {
             return Err(StorageError::InvalidPath(
@@ -674,6 +780,8 @@ impl StorageProvider for SeaweedFSAdapter {
         if data.is_empty() {
             return Ok(0);
         }
+        let changed = path.clone();
+        let _changes = self.changes(vec![changed.as_str()], vec![]);
 
         // A write past offset 0 is the filer's own offset write: one chunk
         // of only these bytes, laid over the file at `offset`, holes reading
@@ -685,7 +793,7 @@ impl StorageProvider for SeaweedFSAdapter {
 
         // At offset 0 the filer's HTTP API replaces the whole file, which is
         // right only when the write covers all of it.
-        let length = match self.entry_metadata(&path).await {
+        let length = match self.filer_entry_metadata(&path).await {
             Ok(entry) if entry.is_directory() => return Err(StorageError::IsDirectory(path)),
             Ok(entry) => entry.file_size,
             Err(StorageError::FileNotFound(_)) => 0,
@@ -791,6 +899,40 @@ impl StorageProvider for SeaweedFSAdapter {
     }
 
     async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>, StorageError> {
+        self.follow();
+        if let Some(entries) = self.metadata.listing(path) {
+            return Ok(entries);
+        }
+        let ticket = self.metadata.ticket();
+        let entries = self.filer_readdir(path).await?;
+        self.metadata.put_listing(path, entries.clone(), ticket);
+        Ok(entries)
+    }
+
+    async fn create_file(&self, path: &str, _mode: u32) -> Result<FileHandle, StorageError> {
+        let _changes = self.changes(vec![path], vec![]);
+        self.filer_create_file(path).await
+    }
+
+    async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
+        let _changes = self.changes(vec![path], vec![]);
+        self.filer_delete_file(path).await
+    }
+
+    async fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
+        // Either name may be a directory with a tree under it.
+        let _changes = self.changes(vec![], vec![from, to]);
+        self.filer_rename(from, to).await
+    }
+
+    async fn truncate(&self, path: &str, size: u64) -> Result<(), StorageError> {
+        let _changes = self.changes(vec![path], vec![]);
+        self.filer_truncate(path, size).await
+    }
+}
+
+impl SeaweedFSAdapter {
+    async fn filer_readdir(&self, path: &str) -> Result<Vec<DirEntry>, StorageError> {
         let url = self.build_url(path);
 
         let response = self
@@ -829,7 +971,7 @@ impl StorageProvider for SeaweedFSAdapter {
         }
     }
 
-    async fn create_file(&self, path: &str, _mode: u32) -> Result<FileHandle, StorageError> {
+    async fn filer_create_file(&self, path: &str) -> Result<FileHandle, StorageError> {
         let url = self.build_url(path);
 
         // Create empty file
@@ -847,7 +989,7 @@ impl StorageProvider for SeaweedFSAdapter {
         }
     }
 
-    async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
+    async fn filer_delete_file(&self, path: &str) -> Result<(), StorageError> {
         let url = self.build_url(path);
 
         let response = self.client.delete(&url).send().await?;
@@ -861,7 +1003,7 @@ impl StorageProvider for SeaweedFSAdapter {
         }
     }
 
-    async fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
+    async fn filer_rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
         // The filer's own move: `POST <to>?mv.from=<from>` with no body
         // (`weed/server/filer_server_handlers_write.go`, `PostHandler` and
         // `move`). It moves a file or a directory with everything under it,
@@ -894,8 +1036,8 @@ impl StorageProvider for SeaweedFSAdapter {
         )))
     }
 
-    async fn truncate(&self, path: &str, size: u64) -> Result<(), StorageError> {
-        let entry = self.entry_metadata(path).await?;
+    async fn filer_truncate(&self, path: &str, size: u64) -> Result<(), StorageError> {
+        let entry = self.filer_entry_metadata(path).await?;
         if entry.is_directory() {
             return Err(StorageError::IsDirectory(path.to_string()));
         }
@@ -1010,7 +1152,7 @@ const GO_MODE_DIR: u32 = 1 << 31;
 
 /// The fields `stat` reads from the filer's entry metadata: `Mode` is a Go
 /// `os.FileMode`, `Mtime` an RFC 3339 time.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct FilerEntryMetadata {
     #[serde(rename = "Mode", default)]
     mode: u32,
@@ -2459,5 +2601,192 @@ mod tests {
         let read = adapter.read_at(&handle, 0, 0).await;
         assert_eq!(read, Ok(Vec::new()), "a read of no bytes reads nothing");
         mock.assert_async().await;
+    }
+
+    // ---- AegisFSAL's read cache (seaweedfs_metadata_cache) ----
+
+    async fn metadata_mock(
+        server: &mut mockito::ServerGuard,
+        path: &str,
+        status: usize,
+        body: &str,
+        times: usize,
+    ) -> mockito::Mock {
+        server
+            .mock("GET", path)
+            .match_query(mockito::Matcher::UrlEncoded(
+                "metadata".into(),
+                "true".into(),
+            ))
+            .with_status(status)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .expect(times)
+            .create_async()
+            .await
+    }
+
+    async fn listing_mock(
+        server: &mut mockito::ServerGuard,
+        path: &str,
+        times: usize,
+    ) -> mockito::Mock {
+        server
+            .mock("GET", path)
+            .match_query(mockito::Matcher::Missing)
+            .match_header("accept", "application/json")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(GIT_DIRECTORY_LISTING)
+            .expect(times)
+            .create_async()
+            .await
+    }
+
+    async fn accept(
+        server: &mut mockito::ServerGuard,
+        method: &str,
+        path: &str,
+        status: usize,
+    ) -> mockito::Mock {
+        server
+            .mock(method, path)
+            .match_query(mockito::Matcher::Any)
+            .with_status(status)
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_second_stat_asks_the_filer_nothing_while_the_cache_is_live() {
+        let mut server = mockito::Server::new_async().await;
+        let m = metadata_mock(&mut server, "/t/v/.git", 200, DIRECTORY_METADATA, 1).await;
+        let adapter = SeaweedFSAdapter::new(server.url()).with_live_cache();
+        for _ in 0..2 {
+            let attrs = adapter.stat("/t/v/.git").await.expect("stat");
+            assert_eq!(attrs.file_type, FileType::Directory);
+        }
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn without_the_filers_events_every_stat_asks_the_filer() {
+        let mut server = mockito::Server::new_async().await;
+        let m = metadata_mock(&mut server, "/t/v/.git", 200, DIRECTORY_METADATA, 2).await;
+        // No gRPC behind the mock: the subscription never holds, the cache
+        // is never live.
+        let adapter = SeaweedFSAdapter::new(server.url());
+        for _ in 0..2 {
+            adapter.stat("/t/v/.git").await.expect("stat");
+        }
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_path_the_filer_has_no_entry_for_is_remembered_as_absent() {
+        let mut server = mockito::Server::new_async().await;
+        let m = metadata_mock(&mut server, "/t/v/missing", 404, "", 1).await;
+        let adapter = SeaweedFSAdapter::new(server.url()).with_live_cache();
+        for _ in 0..2 {
+            assert!(matches!(
+                adapter.stat("/t/v/missing").await,
+                Err(StorageError::FileNotFound(_))
+            ));
+        }
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_file_this_core_makes_is_asked_of_the_filer_again() {
+        let mut server = mockito::Server::new_async().await;
+        let m = metadata_mock(&mut server, "/t/v/new", 404, "", 2).await;
+        accept(&mut server, "PUT", "/t/v/new", 201).await;
+        let adapter = SeaweedFSAdapter::new(server.url()).with_live_cache();
+        let _ = adapter.stat("/t/v/new").await;
+        adapter
+            .create_file("/t/v/new", 0o644)
+            .await
+            .expect("create");
+        let _ = adapter.stat("/t/v/new").await;
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_change_is_asked_of_the_filer_again_too() {
+        let mut server = mockito::Server::new_async().await;
+        let m = metadata_mock(&mut server, "/t/v/f", 404, "", 2).await;
+        accept(&mut server, "DELETE", "/t/v/f", 500).await;
+        let adapter = SeaweedFSAdapter::new(server.url()).with_live_cache();
+        let _ = adapter.stat("/t/v/f").await;
+        assert!(adapter.delete_file("/t/v/f").await.is_err());
+        let _ = adapter.stat("/t/v/f").await;
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_second_listing_asks_the_filer_nothing_until_a_file_is_made_in_it() {
+        let mut server = mockito::Server::new_async().await;
+        let m = listing_mock(&mut server, "/t/v/repo/.git", 2).await;
+        accept(&mut server, "PUT", "/t/v/repo/.git/HEAD", 201).await;
+        let adapter = SeaweedFSAdapter::new(server.url()).with_live_cache();
+        adapter
+            .readdir("/t/v/repo/.git")
+            .await
+            .expect("first listing");
+        adapter
+            .readdir("/t/v/repo/.git")
+            .await
+            .expect("from the cache");
+        adapter
+            .create_file("/t/v/repo/.git/HEAD", 0o644)
+            .await
+            .expect("create");
+        adapter
+            .readdir("/t/v/repo/.git")
+            .await
+            .expect("asked again");
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn deleting_a_directory_forgets_everything_under_it() {
+        let mut server = mockito::Server::new_async().await;
+        let m = metadata_mock(&mut server, "/t/v/d/.git", 200, DIRECTORY_METADATA, 2).await;
+        accept(&mut server, "DELETE", "/t/v/d/", 204).await;
+        accept(&mut server, "DELETE", "/t/v/d", 204).await;
+        let adapter = SeaweedFSAdapter::new(server.url()).with_live_cache();
+        adapter.stat("/t/v/d/.git").await.expect("stat");
+        let _ = adapter.delete_directory("/t/v/d").await;
+        let _ = adapter.stat("/t/v/d/.git").await;
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_rename_forgets_both_names() {
+        let mut server = mockito::Server::new_async().await;
+        let from = metadata_mock(&mut server, "/t/v/a", 404, "", 2).await;
+        let to = metadata_mock(&mut server, "/t/v/b", 404, "", 2).await;
+        accept(&mut server, "POST", "/t/v/b", 204).await;
+        let adapter = SeaweedFSAdapter::new(server.url()).with_live_cache();
+        for _ in 0..2 {
+            let _ = adapter.stat("/t/v/a").await;
+            let _ = adapter.stat("/t/v/b").await;
+            let _ = adapter.rename("/t/v/a", "/t/v/b").await;
+        }
+        from.assert_async().await;
+        to.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_write_decides_on_the_filers_length_not_the_caches() {
+        let mut server = mockito::Server::new_async().await;
+        // stat fills the cache; the write at 0 asks the filer itself.
+        let m = metadata_mock(&mut server, "/t/v/f", 404, "", 2).await;
+        accept(&mut server, "PUT", "/t/v/f", 201).await;
+        let adapter = SeaweedFSAdapter::new(server.url()).with_live_cache();
+        let _ = adapter.stat("/t/v/f").await;
+        let handle = FileHandle(b"/t/v/f".to_vec());
+        adapter.write_at(&handle, 0, b"x").await.expect("write");
+        m.assert_async().await;
     }
 }

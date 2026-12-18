@@ -97,6 +97,11 @@ impl FilerChunks {
         })
     }
 
+    /// The filer's gRPC endpoint, `http://host:port`.
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     async fn client(&self) -> Result<SeaweedFilerClient<Channel>, StorageError> {
         let channel = self
             .channel

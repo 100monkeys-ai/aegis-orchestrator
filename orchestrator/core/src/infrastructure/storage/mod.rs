@@ -15,6 +15,8 @@ pub mod opendal_provider;
 pub mod remote_storage_server;
 pub mod seaweedfs;
 pub(crate) mod seaweedfs_chunks;
+pub(crate) mod seaweedfs_metadata_cache;
+pub(crate) mod seaweedfs_metadata_events;
 
 use crate::domain::storage::{
     DirEntry, FileAttributes, FileHandle, FileType, OpenMode, StorageProvider,
