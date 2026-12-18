@@ -921,6 +921,12 @@ impl aegis_orchestrator_core::domain::git_repo::GitRepoBindingRepository for NoB
     ) -> Result<Option<u32>, aegis_orchestrator_core::domain::repository::RepositoryError> {
         Ok(None)
     }
+    async fn renew_lease(
+        &self,
+        _: &aegis_orchestrator_core::domain::git_repo::GitRepoBindingId,
+    ) -> Result<bool, aegis_orchestrator_core::domain::repository::RepositoryError> {
+        Ok(false)
+    }
 }
 
 /// No volume is created, attached or read through this service: listing a

@@ -284,6 +284,9 @@ impl GitRepoBindingRepository for Bindings {
     ) -> Result<Option<u32>, RepositoryError> {
         Ok(None)
     }
+    async fn renew_lease(&self, _id: &GitRepoBindingId) -> Result<bool, RepositoryError> {
+        Ok(false)
+    }
     async fn delete(&self, id: &GitRepoBindingId) -> Result<(), RepositoryError> {
         self.bindings.write().unwrap().remove(id);
         Ok(())

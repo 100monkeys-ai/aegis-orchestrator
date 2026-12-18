@@ -370,6 +370,22 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
         .transpose()
     }
 
+    async fn renew_lease(&self, id: &GitRepoBindingId) -> Result<bool, RepositoryError> {
+        let renewed = sqlx::query(
+            "UPDATE git_repo_bindings SET updated_at = now() \
+             WHERE id = $1 AND status IN ('Cloning', 'Refreshing')",
+        )
+        .bind(id.0)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            RepositoryError::Database(format!(
+                "Failed to renew the lease of git_repo_binding {id}: {e}"
+            ))
+        })?;
+        Ok(renewed.rows_affected() == 1)
+    }
+
     async fn find_by_id(
         &self,
         id: &GitRepoBindingId,

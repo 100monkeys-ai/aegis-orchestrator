@@ -568,8 +568,9 @@ impl EphemeralCliEngine {
             image: self.image.clone(),
             image_pull_policy: ImagePullPolicy::IfNotPresent,
             // The image's own entrypoint may be `git` (it is in `alpine/git`),
-            // which would run `git sh -c …`.
-            entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
+            // which would run `git sh -c …`; the script runs under `sh -c`,
+            // bounded inside the container (see `git_step_entrypoint`).
+            entrypoint: Some(git_step_entrypoint(GIT_STEP_KILL_AFTER)),
             command: vec![step.script],
             stdin: step.stdin,
             env: std::collections::HashMap::new(),
@@ -805,6 +806,38 @@ fn point_origin_script(url: &str) -> String {
 /// The longest a git step runs before it is stopped and its clone, refresh
 /// or other git work fails with `timed out`.
 pub const GIT_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// When a git step's process is killed inside its own container, whatever
+/// becomes of the process that started it: a margin after
+/// [`GIT_STEP_TIMEOUT`], so the runner's timeout is what ends a step while
+/// its runner lives (`storage-faults`, 2026-12-12: a step whose runner was
+/// gone ran on past its timeout).
+pub const GIT_STEP_KILL_AFTER: std::time::Duration =
+    GIT_STEP_TIMEOUT.saturating_add(std::time::Duration::from_secs(60));
+
+/// The entrypoint a git step's script runs under: the script, the step's
+/// command, is the first argument of a shell that runs it under `sh -c`,
+/// killed with `SIGKILL` after `kill_after`; the shell answers its status.
+/// `timeout` is never the container's first process: busybox's (the step
+/// image's, `alpine/git`) runs the program in its own process and kills it
+/// from a child, and a container's first process ignores a signal sent from
+/// inside the container, so as the first process it killed nothing. The
+/// trailing `exit $?` keeps the shell from handing its process to `timeout`
+/// (busybox `sh` runs a lone last command in its own process). Once
+/// the shell, the first process, ends, every process of the container ends
+/// with it. GNU's `timeout`, where a test runs the script on the host, takes
+/// the same `-s KILL <seconds>`.
+pub(crate) fn git_step_entrypoint(kill_after: std::time::Duration) -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        format!(
+            "timeout -s KILL {} sh -c \"$1\"; exit $?",
+            kill_after.as_secs()
+        ),
+        "git-step".to_string(),
+    ]
+}
 
 /// Build the clone step (see [`step_prelude`]).
 fn clone_step(
@@ -2481,6 +2514,95 @@ mod credential_tests {
                 duration_ms: 1,
             })
         }
+    }
+
+    /// `storage-faults`, 2026-12-12: a git step's container ran on past its
+    /// 30-minute timeout once nothing in the orchestrator was left to stop
+    /// it. Its process is bounded inside its container too: killed a margin
+    /// after the step's timeout, whatever becomes of the process that
+    /// started it.
+    #[tokio::test]
+    async fn a_git_steps_process_is_killed_inside_its_container_after_its_timeout() {
+        let registry = Arc::new(NfsVolumeRegistry::new());
+        let runner = Arc::new(CapturingRunner {
+            captured: Mutex::new(None),
+        });
+        let engine = EphemeralCliEngine::new(runner.clone(), registry);
+        engine
+            .commit_in_volume(&seaweed_volume(), "m", "A", "a@example.invalid")
+            .await
+            .expect("the captured step answers");
+        let cfg = runner.captured.lock().unwrap().clone().expect("a step ran");
+        let entrypoint = cfg.entrypoint.expect("the step names its entrypoint");
+        let kill_after = super::GIT_STEP_KILL_AFTER.as_secs();
+        assert_eq!(
+            entrypoint,
+            [
+                "sh".to_string(),
+                "-c".to_string(),
+                format!("timeout -s KILL {kill_after} sh -c \"$1\"; exit $?"),
+                "git-step".to_string(),
+            ],
+            "the step's process is not bounded inside its container"
+        );
+        assert!(
+            super::GIT_STEP_KILL_AFTER > super::GIT_STEP_TIMEOUT,
+            "the step's own kill comes before the runner's timeout"
+        );
+        assert_eq!(
+            cfg.resources.and_then(|r| r.timeout),
+            Some(super::GIT_STEP_TIMEOUT)
+        );
+    }
+
+    /// The entrypoint a git step runs under kills its process at its
+    /// deadline in the step's own image, with no runner timeout to do it.
+    /// Needs a container engine (see `container_engine`).
+    #[tokio::test]
+    async fn the_git_step_entrypoint_kills_its_process_at_the_deadline_in_the_step_image() {
+        use crate::domain::workflow::StateName;
+        use crate::infrastructure::event_bus::EventBus;
+
+        let test = "the_git_step_entrypoint_kills_its_process_at_the_deadline_in_the_step_image";
+        let Some(docker) = container_engine(test).await else {
+            return;
+        };
+        let runner = container_runner(docker, Arc::new(EventBus::new(16)));
+        let config = ContainerStepConfig {
+            name: "deadline".to_string(),
+            image: "alpine/git:latest".to_string(),
+            image_pull_policy: ImagePullPolicy::IfNotPresent,
+            entrypoint: Some(super::git_step_entrypoint(std::time::Duration::from_secs(
+                2,
+            ))),
+            command: vec!["sleep 120".to_string()],
+            stdin: None,
+            env: std::collections::HashMap::new(),
+            workdir: None,
+            volumes: vec![],
+            resources: None,
+            registry_credentials: None,
+            tenant_id: None,
+            execution_id: ExecutionId::new(),
+            state_name: StateName::new("DEADLINE").unwrap(),
+            read_only_root_filesystem: true,
+            run_as_user: None,
+            network_mode: None,
+            workflow_execution_id: None,
+            files: Vec::new(),
+        };
+        let started = std::time::Instant::now();
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(60), runner.run_step(config))
+                .await
+                .expect("the step ran on a minute past its 2 s deadline")
+                .expect("the step ran");
+        assert_ne!(result.exit_code, 0, "the step's process was not killed");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the step's process ran {} s past its 2 s deadline",
+            started.elapsed().as_secs()
+        );
     }
 
     /// AEGIS ADR-136 G5e: a git step on a volume a run has mounted puts the

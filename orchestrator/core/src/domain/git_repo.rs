@@ -551,6 +551,12 @@ pub trait GitRepoBindingRepository: Send + Sync {
         id: &GitRepoBindingId,
         seen: DateTime<Utc>,
     ) -> Result<Option<u32>, RepositoryError>;
+
+    /// Renew the lease of binding `id`'s clone or refresh: mark it changed
+    /// now while it is `Cloning` or `Refreshing`, so that no process takes it
+    /// for interrupted ([`GitRepoBindingRepository::find_interrupted`]) while
+    /// the process running it lives. Answers whether it was in progress.
+    async fn renew_lease(&self, id: &GitRepoBindingId) -> Result<bool, RepositoryError>;
 }
 
 // ============================================================================

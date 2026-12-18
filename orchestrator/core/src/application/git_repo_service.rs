@@ -49,8 +49,8 @@ use chrono::Utc;
 use crate::application::credential_service::{CredentialError, CredentialManagementService};
 use crate::application::git_clone_executor::{
     clone_credential, credential_secrets, redact_git_output, strip_remote_user_info, CloneError,
-    GitCloneExecutor, ResolvedCredential, WorkBranchCheckout, GIT_STEP_TIMEOUT,
-    PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
+    GitCloneExecutor, ResolvedCredential, WorkBranchCheckout, GIT_STEP_KILL_AFTER,
+    GIT_STEP_TIMEOUT, PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
 };
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key};
 use crate::application::user_volume_service::{
@@ -352,11 +352,27 @@ pub const RUN_AUTHOR_UNREAD: &str =
 // Service
 // ============================================================================
 
+/// How often the process running a clone or refresh renews its binding's
+/// lease ([`GitRepoBindingRepository::renew_lease`]).
+pub const LEASE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// The longest a process renews one clone's or refresh's lease. A git step
+/// ends within [`GIT_STEP_TIMEOUT`], and is killed inside its container at
+/// [`GIT_STEP_KILL_AFTER`] whatever becomes of its runner; a clone or
+/// refresh still running at twice the step's timeout is stuck, and its
+/// lease is left to lapse so the binding is dealt with as interrupted.
+pub const LEASE_LIMIT: std::time::Duration = GIT_STEP_TIMEOUT.saturating_mul(2);
+
 /// How long after its last change a binding still `Cloning` or
-/// `Refreshing` is one whose process died: past every git step's timeout,
-/// with a margin.
-pub const INTERRUPTED_AFTER: std::time::Duration =
-    GIT_STEP_TIMEOUT.saturating_add(std::time::Duration::from_secs(5 * 60));
+/// `Refreshing` is one whose process died. The process running a clone or
+/// refresh renews the binding's lease every [`LEASE_EVERY`], so a binding
+/// past this has had no live process for longer than a git step's container
+/// can outlive one ([`GIT_STEP_KILL_AFTER`]): no git step of it can still
+/// run anywhere (`storage-faults`, 2026-12-12: a retry ran beside a live
+/// step, whose `.git` lock files the retry's fetch step removes).
+pub const INTERRUPTED_AFTER: std::time::Duration = GIT_STEP_KILL_AFTER
+    .saturating_add(LEASE_EVERY)
+    .saturating_add(std::time::Duration::from_secs(5 * 60));
 
 /// How often a process looks for clones and refreshes whose process died.
 pub const RECONCILE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -389,6 +405,20 @@ pub struct GitRepoService {
     /// The service itself, set by [`GitRepoService::shared`], so a clone
     /// runs in its own task, outside the request that asked for it.
     this: std::sync::Weak<GitRepoService>,
+    /// How often a clone or refresh renews its binding's lease
+    /// ([`LEASE_EVERY`]; shorter in tests).
+    lease_every: std::time::Duration,
+}
+
+/// A clone's or refresh's lease on its binding, renewed in its own task
+/// every [`GitRepoService::lease_every`] until it is dropped or
+/// [`LEASE_LIMIT`] has passed.
+struct Lease(tokio::task::JoinHandle<()>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl GitRepoService {
@@ -412,7 +442,61 @@ impl GitRepoService {
             run_holds: std::sync::Mutex::new(std::collections::HashMap::new()),
             run_preparations: std::sync::Mutex::new(std::collections::HashMap::new()),
             this: std::sync::Weak::new(),
+            lease_every: LEASE_EVERY,
         }
+    }
+
+    /// Renew a clone's or refresh's lease every `every` instead of every
+    /// [`LEASE_EVERY`].
+    pub fn with_lease_every(mut self, every: std::time::Duration) -> Self {
+        self.lease_every = every;
+        self
+    }
+
+    /// Hold binding `id`'s lease while the clone or refresh running now
+    /// lasts: renewed every [`GitRepoService::lease_every`] until the
+    /// answered [`Lease`] is dropped, and never past [`LEASE_LIMIT`].
+    fn hold_lease(&self, id: GitRepoBindingId) -> Lease {
+        let repo = self.repo.clone();
+        let every = self.lease_every;
+        Lease(tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + LEASE_LIMIT;
+            let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                if tokio::time::Instant::now() >= until {
+                    warn!(binding_id = %id, "a clone or refresh outlasted its lease; it is left to lapse");
+                    return;
+                }
+                match repo.renew_lease(&id).await {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(error) => {
+                        warn!(binding_id = %id, %error, "a binding's lease could not be renewed")
+                    }
+                }
+            }
+        }))
+    }
+
+    /// Run `do_refresh` on `binding` in its own task, so it runs to its end
+    /// however its caller goes: an HTTP request given up, a tool call
+    /// cancelled (`storage-faults`, 2026-12-12: a refresh given up by its
+    /// HTTP client after 120 s was dropped mid-step, its binding left
+    /// `Refreshing` and its step's container running).
+    async fn refresh_in_own_task(&self, binding: GitRepoBinding) -> Result<(), GitRepoError> {
+        let Some(this) = self.this.upgrade() else {
+            return Err(GitRepoError::Internal(
+                "the git repository service was not shared".to_string(),
+            ));
+        };
+        tokio::spawn(async move {
+            let mut binding = binding;
+            this.do_refresh(&mut binding).await
+        })
+        .await
+        .map_err(|e| GitRepoError::Internal(format!("the refresh task ended: {e}")))?
     }
 
     /// The service, ready to use: shared, and holding its own handle so a
@@ -640,6 +724,7 @@ impl GitRepoService {
             }
         };
 
+        let _lease = self.hold_lease(binding.id);
         let started = std::time::Instant::now();
         let shallow = binding.shallow;
 
@@ -706,8 +791,8 @@ impl GitRepoService {
         tenant_id: &TenantId,
         owner: &str,
     ) -> Result<(), GitRepoError> {
-        let mut binding = self.get_binding(id, tenant_id, owner).await?;
-        self.do_refresh(&mut binding).await
+        let binding = self.get_binding(id, tenant_id, owner).await?;
+        self.refresh_in_own_task(binding).await
     }
 
     /// Internal refresh entry point that bypasses the ownership gate.
@@ -753,6 +838,7 @@ impl GitRepoService {
             }
         };
 
+        let _lease = self.hold_lease(binding.id);
         let started = std::time::Instant::now();
         // A HostPath tree is fetched in process; any other volume's by a git
         // step (AEGIS ADR-136 G11).
@@ -1602,7 +1688,7 @@ impl GitRepoService {
             });
         self.drain_and_publish(&mut binding);
 
-        self.do_refresh(&mut binding).await
+        self.refresh_in_own_task(binding).await
     }
 
     // -----------------------------------------------------------------------
@@ -3552,6 +3638,19 @@ fn blocking_diff(target_dir: &std::path::Path, staged: bool) -> Result<String, G
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `storage-faults`, 2026-12-12: a reconcile pass took a binding for
+    /// interrupted while its git step still ran. A binding is taken only
+    /// once no git step of it can still run: its lease, renewed every
+    /// `LEASE_EVERY` while its process lives, has lapsed for longer than a
+    /// git step's container outlives that process (`GIT_STEP_KILL_AFTER`),
+    /// and a process renews a lease past every step's own timeout.
+    #[test]
+    fn a_binding_is_taken_for_interrupted_only_once_no_git_step_of_it_can_run() {
+        assert!(INTERRUPTED_AFTER > GIT_STEP_KILL_AFTER.saturating_add(LEASE_EVERY));
+        assert!(GIT_STEP_KILL_AFTER > GIT_STEP_TIMEOUT);
+        assert!(LEASE_LIMIT > GIT_STEP_KILL_AFTER);
+    }
 
     /// An existing GitHub or GitLab binding (a GitLab one was stored as
     /// `custom:gitlab` and reads as `gitlab`) clones with the username it

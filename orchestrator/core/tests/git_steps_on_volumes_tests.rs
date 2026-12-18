@@ -73,6 +73,8 @@ const OWNER: &str = "volume-owner";
 struct ShellStepRunner {
     home: tempfile::TempDir,
     seen: Mutex<Vec<ContainerStepConfig>>,
+    /// How long each step waits before it runs: a step that takes a while.
+    delay: Mutex<std::time::Duration>,
 }
 
 impl ShellStepRunner {
@@ -80,6 +82,7 @@ impl ShellStepRunner {
         Self {
             home: tempfile::tempdir().expect("home for the step"),
             seen: Mutex::new(Vec::new()),
+            delay: Mutex::new(std::time::Duration::ZERO),
         }
     }
 }
@@ -91,6 +94,8 @@ impl ContainerStepRunner for ShellStepRunner {
         config: ContainerStepConfig,
     ) -> Result<ContainerStepResult, ContainerStepError> {
         self.seen.lock().unwrap().push(config.clone());
+        let delay = *self.delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         let mut argv: Vec<String> = config.entrypoint.clone().unwrap_or_default();
         argv.extend(config.command.iter().cloned());
         let home = self.home.path().to_path_buf();
@@ -143,6 +148,9 @@ impl ContainerStepRunner for ShellStepRunner {
 #[derive(Default)]
 struct Bindings {
     bindings: RwLock<HashMap<GitRepoBindingId, GitRepoBinding>>,
+    /// Every lease renewal asked, with whether the binding was `Cloning` or
+    /// `Refreshing` then.
+    renewals: Mutex<Vec<bool>>,
 }
 
 #[async_trait]
@@ -211,6 +219,18 @@ impl GitRepoBindingRepository for Bindings {
         _seen: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<u32>, RepositoryError> {
         Ok(None)
+    }
+    async fn renew_lease(&self, id: &GitRepoBindingId) -> Result<bool, RepositoryError> {
+        let mut bindings = self.bindings.write().unwrap();
+        let in_progress = bindings.get_mut(id).is_some_and(|b| {
+            let held = matches!(b.status, GitRepoStatus::Cloning | GitRepoStatus::Refreshing);
+            if held {
+                b.updated_at = chrono::Utc::now();
+            }
+            held
+        });
+        self.renewals.lock().unwrap().push(in_progress);
+        Ok(in_progress)
     }
     async fn delete(&self, id: &GitRepoBindingId) -> Result<(), RepositoryError> {
         self.bindings.write().unwrap().remove(id);
@@ -418,7 +438,7 @@ fn bare_repository(root: &Path) -> (PathBuf, PathBuf) {
 // ===========================================================================
 
 struct Fixture {
-    service: GitRepoService,
+    service: Arc<GitRepoService>,
     bindings: Arc<Bindings>,
     runner: Arc<ShellStepRunner>,
     /// Where the step mounts the volume; the clone lands in `repo` under it.
@@ -512,7 +532,9 @@ async fn cloned_fixture() -> Fixture {
         clone_executor,
         secrets_manager,
         event_bus,
-    );
+    )
+    .with_lease_every(std::time::Duration::from_millis(50))
+    .shared();
 
     let binding = GitRepoBinding::new(
         tenant.clone(),
@@ -744,6 +766,80 @@ async fn refresh_on_a_seaweedfs_volume_fetches_and_checks_out() {
     // Every step that ran had a configuration; none of them is the old
     // refusal's path.
     assert!(fx.runner.seen.lock().unwrap().len() >= 2);
+}
+
+/// `storage-faults`, 2026-12-12: the refresh the Zaru UI asked for ran in
+/// its HTTP request, and when the request was given up after 120 s the
+/// refresh was dropped mid-step: the binding stayed `Refreshing` and its
+/// step's container ran on. A refresh whose caller goes away runs to its end
+/// in its own task.
+#[tokio::test]
+async fn a_refresh_whose_caller_goes_away_runs_to_its_end() {
+    let fx = cloned_fixture().await;
+    std::fs::write(fx.seed.join("LATER.md"), "a later commit\n").unwrap();
+    git(&fx.seed, &["add", "LATER.md"]);
+    git(&fx.seed, &["commit", "-m", "later"]);
+    git(&fx.seed, &["push", "origin", "main"]);
+    let later = git(&fx.seed, &["rev-parse", "HEAD"]);
+    *fx.runner.delay.lock().unwrap() = std::time::Duration::from_millis(800);
+
+    let gave_up = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        fx.service.refresh_repo(&fx.binding_id, &fx.tenant, OWNER),
+    )
+    .await;
+    assert!(
+        gave_up.is_err(),
+        "the refresh ended before its caller gave up"
+    );
+
+    let mut binding = fx.binding().await;
+    for _ in 0..100 {
+        if binding.status != GitRepoStatus::Refreshing {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        binding = fx.binding().await;
+    }
+    assert_eq!(
+        binding.status,
+        GitRepoStatus::Ready,
+        "a refresh whose caller went away did not run to its end"
+    );
+    assert_eq!(binding.last_commit_sha.as_deref(), Some(later.as_str()));
+}
+
+/// While its git step runs, a refresh renews its binding's lease, so no
+/// process takes it for interrupted (`GitRepoService::reconcile_interrupted`)
+/// while the process running it lives; once it ends, the renewals stop.
+#[tokio::test]
+async fn a_refresh_renews_its_lease_while_its_step_runs() {
+    let fx = cloned_fixture().await;
+    let renewed_by_the_clone = fx.bindings.renewals.lock().unwrap().len();
+    *fx.runner.delay.lock().unwrap() = std::time::Duration::from_millis(600);
+
+    fx.service
+        .refresh_repo(&fx.binding_id, &fx.tenant, OWNER)
+        .await
+        .unwrap_or_else(|e| panic!("the refresh failed: {e}"));
+
+    let renewals = fx.bindings.renewals.lock().unwrap().clone();
+    let during = &renewals[renewed_by_the_clone..];
+    assert!(
+        during.len() >= 3,
+        "a refresh 600 ms long renewed its lease {} times every 50 ms",
+        during.len()
+    );
+    assert!(
+        during.iter().all(|in_progress| *in_progress),
+        "a lease was renewed on a binding no longer refreshing: {during:?}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        fx.bindings.renewals.lock().unwrap().len(),
+        renewals.len(),
+        "the lease was renewed after the refresh ended"
+    );
 }
 
 // ===========================================================================

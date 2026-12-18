@@ -200,6 +200,66 @@ impl ContainerStepRunnerImpl {
 /// The name every step container's name starts with.
 pub const STEP_CONTAINER_PREFIX: &str = "aegis-step-";
 
+/// How much longer than its step's timeout the followed log of a step may
+/// wait: the step's own timeout ends the wait, never the engine client's
+/// (`storage-faults`, 2026-12-12: with the two equal, a silent step ended as
+/// an engine error instead of `TimeoutExpired`).
+const FOLLOW_MARGIN: Duration = Duration::from_secs(60);
+
+/// Removes its step's container when the step ends without the runner's own
+/// removal: the future running the step was dropped, its caller gone
+/// (`storage-faults`, 2026-12-12: a refresh given up by its HTTP client
+/// after 120 s left its container running past its timeout). Disarmed once
+/// the runner removed the container itself.
+struct StepContainerGuard {
+    docker: Docker,
+    container_id: String,
+    armed: bool,
+}
+
+impl StepContainerGuard {
+    fn new(docker: Docker, container_id: String) -> Self {
+        Self {
+            docker,
+            container_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StepContainerGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            warn!(container_id = %self.container_id, "a step's container could not be removed: no runtime");
+            return;
+        };
+        let docker = self.docker.clone();
+        let container_id = std::mem::take(&mut self.container_id);
+        runtime.spawn(async move {
+            match docker
+                .remove_container(
+                    &container_id,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+            {
+                Ok(()) => info!(container_id = %container_id, "removed the container of a step whose caller went away"),
+                Err(e) => warn!(container_id = %container_id, error = %e, "the container of a step whose caller went away could not be removed"),
+            }
+        });
+    }
+}
+
 /// How long after it stopped a step container is one no runner will remove:
 /// a runner removes its own container as soon as the step ends, so one
 /// stopped longer is a dead process's.
@@ -953,6 +1013,10 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         };
 
         let container_id = container.id.clone();
+        // From here the container is removed however the step ends, even when
+        // the future running it is dropped.
+        let mut container_guard =
+            StepContainerGuard::new(self.docker.clone(), container_id.clone());
 
         // ─── 6b. Attach to standard input before the process starts ──────────
         let mut stdin_writer = None;
@@ -972,6 +1036,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                 Ok(attached) => stdin_writer = Some(attached.input),
                 Err(e) => {
                     self.remove_after_failure(&container_id).await;
+                    container_guard.disarm();
                     let error = ContainerStepError::DockerError(format!("attach_container: {e}"));
                     self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
                     return Err(error);
@@ -1000,6 +1065,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                 };
             if let Err(e) = placed {
                 self.remove_after_failure(&container_id).await;
+                container_guard.disarm();
                 let error = ContainerStepError::DockerError(e);
                 self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
                 return Err(error);
@@ -1029,6 +1095,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                     "Failed to remove container after start failure"
                 );
             }
+            container_guard.disarm();
             let error = ContainerStepError::DockerError(format!("start_container: {e}"));
             self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
             return Err(error);
@@ -1052,6 +1119,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             drop(writer);
             if let Err(e) = written {
                 self.remove_after_failure(&container_id).await;
+                container_guard.disarm();
                 let error = ContainerStepError::DockerError(format!("write stdin: {e}"));
                 self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
                 return Err(error);
@@ -1065,6 +1133,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             capture_logs_and_wait(&self.docker, &container_id, timeout_duration).await;
 
         // ─── 10. Always remove container ───────────────────────────────────────────
+        container_guard.disarm();
         if let Err(e) = self
             .docker
             .remove_container(
@@ -1232,7 +1301,9 @@ async fn capture_logs_and_wait(
     let fut = do_capture(
         docker,
         container_id,
-        timeout_duration.unwrap_or(UNBOUNDED_FOLLOW),
+        timeout_duration
+            .map(|d| d.saturating_add(FOLLOW_MARGIN))
+            .unwrap_or(UNBOUNDED_FOLLOW),
     );
 
     if let Some(dur) = timeout_duration {
@@ -2138,6 +2209,231 @@ mod tests {
         assert!(
             !published.iter().any(|e| holds_any_part_of(e, &secret)),
             "an event published for the step holds its standard input"
+        );
+    }
+
+    /// `storage-faults`, 2026-12-12: a git step on node-2 (Podman 4.9.3),
+    /// handed its credential on standard input and writing nothing, ran on
+    /// past its 30-minute timeout: no request after its start reached the
+    /// engine, and the container ran until it was killed by hand. A step
+    /// handed its standard input and silent past its timeout ends
+    /// `TimeoutExpired`, its container removed. Needs a container engine
+    /// (see `container_engine`); run it on Podman too.
+    #[tokio::test]
+    async fn a_silent_step_handed_stdin_is_stopped_at_its_timeout() {
+        use crate::application::git_test_server::{container_engine, container_runner, marker};
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::runtime::{ContainerResources, ContainerStepError, ContainerStepRunner};
+        use crate::domain::secrets::SensitiveBytes;
+        use crate::domain::shared_kernel::ImagePullPolicy;
+        use crate::domain::workflow::StateName;
+        use crate::infrastructure::event_bus::EventBus;
+        use bollard::query_parameters::ListContainersOptions;
+        use std::sync::Arc;
+
+        let test = "a_silent_step_handed_stdin_is_stopped_at_its_timeout";
+        let Some(docker) = container_engine(test).await else {
+            return;
+        };
+        let runner = container_runner(docker.clone(), Arc::new(EventBus::new(16)));
+        let execution_id = ExecutionId::new();
+        let timeout = std::time::Duration::from_secs(5);
+        let config = ContainerStepConfig {
+            name: "silent".to_string(),
+            image: "alpine/git:latest".to_string(),
+            image_pull_policy: ImagePullPolicy::IfNotPresent,
+            entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
+            // As the git step does: the credential read to its end, then a
+            // long quiet process.
+            command: vec!["cat >/tmp/in; sleep 300".to_string()],
+            stdin: Some(SensitiveBytes::from(marker("Tq").into_bytes())),
+            env: HashMap::new(),
+            workdir: None,
+            volumes: vec![],
+            resources: Some(ContainerResources {
+                cpu: None,
+                memory: None,
+                timeout: Some(timeout),
+            }),
+            registry_credentials: None,
+            tenant_id: None,
+            execution_id,
+            state_name: StateName::new("SILENT").unwrap(),
+            read_only_root_filesystem: true,
+            run_as_user: None,
+            network_mode: None,
+            workflow_execution_id: None,
+            files: Vec::new(),
+        };
+
+        let started = std::time::Instant::now();
+        let ended =
+            tokio::time::timeout(std::time::Duration::from_secs(90), runner.run_step(config)).await;
+        let elapsed = started.elapsed();
+
+        let mut filters = HashMap::new();
+        filters.insert(
+            "name".to_string(),
+            vec![format!("aegis-step-{execution_id}")],
+        );
+        let left = docker
+            .list_containers(Some(ListContainersOptions {
+                all: true,
+                filters: Some(filters),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_or_default();
+        for c in &left {
+            if let Some(id) = &c.id {
+                let _ = docker
+                    .remove_container(
+                        id,
+                        Some(bollard::query_parameters::RemoveContainerOptions {
+                            force: true,
+                            ..Default::default()
+                        }),
+                    )
+                    .await;
+            }
+        }
+
+        let result = ended.unwrap_or_else(|_| {
+            panic!(
+                "the step ran on 90 s past its {} s timeout",
+                timeout.as_secs()
+            )
+        });
+        match result {
+            Err(ContainerStepError::TimeoutExpired { timeout_secs }) => {
+                assert_eq!(timeout_secs, timeout.as_secs())
+            }
+            other => panic!("the step did not end at its timeout: {other:?}"),
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(45),
+            "the step ended {} s after its start, past its {} s timeout and the stop",
+            elapsed.as_secs(),
+            timeout.as_secs()
+        );
+        assert!(left.is_empty(), "the timed-out step's container was left");
+    }
+
+    /// `storage-faults`, 2026-12-12: the refresh the Zaru UI asked for ran
+    /// in its HTTP request, and when the request was given up after 120 s
+    /// the step's future was dropped mid-step: its container ran on, past
+    /// its timeout, with nothing left to stop or remove it. A step whose
+    /// caller goes away leaves no container behind. Needs a container
+    /// engine (see `container_engine`).
+    #[tokio::test]
+    async fn a_step_whose_caller_goes_away_leaves_no_container() {
+        use crate::application::git_test_server::{container_engine, container_runner, marker};
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::runtime::{ContainerResources, ContainerStepRunner};
+        use crate::domain::secrets::SensitiveBytes;
+        use crate::domain::shared_kernel::ImagePullPolicy;
+        use crate::domain::workflow::StateName;
+        use crate::infrastructure::event_bus::EventBus;
+        use bollard::query_parameters::ListContainersOptions;
+        use std::sync::Arc;
+
+        let test = "a_step_whose_caller_goes_away_leaves_no_container";
+        let Some(docker) = container_engine(test).await else {
+            return;
+        };
+        let runner = container_runner(docker.clone(), Arc::new(EventBus::new(16)));
+        let execution_id = ExecutionId::new();
+        let config = ContainerStepConfig {
+            name: "abandoned".to_string(),
+            image: "alpine/git:latest".to_string(),
+            image_pull_policy: ImagePullPolicy::IfNotPresent,
+            entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
+            command: vec!["cat >/tmp/in; sleep 300".to_string()],
+            stdin: Some(SensitiveBytes::from(marker("Ab").into_bytes())),
+            env: HashMap::new(),
+            workdir: None,
+            volumes: vec![],
+            resources: Some(ContainerResources {
+                cpu: None,
+                memory: None,
+                timeout: Some(std::time::Duration::from_secs(1800)),
+            }),
+            registry_credentials: None,
+            tenant_id: None,
+            execution_id,
+            state_name: StateName::new("ABANDONED").unwrap(),
+            read_only_root_filesystem: true,
+            run_as_user: None,
+            network_mode: None,
+            workflow_execution_id: None,
+            files: Vec::new(),
+        };
+
+        let mut filters = HashMap::new();
+        filters.insert(
+            "name".to_string(),
+            vec![format!("aegis-step-{execution_id}")],
+        );
+        let listed = || {
+            let docker = docker.clone();
+            let filters = filters.clone();
+            async move {
+                docker
+                    .list_containers(Some(ListContainersOptions {
+                        all: true,
+                        filters: Some(filters),
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap_or_default()
+            }
+        };
+
+        // The caller gives up once the step's container runs.
+        let mut step = Box::pin(runner.run_step(config));
+        let mut ran = false;
+        for _ in 0..120 {
+            tokio::select! {
+                _ = &mut step => panic!("the step ended on its own"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+            }
+            if listed()
+                .await
+                .iter()
+                .any(|c| c.state.as_ref().map(|s| s.to_string()).as_deref() == Some("running"))
+            {
+                ran = true;
+                break;
+            }
+        }
+        assert!(ran, "the step's container never ran");
+        drop(step);
+
+        let mut left = listed().await;
+        for _ in 0..60 {
+            if left.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            left = listed().await;
+        }
+        for c in &left {
+            if let Some(id) = &c.id {
+                let _ = docker
+                    .remove_container(
+                        id,
+                        Some(bollard::query_parameters::RemoveContainerOptions {
+                            force: true,
+                            ..Default::default()
+                        }),
+                    )
+                    .await;
+            }
+        }
+        assert!(
+            left.is_empty(),
+            "the container of a step whose caller went away was left: {:?}",
+            left.iter().map(|c| c.state.clone()).collect::<Vec<_>>()
         );
     }
 

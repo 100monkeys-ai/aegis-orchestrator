@@ -295,6 +295,9 @@ impl GitRepoBindingRepository for Bindings {
         *count += 1;
         Ok(Some(*count))
     }
+    async fn renew_lease(&self, _id: &GitRepoBindingId) -> Result<bool, RepositoryError> {
+        Ok(false)
+    }
     async fn find_by_id(
         &self,
         id: &GitRepoBindingId,

@@ -141,6 +141,9 @@ impl GitRepoBindingRepository for InMemoryGitRepoBindingRepository {
     ) -> Result<Option<u32>, RepositoryError> {
         Ok(None)
     }
+    async fn renew_lease(&self, _id: &GitRepoBindingId) -> Result<bool, RepositoryError> {
+        Ok(false)
+    }
     async fn delete(&self, id: &GitRepoBindingId) -> Result<(), RepositoryError> {
         self.bindings.write().unwrap().remove(id);
         Ok(())
@@ -278,7 +281,7 @@ impl EventPublisher for NoopPublisher {
 // ===========================================================================
 
 struct Fixture {
-    service: GitRepoService,
+    service: Arc<GitRepoService>,
     event_bus: Arc<EventBus>,
     volume_repo: Arc<InMemoryVolumeRepository>,
     repo: Arc<dyn GitRepoBindingRepository>,
@@ -408,7 +411,8 @@ fn build_fixture_with(
     }
 
     Fixture {
-        service,
+        // Shared, as the daemon builds it: a refresh runs in its own task.
+        service: service.shared(),
         event_bus,
         volume_repo,
         repo,

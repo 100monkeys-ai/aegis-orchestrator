@@ -224,6 +224,9 @@ impl GitRepoBindingRepository for Bindings {
     ) -> Result<Option<u32>, RepositoryError> {
         Ok(None)
     }
+    async fn renew_lease(&self, _id: &GitRepoBindingId) -> Result<bool, RepositoryError> {
+        Ok(false)
+    }
     async fn delete(&self, id: &GitRepoBindingId) -> Result<(), RepositoryError> {
         self.bindings.write().unwrap().remove(id);
         Ok(())
@@ -625,10 +628,12 @@ async fn fixture_with(profiles: Option<Arc<dyn PersonProfiles>>) -> Fixture {
         secrets_manager,
         event_bus,
     );
-    let service = Arc::new(match profiles {
+    // Shared, as the daemon builds it: a refresh runs in its own task.
+    let service = match profiles {
         Some(profiles) => service.with_person_profiles(profiles),
         None => service,
-    });
+    }
+    .shared();
     Fixture {
         service,
         bindings,
