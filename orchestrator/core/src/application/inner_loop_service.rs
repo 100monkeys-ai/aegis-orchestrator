@@ -910,9 +910,9 @@ impl InnerLoopService {
                 // The try's clock (retry-knows-what-failed, (b)): the supervisor
                 // ends the iteration at its bound, counted from the iteration's
                 // start as the record holds it, and the execution at its own.
-                let iteration_bound = self
+                let strategy = self
                     .tool_invocation_service
-                    .agent_iteration_timeout(&tenant_id, parsed_agent_id)
+                    .agent_execution_strategy(&tenant_id, parsed_agent_id)
                     .await
                     .map_err(|e| {
                         anyhow::anyhow!(
@@ -920,6 +920,7 @@ impl InnerLoopService {
                             parsed_agent_id.0
                         )
                     })?;
+                let iteration_bound = crate::domain::supervisor::iteration_timeout(&strategy);
                 let tool_call_requirement = self
                     .tool_invocation_service
                     .agent_tool_call_requirement(&tenant_id, parsed_agent_id)
@@ -970,8 +971,23 @@ impl InnerLoopService {
                             .unwrap_or(now);
                         let mut deadline = started + iteration_bound_delta;
                         if let Some(bound) = e.timeout_seconds {
-                            deadline = deadline
-                                .min(e.started_at + chrono::Duration::seconds(bound as i64));
+                            let ends = e.started_at + chrono::Duration::seconds(bound as i64);
+                            // A later try's clock, derived from what was left
+                            // of the bound at its start, as the supervisor
+                            // derives it (CORRECTION hub-and-spoke-3-C9).
+                            if iteration_number > 1 {
+                                let left = std::time::Duration::from_secs(
+                                    (ends - started).num_seconds().max(0) as u64,
+                                );
+                                if let Some(clock) =
+                                    crate::domain::supervisor::later_try_clock(&strategy, left)
+                                {
+                                    deadline = deadline.min(
+                                        started + chrono::Duration::seconds(clock.as_secs() as i64),
+                                    );
+                                }
+                            }
+                            deadline = deadline.min(ends);
                         }
                         deadline
                     }

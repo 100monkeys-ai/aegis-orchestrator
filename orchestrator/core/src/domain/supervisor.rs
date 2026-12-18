@@ -182,13 +182,134 @@ pub fn whole_try(execution: &crate::domain::agent::ExecutionStrategy) -> Duratio
     iteration_timeout(execution) + judges_timeout(execution)
 }
 
+/// The least clock a later try runs with: one model call as AEGIS ADR-130
+/// measured the slower model to answer (34.64 to 77.45 s, rounded up to the
+/// registry's 78 s fallback reserve) and the seconds after it. A later try is
+/// given less than its `iteration_timeout` when the bound has less left
+/// ([`later_try_clock`]), never less than this; an agent whose own
+/// `iteration_timeout` is shorter is held to its own.
+pub const LATER_TRY_FLOOR: Duration = Duration::from_secs(80);
+
+/// The floor of a later try of an agent with this iteration clock.
+fn later_try_floor_of(iteration: Duration) -> Duration {
+    LATER_TRY_FLOOR.min(iteration)
+}
+
+/// The clock of a later try starting with `left` of the execution's bound,
+/// derived from it: the try keeps its configured proportion of clock to
+/// judges' time, so a bound with less left than a whole try still runs a
+/// shorter try and its judges inside it, never more than its own
+/// `iteration_timeout`; `None` when that clock would be under the floor
+/// (CORRECTION hub-and-spoke-3-C9: an agent whose whole try, 1200 s, was over
+/// its 600 s bound could never retry).
+fn later_try_clock_of(iteration: Duration, judges: Duration, left: Duration) -> Option<Duration> {
+    let whole = iteration + judges;
+    let share = if whole.is_zero() {
+        left
+    } else {
+        left.mul_f64(iteration.as_secs_f64() / whole.as_secs_f64())
+    };
+    let clock = iteration.min(share);
+    (clock >= later_try_floor_of(iteration)).then_some(clock)
+}
+
+/// The least time left under the bound in which a later try runs: its
+/// floor and that floor's share of judges' time.
+fn later_try_needs_of(iteration: Duration, judges: Duration) -> Duration {
+    if iteration.is_zero() {
+        return judges;
+    }
+    let floor = later_try_floor_of(iteration).as_secs_f64();
+    Duration::from_secs(
+        (floor * (iteration + judges).as_secs_f64() / iteration.as_secs_f64()).ceil() as u64,
+    )
+}
+
+/// The clock of a later try of an agent with this execution strategy,
+/// starting with `left` of the execution's bound: its `iteration_timeout`
+/// and its judges' time keep their configured proportion of `left`, never
+/// more than its `iteration_timeout`; `None` under [`LATER_TRY_FLOOR`].
+pub fn later_try_clock(
+    execution: &crate::domain::agent::ExecutionStrategy,
+    left: Duration,
+) -> Option<Duration> {
+    later_try_clock_of(
+        iteration_timeout(execution),
+        judges_timeout(execution),
+        left,
+    )
+}
+
+/// The least time left under the bound in which a later try of an agent
+/// with this execution strategy runs ([`later_try_clock`]).
+pub fn later_try_needs(execution: &crate::domain::agent::ExecutionStrategy) -> Duration {
+    later_try_needs_of(iteration_timeout(execution), judges_timeout(execution))
+}
+
+/// The stable code of [`LaterTryRefusal`].
+pub const LATER_TRY_REFUSAL_CODE: &str = "execution-bound/later-try";
+
+/// An agent that may retry whose bound cannot hold a later try even after a
+/// first try that ended at once: the wait after a failed try,
+/// [`TRY_START_ALLOWANCE`] and [`later_try_needs`] (CORRECTION
+/// hub-and-spoke-3-C9: the bound and the try's budget consistent at
+/// configuration time). Refused on create and on update for every tenant,
+/// the built-ins included. Its `Display` is the refusal sentence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaterTryRefusal {
+    pub name: String,
+    pub bound: u64,
+    pub need: u64,
+    pub later_try: u64,
+}
+
+impl std::fmt::Display for LaterTryRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Agent '{}' is refused ({LATER_TRY_REFUSAL_CODE}): resources.timeout {} s cannot hold \
+             a retry: a later try needs {} s left, after the wait after a failed try and the \
+             start, {} s in all. Set resources.timeout to {}s or more, or max_retries to 1.",
+            self.name, self.bound, self.later_try, self.need, self.need
+        )
+    }
+}
+
+impl std::error::Error for LaterTryRefusal {}
+
+/// The refusal of a manifest that runs 2 tries or more and whose bound
+/// cannot hold a later try at all, or `None` when it can. A manifest with no
+/// `spec.execution` is read with the default strategy.
+pub fn later_try_refusal(
+    manifest: &crate::domain::agent::AgentManifest,
+) -> Option<LaterTryRefusal> {
+    let execution = manifest.spec.execution.clone().unwrap_or_default();
+    if execution.tries() < 2 {
+        return None;
+    }
+    let bound = manifest
+        .spec
+        .security
+        .as_ref()
+        .and_then(|security| security.resources.parse_timeout_seconds())
+        .unwrap_or(DEFAULT_EXECUTION_TIMEOUT_SECONDS);
+    let later_try = later_try_needs(&execution).as_secs();
+    let need = later_try + failed_execution_backoff(1).as_secs() + TRY_START_ALLOWANCE.as_secs();
+    (bound < need).then(|| LaterTryRefusal {
+        name: manifest.metadata.name.clone(),
+        bound,
+        need,
+        later_try,
+    })
+}
+
 /// The execution bound under which an agent fits two whole tries, the wait
 /// after a failed first try between them and [`TRY_START_ALLOWANCE`]:
 /// `2 x (iteration_timeout + its judges' timeout_seconds) +
 /// failed_execution_backoff(1) + TRY_START_ALLOWANCE` (AEGIS ADR-141, Update
 /// of 2026-10-16 `tests-load-before-code-2026-10-16`, clause 2). The built-in
-/// agents' bounds are held to it, and the supervisor refuses a later try
-/// with less than a [`whole_try`] left under the bound.
+/// agents' bounds are held to it; a later try's clock is derived from the
+/// time left under the bound ([`later_try_clock`]).
 pub fn two_tries_bound(execution: &crate::domain::agent::ExecutionStrategy) -> Duration {
     2 * whole_try(execution) + failed_execution_backoff(1) + TRY_START_ALLOWANCE
 }
@@ -333,20 +454,26 @@ struct TryBound {
     deadline: tokio::time::Instant,
     /// The bound, in seconds.
     seconds: u64,
-    /// What a later try needs left under the bound: a [`whole_try`].
-    try_needs: Duration,
+    /// The agent's `iteration_timeout`.
+    iteration: Duration,
+    /// Its judges' time on one try's answer.
+    judges: Duration,
 }
 
 impl TryBound {
-    /// The time left under the bound when it is less than a try needs
-    /// (AEGIS ADR-141, Update of 2026-10-15, clause (1)); `None` when a try
-    /// fits. A try needs its clock and its judges' time (Update of
-    /// 2026-10-16, clause 2).
-    fn refuses_a_try(&self) -> Option<Duration> {
+    /// What a later try needs left under the bound ([`later_try_needs_of`]).
+    fn try_needs(&self) -> Duration {
+        later_try_needs_of(self.iteration, self.judges)
+    }
+
+    /// The clock of a later try, derived from the time left under the bound
+    /// ([`later_try_clock_of`]), or the time left when no try fits in it
+    /// (AEGIS ADR-141, Update of 2026-10-15, clause (1)).
+    fn later_try(&self) -> Result<Duration, Duration> {
         let left = self
             .deadline
             .saturating_duration_since(tokio::time::Instant::now());
-        (left < self.try_needs).then_some(left)
+        later_try_clock_of(self.iteration, self.judges, left).ok_or(left)
     }
 }
 
@@ -370,7 +497,7 @@ fn try_does_not_fit(
         "a further try does not fit: {} s left under the {} s bound, under the {} s a try needs",
         left.as_secs(),
         bound.seconds,
-        bound.try_needs.as_secs()
+        bound.try_needs().as_secs()
     );
     match last_end {
         Some(AttemptEnd::Cause(cause)) => {
@@ -715,8 +842,9 @@ impl Supervisor {
         // DEFAULT_ITERATION_TIMEOUT_SECONDS. This ensures each iteration has
         // sufficient time for LLM calls + tool invocations.
         let per_iteration_timeout = iteration_timeout(&runtime_config.execution);
-        // What a later try needs under the bound: its clock and its judges'.
-        let try_needs = whole_try(&runtime_config.execution);
+        // A later try's clock is derived from what is left of the bound,
+        // in proportion to its clock and its judges' time.
+        let judges = judges_timeout(&runtime_config.execution);
         // The tries this execution runs: its strategy's, under the record's
         // cap (AEGIS ADR-005, Update of 2026-10-21, E1 and E2).
         let max_retries = max_retries.min(runtime_config.execution.tries());
@@ -732,7 +860,8 @@ impl Supervisor {
         let bound = TryBound {
             deadline: tokio::time::Instant::now() + overall_timeout,
             seconds: overall_timeout_secs,
-            try_needs,
+            iteration: per_iteration_timeout,
+            judges,
         };
 
         // Wrap the entire loop in an overall deadline
@@ -825,13 +954,30 @@ impl Supervisor {
             // ends now rather than inside the try (AEGIS ADR-141, Update of
             // 2026-10-15, clause (1)). The last try was recorded exhausted
             // where it ended (R2).
-            if attempts > 0 {
-                if let Some(left) = bound.refuses_a_try() {
-                    let ended = try_does_not_fit(attempts, last_end.as_ref(), left, &bound);
-                    warn!(iteration = attempts + 1, "{}", ended);
-                    return Err(RuntimeError::ExecutionFailed(ended));
+            // A later try's clock is derived from the time left under the
+            // bound (CORRECTION hub-and-spoke-3-C9).
+            let try_clock = if attempts > 0 {
+                match bound.later_try() {
+                    Ok(clock) => {
+                        if clock < per_iteration_timeout {
+                            info!(
+                                iteration = attempts + 1,
+                                clock_secs = clock.as_secs(),
+                                iteration_timeout_secs = per_iteration_timeout.as_secs(),
+                                "A later try's clock is derived from the time left under the bound"
+                            );
+                        }
+                        clock
+                    }
+                    Err(left) => {
+                        let ended = try_does_not_fit(attempts, last_end.as_ref(), left, &bound);
+                        warn!(iteration = attempts + 1, "{}", ended);
+                        return Err(RuntimeError::ExecutionFailed(ended));
+                    }
                 }
-            }
+            } else {
+                per_iteration_timeout
+            };
 
             attempts += 1;
             counted += 1;
@@ -895,16 +1041,16 @@ impl Supervisor {
 
             // Execute task with per-iteration timeout and cancellation support
             let execution_result = tokio::select! {
-                result = tokio::time::timeout(per_iteration_timeout, self.runtime.execute(&instance_id, task_input)) => {
+                result = tokio::time::timeout(try_clock, self.runtime.execute(&instance_id, task_input)) => {
                     match result {
                         Ok(inner) => inner,
                         Err(_elapsed) => {
                             warn!(
                                 iteration = attempts,
-                                timeout_secs = per_iteration_timeout.as_secs(),
+                                timeout_secs = try_clock.as_secs(),
                                 "Iteration timed out"
                             );
-                            Err(RuntimeError::TimedOut(per_iteration_timeout.as_secs()))
+                            Err(RuntimeError::TimedOut(try_clock.as_secs()))
                         }
                     }
                 }
@@ -3398,6 +3544,55 @@ spec:
         assert_eq!(
             two_tries_refusal(&manifest("iterative"), false).map(|refusal| refusal.need),
             Some(1245)
+        );
+    }
+    /// CORRECTION hub-and-spoke-3-C9: the bound and a later try's budget are
+    /// consistent at configuration time. An agent that may retry, built-in or
+    /// not, is refused when its bound cannot hold a later try even after a
+    /// first try that ended at once; the generator's 600 s bound holds one.
+    #[test]
+    fn a_bound_that_cannot_hold_a_later_try_is_refused_with_the_reason() {
+        let manifest = |mode: &str, timeout: &str| -> crate::domain::agent::AgentManifest {
+            serde_yaml::from_str(&format!(
+                r#"apiVersion: 100monkeys.ai/v1
+kind: Agent
+metadata:
+  name: creator
+  version: "1.0.0"
+spec:
+  runtime:
+    language: python
+    version: "3.11"
+  task:
+    instruction: Generate an agent.
+  execution:
+    mode: {mode}
+    max_retries: 4
+    validation:
+      - type: semantic
+        judge_agent: agent-generator-judge
+        criteria: The manifest is valid.
+        timeout_seconds: 600
+  security:
+    resources:
+      timeout: "{timeout}"
+"#
+            ))
+            .expect("the manifest parses")
+        };
+        assert_eq!(later_try_refusal(&manifest("iterative", "600s")), None);
+        assert_eq!(later_try_refusal(&manifest("one-shot", "100s")), None);
+        let refusal = later_try_refusal(&manifest("iterative", "100s")).expect("refused");
+        assert_eq!(
+            (refusal.bound, refusal.later_try, refusal.need),
+            (100, 160, 205)
+        );
+        assert_eq!(
+            refusal.to_string(),
+            "Agent 'creator' is refused (execution-bound/later-try): resources.timeout 100 s \
+             cannot hold a retry: a later try needs 160 s left, after the wait after a failed \
+             try and the start, 205 s in all. Set resources.timeout to 205s or more, or \
+             max_retries to 1."
         );
     }
 }
