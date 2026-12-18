@@ -30,6 +30,7 @@ pub fn init_metrics(
     node_name: &str,
     region: Option<&str>,
     version: &str,
+    commit: Option<&str>,
 ) -> anyhow::Result<()> {
     let addr: SocketAddr = format!("{bind_address}:{port}").parse().map_err(|e| {
         anyhow::anyhow!("Invalid metrics bind_address={bind_address} port={port}: {e}")
@@ -52,10 +53,7 @@ pub fn init_metrics(
     // Register node metadata gauge
     metrics::gauge!(
         "aegis_node_info",
-        "node_id" => node_id.to_string(),
-        "name" => node_name.to_string(),
-        "region" => region.unwrap_or("unknown").to_string(),
-        "version" => version.to_string()
+        node_info_labels(node_id, node_name, region, version, commit)
     )
     .set(1.0);
 
@@ -70,6 +68,24 @@ pub fn init_metrics(
 
     tracing::info!("Metrics exporter listening on {}", addr);
     Ok(())
+}
+
+/// The labels of the `aegis_node_info` gauge: which node this is, and which
+/// build it runs.
+pub fn node_info_labels(
+    node_id: &str,
+    node_name: &str,
+    region: Option<&str>,
+    version: &str,
+    commit: Option<&str>,
+) -> Vec<metrics::Label> {
+    vec![
+        metrics::Label::new("node_id", node_id.to_string()),
+        metrics::Label::new("name", node_name.to_string()),
+        metrics::Label::new("region", region.unwrap_or("unknown").to_string()),
+        metrics::Label::new("version", version.to_string()),
+        metrics::Label::new("commit", commit.unwrap_or("unknown").to_string()),
+    ]
 }
 
 /// Registers the four intent execution pipeline metric descriptors defined in
@@ -197,6 +213,25 @@ mod tests {
         RELAY_HANDSHAKE_REASON_TIMEOUT, RELAY_HANDSHAKE_REASON_UNKNOWN,
         RELAY_HANDSHAKE_REASON_VERSION_MISMATCH, RELAY_RESULT_ERROR, RELAY_RESULT_SUCCESS,
     };
+
+    /// A member's commit is read from its metrics: `aegis_node_info` names
+    /// the commit CI built the running executable from, `unknown` for a
+    /// local build.
+    #[test]
+    fn node_info_names_the_commit_the_node_runs() {
+        let label = |commit| {
+            super::node_info_labels("node-1", "core", None, "0.1.0", commit)
+                .into_iter()
+                .find(|label| label.key() == "commit")
+                .map(|label| label.value().to_string())
+        };
+        assert_eq!(
+            label(Some("6d8420eab4006a7b3240535b28175b7d4eb177a2")).as_deref(),
+            Some("6d8420eab4006a7b3240535b28175b7d4eb177a2"),
+            "aegis_node_info does not name the commit"
+        );
+        assert_eq!(label(None).as_deref(), Some("unknown"));
+    }
 
     /// Regression: all four ADR-087 metric descriptors must register without panicking.
     /// The `metrics` crate panics if a metric is registered with conflicting types.

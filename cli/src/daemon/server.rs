@@ -900,6 +900,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             &config.metadata.name,
             region,
             version,
+            crate::daemon::handlers::daemon_release::BUILD_COMMIT,
         )
         .context("Failed to initialize metrics")?;
         info!(
