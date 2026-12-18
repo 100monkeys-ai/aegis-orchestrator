@@ -100,6 +100,9 @@ pub struct Fetched {
     pub full: Option<Vec<u8>>,
     /// The message's `RFC822.SIZE`, if fetched.
     pub size: Option<u64>,
+    /// Gmail's thread id (`X-GM-THRID`, Gmail's extension `X-GM-EXT-1`),
+    /// if fetched.
+    pub gm_thrid: Option<u64>,
 }
 
 /// How `UID STORE` changes flags.
@@ -719,6 +722,10 @@ fn parse_fetch(response: &Response) -> Option<Fetched> {
         } else if upper == "RFC822.SIZE" {
             if let Item::Atom(n) = value {
                 fetched.size = n.parse().ok();
+            }
+        } else if upper == "X-GM-THRID" {
+            if let Item::Atom(n) = value {
+                fetched.gm_thrid = n.parse().ok();
             }
         } else if upper.starts_with("BODY[HEADER") || upper.starts_with("RFC822.HEADER") {
             fetched.header = bytes(value);

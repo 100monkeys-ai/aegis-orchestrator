@@ -121,6 +121,7 @@ use crate::domain::iam::ZaruTier;
 use crate::domain::seal_session::{CallerAnswer, InternalFailure, SealSessionError};
 use crate::domain::tenant::TenantId;
 use crate::domain::volume::VolumeId;
+use crate::infrastructure::mail::gmail_api::GmailApi;
 use crate::infrastructure::mail::message::{
     is_address, mint_message_id, OutgoingAttachment, OutgoingMessage,
 };
@@ -130,7 +131,7 @@ use crate::infrastructure::mail::session::{
 };
 use crate::infrastructure::mail::submission;
 use crate::infrastructure::mail::{
-    CheckFailureKind, MailConnector, MailboxCheckFailure, RustlsMailConnector,
+    CheckFailureKind, MailAuth, MailConnector, MailboxCheckFailure, RustlsMailConnector,
 };
 use serde_json::{json, Value};
 use sha2::Digest;
@@ -344,6 +345,7 @@ pub struct MailTools {
     mailboxes: Arc<dyn ToolMailboxSource>,
     connector: Arc<dyn MailConnector>,
     files: Option<MailFiles>,
+    gmail: GmailApi,
 }
 
 impl MailTools {
@@ -362,7 +364,15 @@ impl MailTools {
             mailboxes,
             connector,
             files: None,
+            gmail: GmailApi::new(),
         }
+    }
+
+    /// The tools sending an OAuth mailbox's messages through `gmail` (tests
+    /// use a loopback stand-in of the Gmail API).
+    pub fn with_gmail_api(mut self, gmail: GmailApi) -> Self {
+        self.gmail = gmail;
+        self
     }
 
     /// The tools with the file services `mail.attachment` saves through;
@@ -426,7 +436,14 @@ impl MailTools {
                     attachments_at_run(files, acting, refs, args).await?
                 }
             };
-            run(self.connector.as_ref(), &mailbox, &request, attached).await
+            run(
+                self.connector.as_ref(),
+                &self.gmail,
+                &mailbox,
+                &request,
+                attached,
+            )
+            .await
         };
         match tokio::time::timeout(CALL_TIMEOUT, run).await {
             Ok(result) => result,
@@ -1420,6 +1437,7 @@ impl Request {
 
 async fn run(
     connector: &dyn MailConnector,
+    gmail: &GmailApi,
     mailbox: &ToolMailbox,
     request: &Request,
     attached: Vec<OutgoingAttachment>,
@@ -1429,11 +1447,12 @@ async fn run(
             return draft(connector, mailbox, message, thread_id.as_deref()).await
         }
         Request::Send { message } => {
-            return send(connector, mailbox, message, None, attached).await
+            return send(connector, gmail, mailbox, message, None, attached).await
         }
         Request::Reply { message, thread_id } => {
             return send(
                 connector,
+                gmail,
                 mailbox,
                 message,
                 Some(thread_id.as_str()),
@@ -1467,7 +1486,7 @@ async fn run(
                 subject: subject.as_deref(),
                 uids,
             };
-            return forward(connector, mailbox, message, &forwarding, attached).await;
+            return forward(connector, gmail, mailbox, message, &forwarding, attached).await;
         }
         Request::List { .. } | Request::Read { .. } | Request::Label { .. } => {}
     }
@@ -1517,6 +1536,10 @@ async fn run(
 struct Threading {
     in_reply_to: Option<String>,
     references: Vec<String>,
+    /// Gmail's id of the thread, in hexadecimal as the Gmail API names it:
+    /// the replied-to message's `X-GM-THRID`, read only for an OAuth
+    /// mailbox, which sends through the Gmail API.
+    gmail_thread: Option<String>,
 }
 
 /// The threading of a reply to `thread_id`'s newest `INBOX` message:
@@ -1525,16 +1548,16 @@ struct Threading {
 async fn threading_of(
     session: &mut ImapSession,
     thread_id: &str,
+    gmail: bool,
 ) -> Result<Threading, SealSessionError> {
     let status = session.examine(FOLDER).await.map_err(session_error)?;
-    let messages = thread_messages(
-        session,
-        &status,
-        thread_id,
-        "UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID IN-REPLY-TO REFERENCES)]",
-        FolderKind::Inbox,
-    )
-    .await?;
+    let items = if gmail {
+        // Gmail's IMAP extension X-GM-EXT-1: the message's thread id.
+        "UID X-GM-THRID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID IN-REPLY-TO REFERENCES)]"
+    } else {
+        "UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID IN-REPLY-TO REFERENCES)]"
+    };
+    let messages = thread_messages(session, &status, thread_id, items, FolderKind::Inbox).await?;
     let newest = messages.last().expect("a thread has a message");
     let headers = parse_headers(newest.header.as_deref().unwrap_or_default());
     let parent = headers.ids("Message-ID").into_iter().next();
@@ -1550,6 +1573,7 @@ async fn threading_of(
     Ok(Threading {
         in_reply_to: parent,
         references,
+        gmail_thread: newest.gm_thrid.map(|thrid| format!("{thrid:x}")),
     })
 }
 
@@ -1660,7 +1684,7 @@ async fn draft(
         .map_err(session_error)?;
     let answer = async {
         let threading = match thread_id {
-            Some(thread_id) => threading_of(&mut session, thread_id).await?,
+            Some(thread_id) => threading_of(&mut session, thread_id, false).await?,
             None => Threading::default(),
         };
         let folders = session.list_folders().await.map_err(session_error)?;
@@ -1706,6 +1730,7 @@ enum SentCopy {
 /// error.
 async fn send(
     connector: &dyn MailConnector,
+    gmail: &GmailApi,
     mailbox: &ToolMailbox,
     given: &Outbound,
     thread_id: Option<&str>,
@@ -1716,7 +1741,7 @@ async fn send(
             let mut session = ImapSession::open(connector, &mailbox.settings, &mailbox.auth)
                 .await
                 .map_err(session_error)?;
-            let threading = threading_of(&mut session, thread_id).await;
+            let threading = threading_of(&mut session, thread_id, sends_by_gmail(mailbox)).await;
             session.logout().await;
             threading?
         }
@@ -1728,17 +1753,24 @@ async fn send(
         .map(|f| json!({"name": f.name, "mime_type": f.content_type, "size": f.data.len()}))
         .collect();
     let raw = compose(mailbox, given, &message_id, &threading, attached).render();
-    let (saved, folder, reply) = deliver(connector, mailbox, given, &message_id, &raw).await?;
+    let delivered = deliver(
+        connector,
+        gmail,
+        mailbox,
+        given,
+        &message_id,
+        &raw,
+        threading.gmail_thread.as_deref(),
+    )
+    .await?;
     let mut answer = json!({
         "mailbox": mailbox.binding_id.0.to_string(),
         "message_id": message_id,
         "to": given.to,
         "cc": given.cc,
         "subject": given.subject,
-        "saved_to_sent": saved,
-        "sent_folder": folder,
-        "sent_folder_reply": reply,
     });
+    delivered.answer_into(&mut answer);
     if let Some(thread_id) = thread_id {
         answer["thread_id"] = json!(thread_id);
         answer["in_reply_to"] = json!(threading.in_reply_to);
@@ -1749,17 +1781,67 @@ async fn send(
     Ok(answer)
 }
 
-/// Submit `raw` (the message `given`, minted `message_id`) over SMTP to
-/// `given`'s recipients, then save its copy to the Sent folder: whether it
-/// was saved, the folder, and the reply when it was not. A failure to save
-/// is in the answer, never an error.
+/// How a sent message went and where its copy is.
+struct Delivered {
+    /// Whether its copy is in the Sent folder (Gmail files one itself).
+    saved: bool,
+    /// The Sent folder it was saved to over IMAP.
+    folder: Option<String>,
+    /// Why no copy was saved, when none was.
+    reply: Option<String>,
+    /// Gmail's id of the message, for a send through the Gmail API.
+    gmail_id: Option<String>,
+}
+
+impl Delivered {
+    /// Write `saved_to_sent`, `sent_folder`, `sent_folder_reply` and, for a
+    /// send through the Gmail API, `gmail_id` into a tool's answer.
+    fn answer_into(self, answer: &mut Value) {
+        answer["saved_to_sent"] = json!(self.saved);
+        answer["sent_folder"] = json!(self.folder);
+        answer["sent_folder_reply"] = json!(self.reply);
+        if let Some(id) = self.gmail_id {
+            answer["gmail_id"] = json!(id);
+        }
+    }
+}
+
+/// Whether `mailbox` sends through the Gmail API: an OAuth mailbox does.
+/// A binding is an OAuth mailbox only when Google's mail scope was granted
+/// (ADR-125's Update of 2026-10-07 clause 10, 8a), so it is a Google
+/// mailbox, and it sends over HTTPS on its token, never SMTP (the Update of
+/// 2026-12-17).
+fn sends_by_gmail(mailbox: &ToolMailbox) -> bool {
+    matches!(mailbox.auth, MailAuth::XOAuth2(_))
+}
+
+/// Send `raw` (the message `given`, minted `message_id`) to `given`'s
+/// recipients and account for its copy in Sent. An OAuth mailbox sends
+/// through the Gmail API, in `gmail_thread` when it is a reply, and Gmail
+/// files the copy under `SENT` itself; any other mailbox submits over SMTP,
+/// then saves the copy to the Sent folder. A failure to save is in the
+/// answer, never an error.
 async fn deliver(
     connector: &dyn MailConnector,
+    gmail: &GmailApi,
     mailbox: &ToolMailbox,
     given: &Outbound,
     message_id: &str,
     raw: &[u8],
-) -> Result<(bool, Option<String>, Option<String>), SealSessionError> {
+    gmail_thread: Option<&str>,
+) -> Result<Delivered, SealSessionError> {
+    if let MailAuth::XOAuth2(token) = &mailbox.auth {
+        let sent = gmail
+            .send(token, raw, gmail_thread)
+            .await
+            .map_err(session_error)?;
+        return Ok(Delivered {
+            saved: true,
+            folder: None,
+            reply: None,
+            gmail_id: Some(sent.id),
+        });
+    }
     let recipients: Vec<String> = given.to.iter().chain(given.cc.iter()).cloned().collect();
     submission::submit(
         connector,
@@ -1771,13 +1853,17 @@ async fn deliver(
     )
     .await
     .map_err(session_error)?;
-    Ok(
-        match save_to_sent(connector, mailbox, message_id, raw).await {
-            SentCopy::Saved { folder } => (true, Some(folder), None),
-            SentCopy::NoFolder => (false, None, Some(NO_SENT.to_string())),
-            SentCopy::Failed { reply } => (false, None, Some(reply)),
-        },
-    )
+    let (saved, folder, reply) = match save_to_sent(connector, mailbox, message_id, raw).await {
+        SentCopy::Saved { folder } => (true, Some(folder), None),
+        SentCopy::NoFolder => (false, None, Some(NO_SENT.to_string())),
+        SentCopy::Failed { reply } => (false, None, Some(reply)),
+    };
+    Ok(Delivered {
+        saved,
+        folder,
+        reply,
+        gmail_id: None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1891,6 +1977,7 @@ struct Forwarding<'a> {
 /// saved to Sent as `mail.send` does.
 async fn forward(
     connector: &dyn MailConnector,
+    gmail: &GmailApi,
     mailbox: &ToolMailbox,
     given: &Outbound,
     forwarding: &Forwarding<'_>,
@@ -1963,8 +2050,7 @@ async fn forward(
     );
     message.forwarded = messages;
     let raw = message.render();
-    let (saved, sent_folder, reply) =
-        deliver(connector, mailbox, &given, &message_id, &raw).await?;
+    let delivered = deliver(connector, gmail, mailbox, &given, &message_id, &raw, None).await?;
     let mut answer = json!({
         "mailbox": mailbox.binding_id.0.to_string(),
         "message_id": message_id,
@@ -1975,10 +2061,8 @@ async fn forward(
         "folder_kind": forwarding.folder.as_str(),
         "thread_id": forwarding.thread_id,
         "message_uids": uids,
-        "saved_to_sent": saved,
-        "sent_folder": sent_folder,
-        "sent_folder_reply": reply,
     });
+    delivered.answer_into(&mut answer);
     if !attached_shown.is_empty() {
         answer["attachments"] = Value::Array(attached_shown);
     }

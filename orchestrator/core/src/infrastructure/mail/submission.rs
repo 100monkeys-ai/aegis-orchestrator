@@ -6,9 +6,11 @@
 //! The session is opened as the mailbox check opens it ([`super::smtp`]):
 //! the endpoint is admitted by the connector (the production connector
 //! applies the [`super::guard`]), then greeting, `EHLO`, `STARTTLS` when
-//! asked, and `AUTH XOAUTH2` for an OAuth mailbox, else `AUTH PLAIN`, or
-//! `AUTH LOGIN` when PLAIN is not offered. Then `MAIL FROM`, one `RCPT TO`
-//! per recipient, `DATA` with the message dot-stuffed, and `QUIT`.
+//! asked, and `AUTH PLAIN`, or `AUTH LOGIN` when PLAIN is not offered. Then
+//! `MAIL FROM`, one `RCPT TO` per recipient, `DATA` with the message
+//! dot-stuffed, and `QUIT`. Only a password mailbox submits here: an OAuth
+//! mailbox sends through the Gmail API ([`super::gmail_api`]; ADR-125's
+//! Update of 2026-12-17).
 //!
 //! A recipient the server refuses sends nothing: the client answers with
 //! `RSET` and `QUIT` before any `DATA`, and the failure names the address.

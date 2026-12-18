@@ -11,8 +11,9 @@
 //! - the mailbox is admitted before the gate: a run that names no mailbox
 //!   is refused with its sentence and no approval row is written, and a
 //!   mailbox named by its context name is stored by its binding id;
-//! - a send approved once runs over XOAUTH2, and its token appears in no
-//!   result, event or log line;
+//! - a send approved once on an OAuth mailbox goes through the Gmail API,
+//!   opens no SMTP session, and its token appears in no result, event or
+//!   log line (its Update of 2026-12-17);
 //! - `mail.delete` (its Update of 2026-10-08 (4) clause 20) is gated with
 //!   the contract `mailbox`, `thread_id`, `subject`, `from`; its admission
 //!   reads the thread's subject and senders into the call over the model's
@@ -66,6 +67,7 @@ use aegis_orchestrator_core::domain::tool_approval::{
     ApprovalContract, ToolApprovalDecision, ToolApprovalRepository, ToolApprovalStatus,
 };
 use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus};
+use aegis_orchestrator_core::infrastructure::mail::gmail_api::GmailApi;
 use aegis_orchestrator_core::infrastructure::mail::MailAuth;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository;
 use aegis_orchestrator_core::infrastructure::repositories::InMemoryVolumeRepository;
@@ -454,7 +456,7 @@ struct Harness {
 /// A tool service with `mailboxes`, the approval gate and one execution per
 /// entry of `runs` (its `contexts` input), each initiated by [`USER`].
 async fn harness(mailboxes: Vec<Owned>, runs: &[Option<Value>]) -> Harness {
-    harness_over(mailboxes, runs, None).await
+    harness_over(mailboxes, runs, None, None).await
 }
 
 /// [`harness`] whose mail tools hold `files`, the file services an
@@ -463,6 +465,7 @@ async fn harness_over(
     mailboxes: Vec<Owned>,
     runs: &[Option<Value>],
     files: Option<MailFiles>,
+    gmail: Option<GmailApi>,
 ) -> Harness {
     let agent = agent();
     let agent_id = agent.id;
@@ -529,16 +532,15 @@ async fn harness_over(
         None,
     )
     .with_tool_approvals(approvals.clone());
-    let service = match files {
-        Some(files) => service.with_mail_tools_and_files_over(
-            Arc::new(Mailboxes(mailboxes)),
-            Arc::new(PlainConnector),
-            files,
-        ),
-        None => {
-            service.with_mail_tools_over(Arc::new(Mailboxes(mailboxes)), Arc::new(PlainConnector))
-        }
-    };
+    let mut tools =
+        MailTools::with_connector(Arc::new(Mailboxes(mailboxes)), Arc::new(PlainConnector));
+    if let Some(files) = files {
+        tools = tools.with_files(files);
+    }
+    if let Some(gmail) = gmail {
+        tools = tools.with_gmail_api(gmail);
+    }
+    let service = service.with_built_mail_tools(tools);
     Harness {
         service: Arc::new(service),
         approvals,
@@ -932,7 +934,8 @@ impl tracing::Subscriber for Captured {
 }
 
 #[tokio::test]
-async fn an_approved_send_runs_over_xoauth2_and_its_token_reaches_no_result_event_or_log() {
+async fn an_approved_send_on_an_oauth_mailbox_goes_through_the_gmail_api_and_its_token_reaches_no_result_event_or_log(
+) {
     let captured = Captured::default();
     let _logs = tracing::subscriber::set_default(captured.clone());
     let mailbox = imap_xoauth2_standin_with_folders(ADDRESS, TOKEN, inbox(), folders()).await;
@@ -954,7 +957,23 @@ async fn an_approved_send_runs_over_xoauth2_and_its_token_reaches_no_result_even
     let id = owned.id.0.to_string();
     // Zaru ADR-0071 D1: the run names its mailbox; a grant reaches none.
     let chosen = Some(json!({ "imap": [owned.id.0.to_string()] }));
-    let h = harness(vec![owned], &[chosen]).await;
+    let mut gmail = mockito::Server::new_async().await;
+    let gmail_send = gmail
+        .mock("POST", "/gmail/v1/users/me/messages/send")
+        .match_header("authorization", format!("Bearer {TOKEN}").as_str())
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"id":"18d1a2b3c4d5e6f7","threadId":"18d1a2b3c4d5e6f7"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let h = harness_over(
+        vec![owned],
+        &[chosen],
+        None,
+        Some(GmailApi::with_base(gmail.url())),
+    )
+    .await;
     let mut events = h.event_bus.subscribe();
     let pending = h
         .call(
@@ -991,10 +1010,12 @@ async fn an_approved_send_runs_over_xoauth2_and_its_token_reaches_no_result_even
             decided.error
         ));
     }
-    if smtp.mechanisms() != vec!["XOAUTH2".to_string()] || smtp.submitted().len() != 1 {
+    if !gmail_send.matched_async().await {
+        wrong.push("the approved send did not go through the Gmail API".to_string());
+    }
+    if smtp.standin.connections() != 0 || !smtp.submitted().is_empty() {
         wrong.push(format!(
-            "the approved send did not submit over XOAUTH2: {:?}, {} submitted",
-            smtp.mechanisms(),
+            "the approved send opened an SMTP session: {} submitted",
             smtp.submitted().len()
         ));
     }
@@ -2265,7 +2286,7 @@ mod attachments_out {
         let id = owned.id.0.to_string();
         // Zaru ADR-0071 D1: the run names its mailbox; a grant reaches none.
         let chosen = Some(json!({ "imap": [owned.id.0.to_string()] }));
-        let h = harness_over(vec![owned], &[chosen], Some(f.files.clone())).await;
+        let h = harness_over(vec![owned], &[chosen], Some(f.files.clone()), None).await;
         let pending = h
             .call(
                 0,
@@ -2373,7 +2394,7 @@ mod attachments_out {
         let id = owned.id.0.to_string();
         // Zaru ADR-0071 D1: the run names its mailbox; a grant reaches none.
         let chosen = Some(json!({ "imap": [owned.id.0.to_string()] }));
-        let h = harness_over(vec![owned], &[chosen], Some(f.files.clone())).await;
+        let h = harness_over(vec![owned], &[chosen], Some(f.files.clone()), None).await;
         let pending = h
             .call(
                 0,
@@ -2425,7 +2446,7 @@ mod attachments_out {
             let id = owned.id.0.to_string();
             // Zaru ADR-0071 D1: the run names its mailbox; a grant reaches none.
             let chosen = Some(json!({ "imap": [owned.id.0.to_string()] }));
-            let h = harness_over(vec![owned], &[chosen], Some(f.files.clone())).await;
+            let h = harness_over(vec![owned], &[chosen], Some(f.files.clone()), None).await;
             let pending = h
                 .call(
                     0,
@@ -2484,7 +2505,7 @@ mod attachments_out {
         let id = owned.id.0.to_string();
         // Zaru ADR-0071 D1: the run names its mailbox; a grant reaches none.
         let chosen = Some(json!({ "imap": [owned.id.0.to_string()] }));
-        let h = harness_over(vec![owned], &[chosen], Some(f.files.clone())).await;
+        let h = harness_over(vec![owned], &[chosen], Some(f.files.clone()), None).await;
         let eleven: Vec<Value> = (0..11).map(|_| f.file(f.own, "report.pdf")).collect();
         let mut wrong = Vec::new();
         for (case, tool, attachments, expected) in [
@@ -2688,7 +2709,7 @@ mod attachments_out {
             let id = owned.id.0.to_string();
             // Zaru ADR-0071 D1: the run names its mailbox; a grant reaches none.
             let chosen = Some(json!({ "imap": [owned.id.0.to_string()] }));
-            let h = harness_over(vec![owned], &[chosen], Some(f.files.clone())).await;
+            let h = harness_over(vec![owned], &[chosen], Some(f.files.clone()), None).await;
             let originals: Vec<String> = mailbox
                 .folder_messages("INBOX")
                 .iter()
@@ -2843,7 +2864,7 @@ mod attachments_out {
             let id = owned.id.0.to_string();
             // Zaru ADR-0071 D1: the run names its mailbox; a grant reaches none.
             let chosen = Some(json!({ "imap": [owned.id.0.to_string()] }));
-            let h = harness_over(vec![owned], &[chosen], Some(f.files.clone())).await;
+            let h = harness_over(vec![owned], &[chosen], Some(f.files.clone()), None).await;
             let pending = h
                 .call(
                     0,
@@ -2908,7 +2929,7 @@ mod attachments_out {
             let id = owned.id.0.to_string();
             // Zaru ADR-0071 D1: the run names its mailbox; a grant reaches none.
             let chosen = Some(json!({ "imap": [owned.id.0.to_string()] }));
-            let h = harness_over(vec![owned], &[chosen], Some(f.files.clone())).await;
+            let h = harness_over(vec![owned], &[chosen], Some(f.files.clone()), None).await;
             let pending = h
                 .call(
                     0,
@@ -3002,7 +3023,7 @@ mod attachments_out {
             let id = owned.id.0.to_string();
             // Zaru ADR-0071 D1: the run names its mailbox; a grant reaches none.
             let chosen = Some(json!({ "imap": [owned.id.0.to_string()] }));
-            let h = harness_over(vec![owned], &[chosen], Some(f.files.clone())).await;
+            let h = harness_over(vec![owned], &[chosen], Some(f.files.clone()), None).await;
             let mut wrong = Vec::new();
             for (case, args, expected) in [
                 (
@@ -3055,7 +3076,7 @@ mod attachments_out {
             let id = owned.id.0.to_string();
             // Zaru ADR-0071 D1: the run names its mailbox; a grant reaches none.
             let chosen = Some(json!({ "imap": [owned.id.0.to_string()] }));
-            let h = harness_over(vec![owned], &[chosen], Some(f.files.clone())).await;
+            let h = harness_over(vec![owned], &[chosen], Some(f.files.clone()), None).await;
             let pending = h
                 .call(
                     0,

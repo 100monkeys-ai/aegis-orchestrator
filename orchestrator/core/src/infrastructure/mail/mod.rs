@@ -37,12 +37,19 @@
 //! it carries is [`message`] (AEGIS ADR-125's Update of 2026-10-07 (3)
 //! clauses 13 to 15).
 //!
+//! **An OAuth mailbox never speaks SMTP** (AEGIS ADR-125's Update of
+//! 2026-12-17): it is a Google mailbox by its granted scope, it sends
+//! through the Gmail API over HTTPS on its token ([`gmail_api`]), and its
+//! check at connect is IMAP and the Gmail API's profile. Sending so depends
+//! on no SMTP port, which a host's provider may drop.
+//!
 //! **What may be reached** is the production connector's [`guard`]: the
 //! mail ports only, and public unicast addresses only, each host resolved
 //! once and connected to at the addresses that were checked. Both endpoints
 //! are admitted before either session opens, so a refusal opens no
 //! connection.
 
+pub mod gmail_api;
 pub mod guard;
 pub mod imap;
 pub mod message;
@@ -119,10 +126,12 @@ pub fn grants_mail_scope(granted_scopes: &[String]) -> bool {
 }
 
 /// The mailbox settings of an OAuth binding whose granted scopes hold
-/// [`XOAUTH2_MAIL_SCOPE`]: Google's IMAP (`imap.gmail.com:993`, TLS) and
-/// SMTP (`smtp.gmail.com:465`, TLS) servers, the account's `address` as the
-/// address and the user both servers authenticate. `None` when the scope
-/// was not granted. The rule is keyed by the scope, never by a provider
+/// [`XOAUTH2_MAIL_SCOPE`]: Google's IMAP server (`imap.gmail.com:993`,
+/// TLS), the account's `address` as the address and the user IMAP
+/// authenticates. `None` when the scope was not granted. The SMTP fields
+/// name Google's SMTP server (`smtp.gmail.com:465`) because the stored
+/// settings carry them, but nothing connects to it: an OAuth mailbox sends
+/// through the Gmail API ([`gmail_api`]; the Update of 2026-12-17). The rule is keyed by the scope, never by a provider
 /// name (ADR-125's Update of 2026-10-04 clause 1; clause 10, 8a).
 pub fn oauth_mailbox_settings(granted_scopes: &[String], address: &str) -> Option<MailboxSettings> {
     if !grants_mail_scope(granted_scopes) {
@@ -215,6 +224,9 @@ pub trait MailDialer: Send + Sync {
 pub enum MailProtocol {
     Imap,
     Smtp,
+    /// The Gmail API over HTTPS, by which an OAuth mailbox sends
+    /// ([`gmail_api`]).
+    GmailApi,
 }
 
 impl std::fmt::Display for MailProtocol {
@@ -222,6 +234,7 @@ impl std::fmt::Display for MailProtocol {
         match self {
             MailProtocol::Imap => write!(f, "imap"),
             MailProtocol::Smtp => write!(f, "smtp"),
+            MailProtocol::GmailApi => write!(f, "gmail_api"),
         }
     }
 }
@@ -261,9 +274,12 @@ pub trait MailboxProbe: Send + Sync {
         password: &SensitiveString,
     ) -> Result<(), MailboxCheckFailure>;
 
-    /// The same two sessions authenticating with SASL `XOAUTH2` and the
-    /// OAuth access token `token` as `settings.username` (AEGIS ADR-125's
-    /// Update of 2026-10-07 clause 10, 8a).
+    /// An OAuth mailbox's check: an IMAP session authenticating with SASL
+    /// `XOAUTH2` and the OAuth access token `token` as `settings.username`
+    /// (AEGIS ADR-125's Update of 2026-10-07 clause 10, 8a), then the Gmail
+    /// API's profile on the same token, which must name the mailbox's
+    /// address. No SMTP session: an OAuth mailbox sends through the Gmail
+    /// API ([`gmail_api`]; the Update of 2026-12-17).
     async fn check_xoauth2(
         &self,
         settings: &MailboxSettings,
@@ -278,6 +294,7 @@ pub const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct SessionMailboxProbe {
     connector: Arc<dyn MailConnector>,
     timeout: Duration,
+    gmail: gmail_api::GmailApi,
 }
 
 impl SessionMailboxProbe {
@@ -299,7 +316,15 @@ impl SessionMailboxProbe {
         Self {
             connector,
             timeout: SESSION_TIMEOUT,
+            gmail: gmail_api::GmailApi::new(),
         }
+    }
+
+    /// The probe checking an OAuth mailbox against `gmail` (tests use a
+    /// loopback stand-in of the Gmail API).
+    pub fn with_gmail_api(mut self, gmail: gmail_api::GmailApi) -> Self {
+        self.gmail = gmail;
+        self
     }
 
     /// The production probe: TLS by rustls, verified against the Mozilla
@@ -325,11 +350,48 @@ impl MailboxProbe for SessionMailboxProbe {
         settings: &MailboxSettings,
         token: &SensitiveString,
     ) -> Result<(), MailboxCheckFailure> {
-        self.run(settings, &MailAuth::XOAuth2(token.clone())).await
+        let auth = MailAuth::XOAuth2(token.clone());
+        let secrets = auth.secret_forms(&settings.username);
+        let imap_target = self
+            .admit(MailTarget {
+                protocol: MailProtocol::Imap,
+                host: settings.imap_host.clone(),
+                port: settings.imap_port,
+                security: settings.imap_security.clone(),
+            })
+            .await
+            .map_err(|e| wire::failure_of(MailProtocol::Imap, e, &secrets))?;
+        tokio::time::timeout(
+            self.timeout,
+            imap::check(self.connector.as_ref(), &imap_target, settings, &auth),
+        )
+        .await
+        .map_err(|_| self.timed_out(MailProtocol::Imap))??;
+        let address = self.gmail.profile_address(token).await?;
+        if !address.eq_ignore_ascii_case(&settings.address) {
+            return Err(wire::failure(
+                MailProtocol::GmailApi,
+                &format!(
+                    "the token is for {address}, not the mailbox {}",
+                    settings.address
+                ),
+                &secrets,
+            ));
+        }
+        Ok(())
     }
 }
 
 impl SessionMailboxProbe {
+    /// The failure of a session that did not answer within the timeout.
+    fn timed_out(&self, protocol: MailProtocol) -> MailboxCheckFailure {
+        MailboxCheckFailure {
+            protocol,
+            reply: format!("no answer within {} seconds", self.timeout.as_secs()),
+            kind: CheckFailureKind::Unreachable,
+        }
+    }
+
     /// Both sessions, each endpoint admitted first, authenticating by `auth`.
     async fn run(
         &self,
@@ -337,11 +399,7 @@ impl SessionMailboxProbe {
         auth: &MailAuth,
     ) -> Result<(), MailboxCheckFailure> {
         let secrets = auth.secret_forms(&settings.username);
-        let timed_out = |protocol| MailboxCheckFailure {
-            protocol,
-            reply: format!("no answer within {} seconds", self.timeout.as_secs()),
-            kind: CheckFailureKind::Unreachable,
-        };
+        let timed_out = |protocol| self.timed_out(protocol);
         // Both endpoints are admitted before either session opens, so an
         // endpoint the guard refuses is never preceded by a connection.
         let imap_target = self

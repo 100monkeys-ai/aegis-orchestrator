@@ -19,8 +19,9 @@
 //!
 //! - The outbound tools (its Update of 2026-10-07 (3), clauses 13 to 15):
 //!   `mail.draft` appends to Drafts with `\Draft \Seen`; `mail.send`
-//!   submits over SMTP (`AUTH XOAUTH2` for an OAuth mailbox, else `AUTH
-//!   PLAIN`, or `AUTH LOGIN` when only LOGIN is offered) with a
+//!   submits over SMTP (`AUTH PLAIN`, or `AUTH LOGIN` when only LOGIN is
+//!   offered; an OAuth mailbox sends through the Gmail API instead, its
+//!   Update of 2026-12-17) with a
 //!   `Message-ID` the orchestrator minted, then appends to Sent unless the
 //!   Sent folder already holds it; `mail.reply` threads by `In-Reply-To`
 //!   and `References`; a refused recipient sends nothing; malformed
@@ -55,9 +56,13 @@ use aegis_orchestrator_core::domain::execution::ServerChoice;
 use aegis_orchestrator_core::domain::seal_session::{CallerAnswer, SealSessionError};
 use aegis_orchestrator_core::domain::secrets::SensitiveString;
 use aegis_orchestrator_core::domain::tenant::TenantId;
+use aegis_orchestrator_core::infrastructure::mail::gmail_api::GmailApi;
 use aegis_orchestrator_core::infrastructure::mail::MailAuth;
 use async_trait::async_trait;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use mail_standins::{
     imap_mailbox_standin, imap_mailbox_standin_with_capabilities,
     imap_mailbox_standin_with_folders, imap_xoauth2_standin, imap_xoauth2_standin_with_folders,
@@ -1053,62 +1058,6 @@ async fn mail_send_uses_auth_login_when_only_login_is_offered() {
 }
 
 #[tokio::test]
-async fn mail_send_on_an_oauth_mailbox_uses_xoauth2_and_no_token_reaches_the_result() {
-    let mailbox =
-        imap_xoauth2_standin_with_folders(OAUTH_ADDRESS, TOKEN, inbox(), sent_and_drafts()).await;
-    let smtp = smtp_submission_standin(
-        SubmitAuth::XOAuth2 {
-            user: OAUTH_ADDRESS.to_string(),
-            token: TOKEN.to_string(),
-        },
-        None,
-    )
-    .await;
-    let o = outbound_over(
-        mailbox,
-        smtp,
-        OAUTH_ADDRESS,
-        MailAuth::XOAuth2(SensitiveString::new(TOKEN)),
-    );
-    let answer = send(
-        &o,
-        "mail.send",
-        json!({"to": [ANN], "subject": "Hello", "body": "Hi."}),
-    )
-    .await;
-    let mut wrong = Vec::new();
-    let text = format!("{answer:?}");
-    match &answer {
-        Ok(answer)
-            if minted_for(
-                answer["message_id"].as_str().unwrap_or_default(),
-                OAUTH_ADDRESS,
-            ) => {}
-        other => wrong.push(format!("mail.send did not send over XOAUTH2: {other:?}")),
-    }
-    if o.smtp.mechanisms() != vec!["XOAUTH2".to_string()] {
-        wrong.push(format!(
-            "authenticated by {:?}, not AUTH XOAUTH2",
-            o.smtp.mechanisms()
-        ));
-    }
-    if o.smtp.standin.sasl() != vec![xoauth2_string(OAUTH_ADDRESS, TOKEN)] {
-        wrong.push(format!(
-            "the SMTP stand-in received {:?}",
-            o.smtp.standin.sasl()
-        ));
-    }
-    let base64_response = STANDARD.encode(xoauth2_string(OAUTH_ADDRESS, TOKEN));
-    if text.contains(TOKEN) || text.contains(&base64_response) {
-        wrong.push(format!("the token reached the result: {text}"));
-    }
-    if o.mailbox.folder_messages("Sent Items").len() != 1 {
-        wrong.push("the sent message was not appended to Sent".to_string());
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
-}
-
-#[tokio::test]
 async fn mail_send_appends_nothing_when_the_sent_folder_already_holds_its_message() {
     let mailbox =
         imap_mailbox_standin_with_folders(LOGIN, PASSWORD, inbox(), sent_and_drafts()).await;
@@ -1630,6 +1579,251 @@ async fn mail_delete_never_expunges_trash_nor_sends_a_plain_expunge() {
                 }
             ));
         }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// ---------------------------------------------------------------------------
+// An OAuth mailbox sends through the Gmail API (ADR-125's Update of
+// 2026-12-17): HTTPS on its token, never SMTP, whatever ports the host's
+// provider drops.
+// ---------------------------------------------------------------------------
+
+/// Gmail's thread id of thread `<a1@x>` (uids 1 and 3), as `X-GM-THRID`
+/// answers it in decimal; the Gmail API names it in hexadecimal.
+const GM_THRID: u64 = 1_807_000_000_000_000_001;
+
+/// What the Gmail API stand-in received: each send's JSON body and its
+/// `Authorization` header.
+#[derive(Clone, Default)]
+struct GmailSends(Arc<std::sync::Mutex<Vec<(Value, String)>>>);
+
+impl GmailSends {
+    fn bodies(&self) -> Vec<(Value, String)> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// An OAuth mailbox whose IMAP stand-in holds the inbox (thread `<a1@x>`
+/// carrying [`GM_THRID`]) with Sent and Drafts, an SMTP stand-in that would
+/// accept its token, and tools sending through the Gmail API stand-in on
+/// `server`, which answers `status` and records every send.
+async fn gmail_outbound(
+    server: &mut mockito::ServerGuard,
+    status: usize,
+    answer: Value,
+) -> (Outbound, GmailSends, mockito::Mock) {
+    let threaded: Vec<StoredMessage> = inbox()
+        .into_iter()
+        .map(|m| match m.uid {
+            1 | 3 => m.with_gm_thrid(GM_THRID),
+            _ => m,
+        })
+        .collect();
+    let mailbox =
+        imap_xoauth2_standin_with_folders(OAUTH_ADDRESS, TOKEN, threaded, sent_and_drafts()).await;
+    let smtp = smtp_submission_standin(
+        SubmitAuth::XOAuth2 {
+            user: OAUTH_ADDRESS.to_string(),
+            token: TOKEN.to_string(),
+        },
+        None,
+    )
+    .await;
+    let sends = GmailSends::default();
+    let seen = sends.clone();
+    let mock = server
+        .mock("POST", "/gmail/v1/users/me/messages/send")
+        .match_request(move |request| {
+            let body: Value =
+                serde_json::from_slice(request.body().map(|b| b.as_slice()).unwrap_or_default())
+                    .unwrap_or(Value::Null);
+            let authorization = request
+                .header("authorization")
+                .first()
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            seen.0.lock().unwrap().push((body, authorization));
+            true
+        })
+        .with_status(status)
+        .with_header("content-type", "application/json")
+        .with_body(answer.to_string())
+        .create_async()
+        .await;
+    let mut o = outbound_over(
+        mailbox,
+        smtp,
+        OAUTH_ADDRESS,
+        MailAuth::XOAuth2(SensitiveString::new(TOKEN)),
+    );
+    let id = o.id;
+    let source = Arc::new(SendMailbox {
+        id,
+        imap_port: o.mailbox.port(),
+        smtp_port: o.smtp.port(),
+        address: OAUTH_ADDRESS.to_string(),
+        auth: MailAuth::XOAuth2(SensitiveString::new(TOKEN)),
+    });
+    o.tools = MailTools::with_connector(source, Arc::new(PlainConnector))
+        .with_gmail_api(GmailApi::with_base(server.url()));
+    (o, sends, mock)
+}
+
+/// The RFC 5322 message a Gmail API send carried, decoded from `raw`.
+fn gmail_raw(body: &Value) -> String {
+    let raw = body["raw"].as_str().unwrap_or_default();
+    String::from_utf8(URL_SAFE_NO_PAD.decode(raw).unwrap_or_default()).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn mail_send_on_an_oauth_mailbox_goes_through_the_gmail_api_and_opens_no_smtp_session() {
+    let mut server = mockito::Server::new_async().await;
+    let (o, sends, mock) = gmail_outbound(
+        &mut server,
+        200,
+        json!({"id": "18d1a2b3c4d5e6f7", "threadId": "18d1a2b3c4d5e6f7", "labelIds": ["SENT"]}),
+    )
+    .await;
+    let answer = send(
+        &o,
+        "mail.send",
+        json!({"to": [ANN], "cc": [ACCOUNTS], "subject": "Invoice paid", "body": "Paid today."}),
+    )
+    .await;
+    let mut wrong = Vec::new();
+    let text = format!("{answer:?}");
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(e) => panic!("mail.send did not send: {}", sentence(&e)),
+    };
+    let id = answer["message_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    match sends.bodies().as_slice() {
+        [(body, authorization)] => {
+            if authorization != &format!("Bearer {TOKEN}") {
+                wrong.push("the Gmail API was not called with the mailbox's token".to_string());
+            }
+            let raw = gmail_raw(body);
+            if header_of(&raw, "Message-ID").as_deref() != Some(id.as_str()) {
+                wrong.push(format!("the raw message's Message-ID is not {id}: {raw}"));
+            }
+            if header_of(&raw, "To").as_deref() != Some(ANN)
+                || header_of(&raw, "Cc").as_deref() != Some(ACCOUNTS)
+            {
+                wrong.push(format!(
+                    "the raw message's recipients are not the call's: {raw}"
+                ));
+            }
+            if body.get("threadId").is_some() {
+                wrong.push(format!("a new message named a thread: {body}"));
+            }
+        }
+        other => wrong.push(format!(
+            "the Gmail API received {} sends, not 1",
+            other.len()
+        )),
+    }
+    mock.assert_async().await;
+    if o.smtp.standin.connections() != 0 || !o.smtp.submitted().is_empty() {
+        wrong.push(format!(
+            "an SMTP session was opened ({} connections)",
+            o.smtp.standin.connections()
+        ));
+    }
+    // Gmail files a sent message under SENT itself: no copy is appended.
+    if !o.mailbox.folder_messages("Sent Items").is_empty() {
+        wrong.push("a copy was appended to Sent beside Gmail's own".to_string());
+    }
+    if answer["saved_to_sent"] != true || answer["gmail_id"] != "18d1a2b3c4d5e6f7" {
+        wrong.push(format!(
+            "the answer does not say Gmail sent and filed it: {answer}"
+        ));
+    }
+    if text.contains(TOKEN) {
+        wrong.push(format!("the token reached the result: {text}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn mail_reply_on_an_oauth_mailbox_joins_its_gmail_thread_and_threads_by_its_headers() {
+    let mut server = mockito::Server::new_async().await;
+    let thread = format!("{GM_THRID:x}");
+    let (o, sends, _mock) = gmail_outbound(
+        &mut server,
+        200,
+        json!({"id": "18d1a2b3c4d5e6f8", "threadId": thread}),
+    )
+    .await;
+    let answer = send(
+        &o,
+        "mail.reply",
+        json!({"thread_id": "<a1@x>", "to": [ANN], "subject": "Re: Invoice", "body": "Received."}),
+    )
+    .await;
+    let mut wrong = Vec::new();
+    if let Err(e) = &answer {
+        wrong.push(format!("mail.reply did not send: {}", sentence(e)));
+    }
+    match sends.bodies().as_slice() {
+        [(body, _)] => {
+            if body["threadId"] != json!(thread) {
+                wrong.push(format!(
+                    "the send names thread {:?}, not Gmail's {thread}",
+                    body["threadId"]
+                ));
+            }
+            let raw = gmail_raw(body);
+            if header_of(&raw, "In-Reply-To").as_deref() != Some("<a2@x>")
+                || header_of(&raw, "References").as_deref() != Some("<a1@x> <a2@x>")
+            {
+                wrong.push(format!("the reply is not threaded by its headers: {raw}"));
+            }
+        }
+        other => wrong.push(format!(
+            "the Gmail API received {} sends, not 1",
+            other.len()
+        )),
+    }
+    if o.smtp.standin.connections() != 0 {
+        wrong.push("an SMTP session was opened".to_string());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn a_gmail_api_refusal_fails_the_send_with_googles_message_and_no_token() {
+    let mut server = mockito::Server::new_async().await;
+    let (o, _sends, _mock) = gmail_outbound(
+        &mut server,
+        403,
+        json!({"error": {"code": 403, "message": format!("Gmail API has not been used in project 1 before or it is disabled; token {TOKEN}"), "status": "PERMISSION_DENIED"}}),
+    )
+    .await;
+    let error = send(
+        &o,
+        "mail.send",
+        json!({"to": [ANN], "subject": "Hello", "body": "Hi."}),
+    )
+    .await
+    .expect_err("a refused Gmail API send must fail the call");
+    let said = sentence(&error);
+    let text = format!("{error:?}");
+    let mut wrong = Vec::new();
+    if !said.contains("403") || !said.contains("Gmail API has not been used") {
+        wrong.push(format!(
+            "the failure does not carry Google's answer: {said}"
+        ));
+    }
+    if text.contains(TOKEN) {
+        wrong.push(format!("the token reached the failure: {text}"));
+    }
+    if o.smtp.standin.connections() != 0 {
+        wrong.push("a refused Gmail API send fell back to SMTP".to_string());
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

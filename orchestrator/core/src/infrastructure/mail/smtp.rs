@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! The SMTP half of the mailbox check (RFC 5321, RFC 3207, RFC 4954):
 //! greeting, `EHLO`, optional `STARTTLS` and `EHLO` again, `AUTH` (`PLAIN`
-//! or `LOGIN` with a password, `XOAUTH2` with an OAuth token), `QUIT`.
+//! or `LOGIN` with the password), `QUIT`. Only a password mailbox speaks
+//! SMTP: an OAuth mailbox sends through the Gmail API
+//! ([`super::gmail_api`]; AEGIS ADR-125's Update of 2026-12-17).
 //! The check sends no `MAIL FROM`, `RCPT TO` or `DATA`; the authenticated
 //! session it opens (`open`) is also the submission's
 //! ([`super::submission`]).
 
-use super::imap::decode_challenge;
 use super::wire::{failure, Wire};
 use super::{AdmittedTarget, MailAuth, MailConnector, MailProtocol, MailboxCheckFailure};
 use crate::domain::credential::{MailSecurity, MailboxSettings};
@@ -32,9 +33,10 @@ pub async fn check(
 
 /// Open an authenticated SMTP session: connect, read the greeting, `EHLO`,
 /// upgrade by `STARTTLS` and `EHLO` again when the security is `starttls`,
-/// and authenticate: `AUTH XOAUTH2` with an OAuth token, otherwise `AUTH
-/// PLAIN`, or `AUTH LOGIN` when PLAIN is not offered. Shared by the check
-/// and the submission ([`super::submission`]).
+/// and authenticate with the password: `AUTH PLAIN`, or `AUTH LOGIN` when
+/// PLAIN is not offered. Shared by the check and the submission
+/// ([`super::submission`]). An OAuth mailbox is refused before any
+/// connection: it sends through the Gmail API.
 pub(super) async fn open(
     connector: &dyn MailConnector,
     admitted: &AdmittedTarget,
@@ -43,6 +45,13 @@ pub(super) async fn open(
 ) -> Result<Wire, MailboxCheckFailure> {
     let host = settings.smtp_host.as_str();
     let secrets = auth.secret_forms(&settings.username);
+    let MailAuth::Password(password) = auth else {
+        return Err(failure(
+            MailProtocol::Smtp,
+            "an OAuth mailbox sends through the Gmail API, never SMTP",
+            &secrets,
+        ));
+    };
     let stream = connector.connect(admitted).await.map_err(|e| {
         failure(
             MailProtocol::Smtp,
@@ -91,16 +100,6 @@ pub(super) async fn open(
         .collect();
 
     let username = settings.username.as_str();
-    let password = match auth {
-        MailAuth::Password(password) => password,
-        MailAuth::XOAuth2(_) => {
-            let response = auth
-                .xoauth2_response(username)
-                .expect("an XOAUTH2 auth has a response");
-            authenticate_xoauth2(&mut wire, &mechanisms, response.expose()).await?;
-            return Ok(wire);
-        }
-    };
     if mechanisms.iter().any(|m| m == "PLAIN") {
         let token = STANDARD.encode(format!("\0{username}\0{}", password.expose()));
         wire.send(format!("AUTH PLAIN {token}\r\n").as_bytes())
@@ -132,41 +131,6 @@ pub(super) async fn open(
 pub(super) async fn quit(wire: &mut Wire) {
     if wire.send(b"QUIT\r\n").await.is_ok() {
         let _ = reply(wire).await;
-    }
-}
-
-/// `AUTH XOAUTH2 <base64>` (Google's XOAUTH2 protocol over RFC 4954). A
-/// server that refuses the token answers `334` with a base64 JSON status;
-/// the client answers it with an empty line and the server ends with its
-/// refusal, which the failure carries with the decoded challenge (AEGIS
-/// ADR-125's Update of 2026-10-07 clause 10, 8c).
-async fn authenticate_xoauth2(
-    wire: &mut Wire,
-    mechanisms: &[String],
-    response: &str,
-) -> Result<(), MailboxCheckFailure> {
-    if !mechanisms.iter().any(|m| m == "XOAUTH2") {
-        return Err(wire.fail(format!(
-            "the server does not offer AUTH XOAUTH2 (offered: {})",
-            if mechanisms.is_empty() {
-                "none".to_string()
-            } else {
-                mechanisms.join(" ")
-            }
-        )));
-    }
-    wire.send(format!("AUTH XOAUTH2 {response}\r\n").as_bytes())
-        .await?;
-    let (code, lines) = reply(wire).await?;
-    match code {
-        235 => Ok(()),
-        334 => {
-            let challenge = decode_challenge(lines.join("").trim());
-            wire.send(b"\r\n").await?;
-            let (code, lines) = reply(wire).await?;
-            Err(wire.fail(format!("{} {challenge}", render(code, &lines))))
-        }
-        _ => Err(wire.fail(render(code, &lines))),
     }
 }
 

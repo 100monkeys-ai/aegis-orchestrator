@@ -613,21 +613,14 @@ impl ToolInvocationService {
         self
     }
 
-    /// The mail tools over another connector with the file services an
-    /// attachment is read and saved through (tests: loopback stand-ins and a
-    /// file service on a scratch directory).
-    pub fn with_mail_tools_and_files_over(
+    /// Mail tools built by the caller (tests: over loopback stand-ins of the
+    /// mail servers and the Gmail API, with a file service on a scratch
+    /// directory).
+    pub fn with_built_mail_tools(
         mut self,
-        mailboxes: Arc<dyn crate::application::credential_service::ToolMailboxSource>,
-        connector: Arc<dyn crate::infrastructure::mail::MailConnector>,
-        files: crate::application::tools::builtin_mail::MailFiles,
+        tools: crate::application::tools::builtin_mail::MailTools,
     ) -> Self {
-        self.mail_tools = Some(Arc::new(
-            crate::application::tools::builtin_mail::MailTools::with_connector(
-                mailboxes, connector,
-            )
-            .with_files(files),
-        ));
+        self.mail_tools = Some(Arc::new(tools));
         self
     }
 

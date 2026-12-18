@@ -33,6 +33,7 @@ use aegis_orchestrator_core::domain::node_config::{NodeConfigManifest, OAuthProv
 use aegis_orchestrator_core::domain::secrets::{AccessContext, SensitiveString};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus};
+use aegis_orchestrator_core::infrastructure::mail::gmail_api::GmailApi;
 use aegis_orchestrator_core::infrastructure::mail::{
     MailAuth, MailProtocol, MailTarget, SessionMailboxProbe,
 };
@@ -884,6 +885,9 @@ struct GoogleConnect {
     imap: MailboxStandIn,
     smtp: StandIn,
     connector: Arc<RedirectConnector>,
+    /// The Gmail API stand-in's `users.getProfile`, answering the account
+    /// for the accepted token.
+    profile: mockito::Mock,
     outcome: anyhow::Result<CredentialBindingId>,
 }
 
@@ -907,13 +911,22 @@ async fn google_connect(
         .with_body(token_body.to_string())
         .create_async()
         .await;
+    let profile = server
+        .mock("GET", "/gmail/v1/users/me/profile")
+        .match_header("authorization", format!("Bearer {accepted_token}").as_str())
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({"emailAddress": GOOGLE_ADDRESS}).to_string())
+        .create_async()
+        .await;
     let imap = imap_xoauth2_standin(GOOGLE_ADDRESS, accepted_token, Vec::new(), "\\*").await;
     let smtp = smtp_xoauth2_standin(GOOGLE_ADDRESS, accepted_token).await;
     let connector = Arc::new(RedirectConnector::new(imap.standin.addr, smtp.addr));
     let mut h = harness(google_mail_registry(format!("{}/token", server.url())));
-    h.service = h
-        .service
-        .with_mailbox_probe(Arc::new(SessionMailboxProbe::new(connector.clone())));
+    h.service = h.service.with_mailbox_probe(Arc::new(
+        SessionMailboxProbe::new(connector.clone())
+            .with_gmail_api(GmailApi::with_base(server.url())),
+    ));
     if let Some(url) = userinfo {
         h.service = h.service.with_mail_userinfo_url(url);
     }
@@ -938,6 +951,7 @@ async fn google_connect(
         imap,
         smtp,
         connector,
+        profile,
         outcome,
     }
 }
@@ -995,7 +1009,7 @@ fn actor(tenant: &TenantId) -> ToolCallActor<'_> {
 }
 
 #[tokio::test]
-async fn a_callback_granted_the_mail_scope_stores_googles_settings_after_both_servers_accept_xoauth2(
+async fn a_callback_granted_the_mail_scope_stores_googles_settings_after_imap_and_the_gmail_api_accept_the_token(
 ) {
     let mut server = mockito::Server::new_async().await;
     let c = google_connect(
@@ -1007,29 +1021,24 @@ async fn a_callback_granted_the_mail_scope_stores_googles_settings_after_both_se
     .await;
     assert_eq!(
         c.connector.admitted(),
-        vec![
-            MailTarget {
-                protocol: MailProtocol::Imap,
-                host: "imap.gmail.com".to_string(),
-                port: 993,
-                security: MailSecurity::Tls,
-            },
-            MailTarget {
-                protocol: MailProtocol::Smtp,
-                host: "smtp.gmail.com".to_string(),
-                port: 465,
-                security: MailSecurity::Tls,
-            },
-        ],
-        "the check did not reach Google's IMAP and SMTP endpoints"
+        vec![MailTarget {
+            protocol: MailProtocol::Imap,
+            host: "imap.gmail.com".to_string(),
+            port: 993,
+            security: MailSecurity::Tls,
+        }],
+        "the check did not reach Google's IMAP endpoint alone"
     );
     let sasl = xoauth2_string(GOOGLE_ADDRESS, GOOGLE_TOKEN);
     assert_eq!(
         c.imap.standin.sasl(),
-        vec![sasl.clone()],
+        vec![sasl],
         "IMAP did not see XOAUTH2"
     );
-    assert_eq!(c.smtp.sasl(), vec![sasl], "SMTP did not see XOAUTH2");
+    assert!(
+        c.profile.matched_async().await,
+        "the Gmail API's profile was not read with the token"
+    );
     let id = c
         .outcome
         .unwrap_or_else(|e| panic!("the connect did not complete: {e:#}"));
@@ -1046,8 +1055,39 @@ async fn a_callback_granted_the_mail_scope_stores_googles_settings_after_both_se
         c.imap.commands().iter().any(|l| l == "A2 SELECT INBOX"),
         "the check did not select the inbox"
     );
-    assert!(!smtp_submitted_a_message(&c.smtp.commands()));
+    assert_eq!(c.smtp.connections(), 0, "the check opened an SMTP session");
     assert!(token_written(&c.h, &id).await);
+}
+
+/// An OAuth mailbox sends through the Gmail API, never SMTP (ADR-125's
+/// Update of 2026-12-17): the connect checks IMAP by XOAUTH2 and the Gmail
+/// API's profile on the token, and opens no SMTP session, so a host whose
+/// provider drops SMTP ports still connects a Google mailbox.
+#[tokio::test]
+async fn a_google_connect_checks_imap_and_the_gmail_api_and_never_smtp() {
+    let mut server = mockito::Server::new_async().await;
+    let c = google_connect(
+        &mut server,
+        google_token_body(Some(GOOGLE_ADDRESS), 3600),
+        GOOGLE_TOKEN,
+        None,
+    )
+    .await;
+    let mut wrong = Vec::new();
+    if let Err(e) = &c.outcome {
+        wrong.push(format!("the connect did not complete: {e:#}"));
+    }
+    if !c.profile.matched_async().await {
+        wrong.push("the Gmail API's profile was not checked with the token".to_string());
+    }
+    let admitted: Vec<MailProtocol> = c.connector.admitted().iter().map(|t| t.protocol).collect();
+    if admitted != vec![MailProtocol::Imap] {
+        wrong.push(format!("the check admitted {admitted:?}, not IMAP alone"));
+    }
+    if c.smtp.connections() != 0 {
+        wrong.push("the check opened an SMTP session".to_string());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[tokio::test]

@@ -537,7 +537,7 @@ impl MailConnector for RedirectConnector {
         self.admitted.lock().unwrap().push(target.clone());
         let addr = match target.protocol {
             MailProtocol::Imap => self.imap,
-            MailProtocol::Smtp => self.smtp,
+            MailProtocol::Smtp | MailProtocol::GmailApi => self.smtp,
         };
         Ok(AdmittedTarget {
             target,
@@ -591,6 +591,9 @@ pub struct StoredMessage {
     pub internal_date: String,
     /// The whole message, CRLF line endings.
     pub raw: String,
+    /// Gmail's thread id for the message, which `UID FETCH` answers as
+    /// `X-GM-THRID` when asked (Gmail's IMAP extension `X-GM-EXT-1`).
+    pub gm_thrid: Option<u64>,
 }
 
 impl StoredMessage {
@@ -610,7 +613,14 @@ impl StoredMessage {
             flags: flags.iter().map(|f| f.to_string()).collect(),
             internal_date: internal_date.to_string(),
             raw,
+            gm_thrid: None,
         }
+    }
+
+    /// The message with Gmail's thread id `thrid`.
+    pub fn with_gm_thrid(mut self, thrid: u64) -> Self {
+        self.gm_thrid = Some(thrid);
+        self
     }
 }
 
@@ -1245,6 +1255,7 @@ async fn mailbox_standin(
                                         flags,
                                         internal_date: "07-Oct-2026 22:00:00 +0000".to_string(),
                                         raw: message,
+                                        gm_thrid: None,
                                     });
                                     reply.extend(
                                         format!(
@@ -1326,6 +1337,11 @@ async fn mailbox_standin(
                                             reply.extend(
                                                 format!(" RFC822.SIZE {}", m.raw.len()).bytes(),
                                             );
+                                        }
+                                        if let (true, Some(thrid)) =
+                                            (upper.contains("X-GM-THRID"), m.gm_thrid)
+                                        {
+                                            reply.extend(format!(" X-GM-THRID {thrid}").bytes());
                                         }
                                         if upper.contains("BODY.PEEK[]") || whole_unpeeked {
                                             reply.extend(
@@ -1753,6 +1769,7 @@ async fn submission_standin(
                                         flags: vec!["\\Seen".to_string()],
                                         internal_date: "07-Oct-2026 22:00:00 +0000".to_string(),
                                         raw: data.clone(),
+                                        gm_thrid: None,
                                     });
                                 }
                             }

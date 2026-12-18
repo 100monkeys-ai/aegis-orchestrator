@@ -100,6 +100,8 @@ pub(super) fn field(protocol: MailProtocol, host: bool) -> &'static str {
         (MailProtocol::Imap, false) => "imap_port",
         (MailProtocol::Smtp, true) => "smtp_host",
         (MailProtocol::Smtp, false) => "smtp_port",
+        // The Gmail API's host is fixed and never passes through the guard.
+        (MailProtocol::GmailApi, _) => "gmail_api",
     }
 }
 
@@ -108,6 +110,11 @@ pub(super) fn check_port(protocol: MailProtocol, port: u16) -> Result<(), String
     let (allowed, names) = match protocol {
         MailProtocol::Imap => (&IMAP_PORTS, "993 or 143"),
         MailProtocol::Smtp => (&SMTP_PORTS, "465 or 587"),
+        MailProtocol::GmailApi => {
+            return Err(
+                "the Gmail API is reached at its fixed host, never through a mail port".to_string(),
+            )
+        }
     };
     if allowed.contains(&port) {
         Ok(())
