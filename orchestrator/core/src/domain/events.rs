@@ -1438,6 +1438,21 @@ pub enum IamEvent {
         to_profile: Option<uuid::Uuid>,
         changed_at: DateTime<Utc>,
     },
+
+    // ─── MCP connections ──────────────────────────────────────────────────────
+    /// The person changed the workspace or profile of an MCP client they
+    /// connected by OAuth (Zaru ADR-0088 O6), in the shape of
+    /// [`IamEvent::ApiKeyChanged`].
+    McpConnectionChanged {
+        connection_id: uuid::Uuid,
+        user_id: String,
+        client_id: String,
+        from_workspace: String,
+        to_workspace: String,
+        from_profile: Option<uuid::Uuid>,
+        to_profile: Option<uuid::Uuid>,
+        changed_at: DateTime<Utc>,
+    },
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

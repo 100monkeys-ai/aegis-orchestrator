@@ -90,6 +90,26 @@ impl TokenClaims {
     }
 }
 
+/// The client scope every MCP client connected by OAuth holds (Zaru
+/// ADR-0088 O4): a token whose `scope` names it is a connection's.
+pub const CONNECTION_SCOPE: &str = "zaru-mcp";
+
+/// The one route besides the SEAL routes a connection's token reaches.
+pub const CONNECTION_RESOLVE_PATH: &str = "/v1/mcp-connections/resolve";
+
+/// Whether a token's `scope` claim makes it a connection's.
+pub fn is_connection_scope(scope: &str) -> bool {
+    scope.split_whitespace().any(|s| s == CONNECTION_SCOPE)
+}
+
+/// Whether this middleware refuses a valid token with `scope` on `path`: a
+/// connection's token reaches its resolve route only (the SEAL routes are
+/// exempt and authenticate it themselves), as an `aegis_*` key reaches
+/// none of these routes.
+pub fn refuses_connection_token(path: &str, scope: &str) -> bool {
+    is_connection_scope(scope) && path != CONNECTION_RESOLVE_PATH
+}
+
 /// Paths exempt from IAM/OIDC JWT auth.
 /// These endpoints use other auth mechanisms (SEAL attestation, HMAC, or are unauthenticated).
 const EXEMPT_PATH_PREFIXES: &[&str] = &[
@@ -162,7 +182,15 @@ async fn attach_jwt_identity_if_valid(
         return;
     }
     match iam_service.validate_token(&token).await {
-        Ok(validated) => {
+        Ok(validated)
+            if !is_connection_scope(
+                validated
+                    .raw_claims
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+            ) =>
+        {
             request.extensions_mut().insert(validated.identity);
             let scope_str = validated
                 .raw_claims
@@ -174,6 +202,9 @@ async fn attach_jwt_identity_if_valid(
             request
                 .extensions_mut()
                 .insert(TokenClaims(validated.raw_claims));
+        }
+        Ok(_) => {
+            warn!(route = %route, "an MCP connection's token attaches no identity here");
         }
         Err(e) => {
             warn!(route = %route, error = %e, "HTTP JWT validation failed");
@@ -250,6 +281,10 @@ pub async fn iam_auth_middleware(
                 .get("scope")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            if refuses_connection_token(&path, scope_str) {
+                warn!(route = %route, "an MCP connection's token refused outside its routes");
+                return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+            }
             let scopes: Vec<String> = scope_str.split_whitespace().map(String::from).collect();
             request.extensions_mut().insert(ScopeGuard(scopes));
             request
@@ -269,6 +304,21 @@ pub async fn iam_auth_middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Zaru ADR-0088 O6: a connection's token is refused on every route
+    /// this middleware guards but its resolve route; Zaru Web's is not.
+    #[test]
+    fn a_connection_token_reaches_its_resolve_route_only() {
+        let conn = "openid zaru-mcp offline_access";
+        assert!(is_connection_scope(conn));
+        assert!(!is_connection_scope("openid profile agent:execute"));
+        assert!(!is_connection_scope("zaru-mcpx"));
+        assert!(!refuses_connection_token(CONNECTION_RESOLVE_PATH, conn));
+        assert!(refuses_connection_token("/v1/agents", conn));
+        assert!(refuses_connection_token("/v1/mcp-connections", conn));
+        assert!(refuses_connection_token("/v1/api-keys", conn));
+        assert!(!refuses_connection_token("/v1/agents", "openid agent:list"));
+    }
 
     #[test]
     fn exempt_paths_recognized() {

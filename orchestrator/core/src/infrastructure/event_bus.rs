@@ -570,6 +570,7 @@ impl DomainEvent {
                 IamEvent::JwksCacheRefreshed { refreshed_at, .. } => *refreshed_at,
                 IamEvent::JwksCacheRefreshFailed { failed_at, .. } => *failed_at,
                 IamEvent::ApiKeyChanged { changed_at, .. } => *changed_at,
+                IamEvent::McpConnectionChanged { changed_at, .. } => *changed_at,
             },
             DomainEvent::Secrets(event) => match event {
                 SecretEvent::SecretRetrieved { retrieved_at, .. } => *retrieved_at,
@@ -833,6 +834,7 @@ impl DomainEvent {
                 IamEvent::JwksCacheRefreshed { .. } => "jwks_cache_refreshed",
                 IamEvent::JwksCacheRefreshFailed { .. } => "jwks_cache_refresh_failed",
                 IamEvent::ApiKeyChanged { .. } => "api_key_changed",
+                IamEvent::McpConnectionChanged { .. } => "mcp_connection_changed",
             },
             DomainEvent::Secrets(event) => match event {
                 SecretEvent::SecretRetrieved { .. } => "secret_retrieved",

@@ -1,0 +1,120 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! The `mcp_connections` and `mcp_registered_clients` tables, for tests
+//! (Zaru ADR-0088 O6).
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
+use aegis_orchestrator_core::infrastructure::repositories::postgres_mcp_connection::McpConnectionRow;
+
+use crate::daemon::handlers::mcp_connections::McpConnectionStore;
+
+#[derive(Default)]
+pub(crate) struct Connections {
+    pub(crate) rows: Mutex<Vec<McpConnectionRow>>,
+    pub(crate) seen: Mutex<HashMap<(String, String), DateTime<Utc>>>,
+}
+
+#[async_trait::async_trait]
+impl McpConnectionStore for Connections {
+    async fn list_for_user(&self, user_id: &str) -> Result<Vec<McpConnectionRow>, String> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.user_id == user_id)
+            .cloned()
+            .collect())
+    }
+    async fn latest(
+        &self,
+        user_id: &str,
+        client_id: &str,
+    ) -> Result<Option<McpConnectionRow>, String> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.user_id == user_id && r.client_id == client_id)
+            .max_by_key(|r| r.created_at)
+            .cloned())
+    }
+    async fn record(&self, row: &McpConnectionRow) -> Result<McpConnectionRow, String> {
+        let mut rows = self.rows.lock().unwrap();
+        if let Some(held) = rows.iter().find(|r| {
+            r.user_id == row.user_id && r.client_id == row.client_id && r.revoked_at.is_none()
+        }) {
+            return Ok(held.clone());
+        }
+        rows.push(row.clone());
+        Ok(row.clone())
+    }
+    async fn touch(&self, id: Uuid) -> Result<(), String> {
+        for r in self.rows.lock().unwrap().iter_mut().filter(|r| r.id == id) {
+            r.last_used_at = Some(Utc::now());
+        }
+        Ok(())
+    }
+    async fn set_choice(
+        &self,
+        id: Uuid,
+        user_id: &str,
+        workspace: &str,
+        profile_id: Option<Uuid>,
+    ) -> Result<bool, String> {
+        let mut rows = self.rows.lock().unwrap();
+        match rows
+            .iter_mut()
+            .find(|r| r.id == id && r.user_id == user_id && r.revoked_at.is_none())
+        {
+            Some(r) => {
+                r.workspace_tenant_id = workspace.to_string();
+                r.profile_id = profile_id;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+    async fn revoke(&self, id: Uuid, user_id: &str) -> Result<Option<McpConnectionRow>, String> {
+        let mut rows = self.rows.lock().unwrap();
+        match rows
+            .iter_mut()
+            .find(|r| r.id == id && r.user_id == user_id && r.revoked_at.is_none())
+        {
+            Some(r) => {
+                r.revoked_at = Some(Utc::now());
+                Ok(Some(r.clone()))
+            }
+            None => Ok(None),
+        }
+    }
+    async fn client_in_use(&self, client_id: &str) -> Result<bool, String> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.client_id == client_id && r.revoked_at.is_none()))
+    }
+    async fn first_seen(&self, realm: &str, client_id: &str) -> Result<DateTime<Utc>, String> {
+        Ok(*self
+            .seen
+            .lock()
+            .unwrap()
+            .entry((realm.to_string(), client_id.to_string()))
+            .or_insert_with(Utc::now))
+    }
+    async fn forget_client(&self, realm: &str, client_id: &str) -> Result<(), String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .remove(&(realm.to_string(), client_id.to_string()));
+        Ok(())
+    }
+}

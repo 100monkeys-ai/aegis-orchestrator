@@ -416,6 +416,21 @@ async fn authenticate_attest_request(
         realm = %validated.identity.realm_slug,
         "JWT validated successfully"
     );
+    match connection_attest(
+        state.mcp_connections.as_deref(),
+        state
+            .keycloak_admin
+            .as_deref()
+            .map(|k| k as &dyn crate::daemon::handlers::mcp_connections::ConnectionKeycloak),
+        &validated.identity,
+        &validated.raw_claims,
+    )
+    .await
+    {
+        ConnectionAttest::NotAConnection => {}
+        ConnectionAttest::Refused => return None,
+        ConnectionAttest::Caller(caller, credential) => return Some((*caller, credential)),
+    }
     Some((
         AttestCaller {
             identity: validated.identity,
@@ -424,6 +439,65 @@ async fn authenticate_attest_request(
         },
         AttestingCredential::Interactive,
     ))
+}
+
+/// What a validated JWT attests as when it may be an MCP connection's
+/// (Zaru ADR-0088 O6).
+pub(crate) enum ConnectionAttest {
+    /// Not a connection's token: the person's own session.
+    NotAConnection,
+    /// A connection's token that may not attest: revoked in Zaru after it
+    /// was issued, or no store to resolve it in.
+    Refused,
+    /// A connection's token: the session acts in the connection's
+    /// workspace, as an API key's does, with its profile. Boxed: the
+    /// caller is far larger than the other variants.
+    Caller(Box<AttestCaller>, AttestingCredential),
+}
+
+/// Resolve a validated JWT's connection, as `/v1/mcp-connections/resolve`
+/// does, for `/v1/seal/attest` and `/v1/seal/tools`.
+pub(crate) async fn connection_attest(
+    store: Option<&dyn crate::daemon::handlers::mcp_connections::McpConnectionStore>,
+    keycloak: Option<&dyn crate::daemon::handlers::mcp_connections::ConnectionKeycloak>,
+    identity: &UserIdentity,
+    claims: &serde_json::Value,
+) -> ConnectionAttest {
+    use crate::daemon::handlers::mcp_connections::{
+        connection_for_call, ConnectionCaller, ConnectionLookup,
+    };
+    let Some(caller) = ConnectionCaller::from_claims(identity, claims) else {
+        return ConnectionAttest::NotAConnection;
+    };
+    let Some(store) = store else {
+        tracing::warn!(
+            target: "aegis::seal::attest",
+            "a connection token cannot attest: no connection store"
+        );
+        return ConnectionAttest::Refused;
+    };
+    match connection_for_call(store, keycloak, &caller).await {
+        Ok(ConnectionLookup::Active(row)) => {
+            if let Err(e) = store.touch(row.id).await {
+                tracing::warn!(error = %e, "a connection's last use could not be noted");
+            }
+            ConnectionAttest::Caller(
+                Box::new(AttestCaller {
+                    identity: identity.clone(),
+                    escalation: None,
+                    key_workspace: Some(row.workspace_tenant_id),
+                }),
+                AttestingCredential::ApiKey {
+                    profile: row.profile_id,
+                },
+            )
+        }
+        Ok(ConnectionLookup::Revoked) => ConnectionAttest::Refused,
+        Err(e) => {
+            tracing::warn!(target: "aegis::seal::attest", error = %e, "a connection could not be resolved");
+            ConnectionAttest::Refused
+        }
+    }
 }
 
 /// The credential an `aegis_*` key attests a session as (Zaru ADR-0071
@@ -1640,6 +1714,10 @@ mod attest_execution_binding_tests;
 #[cfg(test)]
 #[path = "seal_attest_team_tests.rs"]
 mod seal_attest_team_tests;
+
+#[cfg(test)]
+#[path = "seal_attest_connection_tests.rs"]
+mod seal_attest_connection_tests;
 
 #[cfg(test)]
 #[path = "key_workspace_seal_tests.rs"]
