@@ -85,13 +85,22 @@ fn tenant_tier_of(tier: ZaruTier) -> TenantTier {
     }
 }
 
-/// [`TenantQuotaService::resolve_tier`]: a person's own tenant is held to
-/// its person's tier, any other to its own subscription's.
+/// [`TenantQuotaService::resolve_tier`]: the platform's own tenant is held
+/// to [`TenantTier::System`], which has no cap; a person's own tenant to its
+/// person's tier; any other to its own subscription's.
+///
+/// `aegis-system` is the platform's tenant, not a customer, and ADR-056 and
+/// ADR-112's quotas are a customer's plan limits (ADR-112, Update of
+/// 2026-12-12; Jeshua, 2026-12-12: "Make the coherent decisions for the
+/// open items based on practice and provenance.").
 pub(crate) async fn quota_tier(
     person_tiers: &dyn PersonTiers,
     billing_repo: &dyn BillingRepository,
     tenant_id: &TenantId,
 ) -> Result<TenantTier, QuotaError> {
+    if tenant_id.is_system() {
+        return Ok(TenantTier::System);
+    }
     match tier_of_personal_tenant(person_tiers, tenant_id)
         .await
         .map_err(|e| QuotaError::Repository(e.to_string()))?
@@ -224,10 +233,10 @@ impl TenantQuotaService {
 // Tests — single source of truth for tier is tenant_subscriptions.tier.
 // ============================================================================
 
+/// In-memory tenant and billing repositories for tests of the quota service
+/// and of the services that call it.
 #[cfg(test)]
-mod tests {
-    use super::*;
-
+pub(crate) mod test_support {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -235,18 +244,20 @@ mod tests {
     use chrono::{DateTime, Utc};
 
     use crate::domain::billing::{SubscriptionStatus, TenantSubscription};
-    use crate::domain::repository::RepositoryError;
-    use crate::domain::tenancy::{Tenant, TenantStatus};
+    use crate::domain::repository::{RepositoryError, TenantRepository};
+    use crate::domain::tenancy::{Tenant, TenantStatus, TenantTier};
+    use crate::domain::tenant::TenantId;
+    use crate::infrastructure::repositories::BillingRepository;
 
     // ── In-memory fakes ─────────────────────────────────────────────────────
 
     #[derive(Default)]
-    struct FakeTenantRepo {
+    pub(crate) struct FakeTenantRepo {
         rows: Mutex<Vec<Tenant>>,
     }
 
     impl FakeTenantRepo {
-        fn with_tenant(tenant: Tenant) -> Self {
+        pub(crate) fn with_tenant(tenant: Tenant) -> Self {
             Self {
                 rows: Mutex::new(vec![tenant]),
             }
@@ -280,12 +291,17 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct FakeBillingRepo {
+    pub(crate) struct FakeBillingRepo {
         subs: Mutex<HashMap<String, TenantSubscription>>,
     }
 
     impl FakeBillingRepo {
-        fn set(&self, tenant_id: &TenantId, tier: TenantTier, status: SubscriptionStatus) {
+        pub(crate) fn set(
+            &self,
+            tenant_id: &TenantId,
+            tier: TenantTier,
+            status: SubscriptionStatus,
+        ) {
             let sub = TenantSubscription {
                 tenant_id: tenant_id.clone(),
                 stripe_customer_id: "cus_test".into(),
@@ -369,7 +385,7 @@ mod tests {
         }
     }
 
-    fn mk_tenant(slug: &TenantId) -> Tenant {
+    pub(crate) fn mk_tenant(slug: &TenantId) -> Tenant {
         Tenant::new(
             slug.clone(),
             "Test".into(),
@@ -377,6 +393,17 @@ mod tests {
             format!("tenant-{}/", slug.as_str()),
         )
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use async_trait::async_trait;
+
+    use crate::domain::billing::SubscriptionStatus;
+
+    use super::test_support::{mk_tenant, FakeBillingRepo, FakeTenantRepo};
 
     /// Business subscription → tier is Business → max_agents = 200.
     /// Exercises the production tier-resolution helper `resolve_tier_from_subscription`,
@@ -490,5 +517,89 @@ mod tests {
         billing.set(&team, TenantTier::Pro, SubscriptionStatus::Active);
         let tier = quota_tier(&PersonTierTable, &billing, &team).await.unwrap();
         assert_eq!(tier, TenantTier::Pro);
+    }
+
+    // ── The platform's own tenant has no quota (2026-12-12) ────────────────
+    //
+    // Jeshua, 2026-12-12: "Make the coherent decisions for the open items
+    // based on practice and provenance." The zaru-fleet coordinator's
+    // decision under it: `aegis-system` is the platform's own tenant, not a
+    // customer, and ADR-056 and ADR-112's quotas are a customer's plan
+    // limits, so it is exempt (ADR-112, Update of 2026-12-12).
+
+    #[tokio::test]
+    async fn the_system_tenant_is_held_to_the_system_tier_without_a_subscription() {
+        let tier = quota_tier(
+            &PersonTierTable,
+            &FakeBillingRepo::default(),
+            &TenantId::system(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tier, TenantTier::System);
+    }
+
+    #[tokio::test]
+    async fn the_system_tenant_is_held_to_the_system_tier_whatever_its_subscription() {
+        let billing = FakeBillingRepo::default();
+        billing.set(
+            &TenantId::system(),
+            TenantTier::Free,
+            SubscriptionStatus::Active,
+        );
+        let tier = quota_tier(&PersonTierTable, &billing, &TenantId::system())
+            .await
+            .unwrap();
+        assert_eq!(tier, TenantTier::System);
+    }
+
+    #[tokio::test]
+    async fn the_system_tenant_passes_both_checks_past_every_customer_cap() {
+        use crate::infrastructure::repositories::{
+            InMemoryAgentRepository, InMemoryExecutionRepository,
+        };
+        let system = TenantId::system();
+        let agents = Arc::new(InMemoryAgentRepository::new());
+        let service = TenantQuotaService::new(
+            Arc::new(FakeTenantRepo::with_tenant(mk_tenant(&system))),
+            Arc::new(FakeBillingRepo::default()),
+            Arc::new(PersonTierTable),
+            agents.clone(),
+            Arc::new(InMemoryExecutionRepository::new()),
+            Arc::new(EventBus::new(16)),
+        );
+        // One more active agent than a Free tenant may have.
+        use crate::domain::repository::AgentRepository;
+        for i in 0..=TenantQuotas::for_tier(&TenantTier::Free).max_agents {
+            let manifest: crate::domain::agent::AgentManifest = serde_yaml::from_str(&format!(
+                "apiVersion: 100monkeys.ai/v1\nkind: Agent\nmetadata:\n  name: builtin-{i}\n  version: 1.0.0\nspec:\n  runtime:\n    language: python\n    version: \"3.11\"\n"
+            ))
+            .unwrap();
+            agents
+                .save_for_tenant(&system, &crate::domain::agent::Agent::new(manifest))
+                .await
+                .unwrap();
+        }
+        assert!(agents.count_active(&system).await.unwrap() > 5);
+        let enterprise_cap = TenantQuotas::for_tier(&TenantTier::Enterprise).max_agents as u64;
+        assert!(TenantQuotas::for_tier(&TenantTier::System).max_agents as u64 > enterprise_cap);
+        service
+            .check_agent_quota(&system)
+            .await
+            .expect("no agent cap");
+        service
+            .check_execution_quota(&system)
+            .await
+            .expect("no execution cap");
+    }
+
+    #[tokio::test]
+    async fn a_customer_tenant_without_a_subscription_is_still_free() {
+        let other = TenantId::consumer();
+        assert!(!other.is_system());
+        let tier = quota_tier(&PersonTierTable, &FakeBillingRepo::default(), &other)
+            .await
+            .unwrap();
+        assert_eq!(tier, TenantTier::Free);
     }
 }

@@ -63,6 +63,21 @@ impl StandardAgentLifecycleService {
         self
     }
 
+    /// The tenant's `max_agents` cap (ADR-056), checked only before a deploy
+    /// that adds an active agent: a new name, a tenant's new version (a new
+    /// row, AEGIS ADR-148) or an archived row deployed again. An overwrite in
+    /// place and an update add none, so a tenant at or over its cap keeps
+    /// changing the agents it has.
+    async fn check_adds_an_agent(&self, tenant_id: &TenantId) -> Result<()> {
+        if let Some(quota_svc) = &self.quota_service {
+            quota_svc
+                .check_agent_quota(tenant_id)
+                .await
+                .map_err(|e| anyhow::anyhow!("quota_exceeded:{}", e))?;
+        }
+        Ok(())
+    }
+
     /// Save a new agent row of `manifest` in `scope` and announce it.
     async fn create_agent(
         &self,
@@ -219,14 +234,6 @@ impl AgentLifecycleService for StandardAgentLifecycleService {
         // that may retry whose bound does not fit two whole tries.
         refuse_a_bound_under_two_tries(tenant_id, &manifest)?;
 
-        // Quota check: ensure the tenant has not exceeded its max_agents limit (ADR-056).
-        if let Some(quota_svc) = &self.quota_service {
-            quota_svc
-                .check_agent_quota(tenant_id)
-                .await
-                .map_err(|e| anyhow::anyhow!("quota_exceeded:{}", e))?;
-        }
-
         // ADR-102: Only Operators and ServiceAccounts may register agents with aegis-system-* contexts.
         if let Some(ctx) = &manifest.spec.security_context {
             if ctx.starts_with("aegis-system-") {
@@ -278,6 +285,10 @@ impl AgentLifecycleService for StandardAgentLifecycleService {
                 );
             }
             // Preserve the existing scope on force-overwrite.
+            // An archived row deployed again is one more active agent.
+            if existing.status == crate::domain::agent::AgentStatus::Archived {
+                self.check_adds_an_agent(tenant_id).await?;
+            }
             let mut updated = existing.clone();
             updated.update_manifest(manifest);
             if updated.status == crate::domain::agent::AgentStatus::Archived {
@@ -327,12 +338,14 @@ impl AgentLifecycleService for StandardAgentLifecycleService {
             // the name's live row; the old version stays active, and the
             // tenant archives it when it chooses (AEGIS ADR-148; Jeshua,
             // 2026-10-16 02:48Z).
+            self.check_adds_an_agent(tenant_id).await?;
             return self
                 .create_agent(tenant_id, manifest, existing.scope.clone())
                 .await;
         }
 
         // No existing agent with this name — create a fresh one with the requested scope
+        self.check_adds_an_agent(tenant_id).await?;
         self.create_agent(tenant_id, manifest, scope).await
     }
 
@@ -909,5 +922,213 @@ spec:
         )
         .await
         .expect("900 s under one try is accepted on create");
+    }
+
+    // ── The agent cap counts only a deploy that adds an active agent ────────
+    //
+    // AEGIS ADR-056's `max_agents` bounds a tenant's active agents. A deploy
+    // that overwrites a row in place (the same name and version, `--force`)
+    // or a row's update adds none, so neither is refused at the cap; a new
+    // name, a tenant's new version (a new row, AEGIS ADR-148) and an archived
+    // version deployed again each add one, and are refused there.
+
+    struct FreeTiers;
+
+    #[async_trait::async_trait]
+    impl crate::application::person_tier::PersonTiers for FreeTiers {
+        async fn tier_of(
+            &self,
+            _user_id: &str,
+        ) -> Result<crate::domain::iam::ZaruTier, crate::application::person_tier::PersonTierError>
+        {
+            Ok(crate::domain::iam::ZaruTier::Free)
+        }
+    }
+
+    /// A Free person's tenant (cap 5) holding `active` active agents named
+    /// `a0`..; the service enforces the cap.
+    async fn at_cap(
+        active: usize,
+    ) -> (
+        StandardAgentLifecycleService,
+        Arc<InMemoryAgentRepository>,
+        TenantId,
+        Vec<AgentId>,
+    ) {
+        use crate::application::tenant_quota::test_support::{
+            mk_tenant, FakeBillingRepo, FakeTenantRepo,
+        };
+        let tenant = TenantId::for_consumer_user("66666666-2222-3333-4444-555555555555").unwrap();
+        let repo = Arc::new(InMemoryAgentRepository::new());
+        let bus = Arc::new(crate::infrastructure::event_bus::EventBus::new(64));
+        let quota = Arc::new(TenantQuotaService::new(
+            Arc::new(FakeTenantRepo::with_tenant(mk_tenant(&tenant))),
+            Arc::new(FakeBillingRepo::default()),
+            Arc::new(FreeTiers),
+            repo.clone(),
+            Arc::new(crate::infrastructure::repositories::InMemoryExecutionRepository::new()),
+            bus.clone(),
+        ));
+        let svc = StandardAgentLifecycleService::new(
+            repo.clone(),
+            bus,
+            Arc::new(InMemorySecurityContextRepository::new()),
+        )
+        .with_quota_service(quota);
+        let mut ids = Vec::new();
+        for i in 0..active {
+            let id = svc
+                .deploy_agent_for_tenant(
+                    &tenant,
+                    manifest(&format!("a{i}"), "1.0.0"),
+                    false,
+                    AgentScope::Tenant,
+                    None,
+                )
+                .await
+                .expect("under the cap");
+            ids.push(id);
+        }
+        (svc, repo, tenant, ids)
+    }
+
+    fn refused_at_cap(result: Result<AgentId>) {
+        let err = result.expect_err("refused at the cap").to_string();
+        assert!(err.starts_with("quota_exceeded:"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_force_overwrite_at_the_cap_is_not_refused() {
+        let (svc, repo, tenant, ids) = at_cap(5).await;
+        let id = svc
+            .deploy_agent_for_tenant(
+                &tenant,
+                manifest("a0", "1.0.0"),
+                true,
+                AgentScope::Tenant,
+                None,
+            )
+            .await
+            .expect("an overwrite adds no agent");
+        assert_eq!(id, ids[0], "the row is overwritten in place");
+        assert_eq!(repo.count_active(&tenant).await.unwrap(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_over_the_cap_can_still_overwrite_its_agents() {
+        let (svc, repo, tenant, ids) = at_cap(5).await;
+        // A sixth agent from before the cap was enforced.
+        let mut extra = repo
+            .find_by_id_for_tenant(&tenant, ids[0])
+            .await
+            .unwrap()
+            .unwrap();
+        extra.id = AgentId::new();
+        extra.name = "legacy".to_string();
+        extra.manifest.metadata.name = "legacy".to_string();
+        repo.save_for_tenant(&tenant, &extra).await.unwrap();
+        assert_eq!(repo.count_active(&tenant).await.unwrap(), 6);
+        svc.deploy_agent_for_tenant(
+            &tenant,
+            manifest("legacy", "1.0.0"),
+            true,
+            AgentScope::Tenant,
+            None,
+        )
+        .await
+        .expect("an overwrite over the cap adds no agent");
+    }
+
+    #[tokio::test]
+    async fn an_update_at_the_cap_is_not_refused() {
+        let (svc, _repo, tenant, ids) = at_cap(5).await;
+        svc.update_agent_for_tenant(&tenant, ids[1], manifest("a1", "1.0.1"))
+            .await
+            .expect("an update adds no agent");
+    }
+
+    #[tokio::test]
+    async fn a_new_agent_at_the_cap_is_refused() {
+        let (svc, repo, tenant, _) = at_cap(5).await;
+        refused_at_cap(
+            svc.deploy_agent_for_tenant(
+                &tenant,
+                manifest("new", "1.0.0"),
+                false,
+                AgentScope::Tenant,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(repo.count_active(&tenant).await.unwrap(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_new_version_at_the_cap_is_refused_because_it_is_a_new_row() {
+        let (svc, repo, tenant, _) = at_cap(5).await;
+        refused_at_cap(
+            svc.deploy_agent_for_tenant(
+                &tenant,
+                manifest("a2", "2.0.0"),
+                false,
+                AgentScope::Tenant,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(repo.count_active(&tenant).await.unwrap(), 5);
+    }
+
+    #[tokio::test]
+    async fn an_archived_version_deployed_again_at_the_cap_is_refused() {
+        let (svc, repo, tenant, ids) = at_cap(5).await;
+        let mut archived = repo
+            .find_by_id_for_tenant(&tenant, ids[3])
+            .await
+            .unwrap()
+            .unwrap();
+        archived.archive();
+        repo.save_for_tenant(&tenant, &archived).await.unwrap();
+        // Back to the cap with another agent.
+        svc.deploy_agent_for_tenant(
+            &tenant,
+            manifest("b", "1.0.0"),
+            false,
+            AgentScope::Tenant,
+            None,
+        )
+        .await
+        .expect("four active, one more fits");
+        refused_at_cap(
+            svc.deploy_agent_for_tenant(
+                &tenant,
+                manifest("a3", "1.0.0"),
+                true,
+                AgentScope::Tenant,
+                None,
+            )
+            .await,
+        );
+        let still = repo
+            .find_by_id_for_tenant(&tenant, ids[3])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still.status, crate::domain::agent::AgentStatus::Archived);
+    }
+
+    #[tokio::test]
+    async fn under_the_cap_a_new_agent_is_deployed() {
+        let (svc, repo, tenant, _) = at_cap(4).await;
+        svc.deploy_agent_for_tenant(
+            &tenant,
+            manifest("fifth", "1.0.0"),
+            false,
+            AgentScope::Tenant,
+            None,
+        )
+        .await
+        .expect("the fifth fits");
+        assert_eq!(repo.count_active(&tenant).await.unwrap(), 5);
     }
 }
