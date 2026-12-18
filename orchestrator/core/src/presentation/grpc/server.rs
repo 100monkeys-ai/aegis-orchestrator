@@ -1684,7 +1684,36 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<InvokeOutputHandlerRequest>,
     ) -> Result<Response<InvokeOutputHandlerResponse>, Status> {
+        // Only the workflow worker's service account dispatches output
+        // handlers, and it acts in the tenant it delegates to by
+        // `x-tenant-id`. The body's `tenant_id` is never trusted on its own:
+        // one that names any other tenant is refused.
+        let auth = self
+            .authorize(&request, "/aegis.v1.AegisRuntime/InvokeOutputHandler")
+            .await?;
+        let derived_tenant = match &auth {
+            Some((identity, _, _)) => {
+                if !matches!(identity.identity_kind, IdentityKind::ServiceAccount { .. }) {
+                    return Err(Status::permission_denied(
+                        "InvokeOutputHandler is callable only by a service account",
+                    ));
+                }
+                Some(Self::tenant_id_from_request(Some(identity), &request))
+            }
+            None => None,
+        };
         let req = request.into_inner();
+
+        let tenant_id = match derived_tenant {
+            Some(derived) => {
+                if !req.tenant_id.is_empty() && req.tenant_id != derived.as_str() {
+                    return Err(Status::permission_denied("tenant mismatch"));
+                }
+                derived
+            }
+            None => TenantId::new(&req.tenant_id)
+                .map_err(|e| Status::invalid_argument(format!("Invalid tenant_id: {e}")))?,
+        };
 
         let handler_config: crate::domain::output_handler::OutputHandlerConfig =
             serde_json::from_str(&req.handler_config_json).map_err(|e| {
@@ -1706,9 +1735,6 @@ impl AegisRuntime for AegisRuntimeService {
                     .map_err(|e| Status::invalid_argument(format!("Invalid execution_id: {e}")))?,
             )
         };
-
-        let tenant_id = TenantId::new(&req.tenant_id)
-            .map_err(|e| Status::invalid_argument(format!("Invalid tenant_id: {e}")))?;
 
         match svc
             .invoke(
@@ -3758,8 +3784,8 @@ mod tests {
             ValidatedIdentityToken, ZaruTier,
         };
 
-        struct StaticIdentityProvider {
-            identity: UserIdentity,
+        pub(super) struct StaticIdentityProvider {
+            pub(super) identity: UserIdentity,
         }
 
         #[async_trait]
@@ -3897,6 +3923,473 @@ mod tests {
                 tonic::Code::PermissionDenied,
                 "expected PermissionDenied (tenant mismatch), got {:?}",
                 err.code()
+            );
+        }
+    }
+
+    /// security-audits/016: `invoke_output_handler` was the one AegisRuntime
+    /// method that never authorized its caller, and it took the tenant to run
+    /// an output handler in from the request body. It is now callable only by
+    /// a service account, in the tenant that account delegates to.
+    mod invoke_output_handler_auth {
+        use super::cortex_proxy_tenant_isolation::StaticIdentityProvider;
+        use super::*;
+        use crate::application::output_handler_service::{
+            OutputHandlerError, OutputHandlerService,
+        };
+        use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+        use crate::domain::output_handler::OutputHandlerConfig;
+
+        /// Records the tenant each dispatch was made in.
+        #[derive(Default)]
+        struct RecordingOutputHandler {
+            tenants: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl OutputHandlerService for RecordingOutputHandler {
+            async fn invoke(
+                &self,
+                _config: &OutputHandlerConfig,
+                _final_output: &str,
+                _parent_execution_id: Option<&ExecutionId>,
+                tenant_id: &TenantId,
+                _intent: Option<&str>,
+            ) -> std::result::Result<Option<String>, OutputHandlerError> {
+                self.tenants.lock().unwrap().push(tenant_id.to_string());
+                Ok(Some("dispatched".to_string()))
+            }
+        }
+
+        fn worker_service_account() -> UserIdentity {
+            UserIdentity {
+                sub: "service-account-aegis-temporal-worker".to_string(),
+                realm_slug: "aegis-system".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ServiceAccount {
+                    client_id: "aegis-temporal-worker".to_string(),
+                },
+            }
+        }
+
+        fn consumer_user() -> UserIdentity {
+            UserIdentity {
+                sub: "user-a-sub".to_string(),
+                realm_slug: "zaru-consumer".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ConsumerUser {
+                    zaru_tier: ZaruTier::Free,
+                    tenant_id: TenantId::for_consumer_user("user-a-sub").expect("consumer tenant"),
+                },
+            }
+        }
+
+        fn service_with_auth(
+            caller: UserIdentity,
+        ) -> (AegisRuntimeService, Arc<RecordingOutputHandler>) {
+            let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+                execution_id: ExecutionId::new(),
+                stream_events: Vec::new(),
+                persisted_execution: None,
+                tenant_lookups: Mutex::new(Vec::new()),
+            });
+            let validation_service = test_validation_service(execution_service.clone());
+            let auth = GrpcIamAuthInterceptor::new(
+                Arc::new(StaticIdentityProvider { identity: caller }),
+                &crate::domain::node_config::GrpcAuthConfig {
+                    enabled: true,
+                    exempt_methods: vec![],
+                },
+            );
+            let handler = Arc::new(RecordingOutputHandler::default());
+            let service = AegisRuntimeService::new(execution_service, validation_service)
+                .with_grpc_auth(auth)
+                .with_output_handler_service(handler.clone());
+            (service, handler)
+        }
+
+        fn body(tenant_id: &str) -> InvokeOutputHandlerRequest {
+            InvokeOutputHandlerRequest {
+                execution_id: String::new(),
+                tenant_id: tenant_id.to_string(),
+                final_output: "hello".to_string(),
+                handler_config_json: serde_json::json!({
+                    "type": "webhook",
+                    "url": "http://localhost:9999/hook",
+                    "method": "POST",
+                    "headers": {},
+                    "required": false
+                })
+                .to_string(),
+                intent: None,
+            }
+        }
+
+        fn with_token(
+            mut request: Request<InvokeOutputHandlerRequest>,
+            delegated_tenant: Option<&str>,
+        ) -> Request<InvokeOutputHandlerRequest> {
+            request
+                .metadata_mut()
+                .insert("authorization", "Bearer test-token".parse().unwrap());
+            if let Some(tenant) = delegated_tenant {
+                request
+                    .metadata_mut()
+                    .insert("x-tenant-id", tenant.parse().unwrap());
+            }
+            request
+        }
+
+        #[tokio::test]
+        async fn invoke_output_handler_without_a_token_is_unauthenticated() {
+            let (service, handler) = service_with_auth(worker_service_account());
+
+            let result = service
+                .invoke_output_handler(Request::new(body("tenant-a")))
+                .await;
+
+            let code = result.as_ref().err().map(|status| status.code());
+            assert_eq!(
+                code,
+                Some(tonic::Code::Unauthenticated),
+                "a call with no token must be refused as unauthenticated"
+            );
+            assert!(handler.tenants.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_non_service_account_is_refused() {
+            let (service, handler) = service_with_auth(consumer_user());
+            let own_tenant = TenantId::for_consumer_user("user-a-sub")
+                .expect("consumer tenant")
+                .to_string();
+
+            let result = service
+                .invoke_output_handler(with_token(Request::new(body(&own_tenant)), None))
+                .await;
+
+            let code = result.as_ref().err().map(|status| status.code());
+            assert_eq!(
+                code,
+                Some(tonic::Code::PermissionDenied),
+                "a caller other than a service account must be refused, even in its own tenant"
+            );
+            assert!(handler.tenants.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_body_tenant_differing_from_the_delegated_tenant_is_refused() {
+            let (service, handler) = service_with_auth(worker_service_account());
+
+            let result = service
+                .invoke_output_handler(with_token(Request::new(body("tenant-b")), Some("tenant-a")))
+                .await;
+
+            let code = result.as_ref().err().map(|status| status.code());
+            assert_eq!(
+                code,
+                Some(tonic::Code::PermissionDenied),
+                "a body tenant other than the delegated tenant must be refused"
+            );
+            assert!(handler.tenants.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn the_worker_service_account_still_invokes_for_its_delegated_tenant() {
+            let (service, handler) = service_with_auth(worker_service_account());
+
+            let response = service
+                .invoke_output_handler(with_token(Request::new(body("tenant-a")), Some("tenant-a")))
+                .await
+                .expect("the worker's call, as it sends it today, must still be served");
+
+            assert!(response.get_ref().success);
+            assert_eq!(
+                *handler.tenants.lock().unwrap(),
+                vec!["tenant-a".to_string()],
+                "the handler must run in the delegated tenant"
+            );
+        }
+    }
+
+    /// security-audits/016 structural guard: auth on the AegisRuntime service
+    /// is per method, not a layer, so a handler that forgets to call
+    /// `self.authorize` runs with no token check at all. This reads the
+    /// `impl AegisRuntime for AegisRuntimeService` block out of this file,
+    /// lists every method in it (the compiler guarantees that is every RPC of
+    /// the service), and fails, naming each offender, unless every method
+    /// calls `self.authorize(&request, "/aegis.v1.AegisRuntime/<Method>")`
+    /// with its own path before it consumes the request.
+    mod aegis_runtime_auth_guard {
+        /// This file reduced to code: comments dropped, whitespace collapsed
+        /// (one space kept only between two identifier characters), string
+        /// and char literals kept verbatim. Each char carries whether it is
+        /// code (`true`) or inside a literal (`false`).
+        fn normalized(source: &str) -> Vec<(char, bool)> {
+            fn is_ident(c: char) -> bool {
+                c.is_alphanumeric() || c == '_'
+            }
+            let chars: Vec<char> = source.chars().collect();
+            let mut out: Vec<(char, bool)> = Vec::new();
+            let mut gap = false;
+            let mut i = 0;
+            let push_code = |out: &mut Vec<(char, bool)>, gap: &mut bool, c: char| {
+                if *gap {
+                    if let Some(&(prev, true)) = out.last() {
+                        if is_ident(prev) && is_ident(c) {
+                            out.push((' ', true));
+                        }
+                    }
+                    *gap = false;
+                }
+                out.push((c, true));
+            };
+            while i < chars.len() {
+                let c = chars[i];
+                let next = chars.get(i + 1).copied();
+                let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+                if c == '/' && next == Some('/') {
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                    gap = true;
+                    continue;
+                }
+                if c == '/' && next == Some('*') {
+                    let mut depth = 0usize;
+                    while i < chars.len() {
+                        if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                            depth += 1;
+                            i += 2;
+                        } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                            depth -= 1;
+                            i += 2;
+                            if depth == 0 {
+                                break;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    gap = true;
+                    continue;
+                }
+                if c.is_whitespace() {
+                    gap = true;
+                    i += 1;
+                    continue;
+                }
+                // Raw string: r"..", r#".."#, br#".."#.
+                let raw_prefix_ok = match prev {
+                    Some(p) if is_ident(p) => p == 'b' && (i < 2 || !is_ident(chars[i - 2])),
+                    _ => true,
+                };
+                if c == 'r' && raw_prefix_ok {
+                    let mut j = i + 1;
+                    while chars.get(j) == Some(&'#') {
+                        j += 1;
+                    }
+                    if chars.get(j) == Some(&'"') {
+                        let hashes = j - (i + 1);
+                        push_code(&mut out, &mut gap, 'r');
+                        for &h in &chars[i + 1..=j] {
+                            out.push((h, false));
+                        }
+                        let mut k = j + 1;
+                        loop {
+                            assert!(k < chars.len(), "unterminated raw string");
+                            out.push((chars[k], false));
+                            if chars[k] == '"'
+                                && (0..hashes).all(|h| chars.get(k + 1 + h) == Some(&'#'))
+                            {
+                                for &h in &chars[k + 1..k + 1 + hashes] {
+                                    out.push((h, false));
+                                }
+                                k += 1 + hashes;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        i = k;
+                        continue;
+                    }
+                }
+                if c == '"' {
+                    gap = false;
+                    out.push(('"', false));
+                    let mut k = i + 1;
+                    while k < chars.len() && chars[k] != '"' {
+                        if chars[k] == '\\' {
+                            out.push((chars[k], false));
+                            k += 1;
+                        }
+                        out.push((chars[k], false));
+                        k += 1;
+                    }
+                    out.push(('"', false));
+                    i = k + 1;
+                    continue;
+                }
+                if c == '\'' {
+                    // A char literal ('x' or '\n'), not a lifetime ('a).
+                    let end = if next == Some('\\') {
+                        (i + 2..chars.len()).find(|&k| chars[k] == '\'')
+                    } else if chars.get(i + 2) == Some(&'\'') {
+                        Some(i + 2)
+                    } else {
+                        None
+                    };
+                    if let Some(end) = end {
+                        gap = false;
+                        for &ch in &chars[i..=end] {
+                            out.push((ch, false));
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                push_code(&mut out, &mut gap, c);
+                i += 1;
+            }
+            out
+        }
+
+        /// Whether `needle` starts at `start` on a code character.
+        fn starts_at(code: &[(char, bool)], needle: &str, start: usize) -> bool {
+            code[start].1
+                && needle
+                    .chars()
+                    .enumerate()
+                    .all(|(offset, ch)| code.get(start + offset).map(|&(c, _)| c) == Some(ch))
+        }
+
+        /// The first position at or after `from` where `needle` starts on a
+        /// code character.
+        fn find_code(code: &[(char, bool)], needle: &str, from: usize) -> Option<usize> {
+            (from..code.len()).find(|&start| starts_at(code, needle, start))
+        }
+
+        /// The index of the `}` closing the `{` at `open`.
+        fn matching_brace(code: &[(char, bool)], open: usize) -> usize {
+            let mut depth = 0usize;
+            for (index, &(ch, is_code)) in code.iter().enumerate().skip(open) {
+                if !is_code {
+                    continue;
+                }
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return index;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("unbalanced braces from {open}");
+        }
+
+        fn pascal_case(snake: &str) -> String {
+            snake
+                .split('_')
+                .map(|part| {
+                    let mut chars = part.chars();
+                    match chars.next() {
+                        Some(first) => first.to_uppercase().chain(chars).collect(),
+                        None => String::new(),
+                    }
+                })
+                .collect()
+        }
+
+        /// Every method of the AegisRuntime impl, with its body.
+        fn aegis_runtime_methods(source: &str) -> Vec<(String, Vec<(char, bool)>)> {
+            let code = normalized(source);
+            let header = "impl AegisRuntime for AegisRuntimeService{";
+            let start = find_code(&code, header, 0).expect("the AegisRuntime impl block");
+            assert!(
+                find_code(&code, header, start + 1).is_none(),
+                "expected exactly one AegisRuntime impl block"
+            );
+            let open = start + header.chars().count() - 1;
+            let close = matching_brace(&code, open);
+
+            let mut methods = Vec::new();
+            let mut cursor = open + 1;
+            while cursor < close {
+                let (ch, is_code) = code[cursor];
+                if is_code && ch == '{' {
+                    // A brace at the impl's own depth that is not a method body.
+                    cursor = matching_brace(&code, cursor) + 1;
+                    continue;
+                }
+                let at_fn = is_code
+                    && starts_at(&code, "async fn ", cursor)
+                    && !code[cursor - 1].0.is_alphanumeric();
+                if !at_fn {
+                    cursor += 1;
+                    continue;
+                }
+                let name_start = cursor + "async fn ".len();
+                let name: String = code[name_start..]
+                    .iter()
+                    .map(|&(ch, _)| ch)
+                    .take_while(|&ch| ch.is_alphanumeric() || ch == '_')
+                    .collect();
+                let body_open = (name_start..close)
+                    .find(|&k| code[k] == ('{', true))
+                    .expect("method body");
+                let body_close = matching_brace(&code, body_open);
+                methods.push((name, code[body_open..=body_close].to_vec()));
+                cursor = body_close + 1;
+            }
+            methods
+        }
+
+        #[test]
+        fn every_aegis_runtime_method_authorizes() {
+            let methods = aegis_runtime_methods(include_str!("server.rs"));
+            assert!(
+                methods.len() >= 17,
+                "found only {} AegisRuntime methods; the scan has lost track of the impl block: {:?}",
+                methods.len(),
+                methods.iter().map(|(name, _)| name).collect::<Vec<_>>()
+            );
+            assert!(
+                methods
+                    .iter()
+                    .any(|(name, _)| name == "invoke_output_handler"),
+                "the scan must see invoke_output_handler"
+            );
+
+            let mut offenders = Vec::new();
+            for (name, body) in &methods {
+                let call = format!(
+                    "self.authorize(&request,\"/aegis.v1.AegisRuntime/{}\"",
+                    pascal_case(name)
+                );
+                match find_code(body, &call, 0) {
+                    None => offenders.push(format!("{name}: never calls {call})")),
+                    Some(at) => {
+                        if let Some(consumed) = find_code(body, "request.into_inner()", 0) {
+                            if consumed < at {
+                                offenders.push(format!(
+                                    "{name}: consumes the request before it authorizes"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                offenders.is_empty(),
+                "every AegisRuntime method must authorize its caller (security-audits/016); offenders:\n  {}",
+                offenders.join("\n  ")
             );
         }
     }
