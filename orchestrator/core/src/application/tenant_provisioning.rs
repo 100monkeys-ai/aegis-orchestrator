@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! # Tenant Provisioning Application Service (ADR-097, Phases 3 & 6)
 //!
-//! Provisions per-user tenants for consumer users at signup. Called by the
-//! Keycloak webhook handler when a `REGISTER` event arrives.
+//! Provisions per-user tenants for consumer users. Called at each login by
+//! `POST /v1/consumer/ensure-provisioned`; nothing else is told of a
+//! registration.
 //!
 //! ## Idempotency
 //!
@@ -42,7 +43,7 @@ pub enum ProvisioningError {
     #[error("keycloak admin error: {0}")]
     Keycloak(#[from] KeycloakAdminError),
     /// Keycloak has not yet materialised the user we're trying to
-    /// provision a tenant for (webhook race on the REGISTER event).
+    /// provision a tenant for.
     /// Callers should retry on the next login rather than surface as a
     /// hard 500 — the user record will appear shortly.
     #[error("keycloak user not ready yet (retry on next login): {0}")]
@@ -162,7 +163,7 @@ impl TenantProvisioningService {
         // Delegate the `zaru_tier` attribute write to EffectiveTierService —
         // which is the single source of truth writer that reads from
         // tenant_subscriptions.tier. A failure here is non-fatal: the tenant
-        // has been provisioned, and the next login / webhook / periodic
+        // has been provisioned, and the next login or periodic
         // reconciliation will converge the claim.
         if let Some(svc) = &self.effective_tier_service {
             if let Err(e) = svc.recompute_for_user(user_sub).await {
@@ -198,7 +199,8 @@ mod tests {
 
     /// Pure construction test — the `KeycloakUserNotReady` variant is part
     /// of the public error surface and its `Display` impl must clearly
-    /// communicate the retryable nature of the failure to webhook callers.
+    /// communicate the retryable nature of the failure to its caller
+    /// (`POST /v1/consumer/ensure-provisioned`, answered 503).
     #[test]
     fn keycloak_user_not_ready_variant_surfaces_retryable_message() {
         let err = ProvisioningError::KeycloakUserNotReady("abcd-1234".to_string());
@@ -209,20 +211,4 @@ mod tests {
         );
         assert!(msg.contains("abcd-1234"));
     }
-
-    /// Regression for the provisioning → webhook race: the
-    /// `provision_user_tenant` path must return the distinct
-    /// `KeycloakUserNotReady` variant (not a generic KeycloakAdminError)
-    /// when Keycloak has not yet materialised the user. The webhook
-    /// handler surfaces this as a 503 retryable so Keycloak's webhook
-    /// redelivery can complete provisioning.
-    ///
-    /// NOTE: `KeycloakAdminClient` is a concrete struct that performs
-    /// live HTTP; wiring an in-process mock HTTP server here would add
-    /// significant scaffolding out of scope for this sweep. The
-    /// structural fix is verified at the call-site via the match arm in
-    /// `cli/src/daemon/handlers/tenant_provisioning.rs`.
-    #[test]
-    #[ignore = "requires mock Keycloak HTTP server — covered structurally by the 503 match arm in the webhook handler"]
-    fn provision_user_tenant_returns_keycloak_user_not_ready_when_missing() {}
 }
