@@ -412,19 +412,49 @@ impl ToolInvocationService {
             }
             tools.extend(self.listed_per_binding(tenant_id, &acting, run).await);
         }
-        let mut tools: Vec<_> = tools
-            .into_iter()
-            .filter(|tool| {
-                let declared = declared_tools.iter().any(|name| name == &tool.name)
-                    || self.remote_tool_of(&tool.name).is_some_and(|(server, _)| {
-                        filled_contexts.iter().any(|service| service == server)
-                    });
-                declared && security_context.permits_tool_name(&tool.name)
-            })
-            .collect();
         let person = execution
             .as_ref()
             .and_then(|execution| execution.initiating_user_sub.as_deref());
+        let own_families = self
+            .profile_own_families(
+                tenant_id,
+                person,
+                execution
+                    .as_ref()
+                    .and_then(|execution| execution.input.profile()),
+            )
+            .await;
+        tools.extend(
+            self.listed_own_mcp_tools(
+                tenant_id,
+                person,
+                &security_context,
+                &contexts_as_choices(&contexts_of_run),
+                own_families.as_deref(),
+            )
+            .await,
+        );
+        let mut tools: Vec<_> = tools
+            .into_iter()
+            .filter(|tool| {
+                let own_family = self.own_server_family(&tool.name);
+                let declared = declared_tools.iter().any(|name| name == &tool.name)
+                    || self.remote_tool_of(&tool.name).is_some_and(|(server, _)| {
+                        filled_contexts.iter().any(|service| service == server)
+                    })
+                    || own_family.is_some_and(|family| {
+                        filled_contexts.iter().any(|service| service == family)
+                    });
+                let permitted = security_context.permits_tool_name(&tool.name)
+                    || (own_family.is_some()
+                        && self.admits_own_servers(&security_context.name)
+                        && !security_context
+                            .deny_list
+                            .iter()
+                            .any(|denied| denied == &tool.name));
+                declared && permitted
+            })
+            .collect();
         // AEGIS ADR-140 D7: a run on a profile is offered only what the
         // profile admits, so the model is not offered what it cannot call.
         if let Some(profile) = execution
@@ -460,7 +490,8 @@ impl ToolInvocationService {
                 let family = tool.name.split('.').next().unwrap_or(&tool.name);
                 !(family == crate::application::profile_service::MAIL_FAMILY
                     || family == crate::application::profile_service::CALENDAR_FAMILY
-                    || self.remote_tool_of(&tool.name).is_some())
+                    || self.remote_tool_of(&tool.name).is_some()
+                    || self.own_server_family(&tool.name).is_some())
             }
         });
     }
@@ -1159,7 +1190,18 @@ impl ToolInvocationService {
             .list_gateway_tools(ListToolsRequest::default(), GATEWAY_LIST_TOOLS_TIMEOUT)
             .await
         {
-            Ok(listed) => listed,
+            Ok(listed) => {
+                if let Ok(mut families) = self.node_wide_families.lock() {
+                    for item in &listed {
+                        if let Some(family) = item.name.split('.').next() {
+                            if !family.is_empty() {
+                                families.insert(family.to_string());
+                            }
+                        }
+                    }
+                }
+                listed
+            }
             Err(e) => {
                 tracing::warn!(
                     error = %e,
@@ -1470,6 +1512,9 @@ impl ToolInvocationService {
             }
             None => choices,
         };
+        let own_families = self
+            .profile_own_families(&session.tenant_id, session.user_id.as_deref(), profile)
+            .await;
         let mut listed = self
             .listed_remote_tools(
                 &session.tenant_id,
@@ -1479,6 +1524,19 @@ impl ToolInvocationService {
                 &choices,
             )
             .await?;
+        // AEGIS ADR-137 R8, R9: each own-server binding the conversation
+        // named, one listing per binding, and only a server this context
+        // and the profile admit.
+        listed.extend(
+            self.listed_own_mcp_tools(
+                &session.tenant_id,
+                session.user_id.as_deref(),
+                &session.security_context,
+                &choices,
+                own_families.as_deref(),
+            )
+            .await,
+        );
         // AEGIS ADR-140 D7: and only those the profile admits.
         if let Some(profile) = profile {
             self.narrow_by_profile(
@@ -1490,6 +1548,129 @@ impl ToolInvocationService {
             .await;
         }
         Ok(listed)
+    }
+
+    /// The families a profile admits, when a profile is in effect. `None`
+    /// means no profile, so every own server the context admits may be
+    /// listed. An unreadable profile admits none.
+    async fn profile_own_families(
+        &self,
+        tenant_id: &TenantId,
+        person: Option<&str>,
+        profile: Option<uuid::Uuid>,
+    ) -> Option<Vec<String>> {
+        let profile = profile?;
+        let Some(profiles) = self.run_profiles.as_ref() else {
+            return Some(Vec::new());
+        };
+        match profiles.admission_of(tenant_id, person, profile).await {
+            Ok(admission) => Some(admission.families),
+            Err(_) => Some(Vec::new()),
+        }
+    }
+
+    /// One `ListTools` per own-server binding `choices` names (AEGIS ADR-137
+    /// R8). A context that does not admit own servers, a profile that does
+    /// not name the server, and another person's personal binding list
+    /// nothing and are not dialled. The secret JSON is not on the request.
+    async fn listed_own_mcp_tools(
+        &self,
+        tenant_id: &TenantId,
+        user_id: Option<&str>,
+        security_context: &crate::domain::security_context::SecurityContext,
+        choices: &serde_json::Map<String, Value>,
+        admitted_families: Option<&[String]>,
+    ) -> Vec<crate::infrastructure::tool_router::ToolMetadata> {
+        if !self.admits_own_servers(&security_context.name) {
+            return Vec::new();
+        }
+        let (Some(user_id), Some(source)) = (user_id, self.tool_credentials.as_ref()) else {
+            return Vec::new();
+        };
+        if self.seal_gateway_url.is_none() || !self.gateway_channel_is_confidential() {
+            return Vec::new();
+        }
+        let mut listed = Vec::new();
+        for (server, choice) in choices {
+            if self.remote_tool_servers.iter().any(|name| name == server)
+                || crate::infrastructure::tool_router::is_builtin_family(server)
+            {
+                continue;
+            }
+            if admitted_families
+                .is_some_and(|families| !families.iter().any(|family| family == server))
+            {
+                continue;
+            }
+            for id in chosen_binding_ids(choice) {
+                let handover = match source
+                    .own_mcp_handover(tenant_id, user_id, server, Some(id))
+                    .await
+                {
+                    Ok(Some(handover)) => handover,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::warn!(
+                            server = %server,
+                            error = %e,
+                            "an own server's binding could not be read; its tools are not listed"
+                        );
+                        continue;
+                    }
+                };
+                let request = ListToolsRequest {
+                    tenant_id: tenant_id.as_str().to_string(),
+                    acting: Some(ActingIdentity {
+                        user_id: user_id.to_string(),
+                        agent_id: String::new(),
+                        workflow_id: String::new(),
+                    }),
+                    bound_servers: vec![crate::infrastructure::seal_gateway_proto::BoundServer {
+                        server: server.clone(),
+                        credential: None,
+                        server_url: handover.server_url,
+                        credential_headers: handover
+                            .headers
+                            .iter()
+                            .map(|(name, value)| {
+                                crate::infrastructure::seal_gateway_proto::Header {
+                                    name: name.clone(),
+                                    value: value.clone(),
+                                }
+                            })
+                            .collect(),
+                    }],
+                };
+                let tools = match self
+                    .list_gateway_tools(request, GATEWAY_LIST_TOOLS_TIMEOUT)
+                    .await
+                {
+                    Ok(tools) => tools,
+                    Err(e) => {
+                        tracing::warn!(
+                            server = %server,
+                            error = %e,
+                            "SEAL gateway tool enumeration of an own server failed; its tools are not listed"
+                        );
+                        continue;
+                    }
+                };
+                for item in tools {
+                    if self.own_server_family(&item.name) != Some(server.as_str()) {
+                        continue;
+                    }
+                    if security_context
+                        .deny_list
+                        .iter()
+                        .any(|denied| denied == &item.name)
+                    {
+                        continue;
+                    }
+                    listed.push(Self::gateway_tool_metadata(item));
+                }
+            }
+        }
+        listed
     }
 
     /// The tools of each remote server `choices` names with a binding,
@@ -2292,6 +2473,168 @@ impl ToolInvocationService {
         let result = parse_gateway_result(&response.result_json)
             .map_err(|e| unreachable("INTERNAL_ERROR", e.to_string()))?;
         grounding_payload(&result)
+    }
+
+    /// The family of an own MCP server tool: `<name>.<tool>` whose `<name>`
+    /// is not a builtin family and not in `seal_gateway.remote_servers`.
+    pub(super) fn own_server_family<'a>(&self, tool_name: &'a str) -> Option<&'a str> {
+        let (family, tool) = tool_name.split_once('.')?;
+        if tool.is_empty() || crate::infrastructure::tool_router::is_builtin_family(family) {
+            return None;
+        }
+        if self.remote_tool_servers.iter().any(|name| name == family) {
+            return None;
+        }
+        if self
+            .node_wide_families
+            .lock()
+            .is_ok_and(|families| families.contains(family))
+        {
+            return None;
+        }
+        Some(family)
+    }
+
+    /// `InvokeTool` for a person's, team's, or tenant's own server. The
+    /// secret JSON is not on the request. `credential` stays empty; the
+    /// substituted headers ride `credential_headers` with `server_url`.
+    pub(super) async fn invoke_own_mcp(
+        &self,
+        execution_id: crate::domain::execution::ExecutionId,
+        tenant_id: &TenantId,
+        acting: &GatewayActing,
+        tool_name: &str,
+        args: serde_json::Value,
+        handover: &crate::domain::own_mcp::OwnMcpHandover,
+    ) -> Result<serde_json::Value, SealSessionError> {
+        let Some((server, tool)) = tool_name.split_once('.') else {
+            return Err(tool_not_found(tool_name));
+        };
+        if !self.gateway_channel_is_confidential() {
+            return Err(SealSessionError::InternalError(format!(
+                "the SEAL gateway channel is not confidential; the call of '{tool_name}' was not sent"
+            ))
+            .answered(CallerAnswer::CredentialChannelNotConfidential));
+        }
+        let mut client = self.connect_gateway().await?;
+        let mut request = tonic::Request::new(InvokeToolRequest {
+            execution_id: execution_id.to_string(),
+            tenant_id: tenant_id.as_str().to_string(),
+            acting: Some(acting.to_proto()),
+            server: server.to_string(),
+            tool: tool.to_string(),
+            arguments_json: args.to_string(),
+            credential: None,
+            server_url: handover.server_url.clone(),
+            credential_headers: handover
+                .headers
+                .iter()
+                .map(
+                    |(name, value)| crate::infrastructure::seal_gateway_proto::Header {
+                        name: name.clone(),
+                        value: value.clone(),
+                    },
+                )
+                .collect(),
+        });
+        self.authorize_gateway_request(&mut request).await?;
+        let response =
+            match tokio::time::timeout(GATEWAY_INVOKE_TIMEOUT, client.invoke_tool(request)).await {
+                Ok(Ok(resp)) => resp.into_inner(),
+                Ok(Err(status)) => return Err(gateway_refusal("invoke_tool", tool_name, &status)),
+                Err(_) => {
+                    return Err(SealSessionError::InternalError(format!(
+                        "seal tooling gateway invoke_tool timeout after {}s",
+                        GATEWAY_INVOKE_TIMEOUT.as_secs()
+                    )));
+                }
+            };
+        parse_gateway_result(&response.result_json)
+    }
+}
+
+/// `contexts` as the choice map a conversation's listing reads: each server
+/// with the binding ids the dispatch named.
+fn contexts_as_choices(
+    contexts: &crate::domain::execution::ExecutionContexts,
+) -> serde_json::Map<String, Value> {
+    let mut map = serde_json::Map::new();
+    for (server, choice) in contexts.servers() {
+        let ServerChoice::Bindings(ids) = choice else {
+            continue;
+        };
+        map.insert(
+            server.to_string(),
+            Value::Array(
+                ids.iter()
+                    .map(|id| Value::String(id.0.to_string()))
+                    .collect(),
+            ),
+        );
+    }
+    map
+}
+
+/// The binding ids in one context choice: one string, or a list of strings.
+fn chosen_binding_ids(choice: &Value) -> Vec<crate::domain::credential::CredentialBindingId> {
+    let texts: Vec<&str> = match choice {
+        Value::String(text) => vec![text.as_str()],
+        Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+        _ => return Vec::new(),
+    };
+    texts
+        .into_iter()
+        .filter_map(|text| {
+            uuid::Uuid::parse_str(text)
+                .ok()
+                .map(crate::domain::credential::CredentialBindingId)
+        })
+        .collect()
+}
+
+#[async_trait::async_trait]
+impl crate::domain::own_mcp::OwnMcpListing for ToolInvocationService {
+    async fn list_own_server(
+        &self,
+        request: &crate::domain::own_mcp::OwnMcpListRequest,
+    ) -> Result<u32, crate::domain::own_mcp::OwnMcpListFailure> {
+        use crate::domain::own_mcp::OwnMcpListFailure;
+        use crate::infrastructure::seal_gateway_proto::{BoundServer, Header, ListToolsRequest};
+        if !self.gateway_channel_is_confidential() {
+            return Err(OwnMcpListFailure::Unreachable);
+        }
+        let acting = GatewayActing {
+            user_id: None,
+            agent_id: crate::domain::agent::AgentId::new(),
+            workflow_id: None,
+            contexts: Default::default(),
+            has_execution_record: false,
+        };
+        let bound = BoundServer {
+            server: request.server.clone(),
+            credential: None,
+            server_url: request.server_url.clone(),
+            credential_headers: request
+                .headers
+                .iter()
+                .map(|(name, value)| Header {
+                    name: name.clone(),
+                    value: value.clone(),
+                })
+                .collect(),
+        };
+        let listing = ListToolsRequest {
+            tenant_id: String::new(),
+            acting: Some(acting.to_proto()),
+            bound_servers: vec![bound],
+        };
+        match self
+            .list_gateway_tools(listing, GATEWAY_LIST_TOOLS_TIMEOUT)
+            .await
+        {
+            Ok(tools) => Ok(tools.len() as u32),
+            Err(_) => Err(OwnMcpListFailure::Unreachable),
+        }
     }
 }
 

@@ -99,6 +99,7 @@ fn mailbox() -> UserCredentialBinding {
             }),
             reach: None,
             calendar: None,
+            credential_template: None,
         },
         grants: Vec::new(),
         created_at: chrono::Utc::now(),

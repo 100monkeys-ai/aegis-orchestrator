@@ -216,6 +216,11 @@ fn hydrate_binding(row: &sqlx::postgres::PgRow) -> anyhow::Result<UserCredential
         .map(serde_json::from_value)
         .transpose()
         .map_err(|e| anyhow::anyhow!("Invalid calendar_settings for binding {id}: {e}"))?;
+    let credential_template_json: Option<serde_json::Value> = row.try_get("credential_template")?;
+    let credential_template = credential_template_json
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("Invalid credential_template for binding {id}: {e}"))?;
     let created_at: DateTime<Utc> = row.try_get("created_at")?;
     let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
 
@@ -236,6 +241,7 @@ fn hydrate_binding(row: &sqlx::postgres::PgRow) -> anyhow::Result<UserCredential
                 .ok_or_else(|| anyhow::anyhow!("scope='team' but scope_team_id is NULL"))?;
             CredentialScope::Team { team_id }
         }
+        "tenant" => CredentialScope::Tenant,
         _ => CredentialScope::Personal,
     };
 
@@ -257,6 +263,7 @@ fn hydrate_binding(row: &sqlx::postgres::PgRow) -> anyhow::Result<UserCredential
             mailbox,
             reach,
             calendar,
+            credential_template,
         },
         grants: Vec::new(),
         created_at,
@@ -298,6 +305,7 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         let (scope_str, scope_team_id): (&str, Option<Uuid>) = match &binding.scope {
             CredentialScope::Personal => ("personal", None),
             CredentialScope::Team { team_id } => ("team", Some(*team_id)),
+            CredentialScope::Tenant => ("tenant", None),
         };
         let mailbox_settings: Option<serde_json::Value> = binding
             .metadata
@@ -320,6 +328,13 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
             .map(serde_json::to_value)
             .transpose()
             .map_err(|e| anyhow::anyhow!("Failed to encode calendar_settings: {e}"))?;
+        let credential_template: Option<serde_json::Value> = binding
+            .metadata
+            .credential_template
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("Failed to encode credential_template: {e}"))?;
 
         sqlx::query(
             r#"
@@ -327,9 +342,10 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
                 id, owner_user_id, tenant_id, credential_type, provider,
                 label, secret_path, scope, scope_team_id, status,
                 oauth_scopes, external_account_id, service_url, tags,
-                created_at, updated_at, mailbox_settings, reach, calendar_settings
+                created_at, updated_at, mailbox_settings, reach, calendar_settings,
+                credential_template
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
             ON CONFLICT (id) DO UPDATE SET
                 owner_user_id       = EXCLUDED.owner_user_id,
                 tenant_id           = EXCLUDED.tenant_id,
@@ -347,7 +363,8 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
                 updated_at          = EXCLUDED.updated_at,
                 mailbox_settings    = EXCLUDED.mailbox_settings,
                 reach               = EXCLUDED.reach,
-                calendar_settings   = EXCLUDED.calendar_settings
+                calendar_settings   = EXCLUDED.calendar_settings,
+                credential_template = EXCLUDED.credential_template
             "#,
         )
         .bind(binding.id.0)
@@ -369,6 +386,7 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         .bind(&mailbox_settings)
         .bind(&reach)
         .bind(&calendar_settings)
+        .bind(&credential_template)
         .execute(&self.pool)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to save credential binding {}: {e}", binding.id))?;
@@ -444,6 +462,39 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         }
 
         Ok(Some(binding))
+    }
+
+    async fn find_by_tenant(
+        &self,
+        tenant_id: &TenantId,
+    ) -> anyhow::Result<Vec<UserCredentialBinding>> {
+        let rows = sqlx::query(
+            "SELECT * FROM credential_bindings WHERE tenant_id = $1 ORDER BY created_at",
+        )
+        .bind(tenant_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to list credential bindings for tenant {}: {e}",
+                tenant_id.as_str()
+            )
+        })?;
+        let mut bindings = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut binding = hydrate_binding(row)?;
+            let grant_rows = sqlx::query(
+                "SELECT * FROM credential_grants WHERE binding_id = $1 ORDER BY granted_at",
+            )
+            .bind(binding.id.0)
+            .fetch_all(&self.pool)
+            .await?;
+            for grant in &grant_rows {
+                binding.grants.push(hydrate_grant(grant)?);
+            }
+            bindings.push(binding);
+        }
+        Ok(bindings)
     }
 
     // -----------------------------------------------------------------------
@@ -709,6 +760,11 @@ mod provider_storage_tests {
         ))
         .await
         .unwrap();
+        pool.execute(include_str!(
+            "../../../../../cli/migrations/069_credential_binding_template.sql"
+        ))
+        .await
+        .unwrap();
         let repo = PostgresCredentialBindingRepository::new(pool.clone());
         let tenant = TenantId::for_consumer_user("owner-sub").unwrap();
         let binding = |provider: &str, credential_type: CredentialType| {
@@ -731,6 +787,7 @@ mod provider_storage_tests {
                     mailbox: None,
                     reach: None,
                     calendar: None,
+                    credential_template: None,
                 },
                 grants: Vec::new(),
                 created_at: chrono::Utc::now(),

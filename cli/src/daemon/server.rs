@@ -2780,6 +2780,20 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         daemon_remote_grounding(credentials, gateway, grounding)?;
     }
 
+    if let Some(contexts) = config.spec.security_contexts.as_ref() {
+        tool_invocation_service.set_own_server_contexts(
+            contexts
+                .iter()
+                .filter(|context| context.own_servers)
+                .map(|context| context.name.clone()),
+        );
+    }
+    if let Some(credentials) = grounded_credentials.as_ref() {
+        let listing: std::sync::Arc<dyn aegis_orchestrator_core::domain::own_mcp::OwnMcpListing> =
+            tool_invocation_service.clone();
+        let _ = credentials.set_own_mcp_listing(std::sync::Arc::downgrade(&listing));
+    }
+
     info!(path = %generated_artifacts_root.display(), "Generated manifests will be written to configured path");
 
     // Initial tool catalog population + periodic refresh loop

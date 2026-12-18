@@ -631,6 +631,7 @@ impl Fixture {
                     mailbox: None,
                     reach: None,
                     calendar: None,
+                    credential_template: None,
                 },
                 grants: Vec::new(),
                 created_at: now,

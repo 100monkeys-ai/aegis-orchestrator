@@ -261,6 +261,9 @@ pub enum CredentialScope {
     Personal,
     /// Owned by a team; any member's agents/workflows may be granted access.
     Team { team_id: Uuid },
+    /// Owned by the caller's tenant. Every member of that tenant may use it.
+    /// Another tenant may not list or call it (AEGIS ADR-158 R14).
+    Tenant,
 }
 
 /// Lifecycle state of a [`UserCredentialBinding`].
@@ -329,6 +332,11 @@ pub struct CredentialMetadata {
     /// for every other binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar: Option<CalendarSettings>,
+    /// How a templated remote MCP server's secret is placed on a call
+    /// (AEGIS ADR-158 R15). Not a secret. `None` for every other binding,
+    /// whose OpenBao field `value` is the single token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_template: Option<crate::domain::own_mcp::CredentialTemplate>,
 }
 
 /// What kind of reach a remote server's grounding reports for a token:
@@ -344,6 +352,8 @@ pub enum ReachKind {
     Instance,
     /// The grounding reports the account the token belongs to, by `login`.
     Account,
+    /// A person's, team's, or tenant's own MCP server (AEGIS ADR-137 R7).
+    Server,
 }
 
 /// What a binding's token reaches, as the remote server's grounding of it
@@ -364,6 +374,12 @@ pub struct BindingReach {
     /// The account's login for `account`; `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
+    /// The own server's host (`kind` `server`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// How many tools the own server listed (`kind` `server`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_count: Option<u32>,
     /// When the server grounded the token.
     pub grounded_at: DateTime<Utc>,
 }
@@ -501,6 +517,16 @@ pub trait CredentialBindingRepository: Send + Sync {
         owner_user_id: &str,
     ) -> anyhow::Result<Vec<UserCredentialBinding>>;
 
+    /// Every binding in `tenant_id`, whoever owns it. The default is empty
+    /// so an in-memory repository that has not grown this query keeps
+    /// listing only what [`Self::find_by_owner`] returns.
+    async fn find_by_tenant(
+        &self,
+        _tenant_id: &TenantId,
+    ) -> anyhow::Result<Vec<UserCredentialBinding>> {
+        Ok(Vec::new())
+    }
+
     /// Return all grants on bindings owned by `owner_user_id` in `tenant_id`
     /// for a specific `provider` and `target`.
     async fn find_active_grants_for_target(
@@ -567,6 +593,7 @@ mod tests {
                 mailbox: None,
                 reach: None,
                 calendar: None,
+                credential_template: None,
             },
             grants: Vec::new(),
             created_at: Utc::now(),

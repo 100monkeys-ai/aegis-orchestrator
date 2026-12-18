@@ -244,6 +244,75 @@ impl ToolInvocationService {
             host_state_service: None,
             provider_state_service: None,
             image_generation: None,
+            own_server_contexts: std::sync::Mutex::new(std::collections::HashSet::new()),
+            node_wide_families: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    /// Security contexts that admit a person's, team's, or tenant's own MCP
+    /// servers (AEGIS ADR-137 R9, `own_servers: true`).
+    pub fn admit_own_servers(&self, name: &str) {
+        if let Ok(mut names) = self.own_server_contexts.lock() {
+            names.insert(name.to_string());
+        }
+    }
+
+    pub fn set_own_server_contexts(&self, names: impl IntoIterator<Item = impl Into<String>>) {
+        if let Ok(mut set) = self.own_server_contexts.lock() {
+            set.clear();
+            set.extend(names.into_iter().map(Into::into));
+        }
+    }
+
+    pub(super) fn admits_own_servers(&self, name: &str) -> bool {
+        self.own_server_contexts
+            .lock()
+            .is_ok_and(|names| names.contains(name))
+    }
+
+    /// The handover for an own-server call this context admits, or `Ok(None)`
+    /// when the tool is not one. No binding is the R8 refusal.
+    async fn own_mcp_call(
+        &self,
+        tenant_id: &crate::domain::tenant::TenantId,
+        security_context: &crate::domain::security_context::SecurityContext,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<Option<crate::domain::own_mcp::OwnMcpHandover>, SealSessionError> {
+        let Some(family) = self.own_server_family(tool_name) else {
+            return Ok(None);
+        };
+        if !self.admits_own_servers(&security_context.name) {
+            return Ok(None);
+        }
+        let chosen = args
+            .get("_own_mcp_binding")
+            .and_then(Value::as_str)
+            .and_then(|text| {
+                uuid::Uuid::parse_str(text)
+                    .ok()
+                    .map(crate::domain::credential::CredentialBindingId)
+            });
+        let user_id = caller_identity.map(|identity| identity.sub.as_str());
+        let Some((user_id, source)) = user_id.zip(self.tool_credentials.as_ref()) else {
+            return Err(super::gateway::binding_required(
+                crate::domain::own_mcp::binding_required_sentence(family),
+                None,
+            ));
+        };
+        match source
+            .own_mcp_handover(tenant_id, user_id, family, chosen)
+            .await
+        {
+            Ok(Some(handover)) => Ok(Some(handover)),
+            Ok(None) => Err(super::gateway::binding_required(
+                crate::domain::own_mcp::binding_required_sentence(family),
+                None,
+            )),
+            Err(e) => Err(SealSessionError::InternalError(format!(
+                "resolving the server '{tool_name}' failed: {e}"
+            ))),
         }
     }
 
@@ -1356,6 +1425,27 @@ impl ToolInvocationService {
             }
         }
 
+        // A person's own server is admitted by `own_servers`, which adds
+        // `<name>.*` for this call (AEGIS ADR-137 R9). A context that does
+        // not admit the server is unchanged, so the call is refused here.
+        let own_family = self.own_server_family(&tool_name);
+        let mut security_context = security_context.clone();
+        if let Some(family) = own_family {
+            if self.admits_own_servers(&security_context.name) {
+                security_context
+                    .capabilities
+                    .push(crate::domain::security_context::Capability {
+                        tool_pattern: format!("{family}.*"),
+                        path_allowlist: None,
+                        command_allowlist: None,
+                        subcommand_allowlist: None,
+                        domain_allowlist: None,
+                        max_response_size: None,
+                        rate_limit: None,
+                        max_concurrent: None,
+                    });
+            }
+        }
         // Enforce SecurityContext constraints (e.g. subcommand_allowlist for cmd.run)
         if let Err(violation) = security_context.evaluate(&tool_name, &args) {
             let (violation_type, details) = Self::map_policy_violation(&violation);
@@ -1525,9 +1615,63 @@ impl ToolInvocationService {
         // inner-loop judge: a call the policy forbids never reaches a person,
         // and a person is never asked about a call that is then rejected for
         // a reason they could not see.
+        // An own server's call is resolved before the gate and before any
+        // dial (AEGIS ADR-137 R8, R10). No binding: the refusal, and nothing
+        // leaves the orchestrator. A context that does not admit own servers
+        // never reaches this branch.
+        let own_handover = if own_family.is_some()
+            && self.admits_own_servers(&security_context.name)
+        {
+            let user_id = caller_identity.map(|id| id.sub.as_str());
+            match (user_id, self.tool_credentials.as_ref()) {
+                (Some(user_id), Some(source)) => {
+                    match source
+                        .own_mcp_handover(tenant_id, user_id, own_family.unwrap_or(""), None)
+                        .await
+                    {
+                        Ok(None) => {
+                            return Err(super::gateway::binding_required(
+                                crate::domain::own_mcp::binding_required_sentence(
+                                    own_family.unwrap_or(""),
+                                ),
+                                None,
+                            ));
+                        }
+                        Ok(some) => some,
+                        Err(e) => {
+                            return Err(SealSessionError::InternalError(format!(
+                                "resolving the server '{tool_name}' failed: {e}"
+                            )));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(super::gateway::binding_required(
+                        crate::domain::own_mcp::binding_required_sentence(own_family.unwrap_or("")),
+                        None,
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(handover) = &own_handover {
+            if let Some(map) = args.as_object_mut() {
+                map.insert(
+                    "_own_mcp_binding".to_string(),
+                    Value::String(handover.binding_id.0.to_string()),
+                );
+            }
+        }
+        let mut own_contract = self.tool_router.approval_contract(&tool_name);
+        if own_handover.is_some() {
+            own_contract.binding_argument = Some("_own_mcp_binding".to_string());
+            own_contract.approval_summary = None;
+        }
+
         let mut auto_allowed = None;
         if let Some(approvals) = &self.tool_approval_service {
-            if self.tool_router.requires_approval(&tool_name) {
+            if self.tool_router.requires_approval(&tool_name) || own_handover.is_some() {
                 use crate::application::tool_approval_service::{
                     GateOutcome, GatedCall, ToolApprovalError,
                 };
@@ -1569,7 +1713,7 @@ impl ToolInvocationService {
                         conversation_id,
                         profile_id: run_profile,
                         contexts,
-                        contract: self.tool_router.approval_contract(&tool_name),
+                        contract: own_contract.clone(),
                     })
                     .await;
                 match gated {
@@ -1616,7 +1760,7 @@ impl ToolInvocationService {
                 agent_id,
                 execution_id,
                 tenant_scope,
-                security_context,
+                &security_context,
                 tool_name,
                 args,
                 iteration_number,
@@ -2119,7 +2263,38 @@ impl ToolInvocationService {
         // server of its own, so nothing here answers for a tool it did not run.
         // What the gateway answers reaches the caller: its result, or its
         // refusal by code (H5), never a not-found in place of a refusal.
-        let outcome = if self.seal_gateway_url.is_some() {
+        let own_handover = self
+            .own_mcp_call(
+                tenant_id,
+                security_context,
+                caller_identity,
+                &tool_name,
+                &args,
+            )
+            .await?;
+        let outcome = if let Some(handover) = own_handover {
+            if let Some(map) = args.as_object_mut() {
+                map.remove("_own_mcp_binding");
+            }
+            let acting = self
+                .gateway_acting(
+                    *agent_id,
+                    execution_id,
+                    tenant_id,
+                    caller_identity,
+                    call_contexts,
+                )
+                .await;
+            self.invoke_own_mcp(
+                execution_id,
+                tenant_id,
+                &acting,
+                &tool_name,
+                args,
+                &handover,
+            )
+            .await
+        } else if self.seal_gateway_url.is_some() {
             let acting = self
                 .gateway_acting(
                     *agent_id,
@@ -2350,6 +2525,7 @@ impl ToolInvocationService {
         let governed = tool_name.contains('.')
             && (family == crate::application::profile_service::MAIL_FAMILY
                 || family == crate::application::profile_service::CALENDAR_FAMILY
+                || self.own_server_family(tool_name).is_some()
                 || contexts.servers().any(|(server, _)| server == family));
         if governed {
             Err(unreadable)
@@ -2380,6 +2556,10 @@ impl ToolInvocationService {
         admission: &crate::application::profile_service::ProfileAdmission,
         tool_name: &str,
     ) -> bool {
+        if self.own_server_family(tool_name).is_some() {
+            let family = tool_name.split('.').next().unwrap_or(tool_name);
+            return admission.families.iter().any(|have| have == family);
+        }
         let spellings = self.remote_tool_former_names.spellings(tool_name);
         let governed = spellings.iter().any(|tool| admission.governs(tool));
         !governed || spellings.iter().any(|tool| admission.tools.admits(tool))

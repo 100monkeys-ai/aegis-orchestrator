@@ -1721,6 +1721,11 @@ pub struct SecurityContextDefinition {
     /// Explicit tool deny list (overrides any matching capability).
     #[serde(default)]
     pub deny_list: Vec<String>,
+    /// When true, this context may call a person's, a team's, or the
+    /// tenant's own MCP server (AEGIS ADR-137 R9). Absent means false, so a
+    /// context keeps the tools it already had.
+    #[serde(default)]
+    pub own_servers: bool,
 }
 
 /// YAML-serializable capability definition within a `SecurityContextDefinition`.
