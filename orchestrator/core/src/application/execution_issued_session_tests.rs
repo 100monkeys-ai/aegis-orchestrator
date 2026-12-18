@@ -78,6 +78,13 @@ impl SecurityTokenIssuerPort for Issuer {
         claims.exp = Some(chrono::Utc::now().timestamp() + 1234);
         Ok(format!("issued-token-{}-{}", claims.execution_id, *issued))
     }
+
+    fn sign_mint_attestation(
+        &self,
+        _claims: &mut crate::application::ports::MintAttestationClaims,
+    ) -> anyhow::Result<String> {
+        unreachable!("no run on a lane is minted in this test")
+    }
 }
 
 fn context() -> SecurityContext {
