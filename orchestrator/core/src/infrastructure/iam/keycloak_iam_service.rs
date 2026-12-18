@@ -507,26 +507,11 @@ impl StandardIamService {
     ) -> Result<IdentityKind, IamError> {
         match &realm.realm_kind {
             RealmKind::Consumer => {
-                let tier_value = match claims
-                    .extra
-                    .get(&self.claims_config.zaru_tier)
-                    .and_then(|v| v.as_str())
-                {
-                    Some(v) => v,
-                    None => {
-                        tracing::debug!(
-                            sub = %claims.sub,
-                            claim = %self.claims_config.zaru_tier,
-                            "zaru_tier claim absent from token; defaulting to free tier"
-                        );
-                        "free"
-                    }
-                };
-
-                let tier = ZaruTier::from_claim(tier_value).ok_or(IamError::InvalidClaimValue {
-                    claim: self.claims_config.zaru_tier.clone(),
-                    value: tier_value.to_string(),
-                })?;
+                // A consumer's tier is never read from their token: the
+                // orchestrator holds the identity to the person's tier
+                // (`application::person_tier`, AEGIS ADR-081, Update of
+                // 2026-12-12) wherever it is used. Until then it is Free.
+                let tier = ZaruTier::Free;
 
                 // Extract per-user tenant_id from custom claim (ADR-097).
                 //
@@ -896,7 +881,7 @@ impl IdentityProvider for StandardIamService {
             }
             IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. } => {
                 Err(IamError::InvalidClaimValue {
-                    claim: self.claims_config.zaru_tier.clone(),
+                    claim: "zaru_tier".to_string(),
                     value: format!(
                         "resolve_tier called with aegis-system identity (realm '{}'); \
                          tier resolution is only valid for zaru-consumer or tenant realms",
@@ -1379,6 +1364,34 @@ mod tests {
             email: None,
             azp: None,
             extra: extra_map,
+        }
+    }
+
+    /// A token's `zaru_tier` claim decides nothing: it may predate a change
+    /// of plan. The identity is held to the person's tier where it is used
+    /// (AEGIS ADR-081, Update of 2026-12-12); an unknown value is no error.
+    #[test]
+    fn a_consumer_tokens_tier_claim_decides_nothing() {
+        let service = make_test_service();
+        let realm = consumer_realm();
+        for claim in ["enterprise", "business", "not-a-tier"] {
+            let claims = make_claims(
+                "d7f8170035d349b6b237c391ccc19035",
+                serde_json::json!({ "zaru_tier": claim }),
+            );
+            let kind = service
+                .resolve_identity_kind(&claims, &realm)
+                .unwrap_or_else(|e| panic!("{claim}: {e}"));
+            assert!(
+                matches!(
+                    kind,
+                    IdentityKind::ConsumerUser {
+                        zaru_tier: ZaruTier::Free,
+                        ..
+                    }
+                ),
+                "{claim}: {kind:?}"
+            );
         }
     }
 

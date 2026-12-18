@@ -28,6 +28,7 @@ use crate::daemon::api_key_identity::{
     key_hash_prefix, lookup_from_repo, resolve_api_key, ResolvedApiKey,
 };
 use crate::daemon::state::AppState;
+use aegis_orchestrator_core::domain::security_context::security_context::attested_context_name;
 
 #[derive(serde::Deserialize)]
 pub struct HttpAttestationRequest {
@@ -1104,6 +1105,9 @@ pub(crate) fn invoke_refusal_response(
 /// reason when the context is not one the caller may attest.
 #[derive(Debug, PartialEq)]
 pub(crate) struct ListingPerson {
+    /// The context listed: the one named, or for a consumer naming a tier's
+    /// context, their own tier's ([`attested_context_name`]).
+    pub(crate) context: String,
     pub(crate) tenant_id: TenantId,
     pub(crate) user_id: String,
     pub(crate) tier: Option<String>,
@@ -1114,8 +1118,9 @@ pub(crate) fn listing_person(
     binding: &AttestBinding,
     security_context: &str,
 ) -> Result<ListingPerson, String> {
+    let context = attested_context_name(security_context, binding.zaru_tier.as_ref());
     aegis_orchestrator_core::domain::security_context::security_context::validate_context_entitlement(
-        security_context,
+        &context,
         &binding.tenant_id,
         &binding.realm,
         binding.zaru_tier.as_ref(),
@@ -1125,6 +1130,7 @@ pub(crate) fn listing_person(
         .clone()
         .ok_or_else(|| "the caller has no subject".to_string())?;
     Ok(ListingPerson {
+        context,
         tenant_id: binding.tenant_id.clone(),
         user_id,
         tier: binding
@@ -1274,7 +1280,7 @@ pub(crate) async fn list_seal_tools_handler(
             state
                 .tool_invocation_service
                 .get_available_tools_for_person(
-                    security_context,
+                    &person.context,
                     &person.tenant_id,
                     &person.user_id,
                     person.tier.as_deref(),
@@ -1817,19 +1823,29 @@ mod listing_person_tests {
     }
 
     #[test]
-    fn a_consumer_is_listed_as_itself_on_its_own_tier_context_only() {
+    fn a_consumer_is_listed_as_itself_on_its_own_tier_context() {
         let consumer = binding(Some(ZaruTier::Pro), false);
         assert_eq!(
             listing_person(&consumer, "zaru-pro"),
             Ok(ListingPerson {
+                context: "zaru-pro".to_string(),
                 tenant_id: consumer.tenant_id.clone(),
                 user_id: "7c3d0000-person".to_string(),
                 tier: Some("pro".to_string()),
                 escalated: false,
             })
         );
-        assert!(listing_person(&consumer, "zaru-free").is_err());
         assert!(listing_person(&consumer, "aegis-system-operator").is_err());
+    }
+
+    /// A person whose plan changed since their token: the listing for the
+    /// tier their client names is their plan's tier's.
+    #[test]
+    fn a_consumer_naming_another_tiers_context_is_listed_on_its_own() {
+        let consumer = binding(Some(ZaruTier::Business), false);
+        let person = listing_person(&consumer, "zaru-free").expect("listed");
+        assert_eq!(person.context, "zaru-business");
+        assert_eq!(person.tier.as_deref(), Some("business"));
     }
 
     #[test]

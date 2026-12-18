@@ -254,13 +254,16 @@ impl AttestationServiceImpl {
         }
 
         // 1b. Resolve agent identity and applicable security context.
-        let context_name = self.resolve_security_context_name(&request)?;
+        let identity_tier = request.zaru_tier.as_deref().and_then(ZaruTier::from_claim);
+        let context_name = crate::domain::security_context::security_context::attested_context_name(
+            &self.resolve_security_context_name(&request)?,
+            identity_tier.as_ref(),
+        );
 
         // 1b. Enforce that the principal may attest this context: it owns
         // the name (ADR-056 Phase 5) and a `zaru-*` name is its own tier's.
         // `request.zaru_tier` is the verified identity's tier, set by the
         // route from the credential, never from the body.
-        let identity_tier = request.zaru_tier.as_deref().and_then(ZaruTier::from_claim);
         validate_context_entitlement(
             &context_name,
             &request.tenant_id,

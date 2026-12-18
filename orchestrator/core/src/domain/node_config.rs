@@ -1951,9 +1951,6 @@ pub struct IamRealmConfig {
 /// Custom claim names for OIDC attribute mappers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IamClaimsConfig {
-    /// Custom claim mapper name for ZaruTier. Default: "zaru_tier"
-    #[serde(default = "default_zaru_tier_claim")]
-    pub zaru_tier: String,
     /// Role attribute name in aegis-system realm. Default: "aegis_role"
     #[serde(default = "default_aegis_role_claim")]
     pub aegis_role: String,
@@ -1979,7 +1976,6 @@ pub struct KeycloakAdminConfig {
 impl Default for IamClaimsConfig {
     fn default() -> Self {
         Self {
-            zaru_tier: default_zaru_tier_claim(),
             aegis_role: default_aegis_role_claim(),
             tenant_id: default_tenant_id_claim(),
         }
@@ -1988,10 +1984,6 @@ impl Default for IamClaimsConfig {
 
 fn default_jwks_cache_ttl() -> u64 {
     300
-}
-
-fn default_zaru_tier_claim() -> String {
-    "zaru_tier".to_string()
 }
 
 fn default_aegis_role_claim() -> String {

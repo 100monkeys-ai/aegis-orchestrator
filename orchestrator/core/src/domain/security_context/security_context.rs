@@ -387,6 +387,19 @@ pub fn validate_context_ownership(
     ))
 }
 
+/// The context a session is attested in when `requested` names one: a
+/// consumer naming any tier's context (`zaru-free`, `zaru-pro`, …) is
+/// attested in their own tier's, `zaru_tier` being the person's tier now
+/// (AEGIS ADR-081, Update of 2026-12-12). The tier a client read from a
+/// token, which may predate a change of plan, decides nothing. Any other
+/// name, and a caller with no consumer tier, is unchanged.
+pub fn attested_context_name(requested: &str, zaru_tier: Option<&ZaruTier>) -> String {
+    match (ZaruTier::from_security_context_name(requested), zaru_tier) {
+        (Some(_), Some(tier)) => tier.to_security_context_name().to_string(),
+        _ => requested.to_string(),
+    }
+}
+
 /// Validate that the principal may attest a session bound to `context_name`:
 /// it owns the name ([`validate_context_ownership`]) and, for a `zaru-*`
 /// name, the name is its own tier's.
@@ -430,6 +443,25 @@ pub fn validate_context_entitlement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A consumer naming any tier's context is attested in their own tier's;
+    /// any other name, and a caller with no tier, is unchanged.
+    #[test]
+    fn a_consumer_is_attested_in_their_own_tiers_context() {
+        assert_eq!(
+            attested_context_name("zaru-free", Some(&ZaruTier::Business)),
+            "zaru-business"
+        );
+        assert_eq!(
+            attested_context_name("zaru-enterprise", Some(&ZaruTier::Free)),
+            "zaru-free"
+        );
+        assert_eq!(
+            attested_context_name("aegis-system-operator", Some(&ZaruTier::Pro)),
+            "aegis-system-operator"
+        );
+        assert_eq!(attested_context_name("zaru-pro", None), "zaru-pro");
+    }
     use serde_json::json;
 
     #[test]
