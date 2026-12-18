@@ -3715,7 +3715,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     });
     tokio::spawn(
         aegis_orchestrator_core::application::request_context_cache::forget_on_team_events(
-            event_bus.subscribe(),
+            &event_bus,
             tier_cache.clone(),
             team_access.clone(),
         ),

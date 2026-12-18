@@ -1129,7 +1129,10 @@ pub struct EventOrigin {
 
 /// The categories the cluster event relay carries to every peer (ADR-152
 /// D3): the ones a subscriber on another node acts on, such as SSE for
-/// executions, workflows and canvas sessions, and volume deregistration.
+/// executions, workflows and canvas sessions, volume deregistration, and the
+/// four team events on which every node's request-context cache forgets a
+/// person's team access or tier (no other team event: `TenantContextSwitched`
+/// is published on every team-context request).
 pub fn relayed_category(event: &DomainEvent) -> bool {
     matches!(
         event,
@@ -1137,6 +1140,12 @@ pub fn relayed_category(event: &DomainEvent) -> bool {
             | DomainEvent::Workflow(_)
             | DomainEvent::Canvas(_)
             | DomainEvent::Volume(_)
+            | DomainEvent::Team(
+                TeamEvent::TeamProvisioned { .. }
+                    | TeamEvent::InvitationAccepted { .. }
+                    | TeamEvent::MembershipRevoked { .. }
+                    | TeamEvent::StatusChanged { .. }
+            )
     )
 }
 
@@ -2200,5 +2209,127 @@ mod tests {
             "tenant_id label must not be empty"
         );
         assert!(reused_existing_agent);
+    }
+
+    use crate::domain::team::{TeamEvent, TeamId, TeamInvitationId, TeamStatus};
+    use crate::domain::tenancy::TenantTier;
+    use crate::domain::tenant::TenantId;
+
+    /// The team events a request-context cache acts on (ADR-152 D3).
+    fn cache_invalidating_team_events() -> Vec<TeamEvent> {
+        let team_id = TeamId::new();
+        vec![
+            TeamEvent::TeamProvisioned {
+                team_id,
+                tenant_id: TenantId::from_realm_slug("t-11111111-2222-3333-4444-555555555555")
+                    .unwrap(),
+                owner_user_id: "owner-sub".into(),
+                tier: TenantTier::Business,
+                provisioned_at: Utc::now(),
+            },
+            TeamEvent::InvitationAccepted {
+                invitation_id: TeamInvitationId::new(),
+                team_id,
+                user_id: "member-sub".into(),
+                accepted_at: Utc::now(),
+            },
+            TeamEvent::MembershipRevoked {
+                team_id,
+                user_id: "member-sub".into(),
+                revoked_by: "owner-sub".into(),
+                revoked_at: Utc::now(),
+            },
+            TeamEvent::StatusChanged {
+                team_id,
+                previous: TeamStatus::Active,
+                current: TeamStatus::Suspended,
+                changed_at: Utc::now(),
+            },
+        ]
+    }
+
+    #[test]
+    fn the_team_events_a_request_cache_acts_on_are_relayed_and_no_other() {
+        for event in cache_invalidating_team_events() {
+            let name = format!("{event:?}");
+            assert!(
+                relayed_category(&DomainEvent::Team(event)),
+                "{name} is not relayed, so a peer's cache keeps it for its TTL"
+            );
+        }
+        let team_id = TeamId::new();
+        let not_relayed = [
+            TeamEvent::InvitationSent {
+                invitation_id: TeamInvitationId::new(),
+                team_id,
+                invitee_email: "someone@example.com".into(),
+                invited_by: "owner-sub".into(),
+                sent_at: Utc::now(),
+            },
+            TeamEvent::TenantContextSwitched {
+                caller_user_id: "member-sub".into(),
+                from_tenant_id: TenantId::consumer(),
+                to_tenant_id: TenantId::consumer(),
+                via_header: "X-Tenant-Id".into(),
+                switched_at: Utc::now(),
+            },
+            TeamEvent::SeatCountChanged {
+                team_id,
+                previous_count: 1,
+                new_count: 2,
+                changed_at: Utc::now(),
+            },
+        ];
+        for event in not_relayed {
+            let name = format!("{event:?}");
+            assert!(
+                !relayed_category(&DomainEvent::Team(event)),
+                "{name} is relayed, though no peer acts on it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_relayed_team_event_carries_ids_and_its_kind_only() {
+        // The relay sends `serde_json::to_vec(&DomainEvent)`; these are the
+        // only fields it may carry for a team event. A field added later
+        // (a token, a secret, an email) fails here before it is relayed.
+        let allowed = [
+            "type",
+            "kind",
+            "team_id",
+            "tenant_id",
+            "owner_user_id",
+            "tier",
+            "provisioned_at",
+            "invitation_id",
+            "user_id",
+            "accepted_at",
+            "revoked_by",
+            "revoked_at",
+            "previous",
+            "current",
+            "changed_at",
+        ];
+        for event in cache_invalidating_team_events() {
+            let bytes = serde_json::to_vec(&DomainEvent::Team(event)).unwrap();
+            let text = String::from_utf8(bytes.clone()).unwrap().to_lowercase();
+            for word in ["token", "secret", "email", "password"] {
+                assert!(
+                    !text.contains(word),
+                    "a relayed team event carries {word:?}: {text}"
+                );
+            }
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let fields = value
+                .as_object()
+                .expect("a team event serialises as an object");
+            for key in fields.keys() {
+                assert!(
+                    allowed.contains(&key.as_str()),
+                    "a relayed team event carries the field {key:?}: {text}"
+                );
+            }
+        }
     }
 }
