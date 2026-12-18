@@ -3500,6 +3500,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         effective_tier_service,
         config: config.clone(),
         start_time: std::time::Instant::now(),
+        daemon_release: Arc::new(
+            crate::daemon::handlers::daemon_release::SelfRelease::running(),
+        ),
         keycloak_admin: colony_keycloak_admin,
         tenant_repo: colony_tenant_repo,
         billing_repo: db_pool.as_ref().map(|pool| {

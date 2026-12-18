@@ -143,6 +143,9 @@ pub(crate) struct AppState {
         Option<Arc<dyn aegis_orchestrator_core::domain::team::MembershipRepository>>,
     pub(crate) config: NodeConfigManifest,
     pub(crate) start_time: std::time::Instant,
+    /// This node's own executable, served as an edge daemon release
+    /// (ADR-157 D10, Update of 2026-12-10).
+    pub(crate) daemon_release: Arc<crate::daemon::handlers::daemon_release::SelfRelease>,
     /// Keycloak Admin REST client for colony management endpoints.
     pub(crate) keycloak_admin: Option<Arc<KeycloakAdminClient>>,
     /// Tenant repository for subscription queries.

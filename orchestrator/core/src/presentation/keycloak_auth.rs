@@ -109,6 +109,11 @@ const EXEMPT_PATH_PREFIXES: &[&str] = &[
     "/v1/api-keys/validate",
     "/v1/billing/prices",
     "/v1/dispatch-gateway",
+    // This node's own executable as an edge daemon release (ADR-157 D10,
+    // Update of 2026-12-10): a hub fetches it with a plain GET and checks
+    // its SHA-256 before installing it. Read-only; the public AGPL build.
+    // `/v1/edge/daemon-releases` itself (an install) is not exempt.
+    "/v1/edge/daemon-releases/self",
     // Authenticated by its own handler (`cli/src/daemon/handlers/llm.rs`):
     // a JWT, whose identity this middleware still attaches
     // (`JWT_IDENTITY_ON_EXEMPT_PATH_PREFIXES`), or an `aegis_*` API key by
@@ -333,6 +338,20 @@ mod tests {
         assert!(!is_exempt("/v1/temporal-events"));
         // api-keys CRUD requires JWT; only /validate is exempt
         assert!(!is_exempt("/v1/api-keys"));
+    }
+
+    /// ADR-157 D10 (Update of 2026-12-10): a hub fetches this node's own
+    /// executable with a plain GET, so the self release is exempt; the
+    /// daemon-release route that installs one is not.
+    #[test]
+    fn the_self_daemon_release_alone_is_exempt() {
+        assert!(is_exempt("/v1/edge/daemon-releases/self"));
+        assert!(is_exempt(
+            "/v1/edge/daemon-releases/self/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!is_exempt("/v1/edge/daemon-releases"));
+        assert!(!is_exempt("/v1/edge/hosts"));
+        assert!(!is_exempt("/v1/edge/spokes"));
     }
 
     /// Zaru ADR-0049 D4: the alias route authenticates itself (a JWT or an
