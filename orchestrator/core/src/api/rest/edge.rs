@@ -2843,6 +2843,9 @@ fn host_state_error(e: crate::application::host_state_service::HostStateError) -
         // ADR-157 D6: this node runs on a host the apply targets; another
         // member can run it.
         E::OwnHost(_) => ApiError::conflict(e.to_string()),
+        // ADR-157 Updates, 2026-12-11: the spoke already runs an enrolled
+        // daemon.
+        E::Enrolled(_) => ApiError::conflict(e.to_string()),
     }
 }
 
@@ -3236,6 +3239,11 @@ async fn bootstrap_spoke_plain(
     let token =
         bearer(&headers).ok_or_else(|| ApiError::unauthorized("a bearer token is required"))?;
     let spoke = spoke_id(&id)?;
+    // An enrolled spoke is refused before a token is issued for it.
+    host_states(&s)?
+        .bootstrap_target(&tenant, &spoke)
+        .await
+        .map_err(host_state_error)?;
     let issued = s
         .issue_token
         .issue(&tenant, &actor(&identity), EnrollmentCaller::Bearer(&token))

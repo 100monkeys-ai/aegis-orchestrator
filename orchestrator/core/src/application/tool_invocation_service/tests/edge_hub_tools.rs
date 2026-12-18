@@ -674,6 +674,52 @@ async fn a_bootstrap_through_the_tool_enrolls_in_the_callers_tenant() {
     assert_eq!(sent[0].2["ssh_hub"], true);
 }
 
+/// ADR-157 Updates, 2026-12-11: a bootstrap of a spoke that already runs an
+/// enrolled daemon is refused before any token is issued or any hub is
+/// asked to install, through the tool as through the route.
+#[tokio::test]
+async fn a_bootstrap_of_an_enrolled_spoke_is_refused_before_a_token_is_issued() {
+    let w = world();
+    let a = tenant(ALICE);
+    let hub_a = edge(&a, &[SSH_HUB_CAPABILITY]);
+    w.edges.upsert(&hub_a).await.unwrap();
+    let registered = call(
+        &w,
+        ALICE,
+        "aegis.edge.spoke.register",
+        registration("enrolled-host", hub_a.node_id),
+    )
+    .await;
+    let id = registered["spoke"]["id"].as_str().unwrap().to_string();
+    store_key(&w, ALICE, "enrolled-host").await;
+    let (guard, seen) = hub(&w, hub_a.node_id, installed);
+    let first = call(
+        &w,
+        ALICE,
+        "aegis.edge.spoke.bootstrap",
+        json!({ "spoke_id": id, "release": release(), "ssh_hub": true }),
+    )
+    .await;
+    assert_eq!(first["ok"], true, "{first}");
+
+    let again = call(
+        &w,
+        ALICE,
+        "aegis.edge.spoke.bootstrap",
+        json!({ "spoke_id": id, "release": release(), "ssh_hub": true }),
+    )
+    .await;
+    let sentence = again["error"].as_str().unwrap_or_default().to_string();
+    assert!(
+        sentence.contains("already runs the enrolled edge daemon")
+            && sentence.contains("aegis.edge.daemon.release"),
+        "{again}"
+    );
+    assert_eq!(w.issuer.tenants().len(), 1, "no second token was issued");
+    drop(guard);
+    assert_eq!(seen.await.unwrap().len(), 1, "the hub installed once");
+}
+
 #[tokio::test]
 async fn a_bootstrap_through_the_tool_hands_the_issuer_an_attestation_for_the_callers_tenant() {
     let w = world();

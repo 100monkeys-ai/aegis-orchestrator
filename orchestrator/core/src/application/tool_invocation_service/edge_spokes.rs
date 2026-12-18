@@ -433,8 +433,13 @@ impl ToolInvocationService {
                     .unwrap_or(false);
                 let service = host_states()?;
                 // A token is issued only for a spoke of the caller's own
-                // tenant: a spoke it cannot read gets none.
+                // tenant that runs no enrolled daemon yet: a spoke it cannot
+                // read, or one already enrolled, gets none.
                 spokes()?.get(tenant, &id).await.map_err(spoke_sentence)?;
+                service
+                    .bootstrap_target(tenant, &id)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let issuer = self
                     .enrollment_token_issuer
                     .as_ref()

@@ -56,6 +56,11 @@ pub enum HostStateError {
     /// would run it. The sentence names the host.
     #[error("{0}")]
     OwnHost(String),
+    /// A bootstrap of a spoke that already runs an enrolled edge daemon
+    /// (ADR-157 Updates, 2026-12-11). The sentence names the daemon and the
+    /// tool that replaces it.
+    #[error("{0}")]
+    Enrolled(String),
 }
 
 /// A host whose edge daemon refuses an attested call: a daemon from before
@@ -938,12 +943,34 @@ impl HostStateService {
         Ok(run)
     }
 
-    /// Bootstrap a spoke: its hub installs `release` there and enrolls it
-    /// with `enrollment_token`, issued for this tenant for this run alone,
-    /// and the spoke is recorded as running the daemon it enrolled. With
-    /// `ssh_hub` the spoke comes up a hub, its configuration declaring
-    /// `ssh-hub` and its context allowing `ssh.*`. D1's one manual act per
-    /// host is the first hub's alone.
+    /// The spoke a bootstrap may install on: a spoke of `tenant` that runs
+    /// no enrolled edge daemon yet. A host that runs one is refused: a
+    /// bootstrap would issue a token the host ignores and replace its
+    /// security contexts (ADR-157 Updates, 2026-12-11).
+    /// `aegis.edge.daemon.release` replaces an enrolled daemon. Callers
+    /// check this before they issue an enrollment token.
+    pub async fn bootstrap_target(
+        &self,
+        tenant: &TenantId,
+        spoke_id: &NodeId,
+    ) -> Result<Spoke, HostStateError> {
+        let spoke = self
+            .resolver
+            .spokes()
+            .get(tenant, spoke_id)
+            .await
+            .map_err(|e| HostStateError::Unavailable(e.to_string()))?
+            .ok_or_else(|| HostStateError::NotFound(format!("spoke {spoke_id}")))?;
+        match spoke.daemon {
+            Some(daemon) => Err(HostStateError::Enrolled(format!(
+                "spoke {} already runs the enrolled edge daemon {daemon}, so it is not \
+                 bootstrapped again; replace its daemon with aegis.edge.daemon.release",
+                spoke.name
+            ))),
+            None => Ok(spoke),
+        }
+    }
+
     pub async fn bootstrap_spoke(
         &self,
         tenant: &TenantId,
@@ -957,19 +984,7 @@ impl HostStateService {
         if !problems.is_empty() {
             return Err(HostStateError::Invalid(problems));
         }
-        let spoke = self
-            .resolver
-            .spokes()
-            .get(tenant, spoke_id)
-            .await
-            .map_err(|e| HostStateError::Unavailable(e.to_string()))?
-            .ok_or_else(|| HostStateError::NotFound(format!("spoke {spoke_id}")))?;
-        // A host that already runs a daemon is reached through the hub that
-        // reaches it now (a ring's effective hub), not only the entry named.
-        let spoke = match spoke.daemon {
-            Some(d) => self.route(tenant, &d).await?.unwrap_or(spoke),
-            None => spoke,
-        };
+        let spoke = self.bootstrap_target(tenant, spoke_id).await?;
         let mut host = self
             .on_hub(
                 tenant,
@@ -2190,6 +2205,56 @@ mod tests {
         assert_eq!(
             sent[0].1["ssh_hub"], true,
             "the spoke is bootstrapped a hub"
+        );
+    }
+
+    /// ADR-157 Updates, 2026-12-11, "Finding, not changed": a bootstrap of a
+    /// host that already runs an enrolled daemon issued a token the host
+    /// ignored and replaced its security contexts. It is refused, and no
+    /// hub is asked to install anything; `aegis.edge.daemon.release`
+    /// replaces an enrolled daemon.
+    #[tokio::test]
+    async fn a_spoke_that_already_runs_a_daemon_is_not_bootstrapped_again() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let hub = hub_edge(&tenant, &[crate::domain::edge_spoke::SSH_HUB_CAPABILITY]);
+        w.edges.upsert(&hub).await.unwrap();
+        let member = hub_edge(&tenant, &[crate::domain::edge_spoke::SSH_HUB_CAPABILITY]);
+        w.edges.upsert(&member).await.unwrap();
+        let (guard, seen) = fake_hub(
+            &w,
+            hub.node_id,
+            |_, _| serde_json::json!({ "changed": 1, "failed": 0, "resources": [] }),
+        );
+        let spoke = register_spoke(&w, &tenant, hub.node_id).await;
+        w.spokes
+            .set_daemon(&tenant, &spoke.id, &member.node_id)
+            .await
+            .unwrap();
+
+        let refused = w
+            .service
+            .bootstrap_target(&tenant, &spoke.id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("already runs the enrolled edge daemon")
+                && refused.contains("aegis.edge.daemon.release"),
+            "{refused}"
+        );
+        let token = crate::domain::secrets::SensitiveString::new("unused".to_string());
+        let again = w
+            .service
+            .bootstrap_spoke(&tenant, &spoke.id, &release(), &token, true, &principal())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(again, refused);
+        drop(guard);
+        assert!(
+            seen.await.unwrap().is_empty(),
+            "no hub was asked to install"
         );
     }
 
