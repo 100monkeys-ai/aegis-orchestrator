@@ -100,7 +100,6 @@ async fn a_tenant(pool: &sqlx::PgPool, slug: &str) {
 }
 
 #[tokio::test]
-#[ignore = "blackboard nesting bug: a saved blackboard is stored as {\"data\": {...}} and read back flat; fixed by migration 088's PR, which removes this ignore"]
 async fn workflow_execution_repository_persists_expected_temporal_columns() {
     let Some(db) = TestDb::migrated().await else {
         return;
@@ -188,7 +187,6 @@ async fn workflow_execution_repository_persists_expected_temporal_columns() {
 }
 
 #[tokio::test]
-#[ignore = "blackboard nesting bug: a saved blackboard is stored as {\"data\": {...}} and read back flat; fixed by migration 088's PR, which removes this ignore"]
 async fn workflow_execution_repository_resolves_tenant_and_persists_terminal_status() {
     let Some(db) = TestDb::migrated().await else {
         return;
@@ -253,5 +251,68 @@ async fn workflow_execution_repository_resolves_tenant_and_persists_terminal_sta
         completed_at.is_some(),
         "completed_at should be set for terminal rows"
     );
+    db.drop().await;
+}
+
+/// A blackboard is stored as its flat map and read back as it was saved: a
+/// second save of a loaded execution stores the same map, never one wrapped
+/// in `{"data": ...}` (the nesting migration 088 undoes).
+#[tokio::test]
+async fn a_blackboard_round_trips_flat_through_save_and_load() {
+    let Some(db) = TestDb::migrated().await else {
+        return;
+    };
+    let pool = db.pool.clone();
+    let tenant_id = TenantId::consumer();
+    let workflow = build_workflow("blackboard-round-trip");
+    PostgresWorkflowRepository::new_with_pool(pool.clone())
+        .save_for_tenant(&tenant_id, &workflow)
+        .await
+        .expect("register the workflow");
+    let mut execution =
+        WorkflowExecution::new(&workflow, ExecutionId::new(), serde_json::json!({}));
+    execution
+        .blackboard
+        .set("START".to_string(), serde_json::json!({"output": "ok"}));
+    execution
+        .blackboard
+        .set("count".to_string(), serde_json::json!(3));
+    let flat = serde_json::json!({"START": {"output": "ok"}, "count": 3});
+
+    let repo = PostgresWorkflowExecutionRepository::new(pool.clone());
+    let stored = |id: uuid::Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT blackboard FROM workflow_executions WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("the row")
+        }
+    };
+
+    repo.save_for_tenant(&tenant_id, &execution)
+        .await
+        .expect("save");
+    assert_eq!(stored(execution.id.0).await, flat, "stored as its flat map");
+
+    for _ in 0..3 {
+        let loaded = repo
+            .find_by_id_for_tenant(&tenant_id, execution.id)
+            .await
+            .expect("load")
+            .expect("found");
+        assert_eq!(loaded.blackboard.to_json(), flat, "read back as saved");
+        repo.save_for_tenant(&tenant_id, &loaded)
+            .await
+            .expect("save again");
+        assert_eq!(
+            stored(execution.id.0).await,
+            flat,
+            "a second save nests nothing"
+        );
+    }
     db.drop().await;
 }

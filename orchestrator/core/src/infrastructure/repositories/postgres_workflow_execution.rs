@@ -131,8 +131,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
         let input_json = serde_json::to_value(&execution.input)
             .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
 
-        let blackboard_json = serde_json::to_value(&execution.blackboard)
-            .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
+        // The flat map, the only form the loaders read (migration 088).
+        let blackboard_json = execution.blackboard.to_json();
 
         let state_outputs_json = serde_json::to_value(&execution.state_outputs)
             .map_err(|e| RepositoryError::Serialization(e.to_string()))?;

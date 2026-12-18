@@ -1786,7 +1786,13 @@ pub enum TransitionCondition {
 /// - **Output (capture):** `TemporalEventListener` reads the `final_blackboard` from
 ///   `WorkflowExecutionCompleted` events and stores it on `WorkflowExecution` in PostgreSQL
 ///   for audit and Cortex learning.
+///
+/// Its serde form is its flat map (`transparent`): the form the store keeps
+/// and [`Blackboard::from_json`] reads. The struct's own form,
+/// `{"data": map}`, was stored until migration 088, nesting a blackboard one
+/// level deeper at every save of a loaded execution.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Blackboard {
     data: HashMap<String, serde_json::Value>,
 }
@@ -2092,6 +2098,21 @@ impl WorkflowValidator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A blackboard's serde form is its flat map: the form the store keeps
+    /// and `from_json` reads, so a save of a loaded blackboard nests nothing
+    /// (migration 088).
+    #[test]
+    fn a_blackboards_serde_form_is_its_flat_map() {
+        let mut blackboard = Blackboard::new();
+        blackboard.set("START".to_string(), serde_json::json!({"output": "ok"}));
+        let json = serde_json::to_value(&blackboard).unwrap();
+        assert_eq!(json, serde_json::json!({"START": {"output": "ok"}}));
+        assert_eq!(json, blackboard.to_json());
+        let back: Blackboard = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.to_json(), json);
+        assert_eq!(Blackboard::from_json(&json).unwrap().to_json(), json);
+    }
 
     /// The intent pipeline's EXECUTE_CODE runs the code in the image its
     /// WRITE_CODE executor tested it in: for every language, the table's image
