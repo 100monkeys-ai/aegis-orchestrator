@@ -1,7 +1,7 @@
 # PgBouncer, built from its release source, for the deployment's database pod
-# and CI's Test job (no image is pulled from docker.io:
-# scripts/ci/base-images.sh). It replaces edoburu/pgbouncer, a Docker Hub image public.ecr.aws
-# does not serve, at the version production ran (1.26.1), reading the same
+# and CI's Test job (every image is pulled from our mirror:
+# scripts/ci/base-images.sh). It replaces edoburu/pgbouncer, a Docker Hub image
+# no other registry serves, at the version production ran (1.26.1), reading the same
 # environment (docker/pgbouncer-entrypoint.sh).
 #
 # Published by pipeline.yml as ghcr.io/100monkeys-ai/aegis-pgbouncer, tagged
@@ -10,7 +10,7 @@
 # Build (from the directory holding aegis-orchestrator, as CI does):
 #   podman build -f aegis-orchestrator/docker/Dockerfile.pgbouncer aegis-orchestrator/docker
 
-ARG ALPINE_IMAGE=public.ecr.aws/docker/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+ARG ALPINE_IMAGE=ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 FROM ${ALPINE_IMAGE} AS build
 ARG PGBOUNCER_VERSION=1.26.1

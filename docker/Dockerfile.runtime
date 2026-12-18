@@ -7,7 +7,7 @@
 # installed below, so it governs; this base image is only a cache of that
 # version, pinned by its multi-arch index digest, and is moved together with
 # the toolchain file.
-FROM public.ecr.aws/docker/library/rust:1.98.1@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546 AS builder
+FROM ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust:1.98.1@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546 AS builder
 
 # Install build dependencies
 RUN apt-get update && apt-get install -y \
@@ -62,7 +62,7 @@ RUN cargo build --release --bin aegis --locked
 
 # Stage 2: Runtime image
 # Using Ubuntu 22.04 for glibc 2.35 compatibility (matches CI build container)
-FROM public.ecr.aws/docker/library/ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+FROM ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
 
 # Install runtime dependencies
 RUN apt-get update && apt-get install -y \

@@ -20,7 +20,7 @@
 # needs nothing from the context):
 #   podman build -f aegis-orchestrator/docker/Dockerfile.document-renderer .
 
-ARG PYTHON_IMAGE=public.ecr.aws/docker/library/python:3.11-slim@sha256:0dd364ba7e10242f07755449e3a3d0e35f9efd987952737b90def6709ab0c5ce
+ARG PYTHON_IMAGE=ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/python:3.11-slim@sha256:0dd364ba7e10242f07755449e3a3d0e35f9efd987952737b90def6709ab0c5ce
 
 FROM ${PYTHON_IMAGE} AS fetch
 ARG PANDOC_VERSION=3.12

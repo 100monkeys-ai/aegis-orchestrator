@@ -103,7 +103,7 @@ jobs:
     # on it and drops it at the end.
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:15-alpine@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/postgres:15-alpine@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
@@ -141,7 +141,8 @@ jobs:
           workspaces: aegis-orchestrator -> target
 
       # The Keycloak the deployment moves to under AEGIS ADR-128
-      # (quay.io/keycloak/keycloak:26.8.0, pinned by its linux/amd64 digest),
+      # (quay.io/keycloak/keycloak:26.8.0 from our mirror, pinned by its
+      # linux/amd64 digest),
       # in development mode on the loopback interface, for the Keycloak admin
       # client's tests against the real thing. 26 reads the bootstrap admin
       # from KC_BOOTSTRAP_ADMIN_USERNAME and KC_BOOTSTRAP_ADMIN_PASSWORD.
@@ -149,7 +150,7 @@ jobs:
         run: |
           docker run -d --name aegis-test-keycloak -p 127.0.0.1:18080:8080 \
             -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
-            quay.io/keycloak/keycloak@sha256:d79bc4bf1c54e802735ef91926b5c003de1fbb50b1a93382611972277219c9ad \
+            ghcr.io/100monkeys-ai/mirror/quay.io/keycloak/keycloak@sha256:d79bc4bf1c54e802735ef91926b5c003de1fbb50b1a93382611972277219c9ad \
             start-dev
           for i in $(seq 1 90); do
             if curl -sf http://127.0.0.1:18080/realms/master >/dev/null; then exit 0; fi
@@ -163,8 +164,8 @@ jobs:
       # tests of two processes migrating at once: the image the deployment's
       # database pod runs (docker/Dockerfile.pgbouncer), built here because a
       # service container cannot be a locally built image, with the
-      # environment the job's edoburu/pgbouncer service had. No CI image is
-      # pulled from docker.io (scripts/ci/base-images.sh). It listens on every
+      # environment the job's edoburu/pgbouncer service had. Every CI image is
+      # pulled from our mirror (scripts/ci/base-images.sh). It listens on every
       # address, IPv6 too, as the service's published port did: the tests
       # reach localhost:6432, which resolves to ::1 first, and the slow-link
       # tests (cli/src/daemon/pool_round_trips_tests.rs) connect to that
@@ -288,9 +289,9 @@ jobs:
           shellcheck scripts/ci/*.sh
           bats tests/ci
 
-      # No image is built on a base pulled from Docker Hub
-      # (scripts/ci/base-images.sh).
-      - name: Base images off docker.io
+      # Every image is pulled from ghcr.io/100monkeys-ai/: our own, or the
+      # mirror of a third-party one (scripts/ci/base-images.sh).
+      - name: Images from our registry
         working-directory: aegis-orchestrator
         run: scripts/ci/base-images.sh
 

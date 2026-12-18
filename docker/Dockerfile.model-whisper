@@ -56,7 +56,7 @@
 # needs nothing from the context):
 #   podman build -f aegis-orchestrator/docker/Dockerfile.model-whisper .
 
-ARG BASE_IMAGE=public.ecr.aws/docker/library/debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587
+ARG BASE_IMAGE=ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587
 
 FROM ${BASE_IMAGE} AS build
 ARG WHISPER_CPP_VERSION=1.9.4

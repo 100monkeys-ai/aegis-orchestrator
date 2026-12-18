@@ -25,50 +25,50 @@ spec:
   runtimes:
     python:
       "3.9":
-        image: "public.ecr.aws/docker/library/python:3.9-slim@sha256:2d97f6910b16bd338d3060f261f53f144965f755599aab1acda1e13cf1731b1b"
+        image: "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/python:3.9-slim@sha256:2d97f6910b16bd338d3060f261f53f144965f755599aab1acda1e13cf1731b1b"
         description: "Python 3.9 with slim Debian base"
         deprecated: true
       "3.10":
-        image: "public.ecr.aws/docker/library/python:3.10-slim@sha256:6ff506466f8b1e981719b468cc0023b8ef000b983cdec0eafe119d01f379e31d"
+        image: "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/python:3.10-slim@sha256:6ff506466f8b1e981719b468cc0023b8ef000b983cdec0eafe119d01f379e31d"
         description: "Python 3.10 with slim Debian base"
       "3.11":
-        image: "public.ecr.aws/docker/library/python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34"
+        image: "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34"
         description: "Python 3.11 with slim Debian base"
     
     javascript:
       "18":
-        image: "public.ecr.aws/docker/library/node:18-alpine@sha256:8d6421d663b4c28fd3ebc498332f249011d118945588d0a35cb9bc4b8ca09d9e"
+        image: "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:18-alpine@sha256:8d6421d663b4c28fd3ebc498332f249011d118945588d0a35cb9bc4b8ca09d9e"
         description: "Node.js 18 with Alpine base"
       "20":
-        image: "public.ecr.aws/docker/library/node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293"
+        image: "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293"
         description: "Node.js 20 with Alpine base"
     
     typescript:
       "5.1":
-        image: "public.ecr.aws/docker/library/node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293"
+        image: "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293"
         bootstrap_env:
           TYPESCRIPT_VERSION: "5.1"
         description: "TypeScript 5.1 via Node.js 20 with Alpine base; global install required"
     
     rust:
       "1.74":
-        image: "public.ecr.aws/docker/library/rust:1.74-alpine@sha256:e6e45a7d5d8b7acb2a2915a35c4b12868b6cc089da61f4fbbb719673f2fcd60c"
+        image: "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust:1.74-alpine@sha256:e6e45a7d5d8b7acb2a2915a35c4b12868b6cc089da61f4fbbb719673f2fcd60c"
         description: "Rust 1.74 with Alpine base"
       "1.75":
-        image: "public.ecr.aws/docker/library/rust:1.75-alpine@sha256:65aa0b28d02612a3811a7fd0c65b56e4ba766c35cef71965f1cacae7555771a0"
+        image: "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust:1.75-alpine@sha256:65aa0b28d02612a3811a7fd0c65b56e4ba766c35cef71965f1cacae7555771a0"
         description: "Rust 1.75 with Alpine base"
     
     go:
       "1.20":
-        image: "public.ecr.aws/docker/library/golang:1.20-alpine@sha256:e47f121850f4e276b2b210c56df3fda9191278dd84a3a442bfe0b09934462a8f"
+        image: "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/golang:1.20-alpine@sha256:e47f121850f4e276b2b210c56df3fda9191278dd84a3a442bfe0b09934462a8f"
         description: "Go 1.20 with Alpine base"
       "1.21":
-        image: "public.ecr.aws/docker/library/golang:1.21-alpine@sha256:2414035b086e3c42b99654c8b26e6f5b1b1598080d65fd03c7f499552ff4dc94"
+        image: "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/golang:1.21-alpine@sha256:2414035b086e3c42b99654c8b26e6f5b1b1598080d65fd03c7f499552ff4dc94"
         description: "Go 1.21 with Alpine base"
 
     bash:
       "5":
-        image: "public.ecr.aws/docker/library/python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34"
+        image: "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34"
         description: "Bash 5 on the Python 3.11 slim Debian base, which carries python3 for the bootstrap"
 
     document:

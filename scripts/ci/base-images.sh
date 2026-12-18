@@ -2,18 +2,19 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026 100monkeys.ai
 #
-# No image is pulled from Docker Hub. An anonymous pull from docker.io is
-# rate limited, and on 2026-12-16 it refused the runtime image's
-# `FROM ubuntu:24.04` twice ("too many requests", then "unable to retrieve
-# auth token"), so main's image was neither built nor deployed; the same
-# outage refused CI's postgres service containers. Every image names its
-# registry in full: public.ecr.aws/docker/library/<image> serves the Docker
-# Official Images anonymously, with the same digests.
+# Every third-party image is pulled from our own mirror,
+# ghcr.io/100monkeys-ai/mirror/<registry-host>/<path> (100monkeys-ai/image-mirror),
+# never from its upstream registry. An anonymous pull from docker.io is rate
+# limited: on 2026-12-16 it refused the runtime image's `FROM ubuntu:24.04`
+# twice, so main's image was neither built nor deployed. public.ecr.aws then
+# answered CI's anonymous pulls with 429 (`toomanyrequests`), failing the
+# test runs of 2026-12-17 before their tests ran. The mirror holds each
+# upstream digest unchanged, all architectures, and serves it anonymously.
 #
 # An image reference passes when it is `scratch`, an earlier stage, an
-# `${ARG}` its Dockerfile declares, or names a registry host (its first path
-# component holds a `.` or a `:`, or is `localhost`) other than docker.io. A
-# short name such as `ubuntu:24.04` resolves to docker.io and is refused.
+# `${ARG}` its Dockerfile declares, or is under ghcr.io/100monkeys-ai/: our
+# own images and the mirror. Any other registry (docker.io, a short name such
+# as `ubuntu:24.04` that resolves to it, public.ecr.aws, quay.io) is refused.
 #
 # Checked:
 # - every Dockerfile `FROM`, and the default of every `ARG` whose name holds
@@ -31,23 +32,20 @@
 #      Dockerfile* and Containerfile* under the current directory (target/,
 #      worktrees/, node_modules/ and .git/ excluded), every
 #      .github/workflows/*.yml, every cli/templates/**/*.yaml and every .rs
-#      under orchestrator/ and cli/. cli/templates/stack/docker-compose.yml,
-#      the local stack `aegis init` writes, is not checked yet: its Ollama
-#      has no registry but Docker Hub, and its move is its own change.
+#      under orchestrator/ and cli/, cli/templates/stack/docker-compose.yml
+#      (the local stack `aegis init` writes) among them.
 # Out: one ::error:: line per refused reference, naming file and line; exit
 #      1 if there is any, 0 otherwise.
 set -euo pipefail
 
-# Whether REF names a registry other than Docker Hub.
+# The registry prefix every image is pulled under.
+OURS="ghcr.io/100monkeys-ai/"
+
+# Whether REF is pulled from our own registry: one of our images, or the
+# mirror of a third-party one. A `model:<name>` reference is no registry's:
+# the runtime resolves it to a model image it builds (MODEL_IMAGE_PREFIX).
 qualified() {
-    local ref="$1" host
-    [[ "$ref" == */* ]] || return 1
-    host="${ref%%/*}"
-    [[ "$host" == *.* || "$host" == *:* || "$host" == localhost ]] || return 1
-    case "$host" in
-        docker.io | index.docker.io | registry-1.docker.io | registry.hub.docker.com) return 1 ;;
-    esac
-    return 0
+    [[ "$1" == "$OURS"* || "$1" == model:* ]]
 }
 
 refused=0
@@ -55,8 +53,7 @@ refused=0
 # check FILE LINE WHAT REF: refuse REF unless qualified.
 check() {
     qualified "$4" && return 0
-    local ref="${4#docker.io/}"
-    echo "::error file=$1,line=$2::$3 $4 is not a fully qualified image off docker.io; name its registry, e.g. public.ecr.aws/docker/library/${ref#library/}"
+    echo "::error file=$1,line=$2::$3 $4 is not pulled from ${OURS}; name its mirror, ${OURS}mirror/<registry-host>/<path>@sha256:<digest> (add it to 100monkeys-ai/image-mirror's images.yaml if it is not there)"
     refused=1
 }
 
@@ -120,7 +117,7 @@ check_dockerfile() {
                 value="${word[1]#*=}"
                 value="${value//\"/}"
                 if ! qualified "$value"; then
-                    echo "::error file=$label,line=$n::ARG $name defaults to '$value', which is not a fully qualified image off docker.io"
+                    echo "::error file=$label,line=$n::ARG $name defaults to '$value', which is not pulled from ${OURS}"
                     refused=1
                 fi
             fi
@@ -150,7 +147,7 @@ if [[ ${#files[@]} -eq 0 ]]; then
         -type f \( -name 'Dockerfile*' -o -name 'Containerfile*' \) -print | sort)
     for dir in .github/workflows cli/templates; do
         [[ -d "$dir" ]] || continue
-        mapfile -t -O "${#files[@]}" files < <(find "$dir" -path cli/templates/stack/docker-compose.yml -prune -o -type f \( -name '*.yml' -o -name '*.yaml' \) -print | sort)
+        mapfile -t -O "${#files[@]}" files < <(find "$dir" -type f \( -name '*.yml' -o -name '*.yaml' \) -print | sort)
     done
     for dir in orchestrator cli; do
         [[ -d "$dir" ]] || continue

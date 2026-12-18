@@ -12,7 +12,7 @@
 services:
   # PostgreSQL database for Temporal, AEGIS, and SeaweedFS
   postgres:
-    image: postgres:15-alpine
+    image: ghcr.io/100monkeys-ai/mirror/docker.io/library/postgres:15-alpine@sha256:2e7e6344f4d7374d441fadcf75f78025c797f3cc96938d7af60b733f10b43fe4
     container_name: aegis-postgres
     profiles: [core]
     environment:
@@ -36,7 +36,7 @@ services:
 
   # Temporal Server (auto-setup version for easy deployment)
   temporal:
-    image: temporalio/auto-setup:1.23.0
+    image: ghcr.io/100monkeys-ai/mirror/docker.io/temporalio/auto-setup:1.23.0@sha256:60477e89d5b19d25e14c1d1335b2f400ff0146065fb6b2f5e7767f9edd8e77a2
     container_name: aegis-temporal
     profiles: [temporal]
     depends_on:
@@ -71,7 +71,7 @@ services:
 
   # Temporal Web UI for workflow visualization and debugging
   temporal-ui:
-    image: temporalio/ui:2.21.3
+    image: ghcr.io/100monkeys-ai/mirror/docker.io/temporalio/ui:2.21.3@sha256:bab8539d08c8dd4be90c0f05ecd2429fc60a0d5d80f324573781a97e9f5c0872
     container_name: aegis-temporal-ui
     profiles: [temporal]
     depends_on:
@@ -216,7 +216,7 @@ services:
   # UI: http://localhost:16686
   # OTLP gRPC: http://localhost:4317
   jaeger:
-    image: jaegertracing/all-in-one:1.55
+    image: ghcr.io/100monkeys-ai/mirror/docker.io/jaegertracing/all-in-one:1.55@sha256:f6b5d09073f14f76873d300f565a6691d815e81bea8e07e1dc3ff67e0596dd4e
     container_name: aegis-jaeger
     profiles: [observability]
     environment:
@@ -237,7 +237,7 @@ services:
   # The default aegis-config.yaml uses Ollama with phi3:mini.
   # Pull a model after first start: docker compose exec ollama ollama pull phi3:mini
   ollama:
-    image: ollama/ollama:latest
+    image: ghcr.io/100monkeys-ai/mirror/docker.io/ollama/ollama:latest@sha256:d7edb5650ebf7affccf385e66c64dd65c73bb4d49b8d56f9d1250f5873ffcc06
     container_name: aegis-ollama
     profiles: [llm]
     # Uncomment if you have nvidia GPU and you have proper drivers installed
@@ -272,7 +272,7 @@ services:
 
   # SeaweedFS Master (Metadata & Leader Election)
   seaweedfs-master:
-    image: chrislusf/seaweedfs:latest
+    image: ghcr.io/100monkeys-ai/mirror/docker.io/chrislusf/seaweedfs:latest@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
     container_name: aegis-seaweedfs-master
     profiles: [storage]
     command: 'master -ip=seaweedfs-master -ip.bind=0.0.0.0 -metricsPort=9324'
@@ -288,7 +288,7 @@ services:
 
   # SeaweedFS Volume Server (Data Storage)
   seaweedfs-volume:
-    image: chrislusf/seaweedfs:latest
+    image: ghcr.io/100monkeys-ai/mirror/docker.io/chrislusf/seaweedfs:latest@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
     container_name: aegis-seaweedfs-volume
     profiles: [storage]
     command: 'volume -ip=seaweedfs-volume -master="seaweedfs-master:9333" -ip.bind=0.0.0.0 -port=8080 -metricsPort=9325'
@@ -306,7 +306,7 @@ services:
 
   # SeaweedFS Filer (Filesystem Metadata + POSIX API)
   seaweedfs-filer:
-    image: chrislusf/seaweedfs:latest
+    image: ghcr.io/100monkeys-ai/mirror/docker.io/chrislusf/seaweedfs:latest@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
     container_name: aegis-seaweedfs-filer
     profiles: [storage]
     command: 'filer -ip=seaweedfs-filer -master="seaweedfs-master:9333" -ip.bind=0.0.0.0 -metricsPort=9326'
@@ -327,7 +327,7 @@ services:
 
   # SeaweedFS WebDAV (File Browser UI)
   seaweedfs-webdav:
-    image: chrislusf/seaweedfs:latest
+    image: ghcr.io/100monkeys-ai/mirror/docker.io/chrislusf/seaweedfs:latest@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
     container_name: aegis-seaweedfs-webdav
     profiles: [storage]
     command: 'webdav -filer="seaweedfs-filer:8888" -ip.bind=0.0.0.0'

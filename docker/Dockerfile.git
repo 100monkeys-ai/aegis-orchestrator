@@ -1,7 +1,7 @@
 # The git step's image: the container a repository binding's clone, refresh,
 # commit and push run in (orchestrator/core/src/application/git_clone_executor.rs,
 # EphemeralCliEngine::DEFAULT_IMAGE). It replaces Docker Hub's alpine/git,
-# which no registry but docker.io serves, with Alpine from public.ecr.aws and
+# which no registry but docker.io serves, with Alpine from our mirror and
 # the three packages a step uses: git, ssh for an ssh remote, and the CA
 # certificates for an https one. BusyBox gives the step's sh, timeout, find
 # and xargs. No entrypoint: the step names its own (git_step_entrypoint).
@@ -12,7 +12,7 @@
 # Build (from the directory holding aegis-orchestrator, as CI does):
 #   podman build -f aegis-orchestrator/docker/Dockerfile.git aegis-orchestrator/docker
 
-ARG ALPINE_IMAGE=public.ecr.aws/docker/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+ARG ALPINE_IMAGE=ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 FROM ${ALPINE_IMAGE}
 ARG GIT_VERSION=2.54.1

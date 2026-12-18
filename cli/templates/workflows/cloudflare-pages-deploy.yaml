@@ -69,7 +69,7 @@ metadata:
         description: "The site's directory in the tree, relative to its root. Default . (the root)."
       build_image:
         type: string
-        description: "The container image the build runs in. Default public.ecr.aws/docker/library/node:24-bookworm."
+        description: "The container image the build runs in. Default ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-bookworm."
       wrangler_version:
         type: string
         description: "The wrangler version that deploys. Default 4.173.1."
@@ -108,7 +108,7 @@ spec:
     BUILD:
       kind: ContainerRun
       name: "Build the site"
-      image: '{{{default input.build_image "public.ecr.aws/docker/library/node:24-bookworm@sha256:2eff7bfe375e165896a9398f15ec98647a1882909c9fb31fca16dd3e1dfe3624"}}}'
+      image: '{{{default input.build_image "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-bookworm@sha256:2eff7bfe375e165896a9398f15ec98647a1882909c9fb31fca16dd3e1dfe3624"}}}'
       shell: true
       command:
         - |
@@ -149,7 +149,7 @@ spec:
     DEPLOY:
       kind: ContainerRun
       name: "Deploy to Cloudflare Pages"
-      image: "public.ecr.aws/docker/library/node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8"
+      image: "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8"
       shell: true
       command:
         - |

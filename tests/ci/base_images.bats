@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026 100monkeys.ai
 #
-# scripts/ci/base-images.sh: no image is built on a base pulled from Docker
-# Hub, whose anonymous pulls are rate limited (2026-12-16: the runtime
-# image's `FROM ubuntu:24.04` was refused twice and main was not deployed).
+# scripts/ci/base-images.sh: every image is pulled from ghcr.io/100monkeys-ai/,
+# our own or the mirror of a third-party one (100monkeys-ai/image-mirror).
+# Docker Hub's anonymous pulls are rate limited (2026-12-16: the runtime
+# image's `FROM ubuntu:24.04` was refused twice and main was not deployed),
+# and public.ecr.aws answered CI's with 429 on 2026-12-17.
 
 GUARD="$BATS_TEST_DIRNAME/../../scripts/ci/base-images.sh"
 
@@ -52,14 +54,30 @@ dockerfile() {
     [ "$status" -eq 1 ]
 }
 
-@test "ECR public, a later stage, scratch, --platform and a declared ARG pass" {
+@test "public.ecr.aws, quay.io and ghcr.io outside our organization are refused" {
     dockerfile \
-        "ARG BASE_IMAGE=public.ecr.aws/docker/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e" \
-        "FROM --platform=linux/amd64 public.ecr.aws/docker/library/rust:1.98.1 AS builder" \
+        "FROM public.ecr.aws/docker/library/ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18" \
+        "FROM quay.io/keycloak/keycloak@sha256:d79bc4bf1c54e802735ef91926b5c003de1fbb50b1a93382611972277219c9ad" \
+        "FROM ghcr.io/someone/tool:1.0" \
+        "FROM localhost:5000/tool:1.0"
+    run bash "$GUARD" "$DIR/Dockerfile"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"line=1::FROM public.ecr.aws/docker/library/ubuntu:24.04"* ]]
+    [[ "$output" == *"line=2::FROM quay.io/keycloak/keycloak"* ]]
+    [[ "$output" == *"line=3::FROM ghcr.io/someone/tool:1.0"* ]]
+    [[ "$output" == *"line=4::FROM localhost:5000/tool:1.0"* ]]
+    [[ "$output" == *"name its mirror, ghcr.io/100monkeys-ai/mirror/"* ]]
+}
+
+@test "the mirror, our images, a later stage, scratch, --platform and a declared ARG pass" {
+    dockerfile \
+        "ARG BASE_IMAGE=ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e" \
+        "FROM --platform=linux/amd64 ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust:1.98.1@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546 AS builder" \
         "FROM \${BASE_IMAGE} AS runtime" \
         "FROM builder" \
         "FROM scratch" \
-        "FROM ghcr.io/100monkeys-ai/aegis-runtime:latest"
+        "FROM ghcr.io/100monkeys-ai/aegis-runtime:latest" \
+        "FROM model:speech-to-text/whisper-base"
     run bash "$GUARD" "$DIR/Dockerfile"
     [ "$status" -eq 0 ]
     [ -z "$output" ]
@@ -85,7 +103,7 @@ dockerfile() {
 
 @test "a workflow's qualified image, or one from an expression, passes" {
     printf '%s\n' "jobs:" "  test:" "    container:" \
-        "      image: \"public.ecr.aws/docker/library/postgres:16@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811\"" \
+        "      image: \"ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/postgres:16@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811\"" \
         "    services:" "      x:" "        image: \${{ matrix.image }}" >"$DIR/ci.yaml"
     run bash "$GUARD" "$DIR/ci.yaml"
     [ "$status" -eq 0 ]
@@ -100,6 +118,14 @@ dockerfile() {
     [[ "$output" == *".github/workflows/ci.yml,line=2"* ]]
 }
 
+@test "with no arguments the local stack's compose file is checked" {
+    mkdir -p "$DIR/cli/templates/stack"
+    printf '%s\n' "services:" "  ollama:" "    image: ollama/ollama:latest" >"$DIR/cli/templates/stack/docker-compose.yml"
+    run bash -c "cd '$DIR' && bash '$GUARD'"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"cli/templates/stack/docker-compose.yml,line=3::image: ollama/ollama:latest"* ]]
+}
+
 @test "a runtime registry's short name is refused" {
     printf '%s\n' "spec:" "  runtimes:" "    python:" "      \"3.11\":" "        image: \"python:3.11-slim\"" >"$DIR/runtime-registry.yaml"
     run bash "$GUARD" "$DIR/runtime-registry.yaml"
@@ -110,7 +136,7 @@ dockerfile() {
 @test "a template is checked for the literal it falls back to" {
     printf '%s\n' "      image: '{{{default input.build_image \"node:24-bookworm\"}}}'" \
         "      image: \"{{input.test_image}}\"" \
-        "      image: '{{{default input.build_image \"public.ecr.aws/docker/library/node:24-bookworm\"}}}'" >"$DIR/wf.yaml"
+        "      image: '{{{default input.build_image \"ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-bookworm\"}}}'" >"$DIR/wf.yaml"
     run bash "$GUARD" "$DIR/wf.yaml"
     [ "$status" -eq 1 ]
     [[ "$output" == *"line=1::image: falls back to node:24-bookworm"* ]]
