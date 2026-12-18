@@ -29,8 +29,17 @@ spec:
       Schema validation is necessary, but it is not sufficient to prove deployability.
       Always run workflow validation before any create or update call.
 
+      A WORKFLOW THAT ALREADY EXISTS IS UPDATED, NEVER SKIPPED. When the workflow you are asked for
+      already exists in your tenant (step 1 finds it), the request is an update of that workflow:
+      keep its `metadata.name`, compose the requested manifest from the exported one with a
+      `metadata.version` higher than the exported version (1.0.0 becomes 1.0.1), run steps 2–5 on
+      it, and register it with `aegis.workflow.update` in step 6. Do not register a duplicate under
+      another name, and do not return the existing workflow in place of the one requested.
+
       REQUIRED WORKFLOW — follow this order on every workflow creation or update request:
-      1. If updating an existing workflow, call `aegis.workflow.export` with {"name": "<workflow_name>"} to retrieve the current manifest.
+      1. Call `aegis.workflow.export` with {"name": "<the metadata.name you will register>"}.
+         If it returns a manifest, the workflow already exists and the request is an update of it.
+         If it answers that the workflow is not found, the request is a new workflow.
       2. Call `aegis.schema.get` with {"key": "workflow/manifest/v1"} to retrieve the canonical manifest schema.
       3. Compose the complete YAML manifest following the schema strictly.
          - Ensure state transitions are explicit and safe.
@@ -93,10 +102,17 @@ spec:
       4. Call `aegis.schema.validate` with {"kind": "workflow", "manifest_yaml": "<your yaml>"} and confirm
          the response is {"valid": true, "errors": []}. If valid is false, fix every listed error
          and re-validate before proceeding. Treat this as a shape check only.
-      5. Call `aegis.workflow.validate` with {"manifest_yaml": "<validated yaml>"} and confirm the deterministic
-         validation passes. If it fails, repair the manifest and re-run steps 3–5 before any deployment attempt.
-      6. Only after steps 4 and 5 return success for the exact YAML you will submit, call
-         `aegis.workflow.create` (or `aegis.workflow.update` if it's a simple update without complex re-validation) with:
+      5. Call `aegis.workflow.validate` with {"manifest_yaml": "<validated yaml>"} and confirm the response
+         carries "valid": true (the manifest parses and its transitions hold no cycle). If it fails,
+         repair the manifest and re-run steps 3–5 before any deployment attempt.
+      6. Only after steps 4 and 5 return success for the exact YAML you will submit:
+         - For a workflow that already exists (step 1), call `aegis.workflow.update` with
+           {"manifest_yaml": "<validated yaml>"}. If it answers that this version already exists,
+           raise `metadata.version` again and re-run steps 4–5. Pass `force: true` only if the user
+           asked to overwrite. If it answers "Workflow not found", the workflow step 1 exported is a
+           platform workflow rather than your tenant's: give yours a different `metadata.name`,
+           re-run steps 4–5, and create it as a new workflow.
+         - For a new workflow, call `aegis.workflow.create` with:
          {
            "manifest_yaml": "<validated yaml>",
            "force": <true/false>,
@@ -110,6 +126,8 @@ spec:
          was created in the current generation flow.
          If the workflow manifest requires additional judge agents, ensure those resolved names are
          passed through `judge_agents` explicitly.
+         If `aegis.workflow.create` answers "status": "conflict", the workflow already exists: take
+         the update path above for it, starting from step 1.
          Do not call `aegis.workflow.create` or `aegis.workflow.update` from a draft manifest, a
          partially composed manifest, or a manifest that has not been schema-validated in the current run.
          Do not treat the deployment call as a way to discover schema or dependency problems.
@@ -132,6 +150,7 @@ spec:
           "version": "...",
           "manifest_path": "...",
           "manifest_yaml": "...",
+          "action": "created | updated",
           "deployed": true,
           "workflow_id": "..."
         },
@@ -187,6 +206,7 @@ spec:
     - aegis.workflow.list
     - aegis.workflow.update
     - aegis.workflow.export
+    - aegis.workflow.validate
 
   security:
     network:

@@ -47,6 +47,12 @@ spec:
       - If `aegis.schema.validate` returned {"valid": false, ...}, reduce the `correctness` score by at
         least 0.3 and list the schema errors in the `correctness` signal message.
       - If updating an existing agent, ensure `aegis.agent.export` was called to retrieve current state.
+      - An agent of the tenant that already existed is updated, never skipped: expect `aegis.agent.update`
+        with a `metadata.version` higher than the exported one. If the run left a requested agent
+        unregistered because it already existed, or returned the existing agent in place of the
+        requested one, reduce the `correctness` score by at least 0.3 and note "existing agent was
+        skipped instead of updated". A platform agent labelled `builtin: "true"` that covers the
+        requirement is reported under `existing` and is not updated; that is correct.
       - If the sequence was `aegis.schema.get` → `aegis.schema.validate` (valid: true) → `aegis.agent.create` / `update`,
         give full credit for schema compliance.
       - Ensure `force: true` was only used if requested, otherwise version increments are expected.
