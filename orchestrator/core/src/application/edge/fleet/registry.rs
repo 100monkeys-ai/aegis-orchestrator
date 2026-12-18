@@ -54,6 +54,39 @@ impl FleetRegistry {
     pub fn register(&self, handle: FleetCommandHandle) -> Arc<FleetCommandHandle> {
         let arc = Arc::new(handle);
         self.inner.insert(arc.fleet_command_id, arc.clone());
+        self.record_owner(&arc);
+        arc
+    }
+
+    /// Register `handle` unless a command with its id is in flight here or,
+    /// in a cluster, on another member (ADR-152 D4.7); `None` when one is,
+    /// which is left as it was.
+    pub async fn try_register(
+        &self,
+        handle: FleetCommandHandle,
+    ) -> Option<Arc<FleetCommandHandle>> {
+        if let Some((owners, _)) = self.ownership.get() {
+            match owners.owner_of(handle.fleet_command_id).await {
+                Ok(None) => {}
+                Ok(Some(_)) => return None,
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not look up the fleet command's member");
+                    return None;
+                }
+            }
+        }
+        let arc = Arc::new(handle);
+        match self.inner.entry(arc.fleet_command_id) {
+            dashmap::mapref::entry::Entry::Occupied(_) => return None,
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                slot.insert(arc.clone());
+            }
+        }
+        self.record_owner(&arc);
+        Some(arc)
+    }
+
+    fn record_owner(&self, arc: &Arc<FleetCommandHandle>) {
         if let Some((owners, me)) = self.ownership.get() {
             let (owners, me, id, tenant) = (
                 owners.clone(),
@@ -67,7 +100,6 @@ impl FleetRegistry {
                 }
             });
         }
-        arc
     }
 
     pub fn get(&self, id: &FleetCommandId) -> Option<Arc<FleetCommandHandle>> {

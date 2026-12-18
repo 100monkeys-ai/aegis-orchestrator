@@ -4153,8 +4153,22 @@ impl ToolInvocationService {
             .await
             .map_err(|e| edge_refusal("resolve", e))?;
 
+        // The caller may name the run's id, so it can cancel the run while
+        // this call waits for it.
+        let fleet_command_id = match args.get("fleet_command_id") {
+            None | Some(Value::Null) => crate::domain::cluster::FleetCommandId::new(),
+            Some(named) => named
+                .as_str()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .map(crate::domain::cluster::FleetCommandId)
+                .ok_or_else(|| {
+                    SealSessionError::MalformedPayload(
+                        "fleet_command_id must be a UUID".to_string(),
+                    )
+                })?,
+        };
         let inv = crate::application::edge::fleet::dispatcher::FleetInvocation {
-            fleet_command_id: crate::domain::cluster::FleetCommandId::new(),
+            fleet_command_id,
             tenant_id: tenant.clone(),
             tool_name,
             args: args_struct,
@@ -4170,7 +4184,11 @@ impl ToolInvocationService {
         };
         let fleet_id = inv.fleet_command_id.0.to_string();
         // The run is answered once it ends, as the REST route streams it.
-        let mut events = dispatcher.clone().spawn(inv);
+        let mut events = dispatcher.clone().try_spawn(inv).await.ok_or_else(|| {
+            SealSessionError::InvalidArguments(format!(
+                "a fleet run {fleet_id} is already in flight"
+            ))
+        })?;
         let mut hosts = Vec::new();
         let mut skipped = Vec::new();
         let mut cancelled = None;
@@ -4189,6 +4207,8 @@ impl ToolInvocationService {
                     error_kind,
                     error_message,
                     result,
+                    stdout,
+                    stderr,
                 } => {
                     let mut host = serde_json::json!({
                         "node_id": node_id.to_string(),
@@ -4197,6 +4217,12 @@ impl ToolInvocationService {
                     });
                     if let Some(result) = result {
                         host["result"] = result;
+                    }
+                    if !stdout.is_empty() {
+                        host["stdout"] = serde_json::json!(stdout);
+                    }
+                    if !stderr.is_empty() {
+                        host["stderr"] = serde_json::json!(stderr);
                     }
                     if !ok {
                         host["error"] = serde_json::json!(error_message

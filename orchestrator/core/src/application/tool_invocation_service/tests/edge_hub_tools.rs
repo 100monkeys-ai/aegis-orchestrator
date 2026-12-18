@@ -260,6 +260,8 @@ struct World {
     issuer: Arc<Issuer>,
     /// The inner envelope of every call a hub stand-in was sent.
     inner: Arc<parking_lot::Mutex<Vec<crate::infrastructure::aegis_cluster_proto::SealEnvelope>>>,
+    /// The fleet runs in flight on this node.
+    fleets: FleetRegistry,
 }
 
 fn world() -> World {
@@ -290,7 +292,7 @@ fn world_with(
         resolver.clone(),
         dispatcher.clone(),
         Arc::new(crate::application::edge::fleet::CancelFleetService::new(
-            fleets,
+            fleets.clone(),
             registry.clone(),
         )),
     );
@@ -375,6 +377,7 @@ fn world_with(
         runs,
         issuer,
         inner: Default::default(),
+        fleets,
     }
 }
 
@@ -1319,4 +1322,116 @@ async fn the_host_group_ring_and_enrollment_tools_act_in_the_callers_tenant_only
     .await;
     assert_eq!(revoked["revoked"], node, "{revoked}");
     assert!(w.edges.get(&host.node_id).await.unwrap().is_none());
+}
+
+/// An edge on the registry answering every call with `stdout` and `stderr`.
+fn talking_edge(
+    w: &World,
+    node: NodeId,
+    stdout: &'static str,
+    stderr: &'static str,
+) -> crate::infrastructure::edge::EdgeConnectionGuard {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<EdgeCommand>(8);
+    let guard = w.registry.register(node, tx);
+    let pending = w.registry.pending().clone();
+    tokio::spawn(async move {
+        while let Some(EdgeCommand {
+            command: Some(edge_command::Command::InvokeTool(inv)),
+        }) = rx.recv().await
+        {
+            pending.complete(
+                &uuid::Uuid::parse_str(&inv.command_id).unwrap(),
+                EdgeResult {
+                    ok: true,
+                    exit_code: 0,
+                    stdout: stdout.as_bytes().to_vec(),
+                    stderr: stderr.as_bytes().to_vec(),
+                    structured_result: None,
+                    error_kind: String::new(),
+                    error_message: String::new(),
+                },
+            );
+        }
+    });
+    guard
+}
+
+#[tokio::test]
+async fn a_fleet_call_answers_each_hosts_output() {
+    let w = world();
+    let a = tenant(ALICE);
+    let box_a = edge(&a, &["cmd.run"]);
+    w.edges.upsert(&box_a).await.unwrap();
+    let _guard = talking_edge(&w, box_a.node_id, "6.8.0-31-generic\n", "a warning\n");
+    let run = fleet(
+        &w,
+        ALICE,
+        json!({ "target": { "Node": box_a.node_id.to_string() }, "tool_name": "cmd.run",
+                "args": { "cmd": "uname -r" } }),
+    )
+    .await;
+    assert_eq!(run["hosts"][0]["stdout"], "6.8.0-31-generic\n", "{run}");
+    assert_eq!(run["hosts"][0]["stderr"], "a warning\n", "{run}");
+}
+
+#[tokio::test]
+async fn a_fleet_call_runs_under_the_id_its_caller_names_and_one_in_flight_is_refused() {
+    let w = world();
+    let a = tenant(ALICE);
+    let box_a = edge(&a, &["host.facts"]);
+    w.edges.upsert(&box_a).await.unwrap();
+    let (_guard, _seen) = hub(&w, box_a.node_id, facts);
+    let named = uuid::Uuid::new_v4().to_string();
+    let run = fleet(
+        &w,
+        ALICE,
+        json!({ "target": { "Node": box_a.node_id.to_string() }, "tool_name": "host.facts",
+                "fleet_command_id": named }),
+    )
+    .await;
+    assert_eq!(run["fleet_command_id"], named.as_str(), "{run}");
+
+    // A run with that id in flight: a second call naming it is refused and
+    // the first run's handle is left as it was.
+    let in_flight = crate::domain::cluster::FleetCommandId(uuid::Uuid::new_v4());
+    let (cancel_tx, _) = tokio::sync::broadcast::channel(1);
+    w.fleets
+        .register(crate::application::edge::fleet::FleetCommandHandle {
+            fleet_command_id: in_flight,
+            tenant_id: tenant(BOB),
+            cancel_tx,
+            per_node_command_ids: dashmap::DashMap::new(),
+        });
+    let alice = identity(ALICE);
+    let refused = w
+        .service
+        .invoke_aegis_edge_fleet_invoke_tool(
+            &json!({ "target": { "Node": box_a.node_id.to_string() }, "tool_name": "host.facts",
+                     "fleet_command_id": in_flight.0.to_string() }),
+            ExecutionId::new(),
+            Some(&alice),
+            &operator_context(),
+            &scope(ALICE),
+        )
+        .await;
+    assert!(
+        format!("{refused:?}").contains("already in flight"),
+        "{refused:?}"
+    );
+    assert_eq!(w.fleets.get(&in_flight).unwrap().tenant_id, tenant(BOB));
+
+    let malformed = w
+        .service
+        .invoke_aegis_edge_fleet_invoke_tool(
+            &json!({ "target": "All", "tool_name": "host.facts", "fleet_command_id": "seven" }),
+            ExecutionId::new(),
+            Some(&alice),
+            &operator_context(),
+            &scope(ALICE),
+        )
+        .await;
+    assert!(
+        format!("{malformed:?}").contains("fleet_command_id"),
+        "{malformed:?}"
+    );
 }
