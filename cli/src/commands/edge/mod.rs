@@ -9,6 +9,7 @@ use crate::output::OutputFormat;
 pub mod bootstrap;
 pub mod client;
 pub mod daemon;
+pub mod daemon_release;
 pub mod enroll;
 pub mod fleet;
 pub mod group;
@@ -38,7 +39,8 @@ pub struct EdgeArgs {
 pub enum EdgeCommand {
     /// Redeem an enrollment token and bootstrap local edge state.
     Enroll(enroll::EnrollArgs),
-    /// Run the long-lived ConnectEdge lifecycle (bidi stream + heartbeats).
+    /// Run the long-lived ConnectEdge lifecycle (bidi stream + heartbeats);
+    /// `daemon release` installs a daemon release on a workspace's hosts.
     Daemon(daemon::DaemonArgs),
     /// Show local daemon status, tenant binding and capabilities.
     Status(status::StatusArgs),
@@ -87,6 +89,10 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     match args.command {
         EdgeCommand::Enroll(a) => enroll::run(a, output).await,
+        EdgeCommand::Daemon(daemon::DaemonArgs {
+            command: Some(daemon::DaemonCommand::Release(a)),
+            ..
+        }) => daemon_release::run(a, api_host, api_port, output).await,
         EdgeCommand::Daemon(a) => daemon::run(a).await,
         EdgeCommand::Status(a) => status::run(a, output).await,
         EdgeCommand::Logout(a) => logout::run(a).await,

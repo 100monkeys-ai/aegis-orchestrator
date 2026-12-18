@@ -19,7 +19,7 @@
 //! dispatch (see ADR-117).
 
 use anyhow::{Context, Result};
-use clap::Args;
+use clap::{Args, Subcommand};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::signal;
@@ -35,8 +35,14 @@ use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::EdgeCapabiliti
 use super::grpc;
 use crate::daemon::edge_lifecycle::{run_edge_daemon, EdgeLifecycleConfig};
 
+/// `aegis edge daemon` runs this host's edge daemon; `aegis edge daemon
+/// release` installs a daemon release on the hosts a target names.
 #[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub command: Option<DaemonCommand>,
+
     /// Override the local edge state directory (default: `~/.aegis/edge`).
     /// `node.key`, `node.token`, and `aegis-config.yaml` are read from here.
     #[arg(long)]
@@ -52,6 +58,14 @@ pub struct DaemonArgs {
     /// stream closes (or fails to connect). Skips the reconnect loop.
     #[arg(long)]
     pub once: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonCommand {
+    /// Install an edge daemon release (an https URL and its SHA-256) on the
+    /// hosts a target names, one at a time; waits for your answer in Zaru,
+    /// under Approvals. Names its workspace with --workspace.
+    Release(super::daemon_release::ReleaseArgs),
 }
 
 pub async fn run(args: DaemonArgs) -> Result<()> {
@@ -484,6 +498,7 @@ mod tests {
             "precondition: the nested state dir must not exist"
         );
         let args = DaemonArgs {
+            command: None,
             state_dir: Some(nested.clone()),
             config: Some(nested.join("aegis-config.yaml")),
             once: true,
@@ -505,6 +520,7 @@ mod tests {
         // attempt.
         let tmp = tempfile::tempdir().expect("tempdir");
         let args = DaemonArgs {
+            command: None,
             state_dir: Some(tmp.path().to_path_buf()),
             config: Some(tmp.path().join("aegis-config.yaml")),
             once: true,
