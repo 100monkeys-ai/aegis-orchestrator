@@ -210,8 +210,12 @@ pub(crate) fn apply_resource_limits(
 /// signal end `wait` at once and run the trap, so the container exits as soon
 /// as it is told to. A shell rather than the engine's init (`HostConfig.init`)
 /// because that init is a binary on the host (Docker's `docker-init`, Podman's
-/// `init_path`), while `/bin/sh` and `tail` are in every agent image.
-const AGENT_MAIN_PROCESS_SCRIPT: &str = "trap 'exit 0' TERM; tail -f /dev/null & wait";
+/// `init_path`), while `/bin/sh` and `tail` are in every agent image. The
+/// trap ends the `tail` it started (`$!`) before it exits, so the process
+/// leaves no child behind wherever it runs, not only where the end of PID 1
+/// takes the namespace with it.
+const AGENT_MAIN_PROCESS_SCRIPT: &str =
+    "trap 'kill $! 2>/dev/null; exit 0' TERM; tail -f /dev/null & wait";
 
 /// The create request for an agent container.
 pub(crate) fn agent_container_body(
@@ -3165,12 +3169,39 @@ mod tests {
         assert!(body.entrypoint.is_none(), "the image's entrypoint is kept");
     }
 
+    /// Every process of `group` gets SIGKILL when this is dropped, so a test
+    /// that starts a process tree leaves nothing running however it ends.
+    #[cfg(unix)]
+    struct ReapGroup(libc::pid_t);
+
+    #[cfg(unix)]
+    impl Drop for ReapGroup {
+        fn drop(&mut self) {
+            // SAFETY: kill(2) with a negative pid signals the process group
+            // `self.0`, which this test created; it reads no memory.
+            unsafe {
+                libc::kill(-self.0, libc::SIGKILL);
+            }
+        }
+    }
+
+    /// Whether any process of `group` is still alive (or not yet reaped).
+    #[cfg(unix)]
+    fn group_alive(group: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks that the group exists.
+        unsafe { libc::kill(-group, 0) == 0 }
+    }
+
     /// The same command, run here as an ordinary process: SIGTERM ends it at
     /// once and cleanly, which is what lets the engine's stop return before
-    /// its grace period.
+    /// its grace period, and ends everything it started. In a container the
+    /// end of PID 1 takes its children with it; anywhere else a child left
+    /// running is an orphan. Run here, `tail -f /dev/null` outlived every
+    /// test run, holding the test's output pipe open.
     #[cfg(unix)]
     #[test]
     fn agent_container_main_process_exits_cleanly_on_sigterm() {
+        use std::os::unix::process::CommandExt;
         use std::time::{Duration, Instant};
 
         let cmd = sample_agent_container_body()
@@ -3178,8 +3209,11 @@ mod tests {
             .expect("the create request names a command");
         let mut child = std::process::Command::new(&cmd[0])
             .args(&cmd[1..])
+            .process_group(0)
             .spawn()
             .expect("spawn the container's main process locally");
+        let group = child.id() as libc::pid_t;
+        let _reap = ReapGroup(group);
         // Give the shell time to install its trap before the signal.
         std::thread::sleep(Duration::from_millis(300));
         let sent = Instant::now();
@@ -3207,6 +3241,13 @@ mod tests {
             sent.elapsed() < Duration::from_secs(1),
             "exit took {:?}",
             sent.elapsed()
+        );
+        while group_alive(group) && sent.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !group_alive(group),
+            "a process the main process started outlived it by 2 s of SIGTERM"
         );
     }
 
