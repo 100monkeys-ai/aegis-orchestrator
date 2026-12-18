@@ -270,6 +270,53 @@ impl ToolInvocationService {
             .is_ok_and(|names| names.contains(name))
     }
 
+    /// The security context `tool_name` is evaluated against (AEGIS ADR-137
+    /// R9): `security_context` itself, or, for a tool of an own server in a
+    /// context that declares `own_servers`, that context with `<name>.*`
+    /// added. The invoke route's policy evaluation, the dispatch and every
+    /// listing read this one answer, so a tool a listing offers is a tool a
+    /// call is admitted to. Which server is the caller's own is not decided
+    /// here: a call resolves the caller's binding before anything is dialled
+    /// and, with none, is refused with R8's sentence.
+    pub(super) fn admitting_own_server<'a>(
+        &self,
+        security_context: &'a crate::domain::security_context::SecurityContext,
+        tool_name: &str,
+    ) -> std::borrow::Cow<'a, crate::domain::security_context::SecurityContext> {
+        use crate::domain::security_context::Capability;
+        let Some(family) = self.own_server_family(tool_name) else {
+            return std::borrow::Cow::Borrowed(security_context);
+        };
+        if !self.admits_own_servers(&security_context.name)
+            || security_context.permits_tool_name(tool_name)
+        {
+            return std::borrow::Cow::Borrowed(security_context);
+        }
+        let mut admitted = security_context.clone();
+        admitted.capabilities.push(Capability {
+            tool_pattern: format!("{family}.*"),
+            path_allowlist: None,
+            command_allowlist: None,
+            subcommand_allowlist: None,
+            domain_allowlist: None,
+            max_response_size: None,
+            rate_limit: None,
+            max_concurrent: None,
+        });
+        std::borrow::Cow::Owned(admitted)
+    }
+
+    /// Whether `security_context` permits `tool_name` by name, a tool of an
+    /// own server as [`Self::admitting_own_server`] admits it.
+    pub(super) fn permits_tool(
+        &self,
+        security_context: &crate::domain::security_context::SecurityContext,
+        tool_name: &str,
+    ) -> bool {
+        let admitted = self.admitting_own_server(security_context, tool_name);
+        admitted.permits_tool_name(tool_name)
+    }
+
     /// The handover for an own-server call this context admits, or `Ok(None)`
     /// when the tool is not one. No binding is the R8 refusal.
     async fn own_mcp_call(
@@ -779,17 +826,30 @@ impl ToolInvocationService {
         // call only; the session's own record is unchanged.
         if acts_as_person && session.operator_escalation.is_some() {
             if let Some(tool) = envelope.extract_tool_name() {
-                if !session.security_context.permits_tool_name(&tool) {
+                if !self.permits_tool(&session.security_context, &tool) {
                     let plan = Self::person_plan_context(session.zaru_tier.as_deref());
                     let plan = self
                         .security_context_repo
                         .find_by_name(&plan)
                         .await
                         .map_err(|e| SealSessionError::ConfigurationError(e.to_string()))?;
-                    if let Some(plan) = plan.filter(|plan| plan.permits_tool_name(&tool)) {
+                    if let Some(plan) = plan.filter(|plan| self.permits_tool(plan, &tool)) {
                         session.security_context = plan;
                     }
                 }
+            }
+        }
+        // 1d. AEGIS ADR-137 R9 (issue 471): a tool of an own server is
+        // evaluated against the context `own_servers` admits it in, as the
+        // listing that offered it was, for this call only; the session's own
+        // record is unchanged.
+        if let Some(tool) = envelope.extract_tool_name() {
+            let admitted = match self.admitting_own_server(&session.security_context, &tool) {
+                std::borrow::Cow::Owned(admitted) => Some(admitted),
+                std::borrow::Cow::Borrowed(_) => None,
+            };
+            if let Some(admitted) = admitted {
+                session.security_context = admitted;
             }
         }
 
@@ -1425,27 +1485,11 @@ impl ToolInvocationService {
             }
         }
 
-        // A person's own server is admitted by `own_servers`, which adds
-        // `<name>.*` for this call (AEGIS ADR-137 R9). A context that does
-        // not admit the server is unchanged, so the call is refused here.
+        // A person's own server is admitted by `own_servers` (AEGIS ADR-137
+        // R9). A context that does not admit the server is unchanged, so the
+        // call is refused here.
         let own_family = self.own_server_family(&tool_name);
-        let mut security_context = security_context.clone();
-        if let Some(family) = own_family {
-            if self.admits_own_servers(&security_context.name) {
-                security_context
-                    .capabilities
-                    .push(crate::domain::security_context::Capability {
-                        tool_pattern: format!("{family}.*"),
-                        path_allowlist: None,
-                        command_allowlist: None,
-                        subcommand_allowlist: None,
-                        domain_allowlist: None,
-                        max_response_size: None,
-                        rate_limit: None,
-                        max_concurrent: None,
-                    });
-            }
-        }
+        let security_context = self.admitting_own_server(security_context, &tool_name);
         // Enforce SecurityContext constraints (e.g. subcommand_allowlist for cmd.run)
         if let Err(violation) = security_context.evaluate(&tool_name, &args) {
             let (violation_type, details) = Self::map_policy_violation(&violation);
