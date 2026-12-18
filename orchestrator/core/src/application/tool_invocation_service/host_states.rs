@@ -4,9 +4,11 @@
 //! Zaru, agents and workflows, over the same HostStateService the
 //! `/v1/host-states` routes use.
 
+use super::gateway::GatewayActing;
 use super::*;
 use crate::application::host_state_service::{HostStatePrincipal, HostStateService};
 use crate::domain::iam::{TenantScope, UserIdentity};
+use crate::domain::provider_registration::{read_object, ProviderCall, ToolConverge, ToolStep};
 use serde_json::json;
 
 pub(super) const HOST_STATE_TOOLS: [&str; 8] = [
@@ -747,12 +749,15 @@ fn provider_report(answer: &Value) -> (String, String) {
 }
 
 impl ToolInvocationService {
-    /// Plan or apply a registered provider state (AEGIS ADR-157 D11): one
-    /// `cloudflare.execute` per resource, with code the state generates, as
-    /// the run's person and with the binding the run's `contexts` chose for
-    /// `cloudflare`. A plan only reads. An apply waits at the approval gate
-    /// once, for the whole state, then writes each resource's difference
-    /// and stops at the first that fails.
+    /// Plan or apply a registered provider state (AEGIS ADR-157 D11): each
+    /// resource's kind is resolved through the provider registration the
+    /// state names, on that registration's server, as the run's person and
+    /// with the binding the run's `contexts` chose for that server. A `code`
+    /// kind is one call of the server's code tool with generated code; a
+    /// `tools` kind is read, then converged with the kind's own tools. A
+    /// plan only reads. An apply waits at the approval gate once, for the
+    /// whole state, then writes each resource's difference and stops at the
+    /// first that fails.
     async fn provider_state_run(
         &self,
         tenant: &TenantId,
@@ -793,21 +798,29 @@ impl ToolInvocationService {
                 ),
             ),
         );
-        let server = state.manifest.spec.provider.clone();
-        let calls = state.manifest.execute_calls(check);
+        let (server, calls) = match service.calls(tenant, &state, check).await {
+            Ok(resolved) => resolved,
+            Err(e) => return HostActionAnswer::refused(e.to_string()),
+        };
         let version = state.version;
         let go = || async {
             let mut results = Vec::new();
             let (mut changed, mut failed) = (0usize, 0usize);
-            for (id, call_args) in calls {
-                let (status, diff) = match self
-                    .invoke_remote_tool_with_binding_for_run(
-                        run, tenant, &acting, &server, "execute", call_args,
-                    )
-                    .await
-                {
-                    Ok(answer) => provider_report(&answer),
-                    Err(e) => ("failed".to_string(), e.to_string()),
+            for (id, call) in calls {
+                let (status, diff) = match call {
+                    ProviderCall::Execute { tool, args } => match self
+                        .invoke_remote_tool_with_binding_for_run(
+                            run, tenant, &acting, &server, &tool, args,
+                        )
+                        .await
+                    {
+                        Ok(answer) => provider_report(&answer),
+                        Err(e) => ("failed".to_string(), e.to_string()),
+                    },
+                    ProviderCall::Converge(converge) => {
+                        self.provider_converge(run, tenant, &acting, &server, &converge, check)
+                            .await
+                    }
                 };
                 match status.as_str() {
                     "changed" => changed += 1,
@@ -848,6 +861,80 @@ impl ToolInvocationService {
                 sentence.replace("nothing was landed", "nothing was changed"),
             ),
             Err(e) => HostActionAnswer::refused(e.to_string()),
+        }
+    }
+}
+
+impl ToolInvocationService {
+    /// One `tools` resource of a provider state: read it by its identity,
+    /// then (applying) create, update or delete only its difference. A read
+    /// that fails is a failure, never "absent".
+    async fn provider_converge(
+        &self,
+        run: uuid::Uuid,
+        tenant: &TenantId,
+        acting: &GatewayActing,
+        server: &str,
+        converge: &ToolConverge,
+        check: bool,
+    ) -> (String, String) {
+        let read = match self
+            .invoke_remote_tool_with_binding_for_run(
+                run,
+                tenant,
+                acting,
+                server,
+                &converge.read,
+                converge.identity.clone(),
+            )
+            .await
+        {
+            Ok(answer) => read_object(&answer),
+            Err(e) => Err(e.to_string()),
+        };
+        let have = match read {
+            Ok(have) => have,
+            Err(e) => return ("failed".into(), e),
+        };
+        let (tool, args, did, would) = match converge.decide(have.as_ref()) {
+            ToolStep::InPlace => return ("ok".into(), "in place".into()),
+            ToolStep::AbsentAlready => return ("ok".into(), "absent".into()),
+            ToolStep::Refused(sentence) => return ("failed".into(), sentence),
+            ToolStep::Create(args) => (
+                converge.create.clone(),
+                args,
+                "created".to_string(),
+                "would create".to_string(),
+            ),
+            ToolStep::Update { args, fields } => (
+                converge.update.clone().unwrap_or_default(),
+                args,
+                format!("set {}", fields.join(", ")),
+                format!("would set {}", fields.join(", ")),
+            ),
+            ToolStep::Delete(args) => (
+                converge.delete.clone().unwrap_or_default(),
+                args,
+                "deleted".to_string(),
+                "would delete".to_string(),
+            ),
+        };
+        if check {
+            return ("changed".into(), would);
+        }
+        match self
+            .invoke_remote_tool_with_binding_for_run(run, tenant, acting, server, &tool, args)
+            .await
+        {
+            Ok(answer) if answer.get("isError").and_then(Value::as_bool) == Some(true) => (
+                "failed".into(),
+                format!(
+                    "{tool} failed: {}",
+                    answer.get("content").cloned().unwrap_or(answer)
+                ),
+            ),
+            Ok(_) => ("changed".into(), did),
+            Err(e) => ("failed".into(), e.to_string()),
         }
     }
 }
