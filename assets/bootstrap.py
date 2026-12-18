@@ -209,7 +209,12 @@ def post_json(payload: dict) -> dict:
         req = urllib.request.Request(
             url,
             data=data,
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                # The execution's capability on the gateway, minted at
+                # launch; a call without it is refused.
+                "X-Aegis-Dispatch-Token": os.environ.get("AEGIS_DISPATCH_TOKEN", ""),
+            },
             method="POST",
         )
         try:
@@ -499,6 +504,17 @@ def main():
     execution_id = os.environ.get("AEGIS_EXECUTION_ID")
     agent_id = os.environ.get("AEGIS_AGENT_ID", "")
     iteration_number = int(os.environ.get("AEGIS_ITERATION", "1"))
+
+    # AEGIS_DISPATCH_TOKEN is this execution's capability on the dispatch
+    # gateway, injected at launch; every POST carries it and is refused
+    # without it. It is never printed.
+    if not os.environ.get("AEGIS_DISPATCH_TOKEN"):
+        print(
+            "Error: AEGIS_DISPATCH_TOKEN environment variable is not set. "
+            "The orchestrator injects it for every execution it launches.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     # AEGIS_MODEL_ALIAS is injected by the orchestrator from spec.runtime.model.
     # It routes this execution to the correct provider alias (e.g. "judge",

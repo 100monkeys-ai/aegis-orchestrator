@@ -8992,6 +8992,15 @@ impl StandardExecutionService {
         // Inject other metadata
         env.insert("AEGIS_AGENT_ID".to_string(), agent_id.0.to_string());
         env.insert("AEGIS_EXECUTION_ID".to_string(), execution_id.0.to_string());
+        // The container's capability on the dispatch gateway, revoked when
+        // the supervising task below ends (dispatch_capability).
+        let dispatch_grant =
+            crate::application::dispatch_capability::DispatchCapabilities::global()
+                .mint(execution_id);
+        env.insert(
+            crate::application::dispatch_capability::DISPATCH_TOKEN_ENV.to_string(),
+            dispatch_grant.token().to_string(),
+        );
 
         // Inject Orchestrator URL
         // Resolve from config (supports env:VAR_NAME), fallback to host.docker.internal
@@ -9475,6 +9484,8 @@ impl StandardExecutionService {
             // The run's repositories are released when this task ends,
             // however the execution ends (AEGIS ADR-136 G4).
             let _release_guard = release_guard;
+            // So is the container's dispatch token.
+            let _dispatch_grant = dispatch_grant;
             let result = supervisor
                 .run_loop(
                     runtime_config,
@@ -9956,6 +9967,13 @@ impl ExecutionService for StandardExecutionService {
             "AEGIS_EXECUTION_ID".to_string(),
             child_execution_id.0.to_string(),
         );
+        let dispatch_grant =
+            crate::application::dispatch_capability::DispatchCapabilities::global()
+                .mint(child_execution_id);
+        env.insert(
+            crate::application::dispatch_capability::DISPATCH_TOKEN_ENV.to_string(),
+            dispatch_grant.token().to_string(),
+        );
         let orchestrator_url =
             resolve_env_value(self.config.spec.runtime.orchestrator_url.expose())
                 .ok()
@@ -10281,6 +10299,8 @@ impl ExecutionService for StandardExecutionService {
         let nfs_gateway_for_task = self.nfs_gateway.clone();
 
         tokio::spawn(async move {
+            // The container's dispatch token is revoked when this task ends.
+            let _dispatch_grant = dispatch_grant;
             let result = supervisor
                 .run_loop(
                     runtime_config,

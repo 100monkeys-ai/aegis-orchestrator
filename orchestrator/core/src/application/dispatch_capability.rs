@@ -1,0 +1,178 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! The capability an agent container presents on the dispatch gateway.
+//!
+//! `/v1/dispatch-gateway` is the container's channel to this orchestrator
+//! (`assets/bootstrap.py`). It is exempt from the bearer check, and a call
+//! once named only its execution's id, which is not a secret: anyone who
+//! reached the route could have a model call made, attributed to that
+//! execution or, for an id nobody launched, to no one.
+//!
+//! Now each execution's launch mints a random token, given to its container
+//! as `AEGIS_DISPATCH_TOKEN` and kept here only as its SHA-256. A dispatch
+//! call must carry it (`X-Aegis-Dispatch-Token`) for the execution it names;
+//! a call without it, with another execution's, or for an execution this
+//! process did not launch is refused. The token is revoked when the
+//! execution's supervising task ends, however it ends, by dropping the
+//! [`DispatchGrant`] that task holds.
+//!
+//! The registry is this process's: an execution is run by the process that
+//! launched it, and one an earlier process left unfinished is failed at
+//! start (`fail_executions_cut_by_restart`), so a token never outlives the
+//! process that could verify it.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use base64::Engine;
+use rand_core::{OsRng, RngCore};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+use crate::domain::execution::ExecutionId;
+
+/// The request header carrying the token.
+pub const DISPATCH_TOKEN_HEADER: &str = "x-aegis-dispatch-token";
+/// The container environment variable carrying the token.
+pub const DISPATCH_TOKEN_ENV: &str = "AEGIS_DISPATCH_TOKEN";
+
+/// The tokens of the executions this process runs, by their SHA-256.
+#[derive(Default)]
+pub struct DispatchCapabilities {
+    digests: Mutex<HashMap<ExecutionId, [u8; 32]>>,
+}
+
+/// An execution's grant: the token for its container, revoked on drop.
+pub struct DispatchGrant {
+    execution_id: ExecutionId,
+    token: String,
+    registry: &'static DispatchCapabilities,
+}
+
+impl DispatchGrant {
+    /// The token to give the execution's container, once.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+}
+
+impl std::fmt::Debug for DispatchGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DispatchGrant")
+            .field("execution_id", &self.execution_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for DispatchGrant {
+    fn drop(&mut self) {
+        self.registry.revoke(&self.execution_id);
+    }
+}
+
+fn digest(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+impl DispatchCapabilities {
+    /// This process's registry.
+    pub fn global() -> &'static DispatchCapabilities {
+        static REGISTRY: OnceLock<DispatchCapabilities> = OnceLock::new();
+        REGISTRY.get_or_init(DispatchCapabilities::default)
+    }
+
+    /// Mint `execution_id`'s token, replacing any it had.
+    pub fn mint(&'static self, execution_id: ExecutionId) -> DispatchGrant {
+        let mut bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut bytes);
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        self.digests
+            .lock()
+            .expect("dispatch registry")
+            .insert(execution_id, digest(&token));
+        DispatchGrant {
+            execution_id,
+            token,
+            registry: self,
+        }
+    }
+
+    /// Whether `token` is `execution_id`'s live token, compared in
+    /// constant time.
+    pub fn verify(&self, execution_id: &ExecutionId, token: &str) -> bool {
+        let held = self
+            .digests
+            .lock()
+            .expect("dispatch registry")
+            .get(execution_id)
+            .copied();
+        match held {
+            Some(held) => bool::from(held.ct_eq(&digest(token))),
+            None => false,
+        }
+    }
+
+    /// Revoke `execution_id`'s token.
+    pub fn revoke(&self, execution_id: &ExecutionId) {
+        self.digests
+            .lock()
+            .expect("dispatch registry")
+            .remove(execution_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry() -> &'static DispatchCapabilities {
+        Box::leak(Box::default())
+    }
+
+    #[test]
+    fn an_executions_own_token_is_accepted_and_nothing_else_is() {
+        let r = registry();
+        let a = ExecutionId::new();
+        let b = ExecutionId::new();
+        let grant_a = r.mint(a);
+        let grant_b = r.mint(b);
+        assert!(r.verify(&a, grant_a.token()));
+        assert!(!r.verify(&a, grant_b.token()), "another execution's token");
+        assert!(!r.verify(&a, ""), "no token");
+        assert!(!r.verify(&a, "guess"), "a guess");
+        assert!(
+            !r.verify(&ExecutionId::new(), grant_a.token()),
+            "an execution never launched"
+        );
+        assert_ne!(grant_a.token(), grant_b.token());
+        assert!(grant_a.token().len() >= 43, "at least 256 bits");
+    }
+
+    #[test]
+    fn the_token_is_revoked_when_the_grant_is_dropped() {
+        let r = registry();
+        let a = ExecutionId::new();
+        let grant = r.mint(a);
+        let token = grant.token().to_string();
+        assert!(r.verify(&a, &token));
+        drop(grant);
+        assert!(!r.verify(&a, &token));
+    }
+
+    #[test]
+    fn only_the_tokens_digest_is_kept() {
+        let r = registry();
+        let a = ExecutionId::new();
+        let grant = r.mint(a);
+        let held = *r.digests.lock().unwrap().get(&a).unwrap();
+        assert_eq!(held, digest(grant.token()));
+        assert_ne!(&held[..], grant.token().as_bytes());
+    }
+
+    #[test]
+    fn a_grant_never_prints_its_token() {
+        let r = registry();
+        let grant = r.mint(ExecutionId::new());
+        assert!(!format!("{grant:?}").contains(grant.token()));
+    }
+}

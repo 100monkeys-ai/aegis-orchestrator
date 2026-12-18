@@ -10,6 +10,9 @@ use axum::response::IntoResponse;
 use axum::Json;
 use uuid::Uuid;
 
+use aegis_orchestrator_core::application::dispatch_capability::{
+    DispatchCapabilities, DISPATCH_TOKEN_HEADER,
+};
 use aegis_orchestrator_core::application::execution::ExecutionService;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
 use aegis_orchestrator_core::infrastructure::TemporalEventPayload;
@@ -18,11 +21,61 @@ use tracing::Instrument;
 
 use crate::daemon::state::AppState;
 
+/// Why a dispatch call is refused, if it is: it must name an execution this
+/// process launched and carry that execution's token
+/// (`X-Aegis-Dispatch-Token`, minted at launch and revoked when the
+/// execution ends; `dispatch_capability`). A refusal is 401 and is logged
+/// with the execution named, never the token.
+pub(crate) fn dispatch_refusal(
+    headers: &HeaderMap,
+    message: &aegis_orchestrator_core::domain::dispatch::AgentMessage,
+    registry: &DispatchCapabilities,
+) -> Option<axum::response::Response> {
+    use aegis_orchestrator_core::domain::dispatch::AgentMessage;
+    let named = match message {
+        AgentMessage::Generate { execution_id, .. }
+        | AgentMessage::DispatchResult { execution_id, .. } => execution_id,
+    };
+    let token = headers
+        .get(DISPATCH_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let accepted = Uuid::parse_str(named).ok().is_some_and(|id| {
+        registry.verify(
+            &aegis_orchestrator_core::domain::execution::ExecutionId(id),
+            token,
+        )
+    });
+    if accepted {
+        return None;
+    }
+    tracing::warn!(
+        execution_id = %named,
+        token_present = !token.is_empty(),
+        "dispatch_gateway refused: no live dispatch token for this execution"
+    );
+    Some(
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "dispatch_token_required",
+                "message": "a dispatch call must carry its execution's X-Aegis-Dispatch-Token",
+            })),
+        )
+            .into_response(),
+    )
+}
+
 pub(crate) async fn dispatch_gateway_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(agent_msg): Json<aegis_orchestrator_core::domain::dispatch::AgentMessage>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     use aegis_orchestrator_core::domain::dispatch::{AgentMessage, OrchestratorMessage};
+
+    if let Some(refused) = dispatch_refusal(&headers, &agent_msg, DispatchCapabilities::global()) {
+        return refused;
+    }
 
     let started_at = std::time::Instant::now();
 
@@ -207,7 +260,7 @@ pub(crate) async fn dispatch_gateway_handler(
     }
 
     let (status, body) = gateway_answer(&result);
-    (status, Json(body))
+    (status, Json(body)).into_response()
 
     }
     .instrument(span)
@@ -536,6 +589,64 @@ mod tests {
         assert_eq!(
             gateway_answer(&untyped).0,
             StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    fn generate(execution_id: &str) -> aegis_orchestrator_core::domain::dispatch::AgentMessage {
+        serde_json::from_value(serde_json::json!({
+            "type": "generate",
+            "agent_id": "",
+            "execution_id": execution_id,
+            "iteration_number": 1,
+            "model_alias": "default",
+            "prompt": "hello",
+            "messages": [],
+        }))
+        .expect("a generate message")
+    }
+
+    fn with_token(token: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(DISPATCH_TOKEN_HEADER, token.parse().unwrap());
+        h
+    }
+
+    /// A dispatch call is served only with its execution's live token: none,
+    /// a guess, another execution's, one for an execution never launched,
+    /// or one revoked when its execution ended, is 401.
+    #[test]
+    fn a_dispatch_call_without_its_executions_token_is_refused() {
+        use aegis_orchestrator_core::domain::execution::ExecutionId;
+        let registry: &'static DispatchCapabilities = Box::leak(Box::default());
+        let a = ExecutionId::new();
+        let b = ExecutionId::new();
+        let grant_a = registry.mint(a);
+        let grant_b = registry.mint(b);
+        let named_a = generate(&a.0.to_string());
+
+        assert!(dispatch_refusal(&with_token(grant_a.token()), &named_a, registry).is_none());
+        for (headers, why) in [
+            (HeaderMap::new(), "no token"),
+            (with_token("guess"), "a guess"),
+            (with_token(grant_b.token()), "another execution's token"),
+        ] {
+            let refused = dispatch_refusal(&headers, &named_a, registry).expect(why);
+            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{why}");
+        }
+        let never = generate(&ExecutionId::new().0.to_string());
+        assert!(dispatch_refusal(&with_token(grant_a.token()), &never, registry).is_some());
+        assert!(dispatch_refusal(
+            &with_token(grant_a.token()),
+            &generate("not-a-uuid"),
+            registry
+        )
+        .is_some());
+
+        let token = grant_a.token().to_string();
+        drop(grant_a);
+        assert!(
+            dispatch_refusal(&with_token(&token), &named_a, registry).is_some(),
+            "a token outlived its execution"
         );
     }
 }
