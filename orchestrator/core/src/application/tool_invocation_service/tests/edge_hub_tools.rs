@@ -334,7 +334,7 @@ fn world_with(
         Arc::new(ToolRouter::new(ToolRouter::builtin_dispatchers())),
         fsal,
         volume_registry,
-        Arc::new(FilteringAgentLifecycleService { agent }),
+        Arc::new(FilteringAgentLifecycleService { agent, owner: None }),
         Arc::new(LogsTestExecutionService { execution }),
         Arc::new(crate::infrastructure::web_tools::ReqwestWebToolAdapter::unconfigured()),
         Arc::new(crate::infrastructure::event_bus::EventBus::new(64)),

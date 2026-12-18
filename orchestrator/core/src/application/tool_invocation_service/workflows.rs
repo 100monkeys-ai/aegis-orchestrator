@@ -1701,19 +1701,35 @@ impl ToolInvocationService {
         }
 
         let mut judges: Vec<(AgentId, f64)> = Vec::with_capacity(judge_names.len());
+        // A judge is named by its name or by its agent id, among the agents
+        // the caller's tenant sees.
         for judge_name in &judge_names {
-            let judge_id = self
-                .agent_lifecycle
-                .lookup_agent_visible_for_tenant(&tenant_id, judge_name)
-                .await
-                .map_err(|e| {
-                    SealSessionError::InternalError(format!(
-                        "Failed to lookup judge agent '{judge_name}': {e}"
-                    ))
-                })?
-                .ok_or_else(|| {
-                    SealSessionError::NotFound(format!("Judge agent '{judge_name}' not found"))
-                })?;
+            let judge_id = match uuid::Uuid::parse_str(judge_name) {
+                Ok(id) => {
+                    let id = AgentId(id);
+                    self.agent_lifecycle
+                        .get_agent_visible(&tenant_id, id)
+                        .await
+                        .map_err(|e| {
+                            SealSessionError::NotFound(format!(
+                                "Judge agent '{judge_name}' not found: {e}"
+                            ))
+                        })?;
+                    id
+                }
+                Err(_) => self
+                    .agent_lifecycle
+                    .lookup_agent_visible_for_tenant(&tenant_id, judge_name)
+                    .await
+                    .map_err(|e| {
+                        SealSessionError::InternalError(format!(
+                            "Failed to lookup judge agent '{judge_name}': {e}"
+                        ))
+                    })?
+                    .ok_or_else(|| {
+                        SealSessionError::NotFound(format!("Judge agent '{judge_name}' not found"))
+                    })?,
+            };
             judges.push((judge_id, 1.0));
         }
 

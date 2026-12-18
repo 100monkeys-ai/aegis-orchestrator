@@ -682,21 +682,46 @@ impl AegisRuntime for AegisRuntimeService {
         request: Request<ValidateRequest>,
     ) -> Result<Response<ValidateResponse>, Status> {
         let auth = self.authorize(&request, "ValidateWithJudges").await?;
-        let tenant_id = match auth {
-            Some((_id, tid, _sg)) => tid,
-            None => Self::tenant_id_from_request(None, &request),
-        };
+        // The run's tenant: the workflow interpreter's service account names
+        // it by `x-tenant-id`; any other caller acts in its own tenant and
+        // the header is ignored.
+        let tenant_id = Self::step_tenant(auth, &request, "");
         let req = request.into_inner();
 
-        // Parse judge agent IDs and preserve per-judge weights (ADR-017)
-        let judge_configs: Vec<(AgentId, f64)> = req
-            .judges
-            .iter()
-            .map(|j| {
-                AgentId::from_string(&j.agent_id).map(|id| (id, normalize_judge_weight(j.weight)))
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| Status::invalid_argument(format!("Invalid judge agent_id: {e}")))?;
+        // Each judge by its agent id or its name, the name looked for among
+        // the agents the run's tenant sees, as ExecuteAgent takes an agent;
+        // per-judge weights are preserved (ADR-017).
+        let mut judge_configs: Vec<(AgentId, f64)> = Vec::with_capacity(req.judges.len());
+        for j in &req.judges {
+            let judge_id = if let Ok(id) = AgentId::from_string(&j.agent_id) {
+                id
+            } else if let Some(ref svc) = self.agent_service {
+                match svc
+                    .lookup_agent_visible_for_tenant(&tenant_id, &j.agent_id)
+                    .await
+                {
+                    Ok(Some(id)) => id,
+                    Ok(None) => {
+                        return Err(Status::not_found(format!(
+                            "Judge agent '{}' not found",
+                            j.agent_id
+                        )))
+                    }
+                    Err(e) => {
+                        return Err(Status::internal(format!(
+                            "Failed to resolve judge agent '{}': {e}",
+                            j.agent_id
+                        )))
+                    }
+                }
+            } else {
+                return Err(Status::invalid_argument(format!(
+                    "Invalid judge agent_id '{}': not a UUID and agent name resolution is unavailable",
+                    j.agent_id
+                )));
+            };
+            judge_configs.push((judge_id, normalize_judge_weight(j.weight)));
+        }
 
         // Parse context_json once; extract execution_id/agent_id for proper child-execution linking
         let context_value: Option<serde_json::Value> = if req.context_json.is_empty() {
@@ -2744,7 +2769,14 @@ mod tests {
         }
     }
 
-    struct NoopAgentLifecycleService;
+    /// Holds no agent unless `judges` names some: each is a tenant, a name
+    /// and an id. `reads` records, as (tenant, name or id), every lookup made
+    /// of it, so a test can tell in which tenant a judge was looked for.
+    #[derive(Default)]
+    struct NoopAgentLifecycleService {
+        judges: Vec<(TenantId, String, AgentId)>,
+        reads: Mutex<Vec<(String, String)>>,
+    }
 
     #[async_trait]
     impl crate::application::agent::AgentLifecycleService for NoopAgentLifecycleService {
@@ -2763,9 +2795,13 @@ mod tests {
 
         async fn get_agent_for_tenant(
             &self,
-            _tenant_id: &crate::domain::tenant::TenantId,
-            _id: AgentId,
+            tenant_id: &crate::domain::tenant::TenantId,
+            id: AgentId,
         ) -> Result<crate::domain::agent::Agent> {
+            self.reads
+                .lock()
+                .expect("reads mutex poisoned")
+                .push((tenant_id.to_string(), id.0.to_string()));
             Err(anyhow!(
                 "NoopAgentLifecycleService: get_agent_for_tenant not implemented"
             ))
@@ -2816,10 +2852,20 @@ mod tests {
 
         async fn lookup_agent_visible_for_tenant(
             &self,
-            _tenant_id: &crate::domain::tenant::TenantId,
-            _name: &str,
+            tenant_id: &crate::domain::tenant::TenantId,
+            name: &str,
         ) -> Result<Option<AgentId>> {
-            Ok(None)
+            self.reads
+                .lock()
+                .expect("reads mutex poisoned")
+                .push((tenant_id.to_string(), name.to_string()));
+            Ok(self
+                .judges
+                .iter()
+                .find(|(tenant, judge, _)| {
+                    judge == name && (tenant == tenant_id || *tenant == TenantId::system())
+                })
+                .map(|(_, _, id)| *id))
         }
 
         async fn list_versions_for_tenant(
@@ -2846,7 +2892,7 @@ mod tests {
         Arc::new(ValidationService::new(
             Arc::new(EventBus::new(8)),
             execution_service,
-            Arc::new(NoopAgentLifecycleService),
+            Arc::new(NoopAgentLifecycleService::default()),
         ))
     }
 
@@ -4160,6 +4206,210 @@ mod tests {
                 *handler.tenants.lock().unwrap(),
                 vec!["tenant-a".to_string()],
                 "the handler must run in the delegated tenant"
+            );
+        }
+    }
+
+    /// The tenant a judge is looked for in when the workflow interpreter asks
+    /// for a verdict: the run's tenant, which only the worker's service
+    /// account may name by `x-tenant-id`; and a judge is taken by its agent id
+    /// or by its name, as `ExecuteAgent` takes an agent.
+    mod validate_with_judges_tenant {
+        use super::cortex_proxy_tenant_isolation::StaticIdentityProvider;
+        use super::*;
+        use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+
+        fn worker_service_account() -> UserIdentity {
+            UserIdentity {
+                sub: "service-account-aegis-temporal-worker".to_string(),
+                realm_slug: "aegis-system".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ServiceAccount {
+                    client_id: "aegis-temporal-worker".to_string(),
+                },
+            }
+        }
+
+        fn consumer_user() -> UserIdentity {
+            UserIdentity {
+                sub: "user-a-sub".to_string(),
+                realm_slug: "zaru-consumer".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ConsumerUser {
+                    zaru_tier: ZaruTier::Free,
+                    tenant_id: TenantId::for_consumer_user("user-a-sub").expect("consumer tenant"),
+                },
+            }
+        }
+
+        fn tenant(slug: &str) -> TenantId {
+            TenantId::from_realm_slug(slug).expect("tenant slug")
+        }
+
+        /// A service whose only agents are `judges`, called by `caller`.
+        fn service_with_judges(
+            caller: UserIdentity,
+            judges: Vec<(TenantId, String, AgentId)>,
+        ) -> (AegisRuntimeService, Arc<NoopAgentLifecycleService>) {
+            let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+                execution_id: ExecutionId::new(),
+                stream_events: Vec::new(),
+                persisted_execution: None,
+                tenant_lookups: Mutex::new(Vec::new()),
+            });
+            let agents = Arc::new(NoopAgentLifecycleService {
+                judges,
+                reads: Mutex::new(Vec::new()),
+            });
+            let validation_service = Arc::new(ValidationService::new(
+                Arc::new(EventBus::new(8)),
+                execution_service.clone(),
+                agents.clone(),
+            ));
+            let auth = GrpcIamAuthInterceptor::new(
+                Arc::new(StaticIdentityProvider { identity: caller }),
+                &crate::domain::node_config::GrpcAuthConfig {
+                    enabled: true,
+                    exempt_methods: vec![],
+                },
+            );
+            let service = AegisRuntimeService::new(execution_service, validation_service)
+                .with_grpc_auth(auth)
+                .with_agent_service(agents.clone());
+            (service, agents)
+        }
+
+        /// The interpreter's request for a verdict of `judge`, with the
+        /// caller's token and, when given, the tenant it asks to act in.
+        fn verdict_of(judge: &str, delegated_tenant: Option<&str>) -> Request<ValidateRequest> {
+            let mut request = Request::new(ValidateRequest {
+                output: "the work".to_string(),
+                task: "judge the work".to_string(),
+                judges: vec![JudgeConfig {
+                    agent_id: judge.to_string(),
+                    input_template: String::new(),
+                    weight: 1.0,
+                }],
+                ..Default::default()
+            });
+            request
+                .metadata_mut()
+                .insert("authorization", "Bearer test-token".parse().unwrap());
+            if let Some(tenant) = delegated_tenant {
+                request
+                    .metadata_mut()
+                    .insert("x-tenant-id", tenant.parse().unwrap());
+            }
+            request
+        }
+
+        fn reads(agents: &NoopAgentLifecycleService) -> Vec<(String, String)> {
+            agents.reads.lock().unwrap().clone()
+        }
+
+        #[tokio::test]
+        async fn a_judge_named_by_the_worker_is_found_in_the_runs_tenant() {
+            let judge = AgentId::new();
+            let (service, agents) = service_with_judges(
+                worker_service_account(),
+                vec![(tenant("tenant-a"), "my-judge".to_string(), judge)],
+            );
+
+            let result = service
+                .validate_with_judges(verdict_of("my-judge", Some("tenant-a")))
+                .await;
+
+            let code = result.as_ref().err().map(|status| status.code());
+            assert_ne!(
+                code,
+                Some(tonic::Code::InvalidArgument),
+                "a judge named by its name must be taken, as ExecuteAgent takes an agent: {result:?}"
+            );
+            assert!(
+                reads(&agents).contains(&("tenant-a".to_string(), judge.0.to_string())),
+                "the named judge must be read by its id in the run's tenant, read: {:?}",
+                reads(&agents)
+            );
+        }
+
+        #[tokio::test]
+        async fn a_judge_id_from_the_worker_is_read_in_the_runs_tenant() {
+            let judge = AgentId::new();
+            let (service, agents) = service_with_judges(worker_service_account(), Vec::new());
+
+            let _ = service
+                .validate_with_judges(verdict_of(&judge.0.to_string(), Some("tenant-a")))
+                .await;
+
+            assert_eq!(
+                reads(&agents),
+                vec![("tenant-a".to_string(), judge.0.to_string())],
+                "the judge must be read in the tenant the worker's service account names"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_judge_of_another_tenant_is_not_found_by_its_name() {
+            let judge = AgentId::new();
+            let (service, agents) = service_with_judges(
+                worker_service_account(),
+                vec![(tenant("tenant-a"), "my-judge".to_string(), judge)],
+            );
+
+            let result = service
+                .validate_with_judges(verdict_of("my-judge", Some("tenant-b")))
+                .await;
+
+            let status = result.expect_err("tenant B has no judge of that name");
+            assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+            assert!(
+                status.message().contains("my-judge"),
+                "the refusal must name the judge: {}",
+                status.message()
+            );
+            assert!(
+                reads(&agents)
+                    .iter()
+                    .all(|(tenant, _)| tenant == "tenant-b"),
+                "tenant A's judge must not be looked for outside the run's tenant: {:?}",
+                reads(&agents)
+            );
+        }
+
+        #[tokio::test]
+        async fn a_person_cannot_pick_another_tenant_for_their_judge() {
+            let judge = AgentId::new();
+            let own_tenant = TenantId::for_consumer_user("user-a-sub")
+                .expect("consumer tenant")
+                .to_string();
+            let (service, agents) = service_with_judges(
+                consumer_user(),
+                vec![(tenant("tenant-a"), "my-judge".to_string(), judge)],
+            );
+
+            let by_name = service
+                .validate_with_judges(verdict_of("my-judge", Some("tenant-a")))
+                .await;
+            let _ = service
+                .validate_with_judges(verdict_of(&judge.0.to_string(), Some("tenant-a")))
+                .await;
+
+            assert_eq!(
+                by_name.as_ref().err().map(|status| status.code()),
+                Some(tonic::Code::NotFound),
+                "a person naming tenant A must not reach tenant A's judge: {by_name:?}"
+            );
+            assert_eq!(
+                reads(&agents),
+                vec![
+                    (own_tenant.clone(), "my-judge".to_string()),
+                    (own_tenant, judge.0.to_string()),
+                ],
+                "x-tenant-id from a caller other than the worker's service account is ignored"
             );
         }
     }

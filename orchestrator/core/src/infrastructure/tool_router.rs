@@ -2939,7 +2939,7 @@ impl ToolRouter {
                 "judge_agents": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Judge agent names to use for semantic validation."
+                    "description": "Judge agents to use for semantic validation, each by its name or its agent id, among the agents your workspace sees."
                 },
                 "min_score": {
                     "type": "number",

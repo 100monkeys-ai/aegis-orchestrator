@@ -292,6 +292,16 @@ impl AgentLifecycleService for TestAgentLifecycleService {
 
 struct FilteringAgentLifecycleService {
     agent: Agent,
+    /// The one workspace the agent lives in; `None` lets every tenant read
+    /// it. An agent of one workspace is found from no other, the system
+    /// tenant included.
+    owner: Option<TenantId>,
+}
+
+impl FilteringAgentLifecycleService {
+    fn holds(&self, tenant_id: &TenantId) -> bool {
+        self.owner.as_ref().is_none_or(|owner| owner == tenant_id)
+    }
 }
 
 #[async_trait]
@@ -309,8 +319,8 @@ impl AgentLifecycleService for FilteringAgentLifecycleService {
         )
     }
 
-    async fn get_agent_for_tenant(&self, _tenant_id: &TenantId, id: AgentId) -> Result<Agent> {
-        if id == self.agent.id {
+    async fn get_agent_for_tenant(&self, tenant_id: &TenantId, id: AgentId) -> Result<Agent> {
+        if id == self.agent.id && self.holds(tenant_id) {
             Ok(self.agent.clone())
         } else {
             anyhow::bail!("agent not found")
@@ -340,10 +350,10 @@ impl AgentLifecycleService for FilteringAgentLifecycleService {
 
     async fn lookup_agent_for_tenant(
         &self,
-        _tenant_id: &TenantId,
+        tenant_id: &TenantId,
         name: &str,
     ) -> Result<Option<AgentId>> {
-        Ok((name == self.agent.name).then_some(self.agent.id))
+        Ok((name == self.agent.name && self.holds(tenant_id)).then_some(self.agent.id))
     }
 
     async fn lookup_agent_visible_for_tenant(
@@ -1350,9 +1360,26 @@ fn workflow_authoring_service_over(
     repository: Arc<InMemoryWorkflowRepository>,
     execution_service: Arc<dyn ExecutionService>,
 ) -> ToolInvocationService {
-    let judge = test_agent_with_tools(&[]);
-    let lifecycle: Arc<dyn AgentLifecycleService> =
-        Arc::new(FilteringAgentLifecycleService { agent: judge });
+    workflow_authoring_service_judged_by(
+        repository,
+        execution_service,
+        test_agent_with_tools(&[]),
+        None,
+    )
+}
+
+/// [`workflow_authoring_service_over`] whose one agent is `judge`, living in
+/// `owner`'s workspace alone when one is given.
+fn workflow_authoring_service_judged_by(
+    repository: Arc<InMemoryWorkflowRepository>,
+    execution_service: Arc<dyn ExecutionService>,
+    judge: Agent,
+    owner: Option<TenantId>,
+) -> ToolInvocationService {
+    let lifecycle: Arc<dyn AgentLifecycleService> = Arc::new(FilteringAgentLifecycleService {
+        agent: judge,
+        owner,
+    });
     let event_bus = Arc::new(crate::infrastructure::event_bus::EventBus::new(1024));
     let validation_service = Arc::new(
         crate::application::validation_service::ValidationService::new(
@@ -1434,6 +1461,81 @@ async fn workflow_create_registers_for_the_callers_tenant() {
             .unwrap()
             .is_none(),
         "a workflow created from Alice's scope must not land in the shared consumer tenant"
+    );
+}
+
+/// A person's own judge, an agent of their own workspace, judges a manifest
+/// they create: it is read where the caller stands, not in the system
+/// tenant, where it does not exist.
+#[tokio::test]
+async fn workflow_create_is_judged_by_a_judge_of_the_callers_own_workspace() {
+    let repository = Arc::new(InMemoryWorkflowRepository::new());
+    let alice = TenantId::for_consumer_user("alice-sub").unwrap();
+    let service = workflow_authoring_service_judged_by(
+        repository.clone(),
+        Arc::new(PassingJudgeExecutionService),
+        test_agent_with_tools(&[]),
+        Some(alice.clone()),
+    );
+    let mut args = serde_json::json!({
+        "manifest_yaml": test_workflow_manifest_yaml("judged-by-my-own"),
+        "judge_agents": ["test-agent"],
+    });
+    let result = service
+        .invoke_aegis_workflow_create_tool(
+            &mut args,
+            ExecutionId::new(),
+            AgentId::new(),
+            1,
+            &[],
+            &consumer_tenant_scope(alice),
+        )
+        .await
+        .expect("workflow create should return a result");
+    let ToolInvocationResult::Direct(payload) = result else {
+        panic!("expected direct payload");
+    };
+    assert_eq!(
+        payload["deployed"], true,
+        "a judge of the caller's own workspace did not judge the manifest: {payload}"
+    );
+}
+
+/// `judge_agents` takes a judge by its agent id as well as by its name.
+#[tokio::test]
+async fn workflow_create_takes_a_judge_by_its_agent_id() {
+    let repository = Arc::new(InMemoryWorkflowRepository::new());
+    let alice = TenantId::for_consumer_user("alice-sub").unwrap();
+    let judge = test_agent_with_tools(&[]);
+    let judge_id = judge.id.0.to_string();
+    let service = workflow_authoring_service_judged_by(
+        repository.clone(),
+        Arc::new(PassingJudgeExecutionService),
+        judge,
+        Some(alice.clone()),
+    );
+    let mut args = serde_json::json!({
+        "manifest_yaml": test_workflow_manifest_yaml("judged-by-id"),
+        "judge_agents": [judge_id],
+    });
+    let payload = match service
+        .invoke_aegis_workflow_create_tool(
+            &mut args,
+            ExecutionId::new(),
+            AgentId::new(),
+            1,
+            &[],
+            &consumer_tenant_scope(alice),
+        )
+        .await
+    {
+        Ok(ToolInvocationResult::Direct(payload)) => payload,
+        Ok(_) => panic!("expected direct payload"),
+        Err(e) => panic!("a judge named by its agent id was refused: {e:?}"),
+    };
+    assert_eq!(
+        payload["deployed"], true,
+        "a judge named by its agent id did not judge the manifest: {payload}"
     );
 }
 
@@ -3029,7 +3131,7 @@ async fn invoke_tool_internal_blocks_destructive_workflow_tools_for_low_trust_ti
         router,
         fsal,
         volume_registry,
-        Arc::new(FilteringAgentLifecycleService { agent }),
+        Arc::new(FilteringAgentLifecycleService { agent, owner: None }),
         Arc::new(exec_service),
         Arc::new(crate::infrastructure::web_tools::ReqwestWebToolAdapter::unconfigured()),
         Arc::new(crate::infrastructure::event_bus::EventBus::new(1024)),
@@ -3100,7 +3202,7 @@ async fn get_available_tools_for_agent_filters_to_declared_manifest_tools() {
         router,
         fsal,
         volume_registry,
-        Arc::new(FilteringAgentLifecycleService { agent }),
+        Arc::new(FilteringAgentLifecycleService { agent, owner: None }),
         Arc::new(TestExecutionService),
         Arc::new(crate::infrastructure::web_tools::ReqwestWebToolAdapter::unconfigured()),
         Arc::new(crate::infrastructure::event_bus::EventBus::new(1024)),

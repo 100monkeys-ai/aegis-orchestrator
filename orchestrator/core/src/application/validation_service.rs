@@ -276,11 +276,11 @@ impl ValidationService {
         event_bus: Arc<crate::infrastructure::event_bus::EventBus>,
         judge_context: Option<Arc<dyn JudgeContextSource>>,
     ) -> Result<(AgentId, GradientResult)> {
-        // Fetch the judge agent manifest to read its declared input_schema.
-        // Use the system tenant so global judge agents (aegis-system scope) are always found.
-        let judge_agent = lifecycle
-            .get_agent_visible(&crate::domain::shared_kernel::TenantId::system(), judge_id)
-            .await?;
+        // Fetch the judge agent manifest to read its declared input_schema,
+        // among the agents the caller's tenant sees: its own, then the
+        // system tenant's. Read in the system tenant alone, a judge of the
+        // caller's own workspace was never found.
+        let judge_agent = lifecycle.get_agent_visible(&tenant_id, judge_id).await?;
         let judge_name = judge_agent.manifest.metadata.name.clone();
 
         // Build the execution input by mapping ValidationRequest fields to the judge's
