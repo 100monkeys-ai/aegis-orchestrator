@@ -114,6 +114,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    // ── SeaweedFS filer gRPC (client only) ────────────────────────────────────
+    // `proto/seaweedfs/filer.proto` is SeaweedFS 4.55's `weed/pb/filer.proto`
+    // (Apache License 2.0, https://github.com/seaweedfs/seaweedfs), vendored
+    // unmodified: the storage adapter places a chunk at an offset the filer's
+    // HTTP API cannot write at (offset 0 of a longer file) and clips chunks
+    // on a truncate, and `UpdateEntry` writes the whole entry back, so every
+    // field of `Entry` must be known here or prost would drop it on the way.
+    let filer_proto_dir = if use_vendor {
+        proto_vendor_dir.join("seaweedfs")
+    } else {
+        crate_root.join("proto/seaweedfs")
+    };
+    let filer_proto = filer_proto_dir.join("filer.proto");
+    tonic_prost_build::configure()
+        .build_server(false)
+        .build_client(true)
+        .compile_protos(
+            &[filer_proto.to_string_lossy().to_string()],
+            &[filer_proto_dir.to_string_lossy().to_string()],
+        )?;
+    println!("cargo:rerun-if-changed={}", filer_proto.display());
+
     // ── Proto-version assertion (Gap 042-1) ───────────────────────────────────
     // Enforce that the aegis_cortex.proto consumed by the aegis-orchestrator-proto
     // dependency matches the version this crate was written against.

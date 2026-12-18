@@ -88,6 +88,25 @@ fn grpc_to_fsal_error(status: tonic::Status) -> FsalError {
     FsalError::Storage(StorageError::IoError(status.message().to_string()))
 }
 
+/// Whether a call failed because the connection to the orchestrator was
+/// lost under it (a dropped or reset connection, a keepalive that went
+/// unanswered), not because the orchestrator answered it with an error.
+/// tonic reports a dropped connection as `Unknown` carrying the transport
+/// error as its source, and a keepalive timeout as `Unavailable`.
+fn connection_lost(status: &tonic::Status) -> bool {
+    if status.code() == tonic::Code::Unavailable {
+        return true;
+    }
+    let mut source = std::error::Error::source(status);
+    while let Some(error) = source {
+        if error.is::<tonic::transport::Error>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 /// Map a call timeout to an FsalError.
 fn timeout_to_fsal_error(_: tokio::time::error::Elapsed) -> FsalError {
     FsalError::Storage(StorageError::IoError(
@@ -240,25 +259,46 @@ impl FsalBackend for GrpcFsalBackend {
         offset: u64,
         data: &[u8],
     ) -> Result<usize, FsalError> {
-        let resp = tokio::time::timeout(
-            GRPC_CALL_TIMEOUT,
-            self.client.clone().write(FsalWriteRequest {
-                execution_id: handle
-                    .execution_id()
-                    .map(|id| id.0.to_string())
-                    .unwrap_or_default(),
-                volume_id: handle.volume_id.0.to_string(),
-                path: path.to_string(),
-                policy: policy_to_proto(policy),
-                offset,
-                data: data.to_vec(),
-                workflow_execution_id: wf_id_to_proto(handle.workflow_execution_id()),
-            }),
-        )
-        .await
-        .map_err(timeout_to_fsal_error)?
-        .map_err(grpc_to_fsal_error)?
-        .into_inner();
+        let request = FsalWriteRequest {
+            execution_id: handle
+                .execution_id()
+                .map(|id| id.0.to_string())
+                .unwrap_or_default(),
+            volume_id: handle.volume_id.0.to_string(),
+            path: path.to_string(),
+            policy: policy_to_proto(policy),
+            offset,
+            data: data.to_vec(),
+            workflow_execution_id: wf_id_to_proto(handle.workflow_execution_id()),
+        };
+
+        // A write lost with the connection under it (`storage-faults` (a),
+        // 2026-12-12: `FUSE write failed error=… transport error`, then git's
+        // `fatal: write error`) is sent once more, at the same offset with
+        // the same bytes: a write by offset lands the same bytes in the same
+        // place however often it is made. The channel reconnects for it.
+        let mut retried = false;
+        let resp = loop {
+            let sent = tokio::time::timeout(
+                GRPC_CALL_TIMEOUT,
+                self.client.clone().write(request.clone()),
+            )
+            .await
+            .map_err(timeout_to_fsal_error)?;
+            match sent {
+                Ok(resp) => break resp.into_inner(),
+                Err(status) if !retried && connection_lost(&status) => {
+                    tracing::warn!(
+                        %path,
+                        offset,
+                        error = %status,
+                        "the connection to the orchestrator was lost under a write; it is sent again"
+                    );
+                    retried = true;
+                }
+                Err(status) => return Err(grpc_to_fsal_error(status)),
+            }
+        };
 
         Ok(resp.bytes_written as usize)
     }
@@ -413,5 +453,204 @@ impl FsalBackend for GrpcFsalBackend {
         .map_err(timeout_to_fsal_error)?
         .map_err(grpc_to_fsal_error)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::aegis_runtime_proto::fsal_service_server::{
+        FsalService, FsalServiceServer,
+    };
+    use crate::infrastructure::aegis_runtime_proto::{
+        FsalCreateFileResponse, FsalGetattrResponse, FsalLookupResponse, FsalMutateResponse,
+        FsalReadResponse, FsalReaddirResponse, FsalWriteResponse,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tonic::{Request, Response, Status};
+
+    /// An orchestrator that answers every write and keeps what it was sent.
+    #[derive(Default)]
+    struct Recording {
+        writes: parking_lot::Mutex<Vec<(u64, Vec<u8>)>>,
+    }
+
+    /// The service the test serves, sharing its recording with the test.
+    struct Recorder(Arc<Recording>);
+
+    #[tonic::async_trait]
+    impl FsalService for Recorder {
+        async fn getattr(
+            &self,
+            _: Request<FsalGetattrRequest>,
+        ) -> Result<Response<FsalGetattrResponse>, Status> {
+            Err(Status::unimplemented("getattr"))
+        }
+        async fn lookup(
+            &self,
+            _: Request<FsalLookupRequest>,
+        ) -> Result<Response<FsalLookupResponse>, Status> {
+            Err(Status::unimplemented("lookup"))
+        }
+        async fn readdir(
+            &self,
+            _: Request<FsalReaddirRequest>,
+        ) -> Result<Response<FsalReaddirResponse>, Status> {
+            Err(Status::unimplemented("readdir"))
+        }
+        async fn read(
+            &self,
+            _: Request<FsalReadRequest>,
+        ) -> Result<Response<FsalReadResponse>, Status> {
+            Err(Status::unimplemented("read"))
+        }
+        async fn write(
+            &self,
+            request: Request<FsalWriteRequest>,
+        ) -> Result<Response<FsalWriteResponse>, Status> {
+            let request = request.into_inner();
+            let written = request.data.len() as u32;
+            self.0.writes.lock().push((request.offset, request.data));
+            Ok(Response::new(FsalWriteResponse {
+                bytes_written: written,
+            }))
+        }
+        async fn create_file(
+            &self,
+            _: Request<ProtoCreateFile>,
+        ) -> Result<Response<FsalCreateFileResponse>, Status> {
+            Err(Status::unimplemented("create_file"))
+        }
+        async fn create_directory(
+            &self,
+            _: Request<FsalMutateRequest>,
+        ) -> Result<Response<FsalMutateResponse>, Status> {
+            Err(Status::unimplemented("create_directory"))
+        }
+        async fn delete_file(
+            &self,
+            _: Request<FsalMutateRequest>,
+        ) -> Result<Response<FsalMutateResponse>, Status> {
+            Err(Status::unimplemented("delete_file"))
+        }
+        async fn delete_directory(
+            &self,
+            _: Request<FsalMutateRequest>,
+        ) -> Result<Response<FsalMutateResponse>, Status> {
+            Err(Status::unimplemented("delete_directory"))
+        }
+        async fn rename(
+            &self,
+            _: Request<FsalRenameRequest>,
+        ) -> Result<Response<FsalMutateResponse>, Status> {
+            Err(Status::unimplemented("rename"))
+        }
+        async fn truncate(
+            &self,
+            _: Request<FsalTruncateRequest>,
+        ) -> Result<Response<FsalMutateResponse>, Status> {
+            Err(Status::unimplemented("truncate"))
+        }
+    }
+
+    /// A TCP proxy to `upstream` that, the first time it sees `marker` in
+    /// what the client sends, drops that connection there, mid-write, and
+    /// forwards everything else.
+    async fn proxy_dropping_once(
+        upstream: std::net::SocketAddr,
+        marker: &'static [u8],
+    ) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        tokio::spawn(async move {
+            loop {
+                let (client, _) = listener.accept().await.unwrap();
+                let server = TcpStream::connect(upstream).await.unwrap();
+                let dropped = dropped.clone();
+                tokio::spawn(async move {
+                    let (mut client_read, mut client_write) = client.into_split();
+                    let (mut server_read, mut server_write) = server.into_split();
+                    let upward = async move {
+                        let mut buffer = vec![0u8; 64 * 1024];
+                        loop {
+                            let n = match client_read.read(&mut buffer).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => n,
+                            };
+                            let seen = buffer[..n].windows(marker.len()).any(|w| w == marker);
+                            if seen && !dropped.swap(true, Ordering::SeqCst) {
+                                return; // drop the connection, the write unsent
+                            }
+                            if server_write.write_all(&buffer[..n]).await.is_err() {
+                                return;
+                            }
+                        }
+                    };
+                    let downward = async move {
+                        let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+                    };
+                    // Either direction ending ends the connection both ways.
+                    tokio::select! {
+                        _ = upward => {}
+                        _ = downward => {}
+                    }
+                });
+            }
+        });
+        address
+    }
+
+    /// `storage-faults` (a): the connection to the orchestrator dropped
+    /// under a write of a clone's pack, and the write failed the clone. The
+    /// write is sent once more, at the same offset with the same bytes, on a
+    /// new connection.
+    #[tokio::test]
+    async fn a_write_lost_with_its_connection_is_sent_once_more_at_the_same_offset() {
+        let recording = Arc::new(Recording::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let service = FsalServiceServer::new(Recorder(recording.clone()));
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let proxy = proxy_dropping_once(upstream, b"PACK-BYTES-AT-4096").await;
+
+        let backend = GrpcFsalBackend::connect(&format!("http://{proxy}"))
+            .await
+            .unwrap();
+        let handle = AegisFileHandle::new(ExecutionId::new(), VolumeId::new(), "/pack");
+        let written = backend
+            .write(
+                &handle,
+                "/pack",
+                &FsalAccessPolicy::default(),
+                4096,
+                b"PACK-BYTES-AT-4096",
+            )
+            .await;
+
+        assert_eq!(written.map_err(|e| e.to_string()), Ok(18));
+        assert_eq!(
+            recording.writes.lock().clone(),
+            vec![(4096, b"PACK-BYTES-AT-4096".to_vec())],
+            "the orchestrator did not receive the write once, at its offset"
+        );
+    }
+
+    /// An error the orchestrator answers is not a lost connection: it is
+    /// reported, not sent again.
+    #[test]
+    fn an_answered_error_is_not_a_lost_connection() {
+        assert!(!connection_lost(&Status::permission_denied("no")));
+        assert!(!connection_lost(&Status::unknown("the storage refused it")));
+        assert!(connection_lost(&Status::unavailable("keepalive")));
     }
 }

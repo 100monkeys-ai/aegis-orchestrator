@@ -607,3 +607,309 @@ fn a_shorter_rewrite_of_a_file_through_a_fuse_mount_of_a_seaweedfs_volume_leaves
         "the file's length is not the new content's"
     );
 }
+
+/// A small deterministic generator, so a failing run can be repeated.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| self.next() as u8).collect()
+    }
+}
+
+/// Apply `op` to the file through the mount and to a local reference file
+/// alike.
+fn on_both(mounted: &Path, reference: &Path, op: impl Fn(&std::fs::File)) {
+    for path in [mounted, reference] {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+        op(&file);
+        file.sync_all().ok();
+    }
+}
+
+fn assert_same_bytes(mounted: &Path, reference: &Path, after: &str) {
+    let got = std::fs::read(mounted).expect("read through the mount");
+    let want = std::fs::read(reference).expect("read the reference");
+    assert_eq!(got.len(), want.len(), "length differs after {after}");
+    if let Some(at) = got.iter().zip(&want).position(|(a, b)| a != b) {
+        panic!(
+            "byte {at} differs after {after}: {} != {}",
+            got[at], want[at]
+        );
+    }
+}
+
+/// `storage-faults` (d): writes are made by offset, never by reading the
+/// file and writing it whole. Random writes at random offsets (holes,
+/// overlaps, offset 0 into a longer file, past the end), then cuts and
+/// growths by truncate, read back byte for byte as a local file holds them.
+#[test]
+fn random_overlapping_writes_and_truncates_through_a_fuse_mount_read_back_byte_for_byte() {
+    use std::os::unix::fs::FileExt;
+    let Some(filer_url) = enabled_filer() else {
+        return;
+    };
+    let rt = harness_runtime();
+    let scratch = tempfile::tempdir_in("/tmp").expect("scratch");
+    let mounted = mount_a_volume(&rt, &filer_url, scratch.path());
+    let on_mount = mounted.mountpoint.join("random.bin");
+    let reference = scratch.path().join("random.reference");
+    let mut rng = Lcg(0x5eed_2026_1212);
+
+    on_both(&on_mount, &reference, |f| {
+        f.write_all_at(&Lcg(1).bytes(300_000), 0).unwrap()
+    });
+    assert_same_bytes(&on_mount, &reference, "the first write");
+
+    for round in 0..60 {
+        let offset = rng.below(400_000);
+        let length = 1 + rng.below(70_000) as usize;
+        let data = rng.bytes(length);
+        let offset = if round % 7 == 0 { 0 } else { offset };
+        on_both(&on_mount, &reference, |f| {
+            f.write_all_at(&data, offset).unwrap()
+        });
+        if round % 10 == 9 {
+            assert_same_bytes(&on_mount, &reference, &format!("write {round}"));
+        }
+    }
+    assert_same_bytes(&on_mount, &reference, "the random writes");
+
+    for (step, size) in [123_457u64, 500_000, 1, 0, 9_000].into_iter().enumerate() {
+        on_both(&on_mount, &reference, |f| f.set_len(size).unwrap());
+        assert_same_bytes(&on_mount, &reference, &format!("truncate {step} to {size}"));
+        let data = rng.bytes(4_000);
+        let offset = rng.below(size + 1);
+        on_both(&on_mount, &reference, |f| {
+            f.write_all_at(&data, offset).unwrap()
+        });
+        assert_same_bytes(
+            &on_mount,
+            &reference,
+            &format!("the write after truncate {step}"),
+        );
+    }
+
+    drop(mounted);
+}
+
+/// Several handles write one file and several files at once, each its own
+/// stretch of offsets, and every file reads back as written.
+#[test]
+fn concurrent_handles_writing_through_a_fuse_mount_lose_no_bytes() {
+    use std::os::unix::fs::FileExt;
+    let Some(filer_url) = enabled_filer() else {
+        return;
+    };
+    let rt = harness_runtime();
+    let scratch = tempfile::tempdir_in("/tmp").expect("scratch");
+    let mounted = mount_a_volume(&rt, &filer_url, scratch.path());
+    let shared = mounted.mountpoint.join("shared.bin");
+    std::fs::write(&shared, b"").unwrap();
+    const STRETCH: usize = 64 * 1024;
+
+    std::thread::scope(|scope| {
+        for writer in 0..4u64 {
+            let shared = shared.clone();
+            let own = mounted.mountpoint.join(format!("own-{writer}.bin"));
+            scope.spawn(move || {
+                let mut rng = Lcg(writer + 10);
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&shared)
+                    .unwrap();
+                let data = rng.bytes(STRETCH);
+                for piece in data.chunks(8 * 1024).enumerate() {
+                    let at = writer * STRETCH as u64 + (piece.0 * 8 * 1024) as u64;
+                    file.write_all_at(piece.1, at).unwrap();
+                }
+                std::fs::write(&own, &data).unwrap();
+            });
+        }
+    });
+
+    let read = std::fs::read(&shared).unwrap();
+    assert_eq!(read.len(), 4 * STRETCH, "the shared file's length");
+    for writer in 0..4u64 {
+        let want = Lcg(writer + 10).bytes(STRETCH);
+        let at = writer as usize * STRETCH;
+        assert!(
+            read[at..at + STRETCH] == want[..],
+            "writer {writer}'s stretch of the shared file differs"
+        );
+        let own = std::fs::read(mounted.mountpoint.join(format!("own-{writer}.bin"))).unwrap();
+        assert!(own == want, "writer {writer}'s own file differs");
+    }
+
+    drop(mounted);
+}
+
+/// Every file under `root`, by its path relative to `root`, with its bytes;
+/// `.git/index` (stat data of the checkout) and the clone's logs left out,
+/// and `.git/config` without the lines git writes from probing the file
+/// system.
+fn tree_bytes(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            if relative == ".git/index" || relative.starts_with(".git/logs") {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(path);
+            } else if relative == ".git/config" {
+                // git probes the file system it clones onto and records
+                // what it found (`core.filemode`, `core.symlinks`, …): those
+                // lines tell the two file systems apart, not the clones.
+                let probed = ["filemode", "symlinks", "ignorecase", "precomposeunicode"];
+                let config: String = std::fs::read_to_string(&path)
+                    .unwrap()
+                    .lines()
+                    .filter(|line| !probed.iter().any(|key| line.trim_start().starts_with(key)))
+                    .map(|line| format!("{line}\n"))
+                    .collect();
+                files.insert(relative, config.into_bytes());
+            } else {
+                files.insert(relative, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+/// A clone through the mount holds, byte for byte, what the same clone on a
+/// local disk holds (pack, index, refs, every file of the checkout), and
+/// `git fsck --full` finds it clean.
+#[test]
+fn a_clone_through_a_fuse_mount_is_byte_for_byte_a_local_clone_and_fscks_clean() {
+    let Some(filer_url) = enabled_filer() else {
+        return;
+    };
+    let rt = harness_runtime();
+    let scratch = tempfile::tempdir_in("/tmp").expect("scratch");
+    let home = scratch.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let bare = source_repository(scratch.path(), &home);
+
+    // Enough incompressible content that the pack spans many FUSE writes.
+    let work = scratch.path().join("work");
+    let mut rng = Lcg(77);
+    std::fs::create_dir_all(work.join("blobs")).unwrap();
+    for i in 0..24 {
+        std::fs::write(work.join(format!("blobs/{i:02}.bin")), rng.bytes(200_000)).unwrap();
+    }
+    for args in [
+        vec!["add", "-A"],
+        vec!["commit", "--quiet", "-m", "blobs"],
+        vec!["push", "--quiet", bare.to_str().unwrap(), "main"],
+    ] {
+        assert!(git(&home, &work, &args).ok(), "the blobs are pushed");
+    }
+
+    let mounted = mount_a_volume(&rt, &filer_url, scratch.path());
+    let local = scratch.path().join("local-clone");
+    let source = format!("file://{}", bare.display());
+    let started = std::time::Instant::now();
+    let through_mount = g(
+        &home,
+        &mounted.mountpoint,
+        &["clone", "--quiet", "--no-hardlinks", &source, "repo"],
+    );
+    println!("clone through the mount: {:?}", started.elapsed());
+    assert!(through_mount.ok(), "{}", through_mount.describe());
+    let on_disk = g(
+        &home,
+        scratch.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--no-hardlinks",
+            &source,
+            local.to_str().unwrap(),
+        ],
+    );
+    assert!(on_disk.ok(), "{}", on_disk.describe());
+
+    let fsck = g(
+        &home,
+        &mounted.mountpoint.join("repo"),
+        &["fsck", "--full", "--strict"],
+    );
+    assert!(fsck.ok(), "{}", fsck.describe());
+
+    let mounted_tree = tree_bytes(&mounted.mountpoint.join("repo"));
+    let local_tree = tree_bytes(&local);
+    assert_eq!(
+        mounted_tree.keys().collect::<Vec<_>>(),
+        local_tree.keys().collect::<Vec<_>>(),
+        "the clones hold different files"
+    );
+    for (path, bytes) in &local_tree {
+        assert!(
+            mounted_tree[path] == *bytes,
+            "{path} differs between the mounted and the local clone"
+        );
+    }
+
+    drop(mounted);
+}
+
+/// The clone step's own clone (`clone_step`) of the repository at
+/// `AEGIS_SEAWEEDFS_E2E_SOURCE` through the mount, timed; skipped without
+/// it. The timing of a binding's preparation, before and after a change to
+/// the write path, on one machine.
+#[test]
+fn the_clone_steps_clone_of_a_given_repository_is_timed() {
+    let Some(filer_url) = enabled_filer() else {
+        return;
+    };
+    let Ok(source) = std::env::var("AEGIS_SEAWEEDFS_E2E_SOURCE") else {
+        println!("skipped: set AEGIS_SEAWEEDFS_E2E_SOURCE to a repository to clone");
+        return;
+    };
+    let rt = harness_runtime();
+    let scratch = tempfile::tempdir_in("/tmp").expect("scratch");
+    let home = scratch.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mounted = mount_a_volume(&rt, &filer_url, scratch.path());
+
+    let started = std::time::Instant::now();
+    let cloned = g(
+        &home,
+        &mounted.mountpoint,
+        &["clone", "--filter=blob:limit=10M", "--", &source, "repo"],
+    );
+    let elapsed = started.elapsed();
+    assert!(cloned.ok(), "{}", cloned.describe());
+    let fsck = g(&home, &mounted.mountpoint.join("repo"), &["fsck", "--full"]);
+    assert!(fsck.ok(), "{}", fsck.describe());
+    println!("TIMED clone of {source}: {:.1} s", elapsed.as_secs_f64());
+
+    drop(mounted);
+}
