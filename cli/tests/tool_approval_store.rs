@@ -177,11 +177,13 @@ impl ApprovedCallRunner for RecordingRunner {
 /// Transit as OpenBao answers it, for these tests: `encrypt` returns an opaque
 /// `vault:v1:` ciphertext carrying nothing of the plaintext, and `decrypt`
 /// opens it only under the key that sealed it. It records the key of every
-/// ciphertext, counts decrypts, and can be told to refuse.
+/// ciphertext, counts decrypts and the round trips they took (a single
+/// decrypt is one, a batch is one), and can be told to refuse.
 #[derive(Default)]
 struct TransitStandIn {
     sealed: Mutex<HashMap<String, (String, Vec<u8>)>>,
     decrypts: AtomicUsize,
+    round_trips: AtomicUsize,
     refuse: AtomicBool,
 }
 
@@ -253,6 +255,22 @@ impl SecretStore for TransitStandIn {
         Ok(ciphertext)
     }
     async fn transit_decrypt(&self, key: &str, ciphertext: &str) -> Result<Vec<u8>, SecretsError> {
+        self.round_trips.fetch_add(1, Ordering::SeqCst);
+        self.open(key, ciphertext)
+    }
+    async fn transit_decrypt_batch(
+        &self,
+        key: &str,
+        ciphertexts: &[String],
+    ) -> Result<Vec<Vec<u8>>, SecretsError> {
+        self.round_trips.fetch_add(1, Ordering::SeqCst);
+        ciphertexts.iter().map(|c| self.open(key, c)).collect()
+    }
+}
+
+impl TransitStandIn {
+    /// One ciphertext opened, as Transit would: only under its own key.
+    fn open(&self, key: &str, ciphertext: &str) -> Result<Vec<u8>, SecretsError> {
         self.decrypts.fetch_add(1, Ordering::SeqCst);
         match self.sealed.lock().unwrap().get(ciphertext) {
             Some((sealed_under, plaintext)) if sealed_under == key => Ok(plaintext.clone()),
@@ -1167,6 +1185,73 @@ async fn each_tenant_seals_under_its_own_key() {
                 )),
             }
         }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    db.remove().await;
+}
+
+/// A person's list of sealed requests is opened in one Transit round trip,
+/// however many it holds: every sealed field of every request goes in one
+/// batch under the tenant's key. Until 2026-12-13 each field was its own
+/// decrypt, one after another; 45 pending requests took about 120 and 9 s,
+/// and the approvals page looked empty while they ran. Every request is
+/// still answered in plaintext.
+///
+/// The mutant: opening the requests one field at a time.
+#[tokio::test]
+async fn a_persons_sealed_list_is_opened_in_one_transit_round_trip() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let transit = Arc::new(TransitStandIn::default());
+    let svc = service_with(&db.pool, &transit);
+    let mut gated = Vec::new();
+    for _ in 0..45 {
+        gated.push(pending_id(
+            gate(&svc, USER, "outbound.send", &planted_args()).await,
+        ));
+    }
+    transit.round_trips.store(0, Ordering::SeqCst);
+    transit.decrypts.store(0, Ordering::SeqCst);
+
+    let listed = svc
+        .list_for_user(&tenant(), USER, Some(ToolApprovalStatus::Pending))
+        .await
+        .unwrap();
+
+    let mut failures = Vec::new();
+    if listed.len() != gated.len() {
+        failures.push(format!(
+            "listed {} of {} requests",
+            listed.len(),
+            gated.len()
+        ));
+    }
+    let mut listed_ids: Vec<_> = listed.iter().map(|r| r.id.0).collect();
+    let mut gated_ids: Vec<_> = gated.iter().map(|id| id.0).collect();
+    listed_ids.sort();
+    gated_ids.sort();
+    if listed_ids != gated_ids {
+        failures.push("the list answers other requests than were gated".to_string());
+    }
+    for request in &listed {
+        if request.arguments != planted_args() {
+            failures.push(format!(
+                "{:?}: arguments answered {}",
+                request.id, request.arguments
+            ));
+        }
+        if request.summary.starts_with("vault:v1:") || request.summary.is_empty() {
+            failures.push(format!("{:?}: summary answered sealed", request.id));
+        }
+    }
+    let round_trips = transit.round_trips.load(Ordering::SeqCst);
+    if round_trips != 1 {
+        failures.push(format!(
+            "opening {} requests took {round_trips} Transit round trips ({} decrypts); one batch was expected",
+            listed.len(),
+            transit.decrypts.load(Ordering::SeqCst)
+        ));
     }
     assert!(failures.is_empty(), "{failures:#?}");
     db.remove().await;

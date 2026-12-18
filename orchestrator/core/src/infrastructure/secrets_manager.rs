@@ -57,6 +57,9 @@ impl From<vaultrs::error::ClientError> for SecretsError {
 /// (dropped SYNs, dead route, frozen TLS handshake) would hang lease
 /// generation, renewal, revocation, and namespace operations indefinitely.
 /// Use a single helper so every call site applies the same bounded budget.
+/// Ciphertexts per Transit `batch_input` request.
+const TRANSIT_BATCH_SIZE: usize = 128;
+
 fn vault_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -529,6 +532,88 @@ impl SecretStore for OpenBaoSecretStore {
         base64::engine::general_purpose::STANDARD
             .decode(&resp.plaintext)
             .map_err(|e| SecretsError::TransitError(format!("Base64 decode failed: {e}")))
+    }
+
+    /// Transit's `batch_input`: up to `TRANSIT_BATCH_SIZE` ciphertexts per
+    /// `POST /v1/transit/decrypt/{key}`. vaultrs 0.7 sends no batch, so this
+    /// is the raw request, with the client's token and namespace.
+    async fn transit_decrypt_batch(
+        &self,
+        key_name: &str,
+        ciphertexts: &[String],
+    ) -> Result<Vec<Vec<u8>>, SecretsError> {
+        let (address, token, namespace) = {
+            let client = self.client.read().await;
+            let settings = client.settings();
+            (
+                settings.address.clone(),
+                settings.token.clone(),
+                settings.namespace.clone(),
+            )
+        };
+        let url = format!("{address}v1/transit/decrypt/{key_name}");
+        let http = vault_http_client();
+        let mut opened = Vec::with_capacity(ciphertexts.len());
+        for chunk in ciphertexts.chunks(TRANSIT_BATCH_SIZE) {
+            let body = serde_json::json!({
+                "batch_input": chunk
+                    .iter()
+                    .map(|c| serde_json::json!({ "ciphertext": c }))
+                    .collect::<Vec<_>>(),
+            });
+            let mut request = http.post(&url).header("X-Vault-Token", &token).json(&body);
+            if let Some(namespace) = &namespace {
+                request = request.header("X-Vault-Namespace", namespace);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|e| SecretsError::TransitError(format!("Decrypt failed: {e}")))?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(SecretsError::TransitError(format!(
+                    "Decrypt failed: batch answered {status}"
+                )));
+            }
+            let answer: serde_json::Value = response
+                .json()
+                .await
+                .map_err(|e| SecretsError::TransitError(format!("Decrypt failed: {e}")))?;
+            let results = answer
+                .pointer("/data/batch_results")
+                .and_then(|r| r.as_array())
+                .filter(|r| r.len() == chunk.len())
+                .ok_or_else(|| {
+                    SecretsError::TransitError(
+                        "Decrypt failed: batch answer does not match its input".to_string(),
+                    )
+                })?;
+            for result in results {
+                if let Some(error) = result.get("error").and_then(|e| e.as_str()) {
+                    if !error.is_empty() {
+                        return Err(SecretsError::TransitError(format!(
+                            "Decrypt failed: {error}"
+                        )));
+                    }
+                }
+                let plaintext = result
+                    .get("plaintext")
+                    .and_then(|p| p.as_str())
+                    .ok_or_else(|| {
+                        SecretsError::TransitError(
+                            "Decrypt failed: batch result without plaintext".to_string(),
+                        )
+                    })?;
+                opened.push(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(plaintext)
+                        .map_err(|e| {
+                            SecretsError::TransitError(format!("Base64 decode failed: {e}"))
+                        })?,
+                );
+            }
+        }
+        Ok(opened)
     }
 
     /// Create an OpenBao namespace for per-tenant secret isolation (ADR-056).
@@ -1089,6 +1174,22 @@ impl SecretsManager {
     /// Decrypt data using OpenBao Transit Engine.
     pub async fn decrypt(&self, key_name: &str, ciphertext: &str) -> Result<Vec<u8>, SecretsError> {
         self.store.transit_decrypt(key_name, ciphertext).await
+    }
+
+    /// Decrypt several ciphertexts sealed under one key, in their order, in
+    /// as few round trips as the store allows
+    /// ([`SecretStore::transit_decrypt_batch`]).
+    pub async fn decrypt_batch(
+        &self,
+        key_name: &str,
+        ciphertexts: &[String],
+    ) -> Result<Vec<Vec<u8>>, SecretsError> {
+        if ciphertexts.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.store
+            .transit_decrypt_batch(key_name, ciphertexts)
+            .await
     }
 
     /// Resolve a [`CredentialRef`] to its sensitive value.
@@ -1788,6 +1889,105 @@ mod tests {
             seen.lock().await.as_slice(),
             ["DELETE /v1/tenant-x/kv/metadata/users/u-1/pending-secret-writes/abc HTTP/1.1"],
             "the delete did not remove the secret's metadata (a data delete leaves it listed and restorable; no request leaves it whole)"
+        );
+    }
+
+    // -- Transit batch decrypt: one request for many ciphertexts --
+
+    fn openbao_at(address: &str) -> OpenBaoSecretStore {
+        let settings = VaultClientSettingsBuilder::default()
+            .address(address)
+            .token("test-token")
+            .build()
+            .unwrap();
+        OpenBaoSecretStore {
+            client: Arc::new(RwLock::new(VaultClient::new(settings).unwrap())),
+        }
+    }
+
+    fn b64(text: &str) -> String {
+        base64::engine::general_purpose::STANDARD.encode(text)
+    }
+
+    /// The OpenBao store opens many ciphertexts with one Transit
+    /// `batch_input` request and answers their plaintexts in order.
+    ///
+    /// The mutant: a batch that sends one request per ciphertext (the
+    /// trait's default), or answers out of order.
+    #[tokio::test]
+    async fn the_openbao_store_decrypts_a_batch_in_one_request_in_order() {
+        let mut server = mockito::Server::new_async().await;
+        let batch = server
+            .mock("POST", "/v1/transit/decrypt/tenant-t")
+            .match_header("x-vault-token", "test-token")
+            .match_body(mockito::Matcher::Json(serde_json::json!({
+                "batch_input": [
+                    {"ciphertext": "vault:v1:a"},
+                    {"ciphertext": "vault:v1:b"},
+                    {"ciphertext": "vault:v1:c"},
+                ]
+            })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({"data": {"batch_results": [
+                    {"plaintext": b64("first")},
+                    {"plaintext": b64("second")},
+                    {"plaintext": b64("third")},
+                ]}})
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let store = openbao_at(&server.url());
+        let ciphertexts: Vec<String> = ["vault:v1:a", "vault:v1:b", "vault:v1:c"]
+            .iter()
+            .map(|c| c.to_string())
+            .collect();
+
+        let opened = store
+            .transit_decrypt_batch("tenant-t", &ciphertexts)
+            .await
+            .expect("the batch opens");
+
+        batch.assert_async().await;
+        assert_eq!(
+            opened,
+            vec![b"first".to_vec(), b"second".to_vec(), b"third".to_vec()]
+        );
+    }
+
+    /// A ciphertext Transit refuses inside a batch fails the whole call, as
+    /// a refused single decrypt fails its read.
+    #[tokio::test]
+    async fn the_openbao_store_fails_a_batch_one_of_whose_ciphertexts_is_refused() {
+        let mut server = mockito::Server::new_async().await;
+        let _batch = server
+            .mock("POST", "/v1/transit/decrypt/tenant-t")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({"data": {"batch_results": [
+                    {"plaintext": b64("first")},
+                    {"error": "cipher: message authentication failed"},
+                ]}})
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let store = openbao_at(&server.url());
+
+        let answer = store
+            .transit_decrypt_batch(
+                "tenant-t",
+                &["vault:v1:a".to_string(), "vault:v1:b".to_string()],
+            )
+            .await;
+
+        assert!(
+            matches!(&answer, Err(SecretsError::TransitError(m)) if m.contains("message authentication failed")),
+            "{answer:?}"
         );
     }
 }

@@ -747,6 +747,10 @@ pub enum SecretsError {
     CredentialResolutionError(String),
 }
 
+/// How many single Transit decrypts [`SecretStore::transit_decrypt_batch`]'s
+/// default keeps in flight at once.
+pub const TRANSIT_DECRYPT_CONCURRENCY: usize = 8;
+
 /// Domain/application-owned secret storage abstraction (ADR-034).
 ///
 /// Implementations in infrastructure map these calls to concrete backends
@@ -800,6 +804,30 @@ pub trait SecretStore: Send + Sync {
         key_name: &str,
         ciphertext: &str,
     ) -> Result<Vec<u8>, SecretsError>;
+
+    /// Decrypt several ciphertexts sealed under one Transit key, answered in
+    /// their order; one that fails fails the whole call.
+    ///
+    /// A store that can open them in one round trip overrides this (the
+    /// production `OpenBaoSecretStore` sends Transit's `batch_input`). The
+    /// default opens them [`TRANSIT_DECRYPT_CONCURRENCY`] at a time through
+    /// [`SecretStore::transit_decrypt`], so no caller has to open a list one
+    /// by one.
+    async fn transit_decrypt_batch(
+        &self,
+        key_name: &str,
+        ciphertexts: &[String],
+    ) -> Result<Vec<Vec<u8>>, SecretsError> {
+        let mut opened = Vec::with_capacity(ciphertexts.len());
+        for chunk in ciphertexts.chunks(TRANSIT_DECRYPT_CONCURRENCY) {
+            let mut in_flight = Vec::with_capacity(chunk.len());
+            for ciphertext in chunk {
+                in_flight.push(self.transit_decrypt(key_name, ciphertext));
+            }
+            opened.extend(futures::future::try_join_all(in_flight).await?);
+        }
+        Ok(opened)
+    }
 
     /// Create an OpenBao namespace for tenant isolation (ADR-056).
     ///

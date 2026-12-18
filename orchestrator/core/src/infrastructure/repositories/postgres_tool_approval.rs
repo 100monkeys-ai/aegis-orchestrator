@@ -40,6 +40,7 @@
 //! still sealed and decrypt nothing. A refused seal stores nothing, and a
 //! refused unseal fails the read.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -322,53 +323,107 @@ impl PostgresToolApprovalRepository {
             .map_err(|e| RepositoryError::Serialization(format!("unsealed {name}: {e}")))
     }
 
-    async fn unseal_text(
-        &self,
-        tenant_id: &TenantId,
-        name: &str,
-        ciphertext: &str,
-    ) -> Result<String, RepositoryError> {
-        let bytes = self.unseal(tenant_id, name, ciphertext).await?;
-        String::from_utf8(bytes)
-            .map_err(|e| RepositoryError::Serialization(format!("unsealed {name}: {e}")))
-    }
-
     /// The request with its sealed fields opened; a row written before
-    /// the migration is answered as stored.
+    /// the migration is answered as stored. Its fields are opened in one
+    /// batch ([`Self::open_all`]).
     async fn open(&self, stored: StoredRequest) -> Result<ToolApprovalRequest, RepositoryError> {
-        let mut request = stored.request;
-        if !stored.sealed {
-            return Ok(request);
-        }
-        let tenant_id = request.tenant_id.clone();
-        request.arguments = self
-            .unseal_json(&tenant_id, "arguments", &request.arguments)
-            .await?;
-        if let Some(contexts) = request.contexts.take() {
-            request.contexts = Some(self.unseal_json(&tenant_id, "contexts", &contexts).await?);
-        }
-        request.summary = self
-            .unseal_text(&tenant_id, "summary", &request.summary)
-            .await?;
-        if let Some(result) = request.result.take() {
-            request.result = Some(self.unseal_json(&tenant_id, "result", &result).await?);
-        }
-        if let Some(error) = request.error.take() {
-            request.error = Some(self.unseal_text(&tenant_id, "error", &error).await?);
-        }
-        Ok(request)
+        let mut opened = self.open_all(vec![stored]).await?;
+        opened.pop().ok_or_else(|| {
+            RepositoryError::Database("unseal approval request: nothing answered".to_string())
+        })
     }
 
+    /// The requests with their sealed fields opened, in their order.
+    ///
+    /// Every sealed field of every row is opened in one Transit batch per
+    /// tenant key ([`SecretsManager::decrypt_batch`]), not one round trip per
+    /// field: until 2026-12-13 a person's 45 pending requests took about 120
+    /// serial decrypts and 9 s to list. A field that does not open fails the
+    /// read, as before.
     async fn open_all(
         &self,
         stored: Vec<StoredRequest>,
     ) -> Result<Vec<ToolApprovalRequest>, RepositoryError> {
-        let mut opened = Vec::with_capacity(stored.len());
-        for row in stored {
-            opened.push(self.open(row).await?);
+        let mut requests = Vec::with_capacity(stored.len());
+        let mut sealed: BTreeMap<String, Vec<(usize, SealedField, String)>> = BTreeMap::new();
+        for (at, row) in stored.into_iter().enumerate() {
+            let request = row.request;
+            if row.sealed {
+                let fields = sealed.entry(transit_key(&request.tenant_id)).or_default();
+                fields.push((
+                    at,
+                    SealedField::Arguments,
+                    ciphertext_of("arguments", &request.arguments)?,
+                ));
+                if let Some(contexts) = &request.contexts {
+                    fields.push((
+                        at,
+                        SealedField::Contexts,
+                        ciphertext_of("contexts", contexts)?,
+                    ));
+                }
+                fields.push((at, SealedField::Summary, request.summary.clone()));
+                if let Some(result) = &request.result {
+                    fields.push((at, SealedField::Result, ciphertext_of("result", result)?));
+                }
+                if let Some(error) = &request.error {
+                    fields.push((at, SealedField::Error, error.clone()));
+                }
+            }
+            requests.push(request);
         }
-        Ok(opened)
+        for (key, fields) in sealed {
+            let ciphertexts: Vec<String> = fields.iter().map(|(_, _, c)| c.clone()).collect();
+            let opened = self
+                .secrets
+                .decrypt_batch(&key, &ciphertexts)
+                .await
+                .map_err(|e| RepositoryError::Database(format!("unseal approval requests: {e}")))?;
+            if opened.len() != fields.len() {
+                return Err(RepositoryError::Database(
+                    "unseal approval requests: the batch answered another count".to_string(),
+                ));
+            }
+            for ((at, field, _), bytes) in fields.into_iter().zip(opened) {
+                let request = &mut requests[at];
+                match field {
+                    SealedField::Arguments => request.arguments = json_of("arguments", &bytes)?,
+                    SealedField::Contexts => request.contexts = Some(json_of("contexts", &bytes)?),
+                    SealedField::Summary => request.summary = text_of("summary", bytes)?,
+                    SealedField::Result => request.result = Some(json_of("result", &bytes)?),
+                    SealedField::Error => request.error = Some(text_of("error", bytes)?),
+                }
+            }
+        }
+        Ok(requests)
     }
+}
+
+/// A sealed field of a stored request.
+#[derive(Clone, Copy)]
+enum SealedField {
+    Arguments,
+    Contexts,
+    Summary,
+    Result,
+    Error,
+}
+
+/// The ciphertext a sealed JSON field holds.
+fn ciphertext_of(name: &str, value: &Value) -> Result<String, RepositoryError> {
+    value.as_str().map(str::to_string).ok_or_else(|| {
+        RepositoryError::Serialization(format!("sealed {name} is not a ciphertext string"))
+    })
+}
+
+fn json_of(name: &str, bytes: &[u8]) -> Result<Value, RepositoryError> {
+    serde_json::from_slice(bytes)
+        .map_err(|e| RepositoryError::Serialization(format!("unsealed {name}: {e}")))
+}
+
+fn text_of(name: &str, bytes: Vec<u8>) -> Result<String, RepositoryError> {
+    String::from_utf8(bytes)
+        .map_err(|e| RepositoryError::Serialization(format!("unsealed {name}: {e}")))
 }
 
 /// The requests as stored, their sealed fields left sealed.
