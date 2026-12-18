@@ -171,6 +171,7 @@ fn edge_state(fleet_registry: FleetRegistry) -> EdgeApiState {
         connection_registry: conn_registry,
         host_states: None,
         provider_states: None,
+        sealed: None,
     }
 }
 

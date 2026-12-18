@@ -34,6 +34,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 
+use crate::api::rest::sealed::{route_action, RouteGroup, Routed, SealedToolPipeline};
 use crate::domain::iam::{IdentityKind, UserIdentity};
 
 /// Local mirror of the daemon-layer `is_operator` helper. Edge handlers live
@@ -90,6 +91,9 @@ pub struct EdgeApiState {
     /// ADR-157 D11: provider states; None without the database.
     pub provider_states:
         Option<Arc<crate::application::provider_state_service::ProviderStateService>>,
+    /// The SEAL pipeline a sealed action request runs (seal-on-rest);
+    /// `None` where no tool invocation service runs.
+    pub sealed: Option<Arc<dyn SealedToolPipeline>>,
 }
 
 /// Mount the `/v1/edge` router.
@@ -668,7 +672,36 @@ struct FleetInvokeRequest {
     deadline_secs: Option<u64>,
 }
 
+/// `aegis.edge.fleet.invoke` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn fleet_invoke(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::Edge,
+        "aegis.edge.fleet.invoke",
+        &[],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => match serde_json::from_value::<FleetInvokeRequest>(body) {
+            Ok(body) => fleet_invoke_plain(State(s), Extension(tenant), headers, Json(body))
+                .await
+                .into_response(),
+            Err(e) => {
+                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
+            }
+        },
+    }
+}
+
+async fn fleet_invoke_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     headers: HeaderMap,
@@ -741,7 +774,32 @@ fn build_policy(req: &FleetInvokeRequest) -> Result<FleetDispatchPolicy, ApiErro
 /// Cancel a fleet command. Only the tenant that invoked it, or an
 /// operator whose role may write, may cancel it (ADR-117 §F; ADR-073 §3e,
 /// §12); anyone else is answered as for a command that does not exist.
+/// `aegis.edge.fleet.cancel` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn fleet_cancel(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    identity: Option<Extension<UserIdentity>>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::Edge,
+        "aegis.edge.fleet.cancel",
+        &[("fleet_command_id", id.as_str())],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(_) => fleet_cancel_plain(State(s), Extension(tenant), identity, Path(id))
+            .await
+            .into_response(),
+    }
+}
+
+async fn fleet_cancel_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     identity: Option<Extension<UserIdentity>>,
@@ -967,6 +1025,7 @@ mod tests {
             connection_registry: conn_registry,
             host_states: None,
             provider_states: None,
+            sealed: None,
         }
     }
 
@@ -1339,6 +1398,7 @@ mod tests {
             connection_registry: conn_registry,
             host_states: None,
             provider_states: None,
+            sealed: None,
         }
     }
 
@@ -2037,6 +2097,242 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     }
+
+    // ── Seal-on-rest: the edge and state action routes ────────────────
+
+    /// Records each sealed call it is given and answers `{"ok": true}`.
+    #[derive(Default)]
+    struct RecordingPipeline {
+        calls: std::sync::Mutex<Vec<serde_json::Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SealedToolPipeline for RecordingPipeline {
+        async fn invoke(
+            &self,
+            envelope: &crate::infrastructure::seal::envelope::SealEnvelope,
+            _meta: Option<&serde_json::Value>,
+        ) -> Result<serde_json::Value, crate::domain::seal_session::SealSessionError> {
+            self.calls.lock().unwrap().push(envelope.payload.clone());
+            Ok(serde_json::json!({ "ok": true }))
+        }
+    }
+
+    fn sealed_router(pipeline: Arc<RecordingPipeline>) -> Router {
+        let mut state = build_state();
+        state.sealed = Some(pipeline);
+        router(state).layer(from_fn(
+            |mut req: axum::extract::Request, next: Next| async move {
+                req.extensions_mut()
+                    .insert(TenantId::new("t-sealed").unwrap());
+                next.run(req).await
+            },
+        ))
+    }
+
+    fn envelope(tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "protocol": "seal/v1",
+            "security_token": "tok",
+            "signature": "sig",
+            "timestamp": "2026-12-12T00:00:00Z",
+            "payload": {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": arguments }
+            }
+        })
+    }
+
+    async fn send(app: Router, method: &str, uri: &str, body: serde_json::Value) -> StatusCode {
+        let req = HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        app.oneshot(req).await.unwrap().status()
+    }
+
+    /// Each edge and state action route, sent a SEAL envelope calling its
+    /// tool with its path's values, runs that call through the pipeline:
+    /// attestation, the profile's policy and the card are the pipeline's, so
+    /// the route runs no effect of its own.
+    #[tokio::test]
+    async fn every_edge_and_state_action_route_runs_an_envelope_through_seal() {
+        let id = "11111111-2222-3333-4444-555555555555";
+        let routes: &[(&str, String, &str, serde_json::Value)] = &[
+            (
+                "POST",
+                "/v1/edge/spokes".into(),
+                "aegis.edge.spoke.register",
+                serde_json::json!({}),
+            ),
+            (
+                "DELETE",
+                format!("/v1/edge/spokes/{id}"),
+                "aegis.edge.spoke.delete",
+                serde_json::json!({ "spoke_id": id }),
+            ),
+            (
+                "POST",
+                format!("/v1/edge/spokes/{id}/bootstrap"),
+                "aegis.edge.spoke.bootstrap",
+                serde_json::json!({ "spoke_id": id }),
+            ),
+            (
+                "POST",
+                "/v1/edge/daemon-releases".into(),
+                "aegis.edge.daemon.release",
+                serde_json::json!({}),
+            ),
+            (
+                "POST",
+                "/v1/edge/rings".into(),
+                "aegis.edge.ring.declare",
+                serde_json::json!({}),
+            ),
+            (
+                "POST",
+                "/v1/edge/fleet/invoke".into(),
+                "aegis.edge.fleet.invoke",
+                serde_json::json!({}),
+            ),
+            (
+                "POST",
+                format!("/v1/edge/fleet/{id}/cancel"),
+                "aegis.edge.fleet.cancel",
+                serde_json::json!({ "fleet_command_id": id }),
+            ),
+            (
+                "POST",
+                "/v1/host-states".into(),
+                "aegis.host_state.create",
+                serde_json::json!({}),
+            ),
+            (
+                "POST",
+                "/v1/host-states/validate".into(),
+                "aegis.host_state.validate",
+                serde_json::json!({}),
+            ),
+            (
+                "PUT",
+                "/v1/host-states/web".into(),
+                "aegis.host_state.update",
+                serde_json::json!({ "name": "web" }),
+            ),
+            (
+                "DELETE",
+                "/v1/host-states/web".into(),
+                "aegis.host_state.archive",
+                serde_json::json!({ "name": "web" }),
+            ),
+            (
+                "POST",
+                "/v1/host-states/web/plan".into(),
+                "aegis.host_state.plan",
+                serde_json::json!({ "name": "web" }),
+            ),
+            (
+                "POST",
+                "/v1/host-states/web/apply".into(),
+                "aegis.host_state.apply",
+                serde_json::json!({ "name": "web" }),
+            ),
+            (
+                "POST",
+                "/v1/provider-states".into(),
+                "aegis.provider_state.create",
+                serde_json::json!({}),
+            ),
+            (
+                "POST",
+                "/v1/provider-states/validate".into(),
+                "aegis.provider_state.validate",
+                serde_json::json!({}),
+            ),
+            (
+                "PUT",
+                "/v1/provider-states/ovh".into(),
+                "aegis.provider_state.update",
+                serde_json::json!({ "name": "ovh" }),
+            ),
+            (
+                "DELETE",
+                "/v1/provider-states/ovh".into(),
+                "aegis.provider_state.archive",
+                serde_json::json!({ "name": "ovh" }),
+            ),
+            (
+                "POST",
+                "/v1/provider-registrations".into(),
+                "aegis.provider_state.provider.put",
+                serde_json::json!({ "registration": {} }),
+            ),
+            (
+                "PUT",
+                "/v1/provider-registrations/ovh".into(),
+                "aegis.provider_state.provider.put",
+                serde_json::json!({ "registration": { "name": "ovh" } }),
+            ),
+            (
+                "DELETE",
+                "/v1/provider-registrations/ovh".into(),
+                "aegis.provider_state.provider.delete",
+                serde_json::json!({ "name": "ovh" }),
+            ),
+        ];
+        for (method, uri, tool, arguments) in routes {
+            let pipeline = Arc::new(RecordingPipeline::default());
+            let status = send(
+                sealed_router(pipeline.clone()),
+                method,
+                uri,
+                envelope(tool, arguments.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{method} {uri}");
+            let calls = pipeline.calls.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "{method} {uri} ran {} sealed calls",
+                calls.len()
+            );
+            assert_eq!(calls[0]["params"]["name"], *tool, "{method} {uri}");
+        }
+    }
+
+    /// An envelope signed for another resource, or calling another tool,
+    /// is refused before the pipeline runs.
+    #[tokio::test]
+    async fn an_envelope_for_another_resource_or_tool_never_reaches_seal() {
+        for (uri, tool, arguments) in [
+            (
+                "/v1/host-states/web/apply",
+                "aegis.host_state.apply",
+                serde_json::json!({ "name": "db" }),
+            ),
+            (
+                "/v1/host-states/web/apply",
+                "aegis.host_state.plan",
+                serde_json::json!({ "name": "web" }),
+            ),
+        ] {
+            let pipeline = Arc::new(RecordingPipeline::default());
+            let status = send(
+                sealed_router(pipeline.clone()),
+                "POST",
+                uri,
+                envelope(tool, arguments),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{tool} at {uri}");
+            assert!(pipeline.calls.lock().unwrap().is_empty());
+        }
+    }
 }
 
 // ── Host state (ADR-157 D2) ────────────────────────────────────────────
@@ -2142,7 +2438,38 @@ async fn list_provider_states(
     Ok(Json(list.iter().map(provider_state_view).collect()))
 }
 
+/// `aegis.provider_state.create` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn create_provider_state(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    identity: Option<Extension<UserIdentity>>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::States,
+        "aegis.provider_state.create",
+        &[],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => match serde_json::from_value::<HostStateBody>(body) {
+            Ok(body) => {
+                create_provider_state_plain(State(s), Extension(tenant), identity, Json(body))
+                    .await
+                    .into_response()
+            }
+            Err(e) => {
+                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
+            }
+        },
+    }
+}
+
+async fn create_provider_state_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     identity: Option<Extension<UserIdentity>>,
@@ -2155,7 +2482,43 @@ async fn create_provider_state(
     Ok(Json(provider_state_view(&saved)))
 }
 
+/// `aegis.provider_state.update` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn update_provider_state(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    identity: Option<Extension<UserIdentity>>,
+    Path(name): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::States,
+        "aegis.provider_state.update",
+        &[("name", name.as_str())],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => match serde_json::from_value::<HostStateBody>(body) {
+            Ok(body) => update_provider_state_plain(
+                State(s),
+                Extension(tenant),
+                identity,
+                Path(name),
+                Json(body),
+            )
+            .await
+            .into_response(),
+            Err(e) => {
+                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
+            }
+        },
+    }
+}
+
+async fn update_provider_state_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     identity: Option<Extension<UserIdentity>>,
@@ -2182,7 +2545,35 @@ async fn update_provider_state(
     Ok(Json(provider_state_view(&saved)))
 }
 
+/// `aegis.provider_state.validate` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn validate_provider_state(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::States,
+        "aegis.provider_state.validate",
+        &[],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => match serde_json::from_value::<HostStateBody>(body) {
+            Ok(body) => validate_provider_state_plain(State(s), Extension(tenant), Json(body))
+                .await
+                .into_response(),
+            Err(e) => {
+                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
+            }
+        },
+    }
+}
+
+async fn validate_provider_state_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     Json(body): Json<HostStateBody>,
@@ -2231,7 +2622,44 @@ async fn list_provider_registrations(
     Ok(Json(list.iter().map(provider_registration_view).collect()))
 }
 
+/// `aegis.provider_state.provider.put` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn create_provider_registration(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    identity: Option<Extension<UserIdentity>>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::States,
+        "aegis.provider_state.provider.put",
+        &[],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => match serde_json::from_value::<
+            crate::domain::provider_registration::ProviderRegistrationSpec,
+        >(body)
+        {
+            Ok(body) => create_provider_registration_plain(
+                State(s),
+                Extension(tenant),
+                identity,
+                Json(body),
+            )
+            .await
+            .into_response(),
+            Err(e) => {
+                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
+            }
+        },
+    }
+}
+
+async fn create_provider_registration_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     identity: Option<Extension<UserIdentity>>,
@@ -2244,7 +2672,46 @@ async fn create_provider_registration(
     Ok(Json(provider_registration_view(&saved)))
 }
 
+/// `aegis.provider_state.provider.put` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn update_provider_registration(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    identity: Option<Extension<UserIdentity>>,
+    Path(name): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::States,
+        "aegis.provider_state.provider.put",
+        &[("registration.name", name.as_str())],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => match serde_json::from_value::<
+            crate::domain::provider_registration::ProviderRegistrationSpec,
+        >(body)
+        {
+            Ok(body) => update_provider_registration_plain(
+                State(s),
+                Extension(tenant),
+                identity,
+                Path(name),
+                Json(body),
+            )
+            .await
+            .into_response(),
+            Err(e) => {
+                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
+            }
+        },
+    }
+}
+
+async fn update_provider_registration_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     identity: Option<Extension<UserIdentity>>,
@@ -2276,7 +2743,33 @@ async fn get_provider_registration(
     Ok(Json(provider_registration_view(&r)))
 }
 
+/// `aegis.provider_state.provider.delete` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn remove_provider_registration(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(name): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::States,
+        "aegis.provider_state.provider.delete",
+        &[("name", name.as_str())],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(_) => {
+            remove_provider_registration_plain(State(s), Extension(tenant), Path(name))
+                .await
+                .into_response()
+        }
+    }
+}
+
+async fn remove_provider_registration_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     Path(name): Path<String>,
@@ -2300,7 +2793,31 @@ async fn get_provider_state(
     Ok(Json(provider_state_view(&st)))
 }
 
+/// `aegis.provider_state.archive` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn archive_provider_state(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(name): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::States,
+        "aegis.provider_state.archive",
+        &[("name", name.as_str())],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(_) => archive_provider_state_plain(State(s), Extension(tenant), Path(name))
+            .await
+            .into_response(),
+    }
+}
+
+async fn archive_provider_state_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     Path(name): Path<String>,
@@ -2410,7 +2927,37 @@ fn spoke_id(id: &str) -> Result<NodeId, ApiError> {
     NodeId::from_string(id).map_err(|_| ApiError::bad_request(format!("{id:?} is not a spoke id")))
 }
 
+/// `aegis.edge.spoke.register` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn create_spoke(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    identity: Option<Extension<UserIdentity>>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::Edge,
+        "aegis.edge.spoke.register",
+        &[],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => {
+            match serde_json::from_value::<crate::domain::edge_spoke::SpokeRegistration>(body) {
+                Ok(body) => create_spoke_plain(State(s), Extension(tenant), identity, Json(body))
+                    .await
+                    .into_response(),
+                Err(e) => ApiError::bad_request(format!("the body could not be read: {e}"))
+                    .into_response(),
+            }
+        }
+    }
+}
+
+async fn create_spoke_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     identity: Option<Extension<UserIdentity>>,
@@ -2443,7 +2990,31 @@ async fn get_spoke(
     Ok(Json(spoke_view(&spoke)))
 }
 
+/// `aegis.edge.spoke.delete` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn delete_spoke(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::Edge,
+        "aegis.edge.spoke.delete",
+        &[("spoke_id", id.as_str())],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(_) => delete_spoke_plain(State(s), Extension(tenant), Path(id))
+            .await
+            .into_response(),
+    }
+}
+
+async fn delete_spoke_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     Path(id): Path<String>,
@@ -2488,7 +3059,37 @@ fn ring_id(id: &str) -> Result<uuid::Uuid, ApiError> {
     uuid::Uuid::parse_str(id).map_err(|_| ApiError::bad_request(format!("{id:?} is not a ring id")))
 }
 
+/// `aegis.edge.ring.declare` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn declare_ring(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    identity: Option<Extension<UserIdentity>>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::Edge,
+        "aegis.edge.ring.declare",
+        &[],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => {
+            match serde_json::from_value::<crate::domain::edge_ring::HubRingDeclaration>(body) {
+                Ok(body) => declare_ring_plain(State(s), Extension(tenant), identity, Json(body))
+                    .await
+                    .into_response(),
+                Err(e) => ApiError::bad_request(format!("the body could not be read: {e}"))
+                    .into_response(),
+            }
+        }
+    }
+}
+
+async fn declare_ring_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     identity: Option<Extension<UserIdentity>>,
@@ -2565,7 +3166,45 @@ struct BootstrapBody {
 
 /// ADR-157 D10: the spoke's hub installs the release there and enrolls it
 /// in this tenant, with a token issued for this request alone.
+/// `aegis.edge.spoke.bootstrap` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn bootstrap_spoke(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    identity: Option<Extension<UserIdentity>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::Edge,
+        "aegis.edge.spoke.bootstrap",
+        &[("spoke_id", id.as_str())],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => match serde_json::from_value::<BootstrapBody>(body) {
+            Ok(body) => bootstrap_spoke_plain(
+                State(s),
+                Extension(tenant),
+                identity,
+                headers,
+                Path(id),
+                Json(body),
+            )
+            .await
+            .into_response(),
+            Err(e) => {
+                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
+            }
+        },
+    }
+}
+
+async fn bootstrap_spoke_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     identity: Option<Extension<UserIdentity>>,
@@ -2606,7 +3245,36 @@ struct ReleaseBody {
 
 /// ADR-157 D10: replace the edge daemon of every host the target names, each
 /// by a different edge over SSH.
+/// `aegis.edge.daemon.release` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn release_daemons(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::Edge,
+        "aegis.edge.daemon.release",
+        &[],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => match serde_json::from_value::<ReleaseBody>(body) {
+            Ok(body) => release_daemons_plain(State(s), Extension(tenant), headers, Json(body))
+                .await
+                .into_response(),
+            Err(e) => {
+                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
+            }
+        },
+    }
+}
+
+async fn release_daemons_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     headers: HeaderMap,
@@ -2628,7 +3296,36 @@ async fn release_daemons(
     Ok(Json(run))
 }
 
+/// `aegis.host_state.create` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn create_host_state(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    identity: Option<Extension<UserIdentity>>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::States,
+        "aegis.host_state.create",
+        &[],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => match serde_json::from_value::<HostStateBody>(body) {
+            Ok(body) => create_host_state_plain(State(s), Extension(tenant), identity, Json(body))
+                .await
+                .into_response(),
+            Err(e) => {
+                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
+            }
+        },
+    }
+}
+
+async fn create_host_state_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     identity: Option<Extension<UserIdentity>>,
@@ -2641,7 +3338,43 @@ async fn create_host_state(
     Ok(Json(host_state_view(&saved)))
 }
 
+/// `aegis.host_state.update` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn update_host_state(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    identity: Option<Extension<UserIdentity>>,
+    Path(name): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::States,
+        "aegis.host_state.update",
+        &[("name", name.as_str())],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => match serde_json::from_value::<HostStateBody>(body) {
+            Ok(body) => update_host_state_plain(
+                State(s),
+                Extension(tenant),
+                identity,
+                Path(name),
+                Json(body),
+            )
+            .await
+            .into_response(),
+            Err(e) => {
+                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
+            }
+        },
+    }
+}
+
+async fn update_host_state_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     identity: Option<Extension<UserIdentity>>,
@@ -2698,7 +3431,32 @@ async fn get_host_state_secret(
     Ok(Json(serde_json::json!({ "path": path, "fields": fields })))
 }
 
-async fn validate_host_state(Json(body): Json<HostStateBody>) -> Json<serde_json::Value> {
+/// `aegis.host_state.validate` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
+async fn validate_host_state(
+    State(s): State<EdgeApiState>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::States,
+        "aegis.host_state.validate",
+        &[],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(body) => match serde_json::from_value::<HostStateBody>(body) {
+            Ok(body) => validate_host_state_plain(Json(body)).await.into_response(),
+            Err(e) => {
+                ApiError::bad_request(format!("the body could not be read: {e}")).into_response()
+            }
+        },
+    }
+}
+
+async fn validate_host_state_plain(Json(body): Json<HostStateBody>) -> Json<serde_json::Value> {
     let problems =
         crate::application::host_state_service::HostStateService::validate(&body.manifest_yaml);
     Json(serde_json::json!({ "valid": problems.is_empty(), "problems": problems }))
@@ -2716,7 +3474,31 @@ async fn get_host_state(
     Ok(Json(host_state_view(&st)))
 }
 
+/// `aegis.host_state.archive` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn archive_host_state(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(name): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::States,
+        "aegis.host_state.archive",
+        &[("name", name.as_str())],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(_) => archive_host_state_plain(State(s), Extension(tenant), Path(name))
+            .await
+            .into_response(),
+    }
+}
+
+async fn archive_host_state_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     Path(name): Path<String>,
@@ -2728,7 +3510,32 @@ async fn archive_host_state(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `aegis.host_state.plan` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn plan_host_state(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::States,
+        "aegis.host_state.plan",
+        &[("name", name.as_str())],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(_) => plan_host_state_plain(State(s), Extension(tenant), headers, Path(name))
+            .await
+            .into_response(),
+    }
+}
+
+async fn plan_host_state_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     headers: HeaderMap,
@@ -2737,7 +3544,34 @@ async fn plan_host_state(
     run_host_state(&s, &tenant, &headers, &name, true).await
 }
 
+/// `aegis.host_state.apply` over REST: a SEAL envelope runs the tool's pipeline; a plain
+/// body takes the bearer path while the route's group is not enforced.
 async fn apply_host_state(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match route_action(
+        s.sealed.as_deref(),
+        RouteGroup::States,
+        "aegis.host_state.apply",
+        &[("name", name.as_str())],
+        &body,
+    )
+    .await
+    {
+        Routed::Answered(answer) => answer,
+        Routed::Plain(_) => {
+            apply_host_state_plain(State(s), Extension(tenant), headers, Path(name))
+                .await
+                .into_response()
+        }
+    }
+}
+
+async fn apply_host_state_plain(
     State(s): State<EdgeApiState>,
     Extension(tenant): Extension<TenantId>,
     headers: HeaderMap,
