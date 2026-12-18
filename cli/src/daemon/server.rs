@@ -634,10 +634,14 @@ pub(crate) fn daemon_remote_grounding(
 /// The edge enrollment-token issuer (ADR-117 §C): a gRPC client of the
 /// co-located Relay Coordinator when `cluster.relay_coordinator_endpoint` is
 /// set, otherwise the local signer. One per process, shared by the
-/// `/v1/edge` routes and the `aegis.edge.spoke.bootstrap` tool.
+/// `/v1/edge` routes and the `aegis.edge.spoke.bootstrap` tool. A joined
+/// node attests the tool's calls to the relay with its SEAL signing key
+/// (ADR-157 D12); a node that has not joined cannot, and the relay refuses
+/// such a call.
 fn edge_enrollment_token_issuer(
     config: &NodeConfigManifest,
     secrets_manager: &Arc<aegis_orchestrator_core::infrastructure::secrets_manager::SecretsManager>,
+    joined: Option<&crate::daemon::cluster_membership::JoinedCluster>,
 ) -> Arc<
     dyn aegis_orchestrator_core::application::edge::issue_enrollment_token::EnrollmentTokenIssuer,
 > {
@@ -690,12 +694,38 @@ fn edge_enrollment_token_issuer(
                 relay = %SensitiveUrl::new(endpoint.as_str()),
                 "edge enrollment-token issuer: gRPC to relay-coordinator"
             );
-            Arc::new(
-                RelayGrpcEnrollmentTokenIssuer::connect_lazy(endpoint).expect(
-                    "construct RelayGrpcEnrollmentTokenIssuer from configured \
-                     relay_coordinator_endpoint",
-                ),
-            )
+            let issuer = RelayGrpcEnrollmentTokenIssuer::connect_lazy(endpoint).expect(
+                "construct RelayGrpcEnrollmentTokenIssuer from configured \
+                 relay_coordinator_endpoint",
+            );
+            match joined {
+                Some(joined) => {
+                    let token = Arc::new(
+                        aegis_orchestrator_core::infrastructure::cluster::SelfIssuedToken::new(
+                            aegis_orchestrator_core::application::cluster::NodeTokenIssuer::new(
+                                secrets_manager.secret_store(),
+                                EDGE_ENROLLMENT_SIGNING_KEY.to_string(),
+                            ),
+                            joined.membership.process().node_id,
+                            joined.role,
+                            aegis_orchestrator_core::domain::cluster::NodeCapabilityAdvertisement::default().hash(),
+                        ),
+                    );
+                    Arc::new(issuer.with_attestor(Arc::new(
+                        aegis_orchestrator_core::infrastructure::cluster::call_attestation::CallAttestor::new(
+                            joined.signing_key.clone(),
+                            token,
+                        ),
+                    )))
+                }
+                None => {
+                    tracing::warn!(
+                        "this node has not joined the cluster: it has no SEAL signing key to attest \
+                         MCP and workflow calls to the relay, and their bootstraps are refused"
+                    );
+                    Arc::new(issuer)
+                }
+            }
         }
         None => {
             tracing::info!(
@@ -2450,7 +2480,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // the hub-and-spoke tools (ADR-157 D10), built with the edge components.
     let enrollment_token_issuer = db_pool
         .as_ref()
-        .map(|_| edge_enrollment_token_issuer(&config, &secrets_manager));
+        .map(|_| edge_enrollment_token_issuer(&config, &secrets_manager, joined_cluster.as_ref()));
     let edge_components: Option<EdgeComponentsBundle> = if let Some(ref pool) = db_pool {
         use aegis_orchestrator_core::application::edge::dispatch_to_edge::DispatchToEdgeService;
         use aegis_orchestrator_core::application::edge::fleet::dispatcher::FleetDispatcher;

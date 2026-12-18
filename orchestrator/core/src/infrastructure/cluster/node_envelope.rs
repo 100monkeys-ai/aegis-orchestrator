@@ -69,15 +69,37 @@ pub fn seal(
     seal_at(signing_key, node_security_token, payload, Utc::now())
 }
 
+/// Seal `payload` now under a nonce the caller drew, for a payload that
+/// names its own nonce (a SEAL call attestation, ADR-157 D12): the
+/// receiver's replay guard then covers the nonce the payload carries.
+pub fn seal_with_nonce(
+    signing_key: &SigningKey,
+    node_security_token: String,
+    payload: Vec<u8>,
+    nonce: Vec<u8>,
+) -> SealNodeEnvelope {
+    seal_nonce_at(signing_key, node_security_token, payload, nonce, Utc::now())
+}
+
 fn seal_at(
     signing_key: &SigningKey,
     node_security_token: String,
     payload: Vec<u8>,
     at: DateTime<Utc>,
 ) -> SealNodeEnvelope {
-    let issued_at_ms = at.timestamp_millis();
     let mut nonce = vec![0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce);
+    seal_nonce_at(signing_key, node_security_token, payload, nonce, at)
+}
+
+fn seal_nonce_at(
+    signing_key: &SigningKey,
+    node_security_token: String,
+    payload: Vec<u8>,
+    nonce: Vec<u8>,
+    at: DateTime<Utc>,
+) -> SealNodeEnvelope {
+    let issued_at_ms = at.timestamp_millis();
     let signature = signing_key
         .sign(&signed_bytes(issued_at_ms, &nonce, &payload))
         .to_bytes()

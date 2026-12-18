@@ -3,6 +3,7 @@
 //! # Cluster Infrastructure
 
 pub mod adoption_repo;
+pub mod call_attestation;
 pub mod cluster_tls;
 pub mod config_repo;
 pub mod enrolment_token_repo;

@@ -59,7 +59,7 @@ use crate::application::edge::fleet::dispatcher::{FleetDispatcher, FleetInvocati
 use crate::application::edge::fleet::{
     CancelFleetService, EdgeFleetResolver, FleetCancelAuthority,
 };
-use crate::application::edge::issue_enrollment_token::EnrollmentTokenIssuer;
+use crate::application::edge::issue_enrollment_token::{EnrollmentCaller, EnrollmentTokenIssuer};
 use crate::application::edge::manage_groups::ManageGroupsService;
 use crate::application::edge::manage_tags::ManageTagsService;
 use crate::application::edge::revoke_edge::RevokeEdgeService;
@@ -230,7 +230,13 @@ async fn post_enrollment_token(
         .map(|s| s.to_string());
     let issued = s
         .issue_token
-        .issue(&tenant, &req.issued_to, bearer.as_deref())
+        .issue(
+            &tenant,
+            &req.issued_to,
+            bearer
+                .as_deref()
+                .map_or(EnrollmentCaller::Unauthenticated, EnrollmentCaller::Bearer),
+        )
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(IssueTokenResponse {
@@ -1079,12 +1085,16 @@ mod tests {
                 &self,
                 tenant: &TenantId,
                 issued_to_sub: &str,
-                bearer: Option<&str>,
+                caller: EnrollmentCaller<'_>,
             ) -> anyhow::Result<IssuedEnrollmentToken> {
+                let bearer = match caller {
+                    EnrollmentCaller::Bearer(token) => Some(token.to_string()),
+                    _ => None,
+                };
                 *self.captured.lock().unwrap() = Some((
                     tenant.as_str().to_string(),
                     issued_to_sub.to_string(),
-                    bearer.map(str::to_string),
+                    bearer,
                 ));
                 Ok(IssuedEnrollmentToken {
                     token: "stub-token".into(),
@@ -2155,7 +2165,7 @@ async fn bootstrap_spoke(
     let spoke = spoke_id(&id)?;
     let issued = s
         .issue_token
-        .issue(&tenant, &actor(&identity), Some(&token))
+        .issue(&tenant, &actor(&identity), EnrollmentCaller::Bearer(&token))
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let host = host_states(&s)?
