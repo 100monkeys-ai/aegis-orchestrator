@@ -130,15 +130,19 @@ impl UserIdentity {
     ///
     /// - Consumer users map to their Zaru tier context (`zaru-free`, `zaru-pro`, …).
     /// - Operators and service accounts map to `aegis-system-operator`.
-    /// - Tenant users map to `aegis-system-operator` (tenant-scoped contexts are a future extension).
+    /// - Tenant users map to their own context, `aegis-tenant-user`, never
+    ///   the operator's (AEGIS security-audits/014).
     pub fn to_security_context_name(&self) -> String {
         match &self.identity_kind {
             IdentityKind::ConsumerUser { zaru_tier, .. } => {
                 zaru_tier.to_security_context_name().to_string()
             }
-            IdentityKind::Operator { .. }
-            | IdentityKind::ServiceAccount { .. }
-            | IdentityKind::TenantUser { .. } => "aegis-system-operator".to_string(),
+            IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. } => {
+                "aegis-system-operator".to_string()
+            }
+            IdentityKind::TenantUser { .. } => {
+                crate::domain::security_context::TENANT_USER_CONTEXT.to_string()
+            }
         }
     }
 
@@ -583,5 +587,53 @@ mod tests {
         let deserialized: IdentityRealm = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.realm_slug, "aegis-system");
         assert_eq!(deserialized.realm_kind, RealmKind::System);
+    }
+
+    fn identity_of(kind: IdentityKind) -> UserIdentity {
+        UserIdentity {
+            sub: "u-1".to_string(),
+            realm_slug: "tenant-acme".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: kind,
+        }
+    }
+
+    /// AEGIS security-audits/014: a tenant user's context is its own, never
+    /// the operator's.
+    #[test]
+    fn a_tenant_user_maps_to_the_tenant_context_not_operator() {
+        let tenant_user = identity_of(IdentityKind::TenantUser {
+            tenant_slug: "acme".to_string(),
+        });
+        assert_eq!(tenant_user.to_security_context_name(), "aegis-tenant-user");
+    }
+
+    /// Guard: the operator's, the service account's and the consumer's
+    /// mappings are unchanged.
+    #[test]
+    fn operator_service_account_and_consumer_mappings_are_unchanged() {
+        for role in [AegisRole::Admin, AegisRole::Operator, AegisRole::Readonly] {
+            assert_eq!(
+                identity_of(IdentityKind::Operator { aegis_role: role }).to_security_context_name(),
+                "aegis-system-operator"
+            );
+        }
+        assert_eq!(
+            identity_of(IdentityKind::ServiceAccount {
+                client_id: "aegis-temporal-worker".to_string(),
+            })
+            .to_security_context_name(),
+            "aegis-system-operator"
+        );
+        assert_eq!(
+            identity_of(IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Enterprise,
+                tenant_id: TenantId::consumer(),
+            })
+            .to_security_context_name(),
+            "zaru-enterprise"
+        );
     }
 }

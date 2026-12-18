@@ -300,6 +300,7 @@ impl SecurityContext {
     /// - `zaru-*` — only for consumer realm principals (any per-user tenant in the consumer realm, ADR-097)
     /// - `tenant-{slug}-*` — only for the matching enterprise tenant
     /// - `aegis-system-*` — only for system realm principals
+    /// - `aegis-tenant-*` — only for tenant realm principals (security-audits/014)
     /// - Legacy bare names (no recognised prefix) are rejected outright.
     ///
     /// The `realm` parameter classifies the authenticated principal's OIDC realm
@@ -334,7 +335,10 @@ impl SecurityContext {
 ///    The slug is encoded in the name; matching against `tenant_id` is the
 ///    correct check regardless of realm classification.
 /// 3. `aegis-system-*` → requires `realm == RealmKind::System`.
-/// 4. Any other prefix → rejected as a legacy bare name.
+/// 4. `aegis-tenant-*` → requires `realm == RealmKind::Tenant { .. }`: the
+///    tenant users' context (AEGIS security-audits/014), the same for every
+///    tenant realm; its tools are tenant-scoped by the call's tenant.
+/// 5. Any other prefix → rejected as a legacy bare name.
 pub fn validate_context_ownership(
     context_name: &str,
     tenant_id: &TenantId,
@@ -380,9 +384,23 @@ pub fn validate_context_ownership(
         return Ok(());
     }
 
+    if context_name.starts_with(TENANT_USER_CONTEXT_PREFIX) {
+        if !matches!(realm, RealmKind::Tenant { .. }) {
+            return Err(format!(
+                "SecurityContext '{}' uses the '{}' prefix which is reserved for \
+                 tenant realm principals, but the requesting principal is in realm '{:?}' (tenant '{}')",
+                context_name,
+                TENANT_USER_CONTEXT_PREFIX,
+                realm,
+                tenant_id.as_str()
+            ));
+        }
+        return Ok(());
+    }
+
     Err(format!(
         "SecurityContext '{}' does not follow the required tenant-namespaced naming convention. \
-         Context names must start with 'zaru-', 'tenant-{{slug}}-', or 'aegis-system-'",
+         Context names must start with 'zaru-', 'tenant-{{slug}}-', 'aegis-system-', or 'aegis-tenant-'",
         context_name
     ))
 }
@@ -390,6 +408,11 @@ pub fn validate_context_ownership(
 /// The prefix of the security contexts tenant users (a `tenant-{slug}`
 /// realm's identities) are given (AEGIS security-audits/014).
 pub const TENANT_USER_CONTEXT_PREFIX: &str = "aegis-tenant-";
+
+/// The security context every tenant user is given
+/// ([`crate::domain::iam::UserIdentity::to_security_context_name`]); the
+/// node configuration defines its tools (AEGIS security-audits/014).
+pub const TENANT_USER_CONTEXT: &str = "aegis-tenant-user";
 
 /// Whether a call in the security context `context_name` has the
 /// operator-level arguments `force` and `version` stripped (ADR-073): the
@@ -872,5 +895,114 @@ mod tests {
             );
             assert_eq!(refuse_tenant_context_unless_tenant_user(name, None), Ok(()));
         }
+    }
+
+    /// AEGIS security-audits/014: the tenant users' context is owned by the
+    /// tenant realms and by no other.
+    #[test]
+    fn the_tenant_context_is_owned_by_a_tenant_user_and_refused_to_a_consumer() {
+        let tenant = TenantId::new("acme".to_string()).unwrap();
+        let realm = RealmKind::Tenant {
+            slug: "acme".to_string(),
+        };
+        assert_eq!(
+            validate_context_ownership(TENANT_USER_CONTEXT, &tenant, &realm),
+            Ok(())
+        );
+
+        let consumer = TenantId::for_consumer_user("user-1").unwrap();
+        let refusal =
+            validate_context_ownership(TENANT_USER_CONTEXT, &consumer, &RealmKind::Consumer)
+                .expect_err("a consumer does not own the tenant context");
+        assert!(refusal.contains("aegis-tenant-"), "{refusal}");
+        assert!(
+            validate_context_entitlement(
+                TENANT_USER_CONTEXT,
+                &consumer,
+                &RealmKind::Consumer,
+                Some(&ZaruTier::Enterprise)
+            )
+            .is_err(),
+            "nor is a consumer entitled to it"
+        );
+    }
+
+    /// Guard: the system realm does not own it either.
+    #[test]
+    fn the_tenant_context_is_refused_to_the_system_realm() {
+        assert!(validate_context_ownership(
+            TENANT_USER_CONTEXT,
+            &TenantId::system(),
+            &RealmKind::System
+        )
+        .is_err());
+    }
+
+    /// A tenant user cannot reach `aegis.system.config` through the context
+    /// it is given: production's operator context admits the tool, the
+    /// tenant context, the operator's less the system tools, does not.
+    #[tokio::test]
+    async fn a_tenant_user_cannot_reach_aegis_system_config_via_its_context() {
+        use crate::domain::iam::{IdentityKind, UserIdentity};
+        use crate::domain::security_context::SecurityContextRepository;
+        use crate::infrastructure::security_context::InMemorySecurityContextRepository;
+
+        let context = |name: &str, tools: &[&str]| SecurityContext {
+            name: name.to_string(),
+            description: String::new(),
+            capabilities: tools
+                .iter()
+                .map(|tool| Capability {
+                    tool_pattern: tool.to_string(),
+                    path_allowlist: None,
+                    command_allowlist: None,
+                    subcommand_allowlist: None,
+                    domain_allowlist: None,
+                    max_response_size: None,
+                    rate_limit: None,
+                    max_concurrent: None,
+                })
+                .collect(),
+            deny_list: vec![],
+            metadata: SecurityContextMetadata {
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                version: 1,
+            },
+        };
+        let repo = InMemorySecurityContextRepository::new();
+        repo.save(context(
+            "aegis-system-operator",
+            &[
+                "aegis.agent.list",
+                "aegis.system.info",
+                "aegis.system.config",
+            ],
+        ))
+        .await
+        .unwrap();
+        repo.save(context(TENANT_USER_CONTEXT, &["aegis.agent.list"]))
+            .await
+            .unwrap();
+
+        let tenant_user = UserIdentity {
+            sub: "u-1".to_string(),
+            realm_slug: "tenant-acme".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: IdentityKind::TenantUser {
+                tenant_slug: "acme".to_string(),
+            },
+        };
+        let given = repo
+            .find_by_name(&tenant_user.to_security_context_name())
+            .await
+            .unwrap()
+            .expect("the tenant user's context is defined");
+        assert_eq!(given.name, TENANT_USER_CONTEXT);
+        assert!(given.evaluate("aegis.system.config", &json!({})).is_err());
+        assert!(given.evaluate("aegis.system.info", &json!({})).is_err());
+        assert!(given.evaluate("aegis.agent.list", &json!({})).is_ok());
     }
 }
