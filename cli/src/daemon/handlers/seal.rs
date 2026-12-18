@@ -50,15 +50,7 @@ pub struct HttpAttestationRequest {
     pub task_summary: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
-pub struct HttpSealEnvelope {
-    pub protocol: Option<String>,
-    /// The session's bearer token. Prints redacted.
-    pub security_token: aegis_orchestrator_core::domain::secrets::SensitiveString,
-    pub signature: String,
-    pub payload: serde_json::Value,
-    pub timestamp: Option<String>,
-}
+pub use aegis_orchestrator_core::api::rest::sealed::HttpSealEnvelope;
 
 #[derive(serde::Deserialize, Default)]
 pub(crate) struct SealToolsQuery {
@@ -1004,98 +996,9 @@ pub(crate) async fn context_tools_seal_handler(
     }
 }
 
-/// The seconds an upstream failure's answer asks the caller to wait
-/// (`Retry-After`; AEGIS ADR-035, Update of 2026-10-08 (U1)).
-const UPSTREAM_RETRY_AFTER_SECONDS: u64 = 5;
-
-/// The answer of `POST /v1/seal/invoke` to a refusal (AEGIS ADR-035, Update
-/// of 2026-10-04, R1 to R4): ADR-035's own error shape,
-/// `{"protocol","request_id","status","error":{"code","message","context","tool"}}`,
-/// with `error.needs` beside them on a refusal that carries one,
-/// with the status and stable code of [`SealSessionError::refusal`]. The
-/// route has no request id for a call, so one is minted here and is the
-/// correlation id: the log line carries it. An internal failure's detail is
-/// written only to the log, at error level; a caller-facing refusal is logged
-/// at info with its code and the refusal as the service built it. `tool` is the name the caller sent; `context` is
-/// null, because the answer is built from the error, which does not carry
-/// the session's context name.
-pub(crate) fn invoke_refusal_response(
-    e: &SealSessionError,
-    payload: &serde_json::Value,
-) -> axum::response::Response {
-    let refusal = e.refusal();
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let tool = payload
-        .get("params")
-        .and_then(|p| p.get("name"))
-        .and_then(|n| n.as_str());
-    let rpc_id = payload.get("id").map(|id| id.to_string());
-    if refusal.internal {
-        tracing::error!(
-            target: "aegis::seal::invoke",
-            request_id = %request_id,
-            code = refusal.code,
-            tool = tool.unwrap_or(""),
-            rpc_id = rpc_id.as_deref().unwrap_or(""),
-            error = %e,
-            "tool invocation failed"
-        );
-    } else {
-        tracing::info!(
-            target: "aegis::seal::invoke",
-            request_id = %request_id,
-            code = refusal.code,
-            tool = tool.unwrap_or(""),
-            rpc_id = rpc_id.as_deref().unwrap_or(""),
-            error = %e,
-            "tool invocation refused"
-        );
-    }
-    let status =
-        StatusCode::from_u16(refusal.http_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut body = serde_json::json!({
-        "protocol": "seal/v1",
-        "request_id": request_id,
-        "status": refusal.status,
-        "error": {
-            "code": refusal.code,
-            "message": refusal.message,
-            "context": serde_json::Value::Null,
-            "tool": tool,
-        },
-    });
-    // Zaru ADR-0070 D1 (a), D5: a refusal for a missing connection or
-    // profile says beside its sentence what is missing and where it is
-    // resolved; every other refusal carries no `needs`.
-    if let Some(needs) = &refusal.needs {
-        body["error"]["needs"] = serde_json::json!(needs);
-    }
-    let body = Json(body);
-    let mut headers = HeaderMap::new();
-    if refusal.code == "UPSTREAM_UNAVAILABLE" {
-        // AEGIS ADR-035, Update of 2026-10-08 (U1): an upstream failure is
-        // 503 with `Retry-After`, so the caller waits before it tries again.
-        headers.insert(
-            axum::http::header::RETRY_AFTER,
-            axum::http::HeaderValue::from(UPSTREAM_RETRY_AFTER_SECONDS),
-        );
-    }
-    if let Some(limit) = refusal.rate_limit {
-        // AEGIS ADR-072 §9: a 429 carries Retry-After and the X-RateLimit-* headers.
-        let reset = chrono::Utc::now().timestamp() + limit.retry_after_seconds as i64;
-        for (name, value) in [
-            ("retry-after", limit.retry_after_seconds.to_string()),
-            ("x-ratelimit-limit", limit.limit.to_string()),
-            ("x-ratelimit-remaining", limit.remaining.to_string()),
-            ("x-ratelimit-reset", reset.to_string()),
-        ] {
-            if let Ok(value) = axum::http::HeaderValue::from_str(&value) {
-                headers.insert(name, value);
-            }
-        }
-    }
-    (status, headers, body).into_response()
-}
+/// The answer of `POST /v1/seal/invoke` to a refusal: the one shape every
+/// SEAL route answers a refusal with, sealed REST routes included.
+pub(crate) use aegis_orchestrator_core::api::rest::sealed::invoke_refusal_response;
 
 /// Whom a listing of `GET /v1/seal/tools` is for, when the caller presents
 /// its credential (Zaru ADR-0069 D1, D7): the session's binding as
