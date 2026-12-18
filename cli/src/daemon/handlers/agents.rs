@@ -24,7 +24,7 @@ use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 
 use crate::daemon::handlers::{
-    is_operator, tenant_id_from_identity, tenant_id_from_request, TENANT_DELEGATION_HEADER,
+    is_operator, tenant_for_request, tenant_id_from_request, TENANT_DELEGATION_HEADER,
 };
 use crate::daemon::state::AppState;
 
@@ -135,10 +135,28 @@ fn manifest_refusing_spec_schedule(
     })
 }
 
+/// The tenant an agent request acts in: the team workspace the tenant
+/// middleware admitted for the request (`workspace`, from `X-Tenant-Id`),
+/// which it admits only for an active member of the team and refuses for
+/// anyone else (ADR-111); otherwise the caller's own tenant, with a service
+/// account's `X-Tenant-Id` delegation honoured (ADR-100). Without the team,
+/// `aegis agent deploy --workspace <team>` landed in the person's own tenant.
+pub(crate) fn agent_request_tenant(
+    identity: Option<&UserIdentity>,
+    workspace: Option<&TenantId>,
+    delegation: Option<&str>,
+) -> TenantId {
+    match workspace {
+        Some(team) if team.is_team() => team.clone(),
+        _ => tenant_id_from_request(identity, delegation),
+    }
+}
+
 pub(crate) async fn deploy_agent_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<DeployAgentQuery>,
     Json(raw): Json<serde_json::Value>,
@@ -160,7 +178,11 @@ pub(crate) async fn deploy_agent_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
+    let tenant_id = agent_request_tenant(
+        identity.as_ref().map(|e| &e.0),
+        workspace.as_ref().map(|w| &w.0),
+        delegation,
+    );
 
     let agent_scope = deploy_scope(query.scope.as_deref(), identity.as_ref().map(|e| &e.0))?;
     let audited = (
@@ -250,7 +272,9 @@ fn execute_security_context(
 pub(crate) async fn execute_agent_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
-    identity: Option<Extension<UserIdentity>>,
+    // The caller and the team workspace the tenant middleware admitted, as
+    // one extractor so the handler stays within seven arguments.
+    (identity, workspace): (Option<Extension<UserIdentity>>, Option<Extension<TenantId>>),
     headers: HeaderMap,
     Path(agent_id): Path<Uuid>,
     Query(query): Query<ExecuteAgentQuery>,
@@ -260,7 +284,11 @@ pub(crate) async fn execute_agent_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
+    let tenant_id = agent_request_tenant(
+        identity.as_ref().map(|e| &e.0),
+        workspace.as_ref().map(|w| &w.0),
+        delegation,
+    );
 
     // If a version query parameter is provided, verify the agent's manifest version matches
     if let Some(ref requested_version) = query.version {
@@ -378,6 +406,7 @@ pub(crate) async fn stream_agent_events_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(agent_id): Path<Uuid>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
@@ -387,7 +416,10 @@ pub(crate) async fn stream_agent_events_handler(
     let follow = params.get("follow").map(|v| v != "false").unwrap_or(false);
     let verbose = params.get("verbose").map(|v| v == "true").unwrap_or(false);
     let aid = aegis_orchestrator_core::domain::agent::AgentId(agent_id);
-    let tenant_id = tenant_id_from_identity(identity.as_ref().map(|identity| &identity.0));
+    let tenant_id = tenant_for_request(
+        identity.as_ref().map(|identity| &identity.0),
+        workspace.as_ref().map(|w| &w.0),
+    );
     let activity_service = state.correlated_activity_stream_service.clone();
 
     let stream = async_stream::stream! {
@@ -424,6 +456,7 @@ pub(crate) async fn list_agents_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<ListAgentsQuery>,
 ) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
@@ -432,7 +465,8 @@ pub(crate) async fn list_agents_handler(
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
     let identity_ref = identity.as_ref().map(|e| &e.0);
-    let tenant_id = tenant_id_from_request(identity_ref, delegation);
+    let tenant_id =
+        agent_request_tenant(identity_ref, workspace.as_ref().map(|w| &w.0), delegation);
 
     // Operator cross-tenant aggregation (ADR-097): when the caller is an
     // operator and no explicit `?scope=global` filter is supplied, return
@@ -537,6 +571,7 @@ pub(crate) async fn delete_agent_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     Path(agent_id): Path<Uuid>,
 ) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
@@ -544,7 +579,11 @@ pub(crate) async fn delete_agent_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
+    let tenant_id = agent_request_tenant(
+        identity.as_ref().map(|e| &e.0),
+        workspace.as_ref().map(|w| &w.0),
+        delegation,
+    );
 
     // Check scope authorization before deleting
     let aid = AgentId(agent_id);
@@ -658,6 +697,7 @@ pub(crate) async fn get_agent_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
@@ -666,7 +706,8 @@ pub(crate) async fn get_agent_handler(
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
     let identity_ref = identity.as_ref().map(|e| &e.0);
-    let tenant_id = tenant_id_from_request(identity_ref, delegation);
+    let tenant_id =
+        agent_request_tenant(identity_ref, workspace.as_ref().map(|w| &w.0), delegation);
     let agent_result = if is_operator(identity_ref) {
         // Operator cross-tenant fetch (ADR-097). Returns the agent regardless
         // of which tenant owns it; projection includes `tenant_id`.
@@ -721,6 +762,7 @@ pub(crate) async fn list_agent_versions_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     Path(agent_id): Path<Uuid>,
 ) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
@@ -728,7 +770,11 @@ pub(crate) async fn list_agent_versions_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
+    let tenant_id = agent_request_tenant(
+        identity.as_ref().map(|e| &e.0),
+        workspace.as_ref().map(|w| &w.0),
+        delegation,
+    );
     match state
         .agent_service
         .list_versions_for_tenant(&tenant_id, AgentId(agent_id))
@@ -754,6 +800,7 @@ pub(crate) async fn set_agent_status_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     Path(id_or_name): Path<String>,
     Json(body): Json<crate::daemon::handlers::workflows::SetStatusBody>,
@@ -775,7 +822,11 @@ pub(crate) async fn set_agent_status_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
+    let tenant_id = agent_request_tenant(
+        identity.as_ref().map(|e| &e.0),
+        workspace.as_ref().map(|w| &w.0),
+        delegation,
+    );
     match state
         .agent_service
         .change_agent_status(&tenant_id, &id_or_name, body.version.as_deref(), status)
@@ -815,6 +866,7 @@ pub(crate) async fn lookup_agent_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
@@ -822,7 +874,11 @@ pub(crate) async fn lookup_agent_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
+    let tenant_id = agent_request_tenant(
+        identity.as_ref().map(|e| &e.0),
+        workspace.as_ref().map(|w| &w.0),
+        delegation,
+    );
     match state
         .agent_service
         .lookup_agent_visible_for_tenant(&tenant_id, &name)
@@ -845,6 +901,7 @@ pub(crate) async fn update_agent_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     Path(agent_id): Path<Uuid>,
     Json(raw): Json<serde_json::Value>,
@@ -866,7 +923,11 @@ pub(crate) async fn update_agent_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
+    let tenant_id = agent_request_tenant(
+        identity.as_ref().map(|e| &e.0),
+        workspace.as_ref().map(|w| &w.0),
+        delegation,
+    );
     let aid = AgentId(agent_id);
 
     // Load agent to check scope authorization
@@ -953,6 +1014,7 @@ pub(crate) async fn update_agent_scope_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     Path(agent_id): Path<Uuid>,
     Json(body): Json<serde_json::Value>,
@@ -963,7 +1025,11 @@ pub(crate) async fn update_agent_scope_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
+    let tenant_id = agent_request_tenant(
+        identity.as_ref().map(|e| &e.0),
+        workspace.as_ref().map(|w| &w.0),
+        delegation,
+    );
     // Parse target_scope from body
     let target_scope_str = match body.get("target_scope").and_then(|v| v.as_str()) {
         Some(s) => s.to_string(),
@@ -1035,6 +1101,10 @@ pub(crate) async fn update_agent_scope_handler(
             .into_response()),
     }
 }
+
+#[cfg(test)]
+#[path = "agents_team_tests.rs"]
+mod agents_team_tests;
 
 #[cfg(test)]
 mod tests {

@@ -13,10 +13,14 @@ use aegis_orchestrator_core::domain::iam::{
     AegisRole, IamError, IdentityKind, IdentityProvider, IdentityRealm, UserIdentity,
     ValidatedIdentityToken, ZaruTier,
 };
+use aegis_orchestrator_core::domain::repository::RepositoryError;
 use aegis_orchestrator_core::domain::shared_kernel::TenantId;
-use aegis_orchestrator_core::domain::team::{MembershipRepository, TeamRepository};
+use aegis_orchestrator_core::domain::team::{
+    Membership, MembershipRepository, MembershipStatus, Team, TeamId, TeamRepository, TeamSlug,
+};
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
 use aegis_orchestrator_core::presentation::tenant_middleware::TenantMiddlewareState;
+use async_trait::async_trait;
 use axum::Router;
 
 use crate::daemon::router::apply_request_auth_layers;
@@ -245,4 +249,85 @@ pub(crate) async fn send_with_headers(
         headers,
         serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
     )
+}
+
+/// A team repository holding `0`.
+pub(crate) struct Teams(pub(crate) Vec<Team>);
+
+#[async_trait]
+impl TeamRepository for Teams {
+    async fn save(&self, _: &Team) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+    async fn find_by_id(&self, id: &TeamId) -> Result<Option<Team>, RepositoryError> {
+        Ok(self.0.iter().find(|t| &t.id == id).cloned())
+    }
+    async fn find_by_slug(&self, slug: &TeamSlug) -> Result<Option<Team>, RepositoryError> {
+        Ok(self.0.iter().find(|t| &t.slug == slug).cloned())
+    }
+    async fn find_by_owner(&self, owner: &str) -> Result<Vec<Team>, RepositoryError> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|t| t.owner_user_id == owner)
+            .cloned()
+            .collect())
+    }
+    async fn find_by_tenant_id(&self, tenant: &TenantId) -> Result<Option<Team>, RepositoryError> {
+        Ok(self.0.iter().find(|t| &t.tenant_id == tenant).cloned())
+    }
+    async fn delete(&self, _: &TeamId) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+}
+
+/// A membership repository holding `0`.
+pub(crate) struct Memberships(pub(crate) Vec<Membership>);
+
+#[async_trait]
+impl MembershipRepository for Memberships {
+    async fn save(&self, _: &Membership) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+    async fn find_by_team(&self, team: &TeamId) -> Result<Vec<Membership>, RepositoryError> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|m| &m.team_id == team)
+            .cloned()
+            .collect())
+    }
+    async fn find_by_user(&self, user: &str) -> Result<Vec<Membership>, RepositoryError> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|m| m.user_id == user)
+            .cloned()
+            .collect())
+    }
+    async fn find_active_for_user(&self, user: &str) -> Result<Vec<Membership>, RepositoryError> {
+        Ok(self
+            .find_by_user(user)
+            .await?
+            .into_iter()
+            .filter(|m| m.status == MembershipStatus::Active)
+            .collect())
+    }
+    async fn find_active_team_tenants_for_user(
+        &self,
+        _: &str,
+    ) -> Result<Vec<String>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn is_active_member(&self, user: &str, team: &TeamId) -> Result<bool, RepositoryError> {
+        Ok(self.0.iter().any(|m| {
+            &m.team_id == team && m.user_id == user && m.status == MembershipStatus::Active
+        }))
+    }
+    async fn count_active(&self, team: &TeamId) -> Result<u32, RepositoryError> {
+        Ok(self.find_by_team(team).await?.len() as u32)
+    }
+    async fn revoke(&self, _: &TeamId, _: &str) -> Result<(), RepositoryError> {
+        Ok(())
+    }
 }

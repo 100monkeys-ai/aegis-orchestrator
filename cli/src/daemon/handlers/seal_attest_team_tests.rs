@@ -15,16 +15,13 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::IntoResponse;
 use serde_json::{json, Value};
 
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
-use aegis_orchestrator_core::domain::repository::RepositoryError;
 use aegis_orchestrator_core::domain::team::{
-    Membership, MembershipRepository, MembershipRole, MembershipStatus, Team, TeamEvent, TeamId,
-    TeamRepository, TeamSlug, TeamStatus,
+    Membership, MembershipRepository, MembershipRole, Team, TeamEvent, TeamRepository, TeamStatus,
 };
 use aegis_orchestrator_core::domain::tenancy::TenantTier;
 use aegis_orchestrator_core::domain::tenant::TenantId;
@@ -32,89 +29,12 @@ use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus};
 use aegis_orchestrator_core::presentation::tenant_middleware::TenantMiddlewareState;
 
 use super::{attest_binding, attest_team_tenant, AttestCaller, HttpAttestationRequest};
-use crate::daemon::handlers::test_support::{identity_provider, serve_with_teams};
+use crate::daemon::handlers::test_support::{
+    identity_provider, serve_with_teams, Memberships, Teams,
+};
 
 const MEMBER: &str = "4c1d0000-team-member";
 const OUTSIDER: &str = "9e2f0000-not-a-member";
-
-struct Teams(Vec<Team>);
-
-#[async_trait]
-impl TeamRepository for Teams {
-    async fn save(&self, _: &Team) -> Result<(), RepositoryError> {
-        Ok(())
-    }
-    async fn find_by_id(&self, id: &TeamId) -> Result<Option<Team>, RepositoryError> {
-        Ok(self.0.iter().find(|t| &t.id == id).cloned())
-    }
-    async fn find_by_slug(&self, slug: &TeamSlug) -> Result<Option<Team>, RepositoryError> {
-        Ok(self.0.iter().find(|t| &t.slug == slug).cloned())
-    }
-    async fn find_by_owner(&self, owner: &str) -> Result<Vec<Team>, RepositoryError> {
-        Ok(self
-            .0
-            .iter()
-            .filter(|t| t.owner_user_id == owner)
-            .cloned()
-            .collect())
-    }
-    async fn find_by_tenant_id(&self, tenant: &TenantId) -> Result<Option<Team>, RepositoryError> {
-        Ok(self.0.iter().find(|t| &t.tenant_id == tenant).cloned())
-    }
-    async fn delete(&self, _: &TeamId) -> Result<(), RepositoryError> {
-        Ok(())
-    }
-}
-
-struct Memberships(Vec<Membership>);
-
-#[async_trait]
-impl MembershipRepository for Memberships {
-    async fn save(&self, _: &Membership) -> Result<(), RepositoryError> {
-        Ok(())
-    }
-    async fn find_by_team(&self, team: &TeamId) -> Result<Vec<Membership>, RepositoryError> {
-        Ok(self
-            .0
-            .iter()
-            .filter(|m| &m.team_id == team)
-            .cloned()
-            .collect())
-    }
-    async fn find_by_user(&self, user: &str) -> Result<Vec<Membership>, RepositoryError> {
-        Ok(self
-            .0
-            .iter()
-            .filter(|m| m.user_id == user)
-            .cloned()
-            .collect())
-    }
-    async fn find_active_for_user(&self, user: &str) -> Result<Vec<Membership>, RepositoryError> {
-        Ok(self
-            .find_by_user(user)
-            .await?
-            .into_iter()
-            .filter(|m| m.status == MembershipStatus::Active)
-            .collect())
-    }
-    async fn find_active_team_tenants_for_user(
-        &self,
-        _: &str,
-    ) -> Result<Vec<String>, RepositoryError> {
-        Ok(Vec::new())
-    }
-    async fn is_active_member(&self, user: &str, team: &TeamId) -> Result<bool, RepositoryError> {
-        Ok(self.0.iter().any(|m| {
-            &m.team_id == team && m.user_id == user && m.status == MembershipStatus::Active
-        }))
-    }
-    async fn count_active(&self, team: &TeamId) -> Result<u32, RepositoryError> {
-        Ok(self.find_by_team(team).await?.len() as u32)
-    }
-    async fn revoke(&self, _: &TeamId, _: &str) -> Result<(), RepositoryError> {
-        Ok(())
-    }
-}
 
 /// One team, `MEMBER` its active member, and a suspended colony `MEMBER`
 /// also belongs to; `OUTSIDER` belongs to none.
