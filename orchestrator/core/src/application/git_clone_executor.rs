@@ -855,6 +855,13 @@ fn fetch_step(
 ) -> Result<GitStep, CloneError> {
     let (mut s, stdin, git_options) = step_prelude(paths, url, credential, host_keys)?;
     s.push_str(&format!("cd {}\n", tree_path(paths)));
+    // A git step runs alone on its binding's tree: the binding is
+    // `Refreshing`, and a refresh is refused while a run holds it. A lock
+    // file found now was left by a git process that died with an earlier
+    // step (a clone stopped by a storage fault, a step stopped by its
+    // timeout), and would fail this one (`storage-faults`, 2026-12-12,
+    // binding `07676368`), so it is removed.
+    s.push_str("find .git -name '*.lock' -type f -delete 2>/dev/null || true\n");
     s.push_str(&point_origin_script(url));
     match git_ref {
         GitRef::Branch(name) => {
@@ -3006,6 +3013,51 @@ mod credential_tests {
                 "{arm}: files of the tree hold the credential after the push: {holding:?}"
             );
         }
+    }
+
+    /// `storage-faults`, 2026-12-12: the refresh of binding `07676368`
+    /// fetched and then stopped, "Unable to create '/workspace/repo/.git/
+    /// index.lock': File exists", on a lock a git process that died with
+    /// an earlier step left on the volume. A git step runs alone on its
+    /// binding's tree (the binding is `Cloning` or `Refreshing`, and no run
+    /// holds it), so a lock found at its start is stale: the refresh
+    /// removes it and checks out.
+    #[tokio::test]
+    async fn a_refresh_over_locks_a_dead_step_left_checks_out() {
+        let secret = marker("Kq");
+        let server = GitTestServer::start(USER, &secret);
+        let dirs = tempfile::tempdir().unwrap();
+        let workspace = dirs.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let scratch = dirs.path().join("scratch").join("aegis-git");
+        std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+        let runner = Arc::new(HostShellRunner::new());
+        let engine = EphemeralCliEngine::new(runner, Arc::new(NfsVolumeRegistry::new()))
+            .with_paths(EphemeralCliPaths {
+                workspace: workspace.display().to_string(),
+                scratch: scratch.display().to_string(),
+            });
+        let volume = seaweed_volume();
+        let b = binding(&server.url(), &volume, ephemeral());
+        engine
+            .clone_into_volume(&b, &volume, pat(&secret), true)
+            .await
+            .expect("the clone");
+        let git_dir = workspace.join("repo/.git");
+        std::fs::write(git_dir.join("index.lock"), b"").unwrap();
+        std::fs::create_dir_all(git_dir.join("refs/remotes/origin")).unwrap();
+        std::fs::write(git_dir.join("refs/remotes/origin/main.lock"), b"").unwrap();
+        let later = server.add_commit("later.txt", "a later commit\n");
+
+        let fetched = engine
+            .fetch_and_checkout_in_volume(&b, &volume, pat(&secret))
+            .await;
+
+        assert_eq!(fetched.map_err(|e| e.to_string()), Ok(later));
+        assert!(
+            !git_dir.join("index.lock").exists(),
+            "the stale index lock is still there"
+        );
     }
 
     /// The fetch and push steps, run with the host's shell against a git
