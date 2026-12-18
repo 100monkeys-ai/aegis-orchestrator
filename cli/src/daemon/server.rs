@@ -3600,6 +3600,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             ),
         ) as Arc<dyn aegis_orchestrator_core::domain::team::MembershipRepository>
     });
+    // A schedule in a team's workspace acts only while its owner is an
+    // active member of the team (AEGIS ADR-139).
+    if let (Some(teams), Some(memberships)) = (team_repo_opt.clone(), membership_repo_opt.clone()) {
+        schedule_service.set_teams(teams, memberships);
+    }
 
     // Effective tier service (ADR-111 Phase 3). Constructed BEFORE TeamService
     // so membership transitions (accept_invitation / revoke_membership) can

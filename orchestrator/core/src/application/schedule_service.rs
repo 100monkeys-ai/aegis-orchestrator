@@ -132,6 +132,13 @@ pub struct ScheduleService {
     /// outside its profiles (AEGIS ADR-140 D10, relaxed by the Updates,
     /// 2026-12-13). Unset on a node without profiles.
     profiles: std::sync::OnceLock<Arc<dyn crate::application::profile_service::RunProfiles>>,
+    /// The teams and their members, read when a schedule in a team's
+    /// workspace is about to act ([`Self::owner_left`]). Unset on a node
+    /// without teams.
+    teams: std::sync::OnceLock<(
+        Arc<dyn crate::domain::team::TeamRepository>,
+        Arc<dyn crate::domain::team::MembershipRepository>,
+    )>,
 }
 
 fn engine_spec(schedule: &Schedule) -> TemporalScheduleSpec {
@@ -143,6 +150,19 @@ fn engine_spec(schedule: &Schedule) -> TemporalScheduleSpec {
         paused: schedule.state != ScheduleState::Active,
     }
 }
+
+/// The refusal a schedule in a team's workspace is answered and recorded
+/// with once its owner is no longer an active member of the team.
+pub fn owner_left_refusal(workspace: &str) -> String {
+    format!("the owner is no longer a member of {workspace}")
+}
+
+/// The refusal of a schedule whose team is gone.
+pub const WORKSPACE_GONE_REFUSAL: &str = "the workspace this schedule belongs to no longer exists";
+
+/// The refusal while the owner's membership cannot be read.
+pub const MEMBERSHIP_UNREAD_REFUSAL: &str =
+    "the owner's membership of the schedule's workspace could not be read";
 
 fn is_running(status: &ExecutionStatus) -> bool {
     matches!(status, ExecutionStatus::Pending | ExecutionStatus::Running)
@@ -160,7 +180,18 @@ impl ScheduleService {
             runs,
             person_tiers: None,
             profiles: std::sync::OnceLock::new(),
+            teams: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Read the teams and their members, as a node wires them after the
+    /// schedule service is built; a second call keeps the first.
+    pub fn set_teams(
+        &self,
+        teams: Arc<dyn crate::domain::team::TeamRepository>,
+        memberships: Arc<dyn crate::domain::team::MembershipRepository>,
+    ) {
+        let _ = self.teams.set((teams, memberships));
     }
 
     /// Read the owner's profiles when a schedule names its own connections
@@ -231,6 +262,50 @@ impl ScheduleService {
             _ => crate::domain::iam::ZaruTier::Free,
         };
         schedule.owner.to_identity(&schedule.tenant_id, tier)
+    }
+
+    /// Why `schedule` may not act now, when its workspace is a team's and
+    /// its owner is no longer an active member of that team; `None` while it
+    /// may. A schedule in any other workspace, and every schedule on a node
+    /// without teams, may act. Read when a run is asked for now, when a fire
+    /// comes due and when the schedule is resumed, so a person removed from
+    /// a team starts nothing more in it. A membership that cannot be read
+    /// refuses.
+    async fn owner_left(&self, schedule: &Schedule) -> Option<String> {
+        let (teams, memberships) = self.teams.get()?;
+        let team = match teams.find_by_tenant_id(&schedule.tenant_id).await {
+            Ok(Some(team)) => team,
+            Ok(None) => {
+                return crate::domain::team::TeamSlug::parse(schedule.tenant_id.as_str())
+                    .is_ok()
+                    .then(|| WORKSPACE_GONE_REFUSAL.to_string());
+            }
+            Err(e) => {
+                tracing::error!(schedule_id = %schedule.id, error = %e, "a schedule's team could not be read");
+                return Some(MEMBERSHIP_UNREAD_REFUSAL.to_string());
+            }
+        };
+        match memberships
+            .is_active_member(&schedule.owner.sub, &team.id)
+            .await
+        {
+            Ok(true) => None,
+            Ok(false) => Some(owner_left_refusal(&team.display_name)),
+            Err(e) => {
+                tracing::error!(schedule_id = %schedule.id, error = %e, "a schedule owner's membership could not be read");
+                Some(MEMBERSHIP_UNREAD_REFUSAL.to_string())
+            }
+        }
+    }
+
+    /// Start `schedule`'s run as its owner, in its own workspace; `Err`
+    /// carries the refusal's sentence.
+    async fn start_as_owner(&self, schedule: &Schedule) -> Result<ExecutionId, String> {
+        if let Some(sentence) = self.owner_left(schedule).await {
+            return Err(sentence);
+        }
+        let owner = self.owner_identity(schedule).await?;
+        self.runs.start(schedule, &owner).await
     }
 
     /// The schedule if `reader` may read it.
@@ -427,6 +502,9 @@ impl ScheduleService {
         if previous.state != ScheduleState::Paused {
             return self.view(previous).await;
         }
+        if let Some(sentence) = self.owner_left(&previous).await {
+            return Err(ScheduleError::Refused(sentence));
+        }
         let mut next = previous.clone();
         next.owner = crate::domain::schedule::ScheduleOwner::from_identity(owner)
             .map_err(ScheduleError::Refused)?;
@@ -528,10 +606,7 @@ impl ScheduleService {
             return Ok(fire);
         }
 
-        let started = match self.owner_identity(&schedule).await {
-            Ok(owner) => self.runs.start(&schedule, &owner).await,
-            Err(sentence) => Err(sentence),
-        };
+        let started = self.start_as_owner(&schedule).await;
         match started {
             Ok(execution_id) => {
                 self.repo
@@ -573,10 +648,12 @@ impl ScheduleService {
 
     /// `POST /v1/schedules/{id}/run`: one run of the owner's schedule
     /// started now, on the owner's word, whether the schedule is active or
-    /// paused. It is started exactly as a fire starts it (the owner rebuilt
-    /// from the schedule's row; its target, input, contexts or profile and
-    /// attachments) and recorded among the schedule's fires with no
-    /// scheduled time. A schedule whose last run is still running is
+    /// paused, and whichever workspace the owner is standing in. It is
+    /// started exactly as a fire starts it (in the schedule's own workspace,
+    /// the owner rebuilt from the schedule's row; its target, input, contexts
+    /// or profile and attachments) and recorded among the schedule's fires
+    /// with no scheduled time. An owner who is no longer a member of the
+    /// schedule's workspace is refused as a fire is. A schedule whose last run is still running is
     /// refused with [`OVERLAP_REFUSAL`], its press recorded as a skipped
     /// overlap; a refused start is recorded as refused and answered with its
     /// sentence. Nothing else of the schedule changes: a run asked for now
@@ -584,14 +661,10 @@ impl ScheduleService {
     /// one-time schedule.
     pub async fn run_now(
         &self,
-        tenant: &TenantId,
         owner: &UserIdentity,
         id: ScheduleId,
     ) -> Result<ScheduleRunView, ScheduleError> {
         let schedule = self.owned(owner, id).await?;
-        if &schedule.tenant_id != tenant {
-            return Err(ScheduleError::NotFound);
-        }
         let mut fire = match self.repo.claim_fire(id, None, Utc::now()).await? {
             FireClaim::Claimed(fire) | FireClaim::Repeated(fire) => fire,
         };
@@ -602,10 +675,7 @@ impl ScheduleService {
             return Err(ScheduleError::Overlap);
         }
 
-        let started = match self.owner_identity(&schedule).await {
-            Ok(owner) => self.runs.start(&schedule, &owner).await,
-            Err(sentence) => Err(sentence),
-        };
+        let started = self.start_as_owner(&schedule).await;
         match started {
             Ok(execution_id) => {
                 self.repo
