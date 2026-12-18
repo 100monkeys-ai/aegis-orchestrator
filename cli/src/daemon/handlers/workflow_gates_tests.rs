@@ -1490,6 +1490,7 @@ async fn the_postgres_repository_lists_the_same_gates() {
         TenantId::for_consumer_user(OTHER).unwrap(),
         TenantId::from_realm_slug(TEAM).unwrap(),
         TenantId::for_consumer_user(REPOSITORY_OWNER).unwrap(),
+        TenantId::for_consumer_user(CROWD_OWNER).unwrap(),
     ] {
         sqlx::query(
             "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
@@ -1532,6 +1533,13 @@ async fn the_postgres_repository_lists_the_same_gates() {
         repository_row_listing(&rows, "status=pending").await,
         repository_row_listing(&rows, "status=answered").await,
     );
+
+    let (crowd_base, crowd_gates) = crowd(
+        Arc::new(PostgresWorkflowExecutionRepository::new(pool.clone())),
+        Arc::new(PostgresWorkflowRepository::new_with_pool(pool.clone())),
+    )
+    .await;
+    let crowd_listed = crowd_listings(&crowd_base, &crowd_gates).await;
 
     pool.close().await;
     sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
@@ -1589,6 +1597,19 @@ async fn the_postgres_repository_lists_the_same_gates() {
         ),
         "the Postgres repository lets a run's repository row hide or reopen its gate"
     );
+    let (memory_base, memory_gates) = crowd(
+        Arc::new(TrailRepository {
+            executions: InMemoryWorkflowExecutionRepository::new(),
+            events: Mutex::new(HashMap::new()),
+        }),
+        Arc::new(InMemoryWorkflowRepository::new()),
+    )
+    .await;
+    assert_eq!(
+        crowd_listed,
+        crowd_listings(&memory_base, &memory_gates).await,
+        "the Postgres repository pages the sixty gated runs unlike the trail"
+    );
 }
 
 /// The gate listing answers an authenticated caller a `Server-Timing` of the
@@ -1637,4 +1658,278 @@ async fn the_listing_answers_its_stages_in_server_timing_to_an_authenticated_cal
         headers.get("server-timing").is_none(),
         "an unauthenticated caller got timings"
     );
+}
+
+/// The person whose sixty gated runs crowd a page.
+const CROWD_OWNER: &str = "crowd-owner-sub";
+
+/// The `run`th run of the crowd: the same id in every world.
+fn crowd_run(run: usize) -> ExecutionId {
+    ExecutionId(uuid::Uuid::from_u128(
+        0x6a7e_0000_0000_4000_8000_0000_0000_0000 + run as u128,
+    ))
+}
+
+/// Sixty runs of [`CROWD_OWNER`], each gated at `06:00 + run / 3` seconds,
+/// so three share each moment: a third wait at the gate, a third were
+/// answered and ended, a third were answered and went on. Every fourth also
+/// passed an earlier gate, answered an hour before its last, so a run's
+/// gates are not all next to one another in the listing. Each run's input
+/// and its end carry a bulky body the listing never reads. Answers the
+/// served route and every gate as `(execution_id, sequence)`, newest
+/// first.
+async fn crowd(
+    executions: Arc<dyn WorkflowExecutionRepository>,
+    workflows: Arc<dyn WorkflowRepository>,
+) -> (String, Vec<(String, i64)>) {
+    let tenant = TenantId::for_consumer_user(CROWD_OWNER).unwrap();
+    let workflow = forge();
+    workflows.save_for_tenant(&tenant, &workflow).await.unwrap();
+    let start = chrono::DateTime::parse_from_rfc3339("2026-10-13T06:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let at = |time: chrono::DateTime<chrono::Utc>| {
+        time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    let bulk = "b".repeat(20_000);
+    let gate = |prompt: String| {
+        json!({
+            "state_name": "AWAIT_REQUIREMENTS_APPROVAL",
+            "prompt": prompt,
+            "responses": ["yes", "no"],
+        })
+    };
+    let exited = json!({
+        "state_name": "AWAIT_REQUIREMENTS_APPROVAL",
+        "output": { "response": "yes", "timeout": false, "transcript": bulk.clone() },
+    });
+    let mut gates: Vec<(chrono::DateTime<chrono::Utc>, String, i64)> = Vec::new();
+    for run in 0..60 {
+        let id = crowd_run(run);
+        let mut execution = WorkflowExecution::new(&workflow, id, json!({ "brief": bulk.clone() }));
+        execution.tenant_id = tenant.clone();
+        execution.initiating_user_sub = Some(CROWD_OWNER.to_string());
+        execution.status = match run % 3 {
+            1 => ExecutionStatus::Completed,
+            _ => ExecutionStatus::Running,
+        };
+        executions
+            .save_for_tenant(&tenant, &execution)
+            .await
+            .unwrap();
+        let last = start + chrono::Duration::seconds((run / 3) as i64);
+        let mut events: Vec<(&str, chrono::DateTime<chrono::Utc>, Value)> = vec![(
+            "WorkflowExecutionStarted",
+            last - chrono::Duration::hours(2),
+            json!({}),
+        )];
+        if run % 4 == 0 {
+            let early = last - chrono::Duration::hours(1);
+            events.push((
+                "HumanInputRequested",
+                early,
+                gate(format!("Run {run}, first?")),
+            ));
+            events.push(("WorkflowStateExited", early, exited.clone()));
+            events.push((
+                "WorkflowStateEntered",
+                early,
+                json!({ "state_name": "ARCHITECT" }),
+            ));
+        }
+        events.push(("HumanInputRequested", last, gate(format!("Run {run}?"))));
+        match run % 3 {
+            1 => {
+                events.push(("WorkflowStateExited", last, exited.clone()));
+                events.push((
+                    "WorkflowExecutionCompleted",
+                    last,
+                    json!({ "final_output": { "text": bulk.clone() } }),
+                ));
+            }
+            2 => {
+                events.push(("WorkflowStateExited", last, exited.clone()));
+                events.push((
+                    "WorkflowStateEntered",
+                    last,
+                    json!({ "state_name": "ARCHITECT" }),
+                ));
+            }
+            _ => {}
+        }
+        for (index, (event_type, time, extra)) in events.into_iter().enumerate() {
+            let sequence = index as i64 + 1;
+            if event_type == "HumanInputRequested" {
+                gates.push((time, id.to_string(), sequence));
+            }
+            executions
+                .append_event(
+                    id,
+                    sequence,
+                    event_type.to_string(),
+                    persisted(id, &workflow, sequence, event_type, &at(time), extra),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+    }
+    gates.sort_by(|a, b| b.cmp(a));
+    let base = serve(
+        workflow_gates_router(WorkflowGatesState {
+            executions,
+            workflows,
+        }),
+        Some(identity_provider(&[("crowd", consumer(CROWD_OWNER), READ)])),
+        None,
+    )
+    .await;
+    (
+        base,
+        gates
+            .into_iter()
+            .map(|(_, id, sequence)| (id, sequence))
+            .collect(),
+    )
+}
+
+/// A listing of the crowd, as its status and body.
+async fn crowd_answer(base: &str, query: &str) -> (u16, Value) {
+    send(
+        base,
+        &Method::GET,
+        &format!("/v1/workflow-gates?{query}"),
+        &None,
+        Some("crowd"),
+    )
+    .await
+}
+
+/// The gates of a listing as `(execution_id, sequence)`.
+fn gate_keys(listed: &[Value]) -> Vec<(String, i64)> {
+    listed
+        .iter()
+        .map(|gate| {
+            (
+                gate["execution_id"].as_str().unwrap().to_string(),
+                gate["sequence"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Every listing of the crowd that the paging reads, by query: the whole
+/// listing of each status, its first page of 50 with the page's `next`,
+/// and every page of 50, then of 7, followed to the end.
+async fn crowd_listings(base: &str, gates: &[(String, i64)]) -> Vec<(String, Value)> {
+    let mut listings = Vec::new();
+    for status in ["any", "answered", "pending"] {
+        let (code, whole) = crowd_answer(base, &format!("status={status}")).await;
+        assert_eq!(code, 200, "status={status}: {whole}");
+        let whole_gates = whole["gates"].as_array().cloned().unwrap_or_default();
+        if status == "any" {
+            assert_eq!(
+                gate_keys(&whole_gates),
+                gates,
+                "the crowd's gates are not every gate, newest first"
+            );
+        }
+
+        let first = format!("status={status}&limit=50");
+        let (code, page) = crowd_answer(base, &first).await;
+        assert_eq!(code, 200, "{first}: {page}");
+        let page_gates = page["gates"].as_array().cloned().unwrap_or_default();
+        let expected = whole_gates.len().min(50);
+        assert_eq!(
+            page_gates,
+            whole_gates[..expected].to_vec(),
+            "{first} is not the newest 50 of the whole listing"
+        );
+        assert_eq!(
+            page.get("next").is_some(),
+            whole_gates.len() > 50,
+            "{first} answered next wrongly: {:?}",
+            page.get("next")
+        );
+
+        let mut paged = Vec::new();
+        let mut next: Option<String> = None;
+        loop {
+            let query = match &next {
+                Some(before) => format!("status={status}&limit=50&before={before}"),
+                None => first.clone(),
+            };
+            let (code, body) = crowd_answer(base, &query).await;
+            assert_eq!(code, 200, "{query}: {body}");
+            paged.extend(body["gates"].as_array().cloned().unwrap_or_default());
+            listings.push((query, body.clone()));
+            match body.get("next").and_then(Value::as_str) {
+                Some(cursor) => next = Some(cursor.to_string()),
+                None => break,
+            }
+            assert!(
+                paged.len() <= whole_gates.len(),
+                "{status}: next never ended"
+            );
+        }
+        assert_eq!(
+            paged, whole_gates,
+            "status={status}: paging by 50 skipped, repeated or reordered a gate"
+        );
+
+        // Pages of 7: a page boundary falls between gates of one moment and
+        // between a run's two gates, and most pages read past their first
+        // runs.
+        let mut paged = Vec::new();
+        let mut next: Option<String> = None;
+        loop {
+            let query = match &next {
+                Some(before) => format!("status={status}&limit=7&before={before}"),
+                None => format!("status={status}&limit=7"),
+            };
+            let (code, body) = crowd_answer(base, &query).await;
+            assert_eq!(code, 200, "{query}: {body}");
+            paged.extend(body["gates"].as_array().cloned().unwrap_or_default());
+            listings.push((query, body.clone()));
+            match body.get("next").and_then(Value::as_str) {
+                Some(cursor) => next = Some(cursor.to_string()),
+                None => break,
+            }
+            assert!(
+                paged.len() <= whole_gates.len(),
+                "{status}: next never ended"
+            );
+        }
+        assert_eq!(
+            paged, whole_gates,
+            "status={status}: paging by 7 skipped, repeated or reordered a gate"
+        );
+        listings.push((format!("status={status}"), whole));
+    }
+    listings
+}
+
+/// Sixty gated runs and fifteen earlier gates, paged by 50: the first page
+/// is the newest 50 of the whole listing, newest first, and following
+/// `next` lists the rest once each, for every status. The pages read only
+/// the runs they need (AEGIS ADR-126, Status tracking of 2026-12-13) and
+/// list exactly what the whole listing does.
+#[tokio::test]
+async fn sixty_gated_runs_page_as_their_newest_50_then_the_rest() {
+    let (base, gates) = crowd(
+        Arc::new(TrailRepository {
+            executions: InMemoryWorkflowExecutionRepository::new(),
+            events: Mutex::new(HashMap::new()),
+        }),
+        Arc::new(InMemoryWorkflowRepository::new()),
+    )
+    .await;
+    assert_eq!(gates.len(), 75);
+    let listings = crowd_listings(&base, &gates).await;
+    let any = &listings
+        .iter()
+        .find(|(query, _)| query == "status=any")
+        .unwrap()
+        .1;
+    assert_eq!(any["count"], 75);
 }

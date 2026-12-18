@@ -63,7 +63,7 @@ use aegis_orchestrator_core::domain::events::WorkflowEvent;
 use aegis_orchestrator_core::domain::execution::ExecutionStatus;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
 use aegis_orchestrator_core::domain::repository::{
-    WorkflowExecutionRepository, WorkflowRepository, LOCAL_SEQUENCE_START,
+    GatedRunsPage, WorkflowExecutionRepository, WorkflowRepository, LOCAL_SEQUENCE_START,
 };
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::{
@@ -447,6 +447,16 @@ fn answered_gates(
     listed
 }
 
+/// `at` in whole microseconds, rounded up.
+fn ceil_micros(at: DateTime<Utc>) -> i64 {
+    let micros = at.timestamp_micros();
+    if at.timestamp_subsec_nanos().is_multiple_of(1_000) {
+        micros
+    } else {
+        micros + 1
+    }
+}
+
 /// Workflow names by id, each looked up once.
 struct WorkflowNames<'a> {
     workflows: &'a dyn WorkflowRepository,
@@ -528,46 +538,121 @@ pub(crate) async fn list_workflow_gates_handler(
         tenant_id: &tenant_id,
         names: HashMap::new(),
     };
-    let mut gates = Vec::new();
+    // A gate counts when its key is before `before`; one posted in the
+    // cursor's own microsecond may, so the runs read count gates up to the
+    // microsecond after it.
+    let posted_until = before
+        .as_ref()
+        .and_then(|before| DateTime::<Utc>::from_timestamp_micros(before.requested_at_micros + 1));
+    // The newest gates only: each page reads one more run than the page
+    // holds gates, until enough gates are newer than every run not read.
+    let runs_per_read = query.limit.map(|limit| limit + 1);
 
-    if listing != Listing::Answered {
-        let running = state
+    // The pending gates and the first runs with answered gates are read at
+    // once (AEGIS ADR-126, Status tracking of 2026-12-13): each is a round
+    // trip to the database.
+    let pending_read = async {
+        if listing == Listing::Answered {
+            return Ok(Vec::new());
+        }
+        state
             .executions
             .find_running_with_latest_event_for_tenant(&tenant_id)
             .await
-            .map_err(store_failed)?;
-        for (execution, latest) in running {
-            if execution.initiating_user_sub.as_deref() != Some(identity.sub.as_str()) {
-                continue;
-            }
-            if !latest
-                .as_ref()
-                .is_some_and(|event| is_workers(event) && event.event_type == GATE_EVENT_TYPE)
-            {
-                continue;
-            }
-            let workflow_name = names.name(execution.workflow_id).await;
-            if let Some(gate) = pending_gate(&execution, latest, workflow_name) {
-                gates.push(gate);
-            }
+    };
+    let first_page = GatedRunsPage {
+        posted_until,
+        after: None,
+        runs: runs_per_read,
+    };
+    let answered_read = async {
+        if listing == Listing::Pending {
+            return Ok(Vec::new());
+        }
+        state
+            .executions
+            .find_gated_runs_for_initiator(&tenant_id, &identity.sub, &first_page)
+            .await
+    };
+    let (running, runs) = tokio::join!(pending_read, answered_read);
+    let running = running.map_err(store_failed)?;
+    let mut runs = runs.map_err(store_failed)?;
+
+    let mut gates = Vec::new();
+    for (execution, latest) in running {
+        if execution.initiating_user_sub.as_deref() != Some(identity.sub.as_str()) {
+            continue;
+        }
+        if !latest
+            .as_ref()
+            .is_some_and(|event| is_workers(event) && event.event_type == GATE_EVENT_TYPE)
+        {
+            continue;
+        }
+        let workflow_name = names.name(execution.workflow_id).await;
+        if let Some(gate) = pending_gate(&execution, latest, workflow_name) {
+            gates.push(gate);
         }
     }
+    gates.retain(|gate| before.as_ref().is_none_or(|before| gate.key < *before));
 
-    if listing != Listing::Pending {
-        let trails = state
-            .executions
-            .find_gate_trails_for_initiator(&tenant_id, &identity.sub)
-            .await
-            .map_err(store_failed)?;
-        for (execution, trail) in trails {
+    loop {
+        let read = runs.len();
+        let last = runs
+            .last()
+            .map(|run| (run.newest_gate_at, run.execution.id));
+        for run in runs {
             // The repository answers the caller's own runs; the check holds
             // whatever a repository answers.
-            if execution.initiating_user_sub.as_deref() != Some(identity.sub.as_str()) {
+            if run.execution.initiating_user_sub.as_deref() != Some(identity.sub.as_str()) {
                 continue;
             }
-            let workflow_name = names.name(execution.workflow_id).await;
-            gates.extend(answered_gates(&execution, &trail, &workflow_name));
+            let workflow_name = match run.workflow_name {
+                Some(name) => {
+                    names
+                        .names
+                        .insert(run.execution.workflow_id, Some(name.clone()));
+                    Some(name)
+                }
+                None => names.name(run.execution.workflow_id).await,
+            };
+            gates.extend(
+                answered_gates(&run.execution, &run.trail, &workflow_name)
+                    .into_iter()
+                    .filter(|gate| before.as_ref().is_none_or(|before| gate.key < *before)),
+            );
         }
+        let (Some(per_read), Some(limit), Some((last_at, last_id))) =
+            (runs_per_read, query.limit, last)
+        else {
+            break;
+        };
+        if read < per_read {
+            break;
+        }
+        // Every run not read has its gates at or before the last run's
+        // newest; enough gates newer than that and the page is whole.
+        let bound = ceil_micros(last_at);
+        let newer = gates
+            .iter()
+            .filter(|gate| gate.key.requested_at_micros > bound)
+            .count();
+        if newer > limit {
+            break;
+        }
+        runs = state
+            .executions
+            .find_gated_runs_for_initiator(
+                &tenant_id,
+                &identity.sub,
+                &GatedRunsPage {
+                    posted_until,
+                    after: Some((last_at, last_id)),
+                    runs: runs_per_read,
+                },
+            )
+            .await
+            .map_err(store_failed)?;
     }
 
     gates.sort_by(|a, b| b.key.cmp(&a.key));

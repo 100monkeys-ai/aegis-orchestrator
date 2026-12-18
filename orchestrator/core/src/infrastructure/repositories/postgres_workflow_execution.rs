@@ -688,73 +688,120 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
             .collect())
     }
 
-    async fn find_gate_trails_for_initiator(
+    async fn find_gated_runs_for_initiator(
         &self,
         tenant_id: &TenantId,
         initiating_user_sub: &str,
-    ) -> Result<
-        Vec<(
-            WorkflowExecution,
-            Vec<crate::domain::workflow::WorkflowExecutionEventRecord>,
-        )>,
-        RepositoryError,
-    > {
+        page: &crate::domain::repository::GatedRunsPage,
+    ) -> Result<Vec<crate::domain::repository::GatedRun>, RepositoryError> {
+        // A gate post's time: its payload's RFC 3339 `timestamp`, else the
+        // row's time (a post without one never reads back as a gate).
+        // Columns the gate list does not read come back empty.
         let rows = sqlx::query(
             r#"
+            WITH posts AS (
+                SELECT g.execution_id, max(g.posted_at) AS newest_gate_at
+                FROM (
+                    SELECT e.execution_id,
+                        CASE WHEN e.event_payload->>'timestamp' ~
+                            '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$'
+                        THEN (e.event_payload->>'timestamp')::timestamptz
+                        ELSE e.created_at END AS posted_at
+                    FROM execution_events e
+                    JOIN workflow_executions w ON w.id = e.execution_id
+                    WHERE w.tenant_id = $1
+                      AND w.initiating_user_sub = $2
+                      AND e.event_type = 'HumanInputRequested'
+                ) g
+                WHERE $3::timestamptz IS NULL OR g.posted_at <= $3
+                GROUP BY g.execution_id
+            )
             SELECT
-                w.id, w.workflow_id, w.input_params, w.status,
-                w.current_state, w.blackboard, w.state_outputs,
-                w.final_output,
-                w.started_at, w.last_transition_at, w.initiating_user_sub
-            FROM workflow_executions w
-            WHERE w.tenant_id = $1
-              AND w.initiating_user_sub = $2
-              AND EXISTS (
-                  SELECT 1 FROM execution_events g
-                  WHERE g.execution_id = w.id AND g.event_type = 'HumanInputRequested'
-              )
-            ORDER BY w.started_at DESC
+                w.id, w.workflow_id, '{}'::jsonb AS input_params, w.status,
+                w.current_state, '{}'::jsonb AS blackboard,
+                '{}'::jsonb AS state_outputs, NULL::jsonb AS final_output,
+                w.started_at, w.last_transition_at, w.initiating_user_sub,
+                p.newest_gate_at,
+                (SELECT f.name FROM workflows f
+                 WHERE f.id = w.workflow_id AND f.tenant_id IN ($1, 'aegis-system')
+                 ORDER BY (f.tenant_id = $1) DESC
+                 LIMIT 1) AS workflow_name
+            FROM posts p
+            JOIN workflow_executions w ON w.id = p.execution_id
+            WHERE $4::timestamptz IS NULL OR (p.newest_gate_at, w.id) < ($4, $5::uuid)
+            ORDER BY p.newest_gate_at DESC, w.id DESC
+            LIMIT $6
             "#,
         )
         .bind(tenant_id.as_str())
         .bind(initiating_user_sub)
+        .bind(page.posted_until)
+        .bind(page.after.as_ref().map(|(at, _)| *at))
+        .bind(page.after.as_ref().map(|(_, id)| id.0))
+        .bind(page.runs.map(|runs| runs as i64))
         .fetch_all(&self.pool)
         .await
         .map_err(|e| {
             RepositoryError::Database(format!("Failed to query gated workflow executions: {e}"))
         })?;
-        let executions: Vec<WorkflowExecution> = rows
-            .iter()
-            .map(|row| workflow_execution_from_row(row, tenant_id))
-            .collect();
-        if executions.is_empty() {
+        if rows.is_empty() {
             return Ok(Vec::new());
         }
+        let runs: Vec<(
+            WorkflowExecution,
+            Option<String>,
+            chrono::DateTime<chrono::Utc>,
+        )> = rows
+            .iter()
+            .map(|row| {
+                (
+                    workflow_execution_from_row(row, tenant_id),
+                    row.get("workflow_name"),
+                    row.get("newest_gate_at"),
+                )
+            })
+            .collect();
 
-        let ids: Vec<uuid::Uuid> = executions.iter().map(|execution| execution.id.0).collect();
+        let ids: Vec<uuid::Uuid> = runs
+            .iter()
+            .map(|(execution, _, _)| execution.id.0)
+            .collect();
         let event_types: Vec<String> = crate::domain::repository::GATE_TRAIL_EVENT_TYPES
             .iter()
             .map(|event_type| event_type.to_string())
             .collect();
-        // A state exit's output is narrowed to a gate answer's fields (the
-        // word, the feedback, the timeout and who answered): an Agent state's
-        // output can be large, and only a Human state's answer is read from it.
+        let read_types: Vec<String> = crate::domain::repository::GATE_TRAIL_READ_EVENT_TYPES
+            .iter()
+            .map(|event_type| event_type.to_string())
+            .collect();
+        let dropped: Vec<String> = crate::domain::repository::GATE_TRAIL_DROPPED_FIELDS
+            .iter()
+            .map(|field| field.to_string())
+            .collect();
+        // As `narrow_gate_trail_payload`: `{}` for an event read only for
+        // its type; else without the dropped fields, and a state exit's
+        // `output` narrowed to a gate answer's fields.
         let rows = sqlx::query(
             r#"
             SELECT
                 execution_id, sequence_number, event_type,
-                CASE WHEN event_type = 'WorkflowStateExited' THEN
-                    jsonb_set(
-                        event_payload,
-                        '{output}',
-                        jsonb_strip_nulls(jsonb_build_object(
-                            'response', event_payload->'output'->'response',
-                            'feedback', event_payload->'output'->'feedback',
-                            'timeout', event_payload->'output'->'timeout',
-                            'answered_by', event_payload->'output'->'answered_by'
-                        ))
-                    )
-                ELSE event_payload END AS event_payload,
+                CASE
+                    WHEN NOT (event_type = ANY($3)) THEN '{}'::jsonb
+                    WHEN event_type = 'WorkflowStateExited'
+                         AND jsonb_typeof(event_payload) = 'object' THEN
+                        jsonb_set(
+                            event_payload - $4::text[],
+                            '{output}',
+                            jsonb_strip_nulls(jsonb_build_object(
+                                'response', event_payload->'output'->'response',
+                                'feedback', event_payload->'output'->'feedback',
+                                'timeout', event_payload->'output'->'timeout',
+                                'answered_by', event_payload->'output'->'answered_by'
+                            ))
+                        )
+                    WHEN jsonb_typeof(event_payload) = 'object' THEN event_payload - $4::text[]
+                    ELSE event_payload
+                END AS event_payload,
                 iteration_number, created_at
             FROM execution_events
             WHERE execution_id = ANY($1) AND event_type = ANY($2)
@@ -763,6 +810,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
         )
         .bind(&ids)
         .bind(&event_types)
+        .bind(&read_types)
+        .bind(&dropped)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| {
@@ -787,11 +836,16 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 },
             );
         }
-        Ok(executions
+        Ok(runs
             .into_iter()
-            .map(|execution| {
+            .map(|(execution, workflow_name, newest_gate_at)| {
                 let trail = trails.remove(&execution.id.0).unwrap_or_default();
-                (execution, trail)
+                crate::domain::repository::GatedRun {
+                    execution,
+                    workflow_name,
+                    newest_gate_at,
+                    trail,
+                }
             })
             .collect())
     }

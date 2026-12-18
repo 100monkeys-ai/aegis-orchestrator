@@ -15,7 +15,7 @@
 //! from the gate exit's output and drops the rest of a state's output.
 
 use aegis_orchestrator_core::domain::execution::{ExecutionId, ExecutionStatus};
-use aegis_orchestrator_core::domain::repository::WorkflowExecutionRepository;
+use aegis_orchestrator_core::domain::repository::{GatedRunsPage, WorkflowExecutionRepository};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::{
     Blackboard, StateName, WorkflowExecution, WorkflowId,
@@ -279,13 +279,13 @@ async fn a_gate_trail_keeps_who_answered_from_the_gate_exit() {
             .unwrap();
     }
 
-    let trails = repo
-        .find_gate_trails_for_initiator(&tenant, "u-starter")
+    let runs = repo
+        .find_gated_runs_for_initiator(&tenant, "u-starter", &GatedRunsPage::default())
         .await
         .unwrap();
-    let outputs: Vec<_> = trails
+    let outputs: Vec<_> = runs
         .iter()
-        .flat_map(|(_, trail)| trail.iter())
+        .flat_map(|run| run.trail.iter())
         .filter(|event| event.event_type == "WorkflowStateExited")
         .map(|event| event.payload["output"].clone())
         .collect();

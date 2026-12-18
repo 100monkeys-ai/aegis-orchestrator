@@ -1032,65 +1032,34 @@ pub trait WorkflowExecutionRepository: Send + Sync {
         Ok(listed)
     }
 
-    /// The tenant's workflow executions that `initiating_user_sub` started
-    /// and that posted at least one Human gate, running or ended, each with
-    /// its gate trail: the events of [`GATE_TRAIL_EVENT_TYPES`], which open
-    /// and close its gates, in sequence order. Read-only.
+    /// A page of the tenant's workflow executions that `initiating_user_sub`
+    /// started and that posted at least one Human gate, running or ended,
+    /// each with its gate trail: the events of [`GATE_TRAIL_EVENT_TYPES`],
+    /// which open and close its gates, in sequence order. Read-only.
+    ///
+    /// Runs come newest gate first: by the time of their newest
+    /// `HumanInputRequested` posted at or before `page.posted_until` (its
+    /// payload's `timestamp`, else the row's time; a run with none is not
+    /// listed), then by id, both descending; after `page.after`, at most
+    /// `page.runs` of them. A run's gates are never newer than its
+    /// [`GatedRun::newest_gate_at`] (to the microsecond), so a caller that
+    /// holds enough gates newer than the last run's need read no further.
+    ///
+    /// What the gate list reads, and no more (AEGIS ADR-126, Status tracking
+    /// of 2026-12-13): a run's blackboard, state outputs, input and final
+    /// output may be left empty, and each event's payload is narrowed by
+    /// [`narrow_gate_trail_payload`].
     ///
     /// The default implementation pages the tenant's executions and reads
     /// each one's trail; the Postgres repository answers in two queries.
-    /// Both narrow a state exit's `output` to a gate answer's fields
-    /// (`response`, `feedback`, `timeout`, `answered_by`), dropping those
-    /// that are absent or null.
-    async fn find_gate_trails_for_initiator(
+    async fn find_gated_runs_for_initiator(
         &self,
         tenant_id: &TenantId,
         initiating_user_sub: &str,
-    ) -> Result<
-        Vec<(
-            crate::domain::workflow::WorkflowExecution,
-            Vec<crate::domain::workflow::WorkflowExecutionEventRecord>,
-        )>,
-        RepositoryError,
-    > {
-        /// A gate answer's fields: what the Postgres query keeps of a
-        /// state exit's `output`.
-        const GATE_ANSWER_FIELDS: [&str; 4] = ["response", "feedback", "timeout", "answered_by"];
-
-        /// `jsonb_strip_nulls`: drops every object field whose value is
-        /// null, at any depth.
-        fn strip_nulls(value: &mut serde_json::Value) {
-            match value {
-                serde_json::Value::Object(fields) => {
-                    fields.retain(|_, field| !field.is_null());
-                    fields.values_mut().for_each(strip_nulls);
-                }
-                serde_json::Value::Array(items) => items.iter_mut().for_each(strip_nulls),
-                _ => {}
-            }
-        }
-
-        /// Narrows a state exit's `output` as the Postgres query does: the
-        /// gate answer's fields that are present and not null, `{}` when
-        /// none is.
-        fn narrow_to_gate_answer(payload: &mut serde_json::Value) {
-            let Some(event) = payload.as_object_mut() else {
-                return;
-            };
-            let output = event.get("output");
-            let mut narrowed = serde_json::Map::new();
-            for field in GATE_ANSWER_FIELDS {
-                if let Some(value) = output.and_then(|output| output.get(field)) {
-                    narrowed.insert(field.to_string(), value.clone());
-                }
-            }
-            let mut narrowed = serde_json::Value::Object(narrowed);
-            strip_nulls(&mut narrowed);
-            event.insert("output".to_string(), narrowed);
-        }
-
+        page: &GatedRunsPage,
+    ) -> Result<Vec<GatedRun>, RepositoryError> {
         const PAGE: usize = 500;
-        let mut trails = Vec::new();
+        let mut runs = Vec::new();
         let mut offset = 0;
         loop {
             let executions = self
@@ -1104,11 +1073,11 @@ pub trait WorkflowExecutionRepository: Send + Sync {
                 let mut trail = Vec::new();
                 let mut events_offset = 0;
                 loop {
-                    let page = self
+                    let events = self
                         .find_events_by_execution(execution.id, PAGE, events_offset)
                         .await?;
-                    let events_read = page.len();
-                    trail.extend(page.into_iter().filter(|event| {
+                    let events_read = events.len();
+                    trail.extend(events.into_iter().filter(|event| {
                         GATE_TRAIL_EVENT_TYPES.contains(&event.event_type.as_str())
                     }));
                     if events_read < PAGE {
@@ -1116,26 +1085,152 @@ pub trait WorkflowExecutionRepository: Send + Sync {
                     }
                     events_offset += events_read;
                 }
-                if trail
+                let newest_gate_at = trail
                     .iter()
-                    .any(|event| event.event_type == "HumanInputRequested")
-                {
-                    trail.sort_by_key(|event| event.sequence);
-                    for event in trail
-                        .iter_mut()
-                        .filter(|event| event.event_type == "WorkflowStateExited")
-                    {
-                        narrow_to_gate_answer(&mut event.payload);
+                    .filter(|event| event.event_type == GATE_POSTED_EVENT_TYPE)
+                    .map(gate_posted_at)
+                    .filter(|at| page.posted_until.is_none_or(|until| *at <= until))
+                    .max();
+                let Some(newest_gate_at) = newest_gate_at else {
+                    continue;
+                };
+                if let Some((after_at, after_id)) = &page.after {
+                    if (newest_gate_at, execution.id.0) >= (*after_at, after_id.0) {
+                        continue;
                     }
-                    trails.push((execution, trail));
                 }
+                trail.sort_by_key(|event| event.sequence);
+                for event in trail.iter_mut() {
+                    narrow_gate_trail_payload(&event.event_type, &mut event.payload);
+                }
+                runs.push(GatedRun {
+                    execution,
+                    workflow_name: None,
+                    newest_gate_at,
+                    trail,
+                });
             }
             if read < PAGE {
                 break;
             }
             offset += read;
         }
-        Ok(trails)
+        runs.sort_by(|a, b| {
+            (b.newest_gate_at, b.execution.id.0).cmp(&(a.newest_gate_at, a.execution.id.0))
+        });
+        if let Some(limit) = page.runs {
+            runs.truncate(limit);
+        }
+        Ok(runs)
+    }
+}
+
+/// The event type the worker posts a Human gate with.
+pub const GATE_POSTED_EVENT_TYPE: &str = "HumanInputRequested";
+
+/// The fields of a stored workflow event the gate list never reads, dropped
+/// from a gate's post, a state exit and a run's failure in a gate trail:
+/// each can carry a run's whole blackboard or output.
+pub const GATE_TRAIL_DROPPED_FIELDS: [&str; 6] = [
+    "final_blackboard",
+    "final_output",
+    "artifacts",
+    "code_diff",
+    "blackboard",
+    "state_outputs",
+];
+
+/// The gate trail event types whose payload the gate list reads; the rest
+/// are read only for their type and carry `{}`.
+pub const GATE_TRAIL_READ_EVENT_TYPES: [&str; 3] = [
+    GATE_POSTED_EVENT_TYPE,
+    "WorkflowStateExited",
+    "WorkflowExecutionFailed",
+];
+
+/// Which of a person's gated runs to read (see
+/// [`WorkflowExecutionRepository::find_gated_runs_for_initiator`]).
+#[derive(Debug, Clone, Default)]
+pub struct GatedRunsPage {
+    /// Only gates posted at or before this time count; none: every gate.
+    pub posted_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// Only runs after this one (its newest counted gate's time and its id)
+    /// in the order runs come in.
+    pub after: Option<(chrono::DateTime<chrono::Utc>, ExecutionId)>,
+    /// At most this many runs; none: every one.
+    pub runs: Option<usize>,
+}
+
+/// A run with Human gates, as the gate list reads it.
+#[derive(Debug, Clone)]
+pub struct GatedRun {
+    pub execution: crate::domain::workflow::WorkflowExecution,
+    /// The run's workflow's name, when the repository read it; none: look
+    /// it up.
+    pub workflow_name: Option<String>,
+    /// The time of its newest gate counted by the page.
+    pub newest_gate_at: chrono::DateTime<chrono::Utc>,
+    /// Its gate trail, in sequence order.
+    pub trail: Vec<crate::domain::workflow::WorkflowExecutionEventRecord>,
+}
+
+/// When a stored gate post was posted: its payload's `timestamp`, else the
+/// row's time.
+pub fn gate_posted_at(
+    event: &crate::domain::workflow::WorkflowExecutionEventRecord,
+) -> chrono::DateTime<chrono::Utc> {
+    event
+        .payload
+        .get("timestamp")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .map(|time| time.with_timezone(&chrono::Utc))
+        .unwrap_or(event.recorded_at)
+}
+
+/// A gate trail event's payload as the gate list reads it (the Postgres
+/// query does the same in SQL): `{}` for an event read only for its type;
+/// else without [`GATE_TRAIL_DROPPED_FIELDS`], and a state exit's `output`
+/// narrowed to a gate answer's fields (`response`, `feedback`, `timeout`,
+/// `answered_by`) that are present and not null.
+pub fn narrow_gate_trail_payload(event_type: &str, payload: &mut serde_json::Value) {
+    /// A gate answer's fields: what is kept of a state exit's `output`.
+    const GATE_ANSWER_FIELDS: [&str; 4] = ["response", "feedback", "timeout", "answered_by"];
+
+    /// `jsonb_strip_nulls`: drops every object field whose value is null,
+    /// at any depth.
+    fn strip_nulls(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                fields.retain(|_, field| !field.is_null());
+                fields.values_mut().for_each(strip_nulls);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(strip_nulls),
+            _ => {}
+        }
+    }
+
+    if !GATE_TRAIL_READ_EVENT_TYPES.contains(&event_type) {
+        *payload = serde_json::json!({});
+        return;
+    }
+    let Some(event) = payload.as_object_mut() else {
+        return;
+    };
+    for field in GATE_TRAIL_DROPPED_FIELDS {
+        event.remove(field);
+    }
+    if event_type == "WorkflowStateExited" {
+        let output = event.get("output");
+        let mut narrowed = serde_json::Map::new();
+        for field in GATE_ANSWER_FIELDS {
+            if let Some(value) = output.and_then(|output| output.get(field)) {
+                narrowed.insert(field.to_string(), value.clone());
+            }
+        }
+        let mut narrowed = serde_json::Value::Object(narrowed);
+        strip_nulls(&mut narrowed);
+        event.insert("output".to_string(), narrowed);
     }
 }
 
