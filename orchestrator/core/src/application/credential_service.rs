@@ -2438,6 +2438,98 @@ impl StandardCredentialManagementService {
                 .is_some_and(|server| server.is_named(b.as_str()))
     }
 
+    /// Re-lists the tools of a user-owned MCP server and rewrites the
+    /// binding's reach with the count (AEGIS ADR-137 R7).
+    async fn introspect_own_server(
+        &self,
+        mut binding: UserCredentialBinding,
+    ) -> anyhow::Result<UserCredentialBinding> {
+        use crate::domain::own_mcp::{OwnMcpListFailure, OwnMcpListRequest};
+        let server = binding.provider.to_string();
+        if binding.status != CredentialStatus::Active {
+            return Err(CredentialError::BindingNotActive {
+                binding_id: binding.id.to_string(),
+                status: format!("{:?}", binding.status).to_lowercase(),
+            }
+            .into());
+        }
+        let unreachable = |code: &str| CredentialError::ReachUnreachable {
+            stage: ReachStage::Introspect,
+            server: server.clone(),
+            code: code.to_string(),
+        };
+        let Some(handover) = self
+            .own_mcp_handover(
+                &binding.tenant_id,
+                &binding.owner_user_id,
+                &server,
+                Some(binding.id),
+            )
+            .await?
+        else {
+            return Err(unreachable("SERVICE_UNAVAILABLE").into());
+        };
+        let listing = self
+            .own_mcp_listing
+            .get()
+            .and_then(|weak| weak.upgrade())
+            .ok_or_else(|| unreachable("SERVICE_UNAVAILABLE"))?;
+        let tool_count = match listing
+            .list_own_server(&OwnMcpListRequest {
+                server: server.clone(),
+                server_url: handover.server_url,
+                headers: handover.headers,
+            })
+            .await
+        {
+            Ok(0) => {
+                return Err(CredentialError::ReachRefused {
+                    stage: ReachStage::Introspect,
+                    server: server.clone(),
+                    code: "NO_TOOLS".to_string(),
+                    message: "the server lists no tools for this token".to_string(),
+                }
+                .into());
+            }
+            Ok(count) => count,
+            Err(OwnMcpListFailure::Refused { code, text }) => {
+                return Err(CredentialError::ReachRefused {
+                    stage: ReachStage::Introspect,
+                    server: server.clone(),
+                    code,
+                    message: text,
+                }
+                .into());
+            }
+            Err(OwnMcpListFailure::Unreachable) => {
+                return Err(unreachable("SERVICE_UNAVAILABLE").into());
+            }
+        };
+        let now = Utc::now();
+        let previous = binding.metadata.reach.take();
+        let host = previous.and_then(|reach| reach.host).or_else(|| {
+            binding
+                .metadata
+                .service_url
+                .as_deref()
+                .and_then(|url| Url::parse(url).ok())
+                .and_then(|url| url.host_str().map(str::to_string))
+        });
+        binding.metadata.reach = Some(BindingReach {
+            kind: ReachKind::Server,
+            instance_slug: None,
+            instance_id: None,
+            workspace_id: None,
+            login: None,
+            host,
+            tool_count: Some(tool_count),
+            grounded_at: now,
+        });
+        binding.updated_at = now;
+        self.repo.save(&binding).await?;
+        Ok(binding)
+    }
+
     /// Whether `provider` names a remote server of this node.
     fn is_remote_server(&self, provider: &CredentialProvider) -> bool {
         self.remote_server(provider).is_some()
@@ -4015,6 +4107,11 @@ impl CredentialManagementService for StandardCredentialManagementService {
             .load_for(actor, binding_id, BindingAccess::Manage)
             .await?;
         if !self.is_remote_server(&binding.provider) {
+            if binding.credential_type == CredentialType::Secret
+                && binding.metadata.service_url.is_some()
+            {
+                return self.introspect_own_server(binding).await;
+            }
             return Err(CredentialError::NotARemoteServerBinding {
                 binding_id: binding_id.to_string(),
                 provider: binding.provider.to_string(),
