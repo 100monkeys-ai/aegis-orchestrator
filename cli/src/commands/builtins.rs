@@ -193,6 +193,10 @@ pub const BUILTIN_WORKFLOWS: &[(&str, &str)] = &[
         "provider-apply",
         include_str!("../../templates/workflows/provider-apply.yaml"),
     ),
+    (
+        "cloudflare-pages-deploy",
+        include_str!("../../templates/workflows/cloudflare-pages-deploy.yaml"),
+    ),
 ];
 
 /// All builtin templates that should be synced to disk.
@@ -3080,6 +3084,129 @@ mod tests {
             complaints.is_empty(),
             "AEGIS ADR-149 C2: carbon-deploy does not wait for the deploy run:\n{}",
             complaints.join("\n")
+        );
+    }
+
+    /// `cloudflare-pages-deploy` is a built-in any tenant runs to build a
+    /// static site from its Carbon Forge tree and publish it to its own
+    /// Cloudflare Pages project, with no git host in the loop. Everything
+    /// tenant-specific is an input: the project, the account, the build
+    /// command and image, the site and output directories, the branch and
+    /// the vault path of the token. The build reads no secret, so nothing it
+    /// runs sees the token; the deploy is one ContainerRun (the only kind that
+    /// reads a secret), on a fixed image, with wrangler from its own install
+    /// rather than the tree's, the token read from the secret the input names.
+    #[test]
+    fn cloudflare_pages_deploy_builds_without_the_token_and_deploys_with_it() {
+        let Some((_, yaml)) = BUILTIN_WORKFLOWS
+            .iter()
+            .find(|(n, _)| *n == "cloudflare-pages-deploy")
+        else {
+            let names: Vec<&str> = BUILTIN_WORKFLOWS.iter().map(|(n, _)| *n).collect();
+            panic!(
+                "cloudflare-pages-deploy is not registered; the built-in workflows are {names:?}"
+            );
+        };
+        aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser::parse_yaml(yaml)
+            .unwrap_or_else(|e| panic!("cloudflare-pages-deploy does not parse: {e}"));
+        let wf: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            wf["metadata"]["name"].as_str(),
+            Some("cloudflare-pages-deploy")
+        );
+        assert_eq!(wf["metadata"]["labels"]["builtin"].as_str(), Some("true"));
+
+        let schema = &wf["metadata"]["input_schema"];
+        let required: Vec<&str> = schema["required"]
+            .as_sequence()
+            .expect("required inputs")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for key in [
+            "project_name",
+            "account_id",
+            "api_token_secret",
+            "build_command",
+            "trees",
+        ] {
+            assert!(required.contains(&key), "{key} is not a required input");
+        }
+        for key in [
+            "branch",
+            "output_dir",
+            "site_dir",
+            "build_image",
+            "wrangler_version",
+            "commit_message",
+        ] {
+            assert_eq!(
+                schema["properties"][key]["type"].as_str(),
+                Some("string"),
+                "{key} is not an optional string input"
+            );
+        }
+
+        let states = &wf["spec"]["states"];
+        assert_eq!(wf["spec"]["initial_state"].as_str(), Some("BUILD"));
+        let build = &states["BUILD"];
+        let deploy = &states["DEPLOY"];
+        for (name, state) in [("BUILD", build), ("DEPLOY", deploy)] {
+            assert_eq!(state["kind"].as_str(), Some("ContainerRun"), "{name}");
+            assert_eq!(state["network_mode"].as_str(), Some("egress"), "{name}");
+            let mounts_tree = state["volumes"]
+                .as_sequence()
+                .is_some_and(|v| v.iter().any(|m| m["name"].as_str() == Some("tree")));
+            assert!(mounts_tree, "{name} does not mount the run's tree");
+        }
+
+        let secret_refs = |state: &serde_yaml::Value| -> Vec<String> {
+            state["env"]
+                .as_mapping()
+                .map(|env| {
+                    env.values()
+                        .filter_map(|v| v.as_str())
+                        .filter(|v| v.contains("((secret."))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert!(
+            secret_refs(build).is_empty(),
+            "the build step must read no secret: {:?}",
+            secret_refs(build)
+        );
+        assert_eq!(
+            deploy["env"]["CLOUDFLARE_API_TOKEN"].as_str(),
+            Some("((secret.{{{input.api_token_secret}}}))"),
+            "the deploy reads the token from the secret the input names"
+        );
+        assert_eq!(
+            secret_refs(deploy).len(),
+            1,
+            "the deploy reads exactly one secret"
+        );
+        assert!(
+            !deploy["image"].as_str().unwrap_or("{{").contains("{{"),
+            "the step holding the token runs a fixed image, not an input's"
+        );
+        let script = deploy["command"][0].as_str().expect("the deploy script");
+        assert!(
+            script.contains("/deploy/node_modules/.bin/wrangler pages deploy"),
+            "the deploy runs its own wrangler, never the tree's:\n{script}"
+        );
+        for terminal in ["COMPLETE", "BUILD_FAILED", "DEPLOY_FAILED"] {
+            assert_eq!(
+                states[terminal]["action"].as_str(),
+                Some("update_blackboard"),
+                "{terminal}"
+            );
+        }
+        assert_eq!(
+            states["COMPLETE"]["args"]["deployment_url"].as_str(),
+            Some("{{trim DEPLOY.output.stdout}}"),
+            "COMPLETE records the deployment's URL"
         );
     }
 }

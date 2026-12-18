@@ -1,0 +1,221 @@
+# Copyright (c) 2026 100monkeys.ai
+# SPDX-License-Identifier: AGPL-3.0
+#
+# Cloudflare Pages Deploy: build a static site from a Carbon Forge tree and
+# publish it to a Cloudflare Pages project, with no git host in the loop.
+#
+#   BUILD (ContainerRun, no secret) ─► DEPLOY (ContainerRun, the Pages token) ─► COMPLETE
+#      │ the build failed                │ wrangler failed
+#      ▼                                 ▼
+#   BUILD_FAILED                       DEPLOY_FAILED
+#
+# The run names its tree by the dispatch key `trees`, [{workspace, path,
+# revision}]: the revision (a trunk revision, or the one a cut names) is
+# materialized into the run's volume `tree`, every file checked against its
+# SHA-256, and both steps mount it at /workspace.
+#
+# BUILD copies the site directory to the container's own disk, runs the
+# build command there, and copies the output directory back into the tree
+# volume. It reads no secret: whatever the build runs (an npm install
+# script, a framework plugin) never sees the deploy token.
+#
+# DEPLOY installs the pinned wrangler in a directory of its own, not the
+# tree's node_modules, and runs `wrangler pages deploy` from the site
+# directory, so Pages Functions (functions/), _redirects, _headers and
+# wrangler.toml deploy as `wrangler pages deploy` deploys them anywhere. The
+# API token is the field your input names in your workspace's secrets/,
+# read for this step only and scrubbed from its output. Its stdout is the
+# deployment's URL, which COMPLETE records.
+
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+
+metadata:
+  name: "cloudflare-pages-deploy"
+  version: "1.0.0"
+  description: |-
+    Builds a static site from one of your Carbon Forge trees and publishes it
+    to one of your Cloudflare Pages projects. Name the tree's revision in
+    `trees`; the build runs with no secret, then the output is deployed with
+    the Pages API token you keep in your workspace's secrets. A production
+    deploy names the project's production branch; any other branch is a
+    preview. A revert is a deploy of an earlier revision.
+  labels:
+    builtin: "true"
+    category: "deployment"
+  input_schema:
+    type: object
+    properties:
+      project_name:
+        type: string
+        description: "The Cloudflare Pages project to deploy to."
+      account_id:
+        type: string
+        description: "The Cloudflare account that holds the project."
+      api_token_secret:
+        type: string
+        description: "Where your Cloudflare API token is, as PATH#FIELD under your workspace's secrets/ (e.g. cloudflare/pages-deploy#token). It needs Account > Cloudflare Pages: Edit on the account."
+      build_command:
+        type: string
+        description: "The shell command that builds the site, run in the site directory (e.g. npm ci && npm run build)."
+      branch:
+        type: string
+        description: "The Pages branch to deploy to: the project's production branch for production, any other name for a preview. Default main."
+      output_dir:
+        type: string
+        description: "The directory the build writes, relative to the site directory. Default out."
+      site_dir:
+        type: string
+        description: "The site's directory in the tree, relative to its root. Default . (the root)."
+      build_image:
+        type: string
+        description: "The container image the build runs in. Default node:24-bookworm."
+      wrangler_version:
+        type: string
+        description: "The wrangler version that deploys. Default 4.173.1."
+      commit_message:
+        type: string
+        description: "The message Cloudflare shows for the deployment. Default: the tree, its revision and this run."
+      trees:
+        type: array
+        description: "The tree to build: one entry of {workspace, path, revision}."
+        items:
+          type: object
+          properties:
+            workspace:
+              type: string
+            path:
+              type: string
+            revision:
+              type: integer
+          required:
+            - workspace
+            - path
+            - revision
+    required:
+      - project_name
+      - account_id
+      - api_token_secret
+      - build_command
+      - trees
+
+spec:
+  initial_state: BUILD
+
+  states:
+
+    # A path that is absolute or climbs out of the tree is refused before
+    # anything is built.
+    BUILD:
+      kind: ContainerRun
+      name: "Build the site"
+      image: '{{{default input.build_image "node:24-bookworm"}}}'
+      shell: true
+      command:
+        - |
+          set -eu
+          case "$SITE_DIR/$OUTPUT_DIR" in
+            /*|*..*) echo "site_dir and output_dir are paths inside the tree: $SITE_DIR, $OUTPUT_DIR" >&2; exit 2 ;;
+          esac
+          src="/workspace/$SITE_DIR"
+          [ -d "$src" ] || { echo "the tree has no directory $SITE_DIR" >&2; exit 2; }
+          rm -rf /build && mkdir -p /build && cp -a "$src/." /build/
+          cd /build
+          eval "$BUILD_COMMAND"
+          [ -d "$OUTPUT_DIR" ] || { echo "the build wrote no directory $OUTPUT_DIR" >&2; exit 1; }
+          rm -rf "$src/$OUTPUT_DIR"
+          mkdir -p "$(dirname "$src/$OUTPUT_DIR")"
+          cp -a "/build/$OUTPUT_DIR" "$src/$OUTPUT_DIR"
+      env:
+        BUILD_COMMAND: "{{{input.build_command}}}"
+        SITE_DIR: '{{{default input.site_dir "."}}}'
+        OUTPUT_DIR: '{{{default input.output_dir "out"}}}'
+      workdir: "/workspace"
+      volumes:
+        - name: tree
+          mount_path: "/workspace"
+      network_mode: egress
+      resources:
+        cpu: 2000
+        memory: "4Gi"
+        timeout: 1800s
+      transitions:
+        - condition: exit_code_zero
+          target: DEPLOY
+        - condition: exit_code_non_zero
+          target: BUILD_FAILED
+
+    # The image is fixed, and wrangler comes from its own install, never the
+    # tree's: the token reaches only the pinned wrangler.
+    DEPLOY:
+      kind: ContainerRun
+      name: "Deploy to Cloudflare Pages"
+      image: "node:24-bookworm-slim"
+      shell: true
+      command:
+        - |
+          set -eu
+          mkdir -p /deploy
+          (cd /deploy && npm install --no-save --no-audit --no-fund --loglevel=error "wrangler@$WRANGLER_VERSION" >&2)
+          cd "/workspace/$SITE_DIR"
+          /deploy/node_modules/.bin/wrangler pages deploy "$OUTPUT_DIR" \
+            --project-name "$PAGES_PROJECT" \
+            --branch "$PAGES_BRANCH" \
+            --commit-message "$COMMIT_MESSAGE" \
+            --commit-dirty=true > /tmp/wrangler.log 2>&1 || { cat /tmp/wrangler.log >&2; exit 1; }
+          cat /tmp/wrangler.log >&2
+          grep -o 'https://[^ ]*\.pages\.dev[^ ]*' /tmp/wrangler.log | tail -n 1
+      env:
+        CLOUDFLARE_API_TOKEN: "((secret.{{{input.api_token_secret}}}))"
+        CLOUDFLARE_ACCOUNT_ID: "{{{input.account_id}}}"
+        PAGES_PROJECT: "{{{input.project_name}}}"
+        PAGES_BRANCH: '{{{default input.branch "main"}}}'
+        SITE_DIR: '{{{default input.site_dir "."}}}'
+        OUTPUT_DIR: '{{{default input.output_dir "out"}}}'
+        WRANGLER_VERSION: '{{{default input.wrangler_version "4.173.1"}}}'
+        COMMIT_MESSAGE: '{{{default input.commit_message "AEGIS cloudflare-pages-deploy"}}}'
+      workdir: "/workspace"
+      volumes:
+        - name: tree
+          mount_path: "/workspace"
+          read_only: true
+      network_mode: egress
+      resources:
+        cpu: 1000
+        memory: "2Gi"
+        timeout: 900s
+      transitions:
+        - condition: exit_code_zero
+          target: COMPLETE
+        - condition: exit_code_non_zero
+          target: DEPLOY_FAILED
+
+    COMPLETE:
+      kind: Action
+      action: update_blackboard
+      args:
+        outcome: "complete"
+        project_name: "{{input.project_name}}"
+        branch: '{{default input.branch "main"}}'
+        deployment_url: "{{trim DEPLOY.output.stdout}}"
+        sentence: ""
+      transitions: []
+
+    BUILD_FAILED:
+      kind: Action
+      action: update_blackboard
+      args:
+        outcome: "build_failed"
+        project_name: "{{input.project_name}}"
+        sentence: "{{{BUILD.output.stderr}}}"
+      transitions: []
+
+    DEPLOY_FAILED:
+      kind: Action
+      action: update_blackboard
+      args:
+        outcome: "deploy_failed"
+        project_name: "{{input.project_name}}"
+        branch: '{{default input.branch "main"}}'
+        sentence: "{{{DEPLOY.output.stderr}}}"
+      transitions: []
