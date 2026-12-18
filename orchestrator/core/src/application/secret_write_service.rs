@@ -5,23 +5,31 @@
 //! `/v1/workspace-secrets` and `/v1/host-state-secrets` routes write.
 //!
 //! A write's value never travels with its approval request. When the call
-//! arrives it is taken out of the arguments and held here, in memory only,
-//! under a random hold id the stored request names beside the value's length
-//! and SHA-256 fingerprint. It is written when its person approves the
-//! request, and dropped when the request is denied, refused by a standing
-//! deny, or expires, or when the hold outlives the request's time to wait.
+//! arrives it is taken out of the arguments and staged in the tenant's own
+//! vault, at a staging path keyed by a random hold id
+//! (`pending-secret-writes/<hold>`, under `users/<u->/` for a person's
+//! tenant), outside every path the secret stores list or read. The stored
+//! request names the hold beside the value's length and SHA-256
+//! fingerprint. Whichever node takes the person's answer completes it: the
+//! value is written on approval, and its staging entry is deleted on every
+//! terminal outcome (written, denied, refused by a standing deny, expired).
+//! A staged value orphaned past the request's time to wait is swept.
+//! Secret values live only in the vault, never in Postgres, sealed or not.
 //! Nothing here logs, returns or stores a value anywhere but the vault.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::application::tool_approval_service::HeldValues;
-use crate::domain::secrets::{AccessContext, SecretPath, SecretsError, SensitiveString};
+use crate::domain::secrets::{
+    AccessContext, SecretPath, SecretStore, SecretsError, SensitiveString,
+};
 use crate::domain::shared_kernel::TenantId;
 use crate::domain::tool_approval::{ToolApprovalRequest, PENDING_APPROVAL_TTL_HOURS};
 use crate::infrastructure::secrets_manager::SecretsManager;
@@ -111,70 +119,151 @@ pub fn fingerprint(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }
 
-struct Held {
-    tenant: TenantId,
-    person: String,
-    value: SensitiveString,
-    at: Instant,
+/// The staging area under a tenant's vault, where a write's value waits for
+/// its person's answer: outside `secrets/` and `host-states/`, so neither
+/// store lists or reads it.
+const STAGING: &str = "pending-secret-writes";
+
+/// The staging area of `tenant`, its path ending in `/`.
+pub fn staging_root(tenant: &TenantId) -> SecretPath {
+    let inner = if tenant.as_str().starts_with("u-") {
+        format!("users/{}/{STAGING}/", tenant.as_str())
+    } else {
+        format!("{STAGING}/")
+    };
+    SecretPath::for_tenant(tenant.clone(), "kv", inner)
 }
 
+/// Where the value held under `id` is staged in `tenant`'s vault.
+pub fn staging_path(tenant: &TenantId, id: Uuid) -> SecretPath {
+    let mut at = staging_root(tenant);
+    at.path.push_str(&id.to_string());
+    at
+}
+
+const STAGED_VALUE: &str = "value";
+const STAGED_PERSON: &str = "person";
+const STAGED_AT: &str = "held_at";
+
 /// The tenant's secrets for the `aegis.secret.*` tools, and the values of
-/// writes waiting for their person.
+/// writes waiting for their person, staged in the tenant's vault.
 pub struct SecretWriteService {
     secrets: Arc<SecretsManager>,
-    held: Mutex<HashMap<Uuid, Held>>,
-    hold_for: Duration,
+    hold_for: chrono::Duration,
 }
 
 impl SecretWriteService {
     pub fn new(secrets: Arc<SecretsManager>) -> Self {
         Self {
             secrets,
-            held: Mutex::new(HashMap::new()),
-            hold_for: Duration::from_secs(PENDING_APPROVAL_TTL_HOURS as u64 * 3600),
+            hold_for: chrono::Duration::hours(PENDING_APPROVAL_TTL_HOURS),
         }
     }
 
-    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Held>> {
-        let mut held = self
-            .held
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let hold_for = self.hold_for;
-        held.retain(|_, h| h.at.elapsed() < hold_for);
-        held
+    /// The vault itself, past the read cache: a staged value is never
+    /// cached on a node.
+    fn vault(&self) -> Arc<dyn SecretStore> {
+        self.secrets.secret_store()
     }
 
-    /// Hold `value` for `person`'s write in `tenant`, answering its hold id.
-    pub fn hold(&self, tenant: &TenantId, person: &str, value: SensitiveString) -> Uuid {
+    /// Stage `value` for `person`'s write in `tenant`, answering its hold
+    /// id. Values of `tenant`'s staged past their time are swept first.
+    pub async fn hold(
+        &self,
+        tenant: &TenantId,
+        person: &str,
+        value: SensitiveString,
+    ) -> Result<Uuid, String> {
+        self.sweep(tenant, Utc::now()).await;
         let id = Uuid::new_v4();
-        self.held().insert(
-            id,
-            Held {
-                tenant: tenant.clone(),
-                person: person.to_string(),
-                value,
-                at: Instant::now(),
-            },
-        );
-        id
+        let at = staging_path(tenant, id);
+        let staged = HashMap::from([
+            (STAGED_VALUE.to_string(), value),
+            (STAGED_PERSON.to_string(), SensitiveString::new(person)),
+            (
+                STAGED_AT.to_string(),
+                SensitiveString::new(Utc::now().to_rfc3339()),
+            ),
+        ]);
+        self.vault()
+            .write(&at.effective_mount(), &at.path, staged)
+            .await
+            .map_err(|_| "the value could not be held for its person's answer".to_string())?;
+        Ok(id)
     }
 
-    /// Take the value held under `id`, only for the tenant and person it was
-    /// held for; it is held no longer either way.
-    pub fn take(&self, id: Uuid, tenant: &TenantId, person: &str) -> Option<SensitiveString> {
-        let held = self.held().remove(&id)?;
-        (held.tenant == *tenant && held.person == person).then_some(held.value)
+    /// Take the value staged under `id` in `tenant`, only for the person it
+    /// was held for; it is staged no longer either way.
+    pub async fn take(&self, id: Uuid, tenant: &TenantId, person: &str) -> Option<SensitiveString> {
+        let at = staging_path(tenant, id);
+        let mut staged = self
+            .vault()
+            .read(&at.effective_mount(), &at.path)
+            .await
+            .ok()?;
+        self.discard_hold(tenant, id).await;
+        let held_for = staged.get(STAGED_PERSON).map(|p| p.expose().to_string());
+        (held_for.as_deref() == Some(person))
+            .then(|| staged.remove(STAGED_VALUE))
+            .flatten()
     }
 
-    /// Drop the value held under `id`, if any.
-    pub fn discard_hold(&self, id: Uuid) {
-        self.held().remove(&id);
+    /// Delete the value staged under `id` in `tenant`, if any.
+    pub async fn discard_hold(&self, tenant: &TenantId, id: Uuid) {
+        let at = staging_path(tenant, id);
+        match self.vault().delete(&at.effective_mount(), &at.path).await {
+            Ok(()) | Err(SecretsError::SecretNotFound { .. }) => {}
+            Err(e) => tracing::warn!(
+                tenant = %tenant.as_str(),
+                hold = %id,
+                error = %e,
+                "A staged secret value could not be deleted; the sweep retries it"
+            ),
+        }
     }
 
-    /// How many values are held now.
-    pub fn held_count(&self) -> usize {
-        self.held().len()
+    /// The hold ids staged in `tenant` now.
+    async fn staged_ids(&self, tenant: &TenantId) -> Vec<Uuid> {
+        let root = staging_root(tenant);
+        self.vault()
+            .list(&root.effective_mount(), &root.path)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| {
+                let name = p.strip_prefix(root.path.as_str()).unwrap_or(p);
+                Uuid::parse_str(name.trim_end_matches('/')).ok()
+            })
+            .collect()
+    }
+
+    /// How many values are staged in `tenant` now.
+    pub async fn held_count(&self, tenant: &TenantId) -> usize {
+        self.staged_ids(tenant).await.len()
+    }
+
+    /// Delete every value staged in `tenant` longer than a request waits,
+    /// as of `now`, and any staged entry whose time cannot be read: an
+    /// orphan, its request settled without its deletion, or never stored.
+    /// Answers how many were deleted.
+    pub async fn sweep(&self, tenant: &TenantId, now: DateTime<Utc>) -> usize {
+        let mut swept = 0;
+        for id in self.staged_ids(tenant).await {
+            let at = staging_path(tenant, id);
+            let held_at = match self.vault().read(&at.effective_mount(), &at.path).await {
+                Ok(staged) => staged
+                    .get(STAGED_AT)
+                    .and_then(|t| DateTime::parse_from_rfc3339(t.expose()).ok())
+                    .map(|t| t.with_timezone(&Utc)),
+                Err(SecretsError::SecretNotFound { .. }) => continue,
+                Err(_) => continue,
+            };
+            if held_at.is_none_or(|t| now - t >= self.hold_for) {
+                self.discard_hold(tenant, id).await;
+                swept += 1;
+            }
+        }
+        swept
     }
 
     /// Write `value` as `field` of `path` in `tenant`'s `store`, keeping the
@@ -319,16 +408,29 @@ impl SecretWriteService {
     }
 }
 
+#[async_trait]
 impl HeldValues for SecretWriteService {
-    /// A write settled without running: its value is dropped.
-    fn discard(&self, request: &ToolApprovalRequest) {
+    /// A write settled without running: its staged value is deleted.
+    async fn discard(&self, request: &ToolApprovalRequest) {
         if let Some(id) = request
             .arguments
             .get(VALUE_HOLD_ARGUMENT)
             .and_then(Value::as_str)
             .and_then(|id| Uuid::parse_str(id).ok())
         {
-            self.discard_hold(id);
+            self.discard_hold(&request.tenant_id, id).await;
+        }
+    }
+
+    /// Orphans staged in `tenant` past their time are deleted.
+    async fn sweep(&self, tenant: &TenantId, now: DateTime<Utc>) {
+        let swept = SecretWriteService::sweep(self, tenant, now).await;
+        if swept > 0 {
+            tracing::info!(
+                tenant = %tenant.as_str(),
+                swept,
+                "Deleted staged secret values past their time"
+            );
         }
     }
 }

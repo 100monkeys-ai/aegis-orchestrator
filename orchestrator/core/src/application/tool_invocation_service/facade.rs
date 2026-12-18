@@ -968,12 +968,14 @@ impl ToolInvocationService {
         // 4e. A secret's write: its value is taken out of the arguments here,
         // before the audit, the events, the judge or the gate see them, and
         // held for its person's answer.
-        let secret_hold = self.hold_secret_value(
-            &tool_name,
-            &mut args,
-            &tenant_id,
-            session.user_id.as_deref(),
-        )?;
+        let secret_hold = self
+            .hold_secret_value(
+                &tool_name,
+                &mut args,
+                &tenant_id,
+                session.user_id.as_deref(),
+            )
+            .await?;
 
         // 5. Build caller identity from the session's user_id, if present.
         let seal_caller_identity: Option<crate::domain::iam::UserIdentity> = session
@@ -1017,7 +1019,7 @@ impl ToolInvocationService {
                 .audit_escalated_call(escalation, &tool_name, &args, &tenant_scope)
                 .await
             {
-                self.discard_secret_hold(secret_hold);
+                self.discard_secret_hold(&tenant_id, secret_hold).await;
                 return Err(e);
             }
         }
@@ -1039,7 +1041,8 @@ impl ToolInvocationService {
                 call_profile,
             )
             .await;
-        self.settle_secret_hold(secret_hold, &result);
+        self.settle_secret_hold(&tenant_id, secret_hold, &result)
+            .await;
         let result = result?;
 
         // 5. Map ToolInvocationResult to Value for SEAL return type.

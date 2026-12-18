@@ -6,9 +6,10 @@
 //! `/v1/host-state-secrets` routes write. A value is never read back.
 //!
 //! A write's value is taken out of the call's arguments as the call arrives,
-//! before anything records them, and held in memory (`SecretWriteService`);
-//! the call goes on carrying the value's length, its SHA-256 fingerprint and
-//! the hold's id. A write or a delete runs only on its person's answer to
+//! before anything records them, and staged in the tenant's vault under a
+//! hold id (`SecretWriteService`), so any node can complete the answer; the
+//! call goes on carrying the value's length, its SHA-256 fingerprint and the
+//! hold's id. A write or a delete runs only on its person's answer to
 //! its approval request, on every call: reached any other way it changes
 //! nothing.
 
@@ -62,7 +63,7 @@ impl ToolInvocationService {
     /// anything records them: hold it, and leave its length, its SHA-256
     /// fingerprint and the hold's id in its place. A malformed write is
     /// refused before anything is held; any other tool is unchanged.
-    pub(super) fn hold_secret_value(
+    pub(super) async fn hold_secret_value(
         &self,
         tool_name: &str,
         args: &mut Value,
@@ -116,15 +117,19 @@ impl ToolInvocationService {
         }
         map.insert("length".to_string(), json!(length));
         map.insert("sha256".to_string(), json!(fingerprint(value.expose())));
-        let hold = service.hold(tenant, person, value);
+        let hold = service
+            .hold(tenant, person, value)
+            .await
+            .map_err(SealSessionError::InvalidArguments)?;
         map.insert(VALUE_HOLD_ARGUMENT.to_string(), json!(hold.to_string()));
         Ok(Some(hold))
     }
 
     /// Drop a held value unless its call was stored pending its person's
     /// answer: a refused, failed or otherwise answered write keeps nothing.
-    pub(super) fn settle_secret_hold<E>(
+    pub(super) async fn settle_secret_hold<E>(
         &self,
+        tenant: &TenantId,
         hold: Option<uuid::Uuid>,
         outcome: &std::result::Result<ToolInvocationResult, E>,
     ) {
@@ -138,14 +143,14 @@ impl ToolInvocationService {
             _ => false,
         };
         if !pending {
-            service.discard_hold(hold);
+            service.discard_hold(tenant, hold).await;
         }
     }
 
     /// Drop a held value whose call went no further.
-    pub(super) fn discard_secret_hold(&self, hold: Option<uuid::Uuid>) {
+    pub(super) async fn discard_secret_hold(&self, tenant: &TenantId, hold: Option<uuid::Uuid>) {
         if let (Some(hold), Some(service)) = (hold, self.secret_writes.as_ref()) {
-            service.discard_hold(hold);
+            service.discard_hold(tenant, hold).await;
         }
     }
 
@@ -214,14 +219,17 @@ impl ToolInvocationService {
             }));
         }
         let field = arg_str(args, "field").unwrap_or_default();
-        let value = arg_str(args, VALUE_HOLD_ARGUMENT)
+        let held = match arg_str(args, VALUE_HOLD_ARGUMENT)
             .and_then(|id| uuid::Uuid::parse_str(id).ok())
-            .and_then(|id| service.take(id, tenant, &request.user_sub))
-            .ok_or_else(|| {
-                "the value of this write is no longer held (the node that took it restarted, \
-                 or another node took the answer); nothing was written: send the write again"
-                    .to_string()
-            })?;
+        {
+            Some(id) => service.take(id, tenant, &request.user_sub).await,
+            None => None,
+        };
+        let value = held.ok_or_else(|| {
+            "the value of this write is no longer held (it outlived its request, or was \
+             already settled); nothing was written: send the write again"
+                .to_string()
+        })?;
         service.write(tenant, store, path, field, value).await?;
         Ok(json!({
             "written": true,

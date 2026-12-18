@@ -818,14 +818,18 @@ pub trait SecretStore: Send + Sync {
         Ok(())
     }
 
-    /// Delete a secret at `engine/path` from the KV store.
+    /// Delete the secret at `engine/path` from the KV store: with every
+    /// version and its metadata, so it is neither read nor listed. A secret
+    /// that is not there is already deleted.
     ///
-    /// Default implementation is a no-op so that test and dev stores do not need
-    /// to implement deletion logic. The production `OpenBaoSecretStore` overrides
-    /// this to issue the appropriate KV delete API call.
+    /// The default refuses, so a store that cannot delete never answers a
+    /// delete it did not make. The production `OpenBaoSecretStore` and the
+    /// in-memory stores override it.
     async fn delete(&self, engine: &str, path: &str) -> Result<(), SecretsError> {
         let _ = (engine, path);
-        Ok(())
+        Err(SecretsError::ConfigError(
+            "this secret store does not delete secrets".to_string(),
+        ))
     }
 
     /// The paths directly under `prefix` in the KV v2 engine `engine`, as

@@ -509,6 +509,56 @@ async fn the_sweep_expires_only_requests_pending_72_hours() {
     db.remove().await;
 }
 
+/// The held-values sweep visits each tenant with a request since its
+/// lookback, once, and no tenant whose requests are all older.
+#[tokio::test]
+async fn the_tenants_with_requests_since_a_time_are_each_answered_once() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let svc = service(&db.pool);
+    let old = pending_id(gate(&svc, USER, "outbound.send", &json!({"account": "b-1"})).await);
+    let other = pending_id(gate(&svc, USER, "outbound.send", &json!({"account": "b-2"})).await);
+    pending_id(gate(&svc, USER, "outbound.send", &json!({"account": "b-3"})).await);
+    pending_id(gate(&svc, USER, "outbound.send", &json!({"account": "b-4"})).await);
+    let old_tenant = TenantId::for_consumer_user("user-old").unwrap();
+    let other_tenant = TenantId::for_consumer_user("user-other").unwrap();
+    for (id, moved_to, age) in [
+        (old, &old_tenant, "30 days"),
+        (other, &other_tenant, "1 hour"),
+    ] {
+        sqlx::query(&format!(
+            "UPDATE tool_approval_requests SET tenant_id = $2, \
+             created_at = now() - interval '{age}' WHERE id = $1"
+        ))
+        .bind(id.0)
+        .bind(moved_to.as_str())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    let mut tenants: Vec<String> = repo(&db.pool)
+        .tenants_with_requests_since(chrono::Utc::now() - chrono::Duration::days(7))
+        .await
+        .unwrap()
+        .iter()
+        .map(|t| t.as_str().to_string())
+        .collect();
+    tenants.sort();
+
+    let mut expected = vec![
+        tenant().as_str().to_string(),
+        other_tenant.as_str().to_string(),
+    ];
+    expected.sort();
+    assert_eq!(
+        tenants, expected,
+        "the tenant of only an old request: {old_tenant:?}"
+    );
+    db.remove().await;
+}
+
 /// Migration 036 applied again over a migrated schema, with rows in it,
 /// changes nothing.
 #[tokio::test]

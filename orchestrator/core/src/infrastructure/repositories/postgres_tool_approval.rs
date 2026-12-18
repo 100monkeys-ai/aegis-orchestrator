@@ -544,6 +544,19 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         ))
     }
 
+    async fn tenants_with_requests_since(
+        &self,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<TenantId>, RepositoryError> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT DISTINCT tenant_id FROM tool_approval_requests WHERE created_at >= $1",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(|(t,)| tenant(t)).collect()
+    }
+
     async fn decide_pending(
         &self,
         id: ToolApprovalId,
@@ -889,6 +902,19 @@ impl ToolApprovalRepository for InMemoryToolApprovalRepository {
                 .cloned()
                 .collect(),
         ))
+    }
+
+    async fn tenants_with_requests_since(
+        &self,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<TenantId>, RepositoryError> {
+        let mut tenants: Vec<TenantId> = Vec::new();
+        for r in self.requests.read().await.values() {
+            if r.created_at >= since && !tenants.contains(&r.tenant_id) {
+                tenants.push(r.tenant_id.clone());
+            }
+        }
+        Ok(tenants)
     }
 
     async fn decide_pending(

@@ -147,10 +147,18 @@ pub enum GateOutcome {
 /// What a gated call holds outside its stored request while it waits, such
 /// as the value of a secret's write, which is never stored with the request:
 /// discarded when the request is settled without running (denied, refused
-/// by a standing deny, or expired).
+/// by a standing deny, or expired), on whichever node settles it, and swept
+/// when it outlives its request.
+#[async_trait]
 pub trait HeldValues: Send + Sync {
-    fn discard(&self, request: &ToolApprovalRequest);
+    async fn discard(&self, request: &ToolApprovalRequest);
+    /// Drop what `tenant`'s calls still hold past their time, as of `now`.
+    async fn sweep(&self, tenant: &TenantId, now: DateTime<Utc>);
 }
+
+/// How far back the sweep looks for tenants whose calls may have held
+/// something: past a request's time to wait, with room for retries.
+const HELD_SWEEP_LOOKBACK_HOURS: i64 = PENDING_APPROVAL_TTL_HOURS + 96;
 
 #[async_trait]
 pub trait ApprovedCallRunner: Send + Sync {
@@ -185,9 +193,9 @@ impl ToolApprovalService {
         self
     }
 
-    fn discard_held(&self, request: &ToolApprovalRequest) {
+    async fn discard_held(&self, request: &ToolApprovalRequest) {
         if let Some(held) = &self.held {
-            held.discard(request);
+            held.discard(request).await;
         }
     }
 
@@ -262,7 +270,7 @@ impl ToolApprovalService {
             request.policy_id = Some(policy.id);
             request.decided_at = Some(now);
             self.repo.insert_request(&request).await?;
-            self.discard_held(&request);
+            self.discard_held(&request).await;
             tracing::info!(
                 approval_id = %request.id,
                 policy_id = %policy.id,
@@ -393,7 +401,7 @@ impl ToolApprovalService {
                 {
                     self.publish_decided(&expired);
                 }
-                self.discard_held(&request);
+                self.discard_held(&request).await;
                 return Err(ToolApprovalError::Expired);
             }
             ToolApprovalStatus::Pending => {}
@@ -416,7 +424,7 @@ impl ToolApprovalService {
         };
         self.publish_decided(&decided);
         if !decision.runs_the_call() {
-            self.discard_held(&decided);
+            self.discard_held(&decided).await;
         }
 
         if let Some(effect) = decision.policy_effect() {
@@ -494,7 +502,7 @@ impl ToolApprovalService {
         let expired = self.repo.expire_pending_before(cutoff, now).await?;
         for request in &expired {
             self.publish_decided(request);
-            self.discard_held(request);
+            self.discard_held(request).await;
         }
         Ok(expired.len())
     }
@@ -503,10 +511,30 @@ impl ToolApprovalService {
     /// `tool-approval-expiry` cluster duty runs it every
     /// [`EXPIRY_SWEEP_INTERVAL`] (ADR-152 D2).
     pub async fn sweep_expired(&self) {
-        match self.expire_stale(Utc::now()).await {
+        self.sweep_at(Utc::now()).await;
+    }
+
+    /// One expiry sweep as of `now`: expire stale requests, dropping what
+    /// they held, then drop what any tenant's calls still hold past their
+    /// time (an orphan: its request settled without its discard, or never
+    /// stored).
+    pub async fn sweep_at(&self, now: DateTime<Utc>) {
+        match self.expire_stale(now).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(expired = n, "Expired stale tool approval requests"),
             Err(e) => tracing::warn!(error = %e, "Tool approval expiry sweep failed"),
+        }
+        let Some(held) = &self.held else {
+            return;
+        };
+        let since = now - chrono::Duration::hours(HELD_SWEEP_LOOKBACK_HOURS);
+        match self.repo.tenants_with_requests_since(since).await {
+            Ok(tenants) => {
+                for tenant in tenants {
+                    held.sweep(&tenant, now).await;
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "Held values sweep could not list tenants"),
         }
     }
 
