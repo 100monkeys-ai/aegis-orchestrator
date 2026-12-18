@@ -17,6 +17,7 @@
 //! - **Purpose:** Implements internal responsibilities for nfs gateway
 
 use crate::application::storage_router::StorageRouter;
+use crate::application::volume_leases::VolumeLeases;
 use crate::domain::{
     events::StorageEvent,
     execution::ExecutionId,
@@ -112,6 +113,9 @@ pub struct NfsVolumeRegistry {
     /// each was marked; kept for [`GIT_STEP_RETENTION`] so events raised
     /// under a step and persisted after it ended still find their owner.
     git_steps: Arc<RwLock<HashMap<ExecutionId, std::time::Instant>>>,
+    /// This host's volume leases, once the node has joined a cluster: every
+    /// registration holds its volume's (ADR-036 Updates, storage step 3a).
+    leases: Arc<std::sync::OnceLock<Arc<VolumeLeases>>>,
 }
 
 /// How long a git step's id is known as one after it was marked.
@@ -150,6 +154,27 @@ impl NfsVolumeRegistry {
             mounts: Arc::new(RwLock::new(HashMap::new())),
             sequence: Arc::new(AtomicU64::new(0)),
             git_steps: Arc::new(RwLock::new(HashMap::new())),
+            leases: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    /// Hold `leases` for every registration from now on. Called once, at
+    /// startup, before any registration arrives; a second call is ignored.
+    pub fn hold_leases(&self, leases: Arc<VolumeLeases>) {
+        let _ = self.leases.set(leases);
+    }
+
+    fn entered(&self, volume_id: VolumeId) {
+        if let Some(leases) = self.leases.get() {
+            leases.enter(volume_id);
+        }
+    }
+
+    fn left(&self, volume_id: VolumeId, times: usize) {
+        if let Some(leases) = self.leases.get() {
+            for _ in 0..times {
+                leases.leave(volume_id);
+            }
         }
     }
 
@@ -197,10 +222,13 @@ impl NfsVolumeRegistry {
             .or_default()
             .insert(context.mount_point.clone(), volume_id);
         self.contexts.write().insert(volume_id, context.clone());
-        registrations.insert(
+        let replaced = registrations.insert(
             (volume_id, execution_id),
             HeldRegistration { context, sequence },
         );
+        if replaced.is_none() {
+            self.entered(volume_id);
+        }
         debug!(
             "Registered NFS volume context: volume_id={}, execution_id={}",
             volume_id, execution_id
@@ -211,7 +239,9 @@ impl NfsVolumeRegistry {
     /// the executions that registered them, so a path under one is refused.
     pub fn deregister(&self, volume_id: VolumeId) {
         let mut registrations = self.registrations.write();
+        let before = registrations.len();
         registrations.retain(|(volume, _), _| *volume != volume_id);
+        self.left(volume_id, before - registrations.len());
         self.contexts.write().remove(&volume_id);
         debug!("Deregistered NFS volume context: volume_id={}", volume_id);
     }
@@ -229,6 +259,7 @@ impl NfsVolumeRegistry {
             .collect();
         for volume_id in &released {
             registrations.remove(&(*volume_id, execution_id));
+            self.left(*volume_id, 1);
         }
         {
             let mut contexts = self.contexts.write();
@@ -671,6 +702,60 @@ mod tests {
             mount_point: PathBuf::from(mount_point),
             remote_path: String::new(),
         }
+    }
+
+    /// The volume leases follow the registrations: a volume's lease is held
+    /// while any registration of it is on this host, a re-registration takes
+    /// no second hold, and the last registration's removal gives it up
+    /// (ADR-036 Updates, storage step 3a).
+    #[tokio::test]
+    async fn the_registrations_hold_their_volumes_leases() {
+        use crate::application::volume_leases::{VolumeLeases, WriteMode};
+        use crate::domain::volume_lease::LeaseHolder;
+        use crate::infrastructure::repositories::postgres_volume_lease::InMemoryVolumeLeaseRepository;
+
+        let registry = NfsVolumeRegistry::new();
+        let leases = Arc::new(VolumeLeases::new(
+            Arc::new(InMemoryVolumeLeaseRepository::new()),
+            LeaseHolder {
+                node_id: uuid::Uuid::from_u128(1),
+                incarnation: 1,
+            },
+        ));
+        registry.hold_leases(leases.clone());
+        let (volume, other_volume) = (VolumeId::new(), VolumeId::new());
+        let (step, other) = (ExecutionId::new(), ExecutionId::new());
+
+        registry.register(registration(volume, step, "/workspace"));
+        registry.register(registration(volume, step, "/workspace"));
+        registry.register(registration(volume, other, "/workspace"));
+        registry.register(registration(other_volume, other, "/other"));
+        leases.reconcile().await;
+        assert!(matches!(leases.mode(volume), WriteMode::WriteBack(_)));
+        assert_eq!(leases.held(), 2);
+
+        registry.deregister_execution(step);
+        leases.reconcile().await;
+        assert!(
+            matches!(leases.mode(volume), WriteMode::WriteBack(_)),
+            "another execution still holds the volume"
+        );
+
+        registry.deregister_execution(other);
+        leases.reconcile().await;
+        assert_eq!(leases.mode(volume), WriteMode::WriteThrough);
+        assert_eq!(leases.held(), 0);
+
+        registry.register(registration(volume, step, "/workspace"));
+        registry.register(registration(volume, other, "/workspace"));
+        leases.reconcile().await;
+        registry.deregister(volume);
+        leases.reconcile().await;
+        assert_eq!(
+            leases.held(),
+            0,
+            "deregistering the volume gives its lease up"
+        );
     }
 
     /// A registration's sequence names that registration alone: AegisFSAL

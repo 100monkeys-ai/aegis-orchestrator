@@ -108,6 +108,7 @@ pub mod validation;
 pub mod vault_audit;
 pub mod vision;
 pub mod volume;
+pub mod volume_lease;
 pub mod volume_usage;
 pub mod webhook_source;
 pub mod workflow;

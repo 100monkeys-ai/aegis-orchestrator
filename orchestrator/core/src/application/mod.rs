@@ -100,6 +100,7 @@ pub mod tenant_onboarding;
 pub mod tenant_provisioning;
 pub mod tenant_quota;
 pub mod user_volume_service;
+pub mod volume_leases;
 pub mod volume_manager;
 pub mod workflow_scope;
 
