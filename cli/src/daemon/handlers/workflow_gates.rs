@@ -481,6 +481,7 @@ pub(crate) async fn list_workflow_gates_handler(
     workspace: Option<Extension<TenantId>>,
     Query(query): Query<GatesQuery>,
 ) -> Result<Json<Value>, Refusal> {
+    let began = std::time::Instant::now();
     scope_guard.require("workflow:read")?;
     let identity = identity
         .as_deref()
@@ -590,6 +591,7 @@ pub(crate) async fn list_workflow_gates_handler(
     if let Some(next) = next {
         body["next"] = Value::String(next);
     }
+    aegis_orchestrator_core::infrastructure::server_timing::close_handler(began);
     Ok(Json(body))
 }
 

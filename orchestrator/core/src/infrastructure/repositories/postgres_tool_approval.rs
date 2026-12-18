@@ -374,10 +374,13 @@ impl PostgresToolApprovalRepository {
         }
         for (key, fields) in sealed {
             let ciphertexts: Vec<String> = fields.iter().map(|(_, _, c)| c.clone()).collect();
-            let opened = self
-                .secrets
-                .decrypt_batch(&key, &ciphertexts)
-                .await
+            let began = std::time::Instant::now();
+            let opened = self.secrets.decrypt_batch(&key, &ciphertexts).await;
+            crate::infrastructure::server_timing::record(
+                crate::infrastructure::server_timing::DECRYPT,
+                began.elapsed(),
+            );
+            let opened = opened
                 .map_err(|e| RepositoryError::Database(format!("unseal approval requests: {e}")))?;
             if opened.len() != fields.len() {
                 return Err(RepositoryError::Database(

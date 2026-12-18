@@ -606,23 +606,31 @@ pub(crate) fn apply_request_auth_layers(
     iam_service: Option<Arc<dyn IdentityProvider>>,
     person_tiers: Option<Arc<dyn PersonTiers>>,
 ) -> Router {
+    use aegis_orchestrator_core::infrastructure::server_timing;
+    // Each `mark_*` sits just inside the layer it times, closing that
+    // layer's stage when the request reaches it; `server_timing_layer` is
+    // outermost and writes the header for a handler that publishes one.
+    let router = router.layer(middleware::from_fn(server_timing::mark_tenant));
     let router = router.layer(middleware::from_fn_with_state(
         tenant_state,
         aegis_orchestrator_core::presentation::tenant_middleware::tenant_context_middleware,
     ));
+    let router = router.layer(middleware::from_fn(server_timing::mark_tier));
     let router = router.layer(middleware::from_fn_with_state(
         person_tiers,
         hold_identity_to_person_tier,
     ));
+    let router = router.layer(middleware::from_fn(server_timing::mark_auth));
 
-    if let Some(iam_service) = iam_service {
+    let router = if let Some(iam_service) = iam_service {
         router.layer(middleware::from_fn_with_state(
             iam_service,
             aegis_orchestrator_core::presentation::keycloak_auth::iam_auth_middleware,
         ))
     } else {
         router
-    }
+    };
+    router.layer(middleware::from_fn(server_timing::server_timing_layer))
 }
 
 /// Hold the request's consumer identity to its person's tier (AEGIS ADR-081,

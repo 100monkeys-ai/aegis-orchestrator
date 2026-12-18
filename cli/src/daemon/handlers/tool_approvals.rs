@@ -213,6 +213,7 @@ pub(crate) async fn list_tool_approvals_handler(
     tenant: Option<Extension<TenantId>>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, Refusal> {
+    let began = std::time::Instant::now();
     scope_guard.require("tool_approval:read")?;
     let caller = caller(identity.as_deref(), tenant.as_deref())?;
     let service = service(&state)?;
@@ -269,6 +270,7 @@ pub(crate) async fn list_tool_approvals_handler(
     if let Some(next) = next {
         body["next"] = Value::String(next);
     }
+    aegis_orchestrator_core::infrastructure::server_timing::close_handler(began);
     Ok(Json(body))
 }
 
@@ -348,7 +350,7 @@ mod tests {
 
     use super::{tool_approvals_router, ToolApprovalsState};
     use crate::daemon::handlers::test_support::{
-        consumer, identity_provider, operator, send, serve, service_account,
+        consumer, identity_provider, operator, send, send_with_headers, serve, service_account,
     };
     use aegis_orchestrator_core::application::tool_approval_service::{
         ApprovedCallRunner, GateOutcome, GatedCall, ToolApprovalService,
@@ -481,6 +483,72 @@ mod tests {
             Some(token),
         )
         .await
+    }
+
+    /// The list answers an authenticated caller a `Server-Timing` of the
+    /// fixed stage labels and their durations, and nothing else: no header
+    /// for a caller with no bearer, and none on a route that did not ask.
+    #[tokio::test]
+    async fn the_list_answers_its_stages_in_server_timing_to_an_authenticated_caller() {
+        let f = fixture(&[("owner", owner(), SCOPES)]).await;
+        pending(&f.service, json!({"mailbox": "b-1"})).await;
+
+        let (status, headers, body) = send_with_headers(
+            &f.base,
+            &Method::GET,
+            "/v1/tool-approvals?limit=50",
+            &None,
+            Some("owner"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let timing = headers
+            .get("server-timing")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let labels: Vec<&str> = timing
+            .split(", ")
+            .map(|entry| {
+                let (label, dur) = entry.split_once(";dur=").unwrap_or((entry, ""));
+                assert!(
+                    dur.parse::<f64>().is_ok(),
+                    "{entry} carries no duration: {timing}"
+                );
+                label
+            })
+            .collect();
+        for stage in ["auth", "tier", "tenant", "query", "total"] {
+            assert!(labels.contains(&stage), "no {stage} in {timing:?}");
+        }
+        assert!(
+            labels
+                .iter()
+                .all(|l| ["auth", "tier", "tenant", "query", "decrypt", "total"].contains(l)),
+            "a label outside the stage set: {timing:?}"
+        );
+
+        let (status, headers, _) =
+            send_with_headers(&f.base, &Method::GET, "/v1/tool-approvals", &None, None).await;
+        assert_eq!(status, 401);
+        assert!(
+            headers.get("server-timing").is_none(),
+            "an unauthenticated caller got timings"
+        );
+
+        let (status, headers, body) = send_with_headers(
+            &f.base,
+            &Method::GET,
+            "/v1/tool-approval-policies",
+            &None,
+            Some("owner"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            headers.get("server-timing").is_none(),
+            "a route that did not ask got timings"
+        );
     }
 
     /// `limit` pages the list newest first, ties by id: following `next` as

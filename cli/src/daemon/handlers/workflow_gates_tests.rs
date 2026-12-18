@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 
 use super::{workflow_gates_router, WorkflowGatesState};
 use crate::daemon::handlers::test_support::{
-    consumer, identity_provider, send, serve, service_account, tenant_user,
+    consumer, identity_provider, send, send_with_headers, serve, service_account, tenant_user,
 };
 
 const OWNER: &str = "owner-sub";
@@ -1588,5 +1588,53 @@ async fn the_postgres_repository_lists_the_same_gates() {
             vec![repository_row_answered_view(&rows)],
         ),
         "the Postgres repository lets a run's repository row hide or reopen its gate"
+    );
+}
+
+/// The gate listing answers an authenticated caller a `Server-Timing` of the
+/// fixed stage labels with their durations, and an unauthenticated one none.
+#[tokio::test]
+async fn the_listing_answers_its_stages_in_server_timing_to_an_authenticated_caller() {
+    let world = in_memory_world().await;
+    let (status, headers, body) = send_with_headers(
+        &world.base,
+        &Method::GET,
+        "/v1/workflow-gates?status=pending",
+        &None,
+        Some("owner"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let timing = headers
+        .get("server-timing")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    for stage in [
+        "auth;dur=",
+        "tier;dur=",
+        "tenant;dur=",
+        "query;dur=",
+        "total;dur=",
+    ] {
+        assert!(timing.contains(stage), "no {stage} in {timing:?}");
+    }
+    assert!(
+        !timing.contains("decrypt"),
+        "the gates decrypt nothing: {timing:?}"
+    );
+
+    let (status, headers, _) = send_with_headers(
+        &world.base,
+        &Method::GET,
+        "/v1/workflow-gates?status=pending",
+        &None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 401);
+    assert!(
+        headers.get("server-timing").is_none(),
+        "an unauthenticated caller got timings"
     );
 }
