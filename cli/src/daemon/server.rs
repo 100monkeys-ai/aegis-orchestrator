@@ -2156,7 +2156,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         aegis_orchestrator_core::application::run_container_step::RunContainerStepUseCase::new(
             container_step_runner.clone(),
         )
-        .with_egress_network(git_step_network.clone()),
+        .with_egress_network(git_step_network.clone())
+        .with_secrets(secrets_manager.clone()),
     );
     info!("Container step runner initialized");
 

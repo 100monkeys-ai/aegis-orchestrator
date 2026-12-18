@@ -1,0 +1,149 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! Workspace secrets (ADR-157 D4): what a workflow's container step needs,
+//! such as a deploy token, kept in the workspace's own secret store under
+//! `secrets/` and named in the step's env as `((secret.PATH#FIELD))`. The
+//! orchestrator reads it when the step runs; the manifest, the run's record
+//! and the step's output never hold the value.
+
+use crate::domain::secrets::SecretPath;
+use crate::domain::shared_kernel::TenantId;
+
+/// One reference: `PATH#FIELD`, PATH relative to the workspace's `secrets/`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SecretRef {
+    pub path: String,
+    pub field: String,
+}
+
+impl SecretRef {
+    /// Segments of letters, digits, '-', '_' and '.', with no '.' or '..'
+    /// segment and no leading '/'; a field of letters, digits, '-' and '_'.
+    pub fn parse(reference: &str) -> Option<Self> {
+        let (path, field) = reference.split_once('#')?;
+        let seg_ok = |s: &str| {
+            !s.is_empty()
+                && s != "."
+                && s != ".."
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        let field_ok = !field.is_empty()
+            && field
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+        (path.split('/').all(seg_ok) && field_ok).then(|| Self {
+            path: path.to_string(),
+            field: field.to_string(),
+        })
+    }
+
+    /// Where it lives in `tenant`'s own store.
+    pub fn location(&self, tenant: &TenantId) -> SecretPath {
+        let inner = if tenant.as_str().starts_with("u-") {
+            format!("users/{}/secrets/{}", tenant.as_str(), self.path)
+        } else {
+            format!("secrets/{}", self.path)
+        };
+        SecretPath::for_tenant(tenant.clone(), "kv", inner)
+    }
+}
+
+/// Every `((secret.PATH#FIELD))` in `text`, with its byte range; a
+/// malformed reference is an error naming it.
+pub fn references(text: &str) -> Result<Vec<(std::ops::Range<usize>, SecretRef)>, String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(open) = text[from..].find("((secret.").map(|i| i + from) {
+        let Some(close) = text[open..].find("))").map(|i| i + open) else {
+            return Err("a ((secret. reference is not closed with ))".into());
+        };
+        let inner = text[open + 9..close].trim();
+        let r = SecretRef::parse(inner).ok_or_else(|| {
+            format!(
+                "((secret.{inner})) must be PATH#FIELD, the path under the workspace's secrets/"
+            )
+        })?;
+        out.push((open..close + 2, r));
+        from = close + 2;
+    }
+    Ok(out)
+}
+
+/// `text` with each reference replaced by its value from `values`.
+pub fn render(
+    text: &str,
+    values: &std::collections::HashMap<SecretRef, String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (range, r) in references(text)? {
+        out.push_str(&text[last..range.start]);
+        out.push_str(
+            values
+                .get(&r)
+                .ok_or_else(|| format!("{}#{} was not read", r.path, r.field))?,
+        );
+        last = range.end;
+    }
+    out.push_str(&text[last..]);
+    Ok(out)
+}
+
+/// `text` with every value replaced by `[secret PATH#FIELD]`, longest first.
+pub fn scrub(text: &str, values: &std::collections::HashMap<SecretRef, String>) -> String {
+    let mut by_len: Vec<(&SecretRef, &String)> =
+        values.iter().filter(|(_, v)| v.len() >= 4).collect();
+    by_len.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    let mut s = text.to_string();
+    for (r, v) in by_len {
+        s = s.replace(v.as_str(), &format!("[secret {}#{}]", r.path, r.field));
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn a_reference_renders_from_the_workspace_store_and_is_scrubbed_from_output() {
+        let env = "Bearer ((secret.cloudflare/zaru#api_token))";
+        let refs = references(env).unwrap();
+        assert_eq!(
+            refs[0].1,
+            SecretRef {
+                path: "cloudflare/zaru".into(),
+                field: "api_token".into()
+            }
+        );
+        let values = HashMap::from([(refs[0].1.clone(), "cf-T0K3N".to_string())]);
+        assert_eq!(render(env, &values).unwrap(), "Bearer cf-T0K3N");
+        assert_eq!(
+            scrub("deployed with cf-T0K3N", &values),
+            "deployed with [secret cloudflare/zaru#api_token]"
+        );
+        let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let at = refs[0].1.location(&team);
+        assert_eq!(at.effective_mount(), "tenant-zaru-consumer/kv");
+        assert_eq!(
+            at.path,
+            "teams/t-465fa94f-36a6-464b-b82d-88f2bc07b03e/secrets/cloudflare/zaru"
+        );
+    }
+
+    #[test]
+    fn malformed_and_escaping_references_are_refused() {
+        for bad in [
+            "((secret.../x#f))",
+            "((secret./abs#f))",
+            "((secret.a#))",
+            "((secret.a b#f))",
+            "((secret.a#f",
+        ] {
+            assert!(references(bad).is_err(), "{bad}");
+        }
+        assert!(references("no references here").unwrap().is_empty());
+    }
+}

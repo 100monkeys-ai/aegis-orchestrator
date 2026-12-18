@@ -234,6 +234,11 @@ pub(crate) fn create_router(
         )
         .route("/v1/stimuli/{stimulus_id}", get(get_stimulus_handler))
         .route(
+            "/v1/workspace-secrets/{*path}",
+            get(crate::daemon::handlers::workspace_secrets::get_workspace_secret_handler)
+                .put(crate::daemon::handlers::workspace_secrets::put_workspace_secret_handler),
+        )
+        .route(
             "/v1/webhook-sources",
             get(crate::daemon::handlers::webhook_sources::list_webhook_sources_handler)
                 .post(crate::daemon::handlers::webhook_sources::register_webhook_source_handler),

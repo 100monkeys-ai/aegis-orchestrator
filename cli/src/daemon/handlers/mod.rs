@@ -41,6 +41,7 @@ pub(crate) mod webhook_sources;
 pub(crate) mod workflow_executions;
 pub(crate) mod workflow_gates;
 pub(crate) mod workflows;
+pub(crate) mod workspace_secrets;
 
 /// Default maximum number of executions that can be returned by a single
 /// `list_executions` request when `max_execution_list_limit` is not
