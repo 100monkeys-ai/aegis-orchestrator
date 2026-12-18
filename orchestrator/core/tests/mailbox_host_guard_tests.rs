@@ -34,8 +34,8 @@ use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
 use aegis_orchestrator_core::infrastructure::mail::guard::forbidden_address;
 use aegis_orchestrator_core::infrastructure::mail::{
-    BoxedMailStream, CheckFailureKind, MailDialer, MailResolver, MailboxProbe, RustlsMailConnector,
-    SessionMailboxProbe,
+    BoxedMailStream, CheckFailureKind, MailConnector, MailDialer, MailProtocol, MailResolver,
+    MailTarget, MailboxProbe, RustlsMailConnector, SessionMailboxProbe,
 };
 use aegis_orchestrator_core::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
 use async_trait::async_trait;
@@ -258,6 +258,72 @@ async fn each_host_is_resolved_once_and_only_the_checked_addresses_are_dialled()
         dialer.dialled(),
         vec!["203.0.113.10:993".parse::<SocketAddr>().unwrap()],
         "the dial goes to the address that was checked"
+    );
+}
+
+/// Fails every dial the way a host with IPv4 egress but no IPv6 route does
+/// when the IPv4 path is filtered: the IPv4 connect times out, the IPv6
+/// connect is refused by the kernel at once.
+#[derive(Default)]
+struct FilteredDialer {
+    dialled: Mutex<Vec<SocketAddr>>,
+}
+
+#[async_trait]
+impl MailDialer for FilteredDialer {
+    async fn dial(&self, addr: SocketAddr) -> std::io::Result<BoxedMailStream> {
+        self.dialled.lock().unwrap().push(addr);
+        Err(match addr {
+            SocketAddr::V4(_) => {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out")
+            }
+            SocketAddr::V6(_) => std::io::Error::new(
+                std::io::ErrorKind::NetworkUnreachable,
+                "Network is unreachable (os error 101)",
+            ),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_failed_connect_names_every_address_tried_and_its_own_cause() {
+    let resolver = FixedResolver::new(&[(
+        "smtp.public.test",
+        &["203.0.113.20", "2001:4860:4860::8888"],
+    )]);
+    let dialer = Arc::new(FilteredDialer::default());
+    let connector = RustlsMailConnector::with_network(resolver, dialer.clone());
+    let admitted = connector
+        .admit(MailTarget {
+            protocol: MailProtocol::Smtp,
+            host: "smtp.public.test".to_string(),
+            port: 465,
+            security: MailSecurity::Tls,
+        })
+        .await
+        .expect("both addresses are public");
+    let err = match connector.connect(&admitted).await {
+        Ok(_) => panic!("no address answers"),
+        Err(e) => e,
+    };
+    assert_eq!(
+        dialer.dialled.lock().unwrap().len(),
+        2,
+        "every admitted address is tried"
+    );
+    let reply = err.to_string();
+    assert!(
+        reply.contains("203.0.113.20:465") && reply.contains("connect timed out"),
+        "the IPv4 address and its own cause are reported: {reply}"
+    );
+    assert!(
+        reply.contains("[2001:4860:4860::8888]:465") && reply.contains("os error 101"),
+        "the IPv6 address and its own cause are reported: {reply}"
+    );
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut,
+        "the kind is the first failure's, not the last one's"
     );
 }
 

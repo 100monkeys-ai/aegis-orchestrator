@@ -5,8 +5,9 @@
 //! Admission applies the [`guard`]: the mail ports only; the
 //! host resolved once (or read as an IP literal) and refused when any
 //! address is not public unicast. Connection dials only the addresses that
-//! were admitted, in order, and wraps the stream in TLS by rustls (the
-//! `ring` provider, TLS 1.2 and 1.3) verified against the Mozilla root store
+//! were admitted, in order, until one answers; when none does, the error
+//! names every address with its own cause. The stream is wrapped in TLS
+//! by rustls (the `ring` provider, TLS 1.2 and 1.3) verified against the Mozilla root store
 //! that `webpki-roots` carries, so the check does not depend on the image's
 //! certificate bundle and links no libssl. The certificate is verified for
 //! the host name the user gave, not for the address.
@@ -98,6 +99,21 @@ impl RustlsMailConnector {
     }
 }
 
+/// One error for a connect that no admitted address answered: each address
+/// with its own cause, in the order tried, so a fast failure on a later
+/// address (an IPv6 address on a host with no IPv6 route) does not hide why
+/// an earlier one failed. The kind is the first failure's.
+fn every_failure(failures: Vec<(SocketAddr, io::Error)>) -> io::Error {
+    let Some(kind) = failures.first().map(|(_, e)| e.kind()) else {
+        return io::Error::new(io::ErrorKind::NotFound, "no admitted address");
+    };
+    let causes: Vec<String> = failures
+        .iter()
+        .map(|(addr, e)| format!("{addr}: {e}"))
+        .collect();
+    io::Error::new(kind, causes.join("; "))
+}
+
 impl Default for RustlsMailConnector {
     fn default() -> Self {
         Self::new()
@@ -144,7 +160,7 @@ impl MailConnector for RustlsMailConnector {
     }
 
     async fn connect(&self, admitted: &AdmittedTarget) -> io::Result<BoxedMailStream> {
-        let mut last = io::Error::new(io::ErrorKind::NotFound, "no admitted address");
+        let mut failures: Vec<(SocketAddr, io::Error)> = Vec::new();
         for addr in &admitted.addrs {
             match self.dialer.dial(*addr).await {
                 Ok(stream) => {
@@ -153,10 +169,10 @@ impl MailConnector for RustlsMailConnector {
                         MailSecurity::Starttls => Ok(stream),
                     };
                 }
-                Err(e) => last = e,
+                Err(e) => failures.push((*addr, e)),
             }
         }
-        Err(last)
+        Err(every_failure(failures))
     }
 
     async fn start_tls(&self, stream: BoxedMailStream, host: &str) -> io::Result<BoxedMailStream> {
