@@ -3677,7 +3677,32 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             },
         );
 
+    // The request path's tier and team lookups, remembered briefly and
+    // forgotten on this node's team events (request_context_cache).
+    let team_access = Arc::new(
+        aegis_orchestrator_core::application::request_context_cache::TeamAccessCache::default(),
+    );
+    let tier_cache = person_tiers.clone().map(|tiers| {
+        Arc::new(
+            aegis_orchestrator_core::application::request_context_cache::CachedPersonTiers::new(
+                tiers,
+                aegis_orchestrator_core::application::request_context_cache::REQUEST_CONTEXT_TTL,
+            ),
+        )
+    });
+    tokio::spawn(
+        aegis_orchestrator_core::application::request_context_cache::forget_on_team_events(
+            event_bus.subscribe(),
+            tier_cache.clone(),
+            team_access.clone(),
+        ),
+    );
+    let request_tiers = tier_cache.map(|tiers| {
+        tiers as Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>
+    });
     let app_state = AppState {
+        request_tiers,
+        team_access,
         agent_service: agent_service.clone(),
         execution_service: execution_service.clone(),
         execution_repo: execution_repo.clone(),

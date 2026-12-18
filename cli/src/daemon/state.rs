@@ -163,6 +163,15 @@ pub(crate) struct AppState {
     pub(crate) person_tiers: Option<
         Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>,
     >,
+    /// The request path's person tier: [`Self::person_tiers`] remembered
+    /// briefly per person (`request_context_cache`). Read only by the
+    /// middleware that holds a request's identity to its person's tier.
+    pub(crate) request_tiers: Option<
+        Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>,
+    >,
+    /// The tenant middleware's team lookups, remembered briefly.
+    pub(crate) team_access:
+        Arc<aegis_orchestrator_core::application::request_context_cache::TeamAccessCache>,
     /// Base URL for the zaru-client service (e.g. `https://myzaru.com`).
     /// Loaded from the `ZARU_URL` environment variable. Used to call internal
     /// endpoints such as `/api/internal/invalidate-sessions` after a tier change.
@@ -197,6 +206,7 @@ impl AppState {
             team_repo: self.team_repo.clone(),
             membership_repo: self.membership_repo.clone(),
             event_bus: self.event_bus.clone(),
+            team_access: self.team_access.clone(),
         }
     }
 }

@@ -149,6 +149,7 @@ fn no_teams() -> aegis_orchestrator_core::presentation::tenant_middleware::Tenan
         event_bus: std::sync::Arc::new(
             aegis_orchestrator_core::infrastructure::event_bus::EventBus::new(16),
         ),
+        team_access: Default::default(),
     }
 }
 

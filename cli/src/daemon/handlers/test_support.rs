@@ -178,6 +178,7 @@ pub(crate) async fn serve_with_teams(
             team_repo,
             membership_repo,
             event_bus: Arc::new(EventBus::new(16)),
+            team_access: Default::default(),
         },
         iam,
         None,

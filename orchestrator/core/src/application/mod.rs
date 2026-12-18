@@ -58,6 +58,7 @@ pub mod operator_escalation_service;
 pub mod person_tier;
 pub mod profile_service;
 pub mod provider_state_service;
+pub mod request_context_cache;
 pub mod schedule_service;
 pub mod schema_registry;
 pub mod scope_requester;

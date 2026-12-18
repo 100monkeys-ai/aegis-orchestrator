@@ -585,7 +585,7 @@ pub(crate) fn create_router(
         router,
         tenant_state,
         iam_service,
-        app_state.person_tiers.clone(),
+        app_state.request_tiers.clone(),
     );
 
     // AEGIS ADR-058: count and time every request under its route template.

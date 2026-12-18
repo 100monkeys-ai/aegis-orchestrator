@@ -21,6 +21,16 @@
 //! change. A Keycloak `zaru_tier` claim is the same rule's output written for
 //! clients ([`super::effective_tier_service`]); the orchestrator reads the
 //! database instead.
+//!
+//! One reader remembers the answer: the REST authentication path holds a
+//! request's identity to a tier read at most 30 s earlier
+//! ([`super::request_context_cache`], ADR-081 Update of 2026-12-13). A tier
+//! that could not be read is never remembered; this node's team events
+//! (a revoked membership, a team suspended or resumed, an accepted
+//! invitation) forget it at once; a change on another node, or a
+//! subscription change, reaches that path within the 30 s. Every other
+//! reader (quotas, API keys, attestation, billing) reads the database each
+//! time.
 
 use std::sync::Arc;
 

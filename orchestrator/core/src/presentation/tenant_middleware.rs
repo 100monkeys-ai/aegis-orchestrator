@@ -23,6 +23,7 @@
 //! (AEGIS ADR-111's entry of 2026-12-07). The routes a key reaches,
 //! `/v1/seal/attest` and `/v1/seal/tools`, apply it themselves.
 
+use crate::application::request_context_cache::{TeamAccess, TeamAccessCache};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -58,6 +59,10 @@ pub struct TenantMiddlewareState {
     /// Event bus used to publish [`TenantEvent::AdminCrossTenantAccess`] and
     /// [`TeamEvent::TenantContextSwitched`] audit events.
     pub event_bus: Arc<EventBus>,
+    /// The team lookups above, remembered briefly for the request path
+    /// ([`crate::application::request_context_cache`]). One per process,
+    /// shared by every router built from it.
+    pub team_access: Arc<TeamAccessCache>,
 }
 
 /// Derive the base [`TenantId`] from a [`UserIdentity`] — the JWT-default
@@ -171,21 +176,33 @@ async fn suspended_colony(
     if suspension_allowlisted(method, path) {
         return None;
     }
-    let team_repo = state.team_repo.as_ref()?;
-    match team_repo.find_by_tenant_id(tenant_id).await {
-        Ok(Some(team)) if team.status == TeamStatus::Suspended => Some(SuspendedColony {
-            team_id: team.id,
+    let status = match state.team_access.colony(tenant_id) {
+        Some(status) => status,
+        None => {
+            let team_repo = state.team_repo.as_ref()?;
+            match team_repo.find_by_tenant_id(tenant_id).await {
+                Ok(team) => {
+                    let status = team.map(|team| (team.id, team.status));
+                    state.team_access.remember_colony(tenant_id, status);
+                    status
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        tenant_id = %tenant_id,
+                        "failed to check team status for suspension gate"
+                    );
+                    None
+                }
+            }
+        }
+    };
+    match status {
+        Some((team_id, TeamStatus::Suspended)) => Some(SuspendedColony {
+            team_id,
             tenant_id: tenant_id.clone(),
         }),
-        Ok(_) => None,
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                tenant_id = %tenant_id,
-                "failed to check team status for suspension gate"
-            );
-            None
-        }
+        _ => None,
     }
 }
 
@@ -240,6 +257,10 @@ async fn consumer_team_switch(
     via: &str,
 ) -> Result<TenantId, TeamSwitchRefusal> {
     let team_slug = TeamSlug::parse(requested).map_err(|_| TeamSwitchRefusal::NotATeam)?;
+    if let Some(access) = state.team_access.member(&identity.sub, team_slug.as_str()) {
+        publish_switch(state, identity, base_tenant, &access, via);
+        return Ok(access.tenant_id);
+    }
     let (Some(team_repo), Some(membership_repo)) =
         (state.team_repo.as_ref(), state.membership_repo.as_ref())
     else {
@@ -261,24 +282,15 @@ async fn consumer_team_switch(
         .await
     {
         Ok(true) => {
-            let target_tenant = team.tenant_id.clone();
-            tracing::info!(
-                user_sub = %identity.sub,
-                source_tenant = %base_tenant,
-                target_tenant = %target_tenant,
-                team_id = %team.id,
-                "Consumer tenant-context switch"
-            );
+            let access = TeamAccess {
+                team_id: team.id,
+                tenant_id: team.tenant_id.clone(),
+            };
             state
-                .event_bus
-                .publish_team_event(TeamEvent::TenantContextSwitched {
-                    caller_user_id: identity.sub.clone(),
-                    from_tenant_id: base_tenant.clone(),
-                    to_tenant_id: target_tenant.clone(),
-                    via_header: via.to_string(),
-                    switched_at: Utc::now(),
-                });
-            Ok(target_tenant)
+                .team_access
+                .remember_member(&identity.sub, team_slug.as_str(), access.clone());
+            publish_switch(state, identity, base_tenant, &access, via);
+            Ok(access.tenant_id)
         }
         Ok(false) => Err(TeamSwitchRefusal::NotAMember),
         Err(e) => {
@@ -286,6 +298,33 @@ async fn consumer_team_switch(
             Err(TeamSwitchRefusal::Internal)
         }
     }
+}
+
+/// Log and audit a consumer's switch into `access`'s team, as every switch
+/// is, remembered or read.
+fn publish_switch(
+    state: &TenantMiddlewareState,
+    identity: &UserIdentity,
+    base_tenant: &TenantId,
+    access: &TeamAccess,
+    via: &str,
+) {
+    tracing::info!(
+        user_sub = %identity.sub,
+        source_tenant = %base_tenant,
+        target_tenant = %access.tenant_id,
+        team_id = %access.team_id,
+        "Consumer tenant-context switch"
+    );
+    state
+        .event_bus
+        .publish_team_event(TeamEvent::TenantContextSwitched {
+            caller_user_id: identity.sub.clone(),
+            from_tenant_id: base_tenant.clone(),
+            to_tenant_id: access.tenant_id.clone(),
+            via_header: via.to_string(),
+            switched_at: Utc::now(),
+        });
 }
 
 /// Why a consumer's or tenant user's request may not act in the team it
@@ -1061,6 +1100,7 @@ pub(crate) mod tests {
             team_repo: Some(team_repo),
             membership_repo: Some(membership_repo),
             event_bus: Arc::new(EventBus::new(64)),
+            team_access: Default::default(),
         }
     }
 
@@ -1093,6 +1133,7 @@ pub(crate) mod tests {
             team_repo: None,
             membership_repo: None,
             event_bus: Arc::new(EventBus::new(8)),
+            team_access: Default::default(),
         };
         let app = Router::new()
             .route(
@@ -1243,6 +1284,95 @@ pub(crate) mod tests {
         let (status, body) = call(app, req).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(body.contains("not_a_team_member"));
+    }
+
+    /// A team, its member `user-1`, and the middleware over them.
+    fn member_of_a_team() -> (
+        Arc<InMemoryTeamRepo>,
+        Arc<InMemoryMembershipRepo>,
+        TenantMiddlewareState,
+        Team,
+    ) {
+        let team_repo = Arc::new(InMemoryTeamRepo::default());
+        let membership_repo = Arc::new(InMemoryMembershipRepo::default());
+        let team = Team::provision(
+            "Acme".into(),
+            "owner".into(),
+            crate::domain::tenancy::TenantTier::Business,
+        )
+        .unwrap();
+        team_repo.insert(team.clone());
+        membership_repo.insert(Membership::new_active(
+            team.id,
+            "user-1".into(),
+            MembershipRole::Member,
+        ));
+        let state = state_with_repos(team_repo.clone(), membership_repo.clone());
+        (team_repo, membership_repo, state, team)
+    }
+
+    async fn switch_into(state: &TenantMiddlewareState, team: &Team) -> (StatusCode, String) {
+        let app = build_app(state.clone(), Some(consumer_identity("user-1")));
+        let req = HttpRequest::builder()
+            .uri("/v1/agents")
+            .header("x-tenant-id", team.slug.as_str())
+            .body(Body::empty())
+            .unwrap();
+        call(app, req).await
+    }
+
+    /// The membership and the colony's status are read once per TTL
+    /// (measured 2026-12-13: several round trips per request, 25 ms idle and
+    /// up to 370 ms under load), and read again once forgotten.
+    #[tokio::test]
+    async fn a_team_switch_is_remembered_until_its_membership_is_forgotten() {
+        let (_, membership_repo, state, team) = member_of_a_team();
+        let (status, body) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, team.tenant_id.as_str());
+
+        membership_repo.revoke(&team.id, "user-1").await.unwrap();
+        let (status, _) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::OK, "the membership was read again");
+
+        state.team_access.forget_member("user-1", &team.id);
+        let (status, body) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("not_a_team_member"));
+    }
+
+    /// A refusal is never remembered: a person who has just joined is let in.
+    #[tokio::test]
+    async fn a_refused_team_switch_is_read_again() {
+        let (_, membership_repo, state, team) = member_of_a_team();
+        membership_repo.revoke(&team.id, "user-1").await.unwrap();
+        let (status, _) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        membership_repo.insert(Membership::new_active(
+            team.id,
+            "user-1".into(),
+            MembershipRole::Member,
+        ));
+        let (status, _) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_colony_suspended_after_it_was_read_is_gated_once_forgotten() {
+        let (team_repo, _, state, mut team) = member_of_a_team();
+        let (status, _) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::OK);
+
+        team.suspend().unwrap();
+        team_repo.insert(team.clone());
+        let (status, _) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::OK, "the colony's status was read again");
+
+        state.team_access.forget_team(&team.id);
+        let (status, body) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+        assert!(body.contains("colony_suspended"));
     }
 
     #[tokio::test]

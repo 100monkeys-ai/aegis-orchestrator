@@ -241,6 +241,7 @@ pub(crate) fn team_world() -> TeamWorld {
             former,
         ]))),
         event_bus: bus.clone(),
+        team_access: Default::default(),
     };
     TeamWorld {
         platform,
