@@ -2705,6 +2705,43 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             },
         );
     }
+    // The vault entries whose owner is gone are counted, never deleted, and
+    // alerted on above zero (ADR-164, Update of 2026-12-10). Only where there
+    // is a real vault and a database to read the owners from.
+    if let (Some(pool), true) = (
+        db_pool.as_ref(),
+        config
+            .spec
+            .secrets
+            .as_ref()
+            .and_then(|s| s.backend.as_ref())
+            .is_some(),
+    ) {
+        let reconcile = Arc::new(
+            aegis_orchestrator_core::application::vault_orphans::VaultOrphans::new(
+                secrets_manager.secret_store(),
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::repositories::postgres_vault_owners::PgVaultOwners::new(
+                        pool.clone(),
+                    ),
+                ),
+            ),
+        );
+        duty_runner.register(
+            aegis_orchestrator_core::domain::cluster_membership::ClusterDutyName::VAULT_ORPHAN_REPORT,
+            aegis_orchestrator_core::application::cluster::DutySchedule::every(
+                aegis_orchestrator_core::application::vault_orphans::CHECK_INTERVAL,
+            ),
+            move |_fence| {
+                let reconcile = reconcile.clone();
+                async move {
+                    if let Err(e) = reconcile.check().await {
+                        warn!(error = %e, "the vault orphan check could not run");
+                    }
+                }
+            },
+        );
+    }
     // Deleting a profile revokes the standing choices made in it (AEGIS
     // ADR-140 D9); a call carrying a profile is admitted by it (D7).
     if let Some(profiles) = &profile_service {
