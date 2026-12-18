@@ -124,6 +124,37 @@ spec:
 
 See the [Node Config Reference](https://docs.100monkeys.ai/docs/reference/node-config) for all fields.
 
+## Managed hosts: hubs and spokes
+
+A hub is an edge daemon whose configuration declares the `ssh-hub`
+capability. It reaches its spokes over SSH, with a pinned host key and a
+private key read from the tenant's host-state secrets for each run. Through a
+hub, the controller applies host state on spokes, replaces their edge daemons
+(`POST /v1/edge/daemon-releases`), and bootstraps new hosts
+(`POST /v1/edge/spokes/{id}/bootstrap`). A daemon is never replaced by its
+own hub.
+
+A host bootstrapped with `"ssh_hub": true` comes up as a hub: its
+configuration declares `ssh-hub`, and its `host-admin` security context
+allows `host.*`, `cmd.run` and `ssh.*`. A host bootstrapped without that
+option gets `host.*` and `cmd.run` only. Each release reconciles the context
+with the configuration, so a hub stays a hub.
+
+### The first hub: one manual step
+
+No hub exists yet to bootstrap the first one, so declare it by hand, once, as
+root on an enrolled edge host:
+
+```bash
+sudo /usr/local/bin/aegis edge install-host --ssh-hub < /dev/null
+```
+
+This sets `spec.cluster.edge.capabilities.ssh_hub: true` in
+`/var/lib/aegis-edge/state/aegis-config.yaml`, adds `ssh.*` to its
+`host-admin` context, and restarts `aegis-edge.service`. After that, every
+host is installed, released and bootstrapped through a hub, with no manual
+step.
+
 ## Documentation
 
 | Resource | Link |

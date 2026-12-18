@@ -18,8 +18,11 @@ use crate::application::edge::fleet::dispatcher::FleetInvocation;
 use crate::application::edge::fleet::resolver::ResolvedHost;
 use crate::application::edge::fleet::{EdgeFleetResolver, FleetDispatcher, FleetEvent};
 use crate::domain::cluster::FleetCommandId;
+use crate::domain::edge::EdgeTarget;
 use crate::domain::edge_fleet::{FleetDispatchPolicy, FleetMode};
-use crate::domain::edge_spoke::{Spoke, SSH_HOST_APPLY};
+use crate::domain::edge_spoke::{
+    DaemonRelease, Spoke, SpokeRepoError, SSH_EDGE_INSTALL, SSH_HOST_APPLY,
+};
 use crate::domain::shared_kernel::NodeId;
 use std::collections::BTreeMap;
 
@@ -82,6 +85,14 @@ pub struct HostRun {
     pub report: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// The outcome of a hub operation over spokes: each host's result, in the
+/// order they ran, each naming its executor in `report.ssh_session.hub`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct HubRun {
+    pub hosts: Vec<HostRun>,
+    pub failed_hosts: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -330,6 +341,241 @@ impl HostStateService {
             hosts,
             skipped,
         ))
+    }
+
+    /// Install `release` as the edge daemon of every host `target` names,
+    /// one at a time, stopping at the first failure (ADR-157 D10). Each host
+    /// is reached as a spoke of a hub that is not itself: a daemon host is
+    /// named by the spoke entry whose `daemon` it is, and a daemon is never
+    /// the executor of its own replacement. The run record names each
+    /// host's executor in its `ssh_session`.
+    pub async fn release_daemons(
+        &self,
+        tenant: &TenantId,
+        target: &EdgeTarget,
+        release: &DaemonRelease,
+        principal: &HostStatePrincipal,
+    ) -> Result<HubRun, HostStateError> {
+        let problems = release.problems();
+        if !problems.is_empty() {
+            return Err(HostStateError::Invalid(problems));
+        }
+        let spokes = self.resolver.spokes();
+        let unavailable = |e: SpokeRepoError| HostStateError::Unavailable(e.to_string());
+        let no_entry = |id: &NodeId| {
+            format!(
+                "{id} has no spoke entry: a daemon is replaced only by a different edge over \
+                 SSH, so register its host as a spoke of another hub"
+            )
+        };
+        let mut hosts: Vec<Result<Spoke, String>> = Vec::new();
+        match target {
+            // A named host is released even while its daemon is down: that
+            // is when a release is most needed.
+            EdgeTarget::Node(id) => {
+                let named = match spokes.get(tenant, id).await.map_err(unavailable)? {
+                    Some(s) => Some(s),
+                    None => spokes
+                        .find_by_daemon(tenant, id)
+                        .await
+                        .map_err(unavailable)?,
+                };
+                hosts.push(named.ok_or_else(|| no_entry(id)));
+            }
+            _ => {
+                for host in self
+                    .resolver
+                    .resolve_hosts(tenant, target)
+                    .await
+                    .map_err(|e| HostStateError::NoTargets(e.to_string()))?
+                {
+                    match host {
+                        ResolvedHost::Spoke(s) => hosts.push(Ok(*s)),
+                        ResolvedHost::Daemon(id) => hosts.push(
+                            spokes
+                                .find_by_daemon(tenant, &id)
+                                .await
+                                .map_err(unavailable)?
+                                .ok_or_else(|| no_entry(&id)),
+                        ),
+                    }
+                }
+            }
+        }
+        let mut run = HubRun::default();
+        let mut seen = std::collections::HashSet::new();
+        for host in hosts {
+            if run.hosts.iter().any(|h| !h.ok) {
+                break;
+            }
+            let spoke = match host {
+                Ok(s) => s,
+                Err(e) => {
+                    run.hosts.push(HostRun {
+                        node_id: String::new(),
+                        ok: false,
+                        report: None,
+                        error: Some(e),
+                    });
+                    continue;
+                }
+            };
+            if !seen.insert(spoke.id) {
+                continue;
+            }
+            let host = self
+                .on_hub(
+                    tenant,
+                    &spoke,
+                    SSH_EDGE_INSTALL,
+                    serde_json::json!({ "release": release }),
+                    principal,
+                )
+                .await?;
+            run.hosts.push(host);
+        }
+        run.failed_hosts = run.hosts.iter().filter(|h| !h.ok).count();
+        Ok(run)
+    }
+
+    /// Bootstrap a spoke: its hub installs `release` there and enrolls it
+    /// with `enrollment_token`, issued for this tenant for this run alone,
+    /// and the spoke is recorded as running the daemon it enrolled. With
+    /// `ssh_hub` the spoke comes up a hub, its configuration declaring
+    /// `ssh-hub` and its context allowing `ssh.*`. D1's one manual act per
+    /// host is the first hub's alone.
+    pub async fn bootstrap_spoke(
+        &self,
+        tenant: &TenantId,
+        spoke_id: &NodeId,
+        release: &DaemonRelease,
+        enrollment_token: &crate::domain::secrets::SensitiveString,
+        ssh_hub: bool,
+        principal: &HostStatePrincipal,
+    ) -> Result<HostRun, HostStateError> {
+        let problems = release.problems();
+        if !problems.is_empty() {
+            return Err(HostStateError::Invalid(problems));
+        }
+        let spoke = self
+            .resolver
+            .spokes()
+            .get(tenant, spoke_id)
+            .await
+            .map_err(|e| HostStateError::Unavailable(e.to_string()))?
+            .ok_or_else(|| HostStateError::NotFound(format!("spoke {spoke_id}")))?;
+        let mut host = self
+            .on_hub(
+                tenant,
+                &spoke,
+                SSH_EDGE_INSTALL,
+                serde_json::json!({
+                    "release": release,
+                    "enrollment_token": enrollment_token.expose(),
+                    "ssh_hub": ssh_hub,
+                }),
+                principal,
+            )
+            .await?;
+        let token = enrollment_token.expose().to_string();
+        host.report = host.report.map(|r| {
+            redact_secrets(
+                &r,
+                &BTreeMap::from([("enrollment_token".to_string(), token.clone())]),
+            )
+        });
+        host.error = host
+            .error
+            .map(|e| e.replace(&token, "[secret enrollment_token]"));
+        let enrolled = host
+            .report
+            .as_ref()
+            .and_then(|r| r.pointer("/install/node_id"))
+            .and_then(Value::as_str)
+            .and_then(|id| NodeId::from_string(id).ok());
+        if let (true, Some(daemon)) = (host.ok, enrolled) {
+            self.resolver
+                .spokes()
+                .set_daemon(tenant, &spoke.id, &daemon)
+                .await
+                .map_err(|e| HostStateError::Unavailable(e.to_string()))?;
+        }
+        Ok(host)
+    }
+
+    /// Run a hub tool for `spoke` on its hub: `extra` and the spoke's access
+    /// (its key read for this run) as the arguments. The key is scrubbed
+    /// from what comes back; the host is the spoke.
+    async fn on_hub(
+        &self,
+        tenant: &TenantId,
+        spoke: &Spoke,
+        tool: &str,
+        mut extra: Value,
+        principal: &HostStatePrincipal,
+    ) -> Result<HostRun, HostStateError> {
+        if spoke.daemon == Some(spoke.hub) {
+            return Ok(HostRun {
+                node_id: spoke.id.to_string(),
+                ok: false,
+                report: None,
+                error: Some(format!(
+                    "spoke {} runs its hub's own daemon; a daemon is never the executor of its own replacement",
+                    spoke.name
+                )),
+            });
+        }
+        let key_name = format!("ssh_key:{}", spoke.name);
+        let key = match self
+            .read_secret(tenant, &key_name, &spoke.ssh_key_ref())
+            .await
+        {
+            Ok(k) => k,
+            Err(e) => {
+                return Ok(HostRun {
+                    node_id: spoke.id.to_string(),
+                    ok: false,
+                    report: None,
+                    error: Some(e.to_string()),
+                })
+            }
+        };
+        extra["spoke"] = spoke_access(spoke, &key);
+        let secrets = BTreeMap::from([(key_name, key)]);
+        let fleet = self
+            .dispatch_fleet(
+                tenant,
+                vec![spoke.hub],
+                tool,
+                extra,
+                crate::domain::host_state::DEFAULT_HOST_CONTEXT,
+                FleetMode::Sequential,
+                principal,
+            )
+            .await?;
+        let host = fleet.hosts.into_iter().next().unwrap_or(HostRun {
+            node_id: spoke.id.to_string(),
+            ok: false,
+            report: None,
+            error: Some(
+                fleet
+                    .skipped
+                    .first()
+                    .map(|(_, why)| why.clone())
+                    .unwrap_or_else(|| format!("hub {} was not reached", spoke.hub)),
+            ),
+        });
+        Ok(HostRun {
+            node_id: spoke.id.to_string(),
+            report: host.report.map(|r| redact_secrets(&r, &secrets)),
+            error: host.error.map(|e| {
+                redact_secrets(&Value::String(e), &secrets)
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            }),
+            ok: host.ok,
+        })
     }
 
     /// Store `fields` at `path` (`path#field` references read them) in the
@@ -585,6 +831,7 @@ pub fn spoke_access(spoke: &Spoke, private_key: &str) -> Value {
         "user": spoke.user,
         "host_key": spoke.host_key.to_line(),
         "private_key": private_key,
+        "daemon": spoke.daemon.map(|d| d.to_string()),
     })
 }
 
@@ -876,8 +1123,12 @@ mod tests {
     }
 
     async fn register_spoke(w: &World, tenant: &TenantId, hub: NodeId) -> Spoke {
+        register_spoke_named(w, tenant, hub, "appliance-1").await
+    }
+
+    async fn register_spoke_named(w: &World, tenant: &TenantId, hub: NodeId, name: &str) -> Spoke {
         let spoke = SpokeRegistration {
-            name: "appliance-1".into(),
+            name: name.into(),
             hub: hub.to_string(),
             address: "10.121.0.9".into(),
             port: Some(2222),
@@ -886,6 +1137,7 @@ mod tests {
             ssh_key: "ssh/appliance-1#private_key".into(),
             tags: vec!["appliance".into()],
             labels: HashMap::new(),
+            daemon: None,
         }
         .validate(tenant, "user-1")
         .unwrap();
@@ -1057,5 +1309,195 @@ mod tests {
             .resolve_hosts(&tenant, &crate::domain::edge::EdgeTarget::Node(s.id))
             .await
             .is_err());
+    }
+
+    /// A connected hub that answers each InvokeTool with `reply(tool,
+    /// args)`, and hands back what it was sent.
+    fn fake_hub(
+        w: &World,
+        hub: NodeId,
+        reply: fn(&str, &Value) -> Value,
+    ) -> (
+        crate::infrastructure::edge::EdgeConnectionGuard,
+        tokio::task::JoinHandle<Vec<(String, Value)>>,
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<EdgeCommand>(8);
+        let guard = w.registry.register(hub, tx);
+        let pending = w.registry.pending().clone();
+        let task =
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                while let Some(EdgeCommand {
+                    command: Some(edge_command::Command::InvokeTool(inv)),
+                }) = rx.recv().await
+                {
+                    let args =
+                        crate::application::edge::prost_struct_to_json(inv.args.as_ref().unwrap());
+                    let report = reply(&inv.tool_name, &args);
+                    seen.push((inv.tool_name.clone(), args));
+                    pending.complete(
+                        &uuid::Uuid::parse_str(&inv.command_id).unwrap(),
+                        EdgeResult {
+                            ok: true,
+                            exit_code: 0,
+                            stdout: vec![],
+                            stderr: vec![],
+                            structured_result:
+                                crate::application::edge::json_value_to_prost_struct(report).ok(),
+                            error_kind: String::new(),
+                            error_message: String::new(),
+                        },
+                    );
+                }
+                seen
+            });
+        (guard, task)
+    }
+
+    const SHA: &str = "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b";
+
+    fn release() -> DaemonRelease {
+        DaemonRelease {
+            url: "https://releases.example/aegis-x86_64".into(),
+            sha256: SHA.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_daemon_is_released_by_a_different_hub_and_never_by_itself() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let hub = hub_edge(&tenant, &[crate::domain::edge_spoke::SSH_HUB_CAPABILITY]);
+        w.edges.upsert(&hub).await.unwrap();
+        let member = hub_edge(&tenant, &[crate::domain::edge_spoke::SSH_HUB_CAPABILITY]);
+        w.edges.upsert(&member).await.unwrap();
+        let (_guard, seen) = fake_hub(&w, hub.node_id, |_, args| {
+            serde_json::json!({
+                "changed": 1, "failed": 0, "resources": [],
+                "ssh_session": { "hub": "hub", "spoke": args["spoke"]["name"], "echo": args["spoke"]["private_key"] },
+            })
+        });
+        // The member's host is a spoke of the hub, running the member's daemon.
+        let mut spoke = register_spoke(&w, &tenant, hub.node_id).await;
+        w.spokes
+            .set_daemon(&tenant, &spoke.id, &member.node_id)
+            .await
+            .unwrap();
+        spoke.daemon = Some(member.node_id);
+        w.service
+            .put_secret(
+                &tenant,
+                "ssh/appliance-1",
+                [("private_key".to_string(), KEY_MARKER.to_string())].into(),
+            )
+            .await
+            .unwrap();
+
+        // Named by its daemon, even though that daemon is not connected.
+        let run = w
+            .service
+            .release_daemons(
+                &tenant,
+                &EdgeTarget::Node(member.node_id),
+                &release(),
+                &principal(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.failed_hosts, 0, "{run:?}");
+        assert_eq!(run.hosts[0].node_id, spoke.id.to_string());
+        assert!(!serde_json::to_string(&run).unwrap().contains(KEY_MARKER));
+
+        // A daemon with no spoke entry is not replaced at all.
+        let lone = w
+            .service
+            .release_daemons(
+                &tenant,
+                &EdgeTarget::Node(hub.node_id),
+                &release(),
+                &principal(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lone.failed_hosts, 1);
+        assert!(lone.hosts[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("no spoke entry"));
+
+        // A spoke whose daemon is its own hub is refused before any call.
+        let mut own = register_spoke_named(&w, &tenant, hub.node_id, "self").await;
+        w.spokes
+            .set_daemon(&tenant, &own.id, &hub.node_id)
+            .await
+            .unwrap();
+        own.daemon = Some(hub.node_id);
+        let refused = w
+            .service
+            .release_daemons(&tenant, &EdgeTarget::Node(own.id), &release(), &principal())
+            .await
+            .unwrap();
+        assert!(
+            refused.hosts[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("never the executor of its own replacement"),
+            "{refused:?}"
+        );
+
+        drop(_guard);
+        let sent = seen.await.unwrap();
+        assert_eq!(sent.len(), 1, "only the member's release reached the hub");
+        assert_eq!(sent[0].0, "ssh.edge.install");
+        assert_eq!(sent[0].1["release"]["sha256"], SHA);
+        assert_eq!(sent[0].1["spoke"]["daemon"], member.node_id.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_hub_bootstraps_a_spoke_and_the_spoke_records_the_daemon_it_enrolled() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let hub = hub_edge(&tenant, &[crate::domain::edge_spoke::SSH_HUB_CAPABILITY]);
+        w.edges.upsert(&hub).await.unwrap();
+        const NEW: &str = "9b2e3c4d-0000-4000-8000-0000000000aa";
+        let (_guard, seen) = fake_hub(&w, hub.node_id, |_, args| {
+            serde_json::json!({
+                "changed": 1, "failed": 0, "resources": [],
+                "install": { "node_id": NEW, "enrolled": true, "echo": args["enrollment_token"] },
+            })
+        });
+        let spoke = register_spoke(&w, &tenant, hub.node_id).await;
+        w.service
+            .put_secret(
+                &tenant,
+                "ssh/appliance-1",
+                [("private_key".to_string(), KEY_MARKER.to_string())].into(),
+            )
+            .await
+            .unwrap();
+        let token =
+            crate::domain::secrets::SensitiveString::new("Mk7-enrollment-token-marker".to_string());
+
+        let host = w
+            .service
+            .bootstrap_spoke(&tenant, &spoke.id, &release(), &token, true, &principal())
+            .await
+            .unwrap();
+
+        assert!(host.ok, "{host:?}");
+        let record = serde_json::to_string(&host).unwrap();
+        assert!(!record.contains("Mk7-enrollment-token-marker"), "{record}");
+        assert!(!record.contains(KEY_MARKER), "{record}");
+        let stored = w.spokes.get(&tenant, &spoke.id).await.unwrap().unwrap();
+        assert_eq!(stored.daemon, Some(NodeId::from_string(NEW).unwrap()));
+        drop(_guard);
+        let sent = seen.await.unwrap();
+        assert_eq!(sent[0].1["enrollment_token"], "Mk7-enrollment-token-marker");
+        assert_eq!(
+            sent[0].1["ssh_hub"], true,
+            "the spoke is bootstrapped a hub"
+        );
     }
 }

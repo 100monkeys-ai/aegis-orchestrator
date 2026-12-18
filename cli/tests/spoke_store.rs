@@ -13,7 +13,9 @@
 //! key, port, tags and labels as registered; a spoke of one tenant is
 //! invisible to another, cannot be removed by it, and cannot be resolved
 //! through the other tenant's hub, while its own tenant's hub resolves it;
-//! and a spoke's name is unique within its tenant only.
+//! a spoke's name is unique within its tenant only; and the daemon a spoke
+//! runs (migration 071) is recorded, looked up within its tenant alone, and
+//! named by one spoke at most.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,7 +29,7 @@ use aegis_orchestrator_core::domain::edge::{
     EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeTarget,
 };
 use aegis_orchestrator_core::domain::edge_spoke::{
-    SpokeRegistration, SpokeRepository, SSH_HUB_CAPABILITY,
+    SpokeRegistration, SpokeRepoError, SpokeRepository, SSH_HUB_CAPABILITY,
 };
 use aegis_orchestrator_core::domain::shared_kernel::{NodeId, TenantId};
 use aegis_orchestrator_core::infrastructure::edge::{
@@ -142,6 +144,7 @@ fn registration(name: &str, hub: NodeId) -> SpokeRegistration {
         ssh_key: format!("ssh/{name}#private_key"),
         tags: vec!["appliance".into()],
         labels: HashMap::from([("rack".to_string(), "r1".to_string())]),
+        daemon: None,
     }
 }
 
@@ -176,12 +179,13 @@ async fn the_spoke_migrations_are_applied() {
     let Some(db) = TestDb::create().await else {
         return;
     };
-    let applied: Vec<i64> =
-        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version = 70")
-            .fetch_all(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(applied, vec![70]);
+    let applied: Vec<i64> = sqlx::query_scalar(
+        "SELECT version FROM _sqlx_migrations WHERE version IN (70, 71) ORDER BY version",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(applied, vec![70, 71]);
     let columns: Vec<String> = sqlx::query(
         "SELECT column_name FROM information_schema.columns
          WHERE table_name = 'edge_spokes' ORDER BY column_name",
@@ -206,6 +210,7 @@ async fn the_spoke_migrations_are_applied() {
         "labels",
         "created_by",
         "created_at",
+        "daemon_node_id",
     ] {
         assert!(
             columns.iter().any(|c| c == column),
@@ -339,5 +344,73 @@ async fn a_spoke_name_is_unique_within_its_tenant_only() {
         .register(&b, registration("appliance-1", hub_b), "user-b")
         .await
         .expect("another tenant may use the same name");
+    db.remove().await;
+}
+
+#[tokio::test]
+async fn the_daemon_a_spoke_runs_is_recorded_looked_up_in_its_tenant_and_named_once() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let (a, b) = (tenant("a"), tenant("b"));
+    let hub_a = edge(&db, &a, true).await;
+    let member = edge(&db, &a, false).await;
+    let spokes = service(&db);
+    let mut registration_1 = registration("member-1", hub_a);
+    registration_1.daemon = Some(member.to_string());
+    let first = spokes.register(&a, registration_1, "user-a").await.unwrap();
+
+    let repo = PgSpokeRepository::new(db.pool.clone());
+    assert_eq!(
+        repo.get(&a, &first.id).await.unwrap().unwrap().daemon,
+        Some(member)
+    );
+    let found = repo.find_by_daemon(&a, &member).await.unwrap();
+    assert_eq!(found.map(|s| s.id), Some(first.id));
+    assert!(
+        repo.find_by_daemon(&b, &member).await.unwrap().is_none(),
+        "another tenant finds no spoke by this tenant's daemon"
+    );
+
+    // A second spoke naming the same daemon is refused, by the service and
+    // by the store beneath it.
+    let mut registration_2 = registration("member-2", hub_a);
+    registration_2.daemon = Some(member.to_string());
+    let again = spokes.register(&a, registration_2, "user-a").await;
+    assert!(matches!(again, Err(SpokeError::Invalid(_))), "{again:?}");
+    let second = spokes
+        .register(&a, registration("member-2", hub_a), "user-a")
+        .await
+        .unwrap();
+    let mut duplicate = second.clone();
+    duplicate.id = NodeId::new();
+    duplicate.name = "member-3".into();
+    duplicate.daemon = Some(member);
+    assert!(matches!(
+        repo.create(&duplicate).await,
+        Err(SpokeRepoError::Exists)
+    ));
+    assert!(matches!(
+        repo.set_daemon(&a, &second.id, &member).await,
+        Err(SpokeRepoError::Exists)
+    ));
+
+    // Bootstrap records the daemon it enrolled on the spoke it bootstrapped.
+    let enrolled = NodeId::new();
+    repo.set_daemon(&a, &second.id, &enrolled).await.unwrap();
+    assert_eq!(
+        repo.find_by_daemon(&a, &enrolled)
+            .await
+            .unwrap()
+            .map(|s| s.id),
+        Some(second.id)
+    );
+    // Another tenant cannot set a daemon on this tenant's spoke.
+    let stray = NodeId::new();
+    repo.set_daemon(&b, &second.id, &stray).await.unwrap();
+    assert_eq!(
+        repo.get(&a, &second.id).await.unwrap().unwrap().daemon,
+        Some(enrolled)
+    );
     db.remove().await;
 }
