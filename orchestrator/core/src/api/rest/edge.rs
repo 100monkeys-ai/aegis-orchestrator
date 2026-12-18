@@ -2161,138 +2161,44 @@ mod tests {
     /// the route runs no effect of its own.
     #[tokio::test]
     async fn every_edge_and_state_action_route_runs_an_envelope_through_seal() {
-        let id = "11111111-2222-3333-4444-555555555555";
-        let routes: &[(&str, String, &str, serde_json::Value)] = &[
-            (
-                "POST",
-                "/v1/edge/spokes".into(),
-                "aegis.edge.spoke.register",
-                serde_json::json!({}),
-            ),
-            (
-                "DELETE",
-                format!("/v1/edge/spokes/{id}"),
-                "aegis.edge.spoke.delete",
-                serde_json::json!({ "spoke_id": id }),
-            ),
-            (
-                "POST",
-                format!("/v1/edge/spokes/{id}/bootstrap"),
-                "aegis.edge.spoke.bootstrap",
-                serde_json::json!({ "spoke_id": id }),
-            ),
-            (
-                "POST",
-                "/v1/edge/daemon-releases".into(),
-                "aegis.edge.daemon.release",
-                serde_json::json!({}),
-            ),
-            (
-                "POST",
-                "/v1/edge/rings".into(),
-                "aegis.edge.ring.declare",
-                serde_json::json!({}),
-            ),
-            (
-                "POST",
-                "/v1/edge/fleet/invoke".into(),
-                "aegis.edge.fleet.invoke",
-                serde_json::json!({}),
-            ),
-            (
-                "POST",
-                format!("/v1/edge/fleet/{id}/cancel"),
-                "aegis.edge.fleet.cancel",
-                serde_json::json!({ "fleet_command_id": id }),
-            ),
-            (
-                "POST",
-                "/v1/host-states".into(),
-                "aegis.host_state.create",
-                serde_json::json!({}),
-            ),
-            (
-                "POST",
-                "/v1/host-states/validate".into(),
-                "aegis.host_state.validate",
-                serde_json::json!({}),
-            ),
-            (
-                "PUT",
-                "/v1/host-states/web".into(),
-                "aegis.host_state.update",
-                serde_json::json!({ "name": "web" }),
-            ),
-            (
-                "DELETE",
-                "/v1/host-states/web".into(),
-                "aegis.host_state.archive",
-                serde_json::json!({ "name": "web" }),
-            ),
-            (
-                "POST",
-                "/v1/host-states/web/plan".into(),
-                "aegis.host_state.plan",
-                serde_json::json!({ "name": "web" }),
-            ),
-            (
-                "POST",
-                "/v1/host-states/web/apply".into(),
-                "aegis.host_state.apply",
-                serde_json::json!({ "name": "web" }),
-            ),
-            (
-                "POST",
-                "/v1/provider-states".into(),
-                "aegis.provider_state.create",
-                serde_json::json!({}),
-            ),
-            (
-                "POST",
-                "/v1/provider-states/validate".into(),
-                "aegis.provider_state.validate",
-                serde_json::json!({}),
-            ),
-            (
-                "PUT",
-                "/v1/provider-states/ovh".into(),
-                "aegis.provider_state.update",
-                serde_json::json!({ "name": "ovh" }),
-            ),
-            (
-                "DELETE",
-                "/v1/provider-states/ovh".into(),
-                "aegis.provider_state.archive",
-                serde_json::json!({ "name": "ovh" }),
-            ),
-            (
-                "POST",
-                "/v1/provider-registrations".into(),
-                "aegis.provider_state.provider.put",
-                serde_json::json!({ "registration": {} }),
-            ),
-            (
-                "PUT",
-                "/v1/provider-registrations/ovh".into(),
-                "aegis.provider_state.provider.put",
-                serde_json::json!({ "registration": { "name": "ovh" } }),
-            ),
-            (
-                "DELETE",
-                "/v1/provider-registrations/ovh".into(),
-                "aegis.provider_state.provider.delete",
-                serde_json::json!({ "name": "ovh" }),
-            ),
-        ];
-        for (method, uri, tool, arguments) in routes {
+        use crate::api::rest::sealed::SEALED_ROUTES;
+        const VALUE: &str = "11111111-2222-3333-4444-555555555555";
+        assert_eq!(SEALED_ROUTES.len(), 20);
+        for route in SEALED_ROUTES {
+            let uri = route
+                .path
+                .split('/')
+                .map(|segment| {
+                    if segment.starts_with('{') {
+                        VALUE
+                    } else {
+                        segment
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            let mut arguments = serde_json::json!({});
+            if let Some(bound) = route.bound {
+                let mut at = &mut arguments;
+                let fields: Vec<&str> = bound.split('.').collect();
+                for field in &fields[..fields.len() - 1] {
+                    at = at
+                        .as_object_mut()
+                        .unwrap()
+                        .entry(*field)
+                        .or_insert_with(|| serde_json::json!({}));
+                }
+                at[fields[fields.len() - 1]] = serde_json::json!(VALUE);
+            }
             let pipeline = Arc::new(RecordingPipeline::default());
             let status = send(
                 sealed_router(pipeline.clone()),
-                method,
-                uri,
-                envelope(tool, arguments.clone()),
+                route.method,
+                &uri,
+                envelope(route.tool, arguments),
             )
             .await;
+            let (method, tool) = (route.method, route.tool);
             assert_eq!(status, StatusCode::OK, "{method} {uri}");
             let calls = pipeline.calls.lock().unwrap();
             assert_eq!(
@@ -2301,7 +2207,7 @@ mod tests {
                 "{method} {uri} ran {} sealed calls",
                 calls.len()
             );
-            assert_eq!(calls[0]["params"]["name"], *tool, "{method} {uri}");
+            assert_eq!(calls[0]["params"]["name"], tool, "{method} {uri}");
         }
     }
 
