@@ -4468,6 +4468,7 @@ mod gateway_timeout_regression {
                         contexts: Default::default(),
                         has_execution_record: true,
                     },
+                    "",
                 )
                 .await
                 .expect_err("the gateway call fails");
@@ -4555,6 +4556,7 @@ mod gateway_timeout_regression {
                     contexts: Default::default(),
                     has_execution_record: true,
                 },
+                "",
             ),
         )
         .await

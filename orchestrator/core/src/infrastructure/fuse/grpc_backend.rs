@@ -561,6 +561,12 @@ mod tests {
         ) -> Result<Response<FsalMutateResponse>, Status> {
             Err(Status::unimplemented("truncate"))
         }
+        async fn sync(
+            &self,
+            _: Request<crate::infrastructure::aegis_runtime_proto::FsalSyncRequest>,
+        ) -> Result<Response<FsalMutateResponse>, Status> {
+            Err(Status::unimplemented("sync"))
+        }
     }
 
     /// A TCP proxy to `upstream` that, the first time it sees `marker` in

@@ -487,6 +487,7 @@ impl ToolInvocationService {
                 tenant_id: tenant_id.as_str().to_string(),
                 acting: Some(acting.to_proto()),
                 bound_servers,
+                policy: None,
             };
             match self
                 .list_gateway_tools(listing, GATEWAY_LIST_TOOLS_TIMEOUT)
@@ -765,6 +766,7 @@ impl ToolInvocationService {
                     tenant_id: tenant_id.as_str().to_string(),
                     acting: Some(acting.to_proto()),
                     bound_servers: vec![bound],
+                    policy: None,
                 };
                 let listed = match self
                     .list_gateway_tools(listing, GATEWAY_LIST_TOOLS_TIMEOUT)
@@ -1849,6 +1851,7 @@ impl ToolInvocationService {
                                         .collect(),
                                 },
                             ],
+                            policy: None,
                         };
                         match self
                             .list_gateway_tools(request, GATEWAY_LIST_TOOLS_TIMEOUT)
@@ -2017,6 +2020,7 @@ impl ToolInvocationService {
                 tenant_id: tenant_id.as_str().to_string(),
                 acting: Some(proto_acting.clone()),
                 bound_servers: vec![bound],
+                policy: None,
             };
             async move {
                 let answer = self
@@ -2402,6 +2406,7 @@ impl ToolInvocationService {
             }),
             server_url: String::new(),
             credential_headers: Vec::new(),
+            policy: None,
         });
         drop(credential);
         self.authorize_gateway_request(&mut request).await?;
@@ -2432,6 +2437,9 @@ impl ToolInvocationService {
         args: serde_json::Value,
         tenant_id: &TenantId,
         acting: &GatewayActing,
+        // The run's security context, by name: a CLI tool's call names it so
+        // the gateway resolves the context's credential and policy for it.
+        security_context: &str,
     ) -> Result<serde_json::Value, SealSessionError> {
         if let Some((server, tool)) = self.remote_tool_of(tool_name) {
             // AEGIS ADR-132 Update (13) S11e: `_context` says which chosen
@@ -2458,6 +2466,7 @@ impl ToolInvocationService {
             tenant_id: tenant_id.as_str().to_string(),
             acting: Some(acting.to_proto()),
             bound_servers: Vec::new(),
+            policy: None,
         };
         let listed = self
             .list_gateway_tools(listing, GATEWAY_INVOKE_TIMEOUT)
@@ -2515,6 +2524,9 @@ impl ToolInvocationService {
                 fsal_mounts,
                 tenant_id: tenant_id.as_str().to_string(),
                 acting: Some(acting.to_proto()),
+                sealed_credential: None,
+                security_context: security_context.to_string(),
+                policy: None,
             });
             self.authorize_gateway_request(&mut request).await?;
             let response = match tokio::time::timeout(
@@ -2547,6 +2559,7 @@ impl ToolInvocationService {
             zaru_user_token: String::new(),
             tenant_id: tenant_id.as_str().to_string(),
             acting: Some(acting.to_proto()),
+            policy: None,
         });
         self.authorize_gateway_request(&mut request).await?;
         let response =
@@ -2913,6 +2926,7 @@ impl ToolInvocationService {
             }),
             server_url: String::new(),
             credential_headers: Vec::new(),
+            policy: None,
         });
         self.authorize_gateway_request(&mut request)
             .await
@@ -3019,6 +3033,7 @@ impl ToolInvocationService {
                     },
                 )
                 .collect(),
+            policy: None,
         });
         self.authorize_gateway_request(&mut request).await?;
         let response =
@@ -3159,6 +3174,7 @@ impl crate::domain::own_mcp::OwnMcpListing for ToolInvocationService {
             tenant_id: String::new(),
             acting: Some(acting.to_proto()),
             bound_servers: vec![bound],
+            policy: None,
         };
         match self
             .list_gateway_tools(listing, GATEWAY_LIST_TOOLS_TIMEOUT)

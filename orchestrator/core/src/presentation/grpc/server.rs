@@ -2141,8 +2141,8 @@ use crate::infrastructure::aegis_runtime_proto::{
     FsalLookupRequest as ProtoLookupReq, FsalLookupResponse, FsalMutateRequest as ProtoMutateReq,
     FsalMutateResponse, FsalReadRequest as ProtoReadReq, FsalReadResponse,
     FsalReaddirRequest as ProtoReaddirReq, FsalReaddirResponse,
-    FsalRenameRequest as ProtoRenameReq, FsalTruncateRequest as ProtoTruncateReq,
-    FsalWriteRequest as ProtoWriteReq, FsalWriteResponse,
+    FsalRenameRequest as ProtoRenameReq, FsalSyncRequest as ProtoSyncReq,
+    FsalTruncateRequest as ProtoTruncateReq, FsalWriteRequest as ProtoWriteReq, FsalWriteResponse,
 };
 
 /// gRPC implementation of `FsalService` that delegates to the shared `AegisFSAL`.
@@ -2154,6 +2154,16 @@ impl FsalGrpcService {
     pub fn new(fsal: Arc<crate::domain::fsal::AegisFSAL>) -> Self {
         Self { fsal }
     }
+}
+
+/// FsalService.Sync (fsync): everything the volume's write-back queue holds
+/// on this host is in storage before the answer (AEGIS ADR-036 Updates,
+/// storage step 4). This host writes no volume back, so it answers at once
+/// for any well-formed request.
+fn answer_sync(req: &ProtoSyncReq) -> Result<FsalMutateResponse, Status> {
+    resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
+    parse_uuid_field(&req.volume_id, "volume_id")?;
+    Ok(FsalMutateResponse {})
 }
 
 /// Parse a UUID string from a proto field, returning a gRPC `InvalidArgument` on failure.
@@ -2446,6 +2456,13 @@ impl FsalServiceTrait for FsalGrpcService {
             .map_err(fsal_error_to_status)?;
 
         Ok(Response::new(FsalMutateResponse {}))
+    }
+
+    async fn sync(
+        &self,
+        request: Request<ProtoSyncReq>,
+    ) -> Result<Response<FsalMutateResponse>, Status> {
+        answer_sync(&request.into_inner()).map(Response::new)
     }
 
     async fn create_file(
@@ -3453,6 +3470,7 @@ mod tests {
                 final_output: "hello".to_string(),
                 handler_config_json: webhook_config.to_string(),
                 intent: None,
+                workflow_execution_id: None,
             }))
             .await;
 
@@ -3502,6 +3520,7 @@ mod tests {
                 final_output: "hello".to_string(),
                 handler_config_json: webhook_config.to_string(),
                 intent: None,
+                workflow_execution_id: None,
             }))
             .await
             .expect_err("invoke_output_handler should fail when service is not wired");
@@ -3569,6 +3588,7 @@ mod tests {
                 final_output: "hello".to_string(),
                 handler_config_json: webhook_config.to_string(),
                 intent: None,
+                workflow_execution_id: None,
             }))
             .await;
 
@@ -3651,6 +3671,7 @@ mod tests {
                 final_output: "hello".to_string(),
                 handler_config_json: webhook_config.to_string(),
                 intent: None,
+                workflow_execution_id: None,
             }))
             .await;
 
@@ -3709,6 +3730,57 @@ mod tests {
             config.fsal.is_none(),
             "GrpcServerConfig.fsal must be accessible and must be None when not provided"
         );
+    }
+
+    fn sync_request(
+        execution_id: &str,
+        volume_id: &str,
+        workflow_execution_id: &str,
+    ) -> ProtoSyncReq {
+        ProtoSyncReq {
+            execution_id: execution_id.to_string(),
+            volume_id: volume_id.to_string(),
+            workflow_execution_id: workflow_execution_id.to_string(),
+        }
+    }
+
+    /// **Sync answers at once for a volume this host does not write back**
+    /// (aegis_runtime.proto, FsalService.Sync): nothing is queued here, so
+    /// an fsync from the FUSE daemon completes, for a run's own volume and
+    /// for a workflow's.
+    #[test]
+    fn sync_answers_at_once_for_a_volume_this_host_does_not_write_back() {
+        let volume = uuid::Uuid::new_v4().to_string();
+        for req in [
+            sync_request(&uuid::Uuid::new_v4().to_string(), &volume, ""),
+            sync_request("", &volume, &uuid::Uuid::new_v4().to_string()),
+        ] {
+            assert!(
+                answer_sync(&req).is_ok(),
+                "sync was refused: {:?}",
+                answer_sync(&req).err()
+            );
+        }
+    }
+
+    /// **A Sync that names no volume, or no execution, is refused**
+    /// `InvalidArgument`, as every other FSAL call is.
+    #[test]
+    fn a_sync_that_names_no_volume_or_execution_is_refused() {
+        let id = uuid::Uuid::new_v4().to_string();
+        for req in [
+            sync_request(&id, "", ""),
+            sync_request(&id, "not-a-uuid", ""),
+            sync_request("", &id, ""),
+        ] {
+            assert_eq!(
+                answer_sync(&req)
+                    .expect_err("a malformed sync was answered")
+                    .code(),
+                tonic::Code::InvalidArgument,
+                "{req:?}"
+            );
+        }
     }
 
     /// Regression: `resolve_fsal_execution_id` must accept an empty
@@ -4002,6 +4074,7 @@ mod tests {
                 })
                 .to_string(),
                 intent: None,
+                workflow_execution_id: None,
             }
         }
 
