@@ -108,7 +108,14 @@ pub struct NfsVolumeRegistry {
     mounts: Arc<RwLock<HashMap<ExecutionId, HashMap<PathBuf, VolumeId>>>>,
     /// The order of registrations, newest highest.
     sequence: Arc<AtomicU64>,
+    /// The execution ids that are git steps' (`mark_git_step`), with when
+    /// each was marked; kept for [`GIT_STEP_RETENTION`] so events raised
+    /// under a step and persisted after it ended still find their owner.
+    git_steps: Arc<RwLock<HashMap<ExecutionId, std::time::Instant>>>,
 }
+
+/// How long a git step's id is known as one after it was marked.
+pub const GIT_STEP_RETENTION: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
 
 #[derive(Clone)]
 struct HeldRegistration {
@@ -142,7 +149,27 @@ impl NfsVolumeRegistry {
             contexts: Arc::new(RwLock::new(HashMap::new())),
             mounts: Arc::new(RwLock::new(HashMap::new())),
             sequence: Arc::new(AtomicU64::new(0)),
+            git_steps: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Mark `execution_id` as a git step's: an id of the step's own, under
+    /// which its mount is registered, that names no execution. Its storage
+    /// events are the step's (`is_git_step`).
+    pub fn mark_git_step(&self, execution_id: ExecutionId) {
+        let now = std::time::Instant::now();
+        let mut steps = self.git_steps.write();
+        steps.retain(|_, marked| now.duration_since(*marked) < GIT_STEP_RETENTION);
+        steps.insert(execution_id, now);
+    }
+
+    /// Whether `execution_id` is a git step's, marked within
+    /// [`GIT_STEP_RETENTION`].
+    pub fn is_git_step(&self, execution_id: ExecutionId) -> bool {
+        self.git_steps
+            .read()
+            .get(&execution_id)
+            .is_some_and(|marked| marked.elapsed() < GIT_STEP_RETENTION)
     }
 
     /// Add an execution's registration of a volume, beside any other

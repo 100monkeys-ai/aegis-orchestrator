@@ -238,9 +238,10 @@ impl PostgresStorageEventRepository {
     }
 }
 
-#[async_trait]
-impl StorageEventRepository for PostgresStorageEventRepository {
-    async fn save(&self, event: &StorageEvent) -> Result<(), RepositoryError> {
+impl PostgresStorageEventRepository {
+    /// Insert `event`, as a git step's when `git_step` (its execution id is
+    /// the step's, kept in `git_step_id`).
+    async fn insert(&self, event: &StorageEvent, git_step: bool) -> Result<(), RepositoryError> {
         // Extract common fields and convert event to database format.
         // execution_id and workflow_execution_id are mutually exclusive: exactly one is Some.
         let (event_type, execution_id, workflow_execution_id, volume_id, path, details) =
@@ -484,17 +485,25 @@ impl StorageEventRepository for PostgresStorageEventRepository {
                 ),
             };
 
-        // Insert into database.
-        // execution_id and workflow_execution_id are mutually exclusive (enforced by DB CHECK
-        // constraint added in migration 015). One must be non-null; the other must be null.
+        // Insert into database. Exactly one of execution_id,
+        // workflow_execution_id and git_step_id is set (the CHECK of
+        // migration 082).
+        // A git step's events name the step, which is no execution of the
+        // `executions` table: its id goes to `git_step_id` (migration 082).
+        let (execution_id, git_step_id) = if git_step {
+            (None, execution_id)
+        } else {
+            (execution_id, None)
+        };
         sqlx::query(
             r#"
-            INSERT INTO storage_events (execution_id, workflow_execution_id, volume_id, event_type, path, operation_details)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO storage_events (execution_id, workflow_execution_id, git_step_id, volume_id, event_type, path, operation_details)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             "#,
         )
         .bind(execution_id)
         .bind(workflow_execution_id)
+        .bind(git_step_id)
         .bind(volume_id.0)
         .bind(event_type)
         .bind(path)
@@ -512,7 +521,17 @@ impl StorageEventRepository for PostgresStorageEventRepository {
         );
         Ok(())
     }
+}
 
+#[async_trait]
+impl StorageEventRepository for PostgresStorageEventRepository {
+    async fn save(&self, event: &StorageEvent) -> Result<(), RepositoryError> {
+        self.insert(event, false).await
+    }
+
+    async fn save_for_git_step(&self, event: &StorageEvent) -> Result<(), RepositoryError> {
+        self.insert(event, true).await
+    }
     async fn find_by_execution(
         &self,
         execution_id: ExecutionId,

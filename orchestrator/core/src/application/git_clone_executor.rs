@@ -545,6 +545,9 @@ impl EphemeralCliEngine {
         // ephemeral container's scope.
         let mount_point = PathBuf::from(&self.paths.workspace);
         let execution_id = ExecutionId::new();
+        // The step's id names no execution: its storage events are the
+        // step's own (migration 082), never an execution's.
+        self.volume_registry.mark_git_step(execution_id);
         // A run that mounts this volume keeps its own registration beside
         // the step's; the step removes only its own afterwards (AEGIS ADR-136
         // G5e).

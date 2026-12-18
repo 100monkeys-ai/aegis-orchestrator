@@ -277,6 +277,25 @@ pub enum StorageEvent {
     },
 }
 
+impl StorageEvent {
+    /// The execution id the event was raised under, when it names one.
+    pub fn execution_id(&self) -> Option<ExecutionId> {
+        match self {
+            StorageEvent::FileOpened { execution_id, .. }
+            | StorageEvent::FileRead { execution_id, .. }
+            | StorageEvent::FileWritten { execution_id, .. }
+            | StorageEvent::FileClosed { execution_id, .. }
+            | StorageEvent::DirectoryListed { execution_id, .. }
+            | StorageEvent::FileCreated { execution_id, .. }
+            | StorageEvent::FileDeleted { execution_id, .. }
+            | StorageEvent::PathTraversalBlocked { execution_id, .. }
+            | StorageEvent::FilesystemPolicyViolation { execution_id, .. }
+            | StorageEvent::QuotaExceeded { execution_id, .. }
+            | StorageEvent::UnauthorizedVolumeAccess { execution_id, .. } => *execution_id,
+        }
+    }
+}
+
 /// Agent manifest lifecycle events (BC-1 Agent Lifecycle Context).
 ///
 /// Published by [`crate::application::lifecycle::StandardAgentLifecycleService`].

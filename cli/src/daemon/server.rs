@@ -1348,17 +1348,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             )
     };
 
-    let storage_event_persister = Arc::new(
-        aegis_orchestrator_core::application::storage_event_persister::StorageEventPersister::new(
-            storage_event_repo.clone(),
-            event_bus.clone(),
-        ),
-    );
-
-    // Start background task for event persistence
-    let _persister_handle = storage_event_persister.start();
-    info!("Storage Event Persister started (audit trail enabled)");
-
     // Initialize Execution Event Persister so all in-process ExecutionEvents
     // (Supervisor IterationStarted/Completed, dispatch LlmInteraction/Failed,
     // etc.) land in the `execution_events` table — not just the events the
@@ -1403,6 +1392,20 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     );
 
     // Start NFS server and await successful startup before continuing
+    // A git step's events are persisted as the step's own: the gateway's
+    // registry knows the steps (migration 082).
+    let storage_event_persister = Arc::new(
+        aegis_orchestrator_core::application::storage_event_persister::StorageEventPersister::new(
+            storage_event_repo.clone(),
+            event_bus.clone(),
+        )
+        .with_volume_registry(nfs_gateway.volume_registry().clone()),
+    );
+
+    // Start background task for event persistence
+    let _persister_handle = storage_event_persister.start();
+    info!("Storage Event Persister started (audit trail enabled)");
+
     if let Err(e) = nfs_gateway.start_server().await {
         error!(error = %e, "NFS Server Gateway failed to start, this is a fatal error");
         // Allow shutdown of daemon via signal
