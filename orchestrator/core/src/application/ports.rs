@@ -161,8 +161,50 @@ pub struct AttestationTokenClaims {
     pub task_summary: Option<String>,
 }
 
+/// The JWS `typ` of a SEAL mint attestation (Carbon Forge ADR-0222 D3): it
+/// keeps the attestation and a SEAL security token from being presented as
+/// each other.
+pub const MINT_ATTESTATION_TYP: &str = "seal-mint+jwt";
+
+/// How long a SEAL mint attestation lives, `iat` to `exp`, in seconds. Carbon
+/// Forge refuses one that lives longer than 900 (ADR-0222 D3); the mint it
+/// is signed for follows at once.
+pub const MINT_ATTESTATION_LIFETIME_SECONDS: i64 = 300;
+
+/// The claims of a SEAL mint attestation (Carbon Forge ADR-0222 D3): what
+/// this deployment signs for one `tokens.mint_execution` of one run on a
+/// lane. The issuer sets `iss`, `iat` and `exp`; the caller names the rest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MintAttestationClaims {
+    /// The deployment's SEAL issuer, as its security tokens name it.
+    pub iss: Option<String>,
+    /// The tree server's own origin, as its `cortex.ground` answers it.
+    pub aud: String,
+    pub iat: Option<i64>,
+    pub exp: Option<i64>,
+    pub jti: String,
+    pub tenant_id: String,
+    /// The run: the mint's `execution_id`.
+    pub exec_id: String,
+    pub workflow_id: String,
+    pub workflow_version: Option<String>,
+    /// The tree path the mint names.
+    pub tree: String,
+    /// The lane label the mint names.
+    pub lane: String,
+    /// The lane's composition when the run was pinned to it.
+    pub composition_hash: String,
+}
+
 pub trait SecurityTokenIssuerPort: Send + Sync {
     fn issue(&self, claims: &mut AttestationTokenClaims) -> anyhow::Result<String>;
+
+    /// Sign `claims` as a SEAL mint attestation with the key that signs SEAL
+    /// security tokens: header `typ` [`MINT_ATTESTATION_TYP`] and the key's
+    /// `kid`. Sets `iss` to the SEAL issuer, `iat` to now and `exp` to
+    /// [`MINT_ATTESTATION_LIFETIME_SECONDS`] later; the caller reads them
+    /// back.
+    fn sign_mint_attestation(&self, claims: &mut MintAttestationClaims) -> anyhow::Result<String>;
 }
 
 /// Port for verifying that a container is currently running.

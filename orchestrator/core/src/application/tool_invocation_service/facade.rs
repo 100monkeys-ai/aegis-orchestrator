@@ -304,6 +304,8 @@ impl ToolInvocationService {
             node_wide_families: std::sync::Mutex::new(std::collections::HashSet::new()),
             own_listings: Default::default(),
             person_listings: Default::default(),
+            mint_attestation_issuer: None,
+            unattested_server_logged: Default::default(),
         }
     }
 

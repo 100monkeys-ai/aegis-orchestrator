@@ -32,8 +32,8 @@ use crate::application::git_repo_service::{RepositoryActionAnswer, RepositoryAct
 use crate::application::nfs_gateway::VolumeRegistration;
 use crate::domain::execution::{ExecutionContexts, ExecutionId, CONTEXTS_INPUT_KEY};
 use crate::domain::execution_token::{
-    ExecutionToken, ExecutionTokens, EXECUTION_TOKEN_LIFETIME_SECONDS, MINT_EXECUTION_TOOL,
-    REVOKE_EXECUTION_TOOL,
+    ExecutionToken, ExecutionTokens, RunWorkflow, EXECUTION_TOKEN_LIFETIME_SECONDS,
+    MINT_EXECUTION_TOOL, REVOKE_EXECUTION_TOOL,
 };
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::run_tree::{
@@ -1801,6 +1801,72 @@ fn grounded_ids(ground: &Value) -> Option<(String, String, String)> {
     ))
 }
 
+impl ToolInvocationService {
+    /// Carbon Forge ADR-0222 D3, D5: the SEAL mint attestation of the run
+    /// `run` of `workflow` on `tree`, signed with this node's SEAL key and
+    /// addressed to the origin the tree server's grounding `ground` names.
+    ///
+    /// `None`, and the run is minted for without one, when:
+    /// - this node holds no SEAL key for it;
+    /// - the run is not pinned to a lane's composition: a run on a trunk
+    ///   revision works on a lane of its own that does not exist yet, so
+    ///   there is no composition to attest;
+    /// - the grounding names no `origin`, so the attestation has no
+    ///   audience. This is logged once per process, not per run.
+    fn mint_attestation(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        workflow: &RunWorkflow,
+        tree: &RunTree,
+        ground: &Value,
+    ) -> Result<Option<String>, RunTreeError> {
+        let Some(issuer) = &self.mint_attestation_issuer else {
+            return Ok(None);
+        };
+        let (Some(lane), Some(composition_hash)) = (&tree.lane, &tree.composition_hash) else {
+            return Ok(None);
+        };
+        let Some(origin) = ground
+            .get("origin")
+            .and_then(Value::as_str)
+            .filter(|origin| !origin.is_empty())
+        else {
+            if !self
+                .unattested_server_logged
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    server = self.run_tree_server().unwrap_or_default(),
+                    "The tree server's grounding names no origin, so its runs are minted for \
+                     without a SEAL mint attestation and satisfy no gate"
+                );
+            }
+            return Ok(None);
+        };
+        let mut claims = crate::application::ports::MintAttestationClaims {
+            iss: None,
+            aud: origin.to_string(),
+            iat: None,
+            exp: None,
+            jti: uuid::Uuid::new_v4().to_string(),
+            tenant_id: tenant_id.as_str().to_string(),
+            exec_id: run.to_string(),
+            workflow_id: workflow.id.clone(),
+            workflow_version: workflow.version.clone(),
+            tree: tree.path.clone(),
+            lane: lane.clone(),
+            composition_hash: composition_hash.clone(),
+        };
+        issuer
+            .sign_mint_attestation(&mut claims)
+            .map(Some)
+            .map_err(|e| {
+                RunTreeError::Failed(format!("signing the run's mint attestation failed: {e}"))
+            })
+    }
+}
+
 #[async_trait::async_trait]
 impl ExecutionTokens for ToolInvocationService {
     /// X2, X3: ground the run's workspace and mint its execution token with
@@ -1812,6 +1878,7 @@ impl ExecutionTokens for ToolInvocationService {
         tenant_id: &TenantId,
         person: Option<&str>,
         run: uuid::Uuid,
+        workflow: &RunWorkflow,
         contexts: &ExecutionContexts,
         tree: &RunTree,
         tools: &[&'static str],
@@ -1859,22 +1926,20 @@ impl ExecutionTokens for ToolInvocationService {
                 tree.workspace
             )));
         };
+        let mut arguments = json!({
+            "execution_id": run,
+            "instance_id": instance_id,
+            "workspace_id": workspace_id,
+            "tree_path": tree.path,
+            "lane_label": tree.lane_of_run(run),
+            "tools": tools,
+            "lifetime_seconds": EXECUTION_TOKEN_LIFETIME_SECONDS,
+        });
+        if let Some(attestation) = self.mint_attestation(tenant_id, run, workflow, tree, &ground)? {
+            arguments["attestation"] = Value::String(attestation);
+        }
         let minted = self
-            .carbon_forge_with_binding(
-                run,
-                tenant_id,
-                &acting,
-                MINT_EXECUTION_TOOL,
-                json!({
-                    "execution_id": run,
-                    "instance_id": instance_id,
-                    "workspace_id": workspace_id,
-                    "tree_path": tree.path,
-                    "lane_label": tree.lane_of_run(run),
-                    "tools": tools,
-                    "lifetime_seconds": EXECUTION_TOKEN_LIFETIME_SECONDS,
-                }),
-            )
+            .carbon_forge_with_binding(run, tenant_id, &acting, MINT_EXECUTION_TOOL, arguments)
             .await
             .map_err(refused_or_failed("minting the run's execution token"))?;
         let (Some(token_id), Some(secret)) = (

@@ -156,6 +156,25 @@ impl SecurityTokenIssuer {
         let token_str = encode(&header, claims, &self.encoding_key)?;
         Ok(token_str)
     }
+
+    /// The issuer every token this key signs names: the deployment's origin.
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    /// Sign `claims` as an RS256 JWS of header `typ` `typ` with this key and
+    /// its `kid`, the claims exactly as given: for a JWS that is not a SEAL
+    /// security token, such as a mint attestation (Carbon Forge ADR-0222 D3).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization or signing fails.
+    pub fn sign_typed<T: serde::Serialize>(&self, typ: &str, claims: &T) -> Result<String> {
+        let mut header = Header::new(Algorithm::RS256);
+        header.typ = Some(typ.to_string());
+        header.kid = Some(self.kid.clone());
+        Ok(encode(&header, claims, &self.encoding_key)?)
+    }
 }
 
 #[cfg(test)]

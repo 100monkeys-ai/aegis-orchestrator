@@ -544,6 +544,17 @@ impl SecurityTokenIssuerPort for SecurityTokenIssuer {
         claims.iat = inner_claims.iat;
         Ok(token)
     }
+
+    fn sign_mint_attestation(
+        &self,
+        claims: &mut crate::application::ports::MintAttestationClaims,
+    ) -> Result<String> {
+        let now = chrono::Utc::now().timestamp();
+        claims.iss = Some(self.issuer().to_string());
+        claims.iat = Some(now);
+        claims.exp = Some(now + crate::application::ports::MINT_ATTESTATION_LIFETIME_SECONDS);
+        self.sign_typed(crate::application::ports::MINT_ATTESTATION_TYP, claims)
+    }
 }
 
 #[cfg(test)]
@@ -626,6 +637,57 @@ mod tests {
             claims.exp,
             Some(iat + 90),
             "the caller is not handed the configured expiry"
+        );
+    }
+
+    /// Carbon Forge ADR-0222 D3, AEGIS's side (D5): a mint attestation is
+    /// signed with the SEAL key under its `kid`, as `typ` `seal-mint+jwt`,
+    /// names the SEAL issuer and lives at most Carbon Forge's 900 seconds,
+    /// whatever `spec.seal` says of security tokens; its audience is the one
+    /// the caller names, never `spec.seal.audiences`.
+    #[test]
+    fn a_mint_attestation_is_signed_with_the_seal_key_as_seal_mint_jwt_for_the_named_audience() {
+        use crate::application::ports::{MintAttestationClaims, MINT_ATTESTATION_TYP};
+        let mut seal = crate::domain::node_config::SealConfig::default();
+        seal.token_ttl_seconds = 86_400;
+        let issuer =
+            SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "https://api.example.test", &seal)
+                .unwrap();
+        let mut claims = MintAttestationClaims {
+            iss: None,
+            aud: "https://forge.example.test".to_string(),
+            iat: None,
+            exp: None,
+            jti: "jti-1".to_string(),
+            tenant_id: "tenant-1".to_string(),
+            exec_id: "exec-1".to_string(),
+            workflow_id: "wf-1".to_string(),
+            workflow_version: Some("1.0.0".to_string()),
+            tree: "code/x".to_string(),
+            lane: "feature/x".to_string(),
+            composition_hash: "a".repeat(64),
+        };
+        let jws = SecurityTokenIssuerPort::sign_mint_attestation(&issuer, &mut claims)
+            .expect("the attestation");
+        let header = jsonwebtoken::decode_header(&jws).expect("header");
+        assert_eq!(header.typ.as_deref(), Some(MINT_ATTESTATION_TYP));
+        assert_eq!(header.kid.as_deref(), Some(issuer.kid()));
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+        validation.set_issuer(&["https://api.example.test"]);
+        validation.set_audience(&["https://forge.example.test"]);
+        let signed = jsonwebtoken::decode::<MintAttestationClaims>(
+            &jws,
+            &jsonwebtoken::DecodingKey::from_rsa_pem(TEST_RSA_PUBLIC_PEM.as_bytes()).unwrap(),
+            &validation,
+        )
+        .expect("the attestation does not verify with the SEAL key for its audience")
+        .claims;
+        assert_eq!(signed, claims, "the caller is not handed the signed claims");
+        let (iat, exp) = (signed.iat.unwrap(), signed.exp.unwrap());
+        assert!(
+            exp > iat && exp - iat <= 900,
+            "the attestation lives {} s, past Carbon Forge's 900",
+            exp - iat
         );
     }
 

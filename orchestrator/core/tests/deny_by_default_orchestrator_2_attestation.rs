@@ -39,6 +39,13 @@ impl SecurityTokenIssuerPort for Tokens {
     fn issue(&self, _claims: &mut AttestationTokenClaims) -> anyhow::Result<String> {
         Ok(format!("token-{}", uuid::Uuid::new_v4()))
     }
+
+    fn sign_mint_attestation(
+        &self,
+        _claims: &mut aegis_orchestrator_core::application::ports::MintAttestationClaims,
+    ) -> anyhow::Result<String> {
+        Ok(format!("attestation-{}", uuid::Uuid::new_v4()))
+    }
 }
 
 fn zaru_pro() -> SecurityContext {

@@ -2127,6 +2127,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     let token_issuer: Arc<
         dyn aegis_orchestrator_core::application::ports::SecurityTokenIssuerPort,
     > = Arc::new(seal_issuer);
+    // Carbon Forge ADR-0222 D5: the same SEAL key signs each run's mint
+    // attestation, so its JWKS is the one key set a gate verifies.
+    let mint_attestation_issuer = token_issuer.clone();
 
     // Operator credentials for the SEAL gateway's operator API (ADR-088 §6.6):
     // a client-credentials token, obtained and refreshed by the orchestrator.
@@ -2675,7 +2678,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .with_program_runner(container_step_runner.clone())
         .with_file_operations_service(file_operations_service.clone())
         .with_user_volume_service(user_volume_service.clone())
-        .with_image_generation(llm_registry.clone());
+        .with_image_generation(llm_registry.clone())
+        .with_mint_attestation_issuer(mint_attestation_issuer);
     if let Some(source) = &seal_gateway_operator_token {
         tool_invocation_service_builder =
             tool_invocation_service_builder.with_seal_gateway_operator_token(source.clone());
@@ -6018,6 +6022,33 @@ models:
         ) {
             listener.set_execution_tokens(service);
         }
+    }
+
+    /// Carbon Forge ADR-0222 D5: the daemon gives the tool invocation
+    /// service, which mints each run's execution token, the SEAL key that
+    /// signs SEAL security tokens, so a run's mint attestation is signed
+    /// with the key the SEAL JWKS publishes. Read from its own source, as
+    /// the listener's wiring above is.
+    #[test]
+    fn mint_attestation_the_daemon_gives_the_tool_invocation_service_the_seal_key() {
+        let source = include_str!("server.rs");
+        let start = source
+            .find("pub async fn start_daemon(")
+            .expect("server.rs defines start_daemon");
+        let body = &source[start..];
+        let body = &body[..body.find("\n#[cfg(test)]").unwrap_or(body.len())];
+        assert_eq!(
+            body.matches("let mint_attestation_issuer = token_issuer.clone();")
+                .count(),
+            1,
+            "ADR-0222 D5: the mint attestation is not signed with the SEAL token issuer"
+        );
+        assert_eq!(
+            body.matches(".with_mint_attestation_issuer(mint_attestation_issuer)")
+                .count(),
+            1,
+            "ADR-0222 D5: the tool invocation service is not given the SEAL key once"
+        );
     }
 
     #[test]

@@ -106,22 +106,45 @@ pub fn declared_reach(workflow: &Workflow) -> BTreeSet<&'static str> {
     reach
 }
 
+/// The workflow a run runs, by identity: its id and its version, as the
+/// run's mint attestation names them (Carbon Forge ADR-0222 D3, D5), never
+/// its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunWorkflow {
+    pub id: String,
+    pub version: Option<String>,
+}
+
+impl RunWorkflow {
+    /// The identity of `workflow`.
+    pub fn of(workflow: &Workflow) -> Self {
+        Self {
+            id: workflow.id.to_string(),
+            version: workflow.metadata.version.clone(),
+        }
+    }
+}
+
 /// Where a run's execution token is minted and released: the interpreter's
 /// tool invocation service, which reaches Carbon Forge through the SEAL
 /// gateway with the binding the run's `contexts` chose, and keeps the
 /// child's secret in the secret store.
 #[async_trait]
 pub trait ExecutionTokens: Send + Sync {
-    /// Mint the execution token of the workflow execution `run` from its
-    /// person's binding, for `tree` and `tools`, and keep its secret keyed
-    /// by `run` (X2, X3). A refusal is Carbon Forge's own sentence. The mint
-    /// names no workflow: `tokens.mint_execution` declares no `workflow`
-    /// argument (Carbon Forge ADR-0222).
+    /// Mint the execution token of the workflow execution `run` of
+    /// `workflow` from its person's binding, for `tree` and `tools`, and
+    /// keep its secret keyed by `run` (X2, X3). A refusal is Carbon Forge's
+    /// own sentence. The mint names no workflow: `tokens.mint_execution`
+    /// declares no `workflow` argument. A run pinned to a lane's composition
+    /// carries `workflow` only in the SEAL mint attestation this deployment
+    /// signs for the mint (Carbon Forge ADR-0222 D3, D5).
+    #[allow(clippy::too_many_arguments)]
     async fn mint_for_run(
         &self,
         tenant_id: &TenantId,
         person: Option<&str>,
         run: uuid::Uuid,
+        workflow: &RunWorkflow,
         contexts: &ExecutionContexts,
         tree: &RunTree,
         tools: &[&'static str],

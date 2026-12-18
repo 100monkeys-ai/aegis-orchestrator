@@ -42,7 +42,9 @@ use aegis_orchestrator_core::domain::credential::{
     CredentialScope, CredentialType, GrantTarget, OAuthPendingState, UserCredentialBinding,
 };
 use aegis_orchestrator_core::domain::execution::{ContextChoice, ExecutionContexts, ExecutionId};
-use aegis_orchestrator_core::domain::execution_token::{ExecutionToken, ExecutionTokens};
+use aegis_orchestrator_core::domain::execution_token::{
+    ExecutionToken, ExecutionTokens, RunWorkflow,
+};
 use aegis_orchestrator_core::domain::fsal::AegisFSAL;
 use aegis_orchestrator_core::domain::node_config::SealGatewayConfig;
 use aegis_orchestrator_core::domain::repository::VolumeRepository;
@@ -474,6 +476,10 @@ async fn the_run_tree_server_is_the_entry_formerly_named_nuclear_notes() {
             &node.tenant,
             Some(PERSON),
             run,
+            &RunWorkflow {
+                id: "former-names".to_string(),
+                version: None,
+            },
             &contexts,
             &tree,
             &["trees.materialize", "blobs.get"],

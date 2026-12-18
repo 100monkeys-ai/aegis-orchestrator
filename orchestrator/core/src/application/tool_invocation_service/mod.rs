@@ -284,6 +284,13 @@ pub struct ToolInvocationService {
     /// `GET /v1/seal/tools`, kept a minute in this process's memory only
     /// ([`person_listings`]).
     person_listings: person_listings::PersonListingMemory,
+    /// Carbon Forge ADR-0222 D5: the SEAL key that signs a run's mint
+    /// attestation. `None`: runs are minted for without one.
+    mint_attestation_issuer: Option<Arc<dyn crate::application::ports::SecurityTokenIssuerPort>>,
+    /// Whether this process has logged that the tree server's grounding
+    /// names no `origin`, so runs on it are minted for without an
+    /// attestation: once, not per run.
+    unattested_server_logged: std::sync::atomic::AtomicBool,
 }
 
 impl ToolInvocationService {
@@ -295,6 +302,16 @@ impl ToolInvocationService {
         runner: Arc<dyn crate::domain::runtime::ContainerStepRunner>,
     ) -> Self {
         self.program_runner = Some(runner);
+        self
+    }
+
+    /// The SEAL key that signs each run's mint attestation, the key that
+    /// signs SEAL security tokens (Carbon Forge ADR-0222 D5).
+    pub fn with_mint_attestation_issuer(
+        mut self,
+        issuer: Arc<dyn crate::application::ports::SecurityTokenIssuerPort>,
+    ) -> Self {
+        self.mint_attestation_issuer = Some(issuer);
         self
     }
 

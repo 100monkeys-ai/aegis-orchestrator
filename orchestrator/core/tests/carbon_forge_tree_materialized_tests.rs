@@ -706,6 +706,144 @@ async fn a_start_naming_a_lane_materializes_the_lane_and_records_its_composition
     );
 }
 
+/// The one `tokens.mint_execution` Carbon Forge received: its arguments.
+fn the_mint(started: &Started) -> Value {
+    let mints: Vec<Value> = calls_of(&started.calls)
+        .into_iter()
+        .filter(|(tool, _)| tool == "tokens.mint_execution")
+        .map(|(_, arguments)| arguments)
+        .collect();
+    assert_eq!(mints.len(), 1, "X2: the run's token was not minted once");
+    mints.into_iter().next().unwrap()
+}
+
+/// Carbon Forge ADR-0222 D3, D5: a run pinned to a lane's composition is
+/// minted for with a SEAL mint attestation. This node signs it with its
+/// SEAL key under its `kid`, as `typ` `seal-mint+jwt`, from its SEAL issuer
+/// to the origin the tree server's own grounding names. Its claims name the
+/// run's tenant, the run, its workflow by id and version, and the tree
+/// path, lane and composition the mint names, and it lives at most 900 s.
+#[tokio::test]
+async fn a_start_on_a_lane_mints_with_a_seal_mint_attestation_of_its_run_workflow_and_composition()
+{
+    let mut workflow = workflow();
+    workflow.metadata.version = Some("1.2.0".to_string());
+    let started = start_naming(
+        workflow.clone(),
+        json!({ "workspace": WORKSPACE, "path": TREE_PATH, "lane": LANE }),
+        README_BEFORE,
+        |_| {},
+    )
+    .await;
+    let run = run_of(&started);
+    let mint = the_mint(&started);
+    let Some(jws) = mint["attestation"].as_str() else {
+        panic!("ADR-0222 D5: the run on a lane was minted for with no attestation: {mint}");
+    };
+
+    let header = jsonwebtoken::decode_header(jws).expect("the attestation is a compact JWS");
+    assert_eq!(
+        header.typ.as_deref(),
+        Some("seal-mint+jwt"),
+        "ADR-0222 D3: the attestation's typ"
+    );
+    let issuer =
+        aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer::new(
+            SEAL_PRIVATE_PEM,
+            SEAL_ISSUER,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        header.kid.as_deref(),
+        Some(issuer.kid()),
+        "the attestation names no kid of the SEAL key"
+    );
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.set_issuer(&[SEAL_ISSUER]);
+    validation.set_audience(&[FORGE_ORIGIN]);
+    let claims: Value = jsonwebtoken::decode::<Value>(
+        jws,
+        &jsonwebtoken::DecodingKey::from_rsa_pem(SEAL_PUBLIC_PEM.as_bytes()).unwrap(),
+        &validation,
+    )
+    .expect("the attestation does not verify with the SEAL key, from the SEAL issuer to the server's origin")
+    .claims;
+    assert_eq!(claims["tenant_id"].as_str(), Some(started.tenant.as_str()));
+    assert_eq!(claims["exec_id"].as_str(), Some(run.to_string().as_str()));
+    assert_eq!(
+        claims["workflow_id"].as_str(),
+        Some(workflow.id.to_string().as_str()),
+        "ADR-0222 D5: the attestation does not name the run's workflow by id"
+    );
+    assert_eq!(claims["workflow_version"].as_str(), Some("1.2.0"));
+    assert_eq!(claims["tree"].as_str(), Some(TREE_PATH));
+    assert_eq!(claims["lane"].as_str(), Some(LANE));
+    assert_eq!(
+        claims["composition_hash"].as_str(),
+        Some(LANE_COMPOSITION),
+        "ADR-0222 D3: the attestation does not name the composition the run was pinned to"
+    );
+    assert!(
+        claims["jti"].as_str().is_some_and(|j| !j.is_empty()),
+        "the attestation names no jti: {claims}"
+    );
+    let (iat, exp) = (
+        claims["iat"].as_i64().unwrap(),
+        claims["exp"].as_i64().unwrap(),
+    );
+    assert!(
+        exp > iat && exp - iat <= 900,
+        "the attestation lives {} s",
+        exp - iat
+    );
+    assert_eq!(
+        mint["lane_label"].as_str(),
+        Some(LANE),
+        "the attestation's lane is not the mint's"
+    );
+    assert_eq!(
+        mint.get("workflow"),
+        None,
+        "ADR-0222: the mint names no workflow"
+    );
+}
+
+/// A tree server whose grounding names no `origin` is one the attestation
+/// cannot be addressed to: its run is minted for without one, as before
+/// Carbon Forge answered it, and still starts.
+#[tokio::test]
+async fn a_server_whose_grounding_names_no_origin_is_minted_for_without_an_attestation() {
+    let started = start_on_lane(|answers| {
+        if let Some(Answer::Result(ground)) = answers.get_mut("cortex.ground") {
+            ground.as_object_mut().unwrap().remove("origin");
+        }
+    })
+    .await;
+    run_of(&started);
+    let mint = the_mint(&started);
+    assert_eq!(
+        mint.get("attestation"),
+        None,
+        "an attestation was signed with no audience the server named: {mint}"
+    );
+}
+
+/// A run on a trunk revision works on a lane of its own that does not
+/// exist when it is minted for, so there is no composition to attest: it is
+/// minted for without an attestation, though the server names its origin.
+#[tokio::test]
+async fn a_start_on_a_revision_is_minted_for_without_an_attestation() {
+    let started = start(README_BEFORE).await;
+    run_of(&started);
+    let mint = the_mint(&started);
+    assert_eq!(
+        mint.get("attestation"),
+        None,
+        "a run with no pinned composition was attested: {mint}"
+    );
+}
+
 #[tokio::test]
 async fn a_lane_that_moved_while_the_start_materialized_it_refuses_the_start_and_revokes_its_token()
 {
