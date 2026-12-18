@@ -49,6 +49,9 @@ pub const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6
 
 /// The realm mount every person's and team's secrets live in.
 pub const REALM_MOUNT: &str = "tenant-zaru-consumer/kv";
+/// The realm mount's trees the platform's policy admits: people's, teams'
+/// and declared clients'.
+pub const REALM_TREES: [&str; 3] = ["users/", "teams/", "clients/"];
 
 /// The tenants whose own mounts are never walked: the realm's own (walked
 /// as the realm mount) and the platform's.
@@ -223,7 +226,13 @@ impl VaultOrphans {
 
         // (mount, full path, tenant, path within the tenant's root)
         let mut entries: Vec<(String, String, String, Option<String>)> = Vec::new();
-        for path in leaves(self.store.as_ref(), REALM_MOUNT, "").await? {
+        // The realm mount is read by the trees the policy admits, never its
+        // root, which the deployed policy refuses to list.
+        let mut realm = Vec::new();
+        for tree in REALM_TREES {
+            realm.extend(leaves(self.store.as_ref(), REALM_MOUNT, tree).await?);
+        }
+        for path in realm {
             let (tenant, rel) = match path.split_once('/') {
                 Some(("users", rest)) | Some(("teams", rest)) => match rest.split_once('/') {
                     Some((t, rel))
