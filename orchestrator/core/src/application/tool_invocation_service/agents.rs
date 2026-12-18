@@ -547,7 +547,7 @@ impl ToolInvocationService {
 
         let agent_id = match self
             .agent_lifecycle
-            .lookup_agent_for_tenant(&tenant_id, name)
+            .lookup_agent_visible_for_tenant(&tenant_id, name)
             .await
         {
             Ok(Some(id)) => id,
@@ -565,7 +565,7 @@ impl ToolInvocationService {
 
         match self
             .agent_lifecycle
-            .get_agent_for_tenant(&tenant_id, agent_id)
+            .get_agent_visible(&tenant_id, agent_id)
             .await
         {
             Ok(agent) => {
@@ -622,12 +622,11 @@ impl ToolInvocationService {
             .unwrap_or(0);
 
         // Pre-flight tenant validation: confirm the agent is visible to the
-        // caller's tenant before fetching its activity. `get_agent_for_tenant`
-        // returns an error when the agent does not belong to `tenant_id` and
-        // is not globally visible.
+        // caller's tenant, its own or a built-in, before fetching its
+        // activity, which is read in the caller's tenant alone.
         if let Err(e) = self
             .agent_lifecycle
-            .get_agent_for_tenant(&tenant_id, crate::domain::agent::AgentId(agent_uuid))
+            .get_agent_visible(&tenant_id, crate::domain::agent::AgentId(agent_uuid))
             .await
         {
             return Ok(ToolInvocationResult::Direct(serde_json::json!({
@@ -2643,6 +2642,100 @@ spec:
             event_bus,
             None,
         )
+    }
+
+    /// A built-in, `hello-world` as its template reads, deployed global
+    /// under the system tenant as the daemon's boot deploys it; its id.
+    async fn with_the_hello_world_built_in(service: &ToolInvocationService) -> AgentId {
+        let manifest =
+            crate::infrastructure::agent_manifest_parser::AgentManifestParser::parse_yaml(
+                include_str!("../../../../../cli/templates/agents/hello-world-agent.yaml"),
+            )
+            .expect("the template parses");
+        service
+            .agent_lifecycle
+            .deploy_agent_for_tenant(
+                &TenantId::system(),
+                manifest,
+                false,
+                crate::domain::agent::AgentScope::Global,
+                None,
+            )
+            .await
+            .expect("the built-in deploys")
+    }
+
+    /// A built-in agent.list lists is exported by name, as a customer asks
+    /// for it: aegis.agent.export resolves over the set the caller sees,
+    /// its own rows and the built-ins, not its own rows alone.
+    #[tokio::test]
+    async fn a_built_in_agent_is_exported_by_name() {
+        let service = service_over_the_lifecycle_service();
+        with_the_hello_world_built_in(&service).await;
+        let answer = direct(
+            service
+                .invoke_aegis_agent_export_tool(
+                    &mut json!({ "name": "hello-world" }),
+                    &tenant_scope(),
+                )
+                .await
+                .expect("aegis.agent.export answers"),
+        );
+        assert_eq!(
+            answer.get("name").and_then(Value::as_str),
+            Some("hello-world"),
+            "the built-in was not exported by name: {answer}"
+        );
+        assert!(
+            answer
+                .get("manifest_yaml")
+                .and_then(Value::as_str)
+                .is_some_and(|yaml| yaml.contains("hello-world")),
+            "no manifest: {answer}"
+        );
+    }
+
+    /// The same built-in is exported by its id.
+    #[tokio::test]
+    async fn a_built_in_agent_is_exported_by_id() {
+        let service = service_over_the_lifecycle_service();
+        let id = with_the_hello_world_built_in(&service).await;
+        let answer = direct(
+            service
+                .invoke_aegis_agent_export_tool(
+                    &mut json!({ "name": id.0.to_string() }),
+                    &tenant_scope(),
+                )
+                .await
+                .expect("aegis.agent.export answers"),
+        );
+        assert_eq!(
+            answer.get("name").and_then(Value::as_str),
+            Some("hello-world"),
+            "the built-in was not exported by id: {answer}"
+        );
+    }
+
+    /// aegis.agent.logs reads the caller's own runs of a built-in: its check
+    /// that the agent is visible sees the built-ins, as its comment says.
+    #[tokio::test]
+    async fn a_built_in_agents_logs_are_not_refused_as_not_found() {
+        let service = service_over_the_lifecycle_service();
+        let id = with_the_hello_world_built_in(&service).await;
+        let answer = direct(
+            service
+                .invoke_aegis_agent_logs_tool(
+                    &mut json!({ "agent_id": id.0.to_string() }),
+                    &tenant_scope(),
+                )
+                .await
+                .expect("aegis.agent.logs answers"),
+        );
+        let error = answer.get("error").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            !error.contains("not found"),
+            "a built-in's logs were refused as not found: {answer}"
+        );
     }
 
     /// AEGIS ADR-141, Update of 2026-10-21, Trigger (n): `aegis.agent.create`

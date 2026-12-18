@@ -1427,10 +1427,7 @@ impl ToolInvocationService {
             _ => {
                 if let Ok(uuid) = uuid::Uuid::parse_str(name) {
                     match repo
-                        .find_by_id_for_tenant(
-                            &tenant_id,
-                            crate::domain::workflow::WorkflowId(uuid),
-                        )
+                        .find_by_id_visible(&tenant_id, crate::domain::workflow::WorkflowId(uuid))
                         .await
                     {
                         Ok(Some(w)) => w,
@@ -2796,6 +2793,47 @@ mod workflow_run_tests {
                     .unwrap(),
             )
         }
+    }
+
+    /// A global built-in workflow, `transcribe-audio` as its template
+    /// reads, saved under the system tenant as the daemon's boot saves it.
+    async fn with_the_transcribe_audio_built_in(h: &Harness) -> Workflow {
+        let mut workflow =
+            WorkflowParser::parse_yaml(TRANSCRIBE_AUDIO).expect("the template parses");
+        workflow.scope = crate::domain::workflow::WorkflowScope::Global;
+        crate::domain::repository::WorkflowRepository::save_for_tenant(
+            h.workflow_repository.as_ref(),
+            &TenantId::system(),
+            &workflow,
+        )
+        .await
+        .unwrap();
+        workflow
+    }
+
+    async fn export(h: &Harness, name: &str) -> Value {
+        direct(
+            h.service
+                .invoke_aegis_workflow_export_tool(&mut json!({ "name": name }), &scope(OWNER))
+                .await
+                .expect("aegis.workflow.export answers"),
+        )
+    }
+
+    /// A built-in workflow aegis.workflow.list lists is exported by name
+    /// and by id: the export resolves over the set the caller sees.
+    #[tokio::test]
+    async fn a_built_in_workflow_is_exported_by_name_and_by_id() {
+        let h = harness();
+        let workflow = with_the_transcribe_audio_built_in(&h).await;
+        let mut complaints = Vec::new();
+        for name in [workflow.metadata.name.clone(), workflow.id.0.to_string()] {
+            let answer = export(&h, &name).await;
+            if answer.get("name").and_then(Value::as_str) != Some(workflow.metadata.name.as_str()) {
+                complaints.push(format!("export of {name} answered {answer}"));
+            }
+        }
+        assert!(complaints.is_empty(), "{}", complaints.join("\n"));
     }
 
     /// W49b (3): a run `aegis.workflow.run` starts with a `goal_id` is bound
