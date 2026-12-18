@@ -1924,6 +1924,11 @@ impl ToolInvocationService {
     /// grant), each a `<server>.<tool>` the security context permits. A
     /// server chosen `null`, or not named, is listed with none. Nothing on a
     /// node without a gateway.
+    ///
+    /// A person's listing is kept for a minute ([`super::person_listings`]):
+    /// the same person, security context and choice of bindings is answered
+    /// from it without a dial. A listing in which a chosen server went
+    /// unlisted is not kept.
     async fn listed_remote_tools(
         &self,
         tenant_id: &TenantId,
@@ -1932,9 +1937,27 @@ impl ToolInvocationService {
         security_context: &crate::domain::security_context::SecurityContext,
         choices: &serde_json::Map<String, Value>,
     ) -> Result<Vec<crate::infrastructure::tool_router::ToolMetadata>, SealSessionError> {
-        let (listed, _unlisted) = self
+        let key = user_id
+            .as_ref()
+            .map(|user| super::person_listings::PersonListingKey {
+                tenant: tenant_id.as_str().to_string(),
+                user: user.clone(),
+                security_context: security_context.name.clone(),
+                choices: Value::Object(choices.clone()).to_string(),
+            });
+        if let Some(tools) = key
+            .as_ref()
+            .and_then(|key| self.person_listings.fresh(key, std::time::Instant::now()))
+        {
+            return Ok(tools);
+        }
+        let (listed, unlisted) = self
             .listed_remote_tools_reporting(tenant_id, user_id, agent_id, security_context, choices)
             .await?;
+        if let (Some(key), true) = (key, unlisted.is_empty()) {
+            self.person_listings
+                .listed(key, listed.clone(), std::time::Instant::now());
+        }
         Ok(listed)
     }
 

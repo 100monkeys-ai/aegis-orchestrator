@@ -283,6 +283,7 @@ impl ToolInvocationService {
             own_server_contexts: std::sync::Mutex::new(std::collections::HashSet::new()),
             node_wide_families: std::sync::Mutex::new(std::collections::HashSet::new()),
             own_listings: Default::default(),
+            person_listings: Default::default(),
         }
     }
 

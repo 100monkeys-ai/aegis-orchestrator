@@ -96,6 +96,14 @@ struct StubGateway {
     /// server is refused with this `seal-refusal-code`, sentence and, when
     /// given, `seal-retry-after` seconds; cleared, it is answered again.
     own_refusal_now: Arc<StdMutex<Option<(&'static str, String, Option<u64>)>>>,
+    /// Set at any time, shared by every clone: a listing of one server the
+    /// platform registers is refused with this `seal-refusal-code` and
+    /// sentence; cleared, it is answered again.
+    registered_refusal_now: Arc<StdMutex<Option<(&'static str, String)>>>,
+    /// When set, a listing that carries a bound server is answered only
+    /// after this long: a remote server that is slow to enumerate, inside
+    /// the orchestrator's listing timeout.
+    slow_bound_listings: Option<std::time::Duration>,
     received: Arc<StdMutex<Received>>,
 }
 
@@ -110,6 +118,8 @@ impl StubGateway {
             refuse_own_listings: None,
             refuse_registered_listings: None,
             own_refusal_now: Arc::new(StdMutex::new(None)),
+            registered_refusal_now: Arc::new(StdMutex::new(None)),
+            slow_bound_listings: None,
             received: Arc::new(StdMutex::new(Received::default())),
         }
     }
@@ -141,6 +151,32 @@ impl StubGateway {
     fn refuse_own_listings_now(&self, refusal: Option<(&'static str, &str, Option<u64>)>) {
         *self.own_refusal_now.lock().unwrap() =
             refusal.map(|(code, message, wait)| (code, message.to_string(), wait));
+    }
+
+    /// From now on, every clone of this stub refuses a listing of one
+    /// registered server with `code` and `message`; `None` answers listings
+    /// again.
+    fn refuse_registered_listings_now(&self, refusal: Option<(&'static str, &str)>) {
+        *self.registered_refusal_now.lock().unwrap() =
+            refusal.map(|(code, message)| (code, message.to_string()));
+    }
+
+    /// The same stub, answering a listing that carries a bound server only
+    /// after `delay`.
+    fn slow_bound_listings(mut self, delay: std::time::Duration) -> Self {
+        self.slow_bound_listings = Some(delay);
+        self
+    }
+
+    /// The listings the stub received that carried a bound server.
+    fn bound_listings(&self) -> usize {
+        self.received
+            .lock()
+            .unwrap()
+            .lists
+            .iter()
+            .filter(|list| !list.bound_servers.is_empty())
+            .count()
     }
 
     /// The same stub, listing `tools` (each `<tool>`, under the bound
@@ -242,6 +278,22 @@ impl GrpcGatewayInvocationService for StubGateway {
                     .metadata_mut()
                     .insert(super::gateway::REFUSAL_CODE_METADATA, code.parse().unwrap());
                 return Err(status);
+            }
+        }
+        let registered_refusal_now = self.registered_refusal_now.lock().unwrap().clone();
+        if let Some((code, message)) = registered_refusal_now {
+            if listing.bound_servers.len() == 1 && listing.bound_servers[0].server_url.is_empty() {
+                self.received.lock().unwrap().lists.push(listing);
+                let mut status = tonic::Status::new(tonic::Code::Unavailable, message);
+                status
+                    .metadata_mut()
+                    .insert(super::gateway::REFUSAL_CODE_METADATA, code.parse().unwrap());
+                return Err(status);
+            }
+        }
+        if let Some(delay) = self.slow_bound_listings {
+            if !listing.bound_servers.is_empty() {
+                tokio::time::sleep(delay).await;
             }
         }
         if let Some((code, message)) = &self.refuse_registered_listings {
@@ -6667,4 +6719,131 @@ async fn a_meta_profile_never_widens_a_keys_connections() {
         .await
         .expect("a key on 100monkeys naming 100monkeys reaches its binding");
     assert_eq!(stub.received.lock().unwrap().tools.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// The person's listing of their remote servers, remembered
+// ---------------------------------------------------------------------------
+
+/// The person's own tool list (`GET /v1/seal/tools` for their session).
+async fn persons_list(h: &Harness) -> Vec<String> {
+    names(
+        &h.service
+            .get_available_tools_for_person(
+                CONTEXT,
+                &h.tenant,
+                USER,
+                None,
+                false,
+                crate::domain::seal_session::AttestingCredential::Interactive,
+            )
+            .await
+            .unwrap(),
+    )
+}
+
+/// A person's second tool list within a minute of their first is answered
+/// from the first's listing of their remote server: it does not wait on
+/// the server again (a slow remote server made every `GET /v1/seal/tools`
+/// take seconds, and Zaru Web lists before each call), and it carries the
+/// same tools.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persons_second_tool_list_does_not_wait_on_their_remote_server_again() {
+    let slow = std::time::Duration::from_secs(2);
+    let stub = StubGateway::new(vec![listed("ext.lookup", "workflow")], remote_result())
+        .slow_bound_listings(slow);
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let (h, _) = carbon_forge_harness(&url, &tls, &vault).await;
+    let lookup = format!("{CARBON_FORGE}.lookup");
+
+    let started = std::time::Instant::now();
+    let first = persons_list(&h).await;
+    let first_took = started.elapsed();
+    assert!(first.contains(&lookup), "the first list: {first:?}");
+    assert!(
+        first_took >= slow,
+        "the first list did not wait on the slow server: {first_took:?}"
+    );
+
+    let started = std::time::Instant::now();
+    let second = persons_list(&h).await;
+    let second_took = started.elapsed();
+    assert!(
+        second_took < std::time::Duration::from_millis(500),
+        "the second list took {second_took:?}, waiting on the remote server again"
+    );
+    assert_eq!(second, first, "the second list differs from the first");
+    assert_eq!(
+        stub.bound_listings(),
+        1,
+        "the remote server was listed again for the second list"
+    );
+}
+
+/// A listing of the person's remote server that failed is not remembered:
+/// their next tool list asks the server again, and carries its tools once
+/// it answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_listing_of_a_persons_remote_server_is_asked_again_next_time() {
+    let stub = StubGateway::new(vec![listed("ext.lookup", "workflow")], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let (h, _) = carbon_forge_harness(&url, &tls, &vault).await;
+    let lookup = format!("{CARBON_FORGE}.lookup");
+
+    stub.refuse_registered_listings_now(Some(("server_unavailable", "carbon-forge is down")));
+    let refused = persons_list(&h).await;
+    assert!(!refused.contains(&lookup), "the refused list: {refused:?}");
+
+    stub.refuse_registered_listings_now(None);
+    let answered = persons_list(&h).await;
+    assert!(answered.contains(&lookup), "the next list: {answered:?}");
+    assert_eq!(
+        stub.bound_listings(),
+        2,
+        "the failed listing was not asked again"
+    );
+
+    let again = persons_list(&h).await;
+    assert_eq!(again, answered, "the list after a good listing differs");
+    assert_eq!(
+        stub.bound_listings(),
+        2,
+        "the good listing was not remembered for the list after it"
+    );
+}
+
+/// A person who connects another binding of a remote server is listed with
+/// it at once: their next tool list asks the server again with the new
+/// binding's credential, the remembered listing of the old one aside.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persons_new_binding_is_listed_at_once() {
+    let stub = StubGateway::new(vec![listed("ext.lookup", "workflow")], remote_result())
+        .with_tools_for("Mk13-second-token", &["second_only"]);
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let (h, _) = carbon_forge_harness(&url, &tls, &vault).await;
+    let lookup = format!("{CARBON_FORGE}.lookup");
+
+    let before = persons_list(&h).await;
+    assert!(before.contains(&lookup), "the first list: {before:?}");
+    assert_eq!(stub.bound_listings(), 1);
+
+    vault
+        .bind(
+            &h.tenant,
+            USER,
+            CARBON_FORGE,
+            CredentialType::Secret,
+            &[("value", "Mk13-second-token")],
+            &[GrantTarget::AllAgents],
+        )
+        .await;
+    let after = persons_list(&h).await;
+    assert!(
+        after.contains(&format!("{CARBON_FORGE}.second_only")),
+        "the list after a new binding does not carry its tools: {after:?}"
+    );
+    assert_eq!(stub.bound_listings(), 2, "the new binding was not listed");
 }

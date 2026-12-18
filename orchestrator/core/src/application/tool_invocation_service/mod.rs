@@ -24,6 +24,7 @@ mod mail_tools_tests;
 #[cfg(test)]
 mod operator_escalation_tests;
 mod own_listings;
+mod person_listings;
 #[cfg(test)]
 mod profile_aegis_tests;
 mod provider_states;
@@ -272,6 +273,10 @@ pub struct ToolInvocationService {
     /// The last good listing of each own-server binding, in this process's
     /// memory only (own-servers-antifragile (b); [`own_listings`]).
     own_listings: own_listings::OwnListingMemory,
+    /// Each person's listing of their remote servers' tools for
+    /// `GET /v1/seal/tools`, kept a minute in this process's memory only
+    /// ([`person_listings`]).
+    person_listings: person_listings::PersonListingMemory,
 }
 
 impl ToolInvocationService {
