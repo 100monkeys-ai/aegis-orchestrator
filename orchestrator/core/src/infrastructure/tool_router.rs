@@ -87,6 +87,8 @@ pub(crate) struct BuiltinToolDefinition {
     /// The tool only reads: no call of it changes anything (P1: only such
     /// a tool may be in the `platform` preset).
     read_only: bool,
+    /// Only an operator may use the tool: never granted in one click.
+    operator_only: bool,
 }
 
 impl BuiltinToolDefinition {
@@ -99,6 +101,7 @@ impl BuiltinToolDefinition {
             fleet_capable: false,
             requires_approval: false,
             read_only: false,
+            operator_only: false,
         }
     }
 
@@ -120,6 +123,12 @@ impl BuiltinToolDefinition {
 
     const fn fleet_capable(mut self) -> Self {
         self.fleet_capable = true;
+        self
+    }
+
+    /// Mark a tool only an operator may use: never granted in one click.
+    const fn operator_only(mut self) -> Self {
+        self.operator_only = true;
         self
     }
 
@@ -301,8 +310,8 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.execute.wait", "Alias for aegis.workflow.wait. Blocks until pipeline execution completes.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.tools.list", "List all MCP tools available to your security context with pagination and optional source/category filtering.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.tools.search", "Search for MCP tools by keyword, name pattern, source, category, or tags. Returns tools matching your query within your security context.").read_only().skip_judge(),
-    BuiltinToolDefinition::new("aegis.system.info", "Returns system version, status, and capabilities.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.system.config", "Returns the current node configuration.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.system.info", "Returns system version, status, and capabilities.").skip_judge().operator_only(),
+    BuiltinToolDefinition::new("aegis.system.config", "Returns the current node configuration.").skip_judge().operator_only(),
     BuiltinToolDefinition::new("aegis.runtime.list", "List all supported standard runtime environments (language/version pairs). Call this before creating an agent manifest to ensure the declared runtime is valid.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.execution.file", "Read a file from a completed execution's workspace volume. Use this to retrieve output files after an agent or task execution finishes. Given volume_id, it reads the file from that volume of yours, such as an image aegis.image.generate saved.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.attachment.read", "Read the contents of a file attached to a chat message. Returns the file content (UTF-8 text or base64-encoded bytes for binary), MIME type, size, and SHA-256 digest. Tenant-scoped and read-only.").read_only().skip_judge(),
@@ -3023,6 +3032,12 @@ impl ToolRouter {
         BuiltinToolDefinition::lookup(tool_name).is_some_and(|d| d.read_only)
     }
 
+    /// Whether `tool_name` is a built-in tool marked operator-only on its
+    /// definition: a refusal of it is never one click.
+    pub fn builtin_is_operator_only(tool_name: &str) -> bool {
+        BuiltinToolDefinition::lookup(tool_name).is_some_and(|d| d.operator_only)
+    }
+
     pub fn requires_approval(&self, tool_name: &str) -> bool {
         if BuiltinToolDefinition::lookup(tool_name).is_some_and(|d| d.requires_approval) {
             return true;
@@ -3730,6 +3745,32 @@ mod tests {
                     def.name,
                 );
             }
+        }
+    }
+
+    /// The operator-only tools, pinned by hand: no code path yet refuses a
+    /// non-operator caller per tool, so there is no gate to derive this set
+    /// from. When the per-tool operator gate exists (a separate change),
+    /// derive the set from it and drop this hand list.
+    const PINNED_OPERATOR_ONLY_TOOLS: &[&str] = &["aegis.system.config", "aegis.system.info"];
+
+    /// The operator-only marker is on exactly the pinned set (pinned by
+    /// hand until the per-tool operator gate exists).
+    #[test]
+    fn operator_only_set_is_pinned_by_hand_until_the_operator_gate_exists() {
+        let mut marked: Vec<&str> = BUILTIN_TOOL_DEFINITIONS
+            .iter()
+            .filter(|def| def.operator_only)
+            .map(|def| def.name)
+            .collect();
+        marked.sort_unstable();
+        assert_eq!(
+            marked, PINNED_OPERATOR_ONLY_TOOLS,
+            "the operator-only tools differ from the set pinned by hand until \
+             the per-tool operator gate exists"
+        );
+        for tool in PINNED_OPERATOR_ONLY_TOOLS {
+            assert!(ToolRouter::builtin_is_operator_only(tool), "{tool}");
         }
     }
 

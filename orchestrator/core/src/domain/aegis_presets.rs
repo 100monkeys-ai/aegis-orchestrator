@@ -11,7 +11,9 @@
 //! person's security context does not admit is simply not offered. No
 //! preset holds a tool that reveals a secret, deletes or removes anything,
 //! lands or pushes, runs a schedule out of turn, or reads the node's system
-//! state: such a tool is granted only by name, never in one click.
+//! state: such a tool is granted only by name, never in one click. The
+//! `secrets` preset is named in a refusal of its members, but neither
+//! offered nor granted in one click either.
 //!
 //! When a profile refuses an `aegis.` tool, the refusal carries an
 //! [`AegisAccess`] beside its sentence, in `error.needs` (Zaru ADR-0070's
@@ -173,12 +175,66 @@ pub fn platform_members() -> &'static [&'static str] {
 /// The presets a person with no `aegis` entry at all is offered together.
 pub const FIRST_TIME_PRESETS: &[&str] = &["platform", "run"];
 
+/// What a refusal's grant is read from: the presets, and the tool
+/// catalogue's operator-only marker. [`AegisCatalogue::BUILTIN`] is the
+/// orchestrator's own; a test builds its own.
+#[derive(Debug, Clone, Copy)]
+pub struct AegisCatalogue {
+    pub presets: &'static [AegisPreset],
+    /// Whether the catalogue marks `tool` operator-only.
+    pub is_operator_only: fn(&str) -> bool,
+}
+
+impl AegisCatalogue {
+    /// The built-in presets and tool catalogue.
+    pub const BUILTIN: Self = Self {
+        presets: PRESETS,
+        is_operator_only: crate::infrastructure::tool_router::ToolRouter::builtin_is_operator_only,
+    };
+
+    /// The preset holding `tool`, if any.
+    pub fn preset_of(&self, tool: &str) -> Option<&'static str> {
+        self.presets
+            .iter()
+            .find(|preset| preset.tools.contains(&tool))
+            .map(|preset| preset.key)
+    }
+
+    /// Whether `tool` is granted only by name, never in one click: a tool
+    /// the catalogue marks operator-only, a member of the `secrets` preset,
+    /// a reveal, a delete or removal, the land or push tools, a schedule's
+    /// out-of-turn run, a system tool, or the fleet's dispatch and cancel.
+    pub fn granted_by_name_only(&self, tool: &str) -> bool {
+        (self.is_operator_only)(tool)
+            || self.preset_of(tool) == Some(SECRETS_PRESET)
+            || tool == "aegis.secret.reveal"
+            || tool.ends_with(".delete")
+            || tool.ends_with(".remove")
+            || tool == "aegis.schedule.run_now"
+            || tool == "aegis.git.land"
+            || tool == "aegis.git.push"
+            || tool.starts_with("aegis.system.")
+            // Fail closed until AEGIS security-audits/014 settles it: their
+            // "Operator-tier" label is under review. The read-only
+            // `aegis.edge.fleet.list` stays one click.
+            || tool == "aegis.edge.fleet.invoke"
+            || tool == "aegis.edge.fleet.cancel"
+    }
+}
+
 /// The preset holding `tool`, if any.
 pub fn preset_of(tool: &str) -> Option<&'static str> {
-    PRESETS
-        .iter()
-        .find(|preset| preset.tools.contains(&tool))
-        .map(|preset| preset.key)
+    AegisCatalogue::BUILTIN.preset_of(tool)
+}
+
+/// The preset whose members are named in a refusal but never granted in
+/// one click.
+pub const SECRETS_PRESET: &str = "secrets";
+
+/// Whether the built-in catalogue grants `tool` only by name, never in one
+/// click (see [`AegisCatalogue::granted_by_name_only`]).
+pub fn granted_by_name_only(tool: &str) -> bool {
+    AegisCatalogue::BUILTIN.granted_by_name_only(tool)
 }
 
 /// Whether `tool` is of the `aegis` family.
@@ -205,7 +261,9 @@ pub struct AegisAccess {
     /// The preset's key, `null` for a tool no preset holds.
     pub preset: Option<String>,
     /// Whether granting the preset grants the tool: false when `preset` is
-    /// null (a reveal, a destructive or an operator tool).
+    /// null, and for a tool granted only by name (an operator-only tool, a
+    /// `secrets` member, a reveal, a delete or removal, a system tool, or
+    /// the fleet's dispatch and cancel).
     pub one_click: bool,
     /// Present, `true`, when the profile has no `aegis` entry at all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -218,12 +276,24 @@ impl AegisAccess {
     /// The access a refusal of `tool` by the profile `id` (named `name`)
     /// offers; `first_time` when its list has no `aegis` entry.
     pub fn new(tool: &str, id: Uuid, name: Option<String>, first_time: bool) -> Self {
-        let preset = preset_of(tool);
+        Self::from_catalogue(&AegisCatalogue::BUILTIN, tool, id, name, first_time)
+    }
+
+    /// [`AegisAccess::new`] read from `catalogue`.
+    pub fn from_catalogue(
+        catalogue: &AegisCatalogue,
+        tool: &str,
+        id: Uuid,
+        name: Option<String>,
+        first_time: bool,
+    ) -> Self {
+        let preset = catalogue.preset_of(tool);
+        let one_click = preset.is_some() && !catalogue.granted_by_name_only(tool);
         let mut suggested: Vec<String> = Vec::new();
         if first_time {
             suggested.extend(FIRST_TIME_PRESETS.iter().map(|key| key.to_string()));
         }
-        if let Some(key) = preset {
+        if let Some(key) = preset.filter(|_| one_click) {
             if !suggested.iter().any(|have| have == key) {
                 suggested.push(key.to_string());
             }
@@ -233,7 +303,7 @@ impl AegisAccess {
             tool: tool.to_string(),
             profile: AegisAccessProfile { id, name },
             preset: preset.map(str::to_string),
-            one_click: preset.is_some(),
+            one_click,
             first_time,
             suggested_presets: suggested,
         }
@@ -385,5 +455,151 @@ mod tests {
             serde_json::to_value(AegisAccess::new("aegis.task.list", id, None, false)).unwrap();
         assert!(json.get("first_time").is_none(), "{json}");
         assert_eq!(json["kind"], "aegis_access");
+    }
+
+    /// A refused secrets tool names its preset but is never one click,
+    /// and `secrets` is never suggested; a profile with no `aegis` entry
+    /// is still offered platform and run.
+    #[test]
+    fn a_secrets_tool_is_never_one_click() {
+        let id = Uuid::new_v4();
+        for tool in ["aegis.secret.write", "aegis.secret.list"] {
+            let access = AegisAccess::new(tool, id, None, false);
+            assert_eq!(
+                (
+                    access.preset.as_deref(),
+                    access.one_click,
+                    access.suggested_presets
+                ),
+                (Some("secrets"), false, Vec::<String>::new()),
+                "{tool}"
+            );
+            let first = AegisAccess::new(tool, id, None, true);
+            assert_eq!(
+                (first.one_click, first.suggested_presets),
+                (false, vec!["platform".to_string(), "run".to_string()]),
+                "{tool}"
+            );
+        }
+    }
+
+    /// A tool outside the exclusions still answers one click, with its
+    /// preset.
+    #[test]
+    fn a_workflow_run_is_one_click() {
+        let access = AegisAccess::new("aegis.workflow.run", Uuid::new_v4(), None, false);
+        assert_eq!(
+            (
+                access.preset.as_deref(),
+                access.one_click,
+                access.suggested_presets
+            ),
+            (Some("run"), true, vec!["run".to_string()])
+        );
+    }
+
+    /// Over every built-in `aegis` tool: a tool of the `secrets` preset, a
+    /// reveal, a delete or removal, or a system tool never answers one
+    /// click, and `secrets` is never suggested.
+    #[test]
+    fn no_excluded_tool_is_ever_one_click() {
+        let id = Uuid::new_v4();
+        let mut wrong = Vec::new();
+        let mut checked = 0;
+        for tool in ToolRouter::builtin_dispatchers()
+            .into_iter()
+            .map(|d| d.name)
+            .filter(|name| is_aegis_tool(name))
+        {
+            let excluded = preset_of(&tool) == Some("secrets")
+                || ToolRouter::builtin_is_operator_only(&tool)
+                || tool == "aegis.secret.reveal"
+                || tool.ends_with(".delete")
+                || tool.ends_with(".remove")
+                || tool == "aegis.edge.ring.delete"
+                || tool == "aegis.task.remove"
+                || tool.starts_with("aegis.system.");
+            for first_time in [false, true] {
+                let access = AegisAccess::new(&tool, id, None, first_time);
+                if access.suggested_presets.iter().any(|p| p == "secrets") {
+                    wrong.push(format!("{tool}: suggests secrets"));
+                }
+                if excluded {
+                    checked += 1;
+                    if access.one_click {
+                        wrong.push(format!("{tool}: one click"));
+                    }
+                }
+            }
+        }
+        assert!(checked > 0, "no excluded tool in the catalogue");
+        assert!(wrong.is_empty(), "excluded tools offered: {wrong:?}");
+    }
+
+    /// The fleet's dispatch and cancel answer no one click until AEGIS
+    /// security-audits/014 settles their "Operator-tier" label; the
+    /// fleet's read-only listing still does.
+    #[test]
+    fn fleet_invoke_and_cancel_are_never_one_click() {
+        let id = Uuid::new_v4();
+        for tool in ["aegis.edge.fleet.invoke", "aegis.edge.fleet.cancel"] {
+            let access = AegisAccess::new(tool, id, None, false);
+            assert_eq!(
+                (
+                    access.preset.as_deref(),
+                    access.one_click,
+                    access.suggested_presets
+                ),
+                (Some("infrastructure"), false, Vec::<String>::new()),
+                "{tool} answered one click"
+            );
+        }
+        let list = AegisAccess::new("aegis.edge.fleet.list", id, None, false);
+        assert_eq!(
+            (list.preset.as_deref(), list.one_click),
+            (Some("infrastructure"), true)
+        );
+    }
+
+    /// A test catalogue whose `ops` preset holds an operator-only tool and
+    /// an ordinary one; no name rule matches either.
+    const TEST_PRESETS: &[AegisPreset] = &[AegisPreset {
+        key: "ops",
+        name: "Operations",
+        tools: &["aegis.ops.console", "aegis.ops.status"],
+    }];
+
+    fn test_operator_only(tool: &str) -> bool {
+        tool == "aegis.ops.console"
+    }
+
+    const TEST_CATALOGUE: AegisCatalogue = AegisCatalogue {
+        presets: TEST_PRESETS,
+        is_operator_only: test_operator_only,
+    };
+
+    /// An operator-only tool is never one click, even when a preset holds
+    /// it: the catalogue's marker decides, not the presets. Its preset is
+    /// reported but not suggested; the preset's other tool stays one click.
+    #[test]
+    fn an_operator_only_tool_in_a_preset_is_never_one_click() {
+        let id = Uuid::new_v4();
+        let console =
+            AegisAccess::from_catalogue(&TEST_CATALOGUE, "aegis.ops.console", id, None, false);
+        assert_eq!(
+            (
+                console.preset.as_deref(),
+                console.one_click,
+                console.suggested_presets
+            ),
+            (Some("ops"), false, Vec::<String>::new()),
+            "an operator-only tool in a preset answered one click"
+        );
+        let status =
+            AegisAccess::from_catalogue(&TEST_CATALOGUE, "aegis.ops.status", id, None, false);
+        assert_eq!(
+            (status.preset.as_deref(), status.one_click),
+            (Some("ops"), true)
+        );
     }
 }
