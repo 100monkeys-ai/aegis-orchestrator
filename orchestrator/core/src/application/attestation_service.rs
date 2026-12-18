@@ -298,9 +298,10 @@ impl AttestationServiceImpl {
             execution_id: execution_id.0.to_string(),
             security_context: security_context.name.clone(),
             iss: None, // Filled by issuer
-            aud: Some(TokenAudience::Single("aegis-agents".to_string())),
-            exp: Some(chrono::Utc::now().timestamp() + 3600), // 1 hour expiration
-            iat: Some(chrono::Utc::now().timestamp()),
+            // aud, exp and iat: the issuer's, from spec.seal.
+            aud: None,
+            exp: None,
+            iat: None,
             nbf: None,
             jti: Some(uuid::Uuid::new_v4().to_string()),
             sub: agent_id.0.to_string(),
@@ -533,7 +534,15 @@ impl SecurityTokenIssuerPort for SecurityTokenIssuer {
             task_summary: claims.task_summary.clone(),
         };
 
-        SecurityTokenIssuer::issue(self, &mut inner_claims)
+        let token = SecurityTokenIssuer::issue(self, &mut inner_claims)?;
+        claims.iss = inner_claims.iss;
+        claims.aud = inner_claims.aud.map(|a| match a {
+            AudienceClaim::Single(s) => TokenAudience::Single(s),
+            AudienceClaim::Multiple(v) => TokenAudience::Multiple(v),
+        });
+        claims.exp = inner_claims.exp;
+        claims.iat = inner_claims.iat;
+        Ok(token)
     }
 }
 
@@ -577,6 +586,49 @@ mod tests {
         }
     }
 
+    /// The caller is handed back the claims the token carries: the SEAL
+    /// session the attestation persists expires when its token does, after
+    /// `spec.seal.token_ttl_seconds`.
+    #[test]
+    fn the_issuer_hands_back_the_claims_the_token_carries() {
+        let mut seal = crate::domain::node_config::SealConfig::default();
+        seal.token_ttl_seconds = 90;
+        let issuer =
+            SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "https://api.example.test", &seal)
+                .unwrap();
+        let mut claims = AttestationTokenClaims {
+            agent_id: "agent-1".to_string(),
+            execution_id: "exec-1".to_string(),
+            security_context: "zaru-pro".to_string(),
+            iss: None,
+            aud: None,
+            exp: None,
+            iat: None,
+            nbf: None,
+            jti: None,
+            sub: "agent-1".to_string(),
+            scp: "zaru-pro".to_string(),
+            wid: "exec-1".to_string(),
+            tenant_id: None,
+            task_summary: None,
+        };
+        SecurityTokenIssuerPort::issue(&issuer, &mut claims).expect("token");
+        assert_eq!(claims.iss.as_deref(), Some("https://api.example.test"));
+        assert!(
+            matches!(claims.aud, Some(TokenAudience::Single(ref aud)) if aud == "aegis-agents"),
+            "the caller is not handed the token's audience: {:?}",
+            claims.aud
+        );
+        let iat = claims
+            .iat
+            .expect("the caller is not handed the token's iat");
+        assert_eq!(
+            claims.exp,
+            Some(iat + 90),
+            "the caller is not handed the configured expiry"
+        );
+    }
+
     #[tokio::test]
     async fn attest_accepts_explicit_security_context_without_agent_or_execution_ids() {
         let security_context_repo = Arc::new(InMemorySecurityContextRepository::new());
@@ -585,8 +637,14 @@ mod tests {
             .await
             .unwrap();
         let seal_session_repo = Arc::new(InMemorySealSessionRepository::new());
-        let issuer =
-            Arc::new(SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "aegis-orchestrator").unwrap());
+        let issuer = Arc::new(
+            SecurityTokenIssuer::new(
+                TEST_RSA_PRIVATE_PEM,
+                "aegis-orchestrator",
+                &Default::default(),
+            )
+            .unwrap(),
+        );
         let verifier = SecurityTokenVerifier::new(
             TEST_RSA_PUBLIC_PEM,
             "aegis-orchestrator",
@@ -638,8 +696,14 @@ mod tests {
     async fn attest_rejects_unknown_explicit_security_context() {
         let security_context_repo = Arc::new(InMemorySecurityContextRepository::new());
         let seal_session_repo = Arc::new(InMemorySealSessionRepository::new());
-        let issuer =
-            Arc::new(SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "aegis-orchestrator").unwrap());
+        let issuer = Arc::new(
+            SecurityTokenIssuer::new(
+                TEST_RSA_PRIVATE_PEM,
+                "aegis-orchestrator",
+                &Default::default(),
+            )
+            .unwrap(),
+        );
         let service = AttestationServiceImpl::new(security_context_repo, seal_session_repo, issuer);
 
         let response = service
@@ -671,8 +735,14 @@ mod tests {
             .await
             .unwrap();
         let seal_session_repo = Arc::new(InMemorySealSessionRepository::new());
-        let issuer =
-            Arc::new(SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "aegis-orchestrator").unwrap());
+        let issuer = Arc::new(
+            SecurityTokenIssuer::new(
+                TEST_RSA_PRIVATE_PEM,
+                "aegis-orchestrator",
+                &Default::default(),
+            )
+            .unwrap(),
+        );
         let service = AttestationServiceImpl::new(security_context_repo, seal_session_repo, issuer);
 
         let signing_key = SigningKey::from_bytes(&[9u8; 32]);
@@ -710,8 +780,14 @@ mod tests {
             .await
             .unwrap();
         let seal_session_repo = Arc::new(InMemorySealSessionRepository::new());
-        let issuer =
-            Arc::new(SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "aegis-orchestrator").unwrap());
+        let issuer = Arc::new(
+            SecurityTokenIssuer::new(
+                TEST_RSA_PRIVATE_PEM,
+                "aegis-orchestrator",
+                &Default::default(),
+            )
+            .unwrap(),
+        );
         let service = AttestationServiceImpl::new(security_context_repo, seal_session_repo, issuer);
 
         let signing_key = SigningKey::from_bytes(&[9u8; 32]);
@@ -749,8 +825,14 @@ mod tests {
             .await
             .unwrap();
         let seal_session_repo = Arc::new(InMemorySealSessionRepository::new());
-        let issuer =
-            Arc::new(SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "aegis-orchestrator").unwrap());
+        let issuer = Arc::new(
+            SecurityTokenIssuer::new(
+                TEST_RSA_PRIVATE_PEM,
+                "aegis-orchestrator",
+                &Default::default(),
+            )
+            .unwrap(),
+        );
         let service = AttestationServiceImpl::new(security_context_repo, seal_session_repo, issuer);
 
         // Use a different tenant slug
@@ -792,8 +874,14 @@ mod tests {
             .await
             .unwrap();
         let seal_session_repo = Arc::new(InMemorySealSessionRepository::new());
-        let issuer =
-            Arc::new(SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "aegis-orchestrator").unwrap());
+        let issuer = Arc::new(
+            SecurityTokenIssuer::new(
+                TEST_RSA_PRIVATE_PEM,
+                "aegis-orchestrator",
+                &Default::default(),
+            )
+            .unwrap(),
+        );
         let service =
             AttestationServiceImpl::new(security_context_repo, seal_session_repo.clone(), issuer);
 
@@ -835,7 +923,12 @@ mod tests {
                 .unwrap();
             let seal_session_repo = Arc::new(InMemorySealSessionRepository::new());
             let issuer = Arc::new(
-                SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "aegis-orchestrator").unwrap(),
+                SecurityTokenIssuer::new(
+                    TEST_RSA_PRIVATE_PEM,
+                    "aegis-orchestrator",
+                    &Default::default(),
+                )
+                .unwrap(),
             );
             let verifier = SecurityTokenVerifier::new(
                 TEST_RSA_PUBLIC_PEM,

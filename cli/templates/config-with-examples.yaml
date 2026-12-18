@@ -503,11 +503,11 @@ spec:
   # --------------------------------------------------------------------------
   # SEAL Security (Optional)
   # --------------------------------------------------------------------------
+  # The audiences and lifetime of the SEAL security tokens this node issues.
+  # Tokens are signed with the AEGIS_SEAL_PRIVATE_KEY secret, as issuer
+  # spec.workload_identity.api_origin.
   # seal:
-  #   private_key_path: "/etc/aegis/seal/private.pem"
-  #   public_key_path: "/etc/aegis/seal/public.pem"
-  #   issuer: "aegis-orchestrator"
-  #   audiences: ["aegis-runtime"]
+  #   audiences: ["aegis-agents"]
   #   token_ttl_seconds: 3600
 
   # --------------------------------------------------------------------------

@@ -24,7 +24,8 @@
 //!
 //! See ADR-035 §3.3, AGENTS.md §SecurityToken.
 
-use crate::infrastructure::seal::envelope::ContextClaims;
+use crate::domain::node_config::SealConfig;
+use crate::infrastructure::seal::envelope::{AudienceClaim, ContextClaims};
 use anyhow::Result;
 use jsonwebtoken::{
     decode, encode, Algorithm, DecodingKey, EncodingKey, Header, TokenData, Validation,
@@ -93,10 +94,14 @@ pub struct SecurityTokenIssuer {
     kid: String,
     /// The public key as a JWK, published under [`Self::kid`].
     jwk: serde_json::Value,
+    /// The `aud` every token names: `spec.seal.audiences`.
+    audiences: Vec<String>,
+    /// How long a token lives: `spec.seal.token_ttl_seconds`.
+    token_ttl_seconds: i64,
 }
 
 impl SecurityTokenIssuer {
-    pub fn new(pem: &str, issuer: &str) -> Result<Self> {
+    pub fn new(pem: &str, issuer: &str, seal: &SealConfig) -> Result<Self> {
         if issuer.is_empty() {
             return Err(anyhow::anyhow!("issuer must not be empty"));
         }
@@ -110,6 +115,8 @@ impl SecurityTokenIssuer {
             issuer: issuer.to_string(),
             kid,
             jwk: serde_json::to_value(&jwk)?,
+            audiences: seal.audiences.clone(),
+            token_ttl_seconds: i64::try_from(seal.token_ttl_seconds)?,
         })
     }
 
@@ -126,7 +133,9 @@ impl SecurityTokenIssuer {
 
     /// Sign and encode `claims` as an RS256 JWT string.
     ///
-    /// Sets `claims.iss` to the configured issuer before encoding.
+    /// Sets `claims.iss` to the issuer, `claims.aud` to the configured
+    /// audiences, and `claims.iat` and `claims.exp` to now and now plus the
+    /// configured lifetime, before encoding; the caller reads them back.
     /// The returned string is the raw JWT (three base64url-encoded segments
     /// separated by `.`) suitable for embedding in an [`crate::infrastructure::seal::envelope::SealEnvelope`].
     ///
@@ -134,7 +143,14 @@ impl SecurityTokenIssuer {
     ///
     /// Returns an error if the `EncodingKey` is invalid or serialization fails.
     pub fn issue(&self, claims: &mut ContextClaims) -> Result<String> {
+        let now = chrono::Utc::now().timestamp();
         claims.iss = Some(self.issuer.clone());
+        claims.aud = Some(match self.audiences.as_slice() {
+            [audience] => AudienceClaim::Single(audience.clone()),
+            audiences => AudienceClaim::Multiple(audiences.to_vec()),
+        });
+        claims.iat = Some(now);
+        claims.exp = Some(now + self.token_ttl_seconds);
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some(self.kid.clone());
         let token_str = encode(&header, claims, &self.encoding_key)?;
@@ -153,8 +169,12 @@ mod tests {
     fn an_issued_token_names_its_key_by_kid_and_the_jwks_publishes_it() {
         use base64::Engine as _;
         use sha2::Digest as _;
-        let issuer = SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "https://api.example.test")
-            .expect("issuer");
+        let issuer = SecurityTokenIssuer::new(
+            TEST_RSA_PRIVATE_PEM,
+            "https://api.example.test",
+            &SealConfig::default(),
+        )
+        .expect("issuer");
         let mut claims = make_claims_single_aud(None, Some("aegis-agents"), 3600);
         let token = issuer.issue(&mut claims).expect("token");
         let header = jsonwebtoken::decode_header(&token).expect("header");
@@ -201,7 +221,50 @@ mod tests {
             true
         );
     }
-    use crate::infrastructure::seal::envelope::AudienceClaim;
+
+    /// `spec.seal` is live: every token names the configured audiences and
+    /// lives the configured time from its issue, whatever the caller set.
+    #[test]
+    fn an_issued_token_names_the_configured_audiences_and_lives_the_configured_time() {
+        let mut seal = SealConfig::default();
+        seal.audiences = vec!["aegis-agents".to_string(), "carbon-forge".to_string()];
+        seal.token_ttl_seconds = 120;
+        let issuer =
+            SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "https://api.example.test", &seal)
+                .expect("issuer");
+        let mut claims = make_claims_single_aud(None, Some("someone-else"), 3600);
+        let token = issuer.issue(&mut claims).expect("token");
+
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_issuer(&["https://api.example.test"]);
+        validation.set_audience(&["carbon-forge"]);
+        let decoded = decode::<ContextClaims>(
+            &token,
+            &DecodingKey::from_rsa_pem(TEST_RSA_PUBLIC_PEM.as_bytes()).expect("key"),
+            &validation,
+        )
+        .expect("the token names the configured audiences");
+        match decoded.claims.aud {
+            Some(AudienceClaim::Multiple(ref audiences)) => {
+                assert_eq!(audiences, &seal.audiences)
+            }
+            ref other => panic!("the token names {other:?}, not the configured audiences"),
+        }
+        let (iat, exp) = (
+            decoded.claims.iat.expect("iat"),
+            decoded.claims.exp.expect("exp"),
+        );
+        assert_eq!(
+            exp - iat,
+            120,
+            "the token does not live the configured time"
+        );
+        assert_eq!(
+            (claims.aud.is_some(), claims.exp, claims.iat),
+            (true, Some(exp), Some(iat)),
+            "the caller is not handed the claims the token carries"
+        );
+    }
 
     // Minimal 2048-bit RSA key pair for testing only – never use in production.
     const TEST_RSA_PRIVATE_PEM: &str = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAmWtpvUNARl+B9DenjbtDMcwfwkX4k7xYgkbLBJ7ON2VUPEfx\nHfOe50KqxX6AJzvHIaEWyOPM/J4YYIzO12nNzjKRElPSp5PDDigKYJePhxPl1bQn\nrY2A/L1GaVWx2rDjZqtldjJiuOI6CdsDT+GF+Twd1O4H2OMhYk6iATQqGzJQxKnd\nHEMdQqFa2NhDpuyEl9xhcUUVUboQR0+a8hfdoNTqhedK2ImTQ0JDFwt5e1c/XCLT\nj5PWfKJeHxqBYrt2hPgo8fjE0S6BX2fCOqUQ//4kPyI0ik5AZAOZ0o2RSEZn0Gei\nW3HiUl0kIMDuIMD12AMjzN5ePcHcl39zq96syQIDAQABAoIBAAEnNkNJUYPRDSzj\n6N6BEZeAp5WrVdIEhQLiR0dJXqhJ/4qD+CkWzpr2J0Lv6qmXIqYaLub+UzqqJBgp\nFdGIsFyK9T6egbTnilWcitSEXqM0zMdltix03/PQE4y+5bo/FkAvT3EEe5Kx4o8/\n64SDhqjwM3e/eRGRAJQVzOuiAIB5oy2JdDxa0JZXHU8ilKahu2GjpBAGajLD5T17\nZjHKsIfLJAQSqfxfCMnBIhqLVlUuWDoEIoBKv6bGHC7D6ElxvZRpb9JFuuigs/l5\n8rg+R7bv+7Uz9P0FVyyLFRt5puQJa1SuwgHhfK0KDnssWbeJhVXvmeSa3Z2cl0Wp\nbWT/XgECgYEA0iCyFhn3hnLlXBJHZGlTm/6qJpcSX9fIoLKMm1/GEXHJqSqyhWdE\nC7vJOkySHbNQ36sxxI+P2DteaEZMMwimzNFmw7Em1g334eTmXAhr/1qrFWzjysTN\nJWlsDfh7uDg/RO52P0kK723uvIrh82lf5Dva3wt99TH/R3TzLKXNbEsCgYEAuul/\nbE4glHKI9v4OZowrhBMnNCjpHMzS0aMLKpsu07ZVPn1HKnqxtt4IioiHQ9O0UcV6\nbXSYLhf42VxJYZ4xQ7uDGeB0Z84Pkd+d1S7ughV7QgweaIHmfAQAg+iSolOlcvyz\nM58zShVXiSaqzNp75Ai1tjkbuo/HWgLwvIDydrsCgYEAkwQXNYlzepkWykVrt+BN\nhD44lAls7KvQDkb+Q5NNxFTFkFt0TgwDOuZnEygRr0APnH5tsqXzMYnQMsrEc4xh\nD7qO2OowTuG1BlKdrdSioyWvv6zQ78Sj98H7vQaWoTyRX8wr5XlYck6LE1VkY2bd\nlZUfPKEQvqX9guRbY2iaAmMCgYA5Ptpv6V3BGXMpcpYmgjexs8wGBaGf2HuZCT6a\nRf0JioaBJQ1uzTUwtMAY7ce/1k8b3EeqzlLtixoEOGehJjogbIWynzQHtuy92KcW\na9FQthOSHvQRPffBc9hUjh6a6NN7bDnWTaP/xJmSv+z/4MqhBKnirYr4kKCVyODC\nWxvnkQKBgQDAL4bBoWRBtJJHLmMMgweY421W497kl4BvAiur36WT99fknp5ktqRU\nPxTp4+a+lU1gc393kfJvUeIVYX1vJs0tS+YkNVpCrC5hBmVaemd5Vav1q13+/sZ/\ncpc0iRy0EDCDXsAbf/guJdqShW1x1cB1moHFiM+8FsM80SsAZavjnQ==\n-----END RSA PRIVATE KEY-----";

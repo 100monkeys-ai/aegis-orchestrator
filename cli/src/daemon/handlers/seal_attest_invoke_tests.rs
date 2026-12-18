@@ -493,8 +493,14 @@ async fn attest_through(
     let contexts = Arc::new(InMemorySecurityContextRepository::new());
     contexts.save(context).await.unwrap();
     let sessions = Arc::new(InMemorySealSessionRepository::new());
-    let issuer =
-        Arc::new(SecurityTokenIssuer::new(&seal_signing_pem(), "aegis-orchestrator").unwrap());
+    let issuer = Arc::new(
+        SecurityTokenIssuer::new(
+            &seal_signing_pem(),
+            "aegis-orchestrator",
+            &Default::default(),
+        )
+        .unwrap(),
+    );
     let attestation = AttestationServiceImpl::new(contexts.clone(), sessions.clone(), issuer);
 
     let key = SigningKey::from_bytes(&[42u8; 32]);
@@ -1726,8 +1732,14 @@ async fn attest_as(caller: &AttestCaller, body: Value) -> Attested {
         contexts.save(named_context(name)).await.unwrap();
     }
     let sessions = Arc::new(InMemorySealSessionRepository::new());
-    let issuer =
-        Arc::new(SecurityTokenIssuer::new(&seal_signing_pem(), "aegis-orchestrator").unwrap());
+    let issuer = Arc::new(
+        SecurityTokenIssuer::new(
+            &seal_signing_pem(),
+            "aegis-orchestrator",
+            &Default::default(),
+        )
+        .unwrap(),
+    );
     let attestation = AttestationServiceImpl::new(contexts, sessions.clone(), issuer);
     let request: HttpAttestationRequest =
         serde_json::from_value(body).expect("the caller's body parses");

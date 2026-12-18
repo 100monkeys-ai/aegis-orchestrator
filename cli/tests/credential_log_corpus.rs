@@ -114,11 +114,6 @@ const SECRET_FIELD_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "a path to the client key file, not the key",
     ),
     (
-        "SealConfig",
-        "private_key_path",
-        "a path to the key file, not the key",
-    ),
-    (
         "IamEvent::TenantRealmProvisioned",
         "secret_namespace",
         "the name of an OpenBao namespace, not a secret",

@@ -211,7 +211,9 @@ async fn service_on(socket: &str) -> AttestationServiceImpl {
         })
         .await
         .unwrap();
-    let issuer = Arc::new(SecurityTokenIssuer::new(signing_pem(), "aegis-orchestrator").unwrap());
+    let issuer = Arc::new(
+        SecurityTokenIssuer::new(signing_pem(), "aegis-orchestrator", &Default::default()).unwrap(),
+    );
     let sessions = Arc::new(InMemorySealSessionRepository::new());
     let verifier = BollardContainerVerifier::new(Some(socket)).unwrap();
     AttestationServiceImpl::new(contexts, sessions, issuer)

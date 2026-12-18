@@ -9659,8 +9659,6 @@ impl StandardExecutionService {
             let private_key_b64 = STANDARD.encode(signing_key.to_bytes());
 
             // 2. Build and mint JWT
-            let now = chrono::Utc::now();
-            let exp = now + chrono::Duration::hours(1);
 
             let container_id_str = String::new(); // populated post-start if available
             let mut claims = crate::application::ports::AttestationTokenClaims {
@@ -9668,11 +9666,10 @@ impl StandardExecutionService {
                 execution_id: execution_id.0.to_string(),
                 security_context: seal_security_context.clone(),
                 iss: None,
-                aud: Some(crate::application::ports::TokenAudience::Single(
-                    "aegis-agents".to_string(),
-                )),
-                exp: Some(exp.timestamp()),
-                iat: Some(now.timestamp()),
+                // aud, exp and iat: the issuer's, from spec.seal.
+                aud: None,
+                exp: None,
+                iat: None,
                 nbf: None,
                 jti: Some(uuid::Uuid::new_v4().to_string()),
                 task_summary: None,
@@ -9712,7 +9709,12 @@ impl StandardExecutionService {
                         public_key_b64: public_key_b64.clone(),
                         security_token: token.as_str().into(),
                         session_status: "Active".to_string(),
-                        expires_at: exp.to_rfc3339(),
+                        // The session lives as long as its token.
+                        expires_at: claims
+                            .exp
+                            .and_then(|exp| chrono::DateTime::from_timestamp(exp, 0))
+                            .unwrap_or_else(chrono::Utc::now)
+                            .to_rfc3339(),
                         allowed_tool_patterns: pre_create_tool_patterns,
                     };
 

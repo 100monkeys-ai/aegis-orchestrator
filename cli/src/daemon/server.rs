@@ -2115,6 +2115,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer::new(
             &private_key_for_issuer,
             &seal_token_issuer_name(&config.spec)?,
+            &config.spec.seal.clone().unwrap_or_default(),
         )
         .map_err(|e| {
             anyhow::anyhow!(
@@ -5447,6 +5448,7 @@ mod tests {
             aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer::new(
                 &pem,
                 "https://api.example.test",
+                &Default::default(),
             )
             .expect("a PKCS#8 key");
         let jwks = issuer.jwks();
