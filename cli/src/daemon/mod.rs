@@ -53,6 +53,8 @@ pub mod seal_client;
 pub mod server;
 pub(crate) mod state;
 pub(crate) mod temporal_helpers;
+#[cfg(test)]
+pub(crate) mod test_log_capture;
 pub mod two_tries_bound_floor;
 pub mod worker_lifecycle;
 

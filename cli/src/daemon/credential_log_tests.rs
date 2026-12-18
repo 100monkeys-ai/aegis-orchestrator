@@ -11,9 +11,6 @@
 //! same kind the daemon installs, and the captured text is searched for the
 //! marker.
 
-use std::io::Write;
-use std::sync::{Arc, Mutex};
-
 use aegis_orchestrator_core::domain::node_config::{DatabaseConfig, NodeConfigManifest};
 
 /// Marker password. Its appearance anywhere in the captured output is the leak.
@@ -23,36 +20,9 @@ const MARKER: &str = "Mk7-db-password-marker";
 /// immediately, which sqlx reports without retrying.
 const UNRESOLVABLE_HOST: &str = "aegis-redaction-test.invalid";
 
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Captured {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-    }
-}
-
 #[tokio::test]
 async fn postgres_start_up_log_does_not_carry_the_database_password() {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let captured = crate::daemon::test_log_capture::capture();
 
     let mut config = NodeConfigManifest::default();
     assert!(

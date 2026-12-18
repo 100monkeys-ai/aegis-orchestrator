@@ -3126,7 +3126,7 @@ mod mailbox_route_tests {
     };
     use chrono::{DateTime, Utc};
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tokio::sync::RwLock;
 
     const OWNER: &str = "mailbox-owner-sub";
@@ -3190,33 +3190,6 @@ mod mailbox_route_tests {
         }
     }
 
-    /// Every formatted log line, from every level, into one buffer.
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-        type Writer = Captured;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    impl Captured {
-        fn text(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
-        }
-    }
-
     struct Route {
         base: String,
         bindings: Arc<Bindings>,
@@ -3274,13 +3247,7 @@ mod mailbox_route_tests {
     #[tokio::test]
     async fn a_mailbox_both_standins_accept_is_created_201_and_its_password_is_nowhere_but_openbao()
     {
-        let logs = Captured::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let logs = crate::daemon::test_log_capture::capture();
 
         let imap = imap_standin("outreach@example.test", PASSWORD).await;
         let smtp = smtp_standin("outreach@example.test", PASSWORD).await;
@@ -3508,7 +3475,7 @@ mod mailbox_route_tests {
 
         use super::super::caldav_standins::{CalDavStandIn, StandInCalendar, StandInConfig};
         use super::super::{credentials_calendars_router, CredentialsCalendarsState};
-        use super::{consumer, identity_provider, send, serve, Bindings, Captured, OWNER, SCOPES};
+        use super::{consumer, identity_provider, send, serve, Bindings, OWNER, SCOPES};
         use aegis_orchestrator_core::application::credential_service::{
             CredentialManagementService, OAuthProviderRegistry, StandardCredentialManagementService,
         };
@@ -3610,13 +3577,7 @@ mod mailbox_route_tests {
         #[tokio::test]
         async fn a_calendar_the_server_accepts_by_basic_is_created_201_and_its_password_is_nowhere_but_openbao(
         ) {
-            let logs = Captured::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(logs.clone())
-                .with_max_level(tracing::Level::TRACE)
-                .with_ansi(false)
-                .finish();
-            let _guard = tracing::subscriber::set_default(subscriber);
+            let logs = crate::daemon::test_log_capture::capture();
 
             let standin = standin().await;
             let r = route(Some(ReqwestTransport::to_origin(standin.origin()))).await;
@@ -3727,13 +3688,7 @@ mod mailbox_route_tests {
         #[tokio::test]
         async fn a_refused_password_is_422_calendar_unreachable_with_no_password_in_the_answer_or_a_log(
         ) {
-            let logs = Captured::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(logs.clone())
-                .with_max_level(tracing::Level::TRACE)
-                .with_ansi(false)
-                .finish();
-            let _guard = tracing::subscriber::set_default(subscriber);
+            let logs = crate::daemon::test_log_capture::capture();
 
             let wrong_password = "Mk7-route-calendar-wrong";
             let standin = standin().await;
@@ -4485,8 +4440,7 @@ mod vault_value_route_tests {
     use axum::routing::get;
     use reqwest::Method;
     use serde_json::{json, Value};
-    use std::io::Write;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     const OWNER: &str = "vault-owner-sub";
     const OTHER: &str = "vault-other-sub";
@@ -4898,31 +4852,11 @@ mod vault_value_route_tests {
         );
     }
 
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// No audit row, and no log line emitted at any level while values are
     /// read, answered or refused, carries the value.
     #[tokio::test]
     async fn no_audit_row_and_no_log_line_carries_the_value() {
-        let captured = Captured::default();
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::TRACE)
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let captured = crate::daemon::test_log_capture::capture();
 
         let v = vault(InMemoryVaultAuditSink::new()).await;
         let id = v.secret().await.to_string();
@@ -4935,7 +4869,7 @@ mod vault_value_route_tests {
         let (status, _) = failing.read_for(&failing_id, "owner-token").await;
         assert_eq!(status, 503);
 
-        let log = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
+        let log = captured.text();
         assert!(
             log.contains("the vault audit row was not written; the value read is refused"),
             "precondition: the refusal's log line was not captured, so nothing was tested:\n{log}"

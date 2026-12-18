@@ -618,19 +618,6 @@ use aegis_orchestrator_core::domain::volume::{
     StorageClass, Volume, VolumeBackend, VolumeOwnership,
 };
 
-#[derive(Clone, Default)]
-struct Captured(Arc<StdMutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// The route's answer to one refusal, and the log lines it wrote.
 struct Answer {
     status: u16,
@@ -692,22 +679,17 @@ impl Answer {
 /// The route's answer to `error` for a call to `tool`, with the log the
 /// answer wrote captured.
 async fn answer(error: &SealSessionError, tool: &str) -> Answer {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
     let payload = json!({
         "jsonrpc": "2.0",
         "id": 7,
         "method": "tools/call",
         "params": {"name": tool, "arguments": {}},
     });
-    let response = tracing::subscriber::with_default(subscriber, || {
-        super::invoke_refusal_response(error, &payload)
-    });
+    let (response, log) = {
+        let logs = crate::daemon::test_log_capture::capture();
+        let response = super::invoke_refusal_response(error, &payload);
+        (response, logs.text())
+    };
     let status = response.status().as_u16();
     let headers = response.headers().clone();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -715,7 +697,6 @@ async fn answer(error: &SealSessionError, tool: &str) -> Answer {
         .unwrap();
     let body: Value = serde_json::from_slice(&bytes)
         .unwrap_or_else(|_| panic!("a JSON body: {}", String::from_utf8_lossy(&bytes)));
-    let log = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
     Answer {
         status,
         headers,
@@ -1492,17 +1473,9 @@ async fn a_file_in_the_callers_own_volume_is_read_as_before() {
 
 /// The log lines written while `call` runs, with its result.
 async fn logged<T>(call: impl std::future::Future<Output = T>) -> (T, String) {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
+    let logs = crate::daemon::test_log_capture::capture();
     let out = call.await;
-    drop(guard);
-    let log = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
+    let log = logs.text();
     (out, log)
 }
 
@@ -2053,23 +2026,17 @@ async fn a_consumer_is_refused_every_context_but_a_tiers() {
 
 /// The route's answer to a failed attestation, and the log it wrote.
 async fn attest_answer(error: &anyhow::Error) -> Answer {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    let response = tracing::subscriber::with_default(subscriber, || {
-        super::attest_failure_response(error, "u-tenant")
-    });
+    let (response, log) = {
+        let logs = crate::daemon::test_log_capture::capture();
+        let response = super::attest_failure_response(error, "u-tenant");
+        (response, logs.text())
+    };
     let status = response.status().as_u16();
     let headers = response.headers().clone();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
-    let log = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
     Answer {
         status,
         headers,
