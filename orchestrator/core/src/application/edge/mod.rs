@@ -23,6 +23,7 @@ pub mod enroll_edge;
 pub mod fleet;
 pub mod issue_enrollment_token;
 pub mod manage_groups;
+pub mod manage_spokes;
 pub mod manage_tags;
 pub mod revoke_edge;
 pub mod rotate_edge_key;

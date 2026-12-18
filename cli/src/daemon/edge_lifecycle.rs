@@ -139,6 +139,9 @@ pub struct EdgeLifecycleConfig {
     /// Resolved security contexts from the merged hierarchical config
     /// (`spec.security_contexts`). Empty means default-deny for every tool.
     pub security_contexts: Vec<SecurityContext>,
+    /// ADR-157 D10: the configuration declares `ssh-hub`, so this daemon
+    /// may reach spokes over SSH. Without it every `ssh.*` tool is refused.
+    pub ssh_hub: bool,
 }
 
 /// Credentials snapshot loaded from `state_dir` at the start of every
@@ -641,6 +644,9 @@ async fn handle_invoke_tool(
         let ok = report.get("failed").and_then(|v| v.as_u64()) == Some(0);
         return structured(report, ok);
     }
+    if inv.tool_name == "ssh.host.apply" {
+        return ssh_host_apply(cfg.ssh_hub, node_id_str, &args_json).await;
+    }
     if inv.tool_name == "cmd.run" {
         return run_local_cmd(session, tx, node_id_str, stream_id, inv, &args_json).await;
     }
@@ -670,6 +676,44 @@ async fn handle_invoke_tool(
             inv.tool_name
         ),
     )
+}
+
+/// ADR-157 D10: apply a host state on a spoke, from this hub, over SSH.
+/// Refused unless this daemon's configuration declares `ssh-hub`.
+async fn ssh_host_apply(is_hub: bool, hub: &str, args: &serde_json::Value) -> EdgeResult {
+    if !is_hub {
+        return error_result(
+            "not_a_hub",
+            "ssh.host.apply: this edge's configuration does not declare the ssh-hub capability",
+        );
+    }
+    let Some(state) = args.get("state") else {
+        return error_result(
+            "envelope_invalid",
+            "ssh.host.apply: missing required arg 'state'",
+        );
+    };
+    let spoke = match args
+        .get("spoke")
+        .ok_or_else(|| "missing required arg 'spoke'".to_string())
+        .and_then(crate::daemon::edge_hub::SpokeAccess::from_args)
+    {
+        Ok(s) => s,
+        Err(e) => return error_result("envelope_invalid", format!("ssh.host.apply: {e}")),
+    };
+    let check = args.get("check").and_then(|v| v.as_bool()).unwrap_or(false);
+    let payload = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            return error_result(
+                "hub_unavailable",
+                format!("ssh.host.apply: this hub cannot find its own executable: {e}"),
+            )
+        }
+    };
+    let report = crate::daemon::edge_hub::apply_on_spoke(hub, &spoke, &payload, state, check).await;
+    let ok = report.get("failed").and_then(|v| v.as_u64()) == Some(0);
+    structured(report, ok)
 }
 
 async fn run_local_cmd(
@@ -1138,6 +1182,18 @@ mod tests {
             res.is_err(),
             "fs.delete is outside the test context's capabilities"
         );
+    }
+
+    #[tokio::test]
+    async fn an_edge_that_is_not_a_hub_refuses_ssh_host_apply() {
+        let r = ssh_host_apply(
+            false,
+            "edge-1",
+            &serde_json::json!({ "state": { "resources": [] }, "spoke": {} }),
+        )
+        .await;
+        assert!(!r.ok);
+        assert_eq!(r.error_kind, "not_a_hub");
     }
 
     #[test]

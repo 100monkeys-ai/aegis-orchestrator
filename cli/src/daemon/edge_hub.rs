@@ -1,0 +1,788 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! Hub and spoke (ADR-157 D10): a hub edge reaches a spoke over SSH.
+//!
+//! An edge daemon whose configuration declares `ssh-hub` is a hub. For
+//! `ssh.host.apply` it opens one SSH session to the spoke and, inside it:
+//!
+//! 1. checks the spoke's architecture is the hub's own;
+//! 2. ships its own executable to a private temporary directory on the
+//!    spoke, so the spoke runs the *same* resource implementations as
+//!    `host.apply` (the way Ansible ships its modules);
+//! 3. runs `aegis edge host-apply` there with the state on standard input
+//!    (`sudo -n` for a user other than `root`), reading back its report;
+//! 4. removes the directory, whatever happened before.
+//!
+//! Trust, as the record decides it:
+//!
+//! - **Host keys:** the spoke's host key is pinned in its registration and
+//!   arrives with the command. A presented key that differs, or a
+//!   certificate, is refused before authentication, and nothing runs.
+//! - **Keys:** the private key arrives inside the sealed command, read by
+//!   the orchestrator from the tenant's store for this run. It is decoded in
+//!   memory, never written to disk, never logged, and dropped with the
+//!   session.
+//! - **Audit:** every session is returned in the tool's result as
+//!   `ssh_session`: hub, spoke, address, user, the host key presented, and
+//!   each command with its exit status. Standard input (the state, which may
+//!   carry secrets) is never recorded. The orchestrator keeps the result in
+//!   the run's sealed record.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use russh::client;
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::ChannelMsg;
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+
+use aegis_orchestrator_core::domain::secrets::SensitiveString;
+
+/// The capability a hub's configuration declares, advertised among its
+/// local tools.
+pub const SSH_HUB: &str = "ssh-hub";
+
+/// The longest one command on a spoke may take (a package install, an image
+/// pull in a pod resource).
+const COMMAND_DEADLINE: Duration = Duration::from_secs(600);
+const CONNECT_DEADLINE: Duration = Duration::from_secs(20);
+
+/// How a hub reaches one spoke, from the `spoke` argument the orchestrator
+/// sends. Prints without its key.
+pub struct SpokeAccess {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+    pub user: String,
+    pub host_key: PublicKey,
+    pub private_key: SensitiveString,
+}
+
+impl std::fmt::Debug for SpokeAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpokeAccess")
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SpokeAccess {
+    pub fn from_args(v: &Value) -> Result<Self, String> {
+        let s = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("spoke.{k} is missing"))
+        };
+        let host_key = s("host_key")?;
+        if host_key.trim().is_empty() {
+            return Err("the spoke has no pinned host key; a hub refuses an unpinned host".into());
+        }
+        let host_key = PublicKey::from_openssh(host_key.trim())
+            .map_err(|e| format!("spoke.host_key is not a public key: {e}"))?;
+        let user = s("user")?;
+        if user.is_empty() || user.starts_with('-') {
+            return Err("spoke.user is not a user name".into());
+        }
+        let port = v
+            .get("port")
+            .and_then(Value::as_f64)
+            .map(|p| p as u16)
+            .unwrap_or(22);
+        Ok(Self {
+            id: s("id").unwrap_or_default(),
+            name: s("name")?,
+            address: s("address")?,
+            port,
+            user,
+            host_key,
+            private_key: SensitiveString::new(s("private_key")?),
+        })
+    }
+}
+
+/// One command run on a spoke, as the session record keeps it.
+#[derive(Debug, Clone)]
+struct CommandRecord {
+    command: String,
+    exit_status: Option<u32>,
+}
+
+/// The session record: who reached whom, on which key, and what ran.
+struct Session {
+    hub: String,
+    spoke_name: String,
+    spoke_id: String,
+    address: String,
+    user: String,
+    presented_host_key: Arc<Mutex<Option<String>>>,
+    commands: Vec<CommandRecord>,
+}
+
+impl Session {
+    async fn record(&self, error: Option<&str>) -> Value {
+        json!({
+            "hub": self.hub,
+            "spoke": self.spoke_name,
+            "spoke_id": self.spoke_id,
+            "address": self.address,
+            "user": self.user,
+            "host_key": *self.presented_host_key.lock().await,
+            "commands": self.commands.iter().map(|c| json!({
+                "command": c.command,
+                "exit_status": c.exit_status,
+            })).collect::<Vec<_>>(),
+            "error": error,
+        })
+    }
+}
+
+/// The client side of the session: accepts only the pinned host key.
+struct Pinned {
+    pinned: PublicKey,
+    presented: Arc<Mutex<Option<String>>>,
+}
+
+impl client::Handler for Pinned {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        match key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => {
+                *self.presented.lock().await = Some(format!(
+                    "{} {}",
+                    key.algorithm(),
+                    key.fingerprint(HashAlg::Sha256)
+                ));
+                Ok(key.key_data() == self.pinned.key_data())
+            }
+            // A certificate is not the key that was pinned.
+            PublicKeyOrCertificate::Certificate(_) => Ok(false),
+        }
+    }
+}
+
+/// The output of one command.
+struct Output {
+    exit_status: Option<u32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+async fn exec(
+    handle: &client::Handle<Pinned>,
+    session: &mut Session,
+    command: &str,
+    stdin: Option<&[u8]>,
+) -> Result<Output, String> {
+    let run = async {
+        let mut channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("open a channel: {e}"))?;
+        channel
+            .exec(true, command)
+            .await
+            .map_err(|e| format!("exec: {e}"))?;
+        if let Some(bytes) = stdin {
+            channel
+                .data(bytes)
+                .await
+                .map_err(|e| format!("send standard input: {e}"))?;
+        }
+        channel.eof().await.map_err(|e| format!("eof: {e}"))?;
+        let mut out = Output {
+            exit_status: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, .. } => out.stderr.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => out.exit_status = Some(exit_status),
+                _ => {}
+            }
+        }
+        Ok::<_, String>(out)
+    };
+    let result = tokio::time::timeout(COMMAND_DEADLINE, run)
+        .await
+        .unwrap_or_else(|_| Err(format!("{command:?} exceeded {COMMAND_DEADLINE:?}")));
+    session.commands.push(CommandRecord {
+        command: command.to_string(),
+        exit_status: result.as_ref().ok().and_then(|o| o.exit_status),
+    });
+    result
+}
+
+fn ok_status(o: &Output) -> bool {
+    o.exit_status == Some(0)
+}
+
+fn tail(bytes: &[u8]) -> String {
+    let s = String::from_utf8_lossy(bytes);
+    let s = s.trim();
+    let start = s.len().saturating_sub(400);
+    let start = (start..=s.len())
+        .find(|i| s.is_char_boundary(*i))
+        .unwrap_or(s.len());
+    s[start..].to_string()
+}
+
+/// A temporary directory `mktemp -d` made, and nothing else.
+fn safe_tmpdir(out: &str) -> Option<String> {
+    let dir = out.trim();
+    let name = dir.strip_prefix("/tmp/aegis-hub.")?;
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric())).then(|| dir.to_string())
+}
+
+/// The failed report of an apply that never reached the resources.
+fn refused(message: String, record: Value) -> Value {
+    json!({
+        "changed": 0,
+        "failed": 1,
+        "resources": [{ "id": "ssh", "kind": "ssh", "status": "failed", "diff": message }],
+        "ssh_session": record,
+    })
+}
+
+/// Open a session to `spoke`, pinned and authenticated with its key.
+async fn connect(
+    spoke: &SpokeAccess,
+    presented: Arc<Mutex<Option<String>>>,
+) -> Result<client::Handle<Pinned>, String> {
+    let config = Arc::new(client::Config {
+        inactivity_timeout: Some(COMMAND_DEADLINE),
+        ..Default::default()
+    });
+    let handler = Pinned {
+        pinned: spoke.host_key.clone(),
+        presented,
+    };
+    let mut handle = tokio::time::timeout(
+        CONNECT_DEADLINE,
+        client::connect(config, (spoke.address.as_str(), spoke.port), handler),
+    )
+    .await
+    .map_err(|_| format!("{}:{} did not answer", spoke.address, spoke.port))?
+    .map_err(|e| match e {
+        russh::Error::UnknownKey => format!(
+            "the host key {} presented does not match the key pinned for spoke {}; refused",
+            spoke.address, spoke.name
+        ),
+        other => format!("connect to {}:{}: {other}", spoke.address, spoke.port),
+    })?;
+    let key = russh::keys::decode_secret_key(spoke.private_key.expose(), None)
+        .map_err(|_| format!("the SSH key for spoke {} is not a private key", spoke.name))?;
+    let hash = handle
+        .best_supported_rsa_hash()
+        .await
+        .map_err(|e| format!("negotiate: {e}"))?
+        .flatten();
+    let auth = handle
+        .authenticate_publickey(
+            spoke.user.clone(),
+            PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+        )
+        .await
+        .map_err(|e| format!("authenticate: {e}"))?;
+    if !auth.success() {
+        return Err(format!(
+            "spoke {} refused the key for user {}",
+            spoke.name, spoke.user
+        ));
+    }
+    Ok(handle)
+}
+
+/// Apply `state` (or plan it, with `check`) on `spoke` from hub `hub`,
+/// shipping `payload` (the hub's own executable) for the apply and removing
+/// it after. The report is `host.apply`'s, with the session's record as
+/// `ssh_session`.
+pub async fn apply_on_spoke(
+    hub: &str,
+    spoke: &SpokeAccess,
+    payload: &Path,
+    state: &Value,
+    check: bool,
+) -> Value {
+    let presented = Arc::new(Mutex::new(None));
+    let mut session = Session {
+        hub: hub.to_string(),
+        spoke_name: spoke.name.clone(),
+        spoke_id: spoke.id.clone(),
+        address: spoke.address.clone(),
+        user: spoke.user.clone(),
+        presented_host_key: presented.clone(),
+        commands: Vec::new(),
+    };
+    let handle = match connect(spoke, presented).await {
+        Ok(h) => h,
+        Err(e) => {
+            let record = session.record(Some(&e)).await;
+            return refused(e, record);
+        }
+    };
+    let result = run_apply(&handle, &mut session, spoke, payload, state, check).await;
+    let _ = handle
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await;
+    match result {
+        Ok(mut report) => {
+            report["ssh_session"] = session.record(None).await;
+            report
+        }
+        Err(e) => {
+            let record = session.record(Some(&e)).await;
+            refused(e, record)
+        }
+    }
+}
+
+async fn run_apply(
+    handle: &client::Handle<Pinned>,
+    session: &mut Session,
+    spoke: &SpokeAccess,
+    payload: &Path,
+    state: &Value,
+    check: bool,
+) -> Result<Value, String> {
+    let arch = exec(handle, session, "uname -m", None).await?;
+    let theirs = String::from_utf8_lossy(&arch.stdout).trim().to_string();
+    if !ok_status(&arch) || theirs != std::env::consts::ARCH {
+        return Err(format!(
+            "spoke {} is {theirs:?} and this hub is {}: the hub ships its own executable, so the \
+             spoke must be the same architecture",
+            spoke.name,
+            std::env::consts::ARCH
+        ));
+    }
+    let made = exec(
+        handle,
+        session,
+        "umask 077 && mktemp -d /tmp/aegis-hub.XXXXXXXX",
+        None,
+    )
+    .await?;
+    let dir = safe_tmpdir(&String::from_utf8_lossy(&made.stdout))
+        .filter(|_| ok_status(&made))
+        .ok_or_else(|| format!("could not make a private directory: {}", tail(&made.stderr)))?;
+    let applied = ship_and_apply(handle, session, spoke, payload, &dir, state, check).await;
+    // Removed whatever happened: nothing of the apply stays on the spoke.
+    let removed = exec(handle, session, &format!("rm -rf {dir}"), None).await;
+    let report = applied?;
+    match removed {
+        Ok(o) if ok_status(&o) => Ok(report),
+        Ok(o) => Err(format!("{dir} was not removed: {}", tail(&o.stderr))),
+        Err(e) => Err(format!("{dir} was not removed: {e}")),
+    }
+}
+
+async fn ship_and_apply(
+    handle: &client::Handle<Pinned>,
+    session: &mut Session,
+    spoke: &SpokeAccess,
+    payload: &Path,
+    dir: &str,
+    state: &Value,
+    check: bool,
+) -> Result<Value, String> {
+    let bytes = tokio::fs::read(payload)
+        .await
+        .map_err(|e| format!("read this hub's executable {}: {e}", payload.display()))?;
+    let shipped = exec(
+        handle,
+        session,
+        &format!("cat > {dir}/aegis && chmod 700 {dir}/aegis"),
+        Some(&bytes),
+    )
+    .await?;
+    if !ok_status(&shipped) {
+        return Err(format!(
+            "could not ship the executable: {}",
+            tail(&shipped.stderr)
+        ));
+    }
+    let sudo = if spoke.user == "root" { "" } else { "sudo -n " };
+    let flag = if check { " --check" } else { "" };
+    let input = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+    let ran = exec(
+        handle,
+        session,
+        &format!("{sudo}{dir}/aegis --log-level error edge host-apply{flag}"),
+        Some(&input),
+    )
+    .await?;
+    // The report is the last line; anything a logger wrote before it is not.
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    let last = stdout
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    let report: Value = serde_json::from_str(last).map_err(|_| {
+        format!(
+            "host-apply on spoke {} answered no report (exit {:?}): {}",
+            spoke.name,
+            ran.exit_status,
+            tail(&ran.stderr)
+        )
+    })?;
+    Ok(report)
+}
+
+#[cfg(test)]
+pub(crate) mod test_spoke {
+    //! An SSH server double that stands in for a spoke: it runs each exec
+    //! request with `sh -c` on this machine, under the test's control.
+
+    use std::collections::HashMap;
+    use std::process::Stdio;
+    use std::sync::Arc;
+
+    use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+    use russh::keys::{PrivateKey, PublicKey};
+    use russh::server::{self, Auth, Msg, Session};
+    use russh::{Channel, ChannelId};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::process::ChildStdin;
+    use tokio::sync::Mutex;
+
+    pub fn key(seed: u8) -> PrivateKey {
+        PrivateKey::new(
+            KeypairData::Ed25519(Ed25519Keypair::from_seed(&[seed; 32])),
+            "",
+        )
+        .unwrap()
+    }
+
+    pub fn public_line(k: &PrivateKey) -> String {
+        k.public_key().to_openssh().unwrap()
+    }
+
+    /// Every command the double ran, in order.
+    pub type Ran = Arc<Mutex<Vec<String>>>;
+
+    #[derive(Clone)]
+    struct Spoke {
+        client: PublicKey,
+        ran: Ran,
+        stdins: Arc<Mutex<HashMap<ChannelId, ChildStdin>>>,
+    }
+
+    impl server::Handler for Spoke {
+        type Error = russh::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            _user: &str,
+            key: server::VerifiedPublicKey<'_>,
+        ) -> Result<Auth, Self::Error> {
+            Ok(if key.public_key.key_data() == self.client.key_data() {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            })
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<Msg>,
+            reply: server::ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            let command = String::from_utf8_lossy(data).into_owned();
+            self.ran.lock().await.push(command.clone());
+            session.channel_success(channel)?;
+            let mut child = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg(&command)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(russh::Error::IO)?;
+            self.stdins
+                .lock()
+                .await
+                .insert(channel, child.stdin.take().unwrap());
+            let handle = session.handle();
+            tokio::spawn(async move {
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let mut so = child.stdout.take().unwrap();
+                let mut se = child.stderr.take().unwrap();
+                let _ = tokio::join!(so.read_to_end(&mut out), se.read_to_end(&mut err));
+                let status = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(1);
+                if !out.is_empty() {
+                    let _ = handle.data(channel, out).await;
+                }
+                if !err.is_empty() {
+                    let _ = handle.extended_data(channel, 1, err).await;
+                }
+                let _ = handle.exit_status_request(channel, status as u32).await;
+                let _ = handle.eof(channel).await;
+                let _ = handle.close(channel).await;
+            });
+            Ok(())
+        }
+
+        async fn data(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            if let Some(stdin) = self.stdins.lock().await.get_mut(&channel) {
+                let _ = stdin.write_all(data).await;
+            }
+            Ok(())
+        }
+
+        async fn channel_eof(
+            &mut self,
+            channel: ChannelId,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.stdins.lock().await.remove(&channel);
+            Ok(())
+        }
+    }
+
+    /// Start a spoke double presenting `host_key` and accepting `client`.
+    /// Answers its port and the commands it runs.
+    pub async fn start(host_key: PrivateKey, client: PublicKey) -> (u16, Ran) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = Arc::new(server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: std::time::Duration::from_millis(0),
+            auth_rejection_time_initial: Some(std::time::Duration::from_millis(0)),
+            ..Default::default()
+        });
+        let ran: Ran = Arc::default();
+        let spoke = Spoke {
+            client,
+            ran: ran.clone(),
+            stdins: Arc::default(),
+        };
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let config = config.clone();
+                let handler = spoke.clone();
+                tokio::spawn(async move {
+                    if let Ok(running) = server::run_stream(config, stream, handler).await {
+                        let _ = running.await;
+                    }
+                });
+            }
+        });
+        (port, ran)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_spoke::{self, key, public_line};
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A stand-in for the hub's executable: answers `edge host-apply` with a
+    /// report naming the state's first resource and the mode, and records
+    /// the state it was given beside itself.
+    fn payload(dir: &Path) -> std::path::PathBuf {
+        let p = dir.join("aegis-payload");
+        std::fs::write(
+            &p,
+            "#!/bin/sh\nstate=$(cat)\ncase \"$*\" in \"--log-level error edge host-apply\"*) ;; *) exit 9 ;; esac\n\
+             check=false; [ \"$5\" = \"--check\" ] && check=true\n\
+             printf '{\"check\":%s,\"changed\":1,\"failed\":0,\"resources\":[{\"id\":\"motd\",\"status\":\"changed\",\"diff\":\"%s bytes of state\"}]}' \"$check\" \"${#state}\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn access(port: u16, host_key_line: &str, client: &russh::keys::PrivateKey) -> SpokeAccess {
+        SpokeAccess::from_args(&json!({
+            "id": "spoke-1",
+            "name": "appliance-1",
+            "address": "127.0.0.1",
+            "port": port,
+            "user": "root",
+            "host_key": host_key_line,
+            "private_key": client.to_openssh(russh::keys::ssh_key::LineEnding::LF).unwrap().to_string(),
+        }))
+        .unwrap()
+    }
+
+    fn state() -> Value {
+        json!({ "resources": [{ "id": "motd", "kind": "file", "path": "/etc/motd", "content": "hi\n" }] })
+    }
+
+    #[tokio::test]
+    async fn a_hub_applies_on_a_spoke_shipping_the_executable_and_removing_it_after() {
+        let (host, client) = (key(1), key(2));
+        let (port, ran) = test_spoke::start(host.clone(), client.public_key().clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let spoke = access(port, &public_line(&host), &client);
+
+        let report = apply_on_spoke("hub-1", &spoke, &payload(dir.path()), &state(), true).await;
+
+        assert_eq!(report["failed"], 0, "{report}");
+        assert_eq!(
+            report["check"], true,
+            "check mode reaches the spoke: {report}"
+        );
+        assert_eq!(report["resources"][0]["id"], "motd");
+        let session = &report["ssh_session"];
+        assert_eq!(session["hub"], "hub-1");
+        assert_eq!(session["spoke"], "appliance-1");
+        assert_eq!(session["user"], "root");
+        assert!(
+            session["host_key"]
+                .as_str()
+                .unwrap()
+                .contains(&host.public_key().fingerprint(HashAlg::Sha256).to_string()),
+            "{session}"
+        );
+        let commands: Vec<&str> = session["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["command"].as_str().unwrap())
+            .collect();
+        assert_eq!(commands.len(), 5, "{commands:?}");
+        assert!(commands[3].ends_with("/aegis --log-level error edge host-apply --check"));
+        assert!(
+            session["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["exit_status"] == 0),
+            "{session}"
+        );
+        // The temporary directory was removed.
+        let tmp = commands[4].strip_prefix("rm -rf ").unwrap();
+        assert!(tmp.starts_with("/tmp/aegis-hub."), "{tmp}");
+        assert!(!Path::new(tmp).exists(), "{tmp} was left on the spoke");
+        assert_eq!(ran.lock().await.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_changed_host_key_is_refused_and_nothing_runs() {
+        let (host, client, pinned) = (key(1), key(2), key(3));
+        let (port, ran) = test_spoke::start(host, client.public_key().clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let spoke = access(port, &public_line(&pinned), &client);
+
+        let report = apply_on_spoke("hub-1", &spoke, &payload(dir.path()), &state(), false).await;
+
+        assert_eq!(report["failed"], 1, "{report}");
+        let why = report["resources"][0]["diff"].as_str().unwrap();
+        assert!(
+            why.contains("does not match the key pinned"),
+            "the refusal says why: {why}"
+        );
+        assert_eq!(report["ssh_session"]["commands"], json!([]));
+        assert!(
+            ran.lock().await.is_empty(),
+            "a command ran on an unverified host"
+        );
+    }
+
+    #[test]
+    fn an_unpinned_spoke_is_refused() {
+        let client = key(2);
+        let err = SpokeAccess::from_args(&json!({
+            "name": "appliance-1", "address": "127.0.0.1", "user": "root",
+            "host_key": "",
+            "private_key": client.to_openssh(russh::keys::ssh_key::LineEnding::LF).unwrap().to_string(),
+        }))
+        .unwrap_err();
+        assert!(err.contains("unpinned"), "{err}");
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_private_key_appears_in_no_log_and_no_record() {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let (host, client) = (key(1), key(2));
+        let pem = client
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap()
+            .to_string();
+        // The base64 body of the key: any line of it in the output is a leak.
+        let body: Vec<&str> = pem
+            .lines()
+            .filter(|l| !l.starts_with("-----") && l.len() > 16)
+            .collect();
+        let (port, _ran) = test_spoke::start(host.clone(), client.public_key().clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let spoke = access(port, &public_line(&host), &client);
+        tracing::info!(?spoke, "spoke access");
+        let report = apply_on_spoke("hub-1", &spoke, &payload(dir.path()), &state(), false).await;
+        assert_eq!(report["failed"], 0, "{report}");
+
+        let output = captured.text();
+        assert!(
+            output.contains("appliance-1"),
+            "precondition: nothing was logged, so nothing was tested:\n{output}"
+        );
+        let record = report.to_string();
+        for line in body {
+            assert!(!output.contains(line), "the key is in the log:\n{output}");
+            assert!(!record.contains(line), "the key is in the record: {record}");
+        }
+    }
+}

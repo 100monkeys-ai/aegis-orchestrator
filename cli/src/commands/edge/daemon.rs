@@ -130,7 +130,7 @@ pub async fn run(args: DaemonArgs) -> Result<()> {
     let capabilities = EdgeCapabilities {
         os: edge_cfg.capabilities.os.clone(),
         arch: edge_cfg.capabilities.arch.clone(),
-        local_tools: edge_cfg.capabilities.local_tools.clone(),
+        local_tools: advertised_tools(&edge_cfg.capabilities),
         mount_points: edge_cfg.capabilities.mount_points.clone(),
         custom_labels: edge_cfg.capabilities.custom_labels.clone(),
         ..Default::default()
@@ -192,6 +192,7 @@ pub async fn run(args: DaemonArgs) -> Result<()> {
         reconnect_backoff,
         capabilities,
         security_contexts,
+        ssh_hub: edge_cfg.capabilities.ssh_hub,
     };
 
     info!(
@@ -272,6 +273,19 @@ const MAX_HEARTBEAT_INTERVAL_SECS: u64 = 3600;
 /// Inclusive range for each `spec.cluster.edge.stream_reconnect_backoff_secs[i]`.
 const RECONNECT_BACKOFF_MIN_SECS: u64 = 1;
 const RECONNECT_BACKOFF_MAX_SECS: u64 = 3600;
+
+/// The local tools a daemon advertises: its configured ones, and `ssh-hub`
+/// when its configuration declares it a hub (ADR-157 D10).
+fn advertised_tools(
+    caps: &aegis_orchestrator_core::domain::node_config::EdgeCapabilitiesConfig,
+) -> Vec<String> {
+    let mut tools = caps.local_tools.clone();
+    tools.retain(|t| t != crate::daemon::edge_hub::SSH_HUB);
+    if caps.ssh_hub {
+        tools.push(crate::daemon::edge_hub::SSH_HUB.to_string());
+    }
+    tools
+}
 
 /// Validate the configured heartbeat interval and convert to a `Duration`.
 /// Errors with a typed "exceeds maximum" message when over `MAX_HEARTBEAT_INTERVAL_SECS`;
@@ -373,6 +387,19 @@ mod tests {
             Some(std::path::Path::new("/tmp/edge/aegis-config.yaml"))
         );
         assert!(parsed.once);
+    }
+
+    #[test]
+    fn a_hub_advertises_ssh_hub_and_no_other_daemon_can_claim_it() {
+        let caps: aegis_orchestrator_core::domain::node_config::EdgeCapabilitiesConfig =
+            serde_yaml::from_str("local_tools: [shell, ssh-hub]\nssh_hub: false\n").unwrap();
+        assert_eq!(advertised_tools(&caps), vec!["shell".to_string()]);
+        let hub: aegis_orchestrator_core::domain::node_config::EdgeCapabilitiesConfig =
+            serde_yaml::from_str("local_tools: [shell]\nssh_hub: true\n").unwrap();
+        assert_eq!(
+            advertised_tools(&hub),
+            vec!["shell".to_string(), "ssh-hub".to_string()]
+        );
     }
 
     #[test]

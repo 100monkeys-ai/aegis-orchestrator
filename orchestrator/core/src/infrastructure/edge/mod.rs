@@ -12,6 +12,7 @@ pub mod fleet_owners;
 pub mod group_repo;
 pub mod grpc_stream;
 pub mod postgres_repo;
+pub mod spoke_repo;
 pub mod stream_owners;
 
 pub use connection_registry::{
@@ -21,4 +22,5 @@ pub use enrollment_token_repo::PgEnrollmentTokenRepository;
 pub use fleet_owners::{FleetCommandOwners, PgFleetCommandOwners};
 pub use group_repo::PgEdgeGroupRepository;
 pub use postgres_repo::PgEdgeDaemonRepository;
+pub use spoke_repo::PgSpokeRepository;
 pub use stream_owners::{EdgeStreamOwners, PgEdgeStreamOwners};

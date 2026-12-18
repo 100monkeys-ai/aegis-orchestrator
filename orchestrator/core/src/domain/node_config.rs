@@ -1681,6 +1681,12 @@ pub struct EdgeCapabilitiesConfig {
     pub mount_points: Vec<String>,
     #[serde(default)]
     pub custom_labels: std::collections::HashMap<String, String>,
+    /// ADR-157 D10: this edge is a **hub**, reaching spokes over SSH
+    /// (`ssh.host.apply`). Advertised to the controller as the local tool
+    /// `ssh-hub`; a daemon whose configuration does not declare it refuses
+    /// every `ssh.*` tool, whatever its security contexts allow.
+    #[serde(default)]
+    pub ssh_hub: bool,
 }
 
 /// ADR-117 ingress configuration — required for `role = relay-coordinator`.

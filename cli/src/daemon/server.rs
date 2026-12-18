@@ -2389,6 +2389,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             edge_repo.clone(),
             group_repo.clone(),
             conn_registry.clone(),
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::edge::PgSpokeRepository::new(pool.clone()),
+            ),
         ));
         let fleet_registry = FleetRegistry::new();
         let fleet_dispatcher = Arc::new(FleetDispatcher::new(
