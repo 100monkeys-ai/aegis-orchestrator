@@ -1134,6 +1134,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
                 audit = "edge_enrollment_token_issued",
                 attested_by = %verified.node_id,
                 principal = %verified.claims.principal,
+                issued_to = %verified.claims.issued_to,
                 via = %verified.claims.via,
                 reference = %verified.claims.reference,
                 tenant = %verified.tenant,

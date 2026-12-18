@@ -315,6 +315,7 @@ impl ToolInvocationService {
                     &reference,
                     tenant,
                     ISSUE_ENROLLMENT_TOKEN_METHOD,
+                    issued_to,
                 );
                 let issued = issuer
                     .issue(tenant, issued_to, EnrollmentCaller::Attested(&attestation))
@@ -448,6 +449,7 @@ impl ToolInvocationService {
                     &reference,
                     tenant,
                     ISSUE_ENROLLMENT_TOKEN_METHOD,
+                    &actor,
                 );
                 let issued = issuer
                     .issue(tenant, &actor, EnrollmentCaller::Attested(&attestation))

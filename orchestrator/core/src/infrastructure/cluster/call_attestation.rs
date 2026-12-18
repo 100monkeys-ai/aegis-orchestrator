@@ -23,8 +23,9 @@
 //! 2. its token binds no tenant (an edge daemon's does);
 //! 3. its claims name the envelope's own nonce, this method, an expiry not
 //!    yet passed and at most [`MAX_LIFETIME`] after sealing, a tenant equal
-//!    to the one the request names (if it names one), and the principal the
-//!    token is issued to;
+//!    to the one the request names (if it names one), and the name the
+//!    token is issued to (the host's display name; the principal is the
+//!    person or run the call is made for, recorded, not compared);
 //! 4. with no attestation, a bearer token sends the request down the IAM
 //!    path; with neither, it is refused as unattested.
 //!
@@ -75,6 +76,10 @@ pub struct CallAttestation {
     pub expires_at_ms: i64,
     /// Lowercase hex of [`NONCE_LEN`] random bytes, used once.
     pub nonce: String,
+    /// The name the token is issued to: the request's `issued_to`, which
+    /// becomes the enrolled host's display name. The principal is who asks;
+    /// this is what they asked for.
+    pub issued_to: String,
 }
 
 impl CallAttestation {
@@ -86,6 +91,7 @@ impl CallAttestation {
         reference: &str,
         tenant: &TenantId,
         method: &str,
+        issued_to: &str,
     ) -> Self {
         let mut nonce = [0u8; NONCE_LEN];
         OsRng.fill_bytes(&mut nonce);
@@ -97,6 +103,7 @@ impl CallAttestation {
             method: method.to_string(),
             expires_at_ms: (Utc::now() + MAX_LIFETIME).timestamp_millis(),
             nonce: hex::encode(nonce),
+            issued_to: issued_to.to_string(),
         }
     }
 }
@@ -184,11 +191,8 @@ pub enum AttestationRefusal {
     BadTenant(String),
     #[error("the SEAL attestation is for tenant {attested}, the request names {named}")]
     TenantMismatch { attested: String, named: String },
-    #[error("the SEAL attestation is for {principal}, the request issues to {issued_to}")]
-    PrincipalMismatch {
-        principal: String,
-        issued_to: String,
-    },
+    #[error("the SEAL attestation issues to {attested}, the request issues to {issued_to}")]
+    IssuedToMismatch { attested: String, issued_to: String },
 }
 
 impl From<AttestationRefusal> for tonic::Status {
@@ -203,7 +207,7 @@ impl From<AttestationRefusal> for tonic::Status {
             }
             AttestationRefusal::WrongMethod { .. }
             | AttestationRefusal::TenantMismatch { .. }
-            | AttestationRefusal::PrincipalMismatch { .. } => {
+            | AttestationRefusal::IssuedToMismatch { .. } => {
                 tonic::Status::permission_denied(message)
             }
             _ => tonic::Status::unauthenticated(message),
@@ -225,7 +229,7 @@ pub struct VerifiedAttestation {
 #[derive(Debug)]
 pub enum Admission {
     /// By the orchestrator's attestation.
-    Attested(VerifiedAttestation),
+    Attested(Box<VerifiedAttestation>),
     /// It carries a bearer token and no attestation: the IAM path decides.
     Bearer,
 }
@@ -281,17 +285,17 @@ pub async fn admit(
             });
         }
     }
-    if claims.principal != issued_to {
-        return Err(AttestationRefusal::PrincipalMismatch {
-            principal: claims.principal,
+    if claims.issued_to != issued_to {
+        return Err(AttestationRefusal::IssuedToMismatch {
+            attested: claims.issued_to,
             issued_to: issued_to.to_string(),
         });
     }
-    Ok(Admission::Attested(VerifiedAttestation {
+    Ok(Admission::Attested(Box::new(VerifiedAttestation {
         node_id: token.node_id,
         tenant,
         claims,
-    }))
+    })))
 }
 
 #[cfg(test)]
@@ -464,7 +468,14 @@ mod tests {
     }
 
     fn attestation(method: &str) -> CallAttestation {
-        CallAttestation::new("alice", "seal_session", "exec-1", &tenant(), method)
+        CallAttestation::new(
+            "alice",
+            "seal_session",
+            "exec-1",
+            &tenant(),
+            method,
+            "alice",
+        )
     }
 
     async fn sealed(by: &CallAttestor, attestation: &CallAttestation) -> MetadataMap {
@@ -597,7 +608,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_attestation_is_refused_for_another_tenant_or_principal() {
+    async fn an_attestation_is_refused_for_another_tenant_or_name() {
         let (f, _, _) = fixture();
         let a = attestation(ISSUE_ENROLLMENT_TOKEN_METHOD);
         let mut metadata = sealed(&f.orchestrator, &a).await;
@@ -619,7 +630,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(refused, Err(AttestationRefusal::PrincipalMismatch { .. })),
+            matches!(refused, Err(AttestationRefusal::IssuedToMismatch { .. })),
             "{refused:?}"
         );
     }
@@ -711,6 +722,55 @@ mod tests {
             .request(&tenant(), "mallory", EnrollmentCaller::Attested(&a))
             .await
             .is_err());
+    }
+
+    /// Regression (2026-12-12): a person enrolling a host names it, and the
+    /// name is what the token is issued to; the attestation was refused
+    /// unless the person and the name were one value.
+    #[tokio::test]
+    async fn a_person_attested_for_a_host_name_is_admitted_for_that_name_only() {
+        use crate::application::edge::issue_enrollment_token::EnrollmentCaller;
+        let (f, _, _) = fixture();
+        let issuer = relay_issuer().with_attestor(Arc::new(f.orchestrator));
+        let a = CallAttestation::new(
+            "alice",
+            "seal_session",
+            "exec-1",
+            &tenant(),
+            ISSUE_ENROLLMENT_TOKEN_METHOD,
+            "web-1",
+        );
+        let request = issuer
+            .request(&tenant(), "web-1", EnrollmentCaller::Attested(&a))
+            .await
+            .expect("the attestation names the host the request issues to");
+        assert!(issuer
+            .request(&tenant(), "web-2", EnrollmentCaller::Attested(&a))
+            .await
+            .is_err());
+        let f = Fixture {
+            orchestrator: attestor(
+                NodeId(uuid::Uuid::new_v4()),
+                &SigningKey::from_bytes(&[1u8; 32]),
+            ),
+            ..f
+        };
+        let metadata = request.metadata();
+        match admit(
+            &f.verifier,
+            &f.keys,
+            metadata,
+            ISSUE_ENROLLMENT_TOKEN_METHOD,
+            "web-1",
+        )
+        .await
+        {
+            Ok(Admission::Attested(v)) => {
+                assert_eq!(v.claims.principal, "alice");
+                assert_eq!(v.claims.issued_to, "web-1");
+            }
+            other => panic!("expected admission, got {other:?}"),
+        }
     }
 
     #[tokio::test]

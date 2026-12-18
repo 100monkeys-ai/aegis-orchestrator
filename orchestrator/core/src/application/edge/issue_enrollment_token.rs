@@ -290,11 +290,11 @@ impl RelayGrpcEnrollmentTokenIssuer {
             }
             EnrollmentCaller::Attested(attestation) => {
                 if attestation.tenant != tenant_id.as_str()
-                    || attestation.principal != issued_to_sub
+                    || attestation.issued_to != issued_to_sub
                 {
                     anyhow::bail!(
-                        "the attestation is for {} in {}, not {issued_to_sub} in {}",
-                        attestation.principal,
+                        "the attestation issues to {} in {}, not {issued_to_sub} in {}",
+                        attestation.issued_to,
                         attestation.tenant,
                         tenant_id.as_str()
                     );

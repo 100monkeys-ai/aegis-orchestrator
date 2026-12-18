@@ -1212,6 +1212,11 @@ async fn the_host_group_ring_and_enrollment_tools_act_in_the_callers_tenant_only
     assert_eq!(w.issuer.tenants(), vec![tenant(ALICE)]);
     let attested = w.issuer.0.lock()[0].1.clone().expect("an attestation");
     assert_eq!(attested.method, ISSUE_ENROLLMENT_TOKEN_METHOD);
+    // The person is the actor; the host's name is what the token is issued
+    // to (it becomes the host's display name). Regression: the two were one
+    // value, so every enrollment naming its host was refused.
+    assert_eq!(attested.principal, ALICE);
+    assert_eq!(attested.issued_to, "laptop");
 
     // A host's name and tags.
     let host = edge(&tenant(ALICE), &[]);
