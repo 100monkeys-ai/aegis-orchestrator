@@ -1,0 +1,38 @@
+# PgBouncer, built from its release source, for the deployment's database pod
+# and CI's Test job (AEGIS security-audits/020 follow-up: no image pulled from
+# docker.io). It replaces edoburu/pgbouncer, a Docker Hub image public.ecr.aws
+# does not serve, at the version production ran (1.26.1), reading the same
+# environment (docker/pgbouncer-entrypoint.sh).
+#
+# Published by pipeline.yml as ghcr.io/100monkeys-ai/aegis-pgbouncer, tagged
+# pgbouncer-<PGBOUNCER_VERSION> and sha-<commit>.
+#
+# Build (from the directory holding aegis-orchestrator, as CI does):
+#   podman build -f aegis-orchestrator/docker/Dockerfile.pgbouncer aegis-orchestrator/docker
+
+ARG ALPINE_IMAGE=public.ecr.aws/docker/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+
+FROM ${ALPINE_IMAGE} AS build
+ARG PGBOUNCER_VERSION=1.26.1
+ARG PGBOUNCER_SHA256=00886a2994b4844cd37110970df777772cfc42a74c400522c82fba509a3f42d9
+RUN apk add --no-cache curl gcc libc-dev libevent-dev make openssl-dev pkgconfig c-ares-dev \
+    && curl -fsSL -o /pgbouncer.tar.gz "https://www.pgbouncer.org/downloads/files/${PGBOUNCER_VERSION}/pgbouncer-${PGBOUNCER_VERSION}.tar.gz" \
+    && echo "${PGBOUNCER_SHA256}  /pgbouncer.tar.gz" | sha256sum -c - \
+    && tar -xzf /pgbouncer.tar.gz \
+    && cd "/pgbouncer-${PGBOUNCER_VERSION}" \
+    && ./configure --prefix=/usr --with-cares \
+    && make -j"$(nproc)" pgbouncer \
+    && strip pgbouncer \
+    && cp pgbouncer /usr/bin/pgbouncer
+
+FROM ${ALPINE_IMAGE}
+RUN apk add --no-cache libevent c-ares openssl \
+    && adduser -D -H -u 70 -s /sbin/nologin postgres \
+    && mkdir -p /etc/pgbouncer \
+    && chown postgres /etc/pgbouncer
+COPY --from=build /usr/bin/pgbouncer /usr/bin/pgbouncer
+COPY pgbouncer-entrypoint.sh /usr/local/bin/pgbouncer-entrypoint
+USER postgres
+EXPOSE 5432
+ENTRYPOINT ["/usr/local/bin/pgbouncer-entrypoint"]
+CMD ["/usr/bin/pgbouncer", "/etc/pgbouncer/pgbouncer.ini"]

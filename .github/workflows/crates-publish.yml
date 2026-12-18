@@ -31,7 +31,7 @@ jobs:
     # without it, as pipeline.yml's Test job provides it.
     services:
       postgres:
-        image: postgres:15-alpine@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81
+        image: public.ecr.aws/docker/library/postgres:15-alpine@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
