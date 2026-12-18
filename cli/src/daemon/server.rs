@@ -966,7 +966,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             )
         };
 
-    let cluster_repo: Option<Arc<dyn NodeClusterRepository>> = None;
+    let cluster_repo: Option<Arc<dyn NodeClusterRepository>> =
+        crate::daemon::cluster_helpers::cluster_repository(&config, db_pool.as_ref());
 
     // ── ADR-060: Load effective config by merging database layers over bootstrap YAML ──
     if let Some(ref pool) = db_pool {
@@ -3837,6 +3838,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 .and_then(|cfg| resolve_env_value(cfg.public_url.expose()).ok()),
         ))
     };
+    let database_readiness = Arc::new(crate::daemon::handlers::health::DatabaseReadiness::new(
+        config.spec.database.is_some(),
+        db_pool.clone(),
+        crate::daemon::handlers::health::DATABASE_PROBE_TTL,
+    ));
     let app_state = AppState {
         stimulus_router,
         seal_jwks,
@@ -3936,6 +3942,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         person_tiers: person_tiers.clone(),
         config: config.clone(),
         start_time: std::time::Instant::now(),
+        database_readiness,
         daemon_release: Arc::new(
             crate::daemon::handlers::daemon_release::SelfRelease::running(),
         ),
@@ -4189,16 +4196,16 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         // The cluster repositories require a PostgreSQL pool. When a pool is
         // available we construct production Pg-backed repos; otherwise we log a
         // warning and skip – clustering without persistence is unsupported.
-        if let Some(ref pool) = db_pool {
+        // The cluster repository is the one AppState holds, which
+        // `/health/ready` reports.
+        if let (Some(pool), Some(cluster_repo)) = (db_pool.as_ref(), cluster_repo.clone()) {
             use aegis_orchestrator_core::infrastructure::cluster::{
                 NodeClusterServiceHandler, PgClusterEnrolmentTokenRepository,
-                PgConfigLayerRepository, PgNodeChallengeRepository, PgNodeClusterRepository,
-                PgNodeRegistryRepository, RoundRobinNodeRouter,
+                PgConfigLayerRepository, PgNodeChallengeRepository, PgNodeRegistryRepository,
+                RoundRobinNodeRouter,
             };
             use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::node_cluster_service_server::NodeClusterServiceServer;
 
-            let cluster_repo: Arc<dyn NodeClusterRepository> =
-                Arc::new(PgNodeClusterRepository::new(pool.clone()));
             let challenge_repo: Arc<
                 dyn aegis_orchestrator_core::domain::cluster::NodeChallengeRepository,
             > = Arc::new(PgNodeChallengeRepository::new(pool.clone()));

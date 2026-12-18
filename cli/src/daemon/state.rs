@@ -149,6 +149,8 @@ pub(crate) struct AppState {
         Option<Arc<dyn aegis_orchestrator_core::domain::team::MembershipRepository>>,
     pub(crate) config: NodeConfigManifest,
     pub(crate) start_time: std::time::Instant,
+    /// Whether the database answers, as `/health/ready` reports it.
+    pub(crate) database_readiness: Arc<crate::daemon::handlers::health::DatabaseReadiness>,
     /// This node's own executable, served as an edge daemon release
     /// (ADR-157 D10, Update of 2026-12-10).
     pub(crate) daemon_release: Arc<crate::daemon::handlers::daemon_release::SelfRelease>,
