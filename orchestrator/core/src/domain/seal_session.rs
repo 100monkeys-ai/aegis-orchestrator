@@ -657,6 +657,10 @@ pub enum AttestingCredential {
     /// An API key, carrying the profile chosen for it on the API keys page,
     /// or none.
     ApiKey { profile: Option<Uuid> },
+    /// The orchestrator itself, which issued the session to the run's
+    /// container when it started it (ADR-088 §A8): the container's
+    /// `AEGIS_SEAL_TOKEN` and `AEGIS_SEAL_PRIVATE_KEY`.
+    Issued,
 }
 
 /// Aggregate root for the SEAL session lifecycle (BC-12, ADR-035).

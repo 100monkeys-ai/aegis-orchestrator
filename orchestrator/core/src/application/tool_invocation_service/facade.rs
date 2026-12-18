@@ -1313,7 +1313,7 @@ impl ToolInvocationService {
                 .is_none_or(|contexts| contexts.server(key) == ServerChoice::NotGiven)
         };
         match attested_by {
-            AttestingCredential::ApiKey { .. } => {
+            AttestingCredential::ApiKey { .. } | AttestingCredential::Issued => {
                 if not_given(&call_contexts) {
                     return Err(super::gateway::binding_required_needing(
                         KEY_REACHES_NONE.to_string(),

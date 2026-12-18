@@ -681,6 +681,13 @@ pub struct StandardExecutionService {
     seal_gateway_client: Option<Arc<dyn crate::application::ports::SealGatewayClient>>,
     /// Token issuer for minting JWTs during session pre-creation (ADR-088 §A8).
     token_issuer: Option<Arc<dyn crate::application::ports::SecurityTokenIssuerPort>>,
+    /// Core's own session store and the contexts a session is built from:
+    /// the pre-created session is recorded here as well as on the gateway,
+    /// so the issued `AEGIS_SEAL_TOKEN` works at core's `/v1/seal/invoke`.
+    issued_session_store: Option<(
+        Arc<dyn crate::domain::seal_session_repository::SealSessionRepository>,
+        Arc<dyn crate::domain::security_context::repository::SecurityContextRepository>,
+    )>,
     /// Optional output handler service invoked after execution completes (ADR-103).
     output_handler_service:
         Option<Arc<dyn crate::application::output_handler_service::OutputHandlerService>>,
@@ -1227,6 +1234,7 @@ impl StandardExecutionService {
             swarm_cancellation: None,
             seal_gateway_client: None,
             token_issuer: None,
+            issued_session_store: None,
             output_handler_service: None,
             quota_service: None,
             judge_context: None,
@@ -1446,17 +1454,80 @@ impl StandardExecutionService {
 
     /// Attach SEAL gateway client and token issuer for session pre-creation (ADR-088 §A8).
     ///
-    /// When both are provided, `do_start_execution()` generates an ephemeral Ed25519
-    /// keypair, mints a JWT, POSTs the session to the SEAL gateway, and injects
-    /// `AEGIS_SEAL_PRIVATE_KEY` + `AEGIS_SEAL_TOKEN` into the container environment.
+    /// `do_start_execution()` generates an ephemeral Ed25519 keypair, mints a
+    /// JWT, records the session in core's own `seal_sessions` (`sessions`),
+    /// POSTs it to the SEAL gateway, and injects `AEGIS_SEAL_PRIVATE_KEY` +
+    /// `AEGIS_SEAL_TOKEN` into the container environment. The issued token
+    /// is then accepted by core's `/v1/seal/invoke`, like an attested one.
     pub fn with_seal_session_precreation(
         mut self,
         gateway_client: Arc<dyn crate::application::ports::SealGatewayClient>,
         token_issuer: Arc<dyn crate::application::ports::SecurityTokenIssuerPort>,
+        sessions: Arc<dyn crate::domain::seal_session_repository::SealSessionRepository>,
+        contexts: Arc<dyn crate::domain::security_context::repository::SecurityContextRepository>,
     ) -> Self {
         self.seal_gateway_client = Some(gateway_client);
         self.token_issuer = Some(token_issuer);
+        self.issued_session_store = Some((sessions, contexts));
         self
+    }
+
+    /// Records the session a run is issued at start in core's own store
+    /// (ADR-088 §A8): the run's agent, execution and tenant, its security
+    /// context, the issued key and token, and the token's expiry. A failure
+    /// is logged; the run still starts, and its process may attest.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_issued_session(
+        &self,
+        agent_id: AgentId,
+        execution_id: ExecutionId,
+        tenant_id: &TenantId,
+        security_context: &str,
+        public_key: Vec<u8>,
+        token: &str,
+        exp: Option<i64>,
+    ) {
+        let Some((sessions, contexts)) = &self.issued_session_store else {
+            return;
+        };
+        let context = match contexts.find_by_name(security_context).await {
+            Ok(Some(context)) => context,
+            Ok(None) => {
+                tracing::warn!(
+                    execution_id = %execution_id,
+                    security_context,
+                    "The issued SEAL session's security context is not declared; the session is not recorded in core's store"
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    execution_id = %execution_id,
+                    error = %e,
+                    "Could not read the issued SEAL session's security context; the session is not recorded in core's store"
+                );
+                return;
+            }
+        };
+        let mut session = crate::domain::seal_session::SealSession::new(
+            agent_id,
+            execution_id,
+            public_key,
+            token.to_string(),
+            context,
+            tenant_id.clone(),
+        )
+        .with_attesting_credential(crate::domain::seal_session::AttestingCredential::Issued);
+        if let Some(expires_at) = exp.and_then(|exp| chrono::DateTime::from_timestamp(exp, 0)) {
+            session.expires_at = expires_at;
+        }
+        if let Err(e) = sessions.save(session).await {
+            tracing::warn!(
+                execution_id = %execution_id,
+                error = %e,
+                "Failed to record the issued SEAL session in core's store; its process can still attest"
+            );
+        }
     }
 
     /// Attach an output handler service for post-execution egress dispatch (ADR-103).
@@ -1538,6 +1609,10 @@ impl crate::application::cluster::OwnedExecutionCanceller for StandardExecutionS
 mod remote_tools_tests;
 
 #[cfg(test)]
+#[path = "execution_issued_session_tests.rs"]
+mod issued_session_tests;
+
+#[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
@@ -1567,7 +1642,7 @@ mod tests {
 
     #[derive(Default)]
     pub(super) struct TestRuntime {
-        spawned: Mutex<Vec<WorkerRuntimeConfig>>,
+        pub(super) spawned: Mutex<Vec<WorkerRuntimeConfig>>,
         executed_inputs: Mutex<Vec<TaskInput>>,
     }
 
@@ -9717,6 +9792,20 @@ impl StandardExecutionService {
                             .to_rfc3339(),
                         allowed_tool_patterns: pre_create_tool_patterns,
                     };
+
+                    // Core's own store too, with the same token, key and
+                    // expiry: a container reaches only the orchestrator, and
+                    // core's /v1/seal/invoke finds a session there.
+                    self.record_issued_session(
+                        agent_id,
+                        execution_id,
+                        &tenant_id,
+                        &seal_security_context,
+                        public_key_bytes.to_vec(),
+                        &token,
+                        claims.exp,
+                    )
+                    .await;
 
                     if let Err(e) = gateway_client.create_session(session_request).await {
                         tracing::warn!(

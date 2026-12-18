@@ -2199,11 +2199,31 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .with_swarm_cancellation(swarm_service.clone()
             as Arc<dyn aegis_orchestrator_core::application::ports::SwarmCancellationPort>);
 
+    // ADR-152 D4.1: with a database, every member shares the sessions (a
+    // client the load balancer sends to another member keeps its session);
+    // a node without one keeps them itself.
+    let seal_session_repo: Arc<
+        dyn aegis_orchestrator_core::domain::seal_session_repository::SealSessionRepository,
+    > = match db_pool.as_ref() {
+        Some(pool) => Arc::new(
+            aegis_orchestrator_core::infrastructure::seal::session_repository::PostgresSealSessionRepository::new(pool.clone()),
+        ),
+        None => Arc::new(
+            aegis_orchestrator_core::infrastructure::seal::session_repository::InMemorySealSessionRepository::new(),
+        ),
+    };
+
     // Wire SEAL session pre-creation so containers get credentials at birth (ADR-088 §A8).
-    // Clone before consuming — attestation_service also needs a reference.
+    // Clone before consuming — attestation_service also needs a reference. The
+    // issued session is recorded in core's own store too, so the container's
+    // token works at core's /v1/seal/invoke.
     let attestation_gateway_client = seal_gateway_client.clone();
-    execution_service_builder = execution_service_builder
-        .with_seal_session_precreation(seal_gateway_client, token_issuer.clone());
+    execution_service_builder = execution_service_builder.with_seal_session_precreation(
+        seal_gateway_client,
+        token_issuer.clone(),
+        seal_session_repo.clone(),
+        security_context_repo.clone(),
+    );
 
     let execution_service = execution_service_builder.shared();
     execution_ownership.on_fenced(execution_service.fence_handler())?;
@@ -2256,20 +2276,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     info!("Configuring SEAL & Tool Routing repositories and services...");
 
     // Note: security_context_repo was initialized earlier (before agent_service) — see above.
-
-    // ADR-152 D4.1: with a database, every member shares the sessions (a
-    // client the load balancer sends to another member keeps its session);
-    // a node without one keeps them itself.
-    let seal_session_repo: Arc<
-        dyn aegis_orchestrator_core::domain::seal_session_repository::SealSessionRepository,
-    > = match db_pool.as_ref() {
-        Some(pool) => Arc::new(
-            aegis_orchestrator_core::infrastructure::seal::session_repository::PostgresSealSessionRepository::new(pool.clone()),
-        ),
-        None => Arc::new(
-            aegis_orchestrator_core::infrastructure::seal::session_repository::InMemorySealSessionRepository::new(),
-        ),
-    };
 
     // Application Services — token_issuer was created earlier (ADR-088 §A8) and shared with ExecutionService.
     let mut attestation_service_builder =

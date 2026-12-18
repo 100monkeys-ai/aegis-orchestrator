@@ -1124,7 +1124,7 @@ pub(crate) async fn list_seal_tools_handler(
             // one chosen for the key.
             let stored = match attested {
                 AttestingCredential::ApiKey { profile } => profile,
-                AttestingCredential::Interactive => None,
+                AttestingCredential::Interactive | AttestingCredential::Issued => None,
             };
             let (credential, narrowed_by) = match listing_credential(&headers, stored) {
                 Ok(listing) => listing,
