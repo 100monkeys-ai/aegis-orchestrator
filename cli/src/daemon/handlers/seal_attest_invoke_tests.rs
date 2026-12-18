@@ -117,6 +117,7 @@ async fn key_caller() -> AttestCaller {
         escalation: resolved
             .escalation
             .map(|escalation| (escalation, resolved.home_tenant)),
+        key_workspace: resolved.workspace,
     }
 }
 
@@ -134,6 +135,7 @@ fn jwt_caller(sub: &str) -> AttestCaller {
             },
         },
         escalation: None,
+        key_workspace: None,
     }
 }
 
@@ -150,6 +152,7 @@ fn shared_tenant_caller(sub: &str) -> AttestCaller {
             },
         },
         escalation: None,
+        key_workspace: None,
     }
 }
 
@@ -1782,6 +1785,7 @@ async fn key_with_tier(tier: Option<&str>) -> AttestCaller {
         escalation: resolved
             .escalation
             .map(|escalation| (escalation, resolved.home_tenant)),
+        key_workspace: resolved.workspace,
     }
 }
 
@@ -1829,6 +1833,7 @@ fn escalated_key() -> AttestCaller {
                 .as_str()
                 .to_string(),
         )),
+        key_workspace: None,
     }
 }
 

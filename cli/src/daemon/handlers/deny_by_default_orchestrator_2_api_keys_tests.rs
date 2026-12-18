@@ -61,6 +61,7 @@ impl ApiKeyStore for Keys {
             aegis_role: row.aegis_role.clone(),
             zaru_tier: row.zaru_tier.clone(),
             profile_id: row.profile_id,
+            workspace_tenant_id: row.workspace_tenant_id.clone(),
         };
         self.0.lock().unwrap().push(stored.clone());
         Ok(stored)
@@ -78,6 +79,26 @@ impl ApiKeyStore for Keys {
             .find(|r| r.id == id && r.user_id == user_id && r.status == "active")
         {
             Some(row) => {
+                row.profile_id = profile_id;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn set_workspace(
+        &self,
+        id: Uuid,
+        user_id: &str,
+        workspace: &str,
+        profile_id: Option<Uuid>,
+    ) -> Result<bool, String> {
+        let mut rows = self.0.lock().unwrap();
+        match rows.iter_mut().find(|r| {
+            r.id == id && r.user_id == user_id && r.status == "active" && r.aegis_role.is_none()
+        }) {
+            Some(row) => {
+                row.workspace_tenant_id = workspace.to_string();
                 row.profile_id = profile_id;
                 Ok(true)
             }
@@ -121,6 +142,17 @@ fn world() -> World {
     }
 }
 
+/// The team domain unwired: a key's workspace is its owner's own.
+fn no_teams() -> aegis_orchestrator_core::presentation::tenant_middleware::TenantMiddlewareState {
+    aegis_orchestrator_core::presentation::tenant_middleware::TenantMiddlewareState {
+        team_repo: None,
+        membership_repo: None,
+        event_bus: std::sync::Arc::new(
+            aegis_orchestrator_core::infrastructure::event_bus::EventBus::new(16),
+        ),
+    }
+}
+
 fn tenant(sub: &str) -> TenantId {
     TenantId::for_consumer_user(sub).unwrap()
 }
@@ -143,6 +175,7 @@ async fn a_key_created_with_one_of_your_profiles_carries_it_and_is_listed_with_i
     let (status, made) = create_answer(
         &w.keys,
         Some(&w.profiles),
+        &no_teams(),
         &owner,
         &tenant(OWNER),
         request(Some(w.mine)),
@@ -156,7 +189,7 @@ async fn a_key_created_with_one_of_your_profiles_carries_it_and_is_listed_with_i
         "{made}"
     );
 
-    let (status, listed) = list_answer(&w.keys, Some(&w.profiles), &owner, &tenant(OWNER)).await;
+    let (status, listed) = list_answer(&w.keys, Some(&w.profiles), &owner).await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     let key = &listed["api_keys"][0];
     assert_eq!(key["profile"], json!(w.mine), "{listed}");
@@ -172,6 +205,7 @@ async fn a_key_created_with_no_profile_carries_none() {
     let (status, made) = create_answer(
         &w.keys,
         Some(&w.profiles),
+        &no_teams(),
         &owner,
         &tenant(OWNER),
         request(None),
@@ -180,7 +214,7 @@ async fn a_key_created_with_no_profile_carries_none() {
     assert_eq!(status, StatusCode::CREATED, "{made}");
     assert!(made["profile"].is_null(), "{made}");
     assert!(made["profile_name"].is_null(), "{made}");
-    let (_, listed) = list_answer(&w.keys, Some(&w.profiles), &owner, &tenant(OWNER)).await;
+    let (_, listed) = list_answer(&w.keys, Some(&w.profiles), &owner).await;
     assert!(listed["api_keys"][0]["profile"].is_null(), "{listed}");
     assert!(listed["api_keys"][0]["profile_name"].is_null(), "{listed}");
 }
@@ -194,6 +228,7 @@ async fn a_key_never_carries_another_persons_profile() {
     let (status, refused) = create_answer(
         &w.keys,
         Some(&w.profiles),
+        &no_teams(),
         &owner,
         &tenant(OWNER),
         request(Some(w.theirs)),
@@ -208,6 +243,7 @@ async fn a_key_never_carries_another_persons_profile() {
     let (_, made) = create_answer(
         &w.keys,
         Some(&w.profiles),
+        &no_teams(),
         &owner,
         &tenant(OWNER),
         request(None),
@@ -217,8 +253,8 @@ async fn a_key_never_carries_another_persons_profile() {
     let (status, refused) = update_answer(
         &w.keys,
         Some(&w.profiles),
+        &no_teams(),
         &owner,
-        &tenant(OWNER),
         id,
         json!({"profile": w.theirs}),
     )
@@ -241,6 +277,7 @@ async fn patch_sets_and_clears_the_profile_and_answers_the_key_as_listed() {
     let (_, made) = create_answer(
         &w.keys,
         Some(&w.profiles),
+        &no_teams(),
         &owner,
         &tenant(OWNER),
         request(None),
@@ -251,14 +288,14 @@ async fn patch_sets_and_clears_the_profile_and_answers_the_key_as_listed() {
     let (status, set) = update_answer(
         &w.keys,
         Some(&w.profiles),
+        &no_teams(),
         &owner,
-        &tenant(OWNER),
         id,
         json!({"profile": w.mine}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{set}");
-    let (_, listed) = list_answer(&w.keys, Some(&w.profiles), &owner, &tenant(OWNER)).await;
+    let (_, listed) = list_answer(&w.keys, Some(&w.profiles), &owner).await;
     assert_eq!(set, listed["api_keys"][0], "the key as listed");
     assert_eq!(set["profile"], json!(w.mine));
     assert_eq!(set["profile_name"], json!("Mail only"));
@@ -270,8 +307,8 @@ async fn patch_sets_and_clears_the_profile_and_answers_the_key_as_listed() {
     let (status, cleared) = update_answer(
         &w.keys,
         Some(&w.profiles),
+        &no_teams(),
         &owner,
-        &tenant(OWNER),
         id,
         json!({"profile": null}),
     )
@@ -288,8 +325,8 @@ async fn patch_sets_and_clears_the_profile_and_answers_the_key_as_listed() {
         let (status, refused) = update_answer(
             &w.keys,
             Some(&w.profiles),
+            &no_teams(),
             &owner,
-            &tenant(OWNER),
             id,
             body.clone(),
         )
@@ -305,8 +342,8 @@ async fn patch_sets_and_clears_the_profile_and_answers_the_key_as_listed() {
     let (status, _) = update_answer(
         &w.keys,
         Some(&w.profiles),
+        &no_teams(),
         &other,
-        &tenant(OTHER),
         id,
         json!({"profile": null}),
     )
@@ -315,8 +352,8 @@ async fn patch_sets_and_clears_the_profile_and_answers_the_key_as_listed() {
     let (status, _) = update_answer(
         &w.keys,
         Some(&w.profiles),
+        &no_teams(),
         &owner,
-        &tenant(OWNER),
         Uuid::new_v4(),
         json!({"profile": null}),
     )
@@ -335,7 +372,7 @@ async fn a_key_whose_profile_was_deleted_is_listed_without_a_name() {
         profile_id: Some(gone),
         ..key_row("aegis_k", OWNER, tenant(OWNER).as_str(), None)
     });
-    let (_, listed) = list_answer(&w.keys, Some(&w.profiles), &owner, &tenant(OWNER)).await;
+    let (_, listed) = list_answer(&w.keys, Some(&w.profiles), &owner).await;
     assert_eq!(listed["api_keys"][0]["profile"], json!(gone), "{listed}");
     assert!(listed["api_keys"][0]["profile_name"].is_null(), "{listed}");
 }
@@ -355,9 +392,9 @@ async fn the_validation_answer_carries_the_keys_profile() {
         rows: vec![with, without],
         escalations: None,
     };
-    let (status, body) = validate_answer(Some(&table), "aegis_with").await;
+    let (status, body) = validate_answer(Some(&table), None, "aegis_with").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["profile"], json!(profile), "{body}");
-    let (_, body) = validate_answer(Some(&table), "aegis_without").await;
+    let (_, body) = validate_answer(Some(&table), None, "aegis_without").await;
     assert!(body.get("profile").is_some_and(|p| p.is_null()), "{body}");
 }

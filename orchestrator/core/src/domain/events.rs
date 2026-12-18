@@ -1424,6 +1424,20 @@ pub enum IamEvent {
         reason: String,
         failed_at: DateTime<Utc>,
     },
+
+    // ─── API Keys ─────────────────────────────────────────────────────────────
+    /// The owner changed an API key's workspace or profile (AEGIS ADR-093's
+    /// entry of 2026-12-07). A workspace is a tenant slug; a profile none
+    /// when cleared.
+    ApiKeyChanged {
+        key_id: uuid::Uuid,
+        user_id: String,
+        from_workspace: String,
+        to_workspace: String,
+        from_profile: Option<uuid::Uuid>,
+        to_profile: Option<uuid::Uuid>,
+        changed_at: DateTime<Utc>,
+    },
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

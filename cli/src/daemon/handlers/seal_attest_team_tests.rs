@@ -168,6 +168,7 @@ fn caller(sub: &str) -> AttestCaller {
     AttestCaller {
         identity: consumer(sub),
         escalation: None,
+        key_workspace: None,
     }
 }
 
