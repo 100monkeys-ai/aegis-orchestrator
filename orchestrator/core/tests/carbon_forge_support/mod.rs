@@ -75,6 +75,37 @@ pub const WORKSPACE: &str = "c8b0fadf-176c-418a-a8a4-a148dcf9fd1d";
 pub const TREE_PATH: &str = "code/aegis-platform-deployment";
 /// The tree revision the run was materialized from.
 pub const REVISION: i64 = 4242;
+/// A lane of the person's own, named at a run's start (AEGIS ADR-149 C2).
+pub const LANE: &str = "feature/the-change";
+/// The lane's composition as `lanes.export` answers it: 64 lowercase hex.
+pub const LANE_COMPOSITION: &str =
+    "1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a7988";
+/// The lane's composition after someone put a patch on it.
+pub const LANE_COMPOSITION_MOVED: &str =
+    "8f8e8d8c8b8a89888f8e8d8c8b8a89888f8e8d8c8b8a89888f8e8d8c8b8a8988";
+
+/// `LANE` as `lanes.get` answers it: open, holding one patch.
+pub fn lane_open() -> Value {
+    json!({
+        "lane_id": "5c0ffee0-0000-4000-8000-0000000000aa",
+        "label": LANE,
+        "status": "open",
+        "landable": true,
+        "landing_rules": null
+    })
+}
+
+/// `LANE` as `lanes.export` answers it, composed as `hash`.
+pub fn lane_export(hash: &str) -> Value {
+    json!({
+        "label": LANE,
+        "lane_id": "5c0ffee0-0000-4000-8000-0000000000aa",
+        "composition_hash": hash,
+        "patch_ids": ["9d9d9d9d-0000-4000-8000-0000000000ab"],
+        "diff": format!("# composition: {hash}\n")
+    })
+}
+
 /// The landing's tool, gated as `aegis.git.land` is.
 pub const TREE_LAND_TOOL: &str = "aegis.tree.land";
 /// The security context a workflow's landing is evaluated under
@@ -106,6 +137,15 @@ pub enum Answer {
     /// The server's own error, relayed as the gateway relays a remote
     /// tool's error: `REMOTE_TOOL_ERROR` with its text.
     RemoteError(String),
+    /// A result per call, in order; the last answers every later call.
+    Sequence(Arc<Mutex<std::collections::VecDeque<Value>>>),
+}
+
+impl Answer {
+    /// The results `values`, one per call, the last repeated.
+    pub fn sequence(values: impl IntoIterator<Item = Value>) -> Self {
+        Self::Sequence(Arc::new(Mutex::new(values.into_iter().collect())))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -148,6 +188,18 @@ impl GatewayInvocationService for StubGateway {
         let call = req.into_inner();
         let answer = self.answers.get(&call.tool).cloned();
         self.calls.lock().unwrap().push(call);
+        let answer = match answer {
+            Some(Answer::Sequence(values)) => {
+                let mut values = values.lock().unwrap();
+                let value = if values.len() > 1 {
+                    values.pop_front()
+                } else {
+                    values.front().cloned()
+                };
+                value.map(Answer::Result)
+            }
+            other => other,
+        };
         match answer {
             Some(Answer::Result(value)) => Ok(tonic::Response::new(InvokeToolResponse {
                 result_json: value.to_string(),
@@ -160,6 +212,7 @@ impl GatewayInvocationService for StubGateway {
                     .insert("seal-refusal-code", "REMOTE_TOOL_ERROR".parse().unwrap());
                 Err(status)
             }
+            Some(Answer::Sequence(_)) => unreachable!("a sequence answers its values"),
             None => Ok(tonic::Response::new(InvokeToolResponse {
                 result_json: "{}".to_string(),
                 grounding_json: String::new(),
@@ -275,6 +328,11 @@ pub fn nuclear_notes(run: uuid::Uuid) -> StubGateway {
     answers.insert(
         "trees.materialize".to_string(),
         Answer::Result(materialized()),
+    );
+    answers.insert("lanes.get".to_string(), Answer::Result(lane_open()));
+    answers.insert(
+        "lanes.export".to_string(),
+        Answer::Result(lane_export(LANE_COMPOSITION)),
     );
     answers.insert(
         "blobs.put".to_string(),

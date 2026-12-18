@@ -153,6 +153,22 @@ async fn fixture_holding(
     materialized: bool,
     child: bool,
 ) -> Fixture {
+    fixture_started(answers, materialized, child, None).await
+}
+
+/// The fixture of a run started on the person's named lane `lane` (AEGIS
+/// ADR-149 C2): its `trees` entry names the lane and the composition its
+/// start materialized, in place of a trunk revision.
+async fn fixture_on_lane(lane: &str) -> Fixture {
+    fixture_started(|_, _| {}, true, true, Some(lane)).await
+}
+
+async fn fixture_started(
+    answers: impl FnOnce(uuid::Uuid, &mut HashMap<String, Answer>),
+    materialized: bool,
+    child: bool,
+    lane: Option<&str>,
+) -> Fixture {
     let dirs = tempfile::tempdir().unwrap();
     let run = ExecutionId::new();
     let binding = Arc::new(if child {
@@ -238,6 +254,12 @@ spec:
     });
     if !materialized {
         named.as_object_mut().unwrap().remove("volume_id");
+    }
+    if let Some(lane) = lane {
+        let named = named.as_object_mut().unwrap();
+        named.remove("revision");
+        named.insert("lane".to_string(), json!(lane));
+        named.insert("composition_hash".to_string(), json!(LANE_COMPOSITION));
     }
     let input = json!({
         "task": "the task",
@@ -614,6 +636,65 @@ async fn tree_land_lands_the_lane_as_one_changeset_after_the_persons_approval() 
         answer.commit_sha.as_deref(),
         Some("c4a9e5e1-0000-4000-8000-000000000003"),
         "AEGIS ADR-147 C5: the landing does not answer its changeset"
+    );
+    fx.assert_each_call_is_the_persons_in_the_workspace();
+}
+
+#[tokio::test]
+async fn tree_write_on_a_run_started_on_a_named_lane_puts_the_change_on_that_lane() {
+    let fx = fixture_on_lane(LANE).await;
+    let answer = fx
+        .service
+        .run_repository_action(
+            &fx.tenant,
+            fx.run,
+            "tree_write",
+            Some("carbon-forge: the task"),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("AEGIS ADR-149 C2: tree_write never reached Carbon Forge: {e}"));
+    assert_eq!(answer.sentence, None, "AEGIS ADR-149 C2: {answer:?}");
+
+    let calls = fx.calls();
+    let tools: Vec<&str> = calls.iter().map(|(t, _)| t.as_str()).collect();
+    assert!(
+        !tools.contains(&"lanes.create"),
+        "AEGIS ADR-149 C2: the person's lane was created again: {tools:?}"
+    );
+    let puts: Vec<&Value> = calls
+        .iter()
+        .filter(|(t, _)| t == "trees.put")
+        .map(|(_, a)| a)
+        .collect();
+    assert_eq!(puts.len(), 1, "one write: {tools:?}");
+    assert_eq!(
+        puts[0]["lane"].as_str(),
+        Some(LANE),
+        "AEGIS ADR-149 C2: the run's change went to a lane other than the one it started on"
+    );
+    fx.assert_each_call_is_the_persons_in_the_workspace();
+}
+
+#[tokio::test]
+async fn tree_land_on_a_run_started_on_a_named_lane_lands_that_lane() {
+    let fx = fixture_on_lane(LANE).await;
+    let landing = fx.land();
+    let decided = fx.approve().await;
+    assert_eq!(decided.error, None, "the approved landing was not run");
+    let answer = answered(landing).await;
+
+    assert_eq!(answer.sentence, None, "AEGIS ADR-149 C2: {answer:?}");
+    let lands: Vec<Value> = fx
+        .calls()
+        .into_iter()
+        .filter(|(t, _)| t == "lanes.land")
+        .map(|(_, a)| a)
+        .collect();
+    assert_eq!(lands.len(), 1, "one landing");
+    assert_eq!(
+        lands[0]["label"].as_str(),
+        Some(LANE),
+        "AEGIS ADR-149 C2: the landing was not of the lane the run started on"
     );
     fx.assert_each_call_is_the_persons_in_the_workspace();
 }

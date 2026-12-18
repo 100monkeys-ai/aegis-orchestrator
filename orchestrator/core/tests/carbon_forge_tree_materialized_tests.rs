@@ -147,6 +147,22 @@ async fn start_workflow_answering(
     bytes: &str,
     answers: impl FnOnce(&mut HashMap<String, Answer>),
 ) -> Started {
+    start_naming(
+        workflow,
+        json!({ "workspace": WORKSPACE, "path": TREE_PATH, "revision": REVISION }),
+        bytes,
+        answers,
+    )
+    .await
+}
+
+/// [`start_workflow_answering`], the start naming its tree as `tree`.
+async fn start_naming(
+    workflow: aegis_orchestrator_core::domain::workflow::Workflow,
+    tree: Value,
+    bytes: &str,
+    answers: impl FnOnce(&mut HashMap<String, Answer>),
+) -> Started {
     let dirs = tempfile::tempdir().unwrap();
     let mut stub = nuclear_notes(uuid::Uuid::nil());
     stub.answers.insert(
@@ -227,7 +243,7 @@ async fn start_workflow_answering(
                 workflow_id: workflow.metadata.name.clone(),
                 input: json!({
                     "task": "the task",
-                    "trees": [{ "workspace": WORKSPACE, "path": TREE_PATH, "revision": REVISION }],
+                    "trees": [tree],
                     "contexts": { SERVER: BINDING }
                 }),
                 blackboard: None,
@@ -594,4 +610,238 @@ async fn execution_token_secret_is_in_no_serialized_execution_record_or_event() 
             "X3: {tool}'s arguments carry the child's secret"
         );
     }
+}
+
+// ===========================================================================
+// AEGIS ADR-149 C2: a run started on a lane of the person's own
+// ===========================================================================
+
+/// Start carbon-forge on `TREE_PATH` composed with the person's lane `LANE`,
+/// Carbon Forge's answers changed by `answers`.
+async fn start_on_lane(answers: impl FnOnce(&mut HashMap<String, Answer>)) -> Started {
+    start_naming(
+        workflow(),
+        json!({ "workspace": WORKSPACE, "path": TREE_PATH, "lane": LANE }),
+        README_BEFORE,
+        answers,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_start_naming_a_lane_materializes_the_lane_and_records_its_composition() {
+    let started = start_on_lane(|_| {}).await;
+    let run = run_of(&started);
+    let calls = started.calls.lock().unwrap().clone();
+    let tools: Vec<&str> = calls.iter().map(|c| c.tool.as_str()).collect();
+    let args = |i: usize| -> Value { serde_json::from_str(&calls[i].arguments_json).unwrap() };
+    let at = |tool: &str| tools.iter().position(|t| *t == tool);
+    let last = |tool: &str| tools.iter().rposition(|t| *t == tool);
+
+    let (Some(open), Some(composed), Some(mint), Some(materialize), Some(recomposed)) = (
+        at("lanes.get"),
+        at("lanes.export"),
+        at("tokens.mint_execution"),
+        at("trees.materialize"),
+        last("lanes.export"),
+    ) else {
+        panic!("AEGIS ADR-149 C2: the lane was not checked, minted for, materialized and checked again: {tools:?}");
+    };
+    assert!(
+        open < mint && composed < mint && mint < materialize && materialize < recomposed,
+        "AEGIS ADR-149 C2: the lane's composition was not read before the mint and again after the tree: {tools:?}"
+    );
+    assert_eq!(args(open)["label"].as_str(), Some(LANE));
+    assert_eq!(args(open)["workspace"].as_str(), Some(WORKSPACE));
+    for i in [composed, recomposed] {
+        assert_eq!(args(i)["lane"].as_str(), Some(LANE));
+        assert_eq!(args(i)["workspace"].as_str(), Some(WORKSPACE));
+    }
+    for i in [open, composed, recomposed] {
+        assert_eq!(
+            calls[i].credential.as_ref().map(|c| c.value.as_str()),
+            Some(TOKEN),
+            "the lane's checks are the binding's: {}",
+            calls[i].tool
+        );
+    }
+    assert_eq!(
+        args(mint)["lane_label"].as_str(),
+        Some(LANE),
+        "X2: the run's token was not minted for the lane it started on"
+    );
+    let materialized = args(materialize);
+    assert_eq!(materialized["lane"].as_str(), Some(LANE));
+    assert_eq!(materialized["path_or_id"].as_str(), Some(TREE_PATH));
+    assert_eq!(
+        materialized.get("revision_id"),
+        None,
+        "a lane is composed on the trunk now; Carbon Forge takes no revision with it"
+    );
+    assert_eq!(
+        calls[materialize]
+            .credential
+            .as_ref()
+            .map(|c| c.value.as_str()),
+        Some(CHILD_TOKEN),
+        "X3: the tree was not read with the run's execution token"
+    );
+
+    let persisted = started
+        .executions
+        .find_by_id_for_tenant(&started.tenant, ExecutionId(run))
+        .await
+        .unwrap()
+        .expect("the run was persisted");
+    let tree = &persisted.input["trees"][0];
+    assert_eq!(tree["lane"].as_str(), Some(LANE));
+    assert_eq!(
+        tree["composition_hash"].as_str(),
+        Some(LANE_COMPOSITION),
+        "AEGIS ADR-149 C2: the run's record does not quote the composition it materialized"
+    );
+    assert!(
+        tree["volume_id"].is_string(),
+        "the run's tree names no volume: {tree}"
+    );
+}
+
+#[tokio::test]
+async fn a_lane_that_moved_while_the_start_materialized_it_refuses_the_start_and_revokes_its_token()
+{
+    let started = start_on_lane(|answers| {
+        answers.insert(
+            "lanes.export".to_string(),
+            Answer::sequence([
+                lane_export(LANE_COMPOSITION),
+                lane_export(LANE_COMPOSITION_MOVED),
+            ]),
+        );
+    })
+    .await;
+    let Err(refusal) = &started.answer else {
+        panic!("AEGIS ADR-149 C2: a lane that moved under the start was materialized");
+    };
+    let text = refusal.to_string();
+    assert!(
+        text.contains(LANE)
+            && text.contains(LANE_COMPOSITION)
+            && text.contains(LANE_COMPOSITION_MOVED),
+        "AEGIS ADR-149 C2: the refusal does not name the lane and both compositions: {text}"
+    );
+    assert!(
+        started.temporal.is_empty(),
+        "a refused start reached Temporal"
+    );
+    assert!(
+        started
+            .executions
+            .find_active_for_tenant(&started.tenant)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a refused start was persisted"
+    );
+    // The start's guard releases the token as the refused start unwinds.
+    let mut tools: Vec<String> = Vec::new();
+    for _ in 0..100 {
+        tools = calls_of(&started.calls)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        if tools.iter().any(|t| t == "tokens.revoke_execution") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        tools.iter().any(|t| t == "tokens.revoke_execution"),
+        "X4: the refused run's execution token was not revoked: {tools:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_start_naming_a_lane_that_is_not_open_refuses_before_any_token_is_minted() {
+    let started = start_on_lane(|answers| {
+        let mut landed = lane_open();
+        landed["status"] = json!("landed");
+        landed["landable"] = json!(false);
+        answers.insert("lanes.get".to_string(), Answer::Result(landed));
+    })
+    .await;
+    let Err(refusal) = &started.answer else {
+        panic!("AEGIS ADR-149 C2: a run started on a landed lane");
+    };
+    let text = refusal.to_string();
+    assert!(
+        text.contains(LANE) && text.contains("landed"),
+        "AEGIS ADR-149 C2: the refusal does not name the lane and its status: {text}"
+    );
+    let tools: Vec<String> = calls_of(&started.calls)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    assert!(
+        !tools.iter().any(|t| t == "tokens.mint_execution"),
+        "X2: a token was minted for a lane no run may start on: {tools:?}"
+    );
+    assert!(
+        started.temporal.is_empty(),
+        "a refused start reached Temporal"
+    );
+}
+
+#[tokio::test]
+async fn a_lane_in_conflict_with_the_trunk_refuses_the_start() {
+    let started = start_on_lane(|answers| {
+        answers.insert(
+            "trees.materialize".to_string(),
+            Answer::Result(json!({
+                "tree_id": "8a1f3b2c-0000-4000-8000-000000000001",
+                "path": TREE_PATH,
+                "current_revision_id": REVISION,
+                "conflict": { "lane": LANE, "entries": ["README.md"] },
+                "entries": [],
+                "next_offset": null
+            })),
+        );
+    })
+    .await;
+    let Err(refusal) = &started.answer else {
+        panic!(
+            "AEGIS ADR-149 C2: a lane in conflict with the trunk was materialized as an empty tree"
+        );
+    };
+    let text = refusal.to_string();
+    assert!(
+        text.contains(LANE) && text.contains("conflict"),
+        "AEGIS ADR-149 C2: the refusal does not name the lane's conflict: {text}"
+    );
+    assert!(
+        started.temporal.is_empty(),
+        "a refused start reached Temporal"
+    );
+}
+
+#[tokio::test]
+async fn a_start_naming_both_a_revision_and_a_lane_is_refused() {
+    let started = start_naming(
+        workflow(),
+        json!({ "workspace": WORKSPACE, "path": TREE_PATH, "revision": REVISION, "lane": LANE }),
+        README_BEFORE,
+        |_| {},
+    )
+    .await;
+    let Err(refusal) = &started.answer else {
+        panic!("AEGIS ADR-149 C2: a start naming both a revision and a lane was taken");
+    };
+    let text = refusal.to_string();
+    assert!(
+        text.contains("revision") && text.contains("lane"),
+        "the refusal does not say a tree is named by a revision or a lane: {text}"
+    );
+    assert!(
+        calls_of(&started.calls).is_empty(),
+        "a malformed start reached Carbon Forge"
+    );
 }

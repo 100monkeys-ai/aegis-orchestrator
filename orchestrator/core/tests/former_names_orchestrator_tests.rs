@@ -462,7 +462,9 @@ async fn the_run_tree_server_is_the_entry_formerly_named_nuclear_notes() {
     let tree = RunTree {
         workspace: "former-names".to_string(),
         path: "code/former-names".to_string(),
-        revision: 4242,
+        revision: Some(4242),
+        lane: None,
+        composition_hash: None,
         volume_id: None,
         blobs: Vec::new(),
     };

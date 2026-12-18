@@ -37,8 +37,9 @@ use crate::domain::execution_token::{
 };
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::run_tree::{
-    blob_mismatch, parse_run_trees, sha256_hex, tree_lane, unified_diff, FileChange, RunTree,
-    RunTreeError, RunTrees, TreeBlob, RUN_HOLDS_NO_TREE, TREES_INPUT_KEY,
+    blob_mismatch, lane_in_conflict, lane_moved, lane_not_open, parse_run_trees, sha256_hex,
+    unified_diff, FileChange, RunTree, RunTreeError, RunTrees, TreeBlob, RUN_HOLDS_NO_TREE,
+    TREES_INPUT_KEY,
 };
 use crate::domain::seal_session::{CallerAnswer, SealSessionError};
 use crate::domain::secrets::SensitiveString;
@@ -690,7 +691,9 @@ impl ToolInvocationService {
         }
     }
 
-    /// The entries of `tree`'s revision, every page of them.
+    /// The entries of `tree`'s revision, or of the trunk composed with its
+    /// lane now (AEGIS ADR-149 C2), every page of them. A lane in conflict
+    /// with the trunk is refused in its own sentence, as Carbon Forge's.
     async fn tree_manifest(
         &self,
         run: uuid::Uuid,
@@ -703,9 +706,13 @@ impl ToolInvocationService {
         loop {
             let mut args = json!({
                 "path_or_id": tree.path,
-                "revision_id": tree.revision,
                 "limit": MATERIALIZE_PAGE,
             });
+            match (&tree.lane, tree.revision) {
+                (Some(lane), _) => args["lane"] = json!(lane),
+                (None, Some(revision)) => args["revision_id"] = json!(revision),
+                (None, None) => {}
+            }
             if offset > 0 {
                 args["offset"] = json!(offset);
             }
@@ -719,6 +726,13 @@ impl ToolInvocationService {
                     args,
                 )
                 .await?;
+            if let Some(lane) = &tree.lane {
+                if let Some(conflict) = page.get("conflict").filter(|c| !c.is_null()) {
+                    let sentence = lane_in_conflict(lane, conflict);
+                    return Err(SealSessionError::InvalidArguments(sentence.clone())
+                        .answered(CallerAnswer::RemoteToolError(sentence)));
+                }
+            }
             let listed: Vec<ManifestEntry> = serde_json::from_value(
                 page.get("entries").cloned().unwrap_or(json!([])),
             )
@@ -735,6 +749,50 @@ impl ToolInvocationService {
             }
         }
         Ok(entries)
+    }
+
+    /// The composition hash of the lane `lane` as `lanes.export` answers it,
+    /// read with the person's binding (AEGIS ADR-149 C2). Each read is timed
+    /// in the run's start span: an export composes the lane's whole diff.
+    async fn lane_composition(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        acting: &GatewayActing,
+        workspace: &str,
+        lane: &str,
+    ) -> Result<String, RunTreeError> {
+        let started = std::time::Instant::now();
+        let exported = self
+            .carbon_forge_with_binding(
+                run,
+                tenant_id,
+                acting,
+                "lanes.export",
+                json!({ "workspace": workspace, "lane": lane }),
+            )
+            .await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        tracing::info!(
+            workflow_execution_id = %run,
+            lane = %lane,
+            elapsed_ms,
+            "A run's lane composition was read with lanes.export"
+        );
+        let exported = exported.map_err(|e| match step_refusal(&e) {
+            Some(sentence) => RunTreeError::Refused(sentence),
+            None => RunTreeError::Failed(format!("reading the lane's composition failed: {e}")),
+        })?;
+        exported
+            .get("composition_hash")
+            .and_then(Value::as_str)
+            .filter(|hash| !hash.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                RunTreeError::Failed(format!(
+                    "Carbon Forge's lanes.export of the lane '{lane}' answered no composition_hash"
+                ))
+            })
     }
 
     /// The bytes of the blob `sha256`, read part by part.
@@ -927,6 +985,16 @@ impl ToolInvocationService {
                     sha256: actual,
                 });
             }
+            // AEGIS ADR-149 C2: the lane read is the composition pinned
+            // before the mint, or the start is refused.
+            if let (Some(lane), Some(before)) = (&tree.lane, &tree.composition_hash) {
+                let after = self
+                    .lane_composition(run, tenant_id, acting, &tree.workspace, lane)
+                    .await?;
+                if &after != before {
+                    return Err(RunTreeError::Refused(lane_moved(lane, before, &after)));
+                }
+            }
             Ok(RunTree {
                 volume_id: Some(volume_id.0.to_string()),
                 blobs,
@@ -1056,7 +1124,7 @@ impl ToolInvocationService {
             Err(sentence) => return Ok(RepositoryActionAnswer::refused(sentence)),
         };
         let answer = RepositoryActionAnswer {
-            branch: tree_lane(run),
+            branch: tree.tree.lane_of_run(run),
             git_ref: tree.tree.path.clone(),
             ..RepositoryActionAnswer::default()
         };
@@ -1235,7 +1303,7 @@ impl ToolInvocationService {
                 };
                 let arguments = json!({
                     "tree": tree.tree.path,
-                    "lane": tree_lane(run),
+                    "lane": tree.tree.lane_of_run(run),
                     "intent": message,
                     "drift": drift,
                 });
@@ -1402,28 +1470,32 @@ impl ToolInvocationService {
         if !changed {
             return Ok(Ok(Some(NOTHING_TO_WRITE.to_string())));
         }
-        let lane = tree_lane(tree.run);
+        let lane = tree.tree.lane_of_run(tree.run);
         // NN ADR-0193 L7, ADR-147 Update `execution-token-2026-10-17` X5:
         // lanes.create names the run's lane's owner, its person, the Carbon
-        // Forge user its execution token acts as.
-        let mut create = json!({ "label": lane });
-        if let Some(owner) = self.run_lane_owner(tenant_id, tree).await {
-            create["owner"] = json!(owner);
-        }
-        if let Err(e) = self
-            .carbon_forge(
-                tree.run,
-                tenant_id,
-                &tree.acting,
-                &tree.tree.workspace,
-                "lanes.create",
-                create,
-            )
-            .await
-        {
-            // A lane a write of this run made already is written to again.
-            if remote_tool_error(&e).is_none() {
-                return Ok(Err(e));
+        // Forge user its execution token acts as. A lane the run's start
+        // named (AEGIS ADR-149 C2) is the person's and already open: the
+        // write goes onto it and nothing is created.
+        if tree.tree.lane.is_none() {
+            let mut create = json!({ "label": lane });
+            if let Some(owner) = self.run_lane_owner(tenant_id, tree).await {
+                create["owner"] = json!(owner);
+            }
+            if let Err(e) = self
+                .carbon_forge(
+                    tree.run,
+                    tenant_id,
+                    &tree.acting,
+                    &tree.tree.workspace,
+                    "lanes.create",
+                    create,
+                )
+                .await
+            {
+                // A lane a write of this run made already is written to again.
+                if remote_tool_error(&e).is_none() {
+                    return Ok(Err(e));
+                }
             }
         }
         let put = self
@@ -1485,7 +1557,7 @@ impl ToolInvocationService {
             .ok_or_else(|| {
                 SealSessionError::InvalidArguments("a landing needs its intent".to_string())
             })?;
-        let lane = tree_lane(tree.run);
+        let lane = tree.tree.lane_of_run(tree.run);
         match self
             .carbon_forge(
                 tree.run,
@@ -1528,7 +1600,7 @@ impl ToolInvocationService {
     /// sentence of its refusal or of the call's failure: never an error,
     /// since the report advises and never ends the run.
     async fn drift_report(&self, tenant_id: &TenantId, tree: &TreeOfRun) -> Result<Value, String> {
-        let lane = tree_lane(tree.run);
+        let lane = tree.tree.lane_of_run(tree.run);
         match self
             .carbon_forge(
                 tree.run,
@@ -1798,7 +1870,7 @@ impl ExecutionTokens for ToolInvocationService {
                     "instance_id": instance_id,
                     "workspace_id": workspace_id,
                     "tree_path": tree.path,
-                    "lane_label": tree_lane(run),
+                    "lane_label": tree.lane_of_run(run),
                     "tools": tools,
                     "lifetime_seconds": EXECUTION_TOKEN_LIFETIME_SECONDS,
                 }),
@@ -1885,6 +1957,62 @@ impl ExecutionTokens for ToolInvocationService {
 
 #[async_trait::async_trait]
 impl RunTrees for ToolInvocationService {
+    async fn pin_lane(
+        &self,
+        tenant_id: &TenantId,
+        person: Option<&str>,
+        run: uuid::Uuid,
+        contexts: &ExecutionContexts,
+        tree: RunTree,
+    ) -> Result<RunTree, RunTreeError> {
+        let Some(lane) = tree.lane.clone() else {
+            return Ok(tree);
+        };
+        if let crate::domain::run_tree::RunTreeServer::Unresolved(sentence) = &self.run_tree_server
+        {
+            return Err(RunTreeError::Refused(sentence.clone()));
+        }
+        let acting = Self::run_acting(
+            person,
+            None,
+            self.remote_tool_former_names
+                .execution_contexts(contexts.clone()),
+        );
+        let got = self
+            .carbon_forge_with_binding(
+                run,
+                tenant_id,
+                &acting,
+                "lanes.get",
+                json!({ "workspace": tree.workspace, "label": lane }),
+            )
+            .await
+            .map_err(|e| match step_refusal(&e) {
+                Some(sentence) => RunTreeError::Refused(sentence),
+                None => RunTreeError::Failed(format!("reading the run's lane failed: {e}")),
+            })?;
+        let status = got
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if status != "open" {
+            return Err(RunTreeError::Refused(lane_not_open(&lane, status)));
+        }
+        let composition = self
+            .lane_composition(run, tenant_id, &acting, &tree.workspace, &lane)
+            .await?;
+        tracing::info!(
+            workflow_execution_id = %run,
+            lane = %lane,
+            composition_hash = %composition,
+            "A run's lane was pinned to its composition"
+        );
+        Ok(RunTree {
+            composition_hash: Some(composition),
+            ..tree
+        })
+    }
+
     async fn materialize_for_run(
         &self,
         tenant_id: &TenantId,
@@ -1905,7 +2033,9 @@ impl RunTrees for ToolInvocationService {
             tracing::info!(
                 workflow_execution_id = %run,
                 tree = %tree.path,
-                revision = tree.revision,
+                revision = ?tree.revision,
+                lane = ?tree.lane,
+                composition_hash = ?tree.composition_hash,
                 volume_id = ?tree.volume_id,
                 blobs = %serde_json::to_string(&tree.blobs).unwrap_or_default(),
                 "A run's tree was materialized"

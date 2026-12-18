@@ -26,7 +26,7 @@ use crate::domain::workflow::ActionName;
 pub const TREES_INPUT_KEY: &str = "trees";
 
 /// The shape a start's `trees` takes (C2).
-pub const TREES_SHAPE: &str = "[{workspace, path, revision}]";
+pub const TREES_SHAPE: &str = "[{workspace, path, revision | lane}]";
 
 /// The volume name by which a ContainerRun step mounts its run's tree (C4):
 /// the run's, never a declared volume.
@@ -164,17 +164,21 @@ pub const TREES_ARE_A_WORKFLOWS: &str =
 /// The sentence refusing a `trees` of any other shape (C2).
 pub fn trees_refusal() -> String {
     format!(
-        "trees must be {TREES_SHAPE}: one tree, naming its Carbon Forge workspace, its path and the revision the run starts from"
+        "trees must be {TREES_SHAPE}: one tree, naming its Carbon Forge workspace, its path, and either the trunk revision the run starts from or the open lane it starts on, never both"
     )
 }
 
-/// A tree as a start names it: only these three keys.
+/// A tree as a start names it: its workspace and path, and either a trunk
+/// revision or a lane of the person's own (AEGIS ADR-149 C2).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RequestedTree {
     workspace: String,
     path: String,
-    revision: i64,
+    #[serde(default)]
+    revision: Option<i64>,
+    #[serde(default)]
+    lane: Option<String>,
 }
 
 /// A run's tree as its record carries it: as named, and once materialized
@@ -184,7 +188,19 @@ struct RequestedTree {
 pub struct RunTree {
     pub workspace: String,
     pub path: String,
-    pub revision: i64,
+    /// The trunk revision the run starts from; `None` for a run started on
+    /// a lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+    /// The lane of the person's own the run started on (AEGIS ADR-149 C2);
+    /// `None`: the run writes to its own lane, [`tree_lane`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+    /// The lane's composition hash as its start read it from
+    /// `lanes.export`, before the mint and again after the tree: what the
+    /// run's tree is, and what Carbon Forge's attested gates compare.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -199,7 +215,7 @@ pub struct TreeBlob {
 }
 
 /// The trees a start names (C2): none, or exactly one entry of
-/// `{workspace, path, revision}`; any other shape is refused by
+/// `{workspace, path, revision}` or `{workspace, path, lane}`; any other shape is refused by
 /// [`trees_refusal`]. A materialized entry (one carrying a volume) is the
 /// platform's and is never taken from a caller.
 pub fn parse_requested_trees(value: &Value) -> Result<Vec<RunTree>, String> {
@@ -217,10 +233,17 @@ pub fn parse_requested_trees(value: &Value) -> Result<Vec<RunTree>, String> {
             if tree.workspace.trim().is_empty() || tree.path.trim().is_empty() {
                 return Err(trees_refusal());
             }
+            match (&tree.revision, &tree.lane) {
+                (Some(_), None) => {}
+                (None, Some(lane)) if !lane.trim().is_empty() => {}
+                _ => return Err(trees_refusal()),
+            }
             Ok(RunTree {
                 workspace: tree.workspace,
                 path: tree.path,
                 revision: tree.revision,
+                lane: tree.lane,
+                composition_hash: None,
                 volume_id: None,
                 blobs: Vec::new(),
             })
@@ -236,6 +259,33 @@ pub fn parse_run_trees(value: &Value) -> Result<Vec<RunTree>, String> {
 /// The lane a run writes its change to (C5): the run's own.
 pub fn tree_lane(run: uuid::Uuid) -> String {
     format!("carbon-forge-{run}")
+}
+
+impl RunTree {
+    /// The lane the run `run` acts on: the one its start named (AEGIS
+    /// ADR-149 C2), else its own, [`tree_lane`].
+    pub fn lane_of_run(&self, run: uuid::Uuid) -> String {
+        self.lane.clone().unwrap_or_else(|| tree_lane(run))
+    }
+}
+
+/// The refusal of a start on a lane that is not open.
+pub fn lane_not_open(lane: &str, status: &str) -> String {
+    format!("the lane '{lane}' is {status}, so no run can start on it; name an open lane or a trunk revision")
+}
+
+/// The refusal of a start whose lane moved while its tree was read.
+pub fn lane_moved(lane: &str, before: &str, after: &str) -> String {
+    format!(
+        "the lane '{lane}' moved while the run's tree was read: its composition was {before} and is now {after}; nothing was started, start the run again"
+    )
+}
+
+/// The refusal of a start whose lane conflicts with the trunk.
+pub fn lane_in_conflict(lane: &str, conflict: &serde_json::Value) -> String {
+    format!(
+        "the lane '{lane}' is in conflict with the trunk ({conflict}); resolve the conflict on the lane, then start the run again"
+    )
 }
 
 /// The SHA-256 of `bytes`, lowercase hex, as Carbon Forge names a blob.
@@ -266,6 +316,20 @@ pub enum RunTreeError {
 /// gateway as the run's person, with the binding the run's `contexts` chose.
 #[async_trait]
 pub trait RunTrees: Send + Sync {
+    /// AEGIS ADR-149 C2: pin a tree a start names on a lane to that lane's
+    /// composition, with the person's binding, before the run's token is
+    /// minted: refused unless the lane is open (`lanes.get`), answered with
+    /// its `composition_hash` from `lanes.export`. A tree named by a trunk
+    /// revision is answered as it is.
+    async fn pin_lane(
+        &self,
+        tenant_id: &TenantId,
+        person: Option<&str>,
+        run: uuid::Uuid,
+        contexts: &ExecutionContexts,
+        tree: RunTree,
+    ) -> Result<RunTree, RunTreeError>;
+
     /// Materialize each of `requested` into a volume `tree` owned by the
     /// workflow execution `run`, every file verified against its SHA-256;
     /// answers the entries with their volume and blobs filled.
@@ -552,13 +616,16 @@ mod tests {
             parse_requested_trees(&json!([{ "workspace": "w", "path": "code/x", "revision": 7 }]))
                 .unwrap();
         assert_eq!(trees.len(), 1);
-        assert_eq!(trees[0].revision, 7);
+        assert_eq!(trees[0].revision, Some(7));
         assert!(parse_requested_trees(&json!([])).unwrap().is_empty());
         for refused in [
             json!({ "workspace": "w", "path": "p", "revision": 1 }),
             json!([{ "workspace": "w", "path": "p" }]),
             json!([{ "workspace": "w", "path": "p", "revision": 1, "volume_id": "v" }]),
             json!([{ "workspace": "", "path": "p", "revision": 1 }]),
+            json!([{ "workspace": "w", "path": "p", "revision": 1, "lane": "feature/x" }]),
+            json!([{ "workspace": "w", "path": "p", "lane": "" }]),
+            json!([{ "workspace": "w", "path": "p", "lane": "feature/x", "composition_hash": "h" }]),
             json!([
                 { "workspace": "w", "path": "p", "revision": 1 },
                 { "workspace": "w", "path": "q", "revision": 1 }
@@ -567,6 +634,25 @@ mod tests {
             let refusal = parse_requested_trees(&refused).unwrap_err();
             assert!(refusal.contains(TREES_SHAPE), "{refused}: {refusal}");
         }
+    }
+
+    /// AEGIS ADR-149 C2: a start may name a lane in place of a revision;
+    /// the run acts on that lane, and a run naming none on its own.
+    #[test]
+    fn a_start_names_one_tree_by_workspace_path_and_lane() {
+        let trees = parse_requested_trees(
+            &json!([{ "workspace": "w", "path": "code/x", "lane": "feature/x" }]),
+        )
+        .unwrap();
+        assert_eq!(trees[0].revision, None);
+        assert_eq!(trees[0].lane.as_deref(), Some("feature/x"));
+        assert_eq!(trees[0].composition_hash, None);
+        let run = uuid::Uuid::new_v4();
+        assert_eq!(trees[0].lane_of_run(run), "feature/x");
+        let trunk =
+            parse_requested_trees(&json!([{ "workspace": "w", "path": "p", "revision": 1 }]))
+                .unwrap();
+        assert_eq!(trunk[0].lane_of_run(run), tree_lane(run));
     }
 
     /// AEGIS ADR-147 Update `execution-token-2026-10-17` X1: the run's

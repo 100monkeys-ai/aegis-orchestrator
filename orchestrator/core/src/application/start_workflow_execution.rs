@@ -265,6 +265,51 @@ impl StandardStartWorkflowExecutionUseCase {
         let _ = self.run_trees.set(trees);
     }
 
+    /// AEGIS ADR-147 C2, ADR-149 C2: the trees a start names, parsed once,
+    /// each named on a lane pinned to that lane's composition before the
+    /// run's token is minted, so the mint, the tree and the run's record
+    /// all hold the composition the start read.
+    async fn requested_trees(
+        &self,
+        tenant_id: &TenantId,
+        identity: Option<&UserIdentity>,
+        run: ExecutionId,
+        input: &serde_json::Value,
+    ) -> Result<Vec<crate::domain::run_tree::RunTree>> {
+        use crate::domain::execution::ExecutionError;
+        use crate::domain::run_tree::{
+            parse_requested_trees, RunTreeError, NO_TREE_SERVICE, TREES_INPUT_KEY,
+        };
+        let refused = |sentence: String| anyhow::Error::new(ExecutionError::Refused(sentence));
+        let requested = match input.get(TREES_INPUT_KEY) {
+            None => return Ok(Vec::new()),
+            Some(value) => parse_requested_trees(value).map_err(refused)?,
+        };
+        if requested.iter().all(|tree| tree.lane.is_none()) {
+            return Ok(requested);
+        }
+        let Some(trees) = self.run_trees.get() else {
+            return Err(refused(NO_TREE_SERVICE.to_string()));
+        };
+        let person = crate::application::execution::person_sub(identity);
+        let contexts = crate::domain::execution::ExecutionContexts::from_value(
+            input.get(crate::domain::execution::CONTEXTS_INPUT_KEY),
+        );
+        let mut pinned = Vec::with_capacity(requested.len());
+        for tree in requested {
+            pinned.push(
+                trees
+                    .pin_lane(tenant_id, person.as_deref(), run.0, &contexts, tree)
+                    .await
+                    .map_err(|e| match e {
+                        RunTreeError::Refused(sentence) => refused(sentence),
+                        RunTreeError::Failed(e) => anyhow::anyhow!("{e}"),
+                    })?,
+            );
+        }
+        Ok(pinned)
+    }
+
     /// AEGIS ADR-147 Update `execution-token-2026-10-17` X2: a run naming a
     /// tree whose workflow declares a Carbon Forge reach (X1) is given its
     /// execution token before its tree is prepared, minted with the binding
@@ -280,18 +325,12 @@ impl StandardStartWorkflowExecutionUseCase {
         identity: Option<&UserIdentity>,
         run: ExecutionId,
         input: &serde_json::Value,
+        requested: &[crate::domain::run_tree::RunTree],
     ) -> Result<ExecutionTokenGuard> {
         use crate::domain::execution::ExecutionError;
         use crate::domain::execution_token::declared_reach;
-        use crate::domain::run_tree::{
-            parse_requested_trees, RunTreeError, NO_TREE_SERVICE, TREES_INPUT_KEY,
-        };
+        use crate::domain::run_tree::{RunTreeError, NO_TREE_SERVICE};
         let unarmed = ExecutionTokenGuard { armed: None };
-        let requested = match input.get(TREES_INPUT_KEY) {
-            None => return Ok(unarmed),
-            Some(value) => parse_requested_trees(value)
-                .map_err(|sentence| anyhow::Error::new(ExecutionError::Refused(sentence)))?,
-        };
         let Some(tree) = requested.first() else {
             return Ok(unarmed);
         };
@@ -327,7 +366,7 @@ impl StandardStartWorkflowExecutionUseCase {
     }
 
     /// AEGIS ADR-147 C2, C4: the trees a start names, by
-    /// `[{workspace, path, revision}]`, each materialized into the run's
+    /// `[{workspace, path, revision | lane}]`, each materialized into the run's
     /// volume `tree` before its first agent, as the run's person, through
     /// the binding the run's `contexts` chose for Carbon Forge. The
     /// persisted input keeps each tree with its volume and the blob refs
@@ -342,17 +381,11 @@ impl StandardStartWorkflowExecutionUseCase {
         identity: Option<&UserIdentity>,
         run: ExecutionId,
         input: &mut serde_json::Value,
+        requested: Vec<crate::domain::run_tree::RunTree>,
     ) -> Result<()> {
         use crate::domain::execution::ExecutionError;
-        use crate::domain::run_tree::{
-            parse_requested_trees, RunTreeError, NO_TREE_SERVICE, TREES_INPUT_KEY,
-        };
+        use crate::domain::run_tree::{RunTreeError, NO_TREE_SERVICE, TREES_INPUT_KEY};
         use crate::domain::workflow::{ActionNeed, StateKind};
-        let requested = match input.get(TREES_INPUT_KEY) {
-            None => return Ok(()),
-            Some(value) => parse_requested_trees(value)
-                .map_err(|sentence| anyhow::Error::new(ExecutionError::Refused(sentence)))?,
-        };
         if requested.is_empty() {
             return Ok(());
         }
@@ -818,6 +851,11 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
         // AEGIS ADR-147 Update `execution-token-2026-10-17` X2: the run's
         // `tokens.mint_execution`, once, after its execution id is made and
         // before its trees are prepared.
+        // AEGIS ADR-149 C2: a tree named on a lane is pinned to the lane's
+        // composition first, so the token is minted for the lane it reads.
+        let requested_trees = self
+            .requested_trees(tenant_id, identity, execution_id, &persisted_input)
+            .await?;
         let execution_token = self
             .mint_execution_token(
                 &workflow,
@@ -825,6 +863,7 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
                 identity,
                 execution_id,
                 &persisted_input,
+                &requested_trees,
             )
             .await?;
         self.prepare_trees(
@@ -833,6 +872,7 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
             identity,
             execution_id,
             &mut persisted_input,
+            requested_trees,
         )
         .await?;
         let mut workflow_execution =

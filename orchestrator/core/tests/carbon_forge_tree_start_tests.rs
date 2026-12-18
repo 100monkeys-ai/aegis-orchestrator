@@ -3,7 +3,7 @@
 //! # A carbon-forge run names its tree (AEGIS ADR-147 C2, C4)
 //!
 //! AEGIS ADR-147 (Proposed, page revision 55541) C2: a run names one tree
-//! by the dispatch key `trees`, `[{workspace, path, revision}]`, and its
+//! by the dispatch key `trees`, `[{workspace, path, revision | lane}]`, and its
 //! Carbon Forge binding by `contexts`. Like `repositories` and `contexts`,
 //! `trees` is the platform's: a start checks its shape before anything is
 //! held, and the tree is materialized into the run's volume before its
@@ -128,7 +128,7 @@ async fn a_start_naming_a_tree_on_a_node_that_cannot_materialize_it_is_refused()
 }
 
 #[tokio::test]
-async fn a_trees_entry_without_its_revision_is_refused_by_the_shape() {
+async fn a_trees_entry_naming_neither_a_revision_nor_a_lane_is_refused_by_the_shape() {
     let (started, temporal) = start(json!({
         "task": "the task",
         "trees": [{ "workspace": WORKSPACE, "path": TREE_PATH }],
@@ -137,14 +137,14 @@ async fn a_trees_entry_without_its_revision_is_refused_by_the_shape() {
     .await;
     let Err(refusal) = started else {
         panic!(
-            "AEGIS ADR-147 C2: a trees entry naming no revision was not refused; Temporal was handed {temporal:?}"
+            "AEGIS ADR-147 C2: a trees entry naming no revision and no lane was not refused; Temporal was handed {temporal:?}"
         );
     };
     assert!(
         refusal
             .to_string()
-            .contains("[{workspace, path, revision}]"),
-        "AEGIS ADR-147 C2: the refusal does not give the shape [{{workspace, path, revision}}]: {refusal:#}"
+            .contains("[{workspace, path, revision | lane}]"),
+        "AEGIS ADR-149 C2: the refusal does not give the shape [{{workspace, path, revision | lane}}]: {refusal:#}"
     );
     assert!(temporal.is_empty(), "a refused start reached Temporal");
 }
