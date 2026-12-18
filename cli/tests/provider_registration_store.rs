@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use aegis_orchestrator_core::application::provider_state_service::ProviderStateService;
 use aegis_orchestrator_core::domain::provider_registration::{
-    KindVia, ProviderRegistrationRepository, ProviderRegistrationSpec,
+    KindVia, ProviderRegistrationRepository, ProviderRegistrationSpec, CLOUDFLARE_KINDS,
 };
 use aegis_orchestrator_core::domain::shared_kernel::TenantId;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_provider_registration::PgProviderRegistrationRepository;
@@ -97,7 +97,7 @@ fn labels(server: &str) -> ProviderRegistrationSpec {
 }
 
 #[tokio::test]
-async fn migration_074_seeds_cloudflare_for_every_workspace() {
+async fn the_platform_cloudflare_registration_maps_every_generated_kind() {
     let Some(db) = TestDb::create().await else {
         return;
     };
@@ -113,10 +113,24 @@ async fn migration_074_seeds_cloudflare_for_every_workspace() {
         assert_eq!(cf.spec.server, "cloudflare");
         assert_eq!(cf.spec.problems(), Vec::<String>::new());
         let kinds: Vec<&str> = cf.spec.kinds.iter().map(|k| k.kind.as_str()).collect();
+        // Migration 074 seeds the Load Balancing and DNS kinds; 075 adds the
+        // Workers and Pages kinds, so every kind the generator writes is
+        // offered.
         assert_eq!(
             kinds,
-            ["dns_record", "lb_monitor", "lb_pool", "load_balancer"]
+            [
+                "dns_record",
+                "lb_monitor",
+                "lb_pool",
+                "load_balancer",
+                "worker_route",
+                "worker_domain",
+                "worker_settings",
+                "pages_project",
+                "pages_domain"
+            ]
         );
+        assert_eq!(kinds, CLOUDFLARE_KINDS);
         for k in &cf.spec.kinds {
             assert_eq!(
                 k.via,

@@ -21,7 +21,17 @@ use crate::domain::repository::RepositoryError;
 use crate::domain::shared_kernel::TenantId;
 
 /// The kinds the `cloudflare` code generator turns into code.
-pub const CLOUDFLARE_KINDS: &[&str] = &["dns_record", "lb_monitor", "lb_pool", "load_balancer"];
+pub const CLOUDFLARE_KINDS: &[&str] = &[
+    "dns_record",
+    "lb_monitor",
+    "lb_pool",
+    "load_balancer",
+    "worker_route",
+    "worker_domain",
+    "worker_settings",
+    "pages_project",
+    "pages_domain",
+];
 
 /// The code generators built into the orchestrator, with the kinds each
 /// generates.
