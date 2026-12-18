@@ -242,6 +242,10 @@ pub struct GitRepoBinding {
     pub last_cloned_at: Option<DateTime<Utc>>,
     pub last_commit_sha: Option<String>,
     pub auto_refresh: bool,
+    /// `true` (the default) clones with `depth = 1`; `false` clones every
+    /// commit, which a run asks for with `"history": "full"` when it reads
+    /// the history (AEGIS ADR-157 Updates, L1: a delivery's ancestor gate).
+    pub shallow: bool,
     /// Audit 002 §4.37.13 — cleartext webhook secret. **Transient** — not
     /// stored in the database. The aggregate carries the cleartext only
     /// during in-memory operations: at create time so the application
@@ -316,6 +320,7 @@ impl GitRepoBinding {
             last_cloned_at: None,
             last_commit_sha: None,
             auto_refresh,
+            shallow: true,
             webhook_secret: webhook_secret.map(SensitiveString::new),
             webhook_secret_ciphertext,
             webhook_lookup_hash,
@@ -338,6 +343,13 @@ impl GitRepoBinding {
     /// is created.
     pub fn with_ssh_host_keys(mut self, keys: Vec<SshHostKey>) -> Self {
         self.ssh_host_keys = keys;
+        self
+    }
+
+    /// Whether the binding's clone is shallow (`depth = 1`) or holds every
+    /// commit.
+    pub fn with_shallow(mut self, shallow: bool) -> Self {
+        self.shallow = shallow;
         self
     }
 
@@ -534,7 +546,7 @@ pub const REPOSITORIES_INPUT_KEY: &str = "repositories";
 /// The refusal of a `repositories` value of any other shape (AEGIS ADR-136
 /// G3).
 pub const REPOSITORIES_SHAPE: &str =
-    "'repositories' must be a list of objects naming a binding_id or a url and, optionally, a ref and a branch";
+    "'repositories' must be a list of objects naming a binding_id or a url and, optionally, a ref, a branch and, for a url, a history of \"full\"";
 
 /// One repository a run is given: the binding, the work branch the run
 /// works on, and the person its commits are authored as. A start with no
@@ -869,13 +881,16 @@ pub enum RequestedRepository {
 }
 
 /// A repository named by its URL: `{"url": "<repository URL>", "ref":
-/// "<branch>"?, "branch": "<work branch>"?}`, `ref` `main` when not given
-/// (AEGIS ADR-141 F2a).
+/// "<branch>"?, "branch": "<work branch>"?, "history": "full"?}`, `ref`
+/// `main` when not given (AEGIS ADR-141 F2a). `"history": "full"` clones
+/// every commit, for a run that reads the history (AEGIS ADR-157 Updates,
+/// L1); without it the clone is shallow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryByUrl {
     pub url: String,
     pub git_ref: String,
     pub branch: Option<String>,
+    pub full_history: bool,
 }
 
 /// Read a `repositories` value as a caller may give it: every entry G3
@@ -905,15 +920,15 @@ pub fn parse_requested_repositories(
     Ok(entries)
 }
 
-/// One entry naming a repository by its URL: only `url`, `ref` and
-/// `branch`, the URL one a binding may name, with no user info, and naming
+/// One entry naming a repository by its URL: only `url`, `ref`, `branch`
+/// and `history`, the URL one a binding may name, with no user info, and naming
 /// a repository.
 fn parse_repository_by_url(
     map: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<RepositoryByUrl, &'static str> {
     if map
         .keys()
-        .any(|key| !matches!(key.as_str(), "url" | "ref" | "branch"))
+        .any(|key| !matches!(key.as_str(), "url" | "ref" | "branch" | "history"))
     {
         return Err(REPOSITORIES_SHAPE);
     }
@@ -932,10 +947,16 @@ fn parse_repository_by_url(
         Some(serde_json::Value::String(name)) if is_branch_name(name) => Ok(Some(name.clone())),
         Some(_) => Err(REPOSITORIES_SHAPE),
     };
+    let full_history = match map.get("history") {
+        None => false,
+        Some(serde_json::Value::String(history)) if history == "full" => true,
+        Some(_) => return Err(REPOSITORIES_SHAPE),
+    };
     Ok(RepositoryByUrl {
         url,
         git_ref: branch_name("ref")?.unwrap_or_else(|| "main".to_string()),
         branch: branch_name("branch")?,
+        full_history,
     })
 }
 
@@ -1362,11 +1383,13 @@ mod tests {
                     url: "https://github.com/100monkeys-ai/aegis-examples.git".to_string(),
                     git_ref: "main".to_string(),
                     branch: None,
+                    full_history: false,
                 }),
                 RequestedRepository::Url(RepositoryByUrl {
                     url: "git@github.com:100monkeys-ai/zaru-client.git".to_string(),
                     git_ref: "develop".to_string(),
                     branch: Some("feature/x".to_string()),
+                    full_history: false,
                 }),
             ],
             "the URL entries were not read as given"
@@ -1395,6 +1418,10 @@ mod tests {
             serde_json::json!({ "url": "https://github.com/o/r.git", "branch": "a..b" }),
             serde_json::json!({ "url": "https://github.com/o/r.git", "label": "r" }),
             serde_json::json!({ "url": "https://github.com/o/r.git", "author": { "name": "A", "email": "a@b" } }),
+            serde_json::json!({ "url": "https://github.com/o/r.git", "history": "deep" }),
+            serde_json::json!({ "url": "https://github.com/o/r.git", "history": "shallow" }),
+            serde_json::json!({ "url": "https://github.com/o/r.git", "history": true }),
+            serde_json::json!({ "binding_id": RUN_BINDING, "history": "full" }),
         ] {
             if parse_requested_repositories(&serde_json::json!([entry])) != Err(REPOSITORIES_SHAPE)
             {
@@ -1412,7 +1439,32 @@ mod tests {
         );
         assert_eq!(
             REPOSITORIES_SHAPE,
-            "'repositories' must be a list of objects naming a binding_id or a url and, optionally, a ref and a branch"
+            "'repositories' must be a list of objects naming a binding_id or a url and, optionally, a ref, a branch and, for a url, a history of \"full\""
+        );
+    }
+
+    /// AEGIS ADR-157 Updates, L1: an entry naming a repository by URL may
+    /// ask for its full history with `"history": "full"`; without it the
+    /// clone is shallow, as before.
+    #[test]
+    fn a_url_entry_asks_for_full_history_by_history_full_and_is_shallow_without_it() {
+        let value = serde_json::json!([
+            { "url": "https://github.com/100monkeys-ai/zaru-client.git", "history": "full" },
+            { "url": "https://github.com/100monkeys-ai/zaru-client.git" }
+        ]);
+        let entries = parse_requested_repositories(&value)
+            .unwrap_or_else(|e| panic!("the entry asking for full history was refused: {e}"));
+        let full = |entry: &RequestedRepository| match entry {
+            RequestedRepository::Url(by_url) => by_url.full_history,
+            other => panic!("not read as a URL entry: {other:?}"),
+        };
+        assert!(
+            full(&entries[0]),
+            "history \"full\" was not read as full history"
+        );
+        assert!(
+            !full(&entries[1]),
+            "an entry with no history asked for full history"
         );
     }
 

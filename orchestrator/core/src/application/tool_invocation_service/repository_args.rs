@@ -134,7 +134,7 @@ mod tests {
             match parse_repositories(&bad) {
                 Err(SealSessionError::InvalidArguments(sentence)) => assert_eq!(
                     sentence,
-                    "'repositories' must be a list of objects naming a binding_id or a url and, optionally, a ref and a branch",
+                    "'repositories' must be a list of objects naming a binding_id or a url and, optionally, a ref, a branch and, for a url, a history of \"full\"",
                     "the refusal of {bad} is not G3's sentence"
                 ),
                 other => panic!("{bad} was not refused with G3's sentence: {other:?}"),
@@ -154,7 +154,7 @@ mod tests {
             match parse_repositories(&args) {
                 Err(SealSessionError::InvalidArguments(sentence)) => assert_eq!(
                     sentence,
-                    "'repositories' must be a list of objects naming a binding_id or a url and, optionally, a ref and a branch",
+                    "'repositories' must be a list of objects naming a binding_id or a url and, optionally, a ref, a branch and, for a url, a history of \"full\"",
                     "the refusal of the caller's author {author} is not G3's sentence"
                 ),
                 other => panic!("the caller's author {author} was not refused: {other:?}"),

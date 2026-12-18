@@ -178,6 +178,9 @@ fn hydrate_binding(row: &sqlx::postgres::PgRow) -> Result<GitRepoBinding, Reposi
     let webhook_lookup_hash: Option<String> = row
         .try_get("webhook_lookup_hash")
         .map_err(|e| RepositoryError::Serialization(format!("webhook_lookup_hash: {e}")))?;
+    let shallow: bool = row
+        .try_get("shallow")
+        .map_err(|e| RepositoryError::Serialization(format!("shallow: {e}")))?;
     let ssh_host_keys_json: serde_json::Value = row
         .try_get("ssh_host_keys")
         .map_err(|e| RepositoryError::Serialization(format!("ssh_host_keys: {e}")))?;
@@ -215,6 +218,7 @@ fn hydrate_binding(row: &sqlx::postgres::PgRow) -> Result<GitRepoBinding, Reposi
         last_cloned_at,
         last_commit_sha,
         auto_refresh,
+        shallow,
         // Audit 002 §4.37.13 — cleartext is transient, never persisted.
         // Hydrate as None; the application service decrypts the
         // ciphertext on demand at verify time.
@@ -255,9 +259,9 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
                 label, status, status_error, clone_strategy,
                 last_cloned_at, last_commit_sha, auto_refresh,
                 webhook_secret_ciphertext, webhook_lookup_hash,
-                created_at, updated_at, ssh_host_keys
+                created_at, updated_at, ssh_host_keys, shallow
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
             ON CONFLICT (id) DO UPDATE SET
                 tenant_id                  = EXCLUDED.tenant_id,
                 credential_binding_id      = EXCLUDED.credential_binding_id,
@@ -276,7 +280,8 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
                 webhook_secret_ciphertext  = EXCLUDED.webhook_secret_ciphertext,
                 webhook_lookup_hash        = EXCLUDED.webhook_lookup_hash,
                 updated_at                 = EXCLUDED.updated_at,
-                ssh_host_keys              = EXCLUDED.ssh_host_keys
+                ssh_host_keys              = EXCLUDED.ssh_host_keys,
+                shallow                    = EXCLUDED.shallow
             "#,
         )
         .bind(binding.id.0)
@@ -301,6 +306,7 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
         .bind(binding.created_at)
         .bind(binding.updated_at)
         .bind(ssh_host_keys_json)
+        .bind(binding.shallow)
         .execute(&self.pool)
         .await
         .map_err(|e| {
