@@ -3084,6 +3084,38 @@ mod tests {
         );
     }
 
+    /// A start removes the platform's dispatch keys from a run's input before
+    /// it checks the input against the workflow's `input_schema` (AEGIS
+    /// ADR-147 C2, ADR-136 G3, ADR-140 D6, ADR-126; `start_workflow_execution`).
+    /// A built-in whose schema requires one refuses every start with "\"trees\"
+    /// is a required property", as cloudflare-pages-deploy 1.0.0 did.
+    #[test]
+    fn no_built_in_workflow_requires_a_key_the_start_removes() {
+        use aegis_orchestrator_core::domain::{execution, git_repo, run_tree};
+        let removed = [
+            run_tree::TREES_INPUT_KEY,
+            git_repo::REPOSITORIES_INPUT_KEY,
+            execution::CONTEXTS_INPUT_KEY,
+            execution::CONVERSATION_INPUT_KEY,
+            execution::PROFILE_INPUT_KEY,
+            execution::PROFILE_BOUNDS_INPUT_KEY,
+        ];
+        let mut complaints = Vec::new();
+        for (name, yaml) in BUILTIN_WORKFLOWS {
+            let wf: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            let required = wf["metadata"]["input_schema"]["required"]
+                .as_sequence()
+                .cloned()
+                .unwrap_or_default();
+            for key in required.iter().filter_map(|v| v.as_str()) {
+                if removed.contains(&key) {
+                    complaints.push(format!("{name} requires {key}"));
+                }
+            }
+        }
+        assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+
     /// `cloudflare-pages-deploy` is a built-in any tenant runs to build a
     /// static site from its Carbon Forge tree and publish it to its own
     /// Cloudflare Pages project, with no git host in the loop. Everything
@@ -3125,10 +3157,20 @@ mod tests {
             "account_id",
             "api_token_secret",
             "build_command",
-            "trees",
         ] {
             assert!(required.contains(&key), "{key} is not a required input");
         }
+        // `trees` is the dispatch key the start removes before it checks the
+        // input against the schema (AEGIS ADR-147 C2): the schema describes
+        // it and cannot require it.
+        assert!(
+            !required.contains(&"trees"),
+            "trees is required, so every start is refused \"trees\" is a required property"
+        );
+        assert_eq!(
+            schema["properties"]["trees"]["type"].as_str(),
+            Some("array")
+        );
         for key in [
             "branch",
             "output_dir",

@@ -97,7 +97,6 @@ metadata:
       - account_id
       - api_token_secret
       - build_command
-      - trees
 
 spec:
   initial_state: BUILD
