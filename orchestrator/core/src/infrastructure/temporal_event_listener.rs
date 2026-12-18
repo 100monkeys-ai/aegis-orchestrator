@@ -85,6 +85,20 @@ const EVENT_TYPE_CONTAINER_RUN_FAILED: &str = "ContainerRunFailed";
 /// associated artifact set or storage location.
 const VALIDATION_FEEDBACK_FILE_NAME: &str = "validation_feedback";
 
+/// How long core may take to handle one event from the worker before
+/// `POST /v1/temporal-events` answers 503 so the worker retries: under the
+/// worker's own 30 s publish timeout.
+pub const TEMPORAL_EVENT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Handling an event did not finish by its deadline.
+#[derive(Debug, thiserror::Error)]
+#[error("handling {event_type} for execution {execution_id} did not finish within {deadline:?}")]
+pub struct EventDeadlineExceeded {
+    pub event_type: String,
+    pub execution_id: String,
+    pub deadline: std::time::Duration,
+}
+
 /// External event payload from Temporal worker
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct TemporalEventPayload {
@@ -891,6 +905,31 @@ impl TemporalEventListener {
         Ok(())
     }
 
+    /// [`Self::handle_event`], ended at `deadline` with
+    /// [`EventDeadlineExceeded`] when it has not finished: a statement
+    /// waiting on a lock, or a call downstream that never answers, then
+    /// fails the request instead of holding the worker's publish to its
+    /// activity's limit. Ending it part-way is safe: the worker sends the
+    /// event again, the append ignores a sequence already stored, and a
+    /// terminal event for a run already terminal changes nothing.
+    pub async fn handle_event_within(
+        &self,
+        payload: TemporalEventPayload,
+        deadline: std::time::Duration,
+    ) -> Result<String> {
+        let event_type = payload.event_type.clone();
+        let execution_id = payload.execution_id.clone();
+        match tokio::time::timeout(deadline, self.handle_event(payload)).await {
+            Ok(handled) => handled,
+            Err(_) => Err(EventDeadlineExceeded {
+                event_type,
+                execution_id,
+                deadline,
+            }
+            .into()),
+        }
+    }
+
     /// Process incoming event from Temporal worker
     ///
     /// # Arguments
@@ -1360,7 +1399,11 @@ mod tests {
         );
     }
 
-    struct FailingAppendRepo;
+    /// A store whose append fails, or never answers when `hang`, as a
+    /// statement waiting on a lock does.
+    struct FailingAppendRepo {
+        hang: bool,
+    }
 
     #[async_trait]
     impl WorkflowExecutionRepository for FailingAppendRepo {
@@ -1422,6 +1465,9 @@ mod tests {
             _payload: serde_json::Value,
             _iteration_number: Option<u8>,
         ) -> Result<(), RepositoryError> {
+            if self.hang {
+                std::future::pending::<()>().await;
+            }
             Err(RepositoryError::Database("append failed".to_string()))
         }
 
@@ -1459,6 +1505,44 @@ mod tests {
         ) -> Result<Vec<crate::domain::workflow::WorkflowExecution>, RepositoryError> {
             Ok(vec![])
         }
+    }
+
+    /// An event whose handling waits on something that never answers (run
+    /// f6e31891's publish on 2026-12-13 waited ten minutes on core) ends at
+    /// its deadline with [`EventDeadlineExceeded`], naming the event, so the
+    /// route answers and the worker retries.
+    #[tokio::test]
+    async fn an_event_whose_handling_never_finishes_ends_at_its_deadline() {
+        let listener = TemporalEventListener::new(
+            Arc::new(EventBus::new(16)),
+            Arc::new(FailingAppendRepo { hang: true }),
+        );
+        let payload = TemporalEventPayload {
+            event_type: "WorkflowStateEntered".to_string(),
+            execution_id: "f6e31891-0000-4000-8000-000000000000".to_string(),
+            temporal_sequence_number: 7,
+            workflow_id: Some("123e4567-e89b-12d3-a456-426614174000".to_string()),
+            state_name: Some("REFRESH".to_string()),
+            timestamp: "2026-12-13T10:28:53Z".to_string(),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            listener.handle_event_within(payload, std::time::Duration::from_millis(100)),
+        )
+        .await
+        .expect("handling ran past its deadline");
+        let error = outcome.expect_err("an event that never finished was handled");
+        let exceeded = error
+            .downcast_ref::<EventDeadlineExceeded>()
+            .unwrap_or_else(|| panic!("not a deadline error: {error:#}"));
+        assert_eq!(exceeded.event_type, "WorkflowStateEntered");
+        assert_eq!(
+            exceeded.execution_id,
+            "f6e31891-0000-4000-8000-000000000000"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[tokio::test]
@@ -1553,7 +1637,10 @@ mod tests {
     #[tokio::test]
     async fn test_handle_event_does_not_publish_when_append_fails() {
         let event_bus = Arc::new(EventBus::new(16));
-        let listener = TemporalEventListener::new(event_bus.clone(), Arc::new(FailingAppendRepo));
+        let listener = TemporalEventListener::new(
+            event_bus.clone(),
+            Arc::new(FailingAppendRepo { hang: false }),
+        );
         let mut receiver = event_bus.subscribe();
 
         let payload = TemporalEventPayload {
