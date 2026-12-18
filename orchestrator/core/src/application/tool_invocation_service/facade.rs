@@ -2640,9 +2640,13 @@ impl ToolInvocationService {
         admission: &crate::application::profile_service::ProfileAdmission,
         tool_name: &str,
     ) -> bool {
+        // An own server's tool: the profile names its server, and its
+        // allow-list admits the tool, as for every other family (ADR-158
+        // Update of 2026-12-11; before it, the family alone admitted it).
         if self.own_server_family(tool_name).is_some() {
             let family = tool_name.split('.').next().unwrap_or(tool_name);
-            return admission.families.iter().any(|have| have == family);
+            return admission.families.iter().any(|have| have == family)
+                && admission.tools.admits(tool_name);
         }
         let spellings = self.remote_tool_former_names.spellings(tool_name);
         let governed = spellings.iter().any(|tool| admission.governs(tool));

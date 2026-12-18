@@ -3024,6 +3024,54 @@ fn chosen_binding_ids(choice: &Value) -> Vec<crate::domain::credential::Credenti
         .collect()
 }
 
+/// A profile reads a person's own servers as a call does (ADR-137 R9,
+/// ADR-158 Update of 2026-12-11): a binding is an own server when it is a
+/// secret with a server address whose family no builtin, registered or
+/// node-wide server holds, admitted when its context declares
+/// `own_servers`; its tools are those a conversation would be listed, with
+/// the last good listing standing in for a server that cannot be listed.
+#[async_trait::async_trait]
+impl crate::application::profile_service::ProfileOwnServers for ToolInvocationService {
+    fn admitted_own_family(
+        &self,
+        context: &str,
+        binding: &crate::domain::credential::UserCredentialBinding,
+    ) -> Option<String> {
+        if binding.credential_type != crate::domain::credential::CredentialType::Secret
+            || binding.metadata.service_url.is_none()
+            || !self.admits_own_servers(context)
+        {
+            return None;
+        }
+        let family = binding.provider.as_str();
+        self.own_server_family(&format!("{family}.tool"))
+            .map(str::to_string)
+    }
+
+    async fn own_server_tools(
+        &self,
+        tenant: &TenantId,
+        user_sub: &str,
+        context: &crate::domain::security_context::SecurityContext,
+        binding: &crate::domain::credential::UserCredentialBinding,
+    ) -> Result<Vec<(String, String)>, String> {
+        let family = binding.provider.as_str().to_string();
+        let mut choices = serde_json::Map::new();
+        choices.insert(family, serde_json::json!([binding.id.0.to_string()]));
+        let listing = self
+            .listed_own_mcp_tools(tenant, Some(user_sub), context, &choices, None)
+            .await;
+        if let Some(unlisted) = listing.unlisted.first() {
+            return Err(unlisted.message.clone());
+        }
+        Ok(listing
+            .tools
+            .into_iter()
+            .map(|tool| (tool.name, tool.description))
+            .collect())
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::domain::own_mcp::OwnMcpListing for ToolInvocationService {
     async fn list_own_server(

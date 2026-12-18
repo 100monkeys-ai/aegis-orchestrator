@@ -2152,6 +2152,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             .and_then(|gateway| gateway.remote_server_names().ok())
             .unwrap_or_default();
         crate::daemon::own_server_scope_suffix::run_at_start(pool, &remote_servers).await;
+        // AEGIS ADR-158, Update of 2026-12-11: a profile's list now governs
+        // an own server's tools one by one; every narrowed profile naming an
+        // own server keeps it whole with `<family>.*`, once.
+        crate::daemon::profile_own_server_tools::run_at_start(pool, &remote_servers).await;
     }
 
     // AEGIS ADR-141, Update of 2026-10-21, clause 13: with the schema
@@ -3083,6 +3087,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         daemon_git_repo_wiring(tool_invocation_service_builder, git_repo_service.as_ref());
 
     let tool_invocation_service = Arc::new(tool_invocation_service_builder);
+    // A profile offers and keeps an own server's tools one by one, as a
+    // call reads them (AEGIS ADR-158 Update of 2026-12-11).
+    if let Some(profiles) = &profile_service {
+        profiles.set_own_servers(tool_invocation_service.clone());
+    }
 
     // A remote server's token is grounded through the SEAL gateway when it is
     // stored, rotated or introspected (AEGIS ADR-132 (7a) S2): the credential

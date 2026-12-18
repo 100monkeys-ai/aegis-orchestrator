@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use aegis_orchestrator_core::application::profile_service::{
-    ProfileBindingSource, ProfileService, ProfileToolCatalogue,
+    AvailableTool, ProfileBindingSource, ProfileService, ProfileToolCatalogue,
 };
 use aegis_orchestrator_core::domain::credential::{
     CredentialBindingId, CredentialMetadata, CredentialProvider, CredentialScope, CredentialStatus,
@@ -27,7 +27,7 @@ use aegis_orchestrator_core::infrastructure::security_context::InMemorySecurityC
 use reqwest::Method;
 use serde_json::json;
 
-use super::{profiles_router, ProfilesState};
+use super::{profiles_router, tool_view, ProfilesState};
 use crate::daemon::handlers::test_support::{
     consumer, identity_provider, operator, send, serve, service_account,
 };
@@ -273,6 +273,24 @@ async fn available_tools_answers_the_plans_tools() {
     assert_eq!(
         body["tools"],
         json!([{"name": "mail.reply", "description": "Replies in a thread.", "family": "mail", "gated": true}])
+    );
+}
+
+/// An own server that could not be listed answers its `<family>.*` with the
+/// reason; every other tool carries no `unlisted`.
+#[test]
+fn a_tool_carries_unlisted_only_with_a_reason() {
+    let tool = |unlisted: Option<&str>| AvailableTool {
+        name: "acme-1a2b3c4d.*".into(),
+        description: "Every tool of Acme.".into(),
+        family: "acme-1a2b3c4d".into(),
+        gated: false,
+        unlisted: unlisted.map(str::to_owned),
+    };
+    assert_eq!(tool_view(&tool(None)).get("unlisted"), None);
+    assert_eq!(
+        tool_view(&tool(Some("The server did not answer.")))["unlisted"],
+        json!("The server did not answer.")
     );
 }
 

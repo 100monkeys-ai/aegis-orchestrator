@@ -347,6 +347,9 @@ pub struct AvailableTool {
     pub description: String,
     pub family: String,
     pub gated: bool,
+    /// Why an own server's tools could not be listed: its `<family>.*`
+    /// entry is then the only one offered for it.
+    pub unlisted: Option<String>,
 }
 
 /// The families a binding's tools belong to (the grant's reading).
@@ -375,6 +378,30 @@ fn binding_state(binding: Option<&UserCredentialBinding>) -> &'static str {
     }
 }
 
+/// A person's own MCP servers as a profile reads them (AEGIS ADR-137 R9,
+/// ADR-158 Update of 2026-12-11): which of a person's bindings is an own
+/// server their security context admits, and its tools, so a profile can
+/// offer and keep them one by one.
+#[async_trait]
+pub trait ProfileOwnServers: Send + Sync {
+    /// The family of `binding` when it is an own server that the security
+    /// context named `context` admits (`own_servers: true`); `None` for any
+    /// other binding, or a context that admits no own server.
+    fn admitted_own_family(&self, context: &str, binding: &UserCredentialBinding)
+        -> Option<String>;
+    /// The tools `binding`'s server lists, as the platform calls them
+    /// (`<family>.<tool>`) with their descriptions: now, or its last good
+    /// listing when the server cannot be listed now. `Err` is the reason no
+    /// listing could be given.
+    async fn own_server_tools(
+        &self,
+        tenant: &TenantId,
+        user_sub: &str,
+        context: &SecurityContext,
+        binding: &UserCredentialBinding,
+    ) -> Result<Vec<(String, String)>, String>;
+}
+
 /// A person's profiles.
 pub struct ProfileService {
     repo: Arc<dyn ProfileRepository>,
@@ -385,6 +412,10 @@ pub struct ProfileService {
     /// Where a deleted profile's standing choices are revoked (D9); wired
     /// once at startup, after the approval gate exists.
     standing_choices: OnceLock<Arc<dyn ProfileStandingChoices>>,
+    /// The person's own servers (ADR-158 Update of 2026-12-11); wired once
+    /// at startup, after the tool invocation service exists. Unset, no
+    /// binding is read as an own server.
+    own_servers: OnceLock<Arc<dyn ProfileOwnServers>>,
 }
 
 impl ProfileService {
@@ -402,6 +433,7 @@ impl ProfileService {
             catalogue,
             repositories,
             standing_choices: OnceLock::new(),
+            own_servers: OnceLock::new(),
         }
     }
 
@@ -410,6 +442,77 @@ impl ProfileService {
     pub fn set_standing_choices(&self, choices: Arc<dyn ProfileStandingChoices>) {
         // OnceLock silently ignores a second set; wired once at startup.
         let _ = self.standing_choices.set(choices);
+    }
+
+    /// Read own servers through `own_servers` (ADR-158 Update of
+    /// 2026-12-11). Wired once at startup.
+    pub fn set_own_servers(&self, own_servers: Arc<dyn ProfileOwnServers>) {
+        let _ = self.own_servers.set(own_servers);
+    }
+
+    /// The own servers among the profile's active bindings that `context`
+    /// admits, each with its family, in order.
+    fn admitted_own_servers<'a>(
+        &self,
+        context: &SecurityContext,
+        bindings: &[CredentialBindingId],
+        owned: &'a [UserCredentialBinding],
+    ) -> Vec<(String, &'a UserCredentialBinding)> {
+        let Some(own) = self.own_servers.get() else {
+            return Vec::new();
+        };
+        bindings
+            .iter()
+            .filter_map(|id| {
+                owned
+                    .iter()
+                    .find(|b| &b.id == id && b.status == CredentialStatus::Active)
+            })
+            .filter_map(|b| {
+                own.admitted_own_family(&context.name, b)
+                    .map(|family| (family, b))
+            })
+            .collect()
+    }
+
+    /// `context` as a call is evaluated against it (ADR-137 R9): with
+    /// `<family>.*` for each own server among the bindings it admits, so a
+    /// pattern naming an own server's tool is checked as the dispatch
+    /// checks the call.
+    fn admitting_own_servers(
+        &self,
+        context: Option<SecurityContext>,
+        bindings: &[CredentialBindingId],
+        owned: &[UserCredentialBinding],
+    ) -> Option<SecurityContext> {
+        let mut context = context?;
+        let families: Vec<String> = self
+            .admitted_own_servers(&context, bindings, owned)
+            .into_iter()
+            .map(|(family, _)| family)
+            .collect();
+        for family in families {
+            let pattern = format!("{family}.*");
+            if !context
+                .capabilities
+                .iter()
+                .any(|c| c.tool_pattern == pattern)
+            {
+                context
+                    .capabilities
+                    .push(crate::domain::security_context::Capability {
+                        tool_pattern: pattern,
+                        path_allowlist: None,
+                        command_allowlist: None,
+                        subcommand_allowlist: None,
+                        domain_allowlist: None,
+                        max_response_size: None,
+                        rate_limit: None,
+                        max_concurrent: None,
+                    });
+            }
+        }
+        Some(context)
     }
 
     /// The person's own profile, not deleted (D6); `NotFound` otherwise.
@@ -657,7 +760,8 @@ impl ProfileService {
             check_instructions(draft.instructions.as_deref()).map_err(ProfileError::Refused)?;
         let owned = self.owner_bindings(tenant, &owner.sub).await?;
         Self::check_bindings(&bindings, &owned)?;
-        let context = self.security_context(owner).await?;
+        let context =
+            self.admitting_own_servers(self.security_context(owner).await?, &bindings, &owned);
         Self::check_tools(
             &tools,
             &Self::active_families(&bindings, &owned),
@@ -754,7 +858,11 @@ impl ProfileService {
             recheck_tools = true;
         }
         if recheck_tools {
-            let context = self.security_context(owner).await?;
+            let context = self.admitting_own_servers(
+                self.security_context(owner).await?,
+                &profile.bindings,
+                &owned,
+            );
             Self::check_tools(
                 &profile.tools,
                 &Self::active_families(&profile.bindings, &owned),
@@ -843,7 +951,55 @@ impl ProfileService {
         let mut seen: HashSet<String> = HashSet::new();
         let in_family =
             |name: &str, family: &str| ToolPattern::Family(family.to_string()).matches(name);
+        // ADR-158 Update of 2026-12-11: an own server the context admits
+        // offers each tool it lists, then `<family>.*`, which also admits
+        // the tools it lists later. One that cannot be listed offers only
+        // `<family>.*`, with the reason.
+        let own_servers = self.admitted_own_servers(&context, &bindings, &owned);
         for family in Self::active_families(&bindings, &owned) {
+            if let Some((_, binding)) = own_servers.iter().find(|(f, _)| f == &family) {
+                let own = self.own_servers.get().expect("an own server was admitted");
+                let every = AvailableTool {
+                    name: format!("{family}.*"),
+                    description: format!(
+                        "Every tool of {}, including tools it lists later.",
+                        binding.metadata.label
+                    ),
+                    family: family.clone(),
+                    gated: false,
+                    unlisted: None,
+                };
+                match own
+                    .own_server_tools(tenant, &owner.sub, &context, binding)
+                    .await
+                {
+                    Ok(tools) => {
+                        for (name, description) in tools {
+                            if in_family(&name, &family) && seen.insert(name.clone()) {
+                                answered.push(AvailableTool {
+                                    gated: self.catalogue.requires_approval(&name),
+                                    name,
+                                    description,
+                                    family: family.clone(),
+                                    unlisted: None,
+                                });
+                            }
+                        }
+                        if seen.insert(every.name.clone()) {
+                            answered.push(every);
+                        }
+                    }
+                    Err(reason) => {
+                        if seen.insert(every.name.clone()) {
+                            answered.push(AvailableTool {
+                                unlisted: Some(reason),
+                                ..every
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
             let builtin_of: Vec<&(String, String)> = builtin
                 .iter()
                 .filter(|(name, _)| in_family(name, &family))
@@ -856,6 +1012,7 @@ impl ProfileService {
                             description: description.clone(),
                             family: family.clone(),
                             gated: self.catalogue.requires_approval(name),
+                            unlisted: None,
                         });
                     }
                 }
@@ -868,6 +1025,7 @@ impl ProfileService {
                         description: String::new(),
                         family: family.clone(),
                         gated: self.catalogue.requires_approval(name),
+                        unlisted: None,
                     });
                 }
             }
@@ -878,6 +1036,7 @@ impl ProfileService {
                     description: format!("Every tool of {family} your plan allows."),
                     family: family.clone(),
                     gated: false,
+                    unlisted: None,
                 });
             }
         }
