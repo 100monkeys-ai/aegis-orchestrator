@@ -1490,6 +1490,29 @@ impl ToolInvocationService {
     /// the person answers, the approved call then run by the gate. Answers
     /// what the landing returned, or the gate's refusal's sentence when the
     /// person did not approve, nothing landed.
+    /// The profile a run carries (AEGIS ADR-140 D6): a workflow run's
+    /// stored input's, else an agent execution's record's; none when its
+    /// record names none or cannot be read.
+    pub(super) async fn profile_of_run(
+        &self,
+        tenant_id: &crate::domain::tenant::TenantId,
+        execution_id: crate::domain::execution::ExecutionId,
+    ) -> Option<uuid::Uuid> {
+        if let Some(runs) = self.workflow_execution_repo.as_ref() {
+            if let Ok(Some(run)) = runs.find_by_id_for_tenant(tenant_id, execution_id).await {
+                return run
+                    .input
+                    .get(crate::domain::execution::PROFILE_INPUT_KEY)
+                    .and_then(|value| crate::domain::execution::read_profile_value(value).ok());
+            }
+        }
+        self.execution_service
+            .get_execution_unscoped(execution_id)
+            .await
+            .ok()
+            .and_then(|execution| execution.input.profile())
+    }
+
     pub(super) async fn land_at_gate<F, Fut>(
         &self,
         tenant_id: &crate::domain::tenant::TenantId,
@@ -1519,7 +1542,9 @@ impl ToolInvocationService {
                         arguments: &arguments,
                         security_context_name: LANDING_SECURITY_CONTEXT,
                         conversation_id: None,
-                        profile_id: None,
+                        // The run's profile (AEGIS ADR-140 D9; Updates,
+                        // 2026-12-13, D-b revised item 1 (f)).
+                        profile_id: self.profile_of_run(tenant_id, execution_id).await,
                         contexts: None,
                         contract: self.tool_router.approval_contract(tool),
                     })

@@ -380,6 +380,9 @@ impl ToolInvocationService {
         let outcome = match &self.tool_approval_service {
             Some(approvals) if self.tool_router.requires_approval(tool) => {
                 let arguments = Value::Object(args.clone());
+                // The run's profile (AEGIS ADR-140 D9; Updates, 2026-12-13,
+                // D-b revised item 1 (f)).
+                let profile_id = self.profile_of_run(tenant, execution).await;
                 match approvals
                     .gate(GatedCall {
                         tenant_id: tenant,
@@ -390,7 +393,7 @@ impl ToolInvocationService {
                         arguments: &arguments,
                         security_context_name: super::storage::LANDING_SECURITY_CONTEXT,
                         conversation_id: None,
-                        profile_id: None,
+                        profile_id,
                         contexts: None,
                         contract: self.tool_router.approval_contract(tool),
                     })

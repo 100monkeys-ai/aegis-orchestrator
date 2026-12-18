@@ -6537,3 +6537,133 @@ async fn a_profile_narrows_an_own_servers_tools_one_by_one() {
         );
     }
 }
+
+/// `USER`'s two profiles over the remote server `SERVER`: "Fundraising"
+/// holds no binding of it, "100monkeys" holds `binding` and lists
+/// `SERVER.*`.
+struct FundraisingAndMonkeys {
+    fundraising: uuid::Uuid,
+    monkeys: uuid::Uuid,
+    binding: CredentialBindingId,
+}
+
+#[async_trait]
+impl crate::application::profile_service::RunProfiles for FundraisingAndMonkeys {
+    async fn contexts_of(
+        &self,
+        _: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<serde_json::Map<String, Value>, crate::application::profile_service::ProfileError>
+    {
+        if person != Some(USER) {
+            return Err(crate::application::profile_service::ProfileError::NotFound);
+        }
+        if id == self.fundraising {
+            Ok(serde_json::Map::new())
+        } else if id == self.monkeys {
+            Ok(json!({ SERVER: [self.binding.0.to_string()] })
+                .as_object()
+                .unwrap()
+                .clone())
+        } else {
+            Err(crate::application::profile_service::ProfileError::NotFound)
+        }
+    }
+    async fn admission_of(
+        &self,
+        _: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<
+        crate::application::profile_service::ProfileAdmission,
+        crate::application::profile_service::ProfileError,
+    > {
+        if person != Some(USER) {
+            return Err(crate::application::profile_service::ProfileError::NotFound);
+        }
+        if id == self.fundraising {
+            Ok(crate::application::profile_service::ProfileAdmission {
+                tools: crate::domain::profile::ToolAllowList(vec![]),
+                families: vec![],
+            })
+        } else if id == self.monkeys {
+            Ok(crate::application::profile_service::ProfileAdmission {
+                tools: crate::domain::profile::ToolAllowList(vec![
+                    crate::domain::profile::ToolPattern::parse(&format!("{SERVER}.*")).unwrap(),
+                ]),
+                families: vec![SERVER.to_string()],
+            })
+        } else {
+            Err(crate::application::profile_service::ProfileError::NotFound)
+        }
+    }
+}
+
+/// ADR-140 Updates, 2026-12-13, D-b revised item 1 (a): a key on
+/// "Fundraising", which holds no binding of `SERVER`, sending
+/// `_meta.profile` = "100monkeys", which does, reaches no `SERVER` binding:
+/// the call's profile only narrows the key's. The same key on "100monkeys"
+/// reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_meta_profile_never_widens_a_keys_connections() {
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let mut h = harness(Setup::gateway(&url)).await.configured(
+        Some(&gateway_config(&url, Some(&tls.ca_path), &[SERVER])),
+        Some(vault.service.clone()),
+    );
+    let binding = vault
+        .bind(
+            &h.tenant,
+            USER,
+            SERVER,
+            CredentialType::Secret,
+            &[("value", MARKER)],
+            &[],
+        )
+        .await;
+    let (fundraising, monkeys) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    h.service = h.service.with_profiles(Arc::new(FundraisingAndMonkeys {
+        fundraising,
+        monkeys,
+        binding,
+    }));
+    let call = |key: uuid::Uuid| {
+        let h = &h;
+        async move {
+            let token = h
+                .session_attested_by(crate::domain::seal_session::AttestingCredential::ApiKey {
+                    profile: Some(key),
+                })
+                .await;
+            h.service
+                .invoke_tool_with_meta(
+                    &RouteEnvelope {
+                        token: token.into(),
+                        tool: format!("{SERVER}.pages.read"),
+                        args: json!({"query": "q"}),
+                        nonce: uuid::Uuid::new_v4().to_string(),
+                    },
+                    Some(&json!({ "profile": monkeys.to_string() })),
+                )
+                .await
+        }
+    };
+
+    let widened = call(fundraising).await;
+    assert!(
+        widened.is_err(),
+        "a key on Fundraising reached {SERVER} through _meta.profile = 100monkeys: {widened:?}"
+    );
+    assert!(
+        stub.received.lock().unwrap().tools.is_empty(),
+        "the widened call reached the gateway"
+    );
+
+    call(monkeys)
+        .await
+        .expect("a key on 100monkeys naming 100monkeys reaches its binding");
+    assert_eq!(stub.received.lock().unwrap().tools.len(), 1);
+}

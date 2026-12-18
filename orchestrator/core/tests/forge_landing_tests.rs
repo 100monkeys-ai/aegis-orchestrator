@@ -1128,6 +1128,39 @@ async fn a_declined_landing_from_a_seaweedfs_volume_pushes_nothing() {
     assert!(fx.landed_rows().is_empty(), "a declined landing has a row");
 }
 
+/// ADR-140 Updates, 2026-12-13, D-b revised item 1 (f): a landing of a run
+/// on a profile waits at the gate carrying the run's profile, so a standing
+/// choice made in that profile applies to it and one made on raw bindings
+/// does not.
+#[tokio::test]
+async fn a_landing_of_a_profiled_run_waits_at_the_gate_with_the_runs_profile() {
+    let fx = fixture().await;
+    let run = fx.host_run().await;
+    fx.change(&run);
+    let profile = uuid::Uuid::new_v4();
+    let mut execution = fx
+        .executions
+        .find_by_id_for_tenant(&fx.tenant, ExecutionId(run.id))
+        .await
+        .unwrap()
+        .expect("the run is stored");
+    execution.input["profile"] = json!(profile.to_string());
+    fx.executions
+        .save_for_tenant(&fx.tenant, &execution)
+        .await
+        .unwrap();
+
+    let landing = fx.land(&run);
+    let pending = fx.pending_landing().await;
+    assert_eq!(
+        pending.profile_id,
+        Some(profile),
+        "the landing of a profiled run waited at the gate with no profile"
+    );
+    fx.decide(ToolApprovalDecision::Deny).await;
+    answered(landing).await;
+}
+
 // ===========================================================================
 // S4: the narrative line
 // ===========================================================================

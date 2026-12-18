@@ -450,6 +450,34 @@ impl ExecutionContexts {
     pub fn is_filled(&self, server: &str) -> bool {
         matches!(self.server(server), ServerChoice::Bindings(_))
     }
+
+    /// These choices kept only where `bound` makes them too (AEGIS ADR-140
+    /// Updates, 2026-12-13, D-b revised item 1 (a)): a server's bindings
+    /// keep those `bound` chose for it; a server `bound` chose no binding
+    /// for, or whose kept set is empty, is left out, so it reads
+    /// `NotGiven`; a choice of none stays none.
+    pub fn narrowed_by(&self, bound: &ExecutionContexts) -> ExecutionContexts {
+        let mut choices = std::collections::BTreeMap::new();
+        for (server, choice) in &self.choices {
+            match (choice, bound.server(server)) {
+                (ServerChoice::None, _) => {
+                    choices.insert(server.clone(), ServerChoice::None);
+                }
+                (ServerChoice::Bindings(chosen), ServerChoice::Bindings(allowed)) => {
+                    let kept: Vec<_> = chosen
+                        .iter()
+                        .filter(|binding| allowed.contains(binding))
+                        .cloned()
+                        .collect();
+                    if !kept.is_empty() {
+                        choices.insert(server.clone(), ServerChoice::Bindings(kept));
+                    }
+                }
+                _ => {}
+            }
+        }
+        ExecutionContexts { choices }
+    }
 }
 
 impl ExecutionInput {

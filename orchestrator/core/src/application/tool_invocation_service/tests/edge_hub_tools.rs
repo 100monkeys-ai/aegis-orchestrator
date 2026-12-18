@@ -779,6 +779,11 @@ async fn a_bootstrap_through_the_tool_hands_the_issuer_an_attestation_for_the_ca
 }
 
 async fn run_of(w: &World, sub: &str) -> uuid::Uuid {
+    run_with_input(w, sub, json!({})).await
+}
+
+/// A running workflow run of `sub`'s whose stored input is `input`.
+async fn run_with_input(w: &World, sub: &str, input: Value) -> uuid::Uuid {
     let id = ExecutionId::new();
     let now = chrono::Utc::now();
     let run = WorkflowExecution {
@@ -788,7 +793,7 @@ async fn run_of(w: &World, sub: &str) -> uuid::Uuid {
         status: crate::domain::execution::ExecutionStatus::Running,
         current_state: StateName::new("RELEASE").unwrap(),
         blackboard: Blackboard::new(),
-        input: json!({}),
+        input,
         state_outputs: HashMap::new(),
         final_output: None,
         started_at: now,
@@ -1487,5 +1492,52 @@ async fn a_fleet_call_runs_under_the_id_its_caller_names_and_one_in_flight_is_re
     assert!(
         format!("{malformed:?}").contains("fleet_command_id"),
         "{malformed:?}"
+    );
+}
+
+/// ADR-140 Updates, 2026-12-13, D-b revised item 1 (f): a gated host action
+/// of a run on a profile waits at the gate carrying the run's profile, so a
+/// standing choice made in that profile applies to it and one made on raw
+/// bindings does not.
+#[tokio::test]
+async fn a_gated_host_action_of_a_profiled_run_carries_the_runs_profile() {
+    let a = tenant(ALICE);
+    let gate = approvals();
+    let w = world_with(None, Some(gate.clone()));
+    let hub_a = edge(&a, &[SSH_HUB_CAPABILITY]);
+    let member = edge(&a, &[]);
+    w.edges.upsert(&hub_a).await.unwrap();
+    w.edges.upsert(&member).await.unwrap();
+    let mut entry = registration("member-1", hub_a.node_id);
+    entry["daemon"] = json!(member.node_id.to_string());
+    call(&w, ALICE, "aegis.edge.spoke.register", entry).await;
+    store_key(&w, ALICE, "member-1").await;
+    let profile = uuid::Uuid::new_v4();
+    let run = run_with_input(&w, ALICE, json!({ "profile": profile.to_string() })).await;
+    let args = json!({
+        "target": format!("{{\"Node\":\"{}\"}}", member.node_id),
+        "url": "https://releases.example/aegis-x86_64",
+        "sha256": SHA,
+    })
+    .to_string();
+
+    let answer = w
+        .service
+        .run_host_action(&a, run, "edge_daemon_release", &args)
+        .await;
+    assert!(
+        answer.result.get("approval_pending").is_some(),
+        "the action did not wait at the gate: {}",
+        answer.result
+    );
+    let rows = gate
+        .list_all(None, crate::domain::tool_approval::RequestPage::ALL)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].profile_id,
+        Some(profile),
+        "the gated host action of a profiled run was stored with no profile"
     );
 }

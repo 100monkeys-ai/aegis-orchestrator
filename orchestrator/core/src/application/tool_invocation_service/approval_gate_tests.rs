@@ -34,6 +34,8 @@ use std::sync::Mutex as StdMutex;
 
 const GATED_TOOL: &str = "aegis.task.execute";
 pub(super) const USER: &str = "user-1";
+/// The profile `Harness::profiled_execution`'s record carries.
+pub(super) const RUN_PROFILE: &str = "0b5e1c1e-2d3a-4b5c-8d7e-9f0a1b2c3d4e";
 
 fn agent() -> Agent {
     let manifest: AgentManifest = serde_yaml::from_str(
@@ -328,6 +330,9 @@ pub(super) struct Harness {
     /// An execution of `USER`'s whose record's `conversation_id` is not a
     /// UUID (clause 3a).
     garbled_conversation_execution: ExecutionId,
+    /// An execution of `USER`'s whose record carries the profile
+    /// `RUN_PROFILE` (AEGIS ADR-140 D6).
+    pub(super) profiled_execution: ExecutionId,
     target_agent: String,
     /// The secret tools' store and held values, over `secret_store`.
     secret_writes: Arc<crate::application::secret_write_service::SecretWriteService>,
@@ -408,11 +413,13 @@ async fn harness_on_vault(
         execution_for(None),
         execution_with(Some(USER), json!({ "conversation_id": CONVERSATION })),
         execution_with(Some(USER), json!({ "conversation_id": "not-a-uuid" })),
+        execution_with(Some(USER), json!({ "profile": RUN_PROFILE })),
     ];
     let (execution, other_users_execution, userless_execution) =
         (executions[0].id, executions[1].id, executions[2].id);
     let (conversation_execution, garbled_conversation_execution) =
         (executions[3].id, executions[4].id);
+    let profiled_execution = executions[5].id;
     let started = Arc::new(StdMutex::new(Vec::new()));
     let exec_service = Arc::new(RecordingExecutionService {
         executions: executions.into_iter().map(|e| (e.id, e)).collect(),
@@ -478,6 +485,7 @@ async fn harness_on_vault(
         userless_execution,
         conversation_execution,
         garbled_conversation_execution,
+        profiled_execution,
         target_agent: agent.id.to_string(),
         secret_writes,
         secret_store,
@@ -489,7 +497,7 @@ pub(super) async fn harness() -> Harness {
 }
 
 impl Harness {
-    fn args(&self, account: &str) -> Value {
+    pub(super) fn args(&self, account: &str) -> Value {
         json!({ "agent_id": self.target_agent, "account": account, "input": { "note": "the stored arguments" } })
     }
 
@@ -523,7 +531,7 @@ impl Harness {
             .unwrap()
     }
 
-    fn started(&self) -> Vec<Started> {
+    pub(super) fn started(&self) -> Vec<Started> {
         self.started.lock().unwrap().clone()
     }
 
@@ -1103,6 +1111,34 @@ impl Harness {
         public_key: Vec<u8>,
         context: SecurityContext,
     ) -> String {
+        self.session_attested(
+            execution,
+            public_key,
+            context,
+            crate::domain::seal_session::AttestingCredential::ApiKey { profile: None },
+        )
+        .await
+    }
+
+    /// [`Self::session_for`], attested by `credential`.
+    pub(super) async fn session_by(
+        &self,
+        execution: ExecutionId,
+        credential: crate::domain::seal_session::AttestingCredential,
+    ) -> String {
+        self.session_attested(execution, vec![], security_context("aegis.*"), credential)
+            .await
+    }
+
+    /// [`Self::session_in`], attested by `credential` (an API key's or an
+    /// MCP connection's profile, or the person's own session token).
+    pub(super) async fn session_attested(
+        &self,
+        execution: ExecutionId,
+        public_key: Vec<u8>,
+        context: SecurityContext,
+        credential: crate::domain::seal_session::AttestingCredential,
+    ) -> String {
         let token = format!("token-{}", uuid::Uuid::new_v4());
         let session = crate::domain::seal_session::SealSession::new(
             self.agent_id,
@@ -1112,12 +1148,8 @@ impl Harness {
             context,
             self.tenant.clone(),
         )
-        .with_principal_metadata(
-            Some(USER.to_string()),
-            Some(USER.to_string()),
-            None,
-            None,
-        );
+        .with_principal_metadata(Some(USER.to_string()), Some(USER.to_string()), None, None)
+        .with_attesting_credential(credential);
         self.sessions.save(session).await.unwrap();
         token
     }
@@ -1816,9 +1848,11 @@ mod profiles {
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
     }
 
-    /// D6 (the reading R5): a starting tool called in a run on a profile,
-    /// choosing nothing itself, starts its run on the same profile; one that
-    /// names its own contexts starts on those.
+    /// D6: a starting tool called in a run on a profile, choosing nothing
+    /// itself, starts its run on the same profile. One that names its own
+    /// contexts (the reading R5's escape) is refused, nothing started, since
+    /// the started run would leave the profile behind (ADR-140 Updates,
+    /// 2026-12-13, the coordinator's interim refusal).
     #[tokio::test]
     async fn a_start_inside_a_run_on_a_profile_starts_on_the_same_profile() {
         let h = profile_harness(&["aegis.task.execute"]).await;
@@ -1832,13 +1866,17 @@ mod profiles {
         h.call(h.on_profile, "aegis.task.execute", start(json!({})))
             .await
             .expect("the start runs");
-        h.call(
-            h.on_profile,
-            "aegis.task.execute",
-            start(json!({ "contexts": { "imap": MAILBOX } })),
-        )
-        .await
-        .expect("the start runs");
+        let own = h
+            .call(
+                h.on_profile,
+                "aegis.task.execute",
+                start(json!({ "contexts": { "imap": MAILBOX } })),
+            )
+            .await;
+        assert!(
+            matches!(&own, Err(e) if e.to_string().contains("names its own connections")),
+            "a start naming its own contexts in a run on a profile was not refused: {own:?}"
+        );
         let started: Vec<Value> = h
             .started
             .lock()
@@ -1848,8 +1886,9 @@ mod profiles {
             .collect();
         assert_eq!(
             started,
-            vec![json!(h.profiles.id.to_string()), Value::Null],
-            "the run's profile was not given to the start choosing nothing, or was given beside contexts"
+            vec![json!(h.profiles.id.to_string())],
+            "the run's profile was not given to the start choosing nothing, or a start naming its \
+             own contexts started"
         );
     }
 
