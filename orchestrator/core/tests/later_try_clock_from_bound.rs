@@ -144,6 +144,7 @@ fn config() -> RuntimeConfig {
         version: "3.12".to_string(),
         isolation: "process".to_string(),
         env: HashMap::new(),
+        issued_env: Default::default(),
         image_pull_policy: ImagePullPolicy::IfNotPresent,
         container_uid: 1000,
         container_gid: 1000,

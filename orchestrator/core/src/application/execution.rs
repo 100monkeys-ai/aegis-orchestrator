@@ -9033,10 +9033,16 @@ impl StandardExecutionService {
             agent.manifest.spec.runtime.model.clone(),
         );
 
-        // Inject pre-created SEAL credentials into container environment (ADR-088 §A8)
+        // The pre-created SEAL credentials (ADR-088 §A8) are issued beside
+        // `env`, not in it: the env guard refuses AEGIS_SEAL_* from a manifest
+        // (AEGIS_SEAL_PRIVATE_KEY is also the orchestrator's own issuer key),
+        // and the runtime adds issued credentials after it filters.
+        let mut issued_env = crate::domain::runtime::IssuedEnv::default();
         if let Some((private_key, token)) = seal_credentials {
-            env.insert("AEGIS_SEAL_PRIVATE_KEY".to_string(), private_key);
-            env.insert("AEGIS_SEAL_TOKEN".to_string(), token);
+            issued_env
+                .0
+                .insert("AEGIS_SEAL_PRIVATE_KEY".to_string(), private_key);
+            issued_env.0.insert("AEGIS_SEAL_TOKEN".to_string(), token);
         }
 
         // Convert resource limits from domain format to runtime format
@@ -9356,6 +9362,7 @@ impl StandardExecutionService {
                 .unwrap_or_default(),
             isolation: agent.manifest.spec.runtime.isolation.clone(),
             env,
+            issued_env,
             image_pull_policy: agent.manifest.spec.runtime.image_pull_policy,
             resources,
             // The manifest's declared outputs and the caller's for this
@@ -10229,6 +10236,7 @@ impl ExecutionService for StandardExecutionService {
                 .unwrap_or_default(),
             isolation: agent.manifest.spec.runtime.isolation.clone(),
             env,
+            issued_env: Default::default(),
             image_pull_policy: agent.manifest.spec.runtime.image_pull_policy,
             resources,
             execution: agent.manifest.spec.execution.clone().unwrap_or_default(),

@@ -136,6 +136,7 @@ fn runtime_config(
         version: "3.11".to_string(),
         isolation: "inherit".to_string(),
         env: HashMap::new(),
+        issued_env: Default::default(),
         image_pull_policy: ImagePullPolicy::IfNotPresent,
         container_uid: 1000,
         container_gid: 1000,

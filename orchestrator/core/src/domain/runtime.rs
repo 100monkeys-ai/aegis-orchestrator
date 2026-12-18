@@ -53,6 +53,11 @@ pub struct RuntimeConfig {
     pub isolation: String,
     /// Additional environment variables injected into the container at spawn time.
     pub env: HashMap<String, String>,
+    /// Credentials the orchestrator issued this execution (ADR-088 A8: the
+    /// SEAL key and token). Added to the container's environment after the
+    /// env guard filters `env`; never serialized, never printed.
+    #[serde(skip)]
+    pub issued_env: IssuedEnv,
     /// Image pull policy for runtime images.
     pub image_pull_policy: ImagePullPolicy,
     /// CPU, memory, and disk resource limits applied to the container.
@@ -186,6 +191,19 @@ pub struct ResourceLimits {
     ///
     /// `None` falls back to the global default (1800s / 30 min).
     pub timeout_seconds: Option<u64>,
+}
+
+/// Credentials the orchestrator issues an execution. `Debug` names the
+/// variables and never their values.
+#[derive(Clone, Default)]
+pub struct IssuedEnv(pub HashMap<String, String>);
+
+impl std::fmt::Debug for IssuedEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut names: Vec<&String> = self.0.keys().collect();
+        names.sort();
+        f.debug_tuple("IssuedEnv").field(&names).finish()
+    }
 }
 
 impl RuntimeConfig {

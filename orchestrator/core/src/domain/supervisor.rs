@@ -1760,6 +1760,7 @@ mod tests {
             version: "3.12".to_string(),
             isolation: "process".to_string(),
             env: HashMap::new(),
+            issued_env: Default::default(),
             image_pull_policy: crate::domain::agent::ImagePullPolicy::IfNotPresent,
             container_uid: 1000,
             container_gid: 1000,
