@@ -227,7 +227,7 @@ async fn a_windows_close_does_not_move_with_later_charges() {
             .expect("a charge under the limit");
     }
     enforcer
-        .record(&scope(), &policy, 4)
+        .record_report(&scope(), &[(&policy, 4)], "report-1")
         .await
         .expect("a record");
 

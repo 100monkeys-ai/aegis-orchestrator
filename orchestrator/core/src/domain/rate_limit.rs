@@ -166,17 +166,20 @@ pub trait RateLimitEnforcer: Send + Sync {
         policy: &RateLimitPolicy,
     ) -> Result<HashMap<RateLimitBucket, u64>, RateLimitError>;
 
-    /// Store `cost` in every stored window of `policy` for `scope` without
-    /// comparing it against the limit: usage already spent elsewhere is
-    /// recorded whatever the windows hold. The per-minute window is counted
-    /// in memory by the process that charges it, and a record neither
-    /// charges nor stores it.
-    async fn record(
+    /// Store one report of usage already spent elsewhere: each `(policy,
+    /// cost)` in every stored window of its policy for `scope`, without
+    /// comparing it against the limit, and the report's receipt under
+    /// `idempotency_key`, all or none. A report whose receipt is already
+    /// stored is not charged again, and the answer is `false`; a report
+    /// charged now answers `true`. The per-minute window is counted in
+    /// memory by the process that charges it, and a record neither charges
+    /// nor stores it.
+    async fn record_report(
         &self,
         scope: &RateLimitScope,
-        policy: &RateLimitPolicy,
-        cost: u64,
-    ) -> Result<(), RateLimitError>;
+        charges: &[(&RateLimitPolicy, u64)],
+        idempotency_key: &str,
+    ) -> Result<bool, RateLimitError>;
 }
 
 // ---------------------------------------------------------------------------

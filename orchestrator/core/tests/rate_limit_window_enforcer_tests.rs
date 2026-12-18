@@ -435,9 +435,9 @@ async fn a_record_is_stored_hourly_to_monthly_past_the_limit_and_not_per_minute(
     ]);
 
     // Twice, five each time: over every window's limit of 3 from the first.
-    for _ in 0..2 {
+    for report in ["report-1", "report-2"] {
         enforcer
-            .record(&scope(), &policy, 5)
+            .record_report(&scope(), &[(&policy, 5)], report)
             .await
             .expect("a record compares nothing against the limit");
     }

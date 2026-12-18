@@ -194,13 +194,24 @@ impl PostgresWindowEnforcer {
         resource_type: &str,
     ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
+        Self::lock_resource(&mut tx, (scope_type, scope_id), resource_type).await?;
+        Ok(tx)
+    }
+
+    /// Take, in `tx`, the transaction-scoped advisory lock on the scope and
+    /// resource that every charge of that key takes.
+    async fn lock_resource(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        (scope_type, scope_id): (&str, &str),
+        resource_type: &str,
+    ) -> Result<(), sqlx::Error> {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!(
                 "rate_limit:{scope_type}:{scope_id}:{resource_type}"
             ))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        Ok(tx)
+        Ok(())
     }
 
     /// Check and increment counters for all non-PerMinute windows.
@@ -281,50 +292,76 @@ impl PostgresWindowEnforcer {
         Ok(remaining)
     }
 
-    /// Store `cost` in every non-PerMinute window of `policy` for `scope`
-    /// without comparing it against the limit.
+    /// Store one report of usage already spent elsewhere: each `(policy,
+    /// cost)` in every non-PerMinute window of its policy for `scope`,
+    /// without comparing it against the limit, and the report's receipt in
+    /// `usage_report_receipts` under `idempotency_key`.
     ///
-    /// The charge counts in each bucket's open window, or opens one, as
-    /// [`Self::check_and_increment`] stores an admitted charge, in one
-    /// transaction under the same advisory lock, so a concurrent check reads
-    /// either none or all of the record's windows.
-    pub async fn record(
+    /// The receipt and every charge commit in one transaction, so a report
+    /// is charged exactly when its receipt is stored. The receipt is written
+    /// first: a report whose receipt is already stored (or is being stored
+    /// by a concurrent attempt, which the insert waits on) charges nothing
+    /// and answers `false`. Each resource's charge counts in each bucket's
+    /// open window, or opens one, as [`Self::check_and_increment`] stores an
+    /// admitted charge, under the same advisory lock, taken in the order of
+    /// `charges`.
+    pub async fn record_report(
         &self,
         scope: &RateLimitScope,
-        policy: &RateLimitPolicy,
-        cost: u64,
-    ) -> Result<(), RateLimitError> {
+        charges: &[(&RateLimitPolicy, u64)],
+        idempotency_key: &str,
+    ) -> Result<bool, RateLimitError> {
         let (scope_type, scope_id) = Self::scope_parts(scope);
-        let resource_type = Self::resource_type_str(&policy.resource_type);
-        let buckets: Vec<_> = policy
-            .windows
-            .keys()
-            .filter(|bucket| **bucket != RateLimitBucket::PerMinute) // GovernorBurstEnforcer's
-            .collect();
-        if buckets.is_empty() {
-            return Ok(());
-        }
+        let key = (scope_type, scope_id.as_str());
         let storage_failed = |e: sqlx::Error| RateLimitError::StorageError(e.to_string());
 
-        let key = (scope_type, scope_id.as_str());
-        let mut tx = self
-            .locked_transaction(key, &resource_type)
-            .await
-            .map_err(storage_failed)?;
+        let mut tx = self.pool.begin().await.map_err(storage_failed)?;
+        let stored = sqlx::query(
+            r#"
+            INSERT INTO usage_report_receipts (scope_type, scope_id, idempotency_key)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (scope_type, scope_id, idempotency_key) DO NOTHING
+            "#,
+        )
+        .bind(scope_type)
+        .bind(&scope_id)
+        .bind(idempotency_key)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage_failed)?
+        .rows_affected();
+        if stored == 0 {
+            // Dropping the transaction rolls it back: nothing was written.
+            return Ok(false);
+        }
 
         let now = Self::now();
-        for bucket in buckets {
-            let opened_at = Self::open_window(&mut *tx, key, &resource_type, bucket, now)
-                .await
-                .map_err(storage_failed)?
-                .map_or(now, |w| w.opened_at);
-            Self::charge_window(&mut tx, key, &resource_type, bucket, opened_at, cost)
+        for (policy, cost) in charges {
+            if *cost == 0 {
+                continue;
+            }
+            let resource_type = Self::resource_type_str(&policy.resource_type);
+            Self::lock_resource(&mut tx, key, &resource_type)
                 .await
                 .map_err(storage_failed)?;
+            let buckets: Vec<_> = policy
+                .windows
+                .keys()
+                .filter(|bucket| **bucket != RateLimitBucket::PerMinute) // GovernorBurstEnforcer's
+                .collect();
+            for bucket in buckets {
+                let opened_at = Self::open_window(&mut *tx, key, &resource_type, bucket, now)
+                    .await
+                    .map_err(storage_failed)?
+                    .map_or(now, |w| w.opened_at);
+                Self::charge_window(&mut tx, key, &resource_type, bucket, opened_at, *cost)
+                    .await
+                    .map_err(storage_failed)?;
+            }
         }
         tx.commit().await.map_err(storage_failed)?;
 
-        Ok(())
+        Ok(true)
     }
 
     /// The open window of every non-PerMinute bucket of `policy` for

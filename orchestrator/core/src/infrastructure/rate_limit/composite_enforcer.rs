@@ -213,13 +213,15 @@ impl RateLimitEnforcer for CompositeRateLimitEnforcer {
 
     /// Delegates to the stored half: the PostgreSQL windows keep the record,
     /// and the in-memory per-minute bucket is neither charged nor stored.
-    async fn record(
+    async fn record_report(
         &self,
         scope: &RateLimitScope,
-        policy: &RateLimitPolicy,
-        cost: u64,
-    ) -> Result<(), RateLimitError> {
-        self.postgres.record(scope, policy, cost).await
+        charges: &[(&RateLimitPolicy, u64)],
+        idempotency_key: &str,
+    ) -> Result<bool, RateLimitError> {
+        self.postgres
+            .record_report(scope, charges, idempotency_key)
+            .await
     }
 }
 

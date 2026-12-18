@@ -357,13 +357,13 @@ mod tests {
             Ok(Default::default())
         }
 
-        async fn record(
+        async fn record_report(
             &self,
             _scope: &RateLimitScope,
-            _policy: &crate::domain::rate_limit::RateLimitPolicy,
-            _cost: u64,
-        ) -> Result<(), RateLimitError> {
-            Ok(())
+            _charges: &[(&crate::domain::rate_limit::RateLimitPolicy, u64)],
+            _idempotency_key: &str,
+        ) -> Result<bool, RateLimitError> {
+            Ok(true)
         }
     }
 }

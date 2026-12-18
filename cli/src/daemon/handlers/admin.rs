@@ -512,6 +512,8 @@ pub(crate) async fn user_rate_limit_usage(
 pub(crate) const USAGE_RECORD_MAX_LLM_CALLS: u64 = 1_000;
 /// The most tokens one `POST /v1/user/rate-limits/usage` records.
 pub(crate) const USAGE_RECORD_MAX_LLM_TOKENS: u64 = 50_000_000;
+/// The longest `Idempotency-Key` a usage report may carry.
+pub(crate) const USAGE_RECORD_MAX_IDEMPOTENCY_KEY: usize = 200;
 
 /// The body of `POST /v1/user/rate-limits/usage`: the model calls a client
 /// made for the caller and the tokens they used (Zaru ADR-0064 D3).
@@ -544,22 +546,39 @@ pub(crate) async fn record_user_rate_limit_usage_handler(
 /// The answer of `POST /v1/user/rate-limits/usage` (Zaru ADR-0064 D3).
 ///
 /// The caller is the identity its own access token resolved to, as for the
-/// GET: none, or one with an empty `sub`, is refused 401. A body over the
-/// request bound is refused 400. Otherwise the calls and tokens are recorded
-/// for the caller and the answer is 200 with the GET's usage view after the
-/// write. `refused` is always empty: a record is stored past any limit, so
-/// no window refuses it.
+/// GET: none, or one with an empty `sub`, is refused 401. A report with no
+/// `Idempotency-Key`, or one that is not 1 to
+/// [`USAGE_RECORD_MAX_IDEMPOTENCY_KEY`] visible characters, is refused 400,
+/// as is a body over the request bound. Otherwise the report is recorded for
+/// the caller once: its calls, its tokens and its receipt are stored
+/// together, and a report whose key the caller already used is not charged
+/// again. Either way the answer is 200 with the GET's usage view. `refused`
+/// is always empty: a record is stored past any limit, so no window refuses
+/// it.
 pub(crate) async fn user_usage_record_response(
     repo: Option<&RateLimitOverrideRepository>,
     enforcer: Option<&dyn RateLimitEnforcer>,
     identity: Option<UserIdentity>,
-    _idempotency_key: Option<&str>,
+    idempotency_key: Option<&str>,
     body: Result<Json<UserUsageRecordRequest>, JsonRejection>,
 ) -> axum::response::Response {
     let Some(identity) = identity.filter(|id| !id.sub.trim().is_empty()) else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({"error": "Authentication required"})),
+        )
+            .into_response();
+    };
+    let Some(idempotency_key) = idempotency_key.filter(|key| {
+        !key.is_empty()
+            && key.len() <= USAGE_RECORD_MAX_IDEMPOTENCY_KEY
+            && key.bytes().all(|b| b.is_ascii_graphic())
+    }) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "an Idempotency-Key of 1 to 200 visible characters is required"
+            })),
         )
             .into_response();
     };
@@ -584,7 +603,7 @@ pub(crate) async fn user_usage_record_response(
             .into_response();
     };
 
-    if let Err(e) = record_user_usage(repo, enforcer, &identity, &request).await {
+    if let Err(e) = record_user_usage(repo, enforcer, &identity, idempotency_key, &request).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e.to_string()})),
@@ -615,17 +634,21 @@ pub(crate) async fn user_usage_record_response(
 /// Charge the caller's model calls as `llm_call` and their tokens as
 /// `llm_token`, under the key every writer writes and the GET reads: the
 /// identity's own tenant claim and its `sub`, through
-/// [`PostgresWindowEnforcer::scope_parts`].
+/// [`PostgresWindowEnforcer::scope_parts`], as one report under
+/// `idempotency_key`.
 ///
-/// Each charge goes through the policy the writers resolve and the writers'
-/// enforcer's `record`, which stores it in every stored window without
-/// comparing it against the limit: the usage was already spent. Per-minute is
-/// the burst enforcer's, counted in memory where the writers run and never
-/// stored, and is not charged here.
+/// Each charge goes through the policy the writers resolve, and the report
+/// through the writers' enforcer's `record_report`, which stores both
+/// charges and the report's receipt in one transaction without comparing
+/// them against the limit: the usage was already spent. A report whose
+/// receipt is already stored is not charged again. Per-minute is the burst
+/// enforcer's, counted in memory where the writers run and never stored, and
+/// is not charged here.
 pub(crate) async fn record_user_usage(
     repo: &RateLimitOverrideRepository,
     enforcer: &dyn RateLimitEnforcer,
     identity: &UserIdentity,
+    idempotency_key: &str,
     request: &UserUsageRecordRequest,
 ) -> Result<(), aegis_orchestrator_core::domain::rate_limit::RateLimitError> {
     let tenant_id = resolve_effective_tenant(Some(identity), None);
@@ -635,6 +658,7 @@ pub(crate) async fn record_user_usage(
     };
     let resolver = HierarchicalPolicyResolver::new(repo.pool().clone());
 
+    let mut policies = Vec::with_capacity(2);
     for (resource_type, cost) in [
         (RateLimitResourceType::LlmCall, request.llm_calls),
         (RateLimitResourceType::LlmToken, request.llm_tokens),
@@ -645,8 +669,15 @@ pub(crate) async fn record_user_usage(
         let policy = resolver
             .resolve_policy(identity, &tenant_id, &resource_type)
             .await?;
-        enforcer.record(&scope, &policy, cost).await?;
+        policies.push((policy, cost));
     }
+    let charges: Vec<_> = policies
+        .iter()
+        .map(|(policy, cost)| (policy, *cost))
+        .collect();
+    enforcer
+        .record_report(&scope, &charges, idempotency_key)
+        .await?;
     Ok(())
 }
 
