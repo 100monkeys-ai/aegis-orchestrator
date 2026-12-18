@@ -38,6 +38,19 @@ def load_bootstrap():
     return module
 
 
+class SealClientTests(unittest.TestCase):
+    """The in-container SEAL client attests and signs nothing: its tool calls
+    reach the orchestrator through the Dispatch loop. A signer here would
+    have to follow the SEAL v1 canonical form (JCS, RFC 8785), and the one
+    there was never called and signed in a form no verifier accepts."""
+
+    def test_the_seal_client_attests_and_signs_no_envelope(self):
+        bootstrap = load_bootstrap()
+        self.assertTrue(hasattr(bootstrap.SealClient, "attest"))
+        self.assertFalse(hasattr(bootstrap.SealClient, "call_tool"))
+        self.assertFalse(hasattr(bootstrap, "SealPolicyViolation"))
+
+
 class RunDispatchTests(unittest.TestCase):
     """T4: a command the container cannot start is a tool result, not a crash."""
 
