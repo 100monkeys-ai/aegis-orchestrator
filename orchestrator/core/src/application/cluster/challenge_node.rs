@@ -506,6 +506,13 @@ mod tests {
 
     #[async_trait]
     impl EdgeDaemonRepository for CapturingEdgeRepo {
+        async fn update_public_key(
+            &self,
+            _: &crate::domain::shared_kernel::NodeId,
+            _: &[u8],
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
         async fn upsert(&self, edge: &EdgeDaemon) -> anyhow::Result<()> {
             *self.upserted.lock().unwrap() = Some(edge.clone());
             Ok(())

@@ -277,6 +277,10 @@ pub trait EdgeDaemonRepository: Send + Sync {
         node_id: &NodeId,
         capabilities: &EdgeCapabilities,
     ) -> anyhow::Result<()>;
+    /// Replace the edge's public key alone. A key rotation (and a token
+    /// refresh, which is one) writes nothing else: the daemon's Hello may
+    /// have stored new capabilities since the rotation read the edge.
+    async fn update_public_key(&self, node_id: &NodeId, public_key: &[u8]) -> anyhow::Result<()>;
     async fn delete(&self, node_id: &NodeId) -> anyhow::Result<()>;
 }
 
