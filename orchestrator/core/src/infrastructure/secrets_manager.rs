@@ -994,6 +994,43 @@ impl SecretsManager {
         result
     }
 
+    /// Read a secret from the KV engine's store, never from the read cache,
+    /// and leave the cache as it was.
+    ///
+    /// For a secret another orchestrator process may have written or deleted
+    /// since this one last read it, where a value up to 30 seconds old is
+    /// a wrong answer: a client's session tokens (AEGIS ADR-150 V10).
+    pub async fn read_secret_live(
+        &self,
+        engine: &str,
+        path: &str,
+        context: &AccessContext,
+    ) -> Result<HashMap<String, SensitiveString>, SecretsError> {
+        let result = self.store.read(engine, path).await;
+        match &result {
+            Ok(_) => {
+                self.event_bus
+                    .publish_secret_event(SecretEvent::SecretRetrieved {
+                        engine: engine.to_string(),
+                        path: path.to_string(),
+                        access_context: context.clone(),
+                        retrieved_at: Utc::now(),
+                    });
+            }
+            Err(e) => {
+                self.event_bus
+                    .publish_secret_event(SecretEvent::SecretAccessDenied {
+                        engine: Some(engine.to_string()),
+                        path: Some(path.to_string()),
+                        reason: e.to_string(),
+                        access_context: context.clone(),
+                        denied_at: Utc::now(),
+                    });
+            }
+        }
+        result
+    }
+
     /// Read a single field from a KV engine path.
     pub async fn read_secret_field(
         &self,

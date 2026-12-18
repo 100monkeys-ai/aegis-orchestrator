@@ -174,14 +174,16 @@ fn row(
     )
 }
 
-/// The secret at `path`, `Ok(None)` when there is none.
+/// The secret at `path` as the store holds it now, `Ok(None)` when there is
+/// none. Read live: another core may have written or deleted it since this
+/// one last read it, and the secrets manager's read cache is per process.
 async fn read_stored(
     sm: &SecretsManager,
     path: &str,
     sub: &str,
 ) -> Result<Option<HashMap<String, SensitiveString>>, SecretsError> {
     match sm
-        .read_secret(CLIENT_SECRETS_ENGINE, path, &AccessContext::system(sub))
+        .read_secret_live(CLIENT_SECRETS_ENGINE, path, &AccessContext::system(sub))
         .await
     {
         Ok(stored) => Ok(Some(stored)),
@@ -545,13 +547,17 @@ mod tests {
     struct Clients {
         base: String,
         audit: Arc<InMemoryVaultAuditSink>,
+        /// The store under the routes' secrets manager, as another core's
+        /// write or delete reaches it: not through this manager.
+        store: Arc<DeletingStore>,
     }
 
     async fn clients(audit: InMemoryVaultAuditSink) -> Clients {
         let audit = Arc::new(audit);
+        let store = Arc::new(DeletingStore::default());
         let router = vault_client_secrets_router(VaultClientSecretsState {
             secrets_manager: Arc::new(SecretsManager::from_store(
-                Arc::new(DeletingStore::default()),
+                store.clone(),
                 Arc::new(EventBus::new(16)),
             )),
             vault: VaultConfig {
@@ -571,7 +577,26 @@ mod tests {
             None,
         )
         .await;
-        Clients { base, audit }
+        Clients { base, audit, store }
+    }
+
+    /// What another core wrote for `zaru-web`'s session `SESSION`: straight
+    /// to the store, behind the secrets manager the routes hold.
+    async fn another_core_writes(c: &Clients, owner_sub: &str, access_token: &str) {
+        let mut secret = std::collections::HashMap::new();
+        secret.insert("owner_sub".to_string(), SensitiveString::new(owner_sub));
+        secret.insert(
+            "value".to_string(),
+            SensitiveString::new(json!({"consumer": {"accessToken": access_token}}).to_string()),
+        );
+        c.store
+            .write(
+                super::CLIENT_SECRETS_ENGINE,
+                &format!("clients/zaru-web/session/{SESSION}"),
+                secret,
+            )
+            .await
+            .expect("the store takes the write");
     }
 
     fn token_set() -> Value {
@@ -707,6 +732,67 @@ mod tests {
         assert_eq!(status, 404);
         let (status, _) = c.read("session", SESSION, "zaru-web-token").await;
         assert_eq!(status, 200, "another client's delete reached it");
+    }
+
+    /// AEGIS ADR-150 V10 as its Update amends it: with more than one core, a
+    /// client secret another core wrote or deleted is what the read answers,
+    /// at once; the secrets manager's 30-second read cache is not consulted.
+    #[tokio::test]
+    async fn a_read_answers_what_the_store_holds_now_not_what_this_core_read_before() {
+        let c = clients(InMemoryVaultAuditSink::new()).await;
+        c.put("session", SESSION, "zaru-web-token").await;
+        let (status, body) = c.read("session", SESSION, "zaru-web-token").await;
+        assert_eq!(
+            (status, &body["value"]),
+            (200, &token_set()),
+            "the first read answers what was put"
+        );
+
+        another_core_writes(&c, "a-person-sub", "kc-access-token-refreshed-Yp4").await;
+        let (status, body) = c.read("session", SESSION, "zaru-web-token").await;
+        assert_eq!(
+            (status, body),
+            (
+                200,
+                json!({
+                    "owner_sub": "a-person-sub",
+                    "value": {"consumer": {"accessToken": "kc-access-token-refreshed-Yp4"}},
+                })
+            ),
+            "the read answered a value this core had read before, not the store's"
+        );
+
+        c.store
+            .delete(
+                super::CLIENT_SECRETS_ENGINE,
+                &format!("clients/zaru-web/session/{SESSION}"),
+            )
+            .await
+            .expect("the store takes the delete");
+        let (status, _) = c.read("session", SESSION, "zaru-web-token").await;
+        assert_eq!(
+            status, 404,
+            "a secret another core deleted was still answered"
+        );
+    }
+
+    /// The delete's audit row names the owner the store holds now.
+    #[tokio::test]
+    async fn a_delete_records_the_owner_the_store_holds_now() {
+        let c = clients(InMemoryVaultAuditSink::new()).await;
+        c.put("session", SESSION, "zaru-web-token").await;
+        c.read("session", SESSION, "zaru-web-token").await;
+        another_core_writes(&c, "another-person-sub", "kc-access-token-other-Rk7").await;
+        let (status, _) = c.delete("session", SESSION, "zaru-web-token").await;
+        assert_eq!(status, 200);
+        let rows = c.audit.rows().await;
+        let deleted = rows.last().expect("the delete wrote a row");
+        assert_eq!(deleted.action, VaultAction::ClientSecretDeleted);
+        assert_eq!(
+            deleted.after_state["owner_sub"],
+            json!("another-person-sub"),
+            "the row names an owner this core had read before, not the store's"
+        );
     }
 
     #[tokio::test]
