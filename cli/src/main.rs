@@ -151,6 +151,14 @@ enum Commands {
         command: commands::state::StateCommand,
     },
 
+    /// SEAL: call one tool over a SEAL session, write its signed envelope
+    /// to a file without sending it, or send the envelope a file holds
+    #[command(name = "seal")]
+    Seal {
+        #[command(subcommand)]
+        command: commands::seal::SealCommand,
+    },
+
     /// Configuration management
     #[command(name = "config")]
     Config {
@@ -356,6 +364,9 @@ async fn main() -> Result<()> {
                 cli.output,
             )
             .await
+        }
+        Some(Commands::Seal { command }) => {
+            commands::seal::run(command, &api_host, api_port, cli.output).await
         }
         Some(Commands::Config { command }) => {
             commands::config::handle_command(command, cli.config, cli.output).await

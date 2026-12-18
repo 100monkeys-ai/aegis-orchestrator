@@ -202,31 +202,36 @@ impl SealSession {
         }))
     }
 
-    /// Call the tool `name` with `arguments`; its answer, or the refusal's
-    /// sentence as the error.
-    pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value> {
+    /// The signed envelope of a call of the tool `name` with `arguments`, at
+    /// `now`, naming the session's profile.
+    pub(crate) fn tool_envelope(
+        &self,
+        name: &str,
+        arguments: Value,
+        now: DateTime<Utc>,
+    ) -> Result<Value> {
         let mut params = json!({ "name": name, "arguments": arguments });
         if let Some(profile) = self.profile {
             params["_meta"] = json!({ "profile": profile.to_string() });
         }
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": params,
-        });
-        let response = self
-            .client
-            .request(
-                reqwest::Method::POST,
-                format!("{}/v1/seal/invoke", self.client.base_url()),
-            )
-            .json(&self.envelope(payload, Utc::now())?)
-            .send()
+        self.envelope(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": params,
+            }),
+            now,
+        )
+    }
+
+    /// Call the tool `name` with `arguments`; its answer, or the refusal's
+    /// sentence as the error.
+    pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value> {
+        let envelope = self.tool_envelope(name, arguments, Utc::now())?;
+        let (status, body) = post_envelope(&self.client, None, &envelope)
             .await
-            .with_context(|| format!("Failed to reach the orchestrator to call {name}"))?;
-        let status = response.status();
-        let body: Value = response.json().await.unwrap_or(Value::Null);
+            .with_context(|| format!("Failed to call {name}"))?;
         if !status.is_success() {
             anyhow::bail!(
                 "{name} was refused ({status}): {}",
@@ -240,6 +245,34 @@ impl SealSession {
     pub fn client(&self) -> &DaemonClient {
         &self.client
     }
+}
+
+/// Send `envelope`, as given, to a SEAL invoke route: the orchestrator's,
+/// over `client` with its bearer and workspace, or, when `url` is the base
+/// URL of another SEAL endpoint (a SEAL gateway), that endpoint's, which is
+/// sent the envelope and nothing else. The status and body it answered.
+pub(crate) async fn post_envelope(
+    client: &DaemonClient,
+    url: Option<&str>,
+    envelope: &Value,
+) -> Result<(reqwest::StatusCode, Value)> {
+    let request = match url {
+        Some(base) => {
+            reqwest::Client::new().post(format!("{}/v1/seal/invoke", base.trim_end_matches('/')))
+        }
+        None => client.request(
+            reqwest::Method::POST,
+            format!("{}/v1/seal/invoke", client.base_url()),
+        ),
+    };
+    let response = request
+        .json(envelope)
+        .send()
+        .await
+        .context("Failed to reach the SEAL endpoint")?;
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    Ok((status, body))
 }
 
 /// The sentence a refusal is told with: its `error.message`, its `error`,

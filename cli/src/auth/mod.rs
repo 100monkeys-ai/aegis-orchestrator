@@ -192,7 +192,7 @@ pub(crate) fn rest_refusal(login: LoginKind) -> Option<&'static str> {
     match login {
         LoginKind::Device => None,
         LoginKind::ApiKey => Some(
-            "This command uses the REST API, which takes a device session; an API-key session runs the commands that call tools (secret, host-state, provider-state, and the edge commands that call tools). Run 'aegis auth login' to sign in with your browser.",
+            "This command uses the REST API, which takes a device session; an API-key session runs the commands that call tools (secret, host-state, provider-state, seal, and the edge commands that call tools). Run 'aegis auth login' to sign in with your browser.",
         ),
     }
 }
