@@ -46,7 +46,7 @@ jobs:
           sudo apt-get install -y protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master @ 2026-09-03; this action publishes no version tag, and the SHA must be in master's history
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master @ 2026-09-03; this action publishes no version tag, and the SHA must be in master's history
         with:
           toolchain: "1.98.1"
           targets: x86_64-unknown-linux-gnu
@@ -175,7 +175,7 @@ jobs:
           find artifacts -name '*.tar.gz' -exec sh -c 'sha256sum "$1" > "$1.sha256"' _ {} \;
 
       - name: Create Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ steps.version.outputs.VERSION }}
           name: AEGIS ${{ steps.version.outputs.VERSION }}
