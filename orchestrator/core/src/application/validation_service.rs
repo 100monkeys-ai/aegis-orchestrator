@@ -199,6 +199,7 @@ impl ValidationService {
 
         let mut results = Vec::new();
         let mut first_fault: Option<JudgeFault> = None;
+        let mut failures: Vec<String> = Vec::new();
         for future in futures {
             match future.await {
                 Ok(Ok((agent_id, result, weight))) => {
@@ -220,6 +221,7 @@ impl ValidationService {
                 Ok(Err(e)) => {
                     tracing::warn!("Judge execution failed: {}", e);
                     keep_first_judge_fault(&mut first_fault, &e);
+                    failures.push(judge_failure_of(&e));
                 }
                 Err(e) => tracing::error!("Join error: {}", e),
             }
@@ -228,11 +230,12 @@ impl ValidationService {
         // Check minimum judges requirement
         if results.len() < config.min_judges_required {
             return Err(insufficient_judges_error(
-                format!(
-                    "Insufficient judges succeeded: {} of {} required (total: {})",
+                judges_shortfall(
+                    "Insufficient judges succeeded",
                     results.len(),
                     config.min_judges_required,
-                    judges.len()
+                    judges.len(),
+                    &failures,
                 ),
                 first_fault,
             ));
@@ -291,40 +294,7 @@ impl ValidationService {
                 .cloned()
                 .unwrap_or_default();
 
-            let mut payload = serde_json::Map::new();
-
-            for prop_name in properties.keys() {
-                let value: serde_json::Value = match prop_name.as_str() {
-                    // content → primary output being evaluated
-                    "generated_manifest" | "output" => {
-                        serde_json::Value::String(request.content.clone())
-                    }
-                    "generated_workflow" => serde_json::Value::String(request.content.clone()),
-                    // criteria → the user objective / task goal
-                    "user_objective" | "task" => {
-                        serde_json::Value::String(request.criteria.clone())
-                    }
-                    // explicit criteria pass-through
-                    "criteria" => serde_json::Value::String(request.criteria.clone()),
-                    // context-sourced fields
-                    "deployment_result" | "tool_call_history" | "worker_mounts" => request
-                        .context
-                        .as_ref()
-                        .and_then(|c| c.get(prop_name.as_str()))
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null),
-                    // validation_context is always the judge's own name
-                    "validation_context" => serde_json::Value::String(judge_name.clone()),
-                    // fallback: look up in request.context by property name
-                    other => request
-                        .context
-                        .as_ref()
-                        .and_then(|c| c.get(other))
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null),
-                };
-                payload.insert(prop_name.clone(), value);
-            }
+            let payload = judge_input_payload(&properties, &request, &judge_name);
 
             ExecutionInput {
                 intent: None,
@@ -372,6 +342,128 @@ impl ValidationService {
         config: &ConsensusConfig,
     ) -> Result<MultiJudgeConsensus> {
         compute_consensus_for_strategy(results, config)
+    }
+}
+
+/// The input a judge run by [`ValidationService::validate_with_judges`] is
+/// started with: one entry for each property of the judge's declared
+/// `spec.input_schema`. The content judged, the criteria and the judge's own
+/// name fill their properties; every other property is read from the
+/// request's context by its name, and is left out, never sent as null, when
+/// the context has none.
+pub(crate) fn judge_input_payload(
+    properties: &serde_json::Map<String, serde_json::Value>,
+    request: &ValidationRequest,
+    judge_name: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut payload = serde_json::Map::new();
+    for prop_name in properties.keys() {
+        let value: serde_json::Value = match prop_name.as_str() {
+            // content → primary output being evaluated
+            "generated_manifest" | "output" | "generated_workflow" => {
+                serde_json::Value::String(request.content.clone())
+            }
+            // criteria → the user objective / task goal
+            "user_objective" | "task" | "criteria" => {
+                serde_json::Value::String(request.criteria.clone())
+            }
+            // validation_context is always the judge's own name
+            "validation_context" => serde_json::Value::String(judge_name.to_string()),
+            // every other property: the request's context, by its name, and
+            // left out when the context has none. A null would be refused
+            // against the judge's schema at a top-level start (ADR-092 D7).
+            other => match request
+                .context
+                .as_ref()
+                .and_then(|c| c.get(other))
+                .filter(|v| !v.is_null())
+            {
+                Some(value) => value.clone(),
+                None => continue,
+            },
+        };
+        payload.insert(prop_name.clone(), value);
+    }
+    payload
+}
+
+/// The input [`SemanticAgentValidator`] starts its judge with.
+pub(crate) fn semantic_judge_input(
+    ctx: &ValidationContext,
+    criteria: &str,
+    generation_evidence: Option<serde_json::Value>,
+    tool_audit_history: &[crate::domain::execution::TrajectoryStep],
+    policy_violations: &[String],
+) -> serde_json::Value {
+    // Parse ctx.output as JSON so the judge receives a proper JSON value
+    // rather than a double-encoded string when the agent emits valid JSON.
+    let output_value: serde_json::Value = serde_json::from_str(&ctx.output)
+        .unwrap_or_else(|_| serde_json::Value::String(ctx.output.clone()));
+    let mut input = serde_json::json!({
+        "task": ctx.task,
+        "output": output_value,
+        "program_checks": program_checks_of(tool_audit_history),
+        "tool_audit_history": tool_audit_history,
+        "worker_mounts": ctx.worker_mounts.clone(),
+        "criteria": criteria,
+        "policy_violations": policy_violations,
+        "validation_context": "semantic_judge"
+    });
+    // Absent evidence is left out, never sent as null.
+    if let Some(evidence) = generation_evidence.filter(|v| !v.is_null()) {
+        input["generation_evidence"] = evidence;
+    }
+    input
+}
+
+/// The input [`MultiJudgeAgentValidator`] starts each of its judges with.
+pub(crate) fn multi_judge_input(ctx: &ValidationContext, criteria: &str) -> serde_json::Value {
+    serde_json::json!({
+        "task": ctx.task,
+        "output": ctx.output,
+        "worker_mounts": ctx.worker_mounts.clone(),
+        "criteria": criteria,
+        "validation_context": "multi_judge"
+    })
+}
+
+/// The counter of judge starts refused, by judge.
+pub const JUDGE_START_FAILURES_METRIC: &str = "aegis_judge_start_failures_total";
+
+/// A judge that could not be started: logged at ERROR and counted by judge,
+/// so a refused start is seen at once, and answered naming the judge and the
+/// start's own error, which the caller's failure carries.
+fn judge_could_not_start(judge_name: &str, error: anyhow::Error) -> anyhow::Error {
+    let reason = format!("{error:#}");
+    tracing::error!(
+        judge_agent = %judge_name,
+        error = %reason,
+        "a judge could not start"
+    );
+    metrics::counter!(JUDGE_START_FAILURES_METRIC, "judge" => judge_name.to_string()).increment(1);
+    anyhow!("judge {judge_name} could not start: {reason}")
+}
+
+/// Too few judges gave a verdict: how many did, of how many, then each
+/// judge's own failure. A judge fault is not repeated here: the shortfall
+/// carries it beneath itself.
+fn judges_shortfall(
+    prefix: &str,
+    succeeded: usize,
+    required: usize,
+    total: usize,
+    failures: &[String],
+) -> String {
+    let count = format!("{prefix}: {succeeded} of {required} required (total: {total})");
+    let named: Vec<&str> = failures
+        .iter()
+        .map(String::as_str)
+        .filter(|f| !f.is_empty())
+        .collect();
+    if named.is_empty() {
+        count
+    } else {
+        format!("{count}: {}", named.join("; "))
     }
 }
 
@@ -572,7 +664,7 @@ async fn start_judge(run: &JudgeRun<'_>, input: ExecutionInput) -> Result<Execut
         Err(e) => e,
     };
     if parent_is_stored(run.service, run.parent_execution_id).await? {
-        return Err(child_refused);
+        return Err(judge_could_not_start(run.judge_name, child_refused));
     }
     tracing::info!(
         judge_agent = %run.judge_name,
@@ -588,6 +680,7 @@ async fn start_judge(run: &JudgeRun<'_>, input: ExecutionInput) -> Result<Execut
             None,
         )
         .await
+        .map_err(|e| judge_could_not_start(run.judge_name, e))
 }
 
 /// Whether `id` names a stored execution. The unscoped lookup answers a
@@ -731,6 +824,18 @@ fn keep_first_judge_fault(first_fault: &mut Option<JudgeFault>, error: &anyhow::
             .find_map(|cause| cause.downcast_ref::<JudgeFault>())
             .cloned();
     }
+}
+
+/// A judge's failure as the shortfall names it; a [`JudgeFault`] is not
+/// named here, because the shortfall carries it beneath itself.
+fn judge_failure_of(error: &anyhow::Error) -> String {
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<JudgeFault>().is_some())
+    {
+        return String::new();
+    }
+    format!("{error:#}")
 }
 
 /// Too few judges succeeded. When one of them faulted, the error carries that
@@ -1010,23 +1115,15 @@ impl GradientValidator for SemanticAgentValidator {
         }
 
         // 2. Build input for judge.
-        // Parse ctx.output as JSON so the judge receives a proper JSON value
-        // rather than a double-encoded string when the agent emits valid JSON.
-        let output_value: serde_json::Value = serde_json::from_str(&ctx.output)
-            .unwrap_or_else(|_| serde_json::Value::String(ctx.output.clone()));
         let input = ExecutionInput {
             intent: None,
-            input: serde_json::json!({
-                "task": ctx.task,
-                "output": output_value,
-                "generation_evidence": generation_evidence,
-                "program_checks": program_checks_of(&tool_audit_history),
-                "tool_audit_history": tool_audit_history,
-                "worker_mounts": ctx.worker_mounts.clone(),
-                "criteria": self.criteria,
-                "policy_violations": policy_violations,
-                "validation_context": "semantic_judge"
-            }),
+            input: semantic_judge_input(
+                ctx,
+                &self.criteria,
+                generation_evidence,
+                &tool_audit_history,
+                &policy_violations,
+            ),
             workspace_volume_id: None,
             workspace_volume_mount_path: None,
             workspace_remote_path: None,
@@ -1154,13 +1251,7 @@ impl GradientValidator for MultiJudgeAgentValidator {
         }
 
         // 2. Build shared input.
-        let input_payload = serde_json::json!({
-            "task": ctx.task,
-            "output": ctx.output,
-            "worker_mounts": ctx.worker_mounts.clone(),
-            "criteria": self.criteria,
-            "validation_context": "multi_judge"
-        });
+        let input_payload = multi_judge_input(ctx, &self.criteria);
 
         // 3. Spawn all judges as parallel child executions.
         let mut futures = Vec::new();
@@ -1207,12 +1298,14 @@ impl GradientValidator for MultiJudgeAgentValidator {
         // 4. Collect results.
         let mut results: Vec<(AgentId, GradientResult, f64)> = Vec::new();
         let mut first_fault: Option<JudgeFault> = None;
+        let mut failures: Vec<String> = Vec::new();
         for future in futures {
             match future.await {
                 Ok(Ok(triple)) => results.push(triple),
                 Ok(Err(e)) => {
                     tracing::warn!("MultiJudge: judge failed: {}", e);
                     keep_first_judge_fault(&mut first_fault, &e);
+                    failures.push(judge_failure_of(&e));
                 }
                 Err(e) => tracing::error!("MultiJudge: join error: {}", e),
             }
@@ -1220,11 +1313,12 @@ impl GradientValidator for MultiJudgeAgentValidator {
 
         if results.len() < self.min_judges_required {
             return Err(insufficient_judges_error(
-                format!(
-                    "MultiJudge: insufficient judges succeeded: {} of {} required (total: {})",
+                judges_shortfall(
+                    "MultiJudge: insufficient judges succeeded",
                     results.len(),
                     self.min_judges_required,
-                    self.judges.len()
+                    self.judges.len(),
+                    &failures,
                 ),
                 first_fault,
             ));
@@ -1969,6 +2063,284 @@ mod exit_code_pipeline_tests {
         assert!(
             !passed,
             "the default exit-code check passed a try that exited 1"
+        );
+    }
+}
+
+/// The contract between the validation service and the built-in judges: the
+/// input the service builds for a judge is valid against that judge's own
+/// declared `spec.input_schema`, with the request's context and without it.
+/// A top-level judge start checks its input against the schema (ADR-092 D7),
+/// so a builder or a schema that drifts apart refuses every such start; this
+/// fails CI instead. Every `*-judge.yaml` under `cli/templates/agents` is read,
+/// so a new built-in judge is held to it without being listed here.
+#[cfg(test)]
+mod judge_input_contract_tests {
+    use super::{
+        judge_could_not_start, judge_input_payload, judges_shortfall, multi_judge_input,
+        semantic_judge_input,
+    };
+    use crate::domain::validation::{ValidationContext, ValidationRequest};
+    use serde_json::{json, Value};
+
+    /// The judges another builder starts, each with context it always has:
+    /// `goal-judge` by the goal service, `tool-call-policy-judge` by the
+    /// inner-loop tool judge. Their required inputs are that context, so
+    /// without it only "no null" is asked of them.
+    const STARTED_WITH_THEIR_OWN_CONTEXT: &[&str] = &["goal-judge", "tool-call-policy-judge"];
+
+    /// The properties the service fills from the request itself, never from
+    /// its context.
+    const FROM_THE_REQUEST: &[&str] = &[
+        "generated_manifest",
+        "output",
+        "generated_workflow",
+        "user_objective",
+        "task",
+        "criteria",
+        "validation_context",
+    ];
+
+    /// Every built-in judge: its name and its declared input_schema.
+    fn built_in_judges() -> Vec<(String, Value)> {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cli/templates/agents");
+        let mut judges = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("the built-in agent templates") {
+            let path = entry.expect("a template").path();
+            let file = path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or_default();
+            if !file.ends_with("-judge.yaml") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("a judge template");
+            let manifest: Value = serde_yaml::from_str(&text).expect("a judge template parses");
+            let name = manifest["metadata"]["name"]
+                .as_str()
+                .expect("a judge has a name")
+                .to_string();
+            let schema = manifest["spec"]["input_schema"].clone();
+            assert!(schema.is_object(), "{name} declares no input_schema");
+            judges.push((name, schema));
+        }
+        judges.sort_by(|a, b| a.0.cmp(&b.0));
+        assert!(
+            judges.len() >= 3,
+            "fewer built-in judges than code-quality-judge, agent-generator-judge and \
+             workflow-generator-judge: {:?}",
+            judges.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        );
+        judges
+    }
+
+    fn properties(schema: &Value) -> serde_json::Map<String, Value> {
+        schema["properties"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// A value of the property's declared type.
+    fn sample(property: &Value) -> Value {
+        let kind = match &property["type"] {
+            Value::String(kind) => kind.as_str(),
+            Value::Array(kinds) => kinds.first().and_then(Value::as_str).unwrap_or("string"),
+            _ => "string",
+        };
+        match kind {
+            "object" => json!({ "sample": true }),
+            "array" => match property["items"]["type"].as_str() {
+                Some("string") => json!(["/workspace"]),
+                Some("object") => json!([{ "sample": true }]),
+                _ => json!([]),
+            },
+            "integer" => json!(1),
+            "number" => json!(0.5),
+            "boolean" => json!(true),
+            _ => json!("sample"),
+        }
+    }
+
+    fn request(context: Option<Value>) -> ValidationRequest {
+        ValidationRequest {
+            content: "apiVersion: 100monkeys.ai/v1\nkind: Workflow\n".to_string(),
+            criteria: "Evaluate this workflow manifest.".to_string(),
+            context,
+        }
+    }
+
+    /// The schema's complaints about `instance`, one line each.
+    fn complaints(schema: &Value, instance: &Value) -> Vec<String> {
+        let validator = jsonschema::validator_for(schema).expect("a judge's schema compiles");
+        validator
+            .iter_errors(instance)
+            .map(|e| e.to_string())
+            .collect()
+    }
+
+    fn nulls(payload: &serde_json::Map<String, Value>) -> Vec<String> {
+        payload
+            .iter()
+            .filter(|(_, v)| v.is_null())
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    #[test]
+    fn every_built_in_judges_input_without_context_has_no_null_and_fits_its_schema() {
+        let mut failures = Vec::new();
+        for (name, schema) in built_in_judges() {
+            let payload = judge_input_payload(&properties(&schema), &request(None), &name);
+            let nulls = nulls(&payload);
+            if !nulls.is_empty() {
+                failures.push(format!("{name}: null for {nulls:?}"));
+            }
+            if STARTED_WITH_THEIR_OWN_CONTEXT.contains(&name.as_str()) {
+                continue;
+            }
+            let errors = complaints(&schema, &Value::Object(payload));
+            if !errors.is_empty() {
+                failures.push(format!("{name}: {}", errors.join("; ")));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn every_built_in_judges_input_with_its_context_fits_its_schema() {
+        let mut failures = Vec::new();
+        for (name, schema) in built_in_judges() {
+            let props = properties(&schema);
+            let context: serde_json::Map<String, Value> = props
+                .iter()
+                .filter(|(k, _)| !FROM_THE_REQUEST.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), sample(v)))
+                .collect();
+            let payload =
+                judge_input_payload(&props, &request(Some(Value::Object(context))), &name);
+            let errors = complaints(&schema, &Value::Object(payload));
+            if !errors.is_empty() {
+                failures.push(format!("{name}: {}", errors.join("; ")));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// `aegis.workflow.create`'s own request, as an MCP client's call makes
+    /// it: its context names no worker mounts, artifacts or tool history.
+    #[test]
+    fn workflow_creates_request_fits_code_quality_judge() {
+        let judges = built_in_judges();
+        let (_, schema) = judges
+            .iter()
+            .find(|(n, _)| n == "code-quality-judge")
+            .expect("code-quality-judge");
+        let context = json!({
+            "validation_context": "workflow_create",
+            "workflow_name": "triage",
+            "state_count": 2,
+            "force": false,
+            "task_context": "",
+            "iteration_number": 1,
+            "tool_audit_history": [],
+        });
+        let payload = judge_input_payload(
+            &properties(schema),
+            &request(Some(context)),
+            "code-quality-judge",
+        );
+        assert_eq!(nulls(&payload), Vec::<String>::new());
+        let errors = complaints(schema, &Value::Object(payload));
+        assert!(errors.is_empty(), "{}", errors.join("; "));
+    }
+
+    fn context(output: &str, worker_mounts: Vec<String>) -> ValidationContext {
+        ValidationContext {
+            task: "Write the report.".to_string(),
+            output: output.to_string(),
+            exit_code: 0,
+            stderr: String::new(),
+            worker_mounts,
+            policy_violations: Vec::new(),
+            tool_trajectory: Vec::new(),
+        }
+    }
+
+    /// The semantic and multi-judge validators most often name
+    /// code-quality-judge; their inputs fit it with and without mounts, and
+    /// with a plain or a JSON output, and carry no null.
+    #[test]
+    fn the_semantic_and_multi_judge_inputs_fit_code_quality_judge() {
+        let judges = built_in_judges();
+        let (_, schema) = judges
+            .iter()
+            .find(|(n, _)| n == "code-quality-judge")
+            .expect("code-quality-judge");
+        let mut failures = Vec::new();
+        for output in ["Done: the report is written.", r#"{"report": "written"}"#] {
+            for mounts in [Vec::new(), vec!["/workspace".to_string()]] {
+                let ctx = context(output, mounts.clone());
+                for (which, input) in [
+                    (
+                        "semantic",
+                        semantic_judge_input(&ctx, "Is it correct?", None, &[], &[]),
+                    ),
+                    ("multi", multi_judge_input(&ctx, "Is it correct?")),
+                ] {
+                    let object = input.as_object().cloned().unwrap_or_default();
+                    let nulls = nulls(&object);
+                    if !nulls.is_empty() {
+                        failures.push(format!(
+                            "{which} ({output}, {mounts:?}): null for {nulls:?}"
+                        ));
+                    }
+                    let errors = complaints(schema, &input);
+                    if !errors.is_empty() {
+                        failures.push(format!(
+                            "{which} ({output}, {mounts:?}): {}",
+                            errors.join("; ")
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A judge that cannot start is named with the start's own error.
+    #[test]
+    fn a_judge_that_cannot_start_is_named_with_its_start_error() {
+        let error = judge_could_not_start(
+            "code-quality-judge",
+            anyhow::anyhow!("Input validation failed: null is not of type \"object\""),
+        );
+        assert_eq!(
+            format!("{error:#}"),
+            "judge code-quality-judge could not start: Input validation failed: null is not of \
+             type \"object\""
+        );
+    }
+
+    /// A shortfall of judges names each judge's failure after the count, not
+    /// the count alone.
+    #[test]
+    fn a_shortfall_names_each_judges_failure() {
+        let message = judges_shortfall(
+            "Insufficient judges succeeded",
+            0,
+            1,
+            1,
+            &[
+                "judge code-quality-judge could not start: Input validation failed".to_string(),
+                String::new(),
+            ],
+        );
+        assert_eq!(
+            message,
+            "Insufficient judges succeeded: 0 of 1 required (total: 1): judge code-quality-judge \
+             could not start: Input validation failed"
         );
     }
 }

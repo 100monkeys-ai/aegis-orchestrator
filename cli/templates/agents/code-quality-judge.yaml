@@ -173,11 +173,14 @@ spec:
         type: string
         description: The original task or objective given to the worker agent
       output:
-        type: string
-        description: The code or output produced by the worker agent
+        description: >-
+          The code or output produced by the worker agent: its text, or the
+          JSON it emitted, parsed
       worker_mounts:
-        type: object
-        description: Mounted filesystem artifacts from the worker execution
+        type: array
+        items:
+          type: string
+        description: The worker's mounted paths, each a /workspace root
       criteria:
         type: string
         description: Specific quality criteria to evaluate against

@@ -188,8 +188,10 @@ spec:
         type: array
         description: History of tool calls made during generation
       worker_mounts:
-        type: object
-        description: Mounted filesystem artifacts from the worker execution
+        type: array
+        items:
+          type: string
+        description: The worker's mounted paths, each a /workspace root
       criteria:
         type: string
         description: Specific criteria to evaluate against
