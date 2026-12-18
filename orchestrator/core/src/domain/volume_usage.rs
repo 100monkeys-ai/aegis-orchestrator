@@ -179,9 +179,14 @@ impl VolumeUsageLedger {
             }
         };
         if tally.generation != generation {
+            // Tried again a full interval from now, not on the next change:
+            // under steady writes every reading races one, and reading again
+            // at once walked the whole volume end to end for as long as the
+            // writes lasted.
+            tally.last_reconciled = Instant::now();
             debug!(
                 usage_path,
-                "a change raced the reconcile reading; it is tried again"
+                "a change raced the reconcile reading; it is tried again after the interval"
             );
             return None;
         }

@@ -125,3 +125,90 @@ async fn what_one_core_changes_the_others_cache_forgets() {
     eprintln!("seen by the other core after: made {made:?}, listed {listed_after:?}, grown {grown:?}, moved {moved:?}");
     one.delete_directory(&root).await.ok();
 }
+
+/// `stat` answers a file's size from the filer's entry metadata, with no
+/// HEAD: on a real filer that size is the length a HEAD reports, for a file
+/// written whole, grown by an offset write past a hole, rewritten shorter at
+/// 0, and truncated both ways.
+#[tokio::test]
+async fn a_files_entry_size_is_the_length_the_filer_serves() {
+    if std::env::var(ENABLE).as_deref() != Ok("1") {
+        eprintln!("skipped: set {ENABLE}=1 with a SeaweedFS filer at {FILER} (default http://localhost:8888)");
+        return;
+    }
+    let filer = std::env::var(FILER).unwrap_or_else(|_| "http://localhost:8888".to_string());
+    let adapter = SeaweedFSAdapter::new(&filer);
+    let http = reqwest::Client::new();
+    let base = format!(
+        "/aegis-e2e/entry-size-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    adapter.create_directory(&base).await.expect("base");
+
+    let served = |path: String| {
+        let http = http.clone();
+        let url = format!("{filer}{path}");
+        async move {
+            let head = http.head(&url).send().await.expect("head");
+            assert!(head.status().is_success(), "HEAD {path}: {}", head.status());
+            head.headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .expect("content-length")
+        }
+    };
+    let check = |what: &'static str, path: String, expected: u64| {
+        let adapter = &adapter;
+        let served = &served;
+        async move {
+            let size = adapter.stat(&path).await.expect("stat").size;
+            let length = served(path.clone()).await;
+            assert_eq!(
+                (size, length),
+                (expected, expected),
+                "{what}: the entry's size and the served length"
+            );
+        }
+    };
+
+    let small = format!("{base}/small");
+    adapter.create_file(&small, 0o644).await.expect("create");
+    check("an empty file", small.clone(), 0).await;
+    let h = FileHandle(small.as_bytes().to_vec());
+    adapter.write_at(&h, 0, b"hello").await.expect("write");
+    check("a small file written whole", small.clone(), 5).await;
+
+    let big = format!("{base}/big");
+    adapter.create_file(&big, 0o644).await.expect("create");
+    let h = FileHandle(big.as_bytes().to_vec());
+    adapter
+        .write_at(&h, 0, &vec![7u8; 3 * 1024 * 1024])
+        .await
+        .expect("write");
+    check("a 3 MiB file written whole", big.clone(), 3 * 1024 * 1024).await;
+    adapter
+        .write_at(&h, 4 * 1024 * 1024, b"tail")
+        .await
+        .expect("offset write");
+    check(
+        "grown past a hole by an offset write",
+        big.clone(),
+        4 * 1024 * 1024 + 4,
+    )
+    .await;
+    adapter
+        .write_at(&h, 0, b"head")
+        .await
+        .expect("short write at 0");
+    check("rewritten shorter at 0", big.clone(), 4 * 1024 * 1024 + 4).await;
+    adapter.truncate(&big, 1000).await.expect("shrink");
+    check("truncated shorter", big.clone(), 1000).await;
+    adapter.truncate(&big, 5000).await.expect("grow");
+    check("truncated longer", big.clone(), 5000).await;
+
+    adapter.delete_directory(&base).await.expect("clean up");
+}

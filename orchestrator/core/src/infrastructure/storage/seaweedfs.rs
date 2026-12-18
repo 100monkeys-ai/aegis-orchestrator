@@ -480,13 +480,28 @@ impl SeaweedFSAdapter {
 #[async_trait]
 impl StorageProvider for SeaweedFSAdapter {
     async fn create_directory(&self, path: &str) -> Result<(), StorageError> {
-        let _changes = self.changes(vec![path], vec![]);
         // Validate path
         if !path.starts_with('/') {
             return Err(StorageError::InvalidPath(
                 "Path must start with /".to_string(),
             ));
         }
+
+        // A directory the read cache holds as one is there: nothing is made
+        // and nothing changes. A file's parent is made before every file is
+        // written, so this is asked of the filer once per directory, not
+        // once per file. Without the filer's events the mkdir alone is sent,
+        // as no answer of the cache is trusted then.
+        self.follow();
+        if self.metadata.is_live() && !path.trim_matches('/').is_empty() {
+            if let Ok(entry) = self.entry_metadata(path.trim_end_matches('/')).await {
+                if entry.is_directory() {
+                    return Ok(());
+                }
+            }
+        }
+
+        let _changes = self.changes(vec![path], vec![]);
 
         // The filer's own mkdir: `POST <path>/` with no body
         // (`weed/server/filer_server_handlers_write.go`, `PostHandler`, a
@@ -836,14 +851,14 @@ impl StorageProvider for SeaweedFSAdapter {
     }
 
     async fn stat(&self, path: &str) -> Result<FileAttributes, StorageError> {
-        // A HEAD cannot tell a directory from a file: the filer answers a
-        // HEAD of an existing directory with 200, as it does a file's,
-        // because it serves the directory's listing there. The kind is read
-        // from the filer's own entry metadata instead.
+        // The filer's own entry metadata tells a directory from a file (a
+        // HEAD cannot: the filer answers a HEAD of a directory 200, serving
+        // its listing there), and carries the file's length and time: it is
+        // the whole answer, with no HEAD after it.
         let entry = self.entry_metadata(path).await?;
+        let mtime = entry.mtime_timestamp();
 
         if entry.is_directory() {
-            let mtime = entry.mtime_timestamp();
             return Ok(FileAttributes {
                 file_type: FileType::Directory,
                 size: 4096,
@@ -857,45 +872,17 @@ impl StorageProvider for SeaweedFSAdapter {
             });
         }
 
-        let url = self.build_url(path);
-
-        let response = self.client.head(&url).send().await?;
-
-        match response.status() {
-            StatusCode::OK => {
-                // Extract metadata from headers
-                let size = response
-                    .headers()
-                    .get("content-length")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-
-                let mtime = response
-                    .headers()
-                    .get("last-modified")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
-                    .map(|dt| dt.timestamp())
-                    .unwrap_or_else(|| chrono::Utc::now().timestamp());
-
-                Ok(FileAttributes {
-                    file_type: FileType::File,
-                    size,
-                    mtime,
-                    atime: mtime,
-                    ctime: mtime,
-                    mode: 0o644,
-                    uid: 1000,
-                    gid: 1000,
-                    nlink: 1,
-                })
-            }
-            StatusCode::NOT_FOUND => Err(StorageError::FileNotFound(path.to_string())),
-            status => Err(StorageError::Unknown(format!(
-                "Failed to stat {path}: HTTP {status}"
-            ))),
-        }
+        Ok(FileAttributes {
+            file_type: FileType::File,
+            size: entry.file_size,
+            mtime,
+            atime: mtime,
+            ctime: mtime,
+            mode: 0o644,
+            uid: 1000,
+            gid: 1000,
+            nlink: 1,
+        })
     }
 
     async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>, StorageError> {
@@ -1589,11 +1576,7 @@ mod tests {
     /// directory (it serves the directory's listing).
     const DIRECTORY_METADATA: &str = r#"{"FullPath":"/tenant/vol/repo/.git","Mtime":"2026-10-11T14:27:33.5Z","Crtime":"2026-10-11T14:27:33.5Z","Mode":2147484141,"Uid":0,"Gid":0,"Mime":"","FileSize":0,"Extended":null}"#;
 
-    async fn filer_answering(
-        path: &str,
-        metadata: &str,
-        head_length: usize,
-    ) -> mockito::ServerGuard {
+    async fn filer_answering(path: &str, metadata: &str) -> mockito::ServerGuard {
         let mut server = mockito::Server::new_async().await;
         server
             .mock("GET", path)
@@ -1607,13 +1590,6 @@ mod tests {
             .create_async()
             .await;
         server
-            .mock("HEAD", path)
-            .with_status(200)
-            .with_header("last-modified", "Sun, 11 Oct 2026 14:27:33 GMT")
-            .with_header("content-length", &head_length.to_string())
-            .create_async()
-            .await;
-        server
     }
 
     /// Regression (clone-work-tree-io-error): `stat` answered every existing
@@ -1622,7 +1598,7 @@ mod tests {
     /// it failed with EIO.
     #[tokio::test]
     async fn stat_reports_a_directory_the_filer_marks_as_one() {
-        let server = filer_answering("/tenant/vol/repo/.git", DIRECTORY_METADATA, 0).await;
+        let server = filer_answering("/tenant/vol/repo/.git", DIRECTORY_METADATA).await;
 
         let attrs = SeaweedFSAdapter::new(server.url())
             .stat("/tenant/vol/repo/.git")
@@ -1640,7 +1616,7 @@ mod tests {
     /// directory.
     #[tokio::test]
     async fn stat_reports_a_volumes_root_as_a_directory() {
-        let server = filer_answering("/tenant/vol/", DIRECTORY_METADATA, 0).await;
+        let server = filer_answering("/tenant/vol/", DIRECTORY_METADATA).await;
 
         let attrs = SeaweedFSAdapter::new(server.url())
             .stat("/tenant/vol/")
@@ -1662,7 +1638,7 @@ mod tests {
     /// fetched as content.
     #[tokio::test]
     async fn open_file_of_a_directory_for_reading_is_refused_and_fetches_no_listing() {
-        let mut server = filer_answering("/tenant/vol/", DIRECTORY_METADATA, 0).await;
+        let mut server = filer_answering("/tenant/vol/", DIRECTORY_METADATA).await;
         let listing = server
             .mock("GET", "/tenant/vol/")
             .match_query(mockito::Matcher::Missing)
@@ -1692,11 +1668,11 @@ mod tests {
         listing.assert_async().await;
     }
 
-    /// A file stays a regular file, mode 0644, sized by its content-length.
+    /// A file stays a regular file, mode 0644, sized by its entry.
     #[tokio::test]
-    async fn stat_reports_a_file_with_its_content_length() {
+    async fn stat_reports_a_file_with_its_entrys_size() {
         let file_metadata = r#"{"FullPath":"/tenant/vol/repo/HEAD","Mtime":"2026-10-11T14:27:33Z","Mode":420,"FileSize":23,"chunks":[]}"#;
-        let server = filer_answering("/tenant/vol/repo/HEAD", file_metadata, 23).await;
+        let server = filer_answering("/tenant/vol/repo/HEAD", file_metadata).await;
 
         let attrs = SeaweedFSAdapter::new(server.url())
             .stat("/tenant/vol/repo/HEAD")
@@ -1706,7 +1682,7 @@ mod tests {
         assert_eq!(
             (attrs.file_type, attrs.mode, attrs.size),
             (FileType::File, 0o644, 23),
-            "a file was not reported as a regular file with its content-length"
+            "a file was not reported as a regular file with its size"
         );
     }
 
@@ -1717,11 +1693,6 @@ mod tests {
         server
             .mock("GET", "/tenant/vol/absent")
             .match_query(mockito::Matcher::Any)
-            .with_status(404)
-            .create_async()
-            .await;
-        server
-            .mock("HEAD", "/tenant/vol/absent")
             .with_status(404)
             .create_async()
             .await;
@@ -2021,13 +1992,6 @@ mod tests {
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(&config_metadata)
-            .create_async()
-            .await;
-        server
-            .mock("HEAD", "/tenant/vol/repo/.git/config")
-            .with_status(200)
-            .with_header("last-modified", "Sun, 11 Oct 2026 16:40:46 GMT")
-            .with_header("content-length", &config.len().to_string())
             .create_async()
             .await;
 
@@ -2655,6 +2619,89 @@ mod tests {
             .with_status(status)
             .create_async()
             .await
+    }
+
+    /// A file's size and time are read from the filer's entry, the same
+    /// answer that tells a file from a directory: no HEAD follows it
+    /// (`storage-faults`, 2026-12-13: a HEAD per stat of every file a
+    /// checkout writes).
+    #[tokio::test]
+    async fn a_files_stat_is_its_entrys_size_and_time_with_no_head() {
+        let mut server = mockito::Server::new_async().await;
+        let entry = r#"{"FullPath":"/t/v/repo/HEAD","Mtime":"2026-10-11T14:27:33Z","Mode":420,"FileSize":23,"chunks":[]}"#;
+        let m = metadata_mock(&mut server, "/t/v/repo/HEAD", 200, entry, 1).await;
+        let heads = server
+            .mock("HEAD", mockito::Matcher::Any)
+            .with_status(200)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let attrs = SeaweedFSAdapter::new(server.url())
+            .stat("/t/v/repo/HEAD")
+            .await
+            .expect("stat of an existing file");
+
+        assert_eq!(
+            (attrs.file_type, attrs.size, attrs.mtime),
+            (FileType::File, 23, 1_791_728_853)
+        );
+        m.assert_async().await;
+        heads.assert_async().await;
+    }
+
+    /// Making a directory the read cache holds as one asks the filer for
+    /// it once and makes nothing: a checkout makes every file's parent, file
+    /// after file (`storage-faults`, 2026-12-13: one mkdir per file written).
+    #[tokio::test]
+    async fn making_a_directory_the_cache_holds_as_one_sends_no_mkdir() {
+        let mut server = mockito::Server::new_async().await;
+        let m = metadata_mock(&mut server, "/t/v/repo/src", 200, DIRECTORY_METADATA, 1).await;
+        let mkdirs = server
+            .mock("POST", mockito::Matcher::Any)
+            .with_status(201)
+            .expect(0)
+            .create_async()
+            .await;
+        let adapter = SeaweedFSAdapter::new(server.url()).with_live_cache();
+        for _ in 0..3 {
+            adapter
+                .create_directory("/t/v/repo/src")
+                .await
+                .expect("the directory is there");
+        }
+        m.assert_async().await;
+        mkdirs.assert_async().await;
+    }
+
+    /// A directory the filer has no entry for is made by its mkdir.
+    #[tokio::test]
+    async fn making_a_directory_the_cache_knows_is_absent_sends_the_mkdir() {
+        let mut server = mockito::Server::new_async().await;
+        let m = metadata_mock(&mut server, "/t/v/repo/src", 404, "", 1).await;
+        let made = filer_making_directory(&mut server, "/t/v/repo/src", 201, "{}").await;
+        let adapter = SeaweedFSAdapter::new(server.url()).with_live_cache();
+        adapter
+            .create_directory("/t/v/repo/src")
+            .await
+            .expect("made");
+        m.assert_async().await;
+        made.assert_async().await;
+    }
+
+    /// Without the filer's events nothing is read from the cache, and
+    /// making a directory is the mkdir alone, as before.
+    #[tokio::test]
+    async fn without_the_filers_events_making_a_directory_is_the_mkdir_alone() {
+        let mut server = mockito::Server::new_async().await;
+        let lookups = metadata_mock(&mut server, "/t/v/repo/src", 200, DIRECTORY_METADATA, 0).await;
+        let made = filer_making_directory(&mut server, "/t/v/repo/src", 409, "{}").await;
+        SeaweedFSAdapter::new(server.url())
+            .create_directory("/t/v/repo/src")
+            .await
+            .expect("already there");
+        lookups.assert_async().await;
+        made.assert_async().await;
     }
 
     #[tokio::test]

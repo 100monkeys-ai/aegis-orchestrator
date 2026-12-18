@@ -2495,6 +2495,8 @@ mod tests {
     struct CountedFiles {
         files: parking_lot::Mutex<HashMap<String, Vec<u8>>>,
         usage_readings: std::sync::atomic::AtomicUsize,
+        /// How long a full usage reading takes, so a change can race it.
+        reading_millis: std::sync::atomic::AtomicU64,
     }
 
     impl CountedFiles {
@@ -2529,6 +2531,12 @@ mod tests {
         async fn get_usage(&self, root: &str) -> Result<u64, StorageError> {
             self.usage_readings
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let millis = self
+                .reading_millis
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if millis > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+            }
             Ok(self.held_under(root))
         }
         async fn health_check(&self) -> Result<(), StorageError> {
@@ -2862,5 +2870,47 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("the count was never reconciled");
+    }
+
+    /// A reconcile that a change raced is tried again a full interval
+    /// later, not on the next write: under a steady stream of writes every
+    /// reading races one, and reading the whole volume again at once, write
+    /// after write, walked it end to end without pause for as long as the
+    /// writes lasted (`storage-faults`, 2026-12-13, binding `07676368`).
+    #[tokio::test]
+    async fn a_raced_reconcile_waits_a_full_interval_before_reading_again() {
+        let interval = std::time::Duration::from_millis(400);
+        let counted = Counted::new(
+            10_000_000,
+            VolumeUsageLedger::new(interval, std::time::Duration::from_secs(3600)),
+        )
+        .await;
+        counted
+            .storage
+            .reading_millis
+            .store(100, std::sync::atomic::Ordering::SeqCst);
+        counted.create("/f").await;
+        counted.write("/f", 0, &[1; 10]).await.unwrap(); // seeds the count: reading 1
+        assert_eq!(counted.storage.readings(), 1);
+
+        tokio::time::sleep(interval).await;
+        counted.write("/f", 10, &[1; 10]).await.unwrap(); // due: reading 2 starts
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        counted.write("/f", 20, &[1; 10]).await.unwrap(); // races reading 2
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(counted.storage.readings(), 2, "reading 2 ran");
+
+        // Reading 2 ended raced. Writes now, well inside the interval, read
+        // nothing again.
+        for offset in [30, 40, 50] {
+            counted.write("/f", offset, &[1; 10]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            counted.storage.readings(),
+            2,
+            "a raced reconcile was read again before its interval"
+        );
+        assert_eq!(counted.counted().await, 60, "the running count holds");
     }
 }
