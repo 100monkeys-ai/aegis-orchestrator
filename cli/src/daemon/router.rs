@@ -120,6 +120,10 @@ pub(crate) fn create_router(
         .route("/health", get(health_handler))
         .route("/health/live", get(health_handler))
         .route("/health/ready", get(readiness_handler))
+        .route(
+            "/v1/seal/jwks",
+            get(crate::daemon::handlers::seal::seal_jwks_handler),
+        )
         .route("/v1/agents/{agent_id}/execute", post(execute_agent_handler))
         .route("/v1/executions/{execution_id}", get(get_execution_handler))
         .route(

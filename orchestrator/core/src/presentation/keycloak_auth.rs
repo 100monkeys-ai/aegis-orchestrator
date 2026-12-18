@@ -130,6 +130,9 @@ const EXEMPT_PATH_PREFIXES: &[&str] = &[
     "/v1/admin/operator-escalation",
     "/v1/operator-escalations",
     "/v1/seal/attest",
+    // The SEAL signing keys as a JWKS (the JWKS roll): public keys, read by
+    // the SEAL gateway and every verifier of this deployment's tokens.
+    "/v1/seal/jwks",
     "/v1/seal/invoke",
     "/v1/seal/context-tools",
     "/v1/seal/tools",
@@ -332,6 +335,8 @@ mod tests {
         assert!(is_exempt("/v1/seal/context-tools"));
         assert!(is_exempt("/v1/seal/tools"));
         assert!(is_exempt("/v1/webhooks/github"));
+        // The JWKS roll: the SEAL signing keys are public.
+        assert!(is_exempt("/v1/seal/jwks"));
     }
 
     #[test]

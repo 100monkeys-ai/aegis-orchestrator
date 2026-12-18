@@ -65,6 +65,9 @@ pub(crate) struct AppState {
         Arc<aegis_orchestrator_core::application::tool_invocation_service::ToolInvocationService>,
     pub(crate) attestation_service:
         Arc<dyn aegis_orchestrator_core::infrastructure::seal::attestation::AttestationService>,
+    /// The JWKS publishing the key this node signs SEAL security tokens
+    /// with, as `GET /v1/seal/jwks` answers it (the JWKS roll).
+    pub(crate) seal_jwks: Arc<serde_json::Value>,
     pub(crate) swarm_service: Arc<StandardSwarmService>,
     pub(crate) operator_read_model: Arc<OperatorReadModelStore>,
     pub(crate) cortex_client:

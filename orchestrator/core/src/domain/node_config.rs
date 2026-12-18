@@ -255,6 +255,11 @@ pub struct NodeConfigSpec {
     /// the secrets of their own sessions in the vault. Absent, none may.
     #[serde(default)]
     pub vault: VaultConfig,
+    /// `spec.workload_identity` (AEGIS ADR-164 W1): the deployment's public
+    /// API origin, which also names this deployment as the issuer of its SEAL
+    /// security tokens (the JWKS roll). Absent: no public origin.
+    #[serde(default)]
+    pub workload_identity: WorkloadIdentityConfig,
 }
 
 /// `spec.vault` (AEGIS ADR-150 V10). Node configuration, never a client id
@@ -2819,6 +2824,18 @@ impl Default for LLMSelection {
     }
 }
 
+/// `spec.workload_identity` (AEGIS ADR-164 W1). Its other keys (the token
+/// exchange's `trusted_proxies`) are read by the workload identity exchange
+/// itself, and are not refused here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkloadIdentityConfig {
+    /// The deployment's public API origin, e.g. `https://api.myzaru.com`:
+    /// an https origin with no path. Literal or `env:VAR_NAME`. It is the
+    /// `iss` of every SEAL security token this deployment signs.
+    #[serde(default)]
+    pub api_origin: Option<String>,
+}
+
 impl Default for NodeConfigSpec {
     fn default() -> Self {
         Self {
@@ -2858,6 +2875,7 @@ impl Default for NodeConfigSpec {
             oauth_providers: Vec::new(),
             goals: GoalsConfig::default(),
             vault: VaultConfig::default(),
+            workload_identity: WorkloadIdentityConfig::default(),
         }
     }
 }
@@ -3605,6 +3623,7 @@ mod tests {
                 oauth_providers: Vec::new(),
                 goals: GoalsConfig::default(),
                 vault: VaultConfig::default(),
+                workload_identity: WorkloadIdentityConfig::default(),
             },
         };
 
@@ -4755,5 +4774,17 @@ goals:
             "enabled: true\nmembership:\n  lease_tll_secs: 20\n"
         )
         .is_err());
+    }
+
+    /// `spec.workload_identity` as our deployment writes it, its token
+    /// exchange's `trusted_proxies` beside `api_origin`, is read.
+    #[test]
+    fn workload_identity_reads_its_api_origin_beside_its_other_keys() {
+        let config: WorkloadIdentityConfig = serde_json::from_value(serde_json::json!({
+            "api_origin": "https://api.myzaru.com",
+            "trusted_proxies": ["10.0.0.254/32"]
+        }))
+        .expect("spec.workload_identity as the deployment writes it");
+        assert_eq!(config.api_origin.as_deref(), Some("https://api.myzaru.com"));
     }
 }

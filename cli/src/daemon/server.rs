@@ -2111,19 +2111,20 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         )
     })?;
     let private_key_for_issuer = normalize_seal_private_key(&private_key_for_issuer);
-    let token_issuer: Arc<
-        dyn aegis_orchestrator_core::application::ports::SecurityTokenIssuerPort,
-    > = Arc::new(
+    let seal_issuer =
         aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer::new(
             &private_key_for_issuer,
-            "aegis-orchestrator",
+            &seal_token_issuer_name(&config.spec)?,
         )
         .map_err(|e| {
             anyhow::anyhow!(
                 "Failed to initialize SEAL token issuer from AEGIS_SEAL_PRIVATE_KEY: {e}"
             )
-        })?,
-    );
+        })?;
+    let seal_jwks = Arc::new(seal_issuer.jwks());
+    let token_issuer: Arc<
+        dyn aegis_orchestrator_core::application::ports::SecurityTokenIssuerPort,
+    > = Arc::new(seal_issuer);
 
     // Operator credentials for the SEAL gateway's operator API (ADR-088 §6.6):
     // a client-credentials token, obtained and refreshed by the orchestrator.
@@ -3780,6 +3781,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         tiers as Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>
     });
     let app_state = AppState {
+        seal_jwks,
         request_tiers,
         team_access,
         agent_service: agent_service.clone(),
@@ -5315,6 +5317,21 @@ fn builtin_deploy_summary(registered: usize, failed: usize, total: usize) -> Str
 }
 
 /// Support `.env` single-line PEM values where newlines are escaped as `\n`.
+/// The issuer this node's SEAL security tokens name (the JWKS roll): the
+/// deployment's public API origin, `spec.workload_identity.api_origin`, or
+/// `aegis-orchestrator` on a node with none.
+pub(crate) fn seal_token_issuer_name(
+    spec: &aegis_orchestrator_core::domain::node_config::NodeConfigSpec,
+) -> Result<String> {
+    match spec.workload_identity.api_origin.as_deref().map(str::trim) {
+        Some(origin) if !origin.is_empty() => {
+            aegis_orchestrator_core::domain::node_config::resolve_env_value(origin)
+                .map_err(|e| anyhow::anyhow!("spec.workload_identity.api_origin: {e}"))
+        }
+        _ => Ok("aegis-orchestrator".to_string()),
+    }
+}
+
 fn normalize_seal_private_key(raw: &str) -> String {
     if raw.contains("\\n") && !raw.contains('\n') {
         raw.replace("\\n", "\n")
@@ -5416,6 +5433,48 @@ fn share_llm_registry<L>(
 
 #[cfg(test)]
 mod tests {
+    /// The JWKS roll, step 2: a node with a public API origin names it as
+    /// the issuer of its SEAL security tokens, resolving `env:`; a node
+    /// with none names `aegis-orchestrator`.
+    /// A PKCS#8 signing key publishes its JWKS as a PKCS#1 key does: the
+    /// deployment's key may be either.
+    #[test]
+    fn a_pkcs8_seal_signing_key_publishes_its_jwks() {
+        use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap().to_string();
+        let issuer =
+            aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer::new(
+                &pem,
+                "https://api.example.test",
+            )
+            .expect("a PKCS#8 key");
+        let jwks = issuer.jwks();
+        assert_eq!(jwks["keys"][0]["kid"].as_str(), Some(issuer.kid()));
+        assert!(!issuer.kid().is_empty());
+    }
+
+    #[test]
+    fn seal_tokens_name_the_deployments_api_origin_as_their_issuer() {
+        use aegis_orchestrator_core::domain::node_config::NodeConfigSpec;
+        let mut spec = NodeConfigSpec::default();
+        assert_eq!(
+            super::seal_token_issuer_name(&spec).unwrap(),
+            "aegis-orchestrator"
+        );
+        spec.workload_identity.api_origin = Some("https://api.example.test".to_string());
+        assert_eq!(
+            super::seal_token_issuer_name(&spec).unwrap(),
+            "https://api.example.test"
+        );
+        std::env::set_var("AEGIS_TEST_SEAL_API_ORIGIN", "https://api.env.example.test");
+        spec.workload_identity.api_origin = Some("env:AEGIS_TEST_SEAL_API_ORIGIN".to_string());
+        assert_eq!(
+            super::seal_token_issuer_name(&spec).unwrap(),
+            "https://api.env.example.test"
+        );
+    }
+
     use super::{
         builtin_deploy_summary, resolve_generated_artifacts_root, temporal_connection_max_retries,
     };

@@ -88,6 +88,11 @@ impl SecurityTokenVerifier {
 pub struct SecurityTokenIssuer {
     encoding_key: EncodingKey,
     issuer: String,
+    /// The `kid` every token names: the RFC 7638 thumbprint of the public
+    /// key, the same on every node holding the key.
+    kid: String,
+    /// The public key as a JWK, published under [`Self::kid`].
+    jwk: serde_json::Value,
 }
 
 impl SecurityTokenIssuer {
@@ -96,10 +101,27 @@ impl SecurityTokenIssuer {
             return Err(anyhow::anyhow!("issuer must not be empty"));
         }
         let encoding_key = EncodingKey::from_rsa_pem(pem.as_bytes())?;
+        let mut jwk = jsonwebtoken::jwk::Jwk::from_encoding_key(&encoding_key, Algorithm::RS256)?;
+        let kid = jwk.thumbprint(jsonwebtoken::jwk::ThumbprintHash::SHA256);
+        jwk.common.key_id = Some(kid.clone());
+        jwk.common.public_key_use = Some(jsonwebtoken::jwk::PublicKeyUse::Signature);
         Ok(Self {
             encoding_key,
             issuer: issuer.to_string(),
+            kid,
+            jwk: serde_json::to_value(&jwk)?,
         })
+    }
+
+    /// The `kid` every token this issuer signs names.
+    pub fn kid(&self) -> &str {
+        &self.kid
+    }
+
+    /// The JWKS publishing this issuer's public key, as `GET /v1/seal/jwks`
+    /// answers it.
+    pub fn jwks(&self) -> serde_json::Value {
+        serde_json::json!({ "keys": [self.jwk] })
     }
 
     /// Sign and encode `claims` as an RS256 JWT string.
@@ -113,7 +135,8 @@ impl SecurityTokenIssuer {
     /// Returns an error if the `EncodingKey` is invalid or serialization fails.
     pub fn issue(&self, claims: &mut ContextClaims) -> Result<String> {
         claims.iss = Some(self.issuer.clone());
-        let header = Header::new(Algorithm::RS256);
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(self.kid.clone());
         let token_str = encode(&header, claims, &self.encoding_key)?;
         Ok(token_str)
     }
@@ -122,6 +145,62 @@ impl SecurityTokenIssuer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The JWKS roll, step 2: every SEAL security token names its key by
+    /// `kid`, the RFC 7638 thumbprint of the public key, and the JWKS the
+    /// gateway and Carbon Forge read publishes that key under that `kid`.
+    #[test]
+    fn an_issued_token_names_its_key_by_kid_and_the_jwks_publishes_it() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let issuer = SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "https://api.example.test")
+            .expect("issuer");
+        let mut claims = make_claims_single_aud(None, Some("aegis-agents"), 3600);
+        let token = issuer.issue(&mut claims).expect("token");
+        let header = jsonwebtoken::decode_header(&token).expect("header");
+
+        let jwks = issuer.jwks();
+        let keys = jwks["keys"].as_array().cloned().unwrap_or_default();
+        assert_eq!(
+            keys.len(),
+            1,
+            "the JWKS does not publish the one key: {jwks}"
+        );
+        let key = &keys[0];
+        let (n, e) = (
+            key["n"].as_str().unwrap_or(""),
+            key["e"].as_str().unwrap_or(""),
+        );
+        // RFC 7638: SHA-256 over the required members, lexicographic, no spaces.
+        let thumbprint = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            sha2::Sha256::digest(format!(r#"{{"e":"{e}","kty":"RSA","n":"{n}"}}"#).as_bytes()),
+        );
+        assert_eq!(key["kty"], "RSA");
+        assert_eq!(key["alg"], "RS256");
+        assert_eq!(key["use"], "sig");
+        assert_eq!(
+            key["kid"].as_str(),
+            Some(thumbprint.as_str()),
+            "the kid is not the key's thumbprint"
+        );
+        assert_eq!(issuer.kid(), thumbprint);
+        assert_eq!(
+            header.kid.as_deref(),
+            Some(thumbprint.as_str()),
+            "the token names no kid, or another"
+        );
+
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_issuer(&["https://api.example.test"]);
+        validation.set_audience(&["aegis-agents"]);
+        let published = DecodingKey::from_rsa_components(n, e).expect("the published key");
+        decode::<ContextClaims>(&token, &published, &validation)
+            .expect("the token does not verify with the key the JWKS publishes");
+        assert_eq!(
+            DecodingKey::from_rsa_pem(TEST_RSA_PUBLIC_PEM.as_bytes()).is_ok(),
+            true
+        );
+    }
     use crate::infrastructure::seal::envelope::AudienceClaim;
 
     // Minimal 2048-bit RSA key pair for testing only – never use in production.

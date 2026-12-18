@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
+use axum::http::header;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
@@ -1917,3 +1918,13 @@ mod listing_credential_tests {
 #[cfg(test)]
 #[path = "deny_by_default_orchestrator_2_seal_tests.rs"]
 mod deny_by_default_orchestrator_2_seal_tests;
+
+/// `GET /v1/seal/jwks`: the key this node signs SEAL security tokens with,
+/// as a JWKS (the JWKS roll). Unauthenticated: public keys, read by the SEAL
+/// gateway and by every service that verifies this deployment's tokens.
+pub(crate) async fn seal_jwks_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "public, max-age=300")],
+        Json(state.seal_jwks.as_ref().clone()),
+    )
+}
