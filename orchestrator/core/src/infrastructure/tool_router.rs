@@ -2217,10 +2217,6 @@ impl ToolRouter {
                     "enum": ["tenant", "user"],
                     "description": "Target scope (default: tenant)."
                 },
-                "user_id": {
-                    "type": "string",
-                    "description": "Owner user ID when demoting to user scope."
-                },
                 "tenant_id": {
                     "type": "string",
                     "description": "Optional tenant identifier. Defaults to the local tenant."

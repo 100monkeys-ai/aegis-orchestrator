@@ -55,6 +55,11 @@ pub(crate) struct AppState {
     pub(crate) start_workflow_execution_use_case: Arc<StandardStartWorkflowExecutionUseCase>,
     pub(crate) workflow_repo: Arc<dyn WorkflowRepository>,
     pub(crate) workflow_execution_repo: Arc<dyn WorkflowExecutionRepository>,
+    /// Where every global workflow or agent write is recorded:
+    /// `admin_audit_log` with a database, in process without one (AEGIS
+    /// security-audits/020).
+    pub(crate) global_scope_audit:
+        Arc<dyn aegis_orchestrator_core::domain::global_scope::GlobalScopeAuditSink>,
     pub(crate) workflow_scope_service:
         Arc<aegis_orchestrator_core::application::workflow_scope::WorkflowScopeService>,
     pub(crate) agent_scope_service:

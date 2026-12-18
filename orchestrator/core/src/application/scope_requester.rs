@@ -10,20 +10,10 @@ use crate::domain::tenant::TenantId;
 /// Requester identity for authorization checks.
 pub struct ScopeChangeRequester {
     pub user_id: String,
-    pub roles: Vec<String>,
     pub tenant_id: TenantId,
-}
-
-impl ScopeChangeRequester {
-    pub fn has_role(&self, role: &str) -> bool {
-        self.roles.iter().any(|r| r == role)
-    }
-
-    pub fn is_operator_or_admin(&self) -> bool {
-        self.has_role("aegis:operator") || self.has_role("aegis:admin")
-    }
-
-    pub fn is_tenant_admin(&self) -> bool {
-        self.has_role("tenant:admin") || self.is_operator_or_admin()
-    }
+    /// Whether the authenticated identity is an operator (AEGIS
+    /// security-audits/020). Set only from the identity the request was
+    /// authenticated as, never from a role a caller names: a scope change to
+    /// or from global is an operator's alone.
+    pub operator: bool,
 }

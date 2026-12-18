@@ -16,7 +16,10 @@ use aegis_orchestrator_core::application::register_workflow::RegisterWorkflowUse
 use aegis_orchestrator_core::application::start_workflow_execution::{
     StartWorkflowExecutionRequest, StartWorkflowExecutionUseCase,
 };
-use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
+use aegis_orchestrator_core::domain::global_scope::{
+    append_after_write, GlobalScopeAction, GlobalScopeAuditRow,
+};
+use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
@@ -33,6 +36,53 @@ pub(crate) struct RegisterWorkflowQuery {
 }
 
 /// POST /v1/workflows/temporal/register - Register a workflow with Temporal
+/// The tenant and scope a registration writes: `scope=global` writes the
+/// platform-wide row, an operator's alone (AEGIS security-audits/020);
+/// anything else writes the caller's tenant.
+fn register_target(
+    scope: Option<&str>,
+    identity: Option<&UserIdentity>,
+    workspace: Option<&TenantId>,
+) -> Result<
+    (
+        TenantId,
+        aegis_orchestrator_core::domain::workflow::WorkflowScope,
+    ),
+    (StatusCode, Json<serde_json::Value>),
+> {
+    use aegis_orchestrator_core::domain::workflow::WorkflowScope;
+    if scope == Some("global") {
+        super::refuse_global_write(true, identity)?;
+        return Ok((TenantId::system(), WorkflowScope::Global));
+    }
+    Ok((
+        tenant_for_request(identity, workspace),
+        WorkflowScope::Tenant,
+    ))
+}
+
+/// The audit row of a registration that wrote a global workflow, a new row
+/// or an overwrite (AEGIS security-audits/020); `None` for a tenant's own.
+fn global_register_audit_row(
+    identity: Option<&UserIdentity>,
+    scope: &aegis_orchestrator_core::domain::workflow::WorkflowScope,
+    name: &str,
+    version: &str,
+    force: bool,
+) -> Option<GlobalScopeAuditRow> {
+    if *scope != aegis_orchestrator_core::domain::workflow::WorkflowScope::Global {
+        return None;
+    }
+    Some(GlobalScopeAuditRow::workflow(
+        identity.map(|i| i.sub.clone()).unwrap_or_default(),
+        GlobalScopeAction::WorkflowRegister,
+        name,
+        version,
+        force,
+        None,
+    ))
+}
+
 pub(crate) async fn register_temporal_workflow_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
@@ -47,16 +97,11 @@ pub(crate) async fn register_temporal_workflow_handler(
     // Resolve scope and tenant_id together before registration so the correct
     // values are baked into domain_json at INSERT time. The post-hoc update_scope
     // pattern is removed because it left domain_json with the wrong scope.
-    let (tenant_id, scope) = match query.scope.as_deref() {
-        Some("global") => (TenantId::system(), WorkflowScope::Global),
-        _ => (
-            tenant_for_request(
-                identity.as_ref().map(|identity| &identity.0),
-                workspace.as_ref().map(|w| &w.0),
-            ),
-            WorkflowScope::Tenant,
-        ),
-    };
+    let (tenant_id, scope) = register_target(
+        query.scope.as_deref(),
+        identity.as_ref().map(|identity| &identity.0),
+        workspace.as_ref().map(|w| &w.0),
+    )?;
 
     // The manifest's `spec.profile`, when it parses; one that does not is
     // refused by the registration with its own sentence.
@@ -80,10 +125,21 @@ pub(crate) async fn register_temporal_workflow_handler(
 
     match state
         .register_workflow_use_case
-        .register_workflow_for_tenant(&tenant_id, &body, query.force, scope)
+        .register_workflow_for_tenant(&tenant_id, &body, query.force, scope.clone())
         .await
     {
-        Ok(res) => Ok((StatusCode::OK, Json(res)).into_response()),
+        Ok(res) => {
+            if let Some(row) = global_register_audit_row(
+                identity.as_ref().map(|identity| &identity.0),
+                &scope,
+                &res.name,
+                &res.version,
+                query.force,
+            ) {
+                append_after_write(state.global_scope_audit.as_ref(), row).await;
+            }
+            Ok((StatusCode::OK, Json(res)).into_response())
+        }
         Err(e) => Ok((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -587,29 +643,12 @@ pub(crate) async fn update_workflow_scope_handler(
     Json(body): Json<serde_json::Value>,
 ) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
     scope_guard.require("workflow:deploy")?;
-    use aegis_orchestrator_core::application::workflow_scope::ScopeChangeRequester;
     use aegis_orchestrator_core::domain::workflow::WorkflowScope;
 
     let tenant_id = tenant_for_request(
         identity.as_ref().map(|identity| &identity.0),
         workspace.as_ref().map(|w| &w.0),
     );
-    let user_id = identity
-        .as_ref()
-        .map(|ext| ext.0.sub.clone())
-        .unwrap_or_default();
-
-    // Derive roles from identity kind
-    let roles: Vec<String> = identity
-        .as_ref()
-        .map(|ext| match &ext.0.identity_kind {
-            IdentityKind::Operator { aegis_role } => vec![aegis_role.as_claim_str().to_string()],
-            IdentityKind::ServiceAccount { .. } => vec!["aegis:operator".to_string()],
-            IdentityKind::TenantUser { .. } => vec!["tenant:admin".to_string()],
-            _ => vec!["user".to_string()],
-        })
-        .unwrap_or_else(|| vec!["aegis:operator".to_string()]); // local daemon defaults to operator
-
     // Parse target_scope from body
     let target_scope_str = match body.get("target_scope").and_then(|v| v.as_str()) {
         Some(s) => s.to_string(),
@@ -666,14 +705,19 @@ pub(crate) async fn update_workflow_scope_handler(
         }
     };
 
+    // Every scope change is to or from global: an operator's alone (AEGIS
+    // security-audits/020).
+    super::refuse_global_write(
+        matches!(target_scope, WorkflowScope::Global)
+            || matches!(workflow.scope, WorkflowScope::Global),
+        identity.as_ref().map(|identity| &identity.0),
+    )?;
+
     let previous_scope = workflow.scope.to_string();
     let workflow_id = workflow.id;
 
-    let requester = ScopeChangeRequester {
-        user_id,
-        roles,
-        tenant_id,
-    };
+    let requester =
+        super::scope_change_requester(identity.as_ref().map(|identity| &identity.0), tenant_id);
 
     match state
         .workflow_scope_service
@@ -829,5 +873,70 @@ mod tests {
 
         assert_eq!(resolved.as_str(), "acme");
         assert_eq!(request.tenant_id.as_ref().unwrap().as_str(), "acme");
+    }
+}
+
+/// AEGIS security-audits/020: `POST /v1/workflows?scope=global` and
+/// `POST /v1/workflows/{name}/scope` write a global workflow for an operator
+/// alone, and each global registration is recorded.
+#[cfg(test)]
+mod global_scope_tests {
+    use super::*;
+    use crate::daemon::handlers::global_scope_identities::{
+        assert_refused, non_operators, operator,
+    };
+    use aegis_orchestrator_core::domain::global_scope::GlobalScopeAction;
+    use aegis_orchestrator_core::domain::workflow::WorkflowScope;
+
+    #[test]
+    fn registering_with_scope_global_is_refused_to_every_non_operator() {
+        for who in non_operators() {
+            assert_refused(
+                register_target(Some("global"), who.as_ref(), None).expect_err("refused"),
+            );
+        }
+    }
+
+    #[test]
+    fn an_operator_registers_with_scope_global_in_the_system_tenant() {
+        let (tenant, scope) =
+            register_target(Some("global"), Some(&operator()), None).expect("an operator");
+        assert!(tenant.is_system());
+        assert_eq!(scope, WorkflowScope::Global);
+    }
+
+    #[test]
+    fn anyone_registers_in_their_own_tenant() {
+        for who in non_operators().into_iter().chain([Some(operator())]) {
+            let (_, scope) = register_target(None, who.as_ref(), None).expect("own tenant");
+            assert_eq!(scope, WorkflowScope::Tenant);
+        }
+    }
+
+    #[test]
+    fn a_global_registration_is_recorded_with_its_writer_version_and_force() {
+        let row = global_register_audit_row(
+            Some(&operator()),
+            &WorkflowScope::Global,
+            "builtin-workflow-generator",
+            "1.0.0",
+            true,
+        )
+        .expect("a global registration is recorded");
+        assert_eq!(row.actor_id, "sub-1");
+        assert_eq!(row.action, GlobalScopeAction::WorkflowRegister);
+        assert_eq!(
+            row.target_resource,
+            "workflow:builtin-workflow-generator@1.0.0"
+        );
+        assert_eq!(row.after_state["force"], true);
+        assert!(global_register_audit_row(
+            Some(&operator()),
+            &WorkflowScope::Tenant,
+            "mine",
+            "1.0.0",
+            false
+        )
+        .is_none());
     }
 }

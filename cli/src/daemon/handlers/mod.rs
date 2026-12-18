@@ -200,6 +200,41 @@ pub(crate) fn is_operator(identity: Option<&UserIdentity>) -> bool {
     )
 }
 
+/// Refuse a request that writes a global workflow or agent unless its
+/// identity is an operator (AEGIS security-audits/020): 403 with
+/// [`GLOBAL_SCOPE_OPERATOR_ONLY`]. A tenant user, a consumer user, a service
+/// account and a request with no identity are each refused.
+///
+/// [`GLOBAL_SCOPE_OPERATOR_ONLY`]: aegis_orchestrator_core::domain::global_scope::GLOBAL_SCOPE_OPERATOR_ONLY
+pub(crate) fn refuse_global_write(
+    writes_global: bool,
+    identity: Option<&UserIdentity>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    aegis_orchestrator_core::domain::global_scope::refuse_global_write_unless_operator(
+        writes_global,
+        is_operator(identity),
+    )
+    .map_err(|sentence| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": sentence})),
+        )
+    })
+}
+
+/// The requester of a REST scope change: whether it is an operator comes
+/// from the authenticated identity alone (AEGIS security-audits/020).
+pub(crate) fn scope_change_requester(
+    identity: Option<&UserIdentity>,
+    tenant_id: TenantId,
+) -> aegis_orchestrator_core::application::scope_requester::ScopeChangeRequester {
+    aegis_orchestrator_core::application::scope_requester::ScopeChangeRequester {
+        user_id: identity.map(|i| i.sub.clone()).unwrap_or_default(),
+        tenant_id,
+        operator: is_operator(identity),
+    }
+}
+
 /// An agent or workflow saved with a `profile` names one of its saver's
 /// own, and a platform-wide one names none (AEGIS ADR-140 Updates,
 /// 2026-12-13, D-b revised item 4 (d)): refused with the sentence, 400,
@@ -468,5 +503,89 @@ mod tests {
             tenant_for_request(Some(&person), Some(&TenantId::system())),
             own
         );
+    }
+}
+
+/// AEGIS security-audits/020: every route that writes a global workflow or
+/// agent refuses a non-operator with 403 and the sentence.
+#[cfg(test)]
+pub(crate) mod global_scope_identities {
+    use super::*;
+    use aegis_orchestrator_core::domain::iam::AegisRole;
+
+    fn identity(kind: IdentityKind) -> UserIdentity {
+        UserIdentity {
+            sub: "sub-1".to_string(),
+            realm_slug: "realm".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: kind,
+        }
+    }
+
+    pub(crate) fn operator() -> UserIdentity {
+        identity(IdentityKind::Operator {
+            aegis_role: AegisRole::Operator,
+        })
+    }
+
+    pub(crate) fn service_account() -> UserIdentity {
+        identity(IdentityKind::ServiceAccount {
+            client_id: "zaru-backend".to_string(),
+        })
+    }
+
+    pub(crate) fn tenant_user() -> UserIdentity {
+        identity(IdentityKind::TenantUser {
+            tenant_slug: "acme".to_string(),
+        })
+    }
+
+    pub(crate) fn consumer() -> UserIdentity {
+        identity(IdentityKind::ConsumerUser {
+            zaru_tier: ZaruTier::Free,
+            tenant_id: TenantId::from_realm_slug("u-1").unwrap(),
+        })
+    }
+
+    /// Every identity that is not an operator, and no identity.
+    pub(crate) fn non_operators() -> Vec<Option<UserIdentity>> {
+        vec![
+            Some(consumer()),
+            Some(tenant_user()),
+            Some(service_account()),
+            None,
+        ]
+    }
+
+    /// The refusal is 403 with the sentence.
+    pub(crate) fn assert_refused(refusal: (StatusCode, Json<serde_json::Value>)) {
+        assert_eq!(refusal.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            refusal.1 .0["error"],
+            aegis_orchestrator_core::domain::global_scope::GLOBAL_SCOPE_OPERATOR_ONLY
+        );
+    }
+
+    #[test]
+    fn a_global_write_is_refused_to_every_non_operator() {
+        for who in non_operators() {
+            assert_refused(refuse_global_write(true, who.as_ref()).expect_err("refused"));
+        }
+        refuse_global_write(true, Some(&operator())).expect("an operator writes global");
+        refuse_global_write(false, Some(&consumer())).expect("anyone writes their own tenant");
+    }
+
+    #[test]
+    fn a_scope_change_requester_is_an_operator_only_by_identity() {
+        let tenant = TenantId::from_realm_slug("u-1").unwrap();
+        for who in non_operators() {
+            assert!(
+                !scope_change_requester(who.as_ref(), tenant.clone()).operator,
+                "{who:?}"
+            );
+        }
+        assert!(scope_change_requester(Some(&operator()), tenant).operator);
     }
 }

@@ -254,6 +254,7 @@ impl ToolInvocationService {
             register_workflow_use_case: None,
             validation_service: None,
             workflow_repository: None,
+            global_scope_audit: None,
             workflow_execution_repo: None,
             start_workflow_execution_use_case: None,
             generated_manifests_root: None,
@@ -789,6 +790,16 @@ impl ToolInvocationService {
         workflow_repository: Arc<dyn crate::domain::repository::WorkflowRepository>,
     ) -> Self {
         self.workflow_repository = Some(workflow_repository);
+        self
+    }
+
+    /// Record every change `aegis.workflow.promote` and `demote` make to or
+    /// from global in `sink` (AEGIS security-audits/020).
+    pub fn with_global_scope_audit(
+        mut self,
+        sink: Arc<dyn crate::domain::global_scope::GlobalScopeAuditSink>,
+    ) -> Self {
+        self.global_scope_audit = Some(sink);
         self
     }
 
@@ -3992,12 +4003,22 @@ impl ToolInvocationService {
                     .await,
             ),
             "aegis.workflow.promote" => Some(
-                self.invoke_aegis_workflow_promote_tool(args, security_context, tenant_scope)
-                    .await,
+                self.invoke_aegis_workflow_promote_tool(
+                    args,
+                    caller_identity,
+                    security_context,
+                    tenant_scope,
+                )
+                .await,
             ),
             "aegis.workflow.demote" => Some(
-                self.invoke_aegis_workflow_demote_tool(args, security_context, tenant_scope)
-                    .await,
+                self.invoke_aegis_workflow_demote_tool(
+                    args,
+                    caller_identity,
+                    security_context,
+                    tenant_scope,
+                )
+                .await,
             ),
             "aegis.workflow.export" => Some(
                 self.invoke_aegis_workflow_export_tool(args, tenant_scope)

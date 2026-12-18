@@ -89,4 +89,13 @@ impl TenantScope {
     pub fn may_delegate(&self) -> bool {
         matches!(self.identity_kind, IdentityKind::ServiceAccount { .. })
     }
+
+    /// Whether the dispatch was authenticated as an operator: an operator
+    /// identity, or a SEAL session attested by an operator-escalated API key
+    /// (AEGIS ADR-129 D17). Only an operator writes a global workflow or agent
+    /// (AEGIS security-audits/020); a service account is not one.
+    pub fn is_operator(&self) -> bool {
+        matches!(self.identity_kind, IdentityKind::Operator { .. })
+            || self.operator_escalation.is_some()
+    }
 }
