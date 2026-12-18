@@ -69,6 +69,48 @@ impl Default for FleetDispatchPolicy {
     }
 }
 
+/// A fleet call's dispatch choices as a caller names them, the same over
+/// REST and through `aegis.edge.fleet.invoke`: `mode` is `sequential`
+/// (default), `parallel` or `rolling` (with `batch`); `failure_policy` is
+/// `fail-fast` (default), `continue` or `stop-after` (with `stop_after`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FleetPolicyChoice {
+    pub mode: Option<String>,
+    pub batch: Option<usize>,
+    pub max_concurrency: Option<usize>,
+    pub failure_policy: Option<String>,
+    pub stop_after: Option<usize>,
+    pub require_min_targets: Option<usize>,
+    pub deadline_secs: Option<u64>,
+}
+
+impl FleetDispatchPolicy {
+    /// The policy `choice` names; what it leaves out is the default.
+    pub fn from_choice(choice: &FleetPolicyChoice) -> Self {
+        let default = Self::default();
+        Self {
+            mode: match choice.mode.as_deref() {
+                Some("parallel") => FleetMode::Parallel,
+                Some("rolling") => FleetMode::Rolling {
+                    batch: choice.batch.unwrap_or(1).max(1),
+                },
+                _ => default.mode,
+            },
+            max_concurrency: choice.max_concurrency,
+            failure_policy: match choice.failure_policy.as_deref() {
+                Some("continue") => FailurePolicy::ContinueOnError,
+                Some("stop-after") => FailurePolicy::StopAfter(choice.stop_after.unwrap_or(1)),
+                _ => default.failure_policy,
+            },
+            require_min_targets: choice.require_min_targets,
+            per_target_deadline: choice
+                .deadline_secs
+                .map(Duration::from_secs)
+                .unwrap_or(default.per_target_deadline),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SkipReason {
     Disconnected,
@@ -118,6 +160,37 @@ pub struct FleetExecutionResult {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_fleet_policy_is_read_from_its_choices() {
+        let choice: FleetPolicyChoice = serde_json::from_value(serde_json::json!({
+            "mode": "rolling", "batch": 3, "max_concurrency": 2,
+            "failure_policy": "stop-after", "stop_after": 4,
+            "require_min_targets": 5, "deadline_secs": 9,
+        }))
+        .unwrap();
+        let policy = FleetDispatchPolicy::from_choice(&choice);
+        assert_eq!(policy.mode, FleetMode::Rolling { batch: 3 });
+        assert_eq!(policy.max_concurrency, Some(2));
+        assert_eq!(policy.failure_policy, FailurePolicy::StopAfter(4));
+        assert_eq!(policy.require_min_targets, Some(5));
+        assert_eq!(policy.per_target_deadline, Duration::from_secs(9));
+
+        let parallel = FleetDispatchPolicy::from_choice(&FleetPolicyChoice {
+            mode: Some("parallel".into()),
+            failure_policy: Some("continue".into()),
+            ..FleetPolicyChoice::default()
+        });
+        assert_eq!(parallel.mode, FleetMode::Parallel);
+        assert_eq!(parallel.failure_policy, FailurePolicy::ContinueOnError);
+
+        let unchosen = FleetDispatchPolicy::from_choice(&FleetPolicyChoice::default());
+        let default = FleetDispatchPolicy::default();
+        assert_eq!(unchosen.mode, default.mode);
+        assert_eq!(unchosen.failure_policy, default.failure_policy);
+        assert_eq!(unchosen.per_target_deadline, default.per_target_deadline);
+    }
+
     use super::*;
 
     #[test]
