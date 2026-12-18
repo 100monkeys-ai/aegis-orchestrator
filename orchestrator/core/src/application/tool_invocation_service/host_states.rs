@@ -396,6 +396,7 @@ impl ToolInvocationService {
                         profile_id,
                         contexts: None,
                         contract: self.tool_router.approval_contract(tool),
+                        profile_bounds: &[],
                     })
                     .await
                 {

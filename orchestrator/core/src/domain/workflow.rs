@@ -859,6 +859,14 @@ pub struct WorkflowSpec {
     /// another number is refused before anything is held. `None`: any number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repositories: Option<u32>,
+
+    /// One of the author's profiles, by id, bounding every run of this
+    /// workflow (AEGIS ADR-140 Updates, 2026-12-13, D-b revised item 4
+    /// (d)): a run may use only what both this profile and the profile it
+    /// was started on allow; a start by someone who does not own it is
+    /// refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<uuid::Uuid>,
 }
 
 /// The volume name by which a ContainerRun step mounts its run's repository
@@ -2321,6 +2329,7 @@ mod tests {
                 max_total_transitions: None,
                 default_schedule: None,
                 repositories: None,
+                profile: None,
             },
             created_at: Utc::now(),
             updated_at: None,
@@ -2358,6 +2367,7 @@ mod tests {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -2400,6 +2410,7 @@ mod tests {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -2455,6 +2466,7 @@ mod tests {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -2520,6 +2532,7 @@ mod tests {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -2579,6 +2592,7 @@ mod tests {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -2623,6 +2637,7 @@ mod tests {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_err());
@@ -2668,6 +2683,7 @@ mod tests {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_err());
@@ -2713,6 +2729,7 @@ mod tests {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_ok());
@@ -2753,6 +2770,7 @@ mod tests {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_ok());
@@ -2798,6 +2816,7 @@ mod tests {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         };
 
         let workflow = Workflow::new(metadata, spec).expect("valid workflow");
@@ -2849,6 +2868,7 @@ mod tests {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         };
 
         let workflow = Workflow::new(metadata, spec).expect("valid workflow");

@@ -35,6 +35,7 @@ fn execution_id_returns_some_for_execution_started() {
         execution_id: eid,
         agent_id: aid,
         started_at: Utc::now(),
+        connections_dropped: Vec::new(),
     });
     assert_eq!(event.execution_id(), Some(eid));
 }
@@ -119,6 +120,7 @@ fn execution_id_returns_some_for_workflow_execution_started() {
         execution_id: eid,
         workflow_id: wid,
         started_at: Utc::now(),
+        connections_dropped: Vec::new(),
     });
     assert_eq!(event.execution_id(), Some(eid));
 }
@@ -223,6 +225,7 @@ fn agent_id_returns_some_for_execution_started() {
         execution_id: eid,
         agent_id: aid,
         started_at: Utc::now(),
+        connections_dropped: Vec::new(),
     });
     assert_eq!(event.agent_id(), Some(aid));
 }
@@ -284,6 +287,7 @@ fn execution_event_started_serde_roundtrip() {
         execution_id: eid,
         agent_id: aid,
         started_at: Utc::now(),
+        connections_dropped: Vec::new(),
     };
     let json = serde_json::to_string(&event).unwrap();
     let deser: ExecutionEvent = serde_json::from_str(&json).unwrap();
@@ -1088,6 +1092,7 @@ async fn event_bus_publish_and_receive_execution_event() {
         execution_id: eid,
         agent_id: aid,
         started_at: Utc::now(),
+        connections_dropped: Vec::new(),
     });
 
     let event = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
@@ -1121,6 +1126,7 @@ async fn event_bus_filters_by_execution_id() {
         execution_id: eid_other,
         agent_id: aid,
         started_at: Utc::now(),
+        connections_dropped: Vec::new(),
     });
 
     // Publish the target event.

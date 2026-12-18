@@ -12,18 +12,26 @@ const STARTING_TOOLS: [&str; 5] = [
     "aegis.workflow.run",
 ];
 
-/// The tools that start a run or store a profile on a run or schedule: a
-/// call of one may name no profile other than the one it runs under.
-const PROFILE_STORING_TOOLS: [&str; 8] = [
-    "aegis.task.execute",
-    "aegis.agent.generate",
-    "aegis.execute.intent",
-    "aegis.workflow.generate",
-    "aegis.workflow.run",
-    "aegis.goal.create",
-    "aegis.schedule.create",
-    "aegis.schedule.update",
+/// The tools that save an agent or workflow definition, whose `profile`
+/// must be one of the saver's own.
+const DEFINITION_SAVING_TOOLS: [&str; 4] = [
+    "aegis.agent.create",
+    "aegis.agent.update",
+    "aegis.workflow.create",
+    "aegis.workflow.update",
 ];
+
+/// The `spec.profile` a call's `manifest_yaml` names, if it is one profile
+/// id; a manifest that does not parse is left for the tool to refuse.
+fn manifest_profile(args: &Value) -> Option<uuid::Uuid> {
+    let yaml = args.get("manifest_yaml")?.as_str()?;
+    let manifest: Value = serde_yaml::from_str(yaml).ok()?;
+    manifest
+        .get("spec")?
+        .get(crate::domain::execution::PROFILE_INPUT_KEY)?
+        .as_str()
+        .and_then(|profile| uuid::Uuid::parse_str(profile).ok())
+}
 
 /// A call's conversation as the gate and a starting tool each take it
 /// (ADR-126, Update of 2026-10-07 (2), clauses 2, 3, 3a, 3b and 3d).
@@ -1724,19 +1732,21 @@ impl ToolInvocationService {
         // tool is admitted only when both admit it, so the call's
         // `_meta.profile` only narrows the key's (AEGIS ADR-140 Updates,
         // 2026-12-13, D-b revised item 1 (a)).
-        let run_profile = self
-            .profile_of_call(execution_id, call_profile, caller_identity)
+        let (run_chain, run_person, in_run) = self
+            .chain_of_call(execution_id, call_profile, caller_identity)
             .await;
-        let key_check = key_profile
-            .filter(|key| run_profile.as_ref().map(|(profile, _, _)| profile) != Some(key))
-            .map(|key| {
-                (
-                    key,
-                    crate::application::execution::person_sub(caller_identity),
-                    false,
-                )
-            });
-        for (profile, person, in_run) in run_profile.iter().chain(key_check.iter()) {
+        let caller_person = crate::application::execution::person_sub(caller_identity);
+        let checks: Vec<(uuid::Uuid, Option<String>, bool)> = run_chain
+            .all()
+            .into_iter()
+            .map(|profile| (profile, run_person.clone(), in_run))
+            .chain(
+                key_profile
+                    .filter(|key| !run_chain.all().contains(key))
+                    .map(|key| (key, caller_person.clone(), false)),
+            )
+            .collect();
+        for (profile, person, in_run) in &checks {
             if let Err(refused) = self
                 .admit_by_profile(
                     tenant_id,
@@ -1778,26 +1788,77 @@ impl ToolInvocationService {
                 return Err(refused.into_error(*profile, *in_run));
             }
         }
-        // A call that starts a run or stores a profile may not name a
-        // profile other than the one it runs under (the key's or
-        // connection's, and the run's when made in a profiled run), nor its
-        // own connections. A run or schedule keeps one profile or its own
-        // connections, so naming either would replace the governing profile
-        // instead of narrowing it. Refused before anything is stored, held
-        // or asked.
-        if PROFILE_STORING_TOOLS.contains(&tool_name.as_str()) {
-            let governing: Vec<uuid::Uuid> = key_profile
-                .into_iter()
-                .chain(
-                    run_profile
-                        .as_ref()
-                        .filter(|(_, _, in_run)| *in_run)
-                        .map(|(profile, _, _)| *profile),
-                )
-                .collect();
-            if let Some(sentence) = self
-                .another_choice_named(tenant_id, caller_identity, &governing, call_profile, &args)
-                .await
+        // Every profile governing the call: the run's (or the call's
+        // `_meta.profile`), bounded by its key's or connection's. A run or
+        // schedule the call starts or stores carries them all, so it is
+        // never wider than the call (AEGIS ADR-140 Updates, 2026-12-13, D-b
+        // revised item 4 (d)).
+        let run_chain = run_chain.narrowed_by(key_profile);
+        // A starting call naming its own connections names only some of
+        // its profiles' (D10, relaxed): one outside them is refused with
+        // the profile named, before anything is held or asked.
+        if STARTING_TOOLS.contains(&tool_name.as_str()) {
+            let named = args
+                .get(crate::domain::execution::PROFILE_INPUT_KEY)
+                .and_then(|value| crate::domain::execution::read_profile_value(value).ok());
+            // The definition the call starts is part of the chain too, so
+            // a connection its own profile does not hold is refused here,
+            // naming it, before anything starts or asks its person.
+            let definition = self
+                .definition_profile_of(&tool_name, &args, tenant_id)
+                .await;
+            let chain = run_chain.clone().chosen(named).narrowed_by(definition);
+            let person = if in_run {
+                run_person.clone()
+            } else {
+                caller_person.clone()
+            };
+            let outside = crate::application::profile_chain::contexts_outside_chain(
+                self.run_profiles.as_deref(),
+                tenant_id,
+                person.as_deref(),
+                &chain,
+                args.get(crate::domain::execution::CONTEXTS_INPUT_KEY),
+            )
+            .await;
+            let refusal = match outside {
+                Ok(None) => None,
+                Ok(Some(sentence)) => Some(SealSessionError::InvalidArguments(sentence)),
+                Err(crate::application::profile_chain::ChainRefusal::Refused(sentence)) => {
+                    Some(SealSessionError::InvalidArguments(sentence))
+                }
+                Err(crate::application::profile_chain::ChainRefusal::Failed(reason)) => {
+                    Some(SealSessionError::InternalError(reason))
+                }
+            };
+            if let Some(refusal) = refusal {
+                self.publish_invocation_failed(
+                    invocation_id,
+                    execution_id,
+                    *agent_id,
+                    refusal.to_string(),
+                );
+                return Err(refusal);
+            }
+        }
+        // An agent or workflow saved with a profile names one of its
+        // saver's own (AEGIS ADR-140 Updates, 2026-12-13, D-b revised item
+        // 4 (d)); a definition a tool saves is the tenant's, never
+        // platform-wide.
+        if DEFINITION_SAVING_TOOLS.contains(&tool_name.as_str()) {
+            let person = if in_run {
+                run_person.clone()
+            } else {
+                caller_person.clone()
+            };
+            if let Err(sentence) = crate::application::profile_chain::check_definition_profile(
+                self.run_profiles.as_deref(),
+                tenant_id,
+                person.as_deref(),
+                manifest_profile(&args),
+                false,
+            )
+            .await
             {
                 self.publish_invocation_failed(
                     invocation_id,
@@ -1808,7 +1869,6 @@ impl ToolInvocationService {
                 return Err(SealSessionError::InvalidArguments(sentence));
             }
         }
-        let run_profile = run_profile.map(|(profile, _, _)| profile);
 
         // --- A gated mail tool's mailbox, admitted before the gate (AEGIS
         // ADR-125's Update of 2026-10-07 (3) clause 11) ---
@@ -1966,7 +2026,7 @@ impl ToolInvocationService {
                 // a call of an execution with a record (its record governs)
                 // and a call on a profile (the profile stands for it, AEGIS
                 // ADR-140 D10) keep none.
-                let contexts = match (call_contexts, run_profile) {
+                let contexts = match (call_contexts, run_chain.primary()) {
                     (Some(contexts), None) => match self
                         .execution_service
                         .get_execution_unscoped(execution_id)
@@ -1989,9 +2049,10 @@ impl ToolInvocationService {
                         arguments: &args,
                         security_context_name: &security_context.name,
                         conversation_id,
-                        profile_id: run_profile,
+                        profile_id: run_chain.primary(),
                         contexts,
                         contract: own_contract.clone(),
+                        profile_bounds: run_chain.bounds(),
                     })
                     .await;
                 match gated {
@@ -2048,7 +2109,7 @@ impl ToolInvocationService {
                 started_at,
                 call_contexts,
                 started_conversation.as_deref(),
-                run_profile,
+                &run_chain,
             )
             .await;
         if let (Some(approval_id), Some(approvals)) = (auto_allowed, &self.tool_approval_service) {
@@ -2093,7 +2154,7 @@ impl ToolInvocationService {
         invocation_id: ToolInvocationId,
         started_at: Instant,
         call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
-        profile: Option<uuid::Uuid>,
+        profile: &crate::domain::execution::ProfileChain,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         self.dispatch_after_gate_choosing(
             agent_id,
@@ -2111,8 +2172,9 @@ impl ToolInvocationService {
             // ADR-126, Update of 2026-10-07 (2), clause 3c: a stored call
             // run on its user's approval starts with no conversation.
             None,
-            // The stored profile is the call's, as its `_meta.profile` was
-            // (AEGIS ADR-140 D6, D12).
+            // The stored profiles are the call's, as its `_meta.profile`
+            // and its key's were (AEGIS ADR-140 D6, D12; Updates,
+            // 2026-12-13).
             profile,
         )
         .await
@@ -2140,11 +2202,11 @@ impl ToolInvocationService {
         // Update of 2026-10-07 (2), clauses 3 and 3b); `None` for every other
         // tool, inside an execution with a record, and on an approved re-run.
         started_conversation: Option<&str>,
-        // The profile the call carries (the run's, else its `_meta.profile`
-        // or its key's), which a starting tool choosing nothing itself
-        // starts its run on (AEGIS ADR-140 D6), and `aegis.schedule.create`
-        // takes as it takes `_meta.contexts`.
-        run_profile: Option<uuid::Uuid>,
+        // The profiles the call carries (the run's, else its
+        // `_meta.profile`, bounded by its key's), which a starting tool
+        // starts its run on (AEGIS ADR-140 D6; Updates, 2026-12-13), and
+        // `aegis.schedule.create` takes as it takes `_meta.contexts`.
+        run_chain: &crate::domain::execution::ProfileChain,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         let tenant_id = &tenant_scope.authenticated_tenant;
 
@@ -2446,7 +2508,7 @@ impl ToolInvocationService {
                 tenant_scope,
                 started_conversation,
                 call_contexts,
-                run_profile,
+                run_chain,
             )
             .await;
         if let Some(result) = aegis_result {
@@ -2709,100 +2771,52 @@ impl ToolInvocationService {
         }
     }
 
-    /// The profile a call carries and its person (AEGIS ADR-140 D7): for an
-    /// execution with a record, the record's `profile` and initiating
+    /// The profiles a call carries, their person, and whether they are a
+    /// run's (AEGIS ADR-140 D7; Updates, 2026-12-13): for an execution with
+    /// a record, the record's `profile` and `profile_bounds` and initiating
     /// person; for a session with no record, the call's `_meta.profile` and
     /// the caller.
-    async fn profile_of_call(
+    async fn chain_of_call(
         &self,
         execution_id: crate::domain::execution::ExecutionId,
         call_profile: Option<uuid::Uuid>,
         caller_identity: Option<&crate::domain::iam::UserIdentity>,
-    ) -> Option<(uuid::Uuid, Option<String>, bool)> {
+    ) -> (crate::domain::execution::ProfileChain, Option<String>, bool) {
         match self
             .execution_service
             .get_execution_unscoped(execution_id)
             .await
         {
-            Ok(execution) => execution
-                .input
-                .profile()
-                .map(|profile| (profile, execution.initiating_user_sub.clone(), true)),
-            Err(_) => call_profile.map(|profile| {
-                (
-                    profile,
-                    crate::application::execution::person_sub(caller_identity),
-                    false,
-                )
-            }),
+            Ok(execution) => (
+                execution.input.profile_chain(),
+                execution.initiating_user_sub.clone(),
+                true,
+            ),
+            Err(_) => (
+                crate::domain::execution::ProfileChain::of(call_profile, []),
+                crate::application::execution::person_sub(caller_identity),
+                false,
+            ),
         }
     }
 
-    /// The refusal of a call naming a profile other than one it runs under
-    /// (`governing`): its `_meta.profile`, or its `profile` argument (a
-    /// value that is not one profile id names none); else of a call naming
-    /// its own non-empty `contexts`, which would leave the profile behind;
-    /// `None` when it names neither, or only governing profiles, or nothing
-    /// governs it.
-    async fn another_choice_named(
+    /// The bindings every profile of `chain` holds, each read as
+    /// `person`'s (AEGIS ADR-140 D6; Updates, 2026-12-13).
+    pub(super) async fn chain_contexts(
         &self,
         tenant_id: &TenantId,
-        caller_identity: Option<&crate::domain::iam::UserIdentity>,
-        governing: &[uuid::Uuid],
-        call_profile: Option<uuid::Uuid>,
-        args: &Value,
-    ) -> Option<String> {
-        let argument = args
-            .get(crate::domain::execution::PROFILE_INPUT_KEY)
-            .map(|value| crate::domain::execution::read_profile_value(value).ok());
-        let named: Vec<Option<uuid::Uuid>> =
-            call_profile.map(Some).into_iter().chain(argument).collect();
-        let runs_under = *governing.first()?;
-        let other = governing.iter().find_map(|runs_under| {
-            named
-                .iter()
-                .find(|named| **named != Some(*runs_under))
-                .map(|named| (*named, *runs_under))
-        });
-        // A run or schedule keeps a profile or its own connections, never
-        // both (ADR-140 D10), so any connections the call names would leave
-        // the profile behind.
-        let own_connections = crate::domain::execution::contexts_chosen(
-            args.get(crate::domain::execution::CONTEXTS_INPUT_KEY),
-        );
-        if other.is_none() && !own_connections {
-            return None;
+        person: Option<&str>,
+        chain: &crate::domain::execution::ProfileChain,
+    ) -> Result<crate::domain::execution::ExecutionContexts, SealSessionError> {
+        let mut held: Option<crate::domain::execution::ExecutionContexts> = None;
+        for profile in chain.all() {
+            let contexts = self.profile_contexts(tenant_id, person, profile).await?;
+            held = Some(match held {
+                Some(held) => held.narrowed_by(&contexts),
+                None => contexts,
+            });
         }
-        let person = crate::application::execution::person_sub(caller_identity);
-        let name = |id: uuid::Uuid| {
-            let person = person.clone();
-            async move {
-                let name = match self.run_profiles.as_ref() {
-                    Some(profiles) => profiles.name_of(tenant_id, person.as_deref(), id).await,
-                    None => None,
-                };
-                name.unwrap_or_else(|| id.to_string())
-            }
-        };
-        let Some((named, runs_under)) = other else {
-            let runs_under = name(runs_under).await;
-            return Some(format!(
-                "This call names its own connections, but it runs under profile \
-                 '{runs_under}'; a run or schedule it starts would leave that profile \
-                 behind. Leave 'contexts' out to use the connections of profile \
-                 '{runs_under}'."
-            ));
-        };
-        let runs_under = name(runs_under).await;
-        let named = match named {
-            Some(id) => format!("names profile '{}'", name(id).await),
-            None => "names no profile".to_string(),
-        };
-        Some(format!(
-            "This call {named}, but it runs under profile '{runs_under}'; a run or schedule \
-             it starts would keep only one of them. Leave the profile out, or name \
-             '{runs_under}'."
-        ))
+        Ok(held.unwrap_or_default())
     }
 
     /// A conversation call's `contexts` from its profile (AEGIS ADR-140 D6,
@@ -3686,16 +3700,17 @@ impl ToolInvocationService {
         // A conversation's choices from the call's payload (AEGIS ADR-132
         // S7), which `aegis.schedule.create` takes when it carries none.
         call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
-        run_profile: Option<uuid::Uuid>,
+        run_chain: &crate::domain::execution::ProfileChain,
     ) -> Option<Result<ToolInvocationResult, SealSessionError>> {
         // ADR-126, Update of 2026-10-07 (2), clauses 3 and 3a: a starting
         // tool's handler keeps, from its `args`, only the conversation
         // written here; whatever the call itself wrote there is removed.
         if STARTING_TOOLS.contains(&tool_name) {
             super::context_args::put_conversation(args, started_conversation);
-            // AEGIS ADR-140 D6: a start that chooses nothing itself starts
-            // its run on the profile the call carries.
-            super::context_args::give_profile(args, run_profile);
+            // AEGIS ADR-140 D6; Updates, 2026-12-13: a start runs on the
+            // profiles the call carries, and a profile it names itself is
+            // bounded by them.
+            super::context_args::give_profile(args, run_chain);
         }
         // AEGIS ADR-157 D2: the tenant's host state.
         if super::host_states::HOST_STATE_TOOLS.contains(&tool_name) {
@@ -3761,7 +3776,7 @@ impl ToolInvocationService {
                     caller_identity,
                     tenant_scope,
                     call_contexts,
-                    run_profile,
+                    run_chain,
                 )
                 .await,
             );

@@ -314,6 +314,7 @@ fn stub_agent(id: AgentId) -> Agent {
             output_handler: None,
             security_context: None,
             program: None,
+            profile: None,
         },
     };
     Agent {

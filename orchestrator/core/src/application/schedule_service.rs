@@ -128,6 +128,10 @@ pub struct ScheduleService {
     /// The owner's tier when a run starts (AEGIS ADR-081, Update of
     /// 2026-12-12). Unset on a node with no database: Free.
     person_tiers: Option<Arc<dyn crate::application::person_tier::PersonTiers>>,
+    /// The owner's profiles, read to refuse a schedule naming a connection
+    /// outside its profiles (AEGIS ADR-140 D10, relaxed by the Updates,
+    /// 2026-12-13). Unset on a node without profiles.
+    profiles: std::sync::OnceLock<Arc<dyn crate::application::profile_service::RunProfiles>>,
 }
 
 fn engine_spec(schedule: &Schedule) -> TemporalScheduleSpec {
@@ -155,6 +159,55 @@ impl ScheduleService {
             engine,
             runs,
             person_tiers: None,
+            profiles: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Read the owner's profiles when a schedule names its own connections
+    /// beside a profile.
+    pub fn with_profiles(
+        self,
+        profiles: Arc<dyn crate::application::profile_service::RunProfiles>,
+    ) -> Self {
+        self.set_profiles(profiles);
+        self
+    }
+
+    /// [`Self::with_profiles`] on a service already shared, as a node wires
+    /// its profiles after the schedule service is built; a second call
+    /// keeps the first.
+    pub fn set_profiles(
+        &self,
+        profiles: Arc<dyn crate::application::profile_service::RunProfiles>,
+    ) {
+        let _ = self.profiles.set(profiles);
+    }
+
+    /// AEGIS ADR-140 D10, relaxed (Updates, 2026-12-13): a schedule on a
+    /// profile may name a subset of its profiles' connections, read as its
+    /// owner's; one naming a connection outside them is refused with the
+    /// profile named, before anything is stored.
+    async fn refuse_connections_outside(&self, schedule: &Schedule) -> Result<(), ScheduleError> {
+        use crate::application::profile_chain::{contexts_outside_chain, ChainRefusal};
+        let chain = crate::domain::execution::ProfileChain::of(
+            schedule.profile_id,
+            schedule.profile_bounds.iter().copied(),
+        );
+        let profiles = self.profiles.get().map(|profiles| profiles.as_ref());
+        match contexts_outside_chain(
+            profiles,
+            &schedule.tenant_id,
+            Some(schedule.owner.sub.as_str()),
+            &chain,
+            schedule.contexts.as_ref(),
+        )
+        .await
+        {
+            Ok(None) => Ok(()),
+            Ok(Some(sentence)) | Err(ChainRefusal::Refused(sentence)) => {
+                Err(ScheduleError::Refused(sentence))
+            }
+            Err(ChainRefusal::Failed(reason)) => Err(ScheduleError::Repository(reason)),
         }
     }
 
@@ -249,6 +302,7 @@ impl ScheduleService {
     ) -> Result<ScheduleView, ScheduleError> {
         let schedule = Schedule::create(draft, owner, tenant.clone(), Utc::now())
             .map_err(ScheduleError::Refused)?;
+        self.refuse_connections_outside(&schedule).await?;
         let held = self.repo.list_for_owner(&schedule.owner.sub).await?;
         if held.len() >= MAX_SCHEDULES_PER_OWNER {
             return Err(ScheduleError::Refused(count_refusal()));
@@ -322,6 +376,7 @@ impl ScheduleService {
         let mut next = previous.clone();
         next.apply(patch, owner, Utc::now())
             .map_err(ScheduleError::Refused)?;
+        self.refuse_connections_outside(&next).await?;
         let spec = engine_spec(&next);
         let engine = self.engine.clone();
         let was_completed = previous.state == ScheduleState::Completed;

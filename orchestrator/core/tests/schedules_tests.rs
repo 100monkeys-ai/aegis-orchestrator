@@ -1258,6 +1258,7 @@ mod postgres {
     const MIGRATION_036: &str = include_str!("../../../cli/migrations/036_tool_approvals.sql");
     const MIGRATION_048: &str = include_str!("../../../cli/migrations/048_schedules.sql");
     const MIGRATION_050: &str = include_str!("../../../cli/migrations/050_profile_scoping.sql");
+    const MIGRATION_089: &str = include_str!("../../../cli/migrations/089_profile_bounds.sql");
 
     /// The two run tables as migration 001 made them, in the columns this
     /// migration touches.
@@ -1362,11 +1363,18 @@ mod postgres {
         assert!(wrong.is_empty(), "{wrong:#?}");
 
         // The store reads and writes the columns of every migration it
-        // ships: 050 adds `schedules.profile_id` (AEGIS ADR-140 D8).
+        // ships: 050 adds `schedules.profile_id` (AEGIS ADR-140 D8), 089
+        // its `profile_bounds`.
         pool.execute(MIGRATION_050).await.expect("migration 050");
+        pool.execute(MIGRATION_089).await.expect("migration 089");
+        pool.execute(MIGRATION_089)
+            .await
+            .expect("migration 089 applied a second time");
         let store = PostgresScheduleRepository::new(pool.clone());
         // Times at a whole second, as PostgreSQL keeps microseconds.
         let mut schedule = scheduled("agent", "mail-triage");
+        schedule.profile_id = Some(uuid::Uuid::new_v4());
+        schedule.profile_bounds = vec![uuid::Uuid::new_v4()];
         schedule.created_at = at(0);
         schedule.updated_at = at(0);
         store.insert(&schedule).await.expect("insert");
@@ -1409,8 +1417,10 @@ mod postgres {
 
 /// AEGIS ADR-140 D8, D10: a schedule saved with a profile fires a run whose
 /// input carries the profile and no contexts of its own (the start reads
-/// the profile as the owner's); one saved with a profile and contexts is
-/// refused with D10's sentence and nothing is stored.
+/// the profile as the owner's). One saved with a profile and contexts has
+/// them checked against the profile's own (D10, relaxed by the Updates,
+/// 2026-12-13): on a node that cannot read profiles it is refused and
+/// nothing is stored.
 #[tokio::test]
 async fn a_schedule_on_a_profile_fires_a_run_on_it_and_one_with_both_is_refused() {
     const PROFILE: &str = "2b7e4c1a-9d3f-4e5a-8b6c-7d8e9f0a1b2c";
@@ -1454,7 +1464,7 @@ async fn a_schedule_on_a_profile_fires_a_run_on_it_and_one_with_both_is_refused(
     starter.start(&schedule, &owner).await.expect("started");
     let started = executions.started.lock().unwrap();
     assert_eq!(
-        (refused.contains(aegis_orchestrator_core::domain::execution::PROFILE_WITH_CONTEXTS), started[0].1.input.clone()),
+        (refused.contains(aegis_orchestrator_core::domain::profile::UNAVAILABLE_REFUSAL), started[0].1.input.clone()),
         (
             true,
             json!({

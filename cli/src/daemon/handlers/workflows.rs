@@ -58,6 +58,26 @@ pub(crate) async fn register_temporal_workflow_handler(
         ),
     };
 
+    // The manifest's `spec.profile`, when it parses; one that does not is
+    // refused by the registration with its own sentence.
+    let profile = serde_yaml::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|manifest| {
+            manifest
+                .get("spec")?
+                .get("profile")?
+                .as_str()
+                .and_then(|profile| uuid::Uuid::parse_str(profile).ok())
+        });
+    super::refuse_definition_profile(
+        &state,
+        &tenant_id,
+        identity.as_ref().map(|identity| &identity.0),
+        profile,
+        matches!(scope, WorkflowScope::Global),
+    )
+    .await?;
+
     match state
         .register_workflow_use_case
         .register_workflow_for_tenant(&tenant_id, &body, query.force, scope)

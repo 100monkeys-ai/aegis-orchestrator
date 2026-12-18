@@ -1084,6 +1084,7 @@ impl ToolInvocationService {
                     session.zaru_tier.as_deref(),
                     session.operator_escalation.is_some(),
                     session.attested_by,
+                    None,
                 )
                 .await
             }
@@ -1106,6 +1107,7 @@ impl ToolInvocationService {
     /// D7); for an API key, only the families its profile names, listed with
     /// that profile's bindings and narrowed by its tools, and with no profile
     /// none (Zaru ADR-0071 D1, D3, D4).
+    #[allow(clippy::too_many_arguments)]
     pub async fn get_available_tools_for_person(
         &self,
         security_context_name: &str,
@@ -1114,6 +1116,10 @@ impl ToolInvocationService {
         tier: Option<&str>,
         escalated: bool,
         credential: crate::domain::seal_session::AttestingCredential,
+        // The profile a key's listing names beside the key's own (its
+        // `X-Zaru-Profile`), which narrows it as a call's `_meta.profile`
+        // does (AEGIS ADR-140 Updates, 2026-12-13, D-b revised item 4 (d)).
+        narrowed_by: Option<uuid::Uuid>,
     ) -> Result<Vec<crate::infrastructure::tool_router::ToolMetadata>, SealSessionError> {
         let mut tools = self
             .get_available_tools_for_context(security_context_name)
@@ -1134,7 +1140,8 @@ impl ToolInvocationService {
                     escalated,
                     tenant_id,
                     user_id,
-                    profile,
+                    crate::domain::execution::ProfileChain::of(profile, [])
+                        .narrowed_by(narrowed_by),
                     tools,
                 )
                 .await;
@@ -1213,10 +1220,11 @@ impl ToolInvocationService {
     }
 
     /// The listing of an API key (Zaru ADR-0071 D1, D3): `tools` less every
-    /// connection family `profile` does not name (all of them with no
+    /// connection family its profiles do not all name (all of them with no
     /// profile, or with one that can no longer be read), with the tools of
-    /// each remote server it names listed with its bindings, narrowed by
-    /// the profile's tools.
+    /// each remote server they name listed with the bindings every one
+    /// holds, narrowed by each profile's tools (AEGIS ADR-140 Updates,
+    /// 2026-12-13, D-b revised item 4 (d)).
     #[allow(clippy::too_many_arguments)]
     async fn tools_for_key(
         &self,
@@ -1225,16 +1233,13 @@ impl ToolInvocationService {
         escalated: bool,
         tenant_id: &TenantId,
         user_id: &str,
-        profile: Option<uuid::Uuid>,
+        chain: crate::domain::execution::ProfileChain,
         tools: Vec<crate::infrastructure::tool_router::ToolMetadata>,
     ) -> Result<Vec<crate::infrastructure::tool_router::ToolMetadata>, SealSessionError> {
-        let named = match profile {
-            Some(profile) => self
-                .profile_contexts(tenant_id, Some(user_id), profile)
-                .await
-                .unwrap_or_default(),
-            None => crate::domain::execution::ExecutionContexts::default(),
-        };
+        let named = self
+            .chain_contexts(tenant_id, Some(user_id), &chain)
+            .await
+            .unwrap_or_default();
         let names = |key: &str| {
             matches!(
                 named.server(key),
@@ -1296,7 +1301,7 @@ impl ToolInvocationService {
                 }
             }
         }
-        if let Some(profile) = profile {
+        for profile in chain.all() {
             self.narrow_by_profile(tenant_id, Some(user_id), profile, &mut kept)
                 .await;
         }

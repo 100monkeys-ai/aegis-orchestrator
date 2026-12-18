@@ -601,3 +601,55 @@ impl ToolInvocationService {
         }
     }
 }
+
+impl ToolInvocationService {
+    /// The profile of the definition a starting tool names (AEGIS ADR-140
+    /// Updates, 2026-12-13, D-b revised item 4 (d)): the agent
+    /// `aegis.task.execute` names, or the workflow `aegis.workflow.run`
+    /// names, resolved as the tool resolves it. `None` for any other tool,
+    /// for a definition with no profile, and for one not found, whose own
+    /// call then answers for itself.
+    pub(super) async fn definition_profile_of(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        tenant_id: &crate::domain::tenant::TenantId,
+    ) -> Option<uuid::Uuid> {
+        let version = args.get("version").and_then(|v| v.as_str());
+        match tool_name {
+            "aegis.task.execute" => {
+                let agent_ref = args.get("agent_id").and_then(|v| v.as_str())?;
+                let agent_id = if let Ok(uuid) = uuid::Uuid::parse_str(agent_ref) {
+                    crate::domain::agent::AgentId(uuid)
+                } else if let Some(version) = version {
+                    self.agent_lifecycle
+                        .lookup_agent_for_tenant_with_version(tenant_id, agent_ref, version)
+                        .await
+                        .ok()
+                        .flatten()?
+                } else {
+                    self.agent_lifecycle
+                        .lookup_agent_visible_for_tenant(tenant_id, agent_ref)
+                        .await
+                        .ok()
+                        .flatten()?
+                };
+                self.agent_lifecycle
+                    .get_agent_visible(tenant_id, agent_id)
+                    .await
+                    .ok()?
+                    .manifest
+                    .spec
+                    .profile
+            }
+            "aegis.workflow.run" => {
+                let name = args.get("name").and_then(|v| v.as_str())?;
+                self.workflow_for_run(tenant_id, name, version)
+                    .await?
+                    .spec
+                    .profile
+            }
+            _ => None,
+        }
+    }
+}

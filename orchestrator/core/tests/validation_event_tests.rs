@@ -251,6 +251,7 @@ impl AgentLifecycleService for MockAgentLifecycleService {
                 output_handler: None,
                 security_context: None,
                 program: None,
+                profile: None,
             },
         };
         Ok(Agent {

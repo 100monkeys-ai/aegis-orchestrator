@@ -115,6 +115,12 @@ pub struct WorkflowSpecYaml {
     /// start naming another number is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repositories: Option<u32>,
+    /// One of your profiles, by id, that bounds every run of this
+    /// workflow: a run may use only the tools and connections both this
+    /// profile and the profile it was started on allow. A run started by
+    /// someone who does not own this profile is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -461,6 +467,7 @@ impl WorkflowParser {
             max_total_transitions: manifest.spec.max_total_transitions,
             default_schedule: manifest.spec.default_schedule,
             repositories: manifest.spec.repositories,
+            profile: manifest.spec.profile,
         };
 
         // Create and validate workflow
@@ -749,6 +756,7 @@ impl WorkflowParser {
             max_total_transitions: workflow.spec.max_total_transitions,
             default_schedule: workflow.spec.default_schedule.clone(),
             repositories: workflow.spec.repositories,
+            profile: workflow.spec.profile,
         };
 
         WorkflowManifest {

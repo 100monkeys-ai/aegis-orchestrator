@@ -59,14 +59,18 @@ impl ApprovedCallRunner for ToolInvocationService {
         let tenant_scope =
             TenantScope::new(request.tenant_id.clone(), identity.identity_kind.clone());
         // ADR-126, Update of 2026-10-14, clause 2: the stored call acts under
-        // the choice it was made with: its profile, resolved to the
-        // profile's active bindings as a start resolves it (AEGIS ADR-140
-        // D6), else its stored contexts, never both (D10). A binding no
+        // the choice it was made with: its profiles, resolved to the
+        // bindings every one holds as a start resolves them (AEGIS ADR-140
+        // D6; Updates, 2026-12-13), else its stored contexts. A binding no
         // longer the person's own active one is refused at dispatch with
         // D15's sentence; a call that stored neither takes the grant path.
-        let call_contexts = match (request.profile_id, &request.contexts) {
-            (Some(profile), _) => Some(
-                self.profile_contexts(&request.tenant_id, Some(request.user_sub.as_str()), profile)
+        let chain = crate::domain::execution::ProfileChain::of(
+            request.profile_id,
+            request.profile_bounds.iter().copied(),
+        );
+        let call_contexts = match (chain.primary(), &request.contexts) {
+            (Some(_), _) => Some(
+                self.chain_contexts(&request.tenant_id, Some(request.user_sub.as_str()), &chain)
                     .await
                     .map_err(|e| e.to_string())?,
             ),
@@ -155,7 +159,7 @@ impl ApprovedCallRunner for ToolInvocationService {
                 invocation_id,
                 started_at,
                 call_contexts.as_ref(),
-                request.profile_id,
+                &chain,
             )
             .await
         {

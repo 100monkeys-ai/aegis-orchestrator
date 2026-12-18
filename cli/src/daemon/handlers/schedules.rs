@@ -198,6 +198,7 @@ fn schedule_view(view: &ScheduleView) -> Value {
         "attachments": s.attachments,
         "contexts": s.contexts,
         "profile_id": s.profile_id.map(|p| p.to_string()),
+        "profile_bounds": s.profile_bounds.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
         "repositories": s.repositories,
         "at": at,
         "recurrence": recurrence,

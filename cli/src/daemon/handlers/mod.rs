@@ -200,6 +200,76 @@ pub(crate) fn is_operator(identity: Option<&UserIdentity>) -> bool {
     )
 }
 
+/// An agent or workflow saved with a `profile` names one of its saver's
+/// own, and a platform-wide one names none (AEGIS ADR-140 Updates,
+/// 2026-12-13, D-b revised item 4 (d)): refused with the sentence, 400,
+/// before anything is saved.
+pub(crate) async fn refuse_definition_profile(
+    state: &crate::daemon::state::AppState,
+    tenant_id: &TenantId,
+    identity: Option<&UserIdentity>,
+    profile: Option<uuid::Uuid>,
+    platform_wide: bool,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let person = aegis_orchestrator_core::application::execution::person_sub(identity);
+    let profiles = state.profile_service.as_ref().map(|profiles| {
+        profiles.as_ref() as &dyn aegis_orchestrator_core::application::profile_service::RunProfiles
+    });
+    aegis_orchestrator_core::application::profile_chain::check_definition_profile(
+        profiles,
+        tenant_id,
+        person.as_deref(),
+        profile,
+        platform_wide,
+    )
+    .await
+    .map_err(|sentence| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": sentence })),
+        )
+    })
+}
+
+/// A start naming a profile and its own `contexts` names only connections
+/// of that profile (AEGIS ADR-140 D10, relaxed by the Updates,
+/// 2026-12-13): one outside it is refused with the profile named, 400,
+/// before anything starts. A `profile` that is not one profile id is left
+/// for the start to refuse with its sentence.
+pub(crate) async fn refuse_contexts_outside_profile(
+    state: &crate::daemon::state::AppState,
+    tenant_id: &TenantId,
+    identity: Option<&UserIdentity>,
+    profile: Option<&serde_json::Value>,
+    contexts: Option<&serde_json::Value>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    use aegis_orchestrator_core::application::profile_chain::{
+        contexts_outside_chain, ChainRefusal,
+    };
+    let Some(profile) = profile
+        .and_then(|p| aegis_orchestrator_core::domain::execution::read_profile_value(p).ok())
+    else {
+        return Ok(());
+    };
+    let person = aegis_orchestrator_core::application::execution::person_sub(identity);
+    let profiles = state.profile_service.as_ref().map(|profiles| {
+        profiles.as_ref() as &dyn aegis_orchestrator_core::application::profile_service::RunProfiles
+    });
+    let chain = aegis_orchestrator_core::domain::execution::ProfileChain::of(Some(profile), []);
+    let refused = |status: StatusCode, sentence: String| {
+        (status, Json(serde_json::json!({ "error": sentence })))
+    };
+    match contexts_outside_chain(profiles, tenant_id, person.as_deref(), &chain, contexts).await {
+        Ok(None) => Ok(()),
+        Ok(Some(sentence)) | Err(ChainRefusal::Refused(sentence)) => {
+            Err(refused(StatusCode::BAD_REQUEST, sentence))
+        }
+        Err(ChainRefusal::Failed(reason)) => {
+            Err(refused(StatusCode::INTERNAL_SERVER_ERROR, reason))
+        }
+    }
+}
+
 /// Read the `TenantId` resolved by the `tenant_context_middleware` (ADR-056 /
 /// ADR-111) out of the request's extensions.
 ///

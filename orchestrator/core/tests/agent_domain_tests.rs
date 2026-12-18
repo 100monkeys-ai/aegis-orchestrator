@@ -68,6 +68,7 @@ fn make_standard_manifest(name: &str) -> AgentManifest {
             security_context: None,
             output_handler: None,
             program: None,
+            profile: None,
         },
     }
 }

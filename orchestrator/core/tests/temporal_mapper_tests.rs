@@ -99,6 +99,7 @@ fn test_map_100monkeys_workflow() {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         },
     )
     .unwrap();
@@ -167,6 +168,7 @@ fn test_map_workflow_defaults_missing_version_to_one_zero_zero() {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         },
     )
     .unwrap();
@@ -222,6 +224,7 @@ fn test_spec_storage_is_mapped_to_temporal_definition() {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         },
     )
     .unwrap();
@@ -305,6 +308,7 @@ fn test_scope_mapped_to_temporal_definition() {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         },
     )
     .unwrap();
@@ -336,6 +340,7 @@ fn test_scope_mapped_to_temporal_definition() {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         },
     )
     .unwrap();

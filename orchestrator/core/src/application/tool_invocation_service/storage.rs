@@ -1547,6 +1547,7 @@ impl ToolInvocationService {
                         profile_id: self.profile_of_run(tenant_id, execution_id).await,
                         contexts: None,
                         contract: self.tool_router.approval_contract(tool),
+                        profile_bounds: &[],
                     })
                     .await
                     .map_err(|e| RepositoryActionError::Failed(e.to_string()))?,

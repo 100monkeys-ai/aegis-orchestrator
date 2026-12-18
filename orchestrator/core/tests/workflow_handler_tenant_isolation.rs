@@ -91,6 +91,7 @@ fn build_minimal_workflow(name: &str) -> Workflow {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         },
     )
     .expect("workflow")

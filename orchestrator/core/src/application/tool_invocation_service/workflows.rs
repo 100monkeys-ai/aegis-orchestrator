@@ -335,7 +335,7 @@ impl ToolInvocationService {
     /// resolves it: by id, by name and version, or by name. `None` when no
     /// repository is configured or none is found; the start then answers
     /// for itself.
-    async fn workflow_for_run(
+    pub(super) async fn workflow_for_run(
         &self,
         tenant_id: &TenantId,
         name: &str,

@@ -14,16 +14,19 @@
 //! model-facing schemas do not list it: a model never picks a binding (D10).
 //!
 //! Beside it, a starting tool takes `profile` (one profile id, AEGIS ADR-140
-//! D6), kept in the reserved key [`PROFILE_INPUT_KEY`]; with neither in its
-//! arguments, the facade writes the call's `_meta.profile`, or the profile
-//! of the run the call is made in. A profile beside a non-empty `contexts`
-//! is refused (D10).
+//! D6), kept in the reserved key [`PROFILE_INPUT_KEY`], and the profiles
+//! bounding it in [`PROFILE_BOUNDS_INPUT_KEY`]: the facade writes the
+//! profiles the call carries (the run's it is made in, else its
+//! `_meta.profile`, each bounded by its key's), a profile the call names
+//! itself bounded by them. A `contexts` beside them names only some of
+//! their connections (D10, relaxed by the Updates, 2026-12-13).
 
 use serde_json::{Map, Value};
 
 use crate::domain::execution::{
-    check_contexts_shape, check_profile_choice, contexts_chosen, read_profile_value,
-    CONTEXTS_INPUT_KEY, CONVERSATION_INPUT_KEY, PROFILE_INPUT_KEY, PROFILE_WITH_CONTEXTS,
+    check_contexts_shape, check_profile_choice, contexts_chosen, read_profile_value, ProfileChain,
+    CONTEXTS_INPUT_KEY, CONVERSATION_INPUT_KEY, PROFILE_BOUNDS_INPUT_KEY, PROFILE_INPUT_KEY,
+    PROFILE_WITH_CONTEXTS,
 };
 use crate::domain::seal_session::SealSessionError;
 
@@ -86,29 +89,23 @@ pub(super) fn parse_meta_profile(meta: &Value) -> Result<Option<uuid::Uuid>, Sea
     Ok(Some(profile))
 }
 
-/// Whether a starting call's `args` choose for themselves: a `profile`, or
-/// a non-empty `contexts`. Only a call that chooses neither takes the
-/// profile the facade gives it.
-pub(super) fn chooses_for_itself(args: &Value) -> bool {
-    args.get(PROFILE_INPUT_KEY).is_some() || contexts_chosen(args.get(CONTEXTS_INPUT_KEY))
-}
-
-/// Write `profile` into a starting call's `args` when they choose nothing
-/// of their own (AEGIS ADR-140 D6): the call's `_meta.profile`, or the
-/// profile of the run the call is made in.
-pub(super) fn give_profile(args: &mut Value, profile: Option<uuid::Uuid>) {
-    let Some(profile) = profile else {
+/// Write the profiles governing a starting call into its `args` (AEGIS
+/// ADR-140 D6; Updates, 2026-12-13, D-b revised item 4 (d)): the chain of
+/// the run the call is made in, else its key's and its `_meta.profile`; a
+/// `profile` the call names itself becomes the primary, bounded by the
+/// chain.
+pub(super) fn give_profile(args: &mut Value, chain: &ProfileChain) {
+    if chain.is_empty() || !args.is_object() {
         return;
+    }
+    // A `profile` that is not one profile id is left for the start to
+    // refuse with its sentence.
+    let own = match args.get(PROFILE_INPUT_KEY).map(read_profile_value) {
+        Some(Err(_)) => return,
+        Some(Ok(own)) => Some(own),
+        None => None,
     };
-    if chooses_for_itself(args) {
-        return;
-    }
-    if let Value::Object(map) = args {
-        map.insert(
-            PROFILE_INPUT_KEY.to_string(),
-            Value::String(profile.to_string()),
-        );
-    }
+    chain.clone().chosen(own).write_into(args);
 }
 
 /// Keep `contexts` in `input`'s reserved key. A non-object input is first
@@ -161,10 +158,12 @@ pub(super) fn carry_conversation(args: &Value, input: &mut Value) {
     put_conversation(input, conversation.as_deref());
 }
 
-/// Parse the call's `contexts` and `profile` and keep them in `input`, as
-/// every starting tool does before anything starts. A profile beside a
-/// non-empty `contexts` is refused (AEGIS ADR-140 D10); any `profile` the
-/// input itself carries is removed, so only the call names a run's profile.
+/// Parse the call's `contexts`, `profile` and `profile_bounds` and keep them
+/// in `input`, as every starting tool does before anything starts. A
+/// profile may ride beside a non-empty `contexts` naming a subset of its
+/// bindings (AEGIS ADR-140 D10; Updates, 2026-12-13); any `profile` or
+/// `profile_bounds` the input itself carries is removed, so only the call
+/// names a run's profiles.
 pub(super) fn carry_contexts(args: &Value, input: &mut Value) -> Result<(), SealSessionError> {
     let refused = |sentence: &str| SealSessionError::InvalidArguments(sentence.to_string());
     check_profile_choice(args).map_err(refused)?;
@@ -173,14 +172,18 @@ pub(super) fn carry_contexts(args: &Value, input: &mut Value) -> Result<(), Seal
     }
     if let Value::Object(map) = input {
         map.remove(PROFILE_INPUT_KEY);
+        map.remove(PROFILE_BOUNDS_INPUT_KEY);
     }
-    if let Some(profile) = args.get(PROFILE_INPUT_KEY) {
+    for key in [PROFILE_INPUT_KEY, PROFILE_BOUNDS_INPUT_KEY] {
+        let Some(value) = args.get(key) else {
+            continue;
+        };
         if !input.is_object() {
             let original = std::mem::replace(input, Value::Null);
             *input = serde_json::json!({ "input": original });
         }
         if let Value::Object(map) = input {
-            map.insert(PROFILE_INPUT_KEY.to_string(), profile.clone());
+            map.insert(key.to_string(), value.clone());
         }
     }
     Ok(())
@@ -285,41 +288,55 @@ mod tests {
     const SECOND: &str = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
     const PROFILE: &str = "2b7e4c1a-9d3f-4e5a-8b6c-7d8e9f0a1b2c";
 
-    /// AEGIS ADR-140 D6, D10: a starting call's `profile` is kept in the
-    /// reserved key (any the input planted replaced); beside a non-empty
-    /// `contexts`, or anything but one profile id, it is refused before
-    /// anything starts; `_meta.profile` is read the same way; the facade's
-    /// profile is given only to a call that chooses nothing itself.
+    /// AEGIS ADR-140 D6, and D10 as relaxed by the Updates, 2026-12-13: a
+    /// starting call's `profile` and `profile_bounds` are kept in their
+    /// reserved keys (any the input planted replaced), beside its
+    /// `contexts`; anything but one profile id is refused before anything
+    /// starts; `_meta.profile` is read the same way and is still never
+    /// beside `_meta.contexts` (one header, one choice); the facade's chain
+    /// is given to every call, a call's own profile chosen over it.
     #[test]
-    fn a_starting_call_carries_one_profile_and_never_beside_contexts() {
+    fn a_starting_call_carries_its_chain_beside_its_contexts() {
         let mut complaints = Vec::new();
-        let mut input = json!({ "topic": "x", "profile": SECOND });
+        let mut input = json!({ "topic": "x", "profile": SECOND, "profile_bounds": [SECOND] });
         match carry_contexts(&json!({ "profile": PROFILE }), &mut input) {
             Ok(()) if input == json!({ "topic": "x", "profile": PROFILE }) => {}
             other => complaints.push(format!("the profile was kept as {other:?}: {input}")),
         }
-        let mut planted = json!({ "topic": "x", "profile": SECOND });
+        let mut planted = json!({ "topic": "x", "profile": SECOND, "profile_bounds": [SECOND] });
         carry_contexts(&json!({}), &mut planted).unwrap();
         if planted != json!({ "topic": "x" }) {
             complaints.push(format!("a planted profile stayed: {planted}"));
         }
-        for (args, sentence) in [
+        let both = json!({
+            "profile": PROFILE,
+            "profile_bounds": [SECOND],
+            "contexts": { "imap": BINDING }
+        });
+        let mut kept = json!({ "topic": "x" });
+        match carry_contexts(&both, &mut kept) {
+            Ok(())
+                if kept
+                    == json!({ "topic": "x", "profile": PROFILE, "profile_bounds": [SECOND], "contexts": { "imap": BINDING } }) =>
+                {}
+            other => complaints.push(format!("a profile beside contexts was {other:?}: {kept}")),
+        }
+        let shape = json!({ "profile": [PROFILE, SECOND] });
+        match carry_contexts(&shape, &mut json!({})) {
+            Err(SealSessionError::InvalidArguments(m))
+                if m == crate::domain::execution::PROFILE_SHAPE => {}
+            other => complaints.push(format!("{shape} was {other:?}")),
+        }
+        for (meta, sentence) in [
             (
                 json!({ "profile": PROFILE, "contexts": { "imap": BINDING } }),
                 crate::domain::execution::PROFILE_WITH_CONTEXTS,
             ),
-            (
-                json!({ "profile": [PROFILE, SECOND] }),
-                crate::domain::execution::PROFILE_SHAPE,
-            ),
+            (shape.clone(), crate::domain::execution::PROFILE_SHAPE),
         ] {
-            match carry_contexts(&args, &mut json!({})) {
+            match parse_meta_profile(&meta) {
                 Err(SealSessionError::InvalidArguments(m)) if m == sentence => {}
-                other => complaints.push(format!("{args} was {other:?}, not {sentence:?}")),
-            }
-            match parse_meta_profile(&args) {
-                Err(SealSessionError::InvalidArguments(m)) if m == sentence => {}
-                other => complaints.push(format!("_meta {args} was {other:?}, not {sentence:?}")),
+                other => complaints.push(format!("_meta {meta} was {other:?}, not {sentence:?}")),
             }
         }
         if parse_meta_profile(&json!({ "profile": PROFILE, "contexts": {} }))
@@ -332,15 +349,31 @@ mod tests {
             complaints.push("_meta.profile beside empty contexts was not read".to_string());
         }
         let profile = uuid::Uuid::parse_str(PROFILE).unwrap();
+        let second = uuid::Uuid::parse_str(SECOND).unwrap();
+        let chain = ProfileChain::of(Some(profile), []);
         let mut bare = json!({ "agent_id": "a" });
-        give_profile(&mut bare, Some(profile));
-        if bare["profile"] != json!(PROFILE) {
+        give_profile(&mut bare, &chain);
+        if bare != json!({ "agent_id": "a", "profile": PROFILE }) {
             complaints.push(format!("a call choosing nothing was not given it: {bare}"));
         }
         let mut own = json!({ "contexts": { "imap": BINDING } });
-        give_profile(&mut own, Some(profile));
-        if own.get("profile").is_some() {
-            complaints.push(format!("a call with its own contexts was given it: {own}"));
+        give_profile(&mut own, &chain);
+        if own != json!({ "contexts": { "imap": BINDING }, "profile": PROFILE }) {
+            complaints.push(format!(
+                "a call with its own contexts was not given it: {own}"
+            ));
+        }
+        let mut chooses = json!({ "profile": SECOND, "profile_bounds": [] });
+        give_profile(&mut chooses, &chain);
+        if chooses != json!({ "profile": SECOND, "profile_bounds": [PROFILE] }) {
+            complaints.push(format!(
+                "a call choosing its own profile was not bounded by the chain: {chooses}"
+            ));
+        }
+        let mut alone = json!({ "profile": SECOND });
+        give_profile(&mut alone, &ProfileChain::default());
+        if alone != json!({ "profile": SECOND }) || second.is_nil() {
+            complaints.push(format!("a call with no chain to give was changed: {alone}"));
         }
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
     }

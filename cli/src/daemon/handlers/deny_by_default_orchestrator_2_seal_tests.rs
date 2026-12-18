@@ -105,29 +105,37 @@ fn bearer(token: &str, profile: Option<&str>) -> HeaderMap {
 }
 
 /// D3: a key's listing that names no profile is for the key's stored one;
-/// one it names stands; the person's own token lists as itself.
+/// one it names narrows it and never stands in its place (AEGIS ADR-140
+/// Updates, 2026-12-13, D-b revised item 4 (d)); the person's own token
+/// lists as itself.
 #[test]
 fn a_keys_listing_naming_no_profile_is_for_its_stored_profile() {
     let stored = Uuid::new_v4();
     let named = Uuid::new_v4();
     assert_eq!(
         listing_credential(&bearer("aegis_k", None), Some(stored)),
-        Ok(AttestingCredential::ApiKey {
-            profile: Some(stored)
-        })
+        Ok((
+            AttestingCredential::ApiKey {
+                profile: Some(stored)
+            },
+            None
+        ))
     );
     assert_eq!(
         listing_credential(&bearer("aegis_k", Some(&named.to_string())), Some(stored)),
-        Ok(AttestingCredential::ApiKey {
-            profile: Some(named)
-        })
+        Ok((
+            AttestingCredential::ApiKey {
+                profile: Some(stored)
+            },
+            Some(named)
+        ))
     );
     assert_eq!(
         listing_credential(&bearer("aegis_k", None), None),
-        Ok(AttestingCredential::ApiKey { profile: None })
+        Ok((AttestingCredential::ApiKey { profile: None }, None))
     );
     assert_eq!(
         listing_credential(&bearer("eyJ.person.token", None), None),
-        Ok(AttestingCredential::Interactive)
+        Ok((AttestingCredential::Interactive, None))
     );
 }

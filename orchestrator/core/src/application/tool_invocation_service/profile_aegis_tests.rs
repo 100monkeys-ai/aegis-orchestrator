@@ -8,7 +8,7 @@
 //! (`sealed::route_action`), a conversation's call naming its profile in
 //! `_meta.profile`.
 
-use super::approval_gate_tests::{harness, Harness, USER};
+use super::approval_gate_tests::{harness, Harness, BOUND_PROFILE, RUN_PROFILE, USER};
 use super::*;
 use crate::api::rest::sealed::route_action;
 use crate::application::profile_service::{ProfileAdmission, ProfileError, RunProfiles};
@@ -553,23 +553,18 @@ async fn a_caller_with_no_profile_at_all_is_not_refused_by_a_profile() {
 }
 
 // ---------------------------------------------------------------------------
-// The interim refusal: a call that starts a run or stores a profile may not
-// name a profile other than the one it runs under (the coordinator's ruling
-// of 2026-12-13, closing #587's open questions 1 and 2).
+// A run's profiles intersect (ADR-140 Updates, 2026-12-13, D-b revised item
+// 4 (d)): a start naming another profile than the one it runs under starts
+// on both; a start naming a subset of its profile's connections starts on
+// that subset, and one naming a connection outside it is refused.
 // ---------------------------------------------------------------------------
-
-/// Whether `answer` is the refusal of a call naming a profile other than
-/// the one it runs under.
-fn names_another_profile(answer: &Result<Value, SealSessionError>) -> bool {
-    matches!(answer, Err(e) if e.to_string().contains("but it runs under profile"))
-}
 
 /// One starting call of `tool` with `args` on a key on `key`, its
 /// `_meta.profile` naming `meta`.
 async fn keyed_start(
     h: &Harness,
     key: uuid::Uuid,
-    meta: uuid::Uuid,
+    meta: Option<uuid::Uuid>,
     tool: &str,
     args: Value,
 ) -> Result<Value, SealSessionError> {
@@ -583,123 +578,306 @@ async fn keyed_start(
         &token,
         tool,
         args,
-        Some(json!({ "profile": meta.to_string() })),
+        meta.map(|meta| json!({ "profile": meta.to_string() })),
     )
     .await
 }
 
-/// A key on "Fundraising" sending `_meta.profile` = "100monkeys" to a tool
-/// that starts a run is refused before anything starts, is held or asks
-/// its person: `aegis.workflow.run`, and the gated `aegis.task.execute`.
+/// The approval a gated call is waiting on, approved once; answers the
+/// input of the run it started.
+async fn approved_start(h: &Harness, pending: Value) -> Value {
+    assert_eq!(pending["status"], "approval_pending", "{pending}");
+    let id = crate::domain::tool_approval::ToolApprovalId::from_string(
+        pending["approval_id"].as_str().expect("approval_id"),
+    )
+    .unwrap();
+    h.decide(id, crate::domain::tool_approval::ToolApprovalDecision::Once)
+        .await
+        .expect("approved");
+    let started = h.started();
+    assert_eq!(started.len(), 1, "one run did not start: {started:?}");
+    started[0].1.clone()
+}
+
+fn profile_of(input: &Value) -> (Option<String>, Vec<String>) {
+    let bounds = input["profile_bounds"]
+        .as_array()
+        .map(|b| {
+            b.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    (input["profile"].as_str().map(str::to_string), bounds)
+}
+
+/// A key on "Fundraising" sending `_meta.profile` = "100monkeys" (refused
+/// under #587) starts a run on both: `aegis.workflow.run` is not refused for
+/// its profile, and the gated `aegis.task.execute` is held with the call's
+/// profile and its key's as bounds, and runs on both once approved.
 #[tokio::test]
-async fn a_key_naming_another_profile_starts_nothing() {
+async fn a_key_naming_another_profile_starts_a_run_on_both() {
     let (h, fundraising, monkeys) = on_two_profiles().await;
     let run = keyed_start(
         &h,
         fundraising,
-        monkeys,
+        Some(monkeys),
         WORKFLOW_RUN,
         json!({ "name": "triage" }),
     )
     .await;
     assert!(
-        names_another_profile(&run),
-        "{WORKFLOW_RUN} on a key on Fundraising naming 100monkeys was not refused: {run:?}"
+        !matches!(&run, Err(e) if e.refusal().code == "TOOL_NOT_IN_PROFILE"
+            || e.to_string().contains("profile")),
+        "{WORKFLOW_RUN} on a key on Fundraising naming 100monkeys was refused: {run:?}"
     );
-    let task = keyed_start(&h, fundraising, monkeys, TASK_EXECUTE, h.args("b-1")).await;
-    assert!(
-        names_another_profile(&task),
-        "{TASK_EXECUTE} on a key on Fundraising naming 100monkeys was not refused: {task:?}"
-    );
-    assert!(h.started().is_empty(), "a run started: {:?}", h.started());
-    assert!(h.rows().await.is_empty(), "its person was asked");
-}
-
-/// The same key naming its own profile starts as before: the gated
-/// `aegis.task.execute` waits for its person, and `aegis.workflow.run` is
-/// not refused for its profile.
-#[tokio::test]
-async fn a_key_naming_its_own_profile_starts_as_before() {
-    let (h, fundraising, _) = on_two_profiles().await;
-    let run = keyed_start(
-        &h,
-        fundraising,
-        fundraising,
-        WORKFLOW_RUN,
-        json!({ "name": "triage" }),
-    )
-    .await;
-    assert!(
-        !names_another_profile(&run) && !not_in_profile(&run),
-        "{run:?}"
-    );
-    let task = keyed_start(&h, fundraising, fundraising, TASK_EXECUTE, h.args("b-1"))
+    let pending = keyed_start(&h, fundraising, Some(monkeys), TASK_EXECUTE, h.args("b-1"))
         .await
         .expect("the gated start answers");
-    assert_eq!(task["status"], "approval_pending", "{task}");
+    let rows = h.rows().await;
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.profile_id, r.profile_bounds.clone()))
+            .collect::<Vec<_>>(),
+        vec![(Some(monkeys), vec![fundraising])],
+        "the held call did not record the profiles governing it"
+    );
+    let input = approved_start(&h, pending).await;
+    assert_eq!(
+        profile_of(&input),
+        (Some(monkeys.to_string()), vec![fundraising.to_string()]),
+        "the run did not start on 100monkeys bounded by Fundraising: {input}"
+    );
 }
 
-/// Whether `answer` is the refusal of a call naming its own connections
-/// while it runs under a profile.
-fn names_its_own_connections(answer: &Result<Value, SealSessionError>) -> bool {
-    matches!(answer, Err(e) if e.to_string().contains("names its own connections"))
-}
-
-/// A key on "Fundraising" whose starting call names its own `contexts`
-/// with a binding the profile does not choose is refused before anything
-/// starts, is held or asks its person; an empty `contexts` names none and
-/// starts as before.
+/// A key on "Fundraising" whose start names a subset of the profile's own
+/// connections starts on the profile with that subset; the key's profile
+/// alone starts on the key's.
 #[tokio::test]
-async fn a_key_naming_its_own_connections_starts_nothing() {
+async fn a_profile_with_a_subset_of_its_connections_starts_on_that_subset() {
     let (h, fundraising, _) = on_two_profiles().await;
-    let contexts = json!({ "imap": "4f6b1c1e-2d3a-4b5c-8d7e-9f0a1b2c3d4e" });
+    let mut args = h.args("b-1");
+    args["contexts"] = json!({ "imap": FUNDRAISING_BINDING });
+    let pending = keyed_start(&h, fundraising, None, TASK_EXECUTE, args)
+        .await
+        .expect("the gated start answers");
+    let input = approved_start(&h, pending).await;
+    assert_eq!(
+        (profile_of(&input), input["contexts"].clone()),
+        (
+            (Some(fundraising.to_string()), vec![]),
+            json!({ "imap": FUNDRAISING_BINDING })
+        ),
+        "the run did not carry the profile with the subset: {input}"
+    );
+}
+
+/// A key on "Fundraising" whose start names a connection the profile does
+/// not hold is refused before anything starts, is held or asks its person;
+/// an empty `contexts` names none and starts as before.
+#[tokio::test]
+async fn a_binding_outside_the_profile_is_refused() {
+    let (h, fundraising, _) = on_two_profiles().await;
+    let outside = json!({ "imap": "4f6b1c1e-2d3a-4b5c-8d7e-9f0a1b2c3d4e" });
+    let sentence = crate::domain::execution::contexts_outside_profile("Fundraising");
     let run = keyed_start(
         &h,
         fundraising,
-        fundraising,
+        None,
         WORKFLOW_RUN,
-        json!({ "name": "triage", "contexts": contexts }),
+        json!({ "name": "triage", "contexts": outside }),
     )
     .await;
-    assert!(names_its_own_connections(&run), "{run:?}");
+    assert!(
+        matches!(&run, Err(SealSessionError::InvalidArguments(m)) if *m == sentence),
+        "{run:?}"
+    );
     let mut args = h.args("b-1");
-    args["contexts"] = contexts.clone();
-    let token = h
-        .session_by(
-            ExecutionId::new(),
-            crate::domain::seal_session::AttestingCredential::ApiKey {
-                profile: Some(fundraising),
-            },
-        )
-        .await;
-    let task = h.route_tool(&token, TASK_EXECUTE, args, None).await;
-    assert!(names_its_own_connections(&task), "{task:?}");
+    args["contexts"] = outside.clone();
+    let task = keyed_start(&h, fundraising, None, TASK_EXECUTE, args).await;
+    assert!(
+        matches!(&task, Err(SealSessionError::InvalidArguments(m)) if *m == sentence),
+        "{task:?}"
+    );
     assert!(h.started().is_empty(), "a run started: {:?}", h.started());
     assert!(h.rows().await.is_empty(), "its person was asked");
 
     let mut empty = h.args("b-1");
     empty["contexts"] = json!({});
-    let plain = h
-        .route_tool(&token, TASK_EXECUTE, empty, None)
+    let plain = keyed_start(&h, fundraising, None, TASK_EXECUTE, empty)
         .await
         .expect("an empty contexts starts as before");
     assert_eq!(plain["status"], "approval_pending", "{plain}");
 }
 
-/// Under ADR-140 D10 a run or schedule keeps a profile or raw bindings,
-/// never both, so even a `contexts` naming only a binding the key's profile
-/// chooses would leave the profile behind: refused the same way.
+/// The coordinator's ruling on #599: the definition's profile is part of
+/// the chain, so a start naming a connection its starter's profile holds
+/// but the agent's own profile does not is refused, the sentence naming
+/// the definition's profile, before anything starts or asks its person.
 #[tokio::test]
-async fn a_key_naming_a_subset_of_its_profiles_connections_is_refused_too() {
-    let (h, fundraising, _) = on_two_profiles().await;
-    let run = keyed_start(
-        &h,
+async fn an_explicit_binding_outside_the_definitions_profile_is_refused() {
+    let (fundraising, monkeys) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let mut h = super::approval_gate_tests::harness_on_definition_profile(monkeys).await;
+    h.service = h.service.with_profiles(Arc::new(TwoProfiles {
         fundraising,
-        fundraising,
-        WORKFLOW_RUN,
-        json!({ "name": "triage", "contexts": { "imap": FUNDRAISING_BINDING } }),
-    )
-    .await;
-    assert!(names_its_own_connections(&run), "{run:?}");
-    assert!(h.started().is_empty() && h.rows().await.is_empty());
+        monkeys,
+    }));
+    let mut args = h.args("b-1");
+    args["contexts"] = json!({ "imap": FUNDRAISING_BINDING });
+    let task = keyed_start(&h, fundraising, None, TASK_EXECUTE, args).await;
+    assert!(
+        matches!(&task, Err(SealSessionError::InvalidArguments(m))
+            if *m == crate::domain::execution::contexts_outside_profile("100monkeys")),
+        "a connection of the key's profile but not of the agent's own was not refused: {task:?}"
+    );
+    assert!(h.started().is_empty(), "a run started: {:?}", h.started());
+    assert!(h.rows().await.is_empty(), "its person was asked");
+}
+
+/// D6 reading R5 within the new rules: a start inside a run on
+/// `RUN_PROFILE` that names `BOUND_PROFILE` starts on it, bounded by the
+/// run's.
+#[tokio::test]
+async fn a_start_inside_a_run_naming_another_profile_is_bounded_by_the_run() {
+    let mut h = harness().await;
+    h.service = h.service.with_profiles(Arc::new(ChainProfiles));
+    let token = h.session_for(h.profiled_execution).await;
+    let mut args = h.args("b-1");
+    args["profile"] = json!(BOUND_PROFILE);
+    let pending = h
+        .route_tool(&token, TASK_EXECUTE, args, None)
+        .await
+        .expect("the gated start answers");
+    let input = approved_start(&h, pending).await;
+    assert_eq!(
+        profile_of(&input),
+        (
+            Some(BOUND_PROFILE.to_string()),
+            vec![RUN_PROFILE.to_string()]
+        ),
+        "a start naming another profile inside a profiled run was not bounded by the run's: \
+         {input}"
+    );
+}
+
+/// `RUN_PROFILE` and `BOUND_PROFILE`, `USER`'s: each lists some tools.
+struct ChainProfiles;
+
+/// The tools `RUN_PROFILE` lists, and those `BOUND_PROFILE` lists; their
+/// intersection is `aegis.host_state.plan` alone.
+const RUN_PROFILE_TOOLS: [&str; 3] = [PLAN, APPLY, TASK_EXECUTE];
+const BOUND_PROFILE_TOOLS: [&str; 2] = [PLAN, WORKFLOW_RUN];
+
+#[async_trait]
+impl RunProfiles for ChainProfiles {
+    async fn contexts_of(
+        &self,
+        _: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<serde_json::Map<String, Value>, ProfileError> {
+        self.admission_of(&TenantId::consumer(), person, id).await?;
+        Ok(serde_json::Map::new())
+    }
+    async fn admission_of(
+        &self,
+        _: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<ProfileAdmission, ProfileError> {
+        let tools: &[&str] = match (person, id.to_string().as_str()) {
+            (Some(USER), RUN_PROFILE) => &RUN_PROFILE_TOOLS,
+            (Some(USER), BOUND_PROFILE) => &BOUND_PROFILE_TOOLS,
+            _ => return Err(ProfileError::NotFound),
+        };
+        Ok(ProfileAdmission {
+            tools: ToolAllowList(
+                tools
+                    .iter()
+                    .map(|t| ToolPattern::parse(t).unwrap())
+                    .collect(),
+            ),
+            families: vec![],
+        })
+    }
+}
+
+/// No tool outside the intersection is ever admitted: inside a run on
+/// `RUN_PROFILE` bounded by `BOUND_PROFILE`, every `aegis` tool of either
+/// list, and one of neither, is admitted exactly when both lists name it.
+#[tokio::test]
+async fn no_tool_outside_the_intersection_is_ever_admitted() {
+    let mut h = harness().await;
+    h.service = h.service.with_profiles(Arc::new(ChainProfiles));
+    let token = h.session_for(h.chained_execution).await;
+    let mut wrong = Vec::new();
+    for tool in [PLAN, APPLY, TASK_EXECUTE, WORKFLOW_RUN, "aegis.task.list"] {
+        let both = RUN_PROFILE_TOOLS.contains(&tool) && BOUND_PROFILE_TOOLS.contains(&tool);
+        let args = if tool == TASK_EXECUTE {
+            h.args("b-1")
+        } else {
+            json!({ "name": "web" })
+        };
+        let answer = h.route_tool(&token, tool, args, None).await;
+        if not_in_profile(&answer) == both {
+            wrong.push(format!(
+                "{tool} (in both: {both}) was {}: {answer:?}",
+                if both { "refused" } else { "admitted" }
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ---------------------------------------------------------------------------
+// GET /v1/seal/tools: a key's listing naming a profile in `X-Zaru-Profile`
+// lists only the tools both it and the key's own profile admit.
+// ---------------------------------------------------------------------------
+
+/// A key on `RUN_PROFILE` listing for `BOUND_PROFILE` is answered only the
+/// `aegis` tools both admit; the key's profile alone answers its own.
+#[tokio::test]
+async fn a_keys_listing_naming_another_profile_lists_the_intersection() {
+    let mut h = harness().await;
+    h.service = h.service.with_profiles(Arc::new(ChainProfiles));
+    let run_profile = uuid::Uuid::parse_str(RUN_PROFILE).unwrap();
+    let bound_profile = uuid::Uuid::parse_str(BOUND_PROFILE).unwrap();
+    let listed = |narrowed_by: Option<uuid::Uuid>| {
+        let h = &h;
+        async move {
+            let tools = h
+                .service
+                .get_available_tools_for_person(
+                    "gate-test-context",
+                    &TenantId::for_consumer_user(USER).unwrap(),
+                    USER,
+                    None,
+                    false,
+                    crate::domain::seal_session::AttestingCredential::ApiKey {
+                        profile: Some(run_profile),
+                    },
+                    narrowed_by,
+                )
+                .await
+                .expect("listed");
+            let mut names: Vec<String> = tools
+                .into_iter()
+                .map(|t| t.name)
+                .filter(|n| [PLAN, APPLY, TASK_EXECUTE, WORKFLOW_RUN].contains(&n.as_str()))
+                .collect();
+            names.sort();
+            names
+        }
+    };
+    let own = listed(None).await;
+    let both = listed(Some(bound_profile)).await;
+    assert!(
+        own.contains(&PLAN.to_string()) && own.contains(&APPLY.to_string()),
+        "the key's own listing lost its profile's tools: {own:?}"
+    );
+    assert_eq!(
+        both,
+        vec![PLAN.to_string()],
+        "the listing for another profile was not the intersection"
+    );
 }

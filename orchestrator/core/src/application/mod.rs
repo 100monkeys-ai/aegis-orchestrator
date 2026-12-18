@@ -56,6 +56,7 @@ pub mod host_state_service;
 pub mod lifecycle;
 pub mod operator_escalation_service;
 pub mod person_tier;
+pub mod profile_chain;
 pub mod profile_service;
 pub mod provider_state_service;
 pub mod request_context_cache;

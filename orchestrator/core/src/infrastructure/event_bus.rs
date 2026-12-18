@@ -1937,6 +1937,7 @@ mod tests {
                     security_context: None,
                     output_handler: None,
                     program: None,
+                    profile: None,
                 },
             },
             deployed_at: Utc::now(),
@@ -1975,6 +1976,7 @@ mod tests {
             execution_id: other_execution_id,
             agent_id,
             started_at: Utc::now(),
+            connections_dropped: Vec::new(),
         });
 
         // Publish event for our execution (should be received)
@@ -1982,6 +1984,7 @@ mod tests {
             execution_id,
             agent_id,
             started_at: Utc::now(),
+            connections_dropped: Vec::new(),
         });
 
         let received = receiver.recv().await.unwrap();

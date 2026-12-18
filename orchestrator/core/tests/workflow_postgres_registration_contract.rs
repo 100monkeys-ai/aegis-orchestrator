@@ -78,6 +78,7 @@ fn build_workflow_with_description(name: &str, description: Option<&str>) -> Wor
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         },
     )
     .unwrap()

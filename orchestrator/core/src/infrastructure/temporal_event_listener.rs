@@ -317,6 +317,7 @@ impl TemporalEventMapper {
                 execution_id,
                 workflow_id,
                 started_at: timestamp,
+                connections_dropped: Vec::new(),
             }),
 
             "WorkflowStateEntered" => {
@@ -1725,6 +1726,7 @@ mod tests {
                 max_total_transitions: None,
                 default_schedule: None,
                 repositories: None,
+                profile: None,
             },
         )
         .unwrap()

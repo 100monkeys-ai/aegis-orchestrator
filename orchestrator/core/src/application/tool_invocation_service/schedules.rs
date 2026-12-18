@@ -68,6 +68,7 @@ pub fn schedule_view(view: &ScheduleView) -> Value {
         "attachments": s.attachments,
         "contexts": s.contexts,
         "profile_id": s.profile_id.map(|p| p.to_string()),
+        "profile_bounds": s.profile_bounds.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
         "repositories": s.repositories,
         "at": at,
         "recurrence": recurrence,
@@ -144,22 +145,53 @@ impl ToolInvocationService {
         caller_identity: Option<&UserIdentity>,
         scope: &TenantScope,
         call_contexts: Option<&ExecutionContexts>,
-        // The profile the call carries (AEGIS ADR-140 D7): a run's record's,
-        // else the call's `_meta.profile` or its key's, which a `create`
-        // carrying neither `profile` nor `contexts` takes before the
-        // contexts it resolved into; a schedule made inside a profiled run
-        // starts its runs on the run's profile (ADR-140 Updates,
-        // 2026-12-13, D-b revised item 1 (f)).
-        run_profile: Option<uuid::Uuid>,
+        // The profiles the call carries (AEGIS ADR-140 D7): a run's
+        // record's, else the call's `_meta.profile` or its key's. A `create`
+        // carries them; one or an `update` naming its own `profile` has it
+        // bounded by them; a schedule made or changed inside a profiled run
+        // is never wider than the run (ADR-140 Updates, 2026-12-13, D-b
+        // revised items 1 (f) and 4 (d)).
+        run_chain: &crate::domain::execution::ProfileChain,
     ) -> Result<ToolInvocationResult, SealSessionError> {
+        use crate::domain::execution::{PROFILE_BOUNDS_INPUT_KEY, PROFILE_INPUT_KEY};
         let tenant = Self::enforce_tenant_arg(args, scope)?;
+        let names_profile = args.get(PROFILE_INPUT_KEY).is_some_and(|p| !p.is_null());
+        let names_contexts = args.get("contexts").is_some();
+        if !run_chain.is_empty() && args.is_object() {
+            let named = args
+                .get(PROFILE_INPUT_KEY)
+                .and_then(|value| crate::domain::execution::read_profile_value(value).ok());
+            match tool_name {
+                "aegis.schedule.create" => {
+                    // A `profile` that is not one profile id is left for the
+                    // schedule's own sentence.
+                    if !names_profile || named.is_some() {
+                        run_chain.clone().chosen(named).write_into(args);
+                    }
+                }
+                "aegis.schedule.update" if names_profile && named.is_some() => {
+                    run_chain.clone().chosen(named).write_into(args);
+                }
+                "aegis.schedule.update"
+                    if args.get(PROFILE_INPUT_KEY).is_some() || names_contexts =>
+                {
+                    // A schedule's profile left as it is, its new choice
+                    // bounded by every profile of the call.
+                    args[PROFILE_BOUNDS_INPUT_KEY] = json!(run_chain
+                        .all()
+                        .iter()
+                        .map(|profile| profile.to_string())
+                        .collect::<Vec<_>>());
+                }
+                _ => {}
+            }
+        }
         if tool_name == "aegis.schedule.create"
-            && args.get("contexts").is_none()
-            && args.get("profile").is_none()
+            && run_chain.is_empty()
+            && !names_contexts
+            && !names_profile
         {
-            if let Some(profile) = run_profile {
-                args["profile"] = json!(profile.to_string());
-            } else if let Some(contexts) = call_contexts {
+            if let Some(contexts) = call_contexts {
                 // S7: a session whose execution has a record ignores the
                 // call's `_meta.contexts`.
                 let has_record = self
@@ -336,7 +368,7 @@ fn arguments<T: serde::de::DeserializeOwned>(tool_name: &str, args: &Value) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::super::approval_gate_tests::{harness, Harness, RUN_PROFILE, USER};
+    use super::super::approval_gate_tests::{harness, Harness, BOUND_PROFILE, RUN_PROFILE, USER};
     use super::*;
     use crate::application::ports::{
         ScheduleEnginePort, TemporalScheduleDescription, TemporalScheduleSpec,
@@ -653,6 +685,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::application::profile_service::RunProfiles for RunProfile {
+        async fn name_of(&self, _: &TenantId, _: Option<&str>, _: uuid::Uuid) -> Option<String> {
+            Some("Run".to_string())
+        }
         async fn contexts_of(
             &self,
             _: &TenantId,
@@ -683,21 +718,35 @@ mod tests {
         }
     }
 
-    /// The schedules harness on [`RunProfile`].
+    /// The schedules harness on [`RunProfile`], its schedule service
+    /// reading the same profiles.
     async fn in_a_profiled_run() -> (Harness, Arc<ScheduleService>) {
-        let (mut h, schedules) = with_schedules().await;
-        h.service = h.service.with_profiles(Arc::new(RunProfile));
+        let mut h = harness().await;
+        let schedules = Arc::new(
+            ScheduleService::new(
+                Arc::new(InMemoryScheduleRepository::new()),
+                Arc::new(HeldSchedules::default()),
+                Arc::new(NoRuns),
+            )
+            .with_profiles(Arc::new(RunProfile)),
+        );
+        h.service = h
+            .service
+            .with_schedule_service(schedules.clone())
+            .with_profiles(Arc::new(RunProfile));
         (h, schedules)
     }
 
-    /// Inside a run on a profile, `aegis.schedule.update` naming another
-    /// profile is refused, and the schedule keeps the run's; `create`
-    /// naming another is refused, nothing stored.
+    /// Inside a run on a profile, `aegis.schedule.update` or `create`
+    /// naming another profile stores it bounded by the run's (ADR-140
+    /// Updates, 2026-12-13, D-b revised item 4 (d)): never wider than the
+    /// run.
     #[tokio::test]
-    async fn a_schedule_naming_another_profile_in_a_profiled_run_is_refused() {
+    async fn a_schedule_naming_another_profile_in_a_profiled_run_is_bounded_by_it() {
         let (h, schedules) = in_a_profiled_run().await;
         let run = h.session_for(h.profiled_execution).await;
-        let other = uuid::Uuid::new_v4().to_string();
+        let run_profile = uuid::Uuid::parse_str(RUN_PROFILE).unwrap();
+        let other = uuid::Uuid::new_v4();
         let made = h
             .route_tool(&run, "aegis.schedule.create", draft(json!({})), None)
             .await
@@ -711,43 +760,49 @@ mod tests {
             .route_tool(
                 &run,
                 "aegis.schedule.update",
-                json!({ "schedule_id": id, "profile": other }),
+                json!({ "schedule_id": id, "profile": other.to_string() }),
                 None,
             )
-            .await;
-        assert!(
-            matches!(&updated, Err(e) if e.to_string().contains("but it runs under profile")),
-            "an update naming another profile in a profiled run was not refused: {updated:?}"
-        );
+            .await
+            .expect("update answers");
+        assert!(updated.get("error").is_none(), "{updated}");
+        let stored_update = stored(&schedules, &id).await;
         assert_eq!(
-            stored(&schedules, &id).await.profile_id,
-            Some(uuid::Uuid::parse_str(RUN_PROFILE).unwrap()),
-            "the refused update changed the schedule's profile"
+            (stored_update.profile_id, stored_update.profile_bounds),
+            (Some(other), vec![run_profile]),
+            "an update naming another profile in a profiled run was not bounded by the run's"
         );
 
         let created = h
             .route_tool(
                 &run,
                 "aegis.schedule.create",
-                draft(json!({ "name": "Another", "profile": other })),
+                draft(json!({ "name": "Another", "profile": other.to_string() })),
                 None,
             )
-            .await;
-        assert!(
-            matches!(&created, Err(e) if e.to_string().contains("but it runs under profile")),
-            "a create naming another profile in a profiled run was not refused: {created:?}"
+            .await
+            .expect("create answers");
+        let created_id = created["schedule"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no schedule made: {created}"));
+        let stored_create = stored(&schedules, created_id).await;
+        assert_eq!(
+            (stored_create.profile_id, stored_create.profile_bounds),
+            (Some(other), vec![run_profile]),
+            "a create naming another profile in a profiled run was not bounded by the run's"
         );
     }
 
-    /// Inside a run on a profile, `aegis.schedule.create` or `update` naming
-    /// its own `contexts` is refused, and the schedule keeps the run's
-    /// profile: a binding the profile does not choose, and (under ADR-140
-    /// D10, one choice per schedule) a subset of the ones it does.
+    /// Inside a run on a profile, `aegis.schedule.create` or `update`
+    /// naming a connection its profile does not hold is refused with the
+    /// profile named, and the schedule is unchanged; a subset of its
+    /// profile's connections is stored beside the profile (ADR-140 D10,
+    /// relaxed).
     #[tokio::test]
-    async fn a_schedule_naming_its_own_connections_in_a_profiled_run_is_refused() {
+    async fn a_schedule_names_only_its_profiles_connections() {
         let (h, schedules) = in_a_profiled_run().await;
         let run = h.session_for(h.profiled_execution).await;
-        let contexts = json!({ "imap": BINDING });
+        let run_profile = uuid::Uuid::parse_str(RUN_PROFILE).unwrap();
         let made = h
             .route_tool(&run, "aegis.schedule.create", draft(json!({})), None)
             .await
@@ -756,33 +811,73 @@ mod tests {
             .as_str()
             .unwrap_or_else(|| panic!("no schedule made: {made}"))
             .to_string();
-        let refused = |answer: &Result<Value, SealSessionError>| matches!(answer, Err(e) if e.to_string().contains("names its own connections"));
+        let sentence = crate::domain::execution::contexts_outside_profile("Run");
+        let outside = json!({ "imap": OTHER_BINDING });
 
-        for contexts in [json!({ "imap": OTHER_BINDING }), contexts.clone()] {
-            let updated = h
-                .route_tool(
-                    &run,
-                    "aegis.schedule.update",
-                    json!({ "schedule_id": id, "contexts": contexts }),
-                    None,
-                )
-                .await;
-            assert!(refused(&updated), "{contexts}: {updated:?}");
-            let created = h
-                .route_tool(
-                    &run,
-                    "aegis.schedule.create",
-                    draft(json!({ "name": "Another", "contexts": contexts })),
-                    None,
-                )
-                .await;
-            assert!(refused(&created), "{contexts}: {created:?}");
-        }
-        let stored = stored(&schedules, &id).await;
+        let updated = h
+            .route_tool(
+                &run,
+                "aegis.schedule.update",
+                json!({ "schedule_id": id, "contexts": outside }),
+                None,
+            )
+            .await
+            .expect("update answers");
+        assert_eq!(updated["error"], json!(sentence), "{updated}");
+        let created = h
+            .route_tool(
+                &run,
+                "aegis.schedule.create",
+                draft(json!({ "name": "Another", "contexts": outside })),
+                None,
+            )
+            .await
+            .expect("create answers");
+        assert_eq!(created["error"], json!(sentence), "{created}");
+        let unchanged = stored(&schedules, &id).await;
         assert_eq!(
-            (stored.profile_id, stored.contexts),
-            (Some(uuid::Uuid::parse_str(RUN_PROFILE).unwrap()), None),
+            (unchanged.profile_id, unchanged.contexts),
+            (Some(run_profile), None),
             "the refused update changed the schedule"
+        );
+
+        let subset = h
+            .route_tool(
+                &run,
+                "aegis.schedule.update",
+                json!({ "schedule_id": id, "contexts": { "imap": BINDING } }),
+                None,
+            )
+            .await
+            .expect("update answers");
+        assert!(subset.get("error").is_none(), "{subset}");
+        let narrowed = stored(&schedules, &id).await;
+        assert_eq!(
+            (narrowed.profile_id, narrowed.contexts),
+            (Some(run_profile), Some(json!({ "imap": BINDING }))),
+            "a subset of the profile's connections was not stored beside it"
+        );
+    }
+
+    /// A schedule created inside a run on two profiles carries both: the
+    /// run's profile, bounded by the run's bounds; its fire starts on both.
+    #[tokio::test]
+    async fn a_schedule_created_in_a_run_on_two_profiles_fires_on_both() {
+        let (h, schedules) = in_a_profiled_run().await;
+        let run = h.session_for(h.chained_execution).await;
+        let made = h
+            .route_tool(&run, "aegis.schedule.create", draft(json!({})), None)
+            .await
+            .expect("create answers");
+        let id = made["schedule"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no schedule made: {made}"));
+        let schedule = stored(&schedules, id).await;
+        let input = schedule.start_input();
+        assert_eq!(
+            (input.get("profile"), input.get("profile_bounds")),
+            (Some(&json!(RUN_PROFILE)), Some(&json!([BOUND_PROFILE]))),
+            "the schedule's fire did not carry both profiles: {input}"
         );
     }
 

@@ -196,6 +196,15 @@ pub struct AgentSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
 
+    // AEGIS ADR-140 Updates, 2026-12-13, D-b revised item 4 (d). The doc
+    // comment below is the manifest schema's text, so it names no record.
+    /// One of your profiles, by id, that bounds every run of this agent: a
+    /// run may use only the tools and connections both this profile and the
+    /// profile it was started on allow. A run started by someone who does
+    /// not own this profile is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<uuid::Uuid>,
+
     /// Optional environment variables
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub env: std::collections::HashMap<String, String>,
@@ -1410,6 +1419,7 @@ mod tests {
                 security_context: None,
                 output_handler: None,
                 program: None,
+                profile: None,
             },
         }
     }

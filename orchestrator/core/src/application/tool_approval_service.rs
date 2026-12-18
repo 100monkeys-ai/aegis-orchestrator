@@ -89,6 +89,11 @@ pub struct GatedCall<'a> {
     /// A standing choice matches only calls carrying the profile it was made
     /// in, and one made on raw bindings only raw-binding calls.
     pub profile_id: Option<uuid::Uuid>,
+    /// The other profiles the call is bounded by beside `profile_id` (AEGIS
+    /// ADR-140 Updates, 2026-12-13, D-b revised item 4 (d)), recorded on
+    /// the request so it says what governed the call; the approved re-run
+    /// acts under them too.
+    pub profile_bounds: &'a [uuid::Uuid],
     /// The conversation's choice of bindings, its `_meta.contexts` as the
     /// invoke route admitted it (AEGIS ADR-132 S11a), for a call of a
     /// session with no execution record and no profile; none for a call of
@@ -261,6 +266,7 @@ impl ToolApprovalService {
             decided_by: None,
             result: None,
             error: None,
+            profile_bounds: call.profile_bounds.to_vec(),
         };
         if let Some(policy) = policy
             .as_ref()

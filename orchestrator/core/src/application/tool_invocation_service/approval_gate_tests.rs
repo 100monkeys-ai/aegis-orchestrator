@@ -36,6 +36,9 @@ const GATED_TOOL: &str = "aegis.task.execute";
 pub(super) const USER: &str = "user-1";
 /// The profile `Harness::profiled_execution`'s record carries.
 pub(super) const RUN_PROFILE: &str = "0b5e1c1e-2d3a-4b5c-8d7e-9f0a1b2c3d4e";
+/// The profile bounding `RUN_PROFILE` on `Harness::chained_execution`'s
+/// record (AEGIS ADR-140 Updates, 2026-12-13, D-b revised item 4 (d)).
+pub(super) const BOUND_PROFILE: &str = "3c9d2e1f-4a5b-4c6d-8e7f-0a1b2c3d4e5f";
 
 fn agent() -> Agent {
     let manifest: AgentManifest = serde_yaml::from_str(
@@ -333,6 +336,9 @@ pub(super) struct Harness {
     /// An execution of `USER`'s whose record carries the profile
     /// `RUN_PROFILE` (AEGIS ADR-140 D6).
     pub(super) profiled_execution: ExecutionId,
+    /// An execution of `USER`'s whose record carries `RUN_PROFILE` bounded
+    /// by `BOUND_PROFILE`.
+    pub(super) chained_execution: ExecutionId,
     target_agent: String,
     /// The secret tools' store and held values, over `secret_store`.
     secret_writes: Arc<crate::application::secret_write_service::SecretWriteService>,
@@ -383,8 +389,42 @@ async fn harness_on_vault(
     gated_tool: &str,
     secret_store: Arc<crate::infrastructure::secrets_manager::TestSecretStore>,
 ) -> Harness {
+    harness_of_agent(
+        tool_pattern,
+        repo,
+        contract,
+        gated_tool,
+        secret_store,
+        agent(),
+    )
+    .await
+}
+
+/// The harness whose one agent's definition names `profile` as its own
+/// (AEGIS ADR-140 Updates, 2026-12-13, D-b revised item 4 (d)).
+pub(super) async fn harness_on_definition_profile(profile: uuid::Uuid) -> Harness {
+    let mut agent = agent();
+    agent.manifest.spec.profile = Some(profile);
+    harness_of_agent(
+        "aegis.*",
+        Arc::new(InMemoryToolApprovalRepository::new()),
+        declared_contract(),
+        GATED_TOOL,
+        Arc::new(crate::infrastructure::secrets_manager::TestSecretStore::new()),
+        agent,
+    )
+    .await
+}
+
+async fn harness_of_agent(
+    tool_pattern: &str,
+    repo: Arc<InMemoryToolApprovalRepository>,
+    contract: ApprovalContract,
+    gated_tool: &str,
+    secret_store: Arc<crate::infrastructure::secrets_manager::TestSecretStore>,
+    agent: Agent,
+) -> Harness {
     let tenant = TenantId::for_consumer_user(USER).unwrap();
-    let agent = agent();
     let agent_id = agent.id;
     let execution_with = |user: Option<&str>, input: Value| {
         let mut e = Execution::new_with_id(
@@ -414,12 +454,17 @@ async fn harness_on_vault(
         execution_with(Some(USER), json!({ "conversation_id": CONVERSATION })),
         execution_with(Some(USER), json!({ "conversation_id": "not-a-uuid" })),
         execution_with(Some(USER), json!({ "profile": RUN_PROFILE })),
+        execution_with(
+            Some(USER),
+            json!({ "profile": RUN_PROFILE, "profile_bounds": [BOUND_PROFILE] }),
+        ),
     ];
     let (execution, other_users_execution, userless_execution) =
         (executions[0].id, executions[1].id, executions[2].id);
     let (conversation_execution, garbled_conversation_execution) =
         (executions[3].id, executions[4].id);
     let profiled_execution = executions[5].id;
+    let chained_execution = executions[6].id;
     let started = Arc::new(StdMutex::new(Vec::new()));
     let exec_service = Arc::new(RecordingExecutionService {
         executions: executions.into_iter().map(|e| (e.id, e)).collect(),
@@ -486,6 +531,7 @@ async fn harness_on_vault(
         conversation_execution,
         garbled_conversation_execution,
         profiled_execution,
+        chained_execution,
         target_agent: agent.id.to_string(),
         secret_writes,
         secret_store,
@@ -535,7 +581,7 @@ impl Harness {
         self.started.lock().unwrap().clone()
     }
 
-    async fn decide(
+    pub(super) async fn decide(
         &self,
         id: ToolApprovalId,
         decision: ToolApprovalDecision,
@@ -553,7 +599,7 @@ pub(super) fn direct(result: Result<ToolInvocationResult, SealSessionError>) -> 
     }
 }
 
-fn pending_id(result: Result<ToolInvocationResult, SealSessionError>) -> ToolApprovalId {
+pub(super) fn pending_id(result: Result<ToolInvocationResult, SealSessionError>) -> ToolApprovalId {
     let value = direct(result);
     assert_eq!(value["status"], "approval_pending", "{value}");
     ToolApprovalId::from_string(value["approval_id"].as_str().expect("approval_id")).unwrap()
@@ -1849,10 +1895,10 @@ mod profiles {
     }
 
     /// D6: a starting tool called in a run on a profile, choosing nothing
-    /// itself, starts its run on the same profile. One that names its own
-    /// contexts (the reading R5's escape) is refused, nothing started, since
-    /// the started run would leave the profile behind (ADR-140 Updates,
-    /// 2026-12-13, the coordinator's interim refusal).
+    /// itself, starts its run on the same profile. One naming some of the
+    /// profile's own connections starts on the profile with them (D10,
+    /// relaxed by the Updates, 2026-12-13); one naming a connection the
+    /// profile does not hold is refused, nothing started.
     #[tokio::test]
     async fn a_start_inside_a_run_on_a_profile_starts_on_the_same_profile() {
         let h = profile_harness(&["aegis.task.execute"]).await;
@@ -1866,16 +1912,25 @@ mod profiles {
         h.call(h.on_profile, "aegis.task.execute", start(json!({})))
             .await
             .expect("the start runs");
-        let own = h
+        h.call(
+            h.on_profile,
+            "aegis.task.execute",
+            start(json!({ "contexts": { "imap": MAILBOX } })),
+        )
+        .await
+        .expect("a start naming the profile's own connection runs");
+        let outside = h
             .call(
                 h.on_profile,
                 "aegis.task.execute",
-                start(json!({ "contexts": { "imap": MAILBOX } })),
+                start(json!({ "contexts": { "imap": uuid::Uuid::new_v4().to_string() } })),
             )
             .await;
         assert!(
-            matches!(&own, Err(e) if e.to_string().contains("names its own connections")),
-            "a start naming its own contexts in a run on a profile was not refused: {own:?}"
+            matches!(&outside, Err(e) if e.to_string().contains(
+                &crate::domain::execution::contexts_outside_profile(&h.profiles.id.to_string())
+            )),
+            "a start naming a connection outside the run's profile was not refused: {outside:?}"
         );
         let started: Vec<Value> = h
             .started
@@ -1886,9 +1941,9 @@ mod profiles {
             .collect();
         assert_eq!(
             started,
-            vec![json!(h.profiles.id.to_string())],
-            "the run's profile was not given to the start choosing nothing, or a start naming its \
-             own contexts started"
+            vec![json!(h.profiles.id.to_string()); 2],
+            "the run's profile was not given to both starts, or a start naming a connection \
+             outside it started"
         );
     }
 

@@ -438,6 +438,7 @@ fn execution_to_history(execution: &Execution) -> Vec<CorrelatedActivityEvent> {
             execution_id: execution.id,
             agent_id: execution.agent_id,
             started_at: execution.started_at,
+            connections_dropped: Vec::new(),
         }),
         None,
     ));

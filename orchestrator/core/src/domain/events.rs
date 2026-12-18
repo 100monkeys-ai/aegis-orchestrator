@@ -371,6 +371,12 @@ pub enum ExecutionEvent {
         execution_id: ExecutionId,
         agent_id: AgentId,
         started_at: DateTime<Utc>,
+        /// The bindings this start left out of those the run inherited or
+        /// its schedule stored, because not every profile the run carries
+        /// holds them (AEGIS ADR-140 Updates, 2026-12-13, D-b revised item
+        /// 4 (d)); empty when none was.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        connections_dropped: Vec<crate::domain::execution::DroppedConnection>,
     },
     IterationStarted {
         execution_id: ExecutionId,
@@ -742,6 +748,9 @@ pub enum WorkflowEvent {
         execution_id: ExecutionId,
         workflow_id: crate::domain::workflow::WorkflowId,
         started_at: DateTime<Utc>,
+        /// As `ExecutionStarted`'s: the bindings this start left out.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        connections_dropped: Vec<crate::domain::execution::DroppedConnection>,
     },
     WorkflowStateEntered {
         execution_id: ExecutionId,
@@ -1941,6 +1950,7 @@ mod tests {
             execution_id: exec_id,
             agent_id,
             started_at: Utc::now(),
+            connections_dropped: Vec::new(),
         };
         let json = serde_json::to_string(&event).unwrap();
         let deserialized: ExecutionEvent = serde_json::from_str(&json).unwrap();

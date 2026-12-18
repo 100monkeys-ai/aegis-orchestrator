@@ -1048,15 +1048,17 @@ pub(crate) fn listing_person(
 /// a key's request may name one), one profile id.
 pub(crate) const PROFILE_HEADER: &str = "X-Zaru-Profile";
 
-/// What attested a listing's credential (Zaru ADR-0071 D1 (c), D3): an
-/// `aegis_*` key is an API key, its profile the one the request names in
-/// [`PROFILE_HEADER`], else `stored`, the one chosen for the key; any other
-/// bearer is the person's own session token. A header that is not one
-/// profile id is refused with the start's sentence.
+/// What attested a listing's credential (Zaru ADR-0071 D1 (c), D3), and
+/// the profile the listing names beside it: an `aegis_*` key is an API key
+/// on `stored`, the profile chosen for the key, and the profile the request
+/// names in [`PROFILE_HEADER`] only narrows it, as a call's `_meta.profile`
+/// does (AEGIS ADR-140 Updates, 2026-12-13, D-b revised item 4 (d)); any
+/// other bearer is the person's own session token, naming none. A header
+/// that is not one profile id is refused with the start's sentence.
 pub(crate) fn listing_credential(
     headers: &HeaderMap,
     stored: Option<uuid::Uuid>,
-) -> Result<AttestingCredential, &'static str> {
+) -> Result<(AttestingCredential, Option<uuid::Uuid>), &'static str> {
     let bearer = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
@@ -1064,10 +1066,10 @@ pub(crate) fn listing_credential(
         .map(str::trim)
         .unwrap_or_default();
     if !bearer.starts_with("aegis_") {
-        return Ok(AttestingCredential::Interactive);
+        return Ok((AttestingCredential::Interactive, None));
     }
-    let profile = match headers.get(PROFILE_HEADER) {
-        None => stored,
+    let named = match headers.get(PROFILE_HEADER) {
+        None => None,
         Some(value) => Some(
             value
                 .to_str()
@@ -1077,7 +1079,7 @@ pub(crate) fn listing_credential(
                 .ok_or(aegis_orchestrator_core::domain::execution::PROFILE_SHAPE)?,
         ),
     };
-    Ok(AttestingCredential::ApiKey { profile })
+    Ok((AttestingCredential::ApiKey { profile: stored }, named))
 }
 
 /// `GET /v1/seal/tools`: the tools of the security context the request
@@ -1123,8 +1125,8 @@ pub(crate) async fn list_seal_tools_handler(
                 AttestingCredential::ApiKey { profile } => profile,
                 AttestingCredential::Interactive => None,
             };
-            let credential = match listing_credential(&headers, stored) {
-                Ok(credential) => credential,
+            let (credential, narrowed_by) = match listing_credential(&headers, stored) {
+                Ok(listing) => listing,
                 Err(sentence) => {
                     return (
                         StatusCode::BAD_REQUEST,
@@ -1189,6 +1191,7 @@ pub(crate) async fn list_seal_tools_handler(
                     person.tier.as_deref(),
                     person.escalated,
                     credential,
+                    narrowed_by,
                 )
                 .await
         }
@@ -1868,18 +1871,34 @@ mod listing_credential_tests {
         headers
     }
 
+    /// A key's listing is on the key's own profile, and a profile named in
+    /// the header only narrows it (AEGIS ADR-140 Updates, 2026-12-13, D-b
+    /// revised item 4 (d)): the header never replaces the key's profile.
     #[test]
-    fn c_a_key_names_its_profile_in_the_header_and_a_session_token_is_the_person() {
-        let profile = uuid::Uuid::new_v4();
+    fn c_a_keys_header_profile_narrows_its_own_and_a_session_token_is_the_person() {
+        let (stored, named) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         assert_eq!(
-            listing_credential(&headers("aegis_k1", None), None),
-            Ok(AttestingCredential::ApiKey { profile: None })
+            listing_credential(&headers("aegis_k1", None), Some(stored)),
+            Ok((
+                AttestingCredential::ApiKey {
+                    profile: Some(stored)
+                },
+                None
+            ))
         );
         assert_eq!(
-            listing_credential(&headers("aegis_k1", Some(&profile.to_string())), None),
-            Ok(AttestingCredential::ApiKey {
-                profile: Some(profile)
-            })
+            listing_credential(&headers("aegis_k1", Some(&named.to_string())), Some(stored)),
+            Ok((
+                AttestingCredential::ApiKey {
+                    profile: Some(stored)
+                },
+                Some(named)
+            )),
+            "the header's profile replaced the key's instead of narrowing it"
+        );
+        assert_eq!(
+            listing_credential(&headers("aegis_k1", Some(&named.to_string())), None),
+            Ok((AttestingCredential::ApiKey { profile: None }, Some(named)))
         );
         assert_eq!(
             listing_credential(&headers("aegis_k1", Some("two, profiles")), None),
@@ -1887,10 +1906,10 @@ mod listing_credential_tests {
         );
         assert_eq!(
             listing_credential(
-                &headers("eyJhbGciOi.jwt.sig", Some(&profile.to_string())),
+                &headers("eyJhbGciOi.jwt.sig", Some(&named.to_string())),
                 None
             ),
-            Ok(AttestingCredential::Interactive)
+            Ok((AttestingCredential::Interactive, None))
         );
     }
 }

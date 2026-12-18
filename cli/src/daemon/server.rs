@@ -2562,6 +2562,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     if let Some(profiles) = &profile_service {
         execution_service.set_profiles(profiles.clone());
         start_workflow_execution_use_case.set_profiles(profiles.clone());
+        // A schedule naming its own connections beside its profiles names
+        // only theirs (ADR-140 D10, relaxed by the Updates, 2026-12-13).
+        schedule_service.set_profiles(profiles.clone());
     }
 
     // Initialize user volume service (Gap 079); built before the tool

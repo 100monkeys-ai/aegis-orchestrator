@@ -936,6 +936,7 @@ mod tests {
                 security_context: None,
                 output_handler: None,
                 program: None,
+                profile: None,
             },
         }
     }
@@ -982,6 +983,7 @@ mod tests {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         };
 
         let mut wf = Workflow::new(metadata, spec).expect("valid workflow");

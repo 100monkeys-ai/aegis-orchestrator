@@ -67,6 +67,7 @@ fn single_system_state_spec(state_name: &str) -> WorkflowSpec {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     }
 }
 
@@ -113,6 +114,7 @@ fn two_state_spec(from: &str, to: &str) -> WorkflowSpec {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     }
 }
 
@@ -189,6 +191,7 @@ fn workflow_rejects_empty_states() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("bad"), spec).unwrap_err();
     assert!(err.to_string().contains("at least one state"));
@@ -219,6 +222,7 @@ fn workflow_rejects_missing_initial_state() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("bad"), spec).unwrap_err();
     assert!(err.to_string().contains("not found"));
@@ -253,6 +257,7 @@ fn workflow_rejects_transition_to_nonexistent_state() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("bad"), spec).unwrap_err();
     assert!(err.to_string().contains("NOWHERE"));
@@ -300,6 +305,7 @@ fn workflow_allows_duplicate_state_name_inserts_overwrite_in_hashmap() {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         },
     );
     assert!(wf.is_ok());
@@ -545,6 +551,7 @@ fn workflow_validates_all_transition_targets() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("bad-transition"), spec).unwrap_err();
     assert!(err.to_string().contains("GHOST"));
@@ -994,6 +1001,7 @@ fn container_run_rejects_empty_name() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("bad-name"), spec).unwrap_err();
     assert!(err.to_string().contains("name cannot be empty"));
@@ -1020,6 +1028,7 @@ fn container_run_rejects_empty_image() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("bad-image"), spec).unwrap_err();
     assert!(err.to_string().contains("image cannot be empty"));
@@ -1046,6 +1055,7 @@ fn container_run_rejects_empty_command() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("bad-cmd"), spec).unwrap_err();
     assert!(err.to_string().contains("at least one token"));
@@ -1081,6 +1091,7 @@ fn container_run_rejects_non_absolute_mount_path() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("bad-mount"), spec).unwrap_err();
     assert!(err.to_string().contains("absolute path"));
@@ -1116,6 +1127,7 @@ fn container_run_accepts_valid_mount() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     assert!(Workflow::new(minimal_metadata("good-mount"), spec).is_ok());
 }
@@ -1148,6 +1160,7 @@ fn parallel_container_run_rejects_empty_steps() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("empty-par"), spec).unwrap_err();
     assert!(err.to_string().contains("at least one step"));
@@ -1188,6 +1201,7 @@ fn parallel_container_run_rejects_duplicate_step_names() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("dup-par"), spec).unwrap_err();
     assert!(err.to_string().contains("must be unique"));
@@ -1231,6 +1245,7 @@ fn parallel_container_run_rejects_non_absolute_step_mount() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("bad-par-mount"), spec).unwrap_err();
     assert!(err.to_string().contains("non-absolute mount_path"));
@@ -1270,6 +1285,7 @@ fn parallel_container_run_rejects_empty_step_image() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("empty-img"), spec).unwrap_err();
     assert!(err.to_string().contains("empty image"));
@@ -1309,6 +1325,7 @@ fn parallel_container_run_rejects_empty_step_command() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("empty-cmd"), spec).unwrap_err();
     assert!(err.to_string().contains("at least one token"));
@@ -1344,6 +1361,7 @@ fn subworkflow_blocking_requires_result_key() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("sub-bad"), spec).unwrap_err();
     assert!(err.to_string().contains("result_key"));
@@ -1375,6 +1393,7 @@ fn subworkflow_fire_and_forget_forbids_result_key() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("sub-bad2"), spec).unwrap_err();
     assert!(err.to_string().contains("must not specify result_key"));
@@ -1406,6 +1425,7 @@ fn subworkflow_rejects_empty_workflow_id() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("sub-empty"), spec).unwrap_err();
     assert!(err.to_string().contains("workflow_id cannot be empty"));
@@ -1437,6 +1457,7 @@ fn subworkflow_blocking_with_result_key_accepted() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     assert!(Workflow::new(minimal_metadata("sub-ok"), spec).is_ok());
 }
@@ -1467,6 +1488,7 @@ fn subworkflow_fire_and_forget_without_result_key_accepted() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     assert!(Workflow::new(minimal_metadata("sub-ok2"), spec).is_ok());
 }
@@ -1512,6 +1534,7 @@ fn volume_mount_rejects_undeclared_volume() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("bad-vol"), spec).unwrap_err();
     assert!(err.to_string().contains("ghost-vol"));
@@ -1555,6 +1578,7 @@ fn volume_mount_accepts_declared_volume() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     assert!(Workflow::new(minimal_metadata("good-vol"), spec).is_ok());
 }
@@ -1590,6 +1614,7 @@ fn volume_mount_skips_validation_when_no_volumes_declared() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     assert!(Workflow::new(minimal_metadata("no-vol-decl"), spec).is_ok());
 }
@@ -1639,6 +1664,7 @@ fn parallel_container_run_mount_rejects_undeclared_volume() {
         max_total_transitions: None,
         default_schedule: None,
         repositories: None,
+        profile: None,
     };
     let err = Workflow::new(minimal_metadata("bad-par-vol"), spec).unwrap_err();
     assert!(err.to_string().contains("missing-vol"));

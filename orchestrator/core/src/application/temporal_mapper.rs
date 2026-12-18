@@ -1162,6 +1162,7 @@ mod tests {
                 max_total_transitions: None,
                 default_schedule: None,
                 repositories: None,
+                profile: None,
             },
         )
         .unwrap();
@@ -1226,6 +1227,7 @@ mod tests {
                 max_total_transitions: None,
                 default_schedule: None,
                 repositories: None,
+                profile: None,
             },
         )
         .unwrap();
@@ -1295,6 +1297,7 @@ mod tests {
                 max_total_transitions: None,
                 default_schedule: None,
                 repositories: None,
+                profile: None,
             },
         )
         .unwrap();
@@ -1348,6 +1351,7 @@ mod tests {
                 max_total_transitions: None,
                 default_schedule: None,
                 repositories: None,
+                profile: None,
             },
         )
         .unwrap();

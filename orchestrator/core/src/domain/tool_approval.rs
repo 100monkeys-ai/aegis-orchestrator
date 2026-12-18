@@ -251,6 +251,11 @@ pub struct ToolApprovalRequest {
     /// with it.
     #[serde(default)]
     pub profile_id: Option<Uuid>,
+    /// The other profiles the gated call was bounded by beside
+    /// `profile_id` (AEGIS ADR-140 Updates, 2026-12-13, D-b revised item 4
+    /// (d)); the approved re-run acts under them too.
+    #[serde(default)]
+    pub profile_bounds: Vec<Uuid>,
     /// The conversation's choice of bindings the gated call carried, its
     /// `_meta.contexts` as the invoke route admitted it (AEGIS ADR-132
     /// S11a), for a call of a session with no execution record and no

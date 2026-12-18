@@ -106,6 +106,7 @@ fn closed_schema_workflow() -> Workflow {
             max_total_transitions: None,
             default_schedule: None,
             repositories: None,
+            profile: None,
         },
     )
     .unwrap()
@@ -263,7 +264,7 @@ impl aegis_orchestrator_core::application::profile_service::RunProfiles for OneP
 /// refuse the start with their sentences.
 #[tokio::test]
 async fn a_workflow_on_a_profile_keeps_it_and_its_bindings_for_its_agent_states() {
-    use aegis_orchestrator_core::domain::execution::{PROFILE_GONE, PROFILE_WITH_CONTEXTS};
+    use aegis_orchestrator_core::domain::execution::PROFILE_GONE;
     use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
     let workflow = closed_schema_workflow();
     let tenant = TenantId::consumer();
@@ -344,25 +345,180 @@ async fn a_workflow_on_a_profile_keeps_it_and_its_bindings_for_its_agent_states(
         }
         Err(e) => complaints.push(format!("the person's own profile was refused: {e:#}")),
     }
-    for (case, input, sub, sentence) in [
-        (
-            "another person's profile",
-            json!({ "topic": "x", "profile": profile.to_string() }),
-            "someone-else",
-            PROFILE_GONE,
-        ),
-        (
-            "a profile beside chosen contexts",
-            json!({ "topic": "x", "profile": profile.to_string(), "contexts": { "imap": BINDING } }),
-            PERSON,
-            PROFILE_WITH_CONTEXTS,
-        ),
-    ] {
+    for (case, input, sub, sentence) in [(
+        "another person's profile",
+        json!({ "topic": "x", "profile": profile.to_string() }),
+        "someone-else",
+        PROFILE_GONE,
+    )] {
         match start(input, sub).await {
             Ok(_) => complaints.push(format!("{case}: started")),
             Err(e) if format!("{e:#}").contains(sentence) => {}
             Err(e) => complaints.push(format!("{case}: answered {e:#}")),
         }
     }
+    // ADR-140 D10, relaxed (Updates, 2026-12-13): a profile beside a subset
+    // of its bindings starts on that subset.
+    match start(
+        json!({ "topic": "x", "profile": profile.to_string(), "contexts": { "imap": BINDING } }),
+        PERSON,
+    )
+    .await
+    {
+        Ok(started) => {
+            let id = ExecutionId(uuid::Uuid::parse_str(&started.execution_id).unwrap());
+            let persisted = executions
+                .find_by_id_for_tenant(&tenant, id)
+                .await
+                .unwrap()
+                .expect("persisted");
+            if persisted.input.get("contexts") != Some(&json!({ "imap": [BINDING] })) {
+                complaints.push(format!(
+                    "a profile beside its own binding was persisted as {}",
+                    persisted.input
+                ));
+            }
+        }
+        Err(e) => complaints.push(format!(
+            "a profile beside its own binding was refused: {e:#}"
+        )),
+    }
     assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+}
+
+/// `PROFILE_PERSON`'s two profiles: "Wide" over both mailboxes, "Narrow"
+/// over one.
+struct TwoProfiles {
+    wide: uuid::Uuid,
+    narrow: uuid::Uuid,
+}
+
+const SECOND_BINDING: &str = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
+
+#[async_trait]
+impl aegis_orchestrator_core::application::profile_service::RunProfiles for TwoProfiles {
+    async fn contexts_of(
+        &self,
+        _: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<
+        serde_json::Map<String, Value>,
+        aegis_orchestrator_core::application::profile_service::ProfileError,
+    > {
+        let contexts = if person != Some(PERSON) {
+            None
+        } else if id == self.wide {
+            Some(json!({ "imap": [BINDING, SECOND_BINDING] }))
+        } else if id == self.narrow {
+            Some(json!({ "imap": [BINDING] }))
+        } else {
+            None
+        };
+        contexts
+            .map(|c| c.as_object().unwrap().clone())
+            .ok_or(aegis_orchestrator_core::application::profile_service::ProfileError::NotFound)
+    }
+    async fn admission_of(
+        &self,
+        _: &TenantId,
+        _: Option<&str>,
+        _: uuid::Uuid,
+    ) -> Result<
+        aegis_orchestrator_core::application::profile_service::ProfileAdmission,
+        aegis_orchestrator_core::application::profile_service::ProfileError,
+    > {
+        Err(aegis_orchestrator_core::application::profile_service::ProfileError::NotFound)
+    }
+}
+
+/// AEGIS ADR-140 Updates, 2026-12-13, D-b revised item 4 (d): a workflow
+/// whose definition names "Narrow", started on "Wide", runs on Wide bounded
+/// by Narrow with only the binding both hold, kept for its agent states and
+/// never reaching Temporal; a starter who does not own the definition's
+/// profile is refused.
+#[tokio::test]
+async fn a_workflow_definitions_profile_narrows_its_starters() {
+    use aegis_orchestrator_core::domain::execution::PROFILE_GONE;
+    use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+    let (wide, narrow) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let mut workflow = closed_schema_workflow();
+    workflow.spec.profile = Some(narrow);
+    let tenant = TenantId::consumer();
+    let workflows = Arc::new(InMemoryWorkflowRepository::new());
+    workflows.save_for_tenant(&tenant, &workflow).await.unwrap();
+    let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
+    let engine = Arc::new(RecordingEngine::default());
+    let use_case = StandardStartWorkflowExecutionUseCase::new(
+        workflows,
+        executions.clone(),
+        Arc::new(tokio::sync::RwLock::new(Some(
+            engine.clone() as Arc<dyn WorkflowEnginePort>
+        ))),
+        Arc::new(EventBus::new(8)),
+    );
+    use_case.set_profiles(Arc::new(TwoProfiles { wide, narrow }));
+    let start = |sub: &'static str| {
+        let use_case = &use_case;
+        let tenant = tenant.clone();
+        let name = workflow.metadata.name.clone();
+        let identity = UserIdentity {
+            sub: sub.to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Pro,
+                tenant_id: tenant.clone(),
+            },
+        };
+        async move {
+            use_case
+                .start_execution_for_tenant(
+                    &tenant,
+                    StartWorkflowExecutionRequest {
+                        workflow_id: name,
+                        input: json!({ "topic": "units", "profile": wide.to_string() }),
+                        blackboard: None,
+                        version: None,
+                        tenant_id: Some(tenant.clone()),
+                        security_context_name: None,
+                        intent: None,
+                    },
+                    Some(&identity),
+                )
+                .await
+        }
+    };
+    let started = start(PERSON).await.expect("the person's start");
+    let id = ExecutionId(uuid::Uuid::parse_str(&started.execution_id).unwrap());
+    let persisted = executions
+        .find_by_id_for_tenant(&tenant, id)
+        .await
+        .unwrap()
+        .expect("persisted");
+    assert_eq!(
+        (
+            persisted.input.get("profile"),
+            persisted.input.get("profile_bounds"),
+            persisted.input.get("contexts"),
+        ),
+        (
+            Some(&json!(wide.to_string())),
+            Some(&json!([narrow.to_string()])),
+            Some(&json!({ "imap": [BINDING] })),
+        ),
+        "the run was not Wide bounded by Narrow: {}",
+        persisted.input
+    );
+    let temporal = engine.inputs.lock().unwrap().clone();
+    assert!(
+        !temporal.iter().any(|i| i.contains_key("profile_bounds")),
+        "Temporal's input carried the bounds: {temporal:?}"
+    );
+    match start("someone-else").await {
+        Err(e) if format!("{e:#}").contains(PROFILE_GONE) => {}
+        other => panic!("a starter not owning the definition's profile was {other:?}"),
+    }
 }

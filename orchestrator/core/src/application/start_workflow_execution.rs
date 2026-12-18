@@ -424,54 +424,32 @@ impl StandardStartWorkflowExecutionUseCase {
         let _ = self.run_profiles.set(profiles);
     }
 
-    /// AEGIS ADR-140 D6, D10: a workflow started on a profile carries it
-    /// alone, never beside chosen bindings; the profile is read as the
-    /// starting person's (another person's, or one deleted, refuses with
-    /// "The profile chosen for this run no longer exists.") and its active
-    /// bindings are written into `contexts` for the agent states to inherit.
-    async fn resolve_profile(
+    /// AEGIS ADR-140 D6; Updates, 2026-12-13, D-b revised item 4 (d): a
+    /// workflow run carries the starter's profiles bounded by the workflow
+    /// definition's, each read as the starting person's (another person's,
+    /// or one deleted, refuses with "The profile chosen for this run no
+    /// longer exists."), and the bindings every one of them holds, narrowed
+    /// by any the start names, are written into `contexts` for the agent
+    /// states to inherit. Answers the bindings left out, for the start
+    /// event.
+    async fn resolve_profiles(
         &self,
         tenant_id: &TenantId,
         identity: Option<&UserIdentity>,
+        definition: Option<uuid::Uuid>,
         input: &mut serde_json::Value,
-    ) -> Result<()> {
-        let refused = |sentence: &str| {
-            anyhow::anyhow!(
-                "{}",
-                crate::domain::execution::ExecutionError::Refused(sentence.to_string())
-            )
-        };
-        crate::domain::execution::check_profile_choice(input).map_err(refused)?;
-        let Some(profile) = input
-            .get(crate::domain::execution::PROFILE_INPUT_KEY)
-            .map(crate::domain::execution::read_profile_value)
-            .transpose()
-            .map_err(refused)?
-        else {
-            return Ok(());
-        };
-        let profiles = self
-            .run_profiles
-            .get()
-            .ok_or_else(|| refused(crate::domain::profile::UNAVAILABLE_REFUSAL))?;
+    ) -> Result<Vec<crate::domain::execution::DroppedConnection>> {
+        use crate::application::profile_chain::{resolve_start, ChainRefusal};
         let person = crate::application::execution::person_sub(identity);
-        let contexts = match profiles
-            .contexts_of(tenant_id, person.as_deref(), profile)
-            .await
-        {
-            Ok(contexts) => contexts,
-            Err(crate::application::profile_service::ProfileError::NotFound) => {
-                return Err(refused(crate::domain::execution::PROFILE_GONE))
-            }
-            Err(e) => return Err(anyhow::anyhow!("reading the profile a start names: {e}")),
-        };
-        if let serde_json::Value::Object(map) = input {
-            map.insert(
-                crate::domain::execution::CONTEXTS_INPUT_KEY.to_string(),
-                serde_json::Value::Object(contexts),
-            );
+        let profiles = self.run_profiles.get().map(|profiles| profiles.as_ref());
+        match resolve_start(profiles, tenant_id, person.as_deref(), definition, input).await {
+            Ok(dropped) => Ok(dropped),
+            Err(ChainRefusal::Refused(sentence)) => Err(anyhow::anyhow!(
+                "{}",
+                crate::domain::execution::ExecutionError::Refused(sentence)
+            )),
+            Err(failed @ ChainRefusal::Failed(_)) => Err(anyhow::anyhow!("{failed}")),
         }
-        Ok(())
     }
 
     /// AEGIS ADR-136 G3 to G5: a workflow execution is its run. Before
@@ -785,9 +763,11 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
                     || map.contains_key(crate::domain::git_repo::REPOSITORIES_INPUT_KEY)
                     || map.contains_key(crate::domain::execution::CONVERSATION_INPUT_KEY)
                     || map.contains_key(crate::domain::execution::PROFILE_INPUT_KEY)
+                    || map.contains_key(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY)
                     || map.contains_key(crate::domain::run_tree::TREES_INPUT_KEY) =>
             {
                 let mut map = map.clone();
+                map.remove(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY);
                 map.remove(crate::domain::execution::CONTEXTS_INPUT_KEY);
                 map.remove(crate::domain::git_repo::REPOSITORIES_INPUT_KEY);
                 map.remove(crate::domain::execution::CONVERSATION_INPUT_KEY);
@@ -826,7 +806,13 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
         // Step 2: Create workflow execution aggregate
         let execution_id = ExecutionId(uuid::Uuid::new_v4());
         let mut persisted_input = request.input.clone();
-        self.resolve_profile(tenant_id, identity, &mut persisted_input)
+        let connections_dropped = self
+            .resolve_profiles(
+                tenant_id,
+                identity,
+                workflow.spec.profile,
+                &mut persisted_input,
+            )
             .await?;
         let hold = self
             .prepare_repositories(
@@ -957,6 +943,7 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
                 execution_id,
                 workflow_id: workflow.id,
                 started_at: Utc::now(),
+                connections_dropped,
             },
         );
 
@@ -1282,6 +1269,7 @@ mod tests {
                 max_total_transitions: None,
                 default_schedule: None,
                 repositories: None,
+                profile: None,
             },
         )
         .unwrap()
@@ -1829,6 +1817,7 @@ mod tests {
                 max_total_transitions: None,
                 default_schedule: None,
                 repositories: None,
+                profile: None,
             },
         )
         .unwrap()

@@ -505,6 +505,7 @@ mod tests {
                         "body".into(),
                     ]),
                 },
+                profile_bounds: &[],
             })
             .await
             .expect("gate");
@@ -1006,6 +1007,7 @@ mod tests {
                     binding_argument: Some("mailbox".into()),
                     approval_summary: Some(vec!["mailbox".into(), "subject".into()]),
                 },
+                profile_bounds: &[],
             })
             .await
             .expect("gate");

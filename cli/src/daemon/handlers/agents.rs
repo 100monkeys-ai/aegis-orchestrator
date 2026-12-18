@@ -59,7 +59,8 @@ pub(crate) struct ExecuteRequest {
     repositories: Option<serde_json::Value>,
     /// The person's profile the run carries, one profile id (AEGIS ADR-140
     /// D6), carried unchanged into the reserved key `profile`; the start
-    /// reads it as the person's and refuses it beside chosen `contexts`.
+    /// reads it as the person's, and `contexts` beside it may name only
+    /// some of its connections.
     #[serde(default)]
     profile: Option<serde_json::Value>,
 }
@@ -164,6 +165,15 @@ pub(crate) async fn deploy_agent_handler(
         _ => AgentScope::Tenant,
     };
 
+    super::refuse_definition_profile(
+        &state,
+        &tenant_id,
+        identity.as_ref().map(|e| &e.0),
+        manifest.spec.profile,
+        matches!(agent_scope, AgentScope::Global),
+    )
+    .await?;
+
     let effective_tenant_id = if matches!(agent_scope, AgentScope::Global) {
         TenantId::system()
     } else {
@@ -247,6 +257,15 @@ pub(crate) async fn execute_agent_handler(
             }
         }
     }
+
+    super::refuse_contexts_outside_profile(
+        &state,
+        &tenant_id,
+        identity.as_ref().map(|e| &e.0),
+        request.profile.as_ref(),
+        request.contexts.as_ref(),
+    )
+    .await?;
 
     let input = ExecutionInput {
         intent: request.intent,
@@ -829,6 +848,17 @@ pub(crate) async fn update_agent_handler(
                     Json(serde_json::json!({"error": "Agent not found"})),
                 )
                     .into_response());
+            }
+            if let Err(refusal) = super::refuse_definition_profile(
+                &state,
+                &tenant_id,
+                identity.as_ref().map(|e| &e.0),
+                manifest.spec.profile,
+                matches!(agent.scope, AgentScope::Global),
+            )
+            .await
+            {
+                return Ok(refusal.into_response());
             }
 
             match state

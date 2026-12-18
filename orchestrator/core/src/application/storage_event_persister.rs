@@ -248,6 +248,7 @@ mod tests {
             execution_id: ExecutionId::new(),
             agent_id: crate::domain::agent::AgentId::new(),
             started_at: Utc::now(),
+            connections_dropped: Vec::new(),
         };
 
         event_bus.publish_execution_event(execution_event);
