@@ -35,12 +35,17 @@
 //! account's client id), read from the exit's `output.answered_by`, and
 //! `null` when the exit names nobody. A gate the run
 //! left without an answer recorded (it went on, ended or was cancelled with
-//! the gate open) is not listed. Newest first by `answered_at`, paged by
-//! `limit` (default 50, at most 200) and `offset`.
+//! the gate open) is not listed.
 //!
 //! `status=any` lists both, each in its own listing's shape (an answered
-//! gate carries `outcome`), newest first by the gate's latest time (its
-//! answer, else its post), paged as `answered` is.
+//! gate carries `outcome`).
+//!
+//! Every listing is newest first by `requested_at` (the gate's latest
+//! post), ties broken by `execution_id` then `sequence`, both descending.
+//! Without `limit` the whole listing comes back. With `limit` (1 to 200)
+//! at most that many gates do, and `next` carries the cursor
+//! (`<requested_at in microseconds>,<execution_id>,<sequence>`) to pass as
+//! `before` for the gates after the page's last, absent on the last page.
 //!
 //! Tenant-scoped as `POST /v1/workflows/executions/{id}/signal` is: the
 //! caller's tenant from its identity. Within the tenant, only runs the caller
@@ -103,10 +108,7 @@ const RUN_ENDED_EVENT_TYPES: [&str; 4] = [
 /// response reaches its timeout.
 const GATE_TIMEOUT_ERROR: &str = "Human input timeout";
 
-/// The page size of the answered listing when the caller names none.
-const DEFAULT_LIMIT: usize = 50;
-
-/// The largest page of the answered listing.
+/// The largest page of a listing.
 const MAX_LIMIT: usize = 200;
 
 /// State of the workflow gates sub-router.
@@ -143,7 +145,7 @@ fn store_failed(error: impl std::fmt::Display) -> Refusal {
 pub(crate) struct GatesQuery {
     status: Option<String>,
     limit: Option<usize>,
-    offset: Option<usize>,
+    before: Option<String>,
 }
 
 /// Which gates the caller asked for.
@@ -154,10 +156,52 @@ enum Listing {
     Any,
 }
 
-/// One listed gate, with the time it is ordered by: a pending gate's post,
-/// an answered gate's answer.
+/// Where a gate stands in a listing: its latest post's time in whole
+/// microseconds, its run and its sequence, ordered descending.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct GateKey {
+    requested_at_micros: i64,
+    execution_id: String,
+    sequence: i64,
+}
+
+impl GateKey {
+    fn of(execution: &WorkflowExecution, gate: &PostedGate) -> Self {
+        Self {
+            requested_at_micros: gate.requested_at.timestamp_micros(),
+            execution_id: execution.id.to_string(),
+            sequence: gate.sequence,
+        }
+    }
+
+    /// `<micros>,<execution_id>,<sequence>`, as `next` gives it and
+    /// `before` takes it.
+    fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.splitn(3, ',');
+        let requested_at_micros = parts.next()?.parse().ok()?;
+        let execution_id = uuid::Uuid::parse_str(parts.next()?).ok()?.to_string();
+        let sequence = parts.next()?.parse().ok()?;
+        Some(Self {
+            requested_at_micros,
+            execution_id,
+            sequence,
+        })
+    }
+}
+
+impl std::fmt::Display for GateKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{},{},{}",
+            self.requested_at_micros, self.execution_id, self.sequence
+        )
+    }
+}
+
+/// One listed gate, with where it stands in a listing.
 struct ListedGate {
-    at: DateTime<Utc>,
+    key: GateKey,
     view: Value,
 }
 
@@ -240,6 +284,7 @@ fn pending_gate(
 ) -> Option<ListedGate> {
     let latest = latest.filter(|event| is_workers(event) && event.event_type == GATE_EVENT_TYPE)?;
     let gate = posted_gate(execution, &latest)?;
+    let key = GateKey::of(execution, &gate);
     // Until the worker names the gate's state, the run's current state is
     // it: the listener moves `current_state` on every state entered, and the
     // gate is the run's latest event.
@@ -247,7 +292,7 @@ fn pending_gate(
         .state_name
         .unwrap_or_else(|| execution.current_state.as_str().to_string());
     Some(ListedGate {
-        at: gate.requested_at,
+        key,
         view: json!({
             "execution_id": execution.id.to_string(),
             "workflow_name": workflow_name,
@@ -278,12 +323,13 @@ fn answered_view(
     gate: PostedGate,
     closing: Closing<'_>,
 ) -> ListedGate {
+    let key = GateKey::of(execution, &gate);
     let state_name = gate
         .state_name
         .or_else(|| closing.state_name.map(str::to_string))
         .unwrap_or_else(|| execution.current_state.as_str().to_string());
     ListedGate {
-        at: closing.answered_at,
+        key,
         view: json!({
             "execution_id": execution.id.to_string(),
             "workflow_name": workflow_name,
@@ -456,13 +502,24 @@ pub(crate) async fn list_workflow_gates_handler(
             ));
         }
     };
-    let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
-    if listing != Listing::Pending && !(1..=MAX_LIMIT).contains(&limit) {
+    if query
+        .limit
+        .is_some_and(|limit| !(1..=MAX_LIMIT).contains(&limit))
+    {
         return Err(refusal(
             StatusCode::BAD_REQUEST,
             &format!("limit must be from 1 to {MAX_LIMIT}"),
         ));
     }
+    let before = match query.before.as_deref() {
+        None | Some("") => None,
+        Some(text) => Some(GateKey::parse(text).ok_or_else(|| {
+            refusal(
+                StatusCode::BAD_REQUEST,
+                "before must be a cursor from a listing's next",
+            )
+        })?),
+    };
 
     let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let mut names = WorkflowNames {
@@ -512,22 +569,28 @@ pub(crate) async fn list_workflow_gates_handler(
         }
     }
 
-    gates.sort_by_key(|gate| std::cmp::Reverse(gate.at));
-    let page: Vec<Value> = if listing == Listing::Pending {
-        gates.into_iter().map(|gate| gate.view).collect()
-    } else {
-        gates
-            .into_iter()
-            .skip(query.offset.unwrap_or(0))
-            .take(limit)
-            .map(|gate| gate.view)
-            .collect()
+    gates.sort_by(|a, b| b.key.cmp(&a.key));
+    let mut gates: Vec<ListedGate> = gates
+        .into_iter()
+        .filter(|gate| before.as_ref().is_none_or(|before| gate.key < *before))
+        .collect();
+    let next = match query.limit {
+        Some(limit) if gates.len() > limit => {
+            gates.truncate(limit);
+            gates.last().map(|gate| gate.key.to_string())
+        }
+        _ => None,
     };
+    let page: Vec<Value> = gates.into_iter().map(|gate| gate.view).collect();
 
-    Ok(Json(json!({
+    let mut body = json!({
         "count": page.len(),
         "gates": page,
-    })))
+    });
+    if let Some(next) = next {
+        body["next"] = Value::String(next);
+    }
+    Ok(Json(body))
 }
 
 #[cfg(test)]

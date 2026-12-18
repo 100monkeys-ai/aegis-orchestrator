@@ -57,8 +57,8 @@ use crate::domain::execution::ExecutionId;
 use crate::domain::repository::RepositoryError;
 use crate::domain::tenant::TenantId;
 use crate::domain::tool_approval::{
-    ToolApprovalId, ToolApprovalPolicy, ToolApprovalPolicyEffect, ToolApprovalPolicyId,
-    ToolApprovalRepository, ToolApprovalRequest, ToolApprovalStatus,
+    RequestPage, ToolApprovalId, ToolApprovalPolicy, ToolApprovalPolicyEffect,
+    ToolApprovalPolicyId, ToolApprovalRepository, ToolApprovalRequest, ToolApprovalStatus,
 };
 use crate::infrastructure::secrets_manager::SecretsManager;
 
@@ -567,15 +567,21 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         tenant_id: &TenantId,
         user_sub: &str,
         status: Option<ToolApprovalStatus>,
+        page: RequestPage,
     ) -> Result<Vec<ToolApprovalRequest>, RepositoryError> {
+        let (before_at, before_id, limit) = page_binds(page)?;
         let rows = sqlx::query(&format!(
             "SELECT {READ_COLUMNS} FROM tool_approval_requests \
              WHERE tenant_id = $1 AND user_sub = $2 AND ($3::TEXT IS NULL OR status = $3) \
-             ORDER BY created_at DESC"
+             AND ($4::TIMESTAMPTZ IS NULL OR (created_at, id) < ($4, $5)) \
+             ORDER BY created_at DESC, id DESC LIMIT $6"
         ))
         .bind(tenant_id.as_str())
         .bind(user_sub)
         .bind(status.map(|s| s.as_str()))
+        .bind(before_at)
+        .bind(before_id)
+        .bind(limit)
         .fetch_all(&self.pool)
         .await?;
         let stored = rows.iter().map(hydrate_request).collect::<Result<_, _>>()?;
@@ -585,12 +591,19 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
     async fn list_requests(
         &self,
         status: Option<ToolApprovalStatus>,
+        page: RequestPage,
     ) -> Result<Vec<ToolApprovalRequest>, RepositoryError> {
+        let (before_at, before_id, limit) = page_binds(page)?;
         let rows = sqlx::query(&format!(
             "SELECT {READ_COLUMNS} FROM tool_approval_requests \
-             WHERE ($1::TEXT IS NULL OR status = $1) ORDER BY created_at DESC"
+             WHERE ($1::TEXT IS NULL OR status = $1) \
+             AND ($2::TIMESTAMPTZ IS NULL OR (created_at, id) < ($2, $3)) \
+             ORDER BY created_at DESC, id DESC LIMIT $4"
         ))
         .bind(status.map(|s| s.as_str()))
+        .bind(before_at)
+        .bind(before_id)
+        .bind(limit)
         .fetch_all(&self.pool)
         .await?;
         // The operator's read: answered sealed, nothing decrypted.
@@ -889,9 +902,24 @@ impl InMemoryToolApprovalRepository {
     }
 }
 
-fn newest_first(mut requests: Vec<ToolApprovalRequest>) -> Vec<ToolApprovalRequest> {
-    requests.sort_by_key(|r| std::cmp::Reverse(r.created_at));
-    requests
+/// A page's binds: the cursor's time and id (both `NULL` from the newest)
+/// and the `LIMIT` (`NULL`, PostgreSQL's "no limit", for the whole list).
+type PageBinds = (Option<DateTime<Utc>>, Option<Uuid>, Option<i64>);
+
+fn page_binds(page: RequestPage) -> Result<PageBinds, RepositoryError> {
+    let before_at = match page.before {
+        Some(cursor) => Some(
+            DateTime::<Utc>::from_timestamp_micros(cursor.created_at_micros).ok_or_else(|| {
+                RepositoryError::Serialization(format!(
+                    "a page cursor's time is out of range: {}",
+                    cursor.created_at_micros
+                ))
+            })?,
+        ),
+        None => None,
+    };
+    let limit = page.limit.map(|l| i64::try_from(l).unwrap_or(i64::MAX));
+    Ok((before_at, page.before.map(|c| c.id.0), limit))
 }
 
 #[async_trait]
@@ -931,32 +959,32 @@ impl ToolApprovalRepository for InMemoryToolApprovalRepository {
         tenant_id: &TenantId,
         user_sub: &str,
         status: Option<ToolApprovalStatus>,
+        page: RequestPage,
     ) -> Result<Vec<ToolApprovalRequest>, RepositoryError> {
-        Ok(newest_first(
-            self.requests
-                .read()
-                .await
-                .values()
-                .filter(|r| r.belongs_to(tenant_id, user_sub))
-                .filter(|r| status.is_none_or(|s| r.status == s))
-                .cloned()
-                .collect(),
-        ))
+        Ok(page.of(self
+            .requests
+            .read()
+            .await
+            .values()
+            .filter(|r| r.belongs_to(tenant_id, user_sub))
+            .filter(|r| status.is_none_or(|s| r.status == s))
+            .cloned()
+            .collect()))
     }
 
     async fn list_requests(
         &self,
         status: Option<ToolApprovalStatus>,
+        page: RequestPage,
     ) -> Result<Vec<ToolApprovalRequest>, RepositoryError> {
-        Ok(newest_first(
-            self.requests
-                .read()
-                .await
-                .values()
-                .filter(|r| status.is_none_or(|s| r.status == s))
-                .cloned()
-                .collect(),
-        ))
+        Ok(page.of(self
+            .requests
+            .read()
+            .await
+            .values()
+            .filter(|r| status.is_none_or(|s| r.status == s))
+            .cloned()
+            .collect()))
     }
 
     async fn tenants_with_requests_since(

@@ -34,7 +34,7 @@ use crate::domain::execution::{ExecutionContexts, ExecutionId, ServerChoice};
 use crate::domain::repository::RepositoryError;
 use crate::domain::tenant::TenantId;
 use crate::domain::tool_approval::{
-    ApprovalContract, ToolApprovalDecision, ToolApprovalId, ToolApprovalPolicy,
+    ApprovalContract, RequestPage, ToolApprovalDecision, ToolApprovalId, ToolApprovalPolicy,
     ToolApprovalPolicyEffect, ToolApprovalPolicyId, ToolApprovalRepository, ToolApprovalRequest,
     ToolApprovalStatus, PENDING_APPROVAL_TTL_HOURS,
 };
@@ -355,24 +355,39 @@ impl ToolApprovalService {
         }
     }
 
+    /// All of one user's requests, newest first.
     pub async fn list_for_user(
         &self,
         tenant_id: &TenantId,
         user_sub: &str,
         status: Option<ToolApprovalStatus>,
     ) -> Result<Vec<ToolApprovalRequest>, ToolApprovalError> {
+        self.page_for_user(tenant_id, user_sub, status, RequestPage::ALL)
+            .await
+    }
+
+    /// One page of one user's requests, newest first: only that page is
+    /// read and opened.
+    pub async fn page_for_user(
+        &self,
+        tenant_id: &TenantId,
+        user_sub: &str,
+        status: Option<ToolApprovalStatus>,
+        page: RequestPage,
+    ) -> Result<Vec<ToolApprovalRequest>, ToolApprovalError> {
         Ok(self
             .repo
-            .list_requests_for_user(tenant_id, user_sub, status)
+            .list_requests_for_user(tenant_id, user_sub, status, page)
             .await?)
     }
 
-    /// Every user's requests: an operator's read (ADR-126 D4).
+    /// One page of every user's requests: an operator's read (ADR-126 D4).
     pub async fn list_all(
         &self,
         status: Option<ToolApprovalStatus>,
+        page: RequestPage,
     ) -> Result<Vec<ToolApprovalRequest>, ToolApprovalError> {
-        Ok(self.repo.list_requests(status).await?)
+        Ok(self.repo.list_requests(status, page).await?)
     }
 
     /// The user's answer (ADR-126 D4). Only the request's own user reaches

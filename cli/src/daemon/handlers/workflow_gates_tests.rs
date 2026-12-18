@@ -1001,35 +1001,78 @@ async fn any_lists_pending_and_answered_gates() {
     );
 }
 
-/// `limit` (default 50, at most 200) and `offset` page the answered gates.
+/// The answer to a listing query, with its status.
+async fn answer(base: &str, query: &str) -> (u16, Value) {
+    send(
+        base,
+        &Method::GET,
+        &format!("/v1/workflow-gates?{query}"),
+        &None,
+        Some("owner"),
+    )
+    .await
+}
+
+/// Follow `next` from `query` with `limit` to the last page: the gates of
+/// every page, in order, and how many pages there were.
+async fn every_page(base: &str, query: &str, limit: usize) -> (Vec<Value>, usize) {
+    let mut gates = Vec::new();
+    let mut pages = 0;
+    let mut next: Option<String> = None;
+    loop {
+        let paged = match &next {
+            Some(before) => format!("{query}&limit={limit}&before={before}"),
+            None => format!("{query}&limit={limit}"),
+        };
+        let (status, body) = answer(base, &paged).await;
+        assert_eq!(status, 200, "{paged}: {body}");
+        pages += 1;
+        let page = body["gates"].as_array().cloned().unwrap_or_default();
+        assert!(page.len() <= limit, "{paged} answered {} gates", page.len());
+        gates.extend(page);
+        match body.get("next").and_then(Value::as_str) {
+            Some(cursor) => next = Some(cursor.to_string()),
+            None => break,
+        }
+        assert!(pages <= 100, "next never ended");
+    }
+    (gates, pages)
+}
+
+/// `limit` and `before` page every listing newest first by `requested_at`:
+/// following `next` answers each gate once, in the whole listing's order,
+/// and the last page carries no `next`.
 #[tokio::test]
-async fn limit_and_offset_page_the_answered_gates() {
+async fn limit_and_before_page_the_gates_by_their_latest_post() {
     let world = in_memory_world().await;
+    let whole = listing(&world, "owner", "status=any").await;
+    let (paged, pages) = every_page(&world.base, "status=any", 2).await;
+    assert_eq!(pages, 3, "5 gates at 2 a page took {pages} pages");
     assert_eq!(
-        ids(&listing(&world, "owner", "status=answered&limit=1&offset=1").await),
-        vec![world.answered_no.to_string()],
-        "limit=1&offset=1 is not the second answered gate"
+        ids(&paged),
+        ids(&whole),
+        "paging skipped, repeated or reordered a gate"
     );
     assert_eq!(
-        ids(&listing(&world, "owner", "status=answered&offset=3").await),
-        Vec::<String>::new(),
-        "an offset past the last answered gate lists one"
+        ids(&every_page(&world.base, "status=answered", 1).await.0),
+        vec![
+            world.answered_yes.to_string(),
+            world.answered_no.to_string(),
+            world.timed_out.to_string(),
+        ],
+        "the answered gates are not paged newest first by their latest post"
     );
+
     let mut statuses = Vec::new();
     for query in [
         "status=answered&limit=0",
         "status=answered&limit=201",
         "status=answered&limit=200",
+        "status=pending&limit=0",
+        "status=any&before=yesterday",
+        "status=any&before=1,not-a-run,3",
     ] {
-        let (status, _) = send(
-            &world.base,
-            &Method::GET,
-            &format!("/v1/workflow-gates?{query}"),
-            &None,
-            Some("owner"),
-        )
-        .await;
-        statuses.push((query, status));
+        statuses.push((query, answer(&world.base, query).await.0));
     }
     assert_eq!(
         statuses,
@@ -1037,8 +1080,119 @@ async fn limit_and_offset_page_the_answered_gates() {
             ("status=answered&limit=0", 400),
             ("status=answered&limit=201", 400),
             ("status=answered&limit=200", 200),
+            ("status=pending&limit=0", 400),
+            ("status=any&before=yesterday", 400),
+            ("status=any&before=1,not-a-run,3", 400),
         ]
     );
+}
+
+/// The owner's world with `runs` waiting runs, three posted in each second.
+async fn crowded_world(runs: usize) -> String {
+    let executions: Arc<dyn WorkflowExecutionRepository> = Arc::new(TrailRepository {
+        executions: InMemoryWorkflowExecutionRepository::new(),
+        events: Mutex::new(HashMap::new()),
+    });
+    let workflows: Arc<dyn WorkflowRepository> = Arc::new(InMemoryWorkflowRepository::new());
+    let tenant = TenantId::for_consumer_user(OWNER).unwrap();
+    let workflow = forge();
+    workflows.save_for_tenant(&tenant, &workflow).await.unwrap();
+    let start = chrono::DateTime::parse_from_rfc3339("2026-10-13T06:00:00Z").unwrap();
+    for run in 0..runs {
+        let id = ExecutionId::new();
+        let mut execution = WorkflowExecution::new(&workflow, id, json!({}));
+        execution.tenant_id = tenant.clone();
+        execution.status = ExecutionStatus::Running;
+        execution.initiating_user_sub = Some(OWNER.to_string());
+        executions
+            .save_for_tenant(&tenant, &execution)
+            .await
+            .unwrap();
+        let at = (start + chrono::Duration::seconds((run / 3) as i64))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        executions
+            .append_event(
+                id,
+                1,
+                "HumanInputRequested".to_string(),
+                persisted(
+                    id,
+                    &workflow,
+                    1,
+                    "HumanInputRequested",
+                    &at,
+                    json!({
+                        "state_name": "AWAIT_REQUIREMENTS_APPROVAL",
+                        "prompt": format!("Run {run}?"),
+                        "responses": ["yes", "no"],
+                    }),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    serve(
+        workflow_gates_router(WorkflowGatesState {
+            executions,
+            workflows,
+        }),
+        Some(identity_provider(&[("owner", consumer(OWNER), READ)])),
+        None,
+    )
+    .await
+}
+
+/// Without `limit` a listing is whole. Until 2026-12-13 `answered` and
+/// `any` silently stopped at 50 gates when no `limit` was named, so a
+/// person with more saw only their newest 50: 60 gates come back as 60.
+/// Gates posted in one moment are ordered by run, and a page boundary
+/// between them neither repeats nor skips one.
+#[tokio::test]
+async fn without_a_limit_every_gate_is_listed_not_the_newest_50() {
+    let base = crowded_world(60).await;
+    for query in ["status=pending", "status=any"] {
+        let (status, body) = answer(&base, query).await;
+        assert_eq!(status, 200, "{query}: {body}");
+        assert_eq!(
+            body["count"], 60,
+            "{query} did not list all 60 gates: {}",
+            body["count"]
+        );
+        assert!(
+            body.get("next").is_none(),
+            "{query} without a limit answered a next"
+        );
+    }
+    let whole = listing_at(&base, "status=any").await;
+    let keys: Vec<(String, String)> = whole
+        .iter()
+        .map(|gate| {
+            (
+                gate["requested_at"].as_str().unwrap().to_string(),
+                gate["execution_id"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let mut ordered = keys.clone();
+    ordered.sort_by(|a, b| b.cmp(a));
+    assert_eq!(
+        keys, ordered,
+        "gates posted in one moment are not ordered by run"
+    );
+    let (paged, pages) = every_page(&base, "status=any", 7).await;
+    assert_eq!(pages, 9, "60 gates at 7 a page took {pages} pages");
+    assert_eq!(
+        ids(&paged),
+        ids(&whole),
+        "paging skipped, repeated or reordered a gate"
+    );
+}
+
+async fn listing_at(base: &str, query: &str) -> Vec<Value> {
+    let (status, body) = answer(base, query).await;
+    assert_eq!(status, 200, "{query}: {body}");
+    body["gates"].as_array().cloned().unwrap_or_default()
 }
 
 /// The person whose runs carry a repository row the orchestrator stored

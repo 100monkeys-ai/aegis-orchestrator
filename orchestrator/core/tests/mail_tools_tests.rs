@@ -573,7 +573,12 @@ impl Harness {
         &self,
     ) -> Vec<aegis_orchestrator_core::domain::tool_approval::ToolApprovalRequest> {
         self.repo
-            .list_requests_for_user(&TenantId::default(), USER, None)
+            .list_requests_for_user(
+                &TenantId::default(),
+                USER,
+                None,
+                aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+            )
             .await
             .unwrap()
     }

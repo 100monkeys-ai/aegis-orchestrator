@@ -81,7 +81,12 @@ async fn the_mail_send_contract_keys_the_request_and_the_policy_on_mailbox_and_l
         other => wrong.push(format!("a first call was not pending: {other:?}")),
     }
     let rows = repo
-        .list_requests_for_user(&tenant, USER, None)
+        .list_requests_for_user(
+            &tenant,
+            USER,
+            None,
+            aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+        )
         .await
         .unwrap();
     if rows.first().and_then(|r| r.binding_id.as_deref()) != Some("b-1") {

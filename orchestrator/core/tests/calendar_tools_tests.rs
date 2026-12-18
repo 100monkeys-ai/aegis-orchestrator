@@ -3418,7 +3418,12 @@ spec:
             ) -> Vec<aegis_orchestrator_core::domain::tool_approval::ToolApprovalRequest>
             {
                 self.repo
-                    .list_requests_for_user(&TenantId::default(), PERSON, None)
+                    .list_requests_for_user(
+                        &TenantId::default(),
+                        PERSON,
+                        None,
+                        aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+                    )
                     .await
                     .unwrap()
             }

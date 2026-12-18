@@ -517,7 +517,10 @@ impl Harness {
     }
 
     pub(super) async fn rows(&self) -> Vec<ToolApprovalRequest> {
-        self.repo.list_requests(None).await.unwrap()
+        self.repo
+            .list_requests(None, crate::domain::tool_approval::RequestPage::ALL)
+            .await
+            .unwrap()
     }
 
     fn started(&self) -> Vec<Started> {
@@ -1612,7 +1615,11 @@ mod profiles {
         }
 
         async fn statuses(&self, execution: ExecutionId) -> Vec<ToolApprovalStatus> {
-            let mut rows = self.repo.list_requests(None).await.unwrap();
+            let mut rows = self
+                .repo
+                .list_requests(None, crate::domain::tool_approval::RequestPage::ALL)
+                .await
+                .unwrap();
             rows.retain(|r| r.execution_id == execution);
             rows.reverse();
             rows.into_iter().map(|r| r.status).collect()
@@ -1654,7 +1661,11 @@ mod profiles {
         if outcome(&replied) != "\"approval_pending\"" {
             complaints.push(format!("mail.reply answered {}", outcome(&replied)));
         }
-        let rows = h.repo.list_requests(None).await.unwrap();
+        let rows = h
+            .repo
+            .list_requests(None, crate::domain::tool_approval::RequestPage::ALL)
+            .await
+            .unwrap();
         if rows.iter().map(|r| r.profile_id).collect::<Vec<_>>() != vec![Some(h.profiles.id)] {
             complaints.push("the gated call did not record its profile".to_string());
         }

@@ -803,7 +803,11 @@ async fn gated_tool_under_escalation_pending_for_consumer_sub_home_tenant() {
         .await
         .unwrap();
     assert_eq!(answer["status"], "approval_pending", "{answer}");
-    let rows = h.approvals_repo.list_requests(None).await.unwrap();
+    let rows = h
+        .approvals_repo
+        .list_requests(None, crate::domain::tool_approval::RequestPage::ALL)
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].user_sub, CONSUMER_SUB);
     assert_eq!(rows[0].tenant_id, home());

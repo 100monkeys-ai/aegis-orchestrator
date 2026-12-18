@@ -34,8 +34,8 @@ use aegis_orchestrator_core::application::tool_approval_service::{
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::tool_approval::{
-    ToolApprovalDecision, ToolApprovalId, ToolApprovalPolicy, ToolApprovalPolicyId,
-    ToolApprovalRequest, ToolApprovalStatus,
+    RequestCursor, RequestPage, ToolApprovalDecision, ToolApprovalId, ToolApprovalPolicy,
+    ToolApprovalPolicyId, ToolApprovalRequest, ToolApprovalStatus,
 };
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 use axum::extract::{Extension, Path, Query, State};
@@ -190,18 +190,28 @@ fn policy_view(policy: &ToolApprovalPolicy) -> Value {
 }
 
 #[derive(Debug, Deserialize, Default)]
-pub(crate) struct StatusQuery {
+pub(crate) struct ListQuery {
     status: Option<String>,
+    limit: Option<String>,
+    before: Option<String>,
 }
 
+/// The most requests one page of `GET /v1/tool-approvals` carries.
+pub(crate) const MAX_PAGE: usize = 200;
+
 /// `GET /v1/tool-approvals?status=pending`: the caller's requests, newest
-/// first; an operator's read lists every user's.
+/// first (ties by id); an operator's read lists every user's.
+///
+/// Without `limit` the whole list comes back. With `limit` (1 to 200) at
+/// most that many do, and `next` carries the cursor to pass as `before` for
+/// the page after, absent on the last page: only that page is read and
+/// opened, so a long history costs what one page does.
 pub(crate) async fn list_tool_approvals_handler(
     State(state): State<ToolApprovalsState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
     tenant: Option<Extension<TenantId>>,
-    Query(query): Query<StatusQuery>,
+    Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, Refusal> {
     scope_guard.require("tool_approval:read")?;
     let caller = caller(identity.as_deref(), tenant.as_deref())?;
@@ -212,15 +222,54 @@ pub(crate) async fn list_tool_approvals_handler(
             refusal(StatusCode::BAD_REQUEST, &format!("Unknown status '{text}'"))
         })?),
     };
-    let requests = match caller {
-        Caller::User { tenant_id, sub } => service.list_for_user(&tenant_id, &sub, status).await,
-        Caller::Operator => service.list_all(status).await,
+    let limit = match query.limit.as_deref() {
+        None | Some("") => None,
+        Some(text) => match text.parse::<usize>() {
+            Ok(n) if (1..=MAX_PAGE).contains(&n) => Some(n),
+            _ => {
+                return Err(refusal(
+                    StatusCode::BAD_REQUEST,
+                    &format!("limit must be a whole number from 1 to {MAX_PAGE}"),
+                ))
+            }
+        },
+    };
+    let before = match query.before.as_deref() {
+        None | Some("") => None,
+        Some(text) => Some(RequestCursor::parse(text).ok_or_else(|| {
+            refusal(
+                StatusCode::BAD_REQUEST,
+                "before must be a cursor from a page's next",
+            )
+        })?),
+    };
+    // One more than the page, to know whether another follows it.
+    let page = RequestPage {
+        limit: limit.map(|n| n + 1),
+        before,
+    };
+    let mut requests = match caller {
+        Caller::User { tenant_id, sub } => {
+            service.page_for_user(&tenant_id, &sub, status, page).await
+        }
+        Caller::Operator => service.list_all(status, page).await,
     }
     .map_err(from_service_error)?;
-    Ok(Json(json!({
+    let next = match limit {
+        Some(n) if requests.len() > n => {
+            requests.truncate(n);
+            requests.last().map(|r| RequestCursor::after(r).to_string())
+        }
+        _ => None,
+    };
+    let mut body = json!({
         "count": requests.len(),
         "requests": requests.iter().map(request_view).collect::<Vec<_>>(),
-    })))
+    });
+    if let Some(next) = next {
+        body["next"] = Value::String(next);
+    }
+    Ok(Json(body))
 }
 
 #[derive(Debug, Deserialize)]
@@ -432,6 +481,86 @@ mod tests {
             Some(token),
         )
         .await
+    }
+
+    /// `limit` pages the list newest first, ties by id: following `next` as
+    /// `before` answers every request once, in the whole list's order, with
+    /// no `next` on the last page; no `limit` answers the whole list.
+    #[tokio::test]
+    async fn limit_and_before_page_the_list_and_next_ends_on_the_last_page() {
+        use aegis_orchestrator_core::domain::tool_approval::ToolApprovalRepository;
+        let f = fixture(&[("owner", owner(), SCOPES)]).await;
+        let first = pending(&f.service, json!({"mailbox": "b-1"})).await;
+        let template = f.repo.find_request(first).await.unwrap().unwrap();
+        let base = template.created_at;
+        // Seven more, three of them in one microsecond.
+        for ago in [1, 2, 2, 2, 4, 5, 6] {
+            let mut request = template.clone();
+            request.id = ToolApprovalId::new();
+            request.created_at = base - chrono::Duration::microseconds(ago);
+            f.repo.insert_request(&request).await.unwrap();
+        }
+        let get = |query: String| {
+            let base = f.base.clone();
+            async move {
+                send(
+                    &base,
+                    &Method::GET,
+                    &format!("/v1/tool-approvals?{query}"),
+                    &None,
+                    Some("owner"),
+                )
+                .await
+            }
+        };
+        let ids = |body: &Value| -> Vec<String> {
+            body["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        let (status, whole) = get(String::new()).await;
+        assert_eq!(status, 200, "{whole}");
+        assert_eq!(whole["count"], 8, "{whole}");
+        assert!(
+            whole.get("next").is_none(),
+            "the whole list answered a next: {whole}"
+        );
+
+        let mut paged = Vec::new();
+        let mut query = "limit=3".to_string();
+        let mut pages = 0;
+        loop {
+            let (status, body) = get(query.clone()).await;
+            assert_eq!(status, 200, "{query}: {body}");
+            pages += 1;
+            paged.extend(ids(&body));
+            match body.get("next").and_then(Value::as_str) {
+                Some(next) => query = format!("limit=3&before={next}"),
+                None => break,
+            }
+            assert!(pages < 5, "next never ended");
+        }
+        assert_eq!(pages, 3, "8 requests at 3 a page took {pages} pages");
+        assert_eq!(
+            paged,
+            ids(&whole),
+            "paging skipped, repeated or reordered a request"
+        );
+
+        for bad in [
+            "limit=0",
+            "limit=201",
+            "limit=ten",
+            "before=yesterday",
+            "before=12,not-an-id",
+        ] {
+            let (status, body) = get(bad.to_string()).await;
+            assert_eq!(status, 400, "{bad}: {body}");
+        }
     }
 
     /// ADR-126, Update of 2026-10-07 (2), clause 1: the list answers each

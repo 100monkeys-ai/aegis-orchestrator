@@ -928,7 +928,10 @@ async fn a_workflow_step_on_this_nodes_own_host_is_refused_for_placement_before_
         answer.result
     );
     assert!(
-        gate.list_all(None).await.unwrap().is_empty(),
+        gate.list_all(None, crate::domain::tool_approval::RequestPage::ALL)
+            .await
+            .unwrap()
+            .is_empty(),
         "no person was asked"
     );
     drop(guard);

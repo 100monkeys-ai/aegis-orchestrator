@@ -4501,7 +4501,12 @@ async fn the_stored_row(
 ) -> crate::domain::tool_approval::ToolApprovalRequest {
     use crate::domain::tool_approval::ToolApprovalRepository;
     let rows = repo
-        .list_requests_for_user(tenant, USER, None)
+        .list_requests_for_user(
+            tenant,
+            USER,
+            None,
+            crate::domain::tool_approval::RequestPage::ALL,
+        )
         .await
         .unwrap();
     assert_eq!(rows.len(), 1, "the gate stored {} rows", rows.len());

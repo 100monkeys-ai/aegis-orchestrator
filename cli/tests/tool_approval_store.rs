@@ -648,7 +648,12 @@ async fn a_policy_keyed_on_a_contract_declared_argument_matches_only_its_own_too
         .await,
     );
     let stored = repo(&db.pool)
-        .list_requests_for_user(&tenant(), USER, Some(ToolApprovalStatus::Pending))
+        .list_requests_for_user(
+            &tenant(),
+            USER,
+            Some(ToolApprovalStatus::Pending),
+            aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+        )
         .await
         .unwrap();
     let summaries: Vec<&str> = stored.iter().map(|r| r.summary.as_str()).collect();
@@ -765,7 +770,12 @@ async fn a_conversation_id_round_trips_through_the_store_a_value_and_null() {
             .conversation_id,
     );
     let listed = repo
-        .list_requests_for_user(&tenant(), USER, None)
+        .list_requests_for_user(
+            &tenant(),
+            USER,
+            None,
+            aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+        )
         .await
         .unwrap();
     let in_list = |id: ToolApprovalId| {
@@ -910,7 +920,12 @@ async fn a_gated_call_of_a_scheduled_run_stores_its_schedule_and_reads_its_name(
         by_id.push((request.schedule_id, request.schedule_name));
     }
     let listed = repo
-        .list_requests_for_user(&tenant(), USER, Some(ToolApprovalStatus::Pending))
+        .list_requests_for_user(
+            &tenant(),
+            USER,
+            Some(ToolApprovalStatus::Pending),
+            aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+        )
         .await
         .unwrap();
     let in_list: Vec<_> = stored
@@ -1257,6 +1272,90 @@ async fn a_persons_sealed_list_is_opened_in_one_transit_round_trip() {
     db.remove().await;
 }
 
+/// A page of a person's list is read in SQL, newest first with ties broken
+/// by id, and only that page is opened: paging by `before` through 9
+/// requests, three of them made in one microsecond and straddling a page
+/// boundary, answers each exactly once, in the whole list's order, and a
+/// page of 4 costs one Transit round trip over its own 4 requests' fields.
+#[tokio::test]
+async fn a_page_of_a_persons_list_is_read_and_opened_alone() {
+    use aegis_orchestrator_core::domain::tool_approval::{RequestCursor, RequestPage};
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let transit = Arc::new(TransitStandIn::default());
+    let store = repo_with(&db.pool, &transit);
+    let base = chrono::DateTime::from_timestamp_micros(1_765_600_000_000_000).unwrap();
+    // Microseconds before `base`: three requests share 3, two share 7.
+    for ago in [0, 1, 3, 3, 3, 5, 7, 7, 9] {
+        let mut request = request_in(None);
+        request.arguments = planted_args();
+        request.created_at = base - chrono::Duration::microseconds(ago);
+        store.insert_request(&request).await.unwrap();
+    }
+
+    let whole = store
+        .list_requests_for_user(&tenant(), USER, None, RequestPage::ALL)
+        .await
+        .unwrap();
+    let keys: Vec<_> = whole.iter().map(RequestCursor::key_of).collect();
+    let mut ordered = keys.clone();
+    ordered.sort_by(|a, b| b.cmp(a));
+    assert_eq!(
+        keys, ordered,
+        "the whole list is not newest first, ties by id descending"
+    );
+
+    let mut paged = Vec::new();
+    let mut before = None;
+    let mut round_trips = Vec::new();
+    let mut decrypts = Vec::new();
+    loop {
+        transit.round_trips.store(0, Ordering::SeqCst);
+        transit.decrypts.store(0, Ordering::SeqCst);
+        let page = store
+            .list_requests_for_user(
+                &tenant(),
+                USER,
+                None,
+                RequestPage {
+                    limit: Some(4),
+                    before,
+                },
+            )
+            .await
+            .unwrap();
+        round_trips.push(transit.round_trips.load(Ordering::SeqCst));
+        decrypts.push(transit.decrypts.load(Ordering::SeqCst));
+        let Some(last) = page.last() else { break };
+        before = Some(RequestCursor::after(last));
+        assert!(
+            page.iter().all(|r| r.arguments == planted_args()),
+            "a page answered its requests sealed"
+        );
+        paged.extend(page.iter().map(|r| r.id));
+        if page.len() < 4 {
+            break;
+        }
+    }
+    assert_eq!(
+        paged,
+        whole.iter().map(|r| r.id).collect::<Vec<_>>(),
+        "paging by before skipped or repeated a request"
+    );
+    assert_eq!(
+        round_trips[0], 1,
+        "a page took {} Transit round trips",
+        round_trips[0]
+    );
+    assert_eq!(
+        decrypts[0], 8,
+        "a page of 4 opened {} fields, not its own 4 requests' arguments and summaries",
+        decrypts[0]
+    );
+    db.remove().await;
+}
+
 /// Test 6: the operator's list answers the sealed columns as ciphertext, and
 /// neither it nor the sweep decrypts anything.
 #[tokio::test]
@@ -1277,7 +1376,14 @@ async fn the_operator_read_and_the_sweep_decrypt_nothing() {
     .unwrap();
 
     let mut failures = Vec::new();
-    for request in svc.list_all(None).await.unwrap() {
+    for request in svc
+        .list_all(
+            None,
+            aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+        )
+        .await
+        .unwrap()
+    {
         let arguments = request.arguments.as_str().unwrap_or_default().to_string();
         for (column, value) in [
             ("arguments", arguments),

@@ -164,7 +164,14 @@ async fn e_a_mail_send_waits_for_the_keys_user_and_passes_under_a_standing_choic
     if pending["message"] != json!(WAITS) {
         wrong.push(format!("no waiting sentence: {pending}"));
     }
-    let rows = f.approvals.list_requests(None).await.unwrap();
+    let rows = f
+        .approvals
+        .list_requests(
+            None,
+            aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+        )
+        .await
+        .unwrap();
     if rows.len() != 1 || rows[0].user_sub != PERSON || rows[0].tool_name != "mail.send" {
         wrong.push(format!(
             "the request is not the key's user's: {:?}",
@@ -197,7 +204,10 @@ async fn e_a_mail_send_waits_for_the_keys_user_and_passes_under_a_standing_choic
     }
     let statuses: Vec<String> = f
         .approvals
-        .list_requests(None)
+        .list_requests(
+            None,
+            aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+        )
         .await
         .unwrap()
         .iter()

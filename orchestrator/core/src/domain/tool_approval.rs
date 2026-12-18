@@ -390,6 +390,78 @@ fn argument_text(value: Option<&Value>) -> String {
     }
 }
 
+/// Where one page of a request listing ends: the last request it carried,
+/// by its creation time in whole microseconds (what PostgreSQL keeps) and
+/// its id. The next page starts strictly after it, in the listing's order
+/// (newest first, ties broken by id, descending).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestCursor {
+    pub created_at_micros: i64,
+    pub id: ToolApprovalId,
+}
+
+impl RequestCursor {
+    pub fn after(request: &ToolApprovalRequest) -> Self {
+        Self {
+            created_at_micros: request.created_at.timestamp_micros(),
+            id: request.id,
+        }
+    }
+
+    /// The key a listing orders by, newest first.
+    pub fn key_of(request: &ToolApprovalRequest) -> (i64, Uuid) {
+        (request.created_at.timestamp_micros(), request.id.0)
+    }
+
+    /// `"<micros>,<id>"`, as `GET /v1/tool-approvals` gives it in `next`
+    /// and takes it in `before`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (micros, id) = text.split_once(',')?;
+        Some(Self {
+            created_at_micros: micros.parse().ok()?,
+            id: ToolApprovalId::from_string(id).ok()?,
+        })
+    }
+
+    /// Whether `request` comes after this cursor in a listing's order.
+    pub fn precedes(&self, request: &ToolApprovalRequest) -> bool {
+        Self::key_of(request) < (self.created_at_micros, self.id.0)
+    }
+}
+
+impl std::fmt::Display for RequestCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{},{}", self.created_at_micros, self.id)
+    }
+}
+
+/// Which part of a request listing to read: at most `limit` requests (all
+/// of them when `None`), after `before` (from the newest when `None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RequestPage {
+    pub limit: Option<usize>,
+    pub before: Option<RequestCursor>,
+}
+
+impl RequestPage {
+    /// The whole listing.
+    pub const ALL: Self = Self {
+        limit: None,
+        before: None,
+    };
+
+    /// Order `requests` newest first (ties by id, descending) and keep this
+    /// page of them: what a store that cannot ask SQL for the page does.
+    pub fn of(&self, mut requests: Vec<ToolApprovalRequest>) -> Vec<ToolApprovalRequest> {
+        requests.sort_by_key(|r| std::cmp::Reverse(RequestCursor::key_of(r)));
+        requests
+            .into_iter()
+            .filter(|r| self.before.is_none_or(|c| c.precedes(r)))
+            .take(self.limit.unwrap_or(usize::MAX))
+            .collect()
+    }
+}
+
 /// Durable store of approval requests and policies (ADR-126 D3).
 #[async_trait]
 pub trait ToolApprovalRepository: Send + Sync {
@@ -400,18 +472,23 @@ pub trait ToolApprovalRepository: Send + Sync {
         id: ToolApprovalId,
     ) -> Result<Option<ToolApprovalRequest>, RepositoryError>;
 
-    /// One user's requests, newest first, optionally of one status.
+    /// One page of one user's requests, newest first (ties by id,
+    /// descending), optionally of one status. Only that page is read and
+    /// opened.
     async fn list_requests_for_user(
         &self,
         tenant_id: &TenantId,
         user_sub: &str,
         status: Option<ToolApprovalStatus>,
+        page: RequestPage,
     ) -> Result<Vec<ToolApprovalRequest>, RepositoryError>;
 
-    /// Every user's requests, newest first (an operator's read).
+    /// One page of every user's requests, in the same order (an operator's
+    /// read).
     async fn list_requests(
         &self,
         status: Option<ToolApprovalStatus>,
+        page: RequestPage,
     ) -> Result<Vec<ToolApprovalRequest>, RepositoryError>;
 
     /// Move a request from `pending` to `status`, atomically: `None` when it
