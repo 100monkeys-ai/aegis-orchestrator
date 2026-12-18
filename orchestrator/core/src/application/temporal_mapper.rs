@@ -194,6 +194,10 @@ pub struct TemporalWorkflowState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_state_visits: Option<u32>,
 
+    /// How the run ends in this terminal state; sent only when `failed`.
+    #[serde(default, skip_serializing_if = "StateOutcome::is_completed")]
+    pub outcome: StateOutcome,
+
     // Transitions
     pub transitions: Vec<TemporalTransitionRule>,
 }
@@ -383,6 +387,7 @@ impl TemporalWorkflowMapper {
                         .as_ref()
                         .map(|h| serde_json::to_value(h).unwrap_or(serde_json::Value::Null)),
                     max_state_visits: state.max_state_visits,
+                    outcome: state.outcome,
                     transitions,
                 })
             }
@@ -433,6 +438,7 @@ impl TemporalWorkflowMapper {
                 subworkflow_input: None,
                 output_handler: None,
                 max_state_visits: state.max_state_visits,
+                outcome: state.outcome,
                 transitions,
             }),
 
@@ -480,6 +486,7 @@ impl TemporalWorkflowMapper {
                 subworkflow_input: None,
                 output_handler: None,
                 max_state_visits: state.max_state_visits,
+                outcome: state.outcome,
                 transitions,
             }),
 
@@ -528,6 +535,7 @@ impl TemporalWorkflowMapper {
                 subworkflow_input: None,
                 output_handler: None,
                 max_state_visits: state.max_state_visits,
+                outcome: state.outcome,
                 transitions,
             }),
 
@@ -612,6 +620,7 @@ impl TemporalWorkflowMapper {
                         .as_ref()
                         .map(|h| serde_json::to_value(h).unwrap_or(serde_json::Value::Null)),
                     max_state_visits: state.max_state_visits,
+                    outcome: state.outcome,
                     transitions,
                 })
             }
@@ -691,6 +700,7 @@ impl TemporalWorkflowMapper {
                         .as_ref()
                         .map(|h| serde_json::to_value(h).unwrap_or(serde_json::Value::Null)),
                     max_state_visits: state.max_state_visits,
+                    outcome: state.outcome,
                     transitions,
                 })
             }
@@ -747,6 +757,7 @@ impl TemporalWorkflowMapper {
                     subworkflow_input: None,
                     output_handler: None,
                     max_state_visits: state.max_state_visits,
+                    outcome: state.outcome,
                     transitions,
                 })
             }
@@ -812,6 +823,7 @@ impl TemporalWorkflowMapper {
                     output_handler: None,
                     // Transitions
                     max_state_visits: state.max_state_visits,
+                    outcome: state.outcome,
                     transitions,
                 })
             }
@@ -1127,6 +1139,7 @@ mod tests {
                 }],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         states.insert(
@@ -1140,6 +1153,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
 
@@ -1205,6 +1219,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
 
@@ -1265,6 +1280,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
 
@@ -1329,6 +1345,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
 
@@ -1367,5 +1384,51 @@ mod tests {
         let json = serde_json::to_value(&temporal_def).unwrap();
         assert!(!json.as_object().unwrap().contains_key("output_schema"));
         assert!(!json.as_object().unwrap().contains_key("output_template"));
+    }
+
+    #[test]
+    fn a_failed_terminal_state_is_sent_to_the_worker_as_outcome_failed() {
+        let workflow = crate::infrastructure::workflow_parser::WorkflowParser::parse_yaml(
+            r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: checks
+  version: "1.0.0"
+spec:
+  initial_state: CHECK
+  states:
+    CHECK:
+      kind: ContainerRun
+      name: check
+      image: "alpine:3.20"
+      command: ["false"]
+      transitions:
+        - condition: exit_code_zero
+          target: PASSED
+        - condition: exit_code_non_zero
+          target: FAILED
+    PASSED:
+      kind: Action
+      action: update_blackboard
+      args:
+        result: passed
+      transitions: []
+    FAILED:
+      kind: Action
+      action: update_blackboard
+      args:
+        result: failed
+      outcome: failed
+      transitions: []
+"#,
+        )
+        .expect("parses");
+        let definition =
+            TemporalWorkflowMapper::to_temporal_definition(&workflow, &TenantId::consumer())
+                .expect("maps");
+        let json = serde_json::to_value(&definition).expect("serialises");
+        assert_eq!(json["states"]["FAILED"]["outcome"], "failed", "{json}");
+        assert!(json["states"]["PASSED"].get("outcome").is_none(), "{json}");
+        assert!(json["states"]["CHECK"].get("outcome").is_none(), "{json}");
     }
 }

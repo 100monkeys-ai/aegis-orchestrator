@@ -386,6 +386,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         Workflow::new(

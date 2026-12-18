@@ -56,6 +56,7 @@ fn view(s: &WebhookSource) -> serde_json::Value {
         "event_header": s.spec.event_header,
         "when": s.spec.when,
         "inputs": s.spec.inputs,
+        "note": s.spec.note(),
         "owner": s.owner.sub,
         "created_by": s.created_by,
         "created_at": s.created_at.to_rfc3339(),

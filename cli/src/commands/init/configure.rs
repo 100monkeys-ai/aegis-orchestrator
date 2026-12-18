@@ -677,21 +677,25 @@ impl ConfigWizard {
           model: "{model}"
           capabilities: ["code", "reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
         - alias: "smart"
           model: "{model}"
           capabilities: ["code", "reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
         - alias: "judge"
           model: "{model}"
           capabilities: ["reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
         - alias: "tool-judge"
           model: "{model}"
           capabilities: ["reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
 "#,
                     model = config.ollama_model
@@ -710,21 +714,25 @@ impl ConfigWizard {
           model: "gpt-4o"
           capabilities: ["code", "reasoning"]
           context_window: 128000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.005
         - alias: "smart"
           model: "gpt-4o"
           capabilities: ["code", "reasoning"]
           context_window: 128000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.005
         - alias: "judge"
           model: "gpt-4o"
           capabilities: ["reasoning"]
           context_window: 128000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.005
         - alias: "tool-judge"
           model: "gpt-4o"
           capabilities: ["reasoning"]
           context_window: 128000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.005
 "#
                 .to_string(),
@@ -742,21 +750,25 @@ impl ConfigWizard {
           model: "claude-haiku-4-5"
           capabilities: ["code", "reasoning"]
           context_window: 200000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.0008
         - alias: "smart"
           model: "claude-sonnet-4-5"
           capabilities: ["code", "reasoning"]
           context_window: 200000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.003
         - alias: "judge"
           model: "claude-sonnet-4-5"
           capabilities: ["reasoning"]
           context_window: 200000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.003
         - alias: "tool-judge"
           model: "claude-sonnet-4-5"
           capabilities: ["reasoning"]
           context_window: 200000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.003
 "#
                 .to_string(),
@@ -775,21 +787,25 @@ impl ConfigWizard {
           model: "{model}"
           capabilities: ["code", "reasoning"]
           context_window: 1048576
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.0
         - alias: "smart"
           model: "{model}"
           capabilities: ["code", "reasoning"]
           context_window: 1048576
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.0
         - alias: "judge"
           model: "{model}"
           capabilities: ["reasoning"]
           context_window: 1048576
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.0
         - alias: "tool-judge"
           model: "{model}"
           capabilities: ["reasoning"]
           context_window: 1048576
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.0
 "#,
                     model = config.gemini_model.as_deref().unwrap_or("gemini-2.5-flash")
@@ -809,21 +825,25 @@ impl ConfigWizard {
           model: "{model}"
           capabilities: ["code", "reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
         - alias: "smart"
           model: "{model}"
           capabilities: ["code", "reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
         - alias: "judge"
           model: "{model}"
           capabilities: ["reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
         - alias: "tool-judge"
           model: "{model}"
           capabilities: ["reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
 "#,
                     endpoint = config
@@ -851,16 +871,19 @@ impl ConfigWizard {
           model: "{smart_model}"
           capabilities: ["code", "reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
         - alias: "judge"
           model: "{judge_model}"
           capabilities: ["reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
         - alias: "tool-judge"
           model: "{judge_model}"
           capabilities: ["reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
 "#,
                 endpoint = config.advanced.lmstudio_endpoint,
@@ -885,16 +908,19 @@ impl ConfigWizard {
           model: "{smart_model}"
           capabilities: ["code", "reasoning"]
           context_window: 200000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.003
         - alias: "judge"
           model: "{judge_model}"
           capabilities: ["reasoning"]
           context_window: 200000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.003
         - alias: "tool-judge"
           model: "{judge_model}"
           capabilities: ["reasoning"]
           context_window: 200000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.003
 "#,
                 smart_model = config.advanced.anthropic_smart_model,
@@ -916,16 +942,19 @@ impl ConfigWizard {
           model: "{smart_model}"
           capabilities: ["code", "reasoning"]
           context_window: 1048576
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.0
         - alias: "judge"
           model: "{judge_model}"
           capabilities: ["reasoning"]
           context_window: 1048576
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.0
         - alias: "tool-judge"
           model: "{judge_model}"
           capabilities: ["reasoning"]
           context_window: 1048576
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.0
 "#,
                 endpoint = config.advanced.gemini_endpoint,
@@ -1853,6 +1882,57 @@ mod tests {
             7,
             "every provider block is rendered (gemini is both a base and an extra name): {providers_seen:?}"
         );
+        assert!(failures.is_empty(), "{}", failures.join("; "));
+    }
+
+    /// A model call is bounded by its alias's `attempt_timeout_secs`, which
+    /// every chat model entry must carry or the node refuses to start: every
+    /// model entry `aegis init` renders carries a positive bound, and every
+    /// rendered `llm_providers` block validates.
+    #[test]
+    fn every_rendered_model_entry_carries_its_attempt_bound() {
+        let wizard = ConfigWizard::new(true, PathBuf::from("/tmp"), None);
+        let mut failures = Vec::new();
+        for (llm, extras) in [
+            (LlmChoice::Ollama, false),
+            (LlmChoice::OpenAI, false),
+            (LlmChoice::Anthropic, false),
+            (LlmChoice::Gemini, false),
+            (LlmChoice::OpenAICompatible, false),
+            (LlmChoice::OpenAI, true),
+        ] {
+            let label = format!("{llm:?} (extras {extras})");
+            let components = SelectedComponents {
+                temporal: false,
+                storage: false,
+                seal_gateway: false,
+                ollama_llm: false,
+                observability: false,
+                llm,
+            };
+            let rendered =
+                wizard.render_aegis_config(&alias_test_config(extras), &components, "test-tag");
+            let doc: serde_yaml::Value =
+                serde_yaml::from_str(&rendered).expect("rendered configuration parses");
+            let mut manifest =
+                aegis_orchestrator_core::domain::node_config::NodeConfigManifest::default();
+            manifest.spec.llm_providers =
+                serde_yaml::from_value(doc["spec"]["llm_providers"].clone())
+                    .expect("the rendered llm_providers parse");
+            for provider in &manifest.spec.llm_providers {
+                for model in &provider.models {
+                    if !matches!(model.attempt_timeout_secs, Some(secs) if secs > 0) {
+                        failures.push(format!(
+                            "{label}: {}/{} has attempt_timeout_secs {:?}",
+                            provider.name, model.alias, model.attempt_timeout_secs
+                        ));
+                    }
+                }
+            }
+            if let Err(e) = manifest.validate() {
+                failures.push(format!("{label}: llm_providers refused: {e}"));
+            }
+        }
         assert!(failures.is_empty(), "{}", failures.join("; "));
     }
 

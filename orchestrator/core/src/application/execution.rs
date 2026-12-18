@@ -3711,7 +3711,7 @@ mod tests {
         let mut agent = make_agent("executor", None, None);
         agent.manifest.spec.execution = Some(crate::domain::agent::ExecutionStrategy {
             iteration_timeout: Some("15m".to_string()),
-            llm_timeout_seconds: 120,
+            llm_timeout_seconds: Some(120),
             ..Default::default()
         });
         let (service, runtime, _gw) =

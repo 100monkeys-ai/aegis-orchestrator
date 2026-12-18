@@ -19,7 +19,9 @@ use aegis_orchestrator_core::domain::global_scope::{
     append_after_write, GlobalScopeAction, GlobalScopeAuditRow,
 };
 use aegis_orchestrator_core::domain::iam::UserIdentity;
+use aegis_orchestrator_core::domain::repository::{RepositoryError, WorkflowRepository};
 use aegis_orchestrator_core::domain::tenant::TenantId;
+use aegis_orchestrator_core::domain::workflow::{Workflow, WorkflowScope};
 use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 
@@ -485,27 +487,7 @@ pub(crate) async fn list_workflow_versions_handler(
     );
     // The tenant's rows of the name and, for a tenant other than the
     // system's, the built-in's global rows, any status (AEGIS ADR-148).
-    let rows = async {
-        let mut rows = state
-            .workflow_repo
-            .list_by_name_for_tenant(&tenant_id, &name)
-            .await?;
-        if !tenant_id.is_system() {
-            rows.extend(
-                state
-                    .workflow_repo
-                    .list_by_name_for_tenant(&TenantId::system(), &name)
-                    .await?
-                    .into_iter()
-                    .filter(|w| {
-                        w.scope == aegis_orchestrator_core::domain::workflow::WorkflowScope::Global
-                    }),
-            );
-        }
-        rows.sort_by_key(|w| std::cmp::Reverse(w.created_at));
-        Ok::<_, aegis_orchestrator_core::domain::repository::RepositoryError>(rows)
-    }
-    .await;
+    let rows = workflow_versions_for_tenant(state.workflow_repo.as_ref(), &tenant_id, &name).await;
     match rows {
         Ok(workflows) => {
             let versions: Vec<serde_json::Value> = workflows
@@ -530,6 +512,32 @@ pub(crate) async fn list_workflow_versions_handler(
             Json(serde_json::json!({"error": e.to_string()})),
         )),
     }
+}
+
+/// The tenant's rows of `name` and, for a tenant other than the system's,
+/// the built-in's global rows, any status (AEGIS ADR-148). Each row once,
+/// newest first.
+pub(crate) async fn workflow_versions_for_tenant(
+    repo: &dyn WorkflowRepository,
+    tenant_id: &TenantId,
+    name: &str,
+) -> Result<Vec<Workflow>, RepositoryError> {
+    let mut rows = repo.list_by_name_for_tenant(tenant_id, name).await?;
+    if !tenant_id.is_system() {
+        rows.extend(
+            repo.list_by_name_for_tenant(&TenantId::system(), name)
+                .await?
+                .into_iter()
+                .filter(|w| w.scope == WorkflowScope::Global),
+        );
+    }
+    // A repository's read for a tenant may already hold the system's global
+    // rows, so the second read can answer a row the first did: each row is
+    // kept once, by its id, as `version_ids_visible` keeps them.
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|w| seen.insert(w.id.0));
+    rows.sort_by_key(|w| std::cmp::Reverse(w.created_at));
+    Ok(rows)
 }
 
 /// The body of `POST /v1/workflows/{id_or_name}/status` and
@@ -957,5 +965,181 @@ mod global_scope_tests {
             false
         )
         .is_none());
+    }
+}
+
+/// A built-in version list for a tenant other than the system tenant.
+///
+/// `list_by_name_for_tenant` already returns the system's global rows to
+/// every tenant. The versions handler then asks for those same rows again.
+/// Each stored version must appear once.
+#[cfg(test)]
+mod versions_listed_once {
+    use super::workflow_versions_for_tenant;
+    use aegis_orchestrator_core::domain::repository::WorkflowRepository;
+    use aegis_orchestrator_core::domain::tenant::TenantId;
+    use aegis_orchestrator_core::domain::workflow::WorkflowScope;
+    use aegis_orchestrator_core::infrastructure::repositories::postgres_workflow::PostgresWorkflowRepository;
+    use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
+    use chrono::{DateTime, Utc};
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    fn postgres_url() -> Option<String> {
+        match std::env::var("AEGIS_TEST_POSTGRES_URL") {
+            Ok(url) if !url.is_empty() => Some(url),
+            _ if std::env::var_os("CI").is_some() => {
+                panic!(
+                    "AEGIS_TEST_POSTGRES_URL is not set; in CI these tests must reach PostgreSQL"
+                )
+            }
+            _ => {
+                eprintln!("skipped: AEGIS_TEST_POSTGRES_URL is not set");
+                None
+            }
+        }
+    }
+
+    struct TestDb {
+        server: PgPool,
+        name: String,
+        pool: PgPool,
+    }
+
+    impl TestDb {
+        async fn create() -> Option<Self> {
+            let url = postgres_url()?;
+            let server = PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .expect("connect to the test PostgreSQL");
+            let name = format!("aegis_versions_{}", Uuid::new_v4().simple());
+            sqlx::query(&format!("CREATE DATABASE {name}"))
+                .execute(&server)
+                .await
+                .expect("create the test database");
+            let options: PgConnectOptions =
+                url.parse::<PgConnectOptions>().unwrap().database(&name);
+            let pool = PgPoolOptions::new()
+                .max_connections(4)
+                .connect_with(options)
+                .await
+                .expect("connect to the test database");
+            crate::daemon::migrations::MIGRATOR
+                .run(&pool)
+                .await
+                .expect("apply every migration");
+            Some(Self { server, name, pool })
+        }
+
+        async fn remove(self) {
+            self.pool.close().await;
+            sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
+                .execute(&self.server)
+                .await
+                .expect("drop the test database");
+        }
+    }
+
+    async fn store_global(pool: &PgPool, version: &str, created_at: &str) -> Uuid {
+        let yaml = format!(
+            r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: listed-twice
+  version: "{version}"
+spec:
+  initial_state: START
+  states:
+    START:
+      kind: Agent
+      agent: coder-v1
+      input: "{{{{input}}}}"
+      transitions:
+        - condition: always
+          target: END
+    END:
+      kind: Action
+      action: update_blackboard
+      args:
+        note: done
+      transitions: []
+"#
+        );
+        let mut workflow = WorkflowParser::parse_yaml(&yaml).expect("the fixture workflow parses");
+        workflow.scope = WorkflowScope::Global;
+        workflow.tenant_id = TenantId::system();
+        let id = workflow.id.0;
+        let domain = serde_json::to_value(&workflow).expect("the workflow serializes");
+        let created: DateTime<Utc> = created_at.parse().expect("a timestamp");
+        sqlx::query(
+            r#"
+            INSERT INTO workflows (
+                id, tenant_id, name, version, scope, description,
+                yaml_source, domain_json, temporal_def_json, status, created_at
+            )
+            VALUES (
+                $1, 'aegis-system', 'listed-twice', $2, 'global', NULL,
+                $3, $4, '{}'::jsonb, 'active', $5
+            )
+            "#,
+        )
+        .bind(id)
+        .bind(version)
+        .bind(&yaml)
+        .bind(&domain)
+        .bind(created)
+        .execute(pool)
+        .await
+        .expect("store one global version");
+        id
+    }
+
+    #[tokio::test]
+    async fn a_builtin_versions_list_returns_each_version_once_for_another_tenant() {
+        let Some(db) = TestDb::create().await else {
+            return;
+        };
+        let older = store_global(&db.pool, "2.0.1", "2026-12-01T00:00:00Z").await;
+        // One active global name is the stored rule. The older row is archived
+        // the way a later deploy leaves it, and the versions list still shows it.
+        sqlx::query("UPDATE workflows SET status = 'archived' WHERE id = $1")
+            .bind(older)
+            .execute(&db.pool)
+            .await
+            .expect("archive the older global version");
+        let newer = store_global(&db.pool, "2.0.2", "2026-12-02T00:00:00Z").await;
+
+        let caller = TenantId::new("t-other").expect("a tenant slug");
+        sqlx::query(
+            "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
+             VALUES ($1, $1, 'zaru-consumer', $1)",
+        )
+        .bind(caller.as_str())
+        .execute(&db.pool)
+        .await
+        .expect("insert the calling tenant");
+
+        let repo = PostgresWorkflowRepository::new_with_pool(db.pool.clone());
+        let rows = workflow_versions_for_tenant(&repo, &caller, "listed-twice")
+            .await
+            .expect("list the versions");
+        let times = |id: Uuid| rows.iter().filter(|row| row.id.0 == id).count();
+        assert_eq!(
+            times(older),
+            1,
+            "version 2.0.1 is listed {} times",
+            times(older)
+        );
+        assert_eq!(
+            times(newer),
+            1,
+            "version 2.0.2 is listed {} times",
+            times(newer)
+        );
+        db.remove().await;
     }
 }

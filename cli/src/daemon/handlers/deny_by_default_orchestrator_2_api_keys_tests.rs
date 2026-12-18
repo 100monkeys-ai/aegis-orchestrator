@@ -66,6 +66,20 @@ impl ApiKeyStore for Keys {
         Ok(stored)
     }
 
+    async fn set_name(&self, id: Uuid, user_id: &str, name: &str) -> Result<bool, String> {
+        let mut rows = self.0.lock().unwrap();
+        match rows
+            .iter_mut()
+            .find(|r| r.id == id && r.user_id == user_id && r.status == "active")
+        {
+            Some(row) => {
+                row.name = name.to_string();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     async fn set_profile(
         &self,
         id: Uuid,

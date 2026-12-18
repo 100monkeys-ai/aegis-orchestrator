@@ -43,6 +43,7 @@ fn test_map_100monkeys_workflow() {
             }],
             timeout: Some(std::time::Duration::from_secs(60)),
             max_state_visits: None,
+            outcome: Default::default(),
         },
     );
 
@@ -62,6 +63,7 @@ fn test_map_100monkeys_workflow() {
             }],
             timeout: None,
             max_state_visits: None,
+            outcome: Default::default(),
         },
     );
 
@@ -77,6 +79,7 @@ fn test_map_100monkeys_workflow() {
             transitions: vec![],
             timeout: None,
             max_state_visits: None,
+            outcome: Default::default(),
         },
     );
 
@@ -146,6 +149,7 @@ fn test_map_workflow_defaults_missing_version_to_one_zero_zero() {
             transitions: vec![],
             timeout: None,
             max_state_visits: None,
+            outcome: Default::default(),
         },
     );
 
@@ -193,6 +197,7 @@ fn test_spec_storage_is_mapped_to_temporal_definition() {
             transitions: vec![],
             timeout: None,
             max_state_visits: None,
+            outcome: Default::default(),
         },
     );
 
@@ -285,6 +290,7 @@ fn test_scope_mapped_to_temporal_definition() {
             transitions: vec![],
             timeout: None,
             max_state_visits: None,
+            outcome: Default::default(),
         },
     );
 

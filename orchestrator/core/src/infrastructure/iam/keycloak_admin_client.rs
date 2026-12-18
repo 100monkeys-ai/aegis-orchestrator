@@ -672,6 +672,17 @@ impl KeycloakAdminClient {
             .await
     }
 
+    /// End the session `session_id` of `realm` (a token's `sid`), with its
+    /// refresh token.
+    pub async fn delete_session(
+        &self,
+        realm: &str,
+        session_id: &str,
+    ) -> Result<(), KeycloakAdminError> {
+        self.realm_delete(realm, &format!("/sessions/{session_id}"))
+            .await
+    }
+
     /// Delete a Keycloak realm (rollback / deprovisioning).
     ///
     /// A 404 response (realm not found) is treated as idempotent success.

@@ -71,6 +71,16 @@ spec:
           model: "llama3.2:latest"
           capabilities: ["code", "reasoning", "general"]
           context_window: 8192
+          # attempt_timeout_secs: required on every chat model entry; the node
+          #   refuses to start without it. Bound in seconds on one attempt of a
+          #   call on this alias: an attempt with no answer when it elapses ends
+          #   the call with the timeout error and is not sent again to the same
+          #   model (a 429 or 5xx is still retried). It is also the bound on one
+          #   model call of an agent on this alias that writes no
+          #   llm_timeout_seconds. Set it from the model's slowest answer at its
+          #   max_output_tokens: a local model on modest hardware needs minutes.
+          #   An image_generation entry takes none.
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0  # Free
           # max_output_tokens: 8192  # Optional: override default (8192)
           # temperature: 0.4  # Optional: override default (0.4)
@@ -83,6 +93,7 @@ spec:
           model: "qwen2.5-coder:7b"
           capabilities: ["code"]
           context_window: 4096
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
 
     # Example 2: OpenAI (or compatible API like Azure OpenAI)
@@ -96,12 +107,14 @@ spec:
           model: "gpt-4o"
           capabilities: ["code", "reasoning", "general", "vision"]
           context_window: 128000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.005  # $5 per 1M tokens (approximate)
 
         - alias: "fast"
           model: "gpt-4o-mini"
           capabilities: ["code", "general"]
           context_window: 128000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.00015  # $0.15 per 1M tokens
 
     # Example 3: Anthropic Claude
@@ -115,6 +128,7 @@ spec:
           model: "claude-sonnet-4-5"
           capabilities: ["code", "reasoning", "general"]
           context_window: 200000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.003  # $3 per 1M tokens
 
     # Example 4: Google Gemini
@@ -132,6 +146,9 @@ spec:
     #       # Defaults to 8192 if omitted. Increase for models whose thinking mode
     #       # consumes output tokens for internal reasoning (e.g. Gemini 2.5 Pro).
     #       max_output_tokens: 16384
+    #       # A thinking model that writes to its max_output_tokens needs a
+    #       # longer attempt bound than its usual answer.
+    #       attempt_timeout_secs: 480
 
     # Example 5: Cloudflare Workers AI through an AI Gateway (OpenAI-compatible)
     # `headers` are sent on every request beside Authorization; the gateway is
@@ -150,6 +167,7 @@ spec:
     #       capabilities: ["chat", "code", "reasoning"]
     #       context_window: 1048576
     #       cost_per_1k_tokens: 0.00015
+    #       attempt_timeout_secs: 190
 
   # --------------------------------------------------------------------------
   # LLM Selection Strategy
@@ -172,13 +190,8 @@ spec:
     # Retry configuration
     max_retries: 3
     retry_delay_ms: 1000  # Initial delay, doubles on each retry (exponential backoff)
-
-    # Optional: bound in seconds on one attempt of a model call. An attempt
-    # with no answer when it elapses is abandoned and retried like an HTTP 408,
-    # counted against max_retries and inside llm_overall_timeout_secs (the
-    # budget of the whole call, default 30). Absent: no bound on an attempt.
-    # Must be positive and not above llm_overall_timeout_secs.
-    # llm_attempt_timeout_secs: 190
+    # A model call's time bound is its alias's: see attempt_timeout_secs on a
+    # model entry above. No key here bounds a call.
 
   # --------------------------------------------------------------------------
   # Execution Limits

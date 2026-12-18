@@ -19,7 +19,9 @@ use uuid::Uuid;
 
 use aegis_orchestrator_core::domain::events::IamEvent;
 use aegis_orchestrator_core::infrastructure::event_bus::DomainEvent;
-use aegis_orchestrator_core::infrastructure::repositories::postgres_mcp_connection::McpConnectionRow;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_mcp_connection::{
+    ConnectionKind, McpConnectionRow,
+};
 
 use super::{
     connection_for_call, list_answer, not_member_sentence, purge_unused_clients, resolve_answer,
@@ -67,6 +69,9 @@ impl ConnectionKeycloak for Keycloak {
             client_id.into(),
         ));
         Ok(())
+    }
+    async fn delete_session(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("an MCP connection has no CLI session to end".into())
     }
     async fn clients(&self, realm: &str) -> Result<Vec<(String, String, Option<String>)>, String> {
         Ok(self
@@ -129,10 +134,14 @@ fn row(sub: &str, workspace: &str, profile: Option<Uuid>) -> McpConnectionRow {
         realm: "zaru-consumer".into(),
         client_id: CLIENT.into(),
         client_name: "Gemini".into(),
-        workspace_tenant_id: workspace.into(),
+        kind: ConnectionKind::Mcp,
+        note: "Gemini, 2026-12-01".into(),
+        session_id: None,
+        workspace_tenant_id: Some(workspace.into()),
         profile_id: profile,
         created_at: Utc::now() - Duration::hours(1),
         last_used_at: None,
+        noticed_at: None,
         revoked_at: None,
     }
 }
@@ -247,7 +256,11 @@ async fn a_team_workspace_holds_while_a_member_and_is_refused_after_never_moved(
         .contains("Connected clients"));
     let rows = store.rows.lock().unwrap();
     let former = rows.iter().find(|r| r.user_id == FORMER).unwrap();
-    assert_eq!(former.workspace_tenant_id, team, "never moved");
+    assert_eq!(
+        former.workspace_tenant_id.as_deref(),
+        Some(team.as_str()),
+        "never moved"
+    );
 }
 
 #[tokio::test]

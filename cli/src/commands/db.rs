@@ -19,8 +19,9 @@ use crate::output::{render_serialized, OutputFormat};
 #[derive(Debug, Subcommand)]
 pub enum DbCommand {
     /// Run a read-only SQL file in the team workspace you act in, and print
-    /// its rows. Each statement runs read-only with a 30-second timeout, and
-    /// at most 5000 rows are answered.
+    /// its rows. The file is one statement; it runs in a read-only
+    /// transaction with a 30-second timeout, and at most 5000 rows are
+    /// answered.
     Query {
         /// The SQL file.
         #[arg(long)]

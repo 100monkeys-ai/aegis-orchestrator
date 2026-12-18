@@ -68,7 +68,7 @@ use crate::daemon::handlers::executions::{
 };
 use crate::daemon::handlers::git_repo::{
     commit_git_repo, create_git_repo, delete_git_repo, diff_git_repo, get_git_repo, list_git_repos,
-    push_git_repo, refresh_git_repo, webhook_git_repo,
+    push_git_repo, refresh_git_repo, update_git_repo, webhook_git_repo,
 };
 use crate::daemon::handlers::health::{health_handler, readiness_handler};
 use crate::daemon::handlers::identity::{
@@ -294,6 +294,10 @@ pub(crate) fn create_router(
             post(crate::daemon::handlers::mcp_connections::resolve_mcp_connection_handler),
         )
         .route(
+            "/v1/mcp-connections/cli-sessions",
+            post(crate::daemon::handlers::mcp_connections::record_cli_session_handler),
+        )
+        .route(
             "/v1/mcp-connections/{id}",
             delete(crate::daemon::handlers::mcp_connections::revoke_mcp_connection_handler)
                 .patch(crate::daemon::handlers::mcp_connections::update_mcp_connection_handler),
@@ -352,7 +356,9 @@ pub(crate) fn create_router(
         .route("/v1/storage/git", post(create_git_repo).get(list_git_repos))
         .route(
             "/v1/storage/git/{id}",
-            get(get_git_repo).delete(delete_git_repo),
+            get(get_git_repo)
+                .patch(update_git_repo)
+                .delete(delete_git_repo),
         )
         .route("/v1/storage/git/{id}/refresh", post(refresh_git_repo))
         // BC-7 Canvas git-write (ADR-106 Wave B2) — commit / push / diff
@@ -615,6 +621,7 @@ pub(crate) fn create_router(
         tenant_state,
         iam_service,
         app_state.request_tiers.clone(),
+        app_state.mcp_connections.clone(),
     );
 
     // AEGIS ADR-058: count and time every request under its route template.
@@ -642,6 +649,7 @@ pub(crate) fn apply_request_auth_layers(
     tenant_state: aegis_orchestrator_core::presentation::tenant_middleware::TenantMiddlewareState,
     iam_service: Option<Arc<dyn IdentityProvider>>,
     person_tiers: Option<Arc<dyn PersonTiers>>,
+    cli_sessions: Option<Arc<dyn crate::daemon::handlers::mcp_connections::McpConnectionStore>>,
 ) -> Router {
     use aegis_orchestrator_core::infrastructure::server_timing;
     // Each `mark_*` sits just inside the layer it times, closing that
@@ -658,6 +666,13 @@ pub(crate) fn apply_request_auth_layers(
         hold_identity_to_person_tier,
     ));
     let router = router.layer(middleware::from_fn(server_timing::mark_auth));
+    // Inside the IAM layer, so it reads the token's claims that layer
+    // attaches: an aegis-cli sign-in revoked in Zaru is refused from the
+    // next call on (security-audits/018).
+    let router = router.layer(middleware::from_fn_with_state(
+        cli_sessions,
+        refuse_revoked_cli_session,
+    ));
 
     let router = if let Some(iam_service) = iam_service {
         router.layer(middleware::from_fn_with_state(
@@ -668,6 +683,47 @@ pub(crate) fn apply_request_auth_layers(
         router
     };
     router.layer(middleware::from_fn(server_timing::server_timing_layer))
+}
+
+/// Refuse a request whose token is an `aegis-cli` sign-in revoked in Zaru,
+/// `401` `cli_session_revoked`; a revocation that cannot be read refuses
+/// it `503` rather than let it through. Any other request passes.
+async fn refuse_revoked_cli_session(
+    axum::extract::State(store): axum::extract::State<
+        Option<Arc<dyn crate::daemon::handlers::mcp_connections::McpConnectionStore>>,
+    >,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    use crate::daemon::handlers::mcp_connections::{cli_session_revoked, CLI_SESSION_REVOKED};
+    use axum::response::IntoResponse;
+    let claims = request
+        .extensions()
+        .get::<aegis_orchestrator_core::presentation::keycloak_auth::TokenClaims>();
+    if let (Some(store), Some(claims)) = (store.as_ref(), claims) {
+        match cli_session_revoked(store.as_ref(), &claims.0).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    axum::Json(serde_json::json!({
+                        "error": "cli_session_revoked",
+                        "message": CLI_SESSION_REVOKED,
+                    })),
+                )
+                    .into_response()
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "a CLI sign-in's revocation could not be read");
+                return (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(serde_json::json!({"error": "cli_session_unknown"})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    next.run(request).await
 }
 
 /// Hold the request's consumer identity to its person's tier (AEGIS ADR-081,

@@ -10,8 +10,8 @@
 //! hold id (`SecretWriteService`), so any node can complete the answer; the
 //! call goes on carrying the value's length, its SHA-256 fingerprint and the
 //! hold's id. A write or a delete runs only on its person's answer to
-//! its approval request, on every call: reached any other way it changes
-//! nothing.
+//! its approval request, or their standing allow for it, from the stored
+//! request: reached any other way it changes nothing.
 
 use super::*;
 use crate::application::secret_write_service::{

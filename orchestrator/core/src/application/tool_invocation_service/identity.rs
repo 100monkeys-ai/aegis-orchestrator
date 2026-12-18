@@ -8,11 +8,12 @@
 //! A change is a person's own call through their session. It is checked as
 //! it arrives (the caller's role, and every rule a record must meet), and
 //! the record as it stands is put beside its arguments for the approval
-//! card. It waits for its person's answer on every call: the four are
-//! [`EACH_CALL_TOOLS`](crate::domain::tool_approval::EACH_CALL_TOOLS), so no
-//! standing allow covers them. It runs only on that answer, checked again,
-//! and is written with its audit row; reached any other way it changes
-//! nothing.
+//! card. It waits for its person's answer, or for a standing allow the
+//! person granted after its warning: the four are
+//! [`IDENTITY_WARNED_TOOLS`](crate::domain::tool_approval::IDENTITY_WARNED_TOOLS)
+//! (ADR-164, Update of 2026-12-16, item 1). It runs only on that answer or
+//! allow, checked again, and is written with its audit row; reached any
+//! other way it changes nothing.
 
 use super::*;
 use crate::application::workload_identity_service::{

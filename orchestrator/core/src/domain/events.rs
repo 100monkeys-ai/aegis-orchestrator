@@ -682,9 +682,9 @@ pub fn repository_landed_line(commit_sha: &str, label: &str, git_ref: &str) -> S
 ///
 /// Mirrors [`crate::domain::llm::LLMError`] variants in a serializable form
 /// suitable for the execution event stream. The `Timeout` variant has no
-/// direct `LLMError` analogue — it is emitted by the registry when the
-/// overall retry+fallback wall-clock budget is exceeded and the call is
-/// surfaced as `LLMError::Network("upstream timeout after Ns")`.
+/// direct `LLMError` analogue — it names a call ended by a time bound, which
+/// the registry surfaces as an `LLMError::Network` naming the bound (an
+/// alias's `attempt_timeout_secs`, or the agent's per-call bound).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmErrorClass {

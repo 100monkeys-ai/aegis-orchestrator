@@ -274,6 +274,7 @@ mod tests {
                 }],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         states.insert(
@@ -287,6 +288,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
 

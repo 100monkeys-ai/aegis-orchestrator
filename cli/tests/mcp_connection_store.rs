@@ -14,7 +14,7 @@
 //! is kept, and forgotten.
 
 use aegis_orchestrator_core::infrastructure::repositories::postgres_mcp_connection::{
-    McpConnectionRow, PostgresMcpConnectionRepository,
+    ConnectionKind, McpConnectionRow, PostgresMcpConnectionRepository,
 };
 use chrono::{Duration, Utc};
 use sqlx::migrate::Migrator;
@@ -81,10 +81,14 @@ fn row(user: &str, client: &str) -> McpConnectionRow {
         realm: "zaru-consumer".into(),
         client_id: client.into(),
         client_name: "Gemini".into(),
-        workspace_tenant_id: format!("u-{user}"),
+        kind: ConnectionKind::Mcp,
+        note: "Gemini, 2026-12-01".into(),
+        session_id: None,
+        workspace_tenant_id: Some(format!("u-{user}")),
         profile_id: None,
         created_at: Utc::now(),
         last_used_at: None,
+        noticed_at: None,
         revoked_at: None,
     }
 }
@@ -118,7 +122,7 @@ async fn connections_are_recorded_chosen_revoked_and_renewed() {
     );
     repo.touch(first.id).await.unwrap();
     let held = repo.latest("alice", "c1").await.unwrap().unwrap();
-    assert_eq!(held.workspace_tenant_id, "t-team");
+    assert_eq!(held.workspace_tenant_id.as_deref(), Some("t-team"));
     assert_eq!(held.profile_id, Some(profile));
     assert!(held.last_used_at.is_some());
 

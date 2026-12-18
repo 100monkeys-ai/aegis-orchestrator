@@ -1,13 +1,22 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! MCP clients connected to Zaru by OAuth through Keycloak (Zaru ADR-0088
-//! O5, O6, O7; migration 075).
+//! O5, O6, O7; migration 076), and the CLI's browser sign-ins among them
+//! (migration 099, security-audits/018).
 //!
 //! Routes:
-//!   GET    /v1/mcp-connections           — the person's connections
-//!   PATCH  /v1/mcp-connections/{id}      — change a connection's workspace or profile
-//!   DELETE /v1/mcp-connections/{id}      — revoke a connection
-//!   POST   /v1/mcp-connections/resolve   — the connection a call is on (MCP server)
+//!   GET    /v1/mcp-connections               — the person's connections
+//!   PATCH  /v1/mcp-connections/{id}          — change a connection's note, workspace or profile,
+//!                                              or record its sign-in notice seen
+//!   DELETE /v1/mcp-connections/{id}          — revoke a connection
+//!   POST   /v1/mcp-connections/resolve       — the connection a call is on (MCP server)
+//!   POST   /v1/mcp-connections/cli-sessions  — record the CLI's session with its note
+//!
+//! Every connection has a note saying what it is for, never blank: an MCP
+//! connection's starts as "`<client name>`, `<date>`". An `aegis-cli` sign-in is
+//! recorded by its Keycloak session (`sid`) as a connection of kind `cli`
+//! with the note the CLI sends; it has no workspace and no profile, and
+//! revoking it ends that Keycloak session.
 //!
 //! A connection is a person (`sub`) and a client (`azp`) that registered
 //! itself with Keycloak and was consented to there. Its first call records
@@ -34,7 +43,7 @@ use aegis_orchestrator_core::domain::iam::{resolve_effective_tenant, UserIdentit
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::iam::keycloak_admin_client::KeycloakAdminClient;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_mcp_connection::{
-    McpConnectionRow, PostgresMcpConnectionRepository,
+    ConnectionKind, McpConnectionRow, PostgresMcpConnectionRepository,
 };
 use aegis_orchestrator_core::presentation::keycloak_auth::{
     is_connection_scope, ScopeGuard, TokenClaims,
@@ -52,6 +61,38 @@ use crate::daemon::state::AppState;
 /// How long a dynamically registered client may stand unused before the
 /// purge deletes it (Zaru ADR-0088 O3).
 pub(crate) const PURGE_AFTER_HOURS: i64 = 24;
+
+/// The CLI's Keycloak client: a token it signs in with names it as `azp`.
+pub(crate) const CLI_CLIENT_ID: &str = "aegis-cli";
+
+/// How a CLI connection is named in the list.
+pub(crate) const CLI_CLIENT_NAME: &str = "aegis CLI";
+
+/// The refusal of a note that is blank, or longer than [`NOTE_MAX_CHARS`].
+pub(crate) const NOTE_REFUSAL: &str =
+    "A connection's note says what it is for: give it 1 to 128 characters, not only spaces.";
+
+/// The longest note, in characters.
+pub(crate) const NOTE_MAX_CHARS: usize = 128;
+
+/// The refusal of a `noticed` that is not `true`.
+pub(crate) const NOTICED_REFUSAL: &str =
+    "'noticed' is only ever true: a sign-in notice, once seen, stays seen.";
+
+/// The refusal of a workspace or profile chosen for a CLI connection.
+pub(crate) const CLI_HAS_NO_WORKSPACE: &str =
+    "A CLI sign-in has no workspace or profile to choose: each command names where it acts.";
+
+/// `raw` trimmed, when it is a note: 1 to [`NOTE_MAX_CHARS`] characters.
+pub(crate) fn checked_note(raw: &str) -> Option<String> {
+    let note = raw.trim();
+    (!note.is_empty() && note.chars().count() <= NOTE_MAX_CHARS).then(|| note.to_string())
+}
+
+/// An MCP connection's first note: its client and the day it was made.
+fn first_note(client_name: &str, made: DateTime<Utc>) -> String {
+    format!("{client_name}, {}", made.format("%Y-%m-%d"))
+}
 
 /// The sentence a call on a connection is refused with when its person is
 /// no longer an active member of its team workspace.
@@ -108,6 +149,21 @@ pub(crate) trait McpConnectionStore: Send + Sync {
         client_id: &str,
     ) -> Result<Option<McpConnectionRow>, String>;
     async fn record(&self, row: &McpConnectionRow) -> Result<McpConnectionRow, String>;
+    async fn record_cli_session(&self, row: &McpConnectionRow) -> Result<McpConnectionRow, String>;
+    async fn set_note(
+        &self,
+        id: Uuid,
+        user_id: &str,
+        note: &str,
+    ) -> Result<Option<McpConnectionRow>, String>;
+    async fn mark_noticed(
+        &self,
+        id: Uuid,
+        user_id: &str,
+    ) -> Result<Option<McpConnectionRow>, String>;
+    /// Whether the CLI connection of the Keycloak session `session_id` was
+    /// revoked; a session never recorded was not.
+    async fn cli_session_revoked(&self, session_id: &str) -> Result<bool, String>;
     async fn touch(&self, id: Uuid) -> Result<(), String>;
     async fn set_choice(
         &self,
@@ -140,6 +196,35 @@ impl McpConnectionStore for PostgresMcpConnectionRepository {
     }
     async fn record(&self, row: &McpConnectionRow) -> Result<McpConnectionRow, String> {
         PostgresMcpConnectionRepository::record(self, row)
+            .await
+            .map_err(|e| e.to_string())
+    }
+    async fn record_cli_session(&self, row: &McpConnectionRow) -> Result<McpConnectionRow, String> {
+        PostgresMcpConnectionRepository::record_cli_session(self, row)
+            .await
+            .map_err(|e| e.to_string())
+    }
+    async fn set_note(
+        &self,
+        id: Uuid,
+        user_id: &str,
+        note: &str,
+    ) -> Result<Option<McpConnectionRow>, String> {
+        PostgresMcpConnectionRepository::set_note(self, id, user_id, note)
+            .await
+            .map_err(|e| e.to_string())
+    }
+    async fn mark_noticed(
+        &self,
+        id: Uuid,
+        user_id: &str,
+    ) -> Result<Option<McpConnectionRow>, String> {
+        PostgresMcpConnectionRepository::mark_noticed(self, id, user_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+    async fn cli_session_revoked(&self, session_id: &str) -> Result<bool, String> {
+        PostgresMcpConnectionRepository::cli_session_revoked(self, session_id)
             .await
             .map_err(|e| e.to_string())
     }
@@ -195,6 +280,9 @@ pub(crate) trait ConnectionKeycloak: Send + Sync {
         user_id: &str,
         client_id: &str,
     ) -> Result<(), String>;
+    /// End the Keycloak session `session_id` (a CLI sign-in's `sid`), with
+    /// its refresh token.
+    async fn delete_session(&self, realm: &str, session_id: &str) -> Result<(), String>;
     /// The realm's clients: (internal id, `clientId`, name).
     async fn clients(&self, realm: &str) -> Result<Vec<(String, String, Option<String>)>, String>;
     async fn has_sessions(&self, realm: &str, internal_id: &str) -> Result<bool, String>;
@@ -220,6 +308,11 @@ impl ConnectionKeycloak for KeycloakAdminClient {
         client_id: &str,
     ) -> Result<(), String> {
         self.delete_user_consent(realm, user_id, client_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+    async fn delete_session(&self, realm: &str, session_id: &str) -> Result<(), String> {
+        KeycloakAdminClient::delete_session(self, realm, session_id)
             .await
             .map_err(|e| e.to_string())
     }
@@ -250,7 +343,8 @@ impl ConnectionKeycloak for KeycloakAdminClient {
 /// The connection a call is on.
 #[derive(Debug, PartialEq)]
 pub(crate) enum ConnectionLookup {
-    Active(McpConnectionRow),
+    /// Boxed: a row is far larger than the other variants.
+    Active(Box<McpConnectionRow>),
     /// Revoked in Zaru after its token was issued.
     Revoked,
     /// A tenant's or team's realm user the realm no longer holds, or holds
@@ -276,7 +370,9 @@ pub(crate) async fn connection_for_call(
         }
     }
     match store.latest(&caller.sub, &caller.client_id).await? {
-        Some(row) if row.revoked_at.is_none() => return Ok(ConnectionLookup::Active(row)),
+        Some(row) if row.revoked_at.is_none() => {
+            return Ok(ConnectionLookup::Active(Box::new(row)))
+        }
         Some(row) if row.revoked_at.is_some_and(|at| caller.issued_at <= at) => {
             return Ok(ConnectionLookup::Revoked)
         }
@@ -293,19 +389,27 @@ pub(crate) async fn connection_for_call(
         None => None,
     }
     .unwrap_or_else(|| caller.client_id.clone());
+    let created_at = Utc::now();
     let row = McpConnectionRow {
         id: Uuid::new_v4(),
         user_id: caller.sub.clone(),
         realm: caller.realm.clone(),
         client_id: caller.client_id.clone(),
+        note: first_note(&client_name, created_at),
         client_name,
-        workspace_tenant_id: caller.personal.as_str().to_string(),
+        kind: ConnectionKind::Mcp,
+        session_id: None,
+        workspace_tenant_id: Some(caller.personal.as_str().to_string()),
         profile_id: None,
-        created_at: Utc::now(),
+        created_at,
         last_used_at: None,
+        noticed_at: None,
         revoked_at: None,
     };
-    store.record(&row).await.map(ConnectionLookup::Active)
+    store
+        .record(&row)
+        .await
+        .map(|row| ConnectionLookup::Active(Box::new(row)))
 }
 
 /// `POST /v1/mcp-connections/resolve`'s answer.
@@ -328,7 +432,7 @@ pub(crate) async fn resolve_answer(
         )
     };
     let row = match connection_for_call(store, keycloak, caller).await {
-        Ok(ConnectionLookup::Active(row)) => row,
+        Ok(ConnectionLookup::Active(row)) => *row,
         Ok(ConnectionLookup::Revoked) => {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -346,14 +450,11 @@ pub(crate) async fn resolve_answer(
         }
         Err(e) => return internal(e),
     };
-    match key_workspace_team(
-        teams,
-        &caller.sub,
-        &caller.personal,
-        &row.workspace_tenant_id,
-    )
-    .await
-    {
+    let workspace = row
+        .workspace_tenant_id
+        .clone()
+        .unwrap_or_else(|| caller.personal.as_str().to_string());
+    match key_workspace_team(teams, &caller.sub, &caller.personal, &workspace).await {
         Ok(_) => {}
         Err(KeyWorkspaceRefusal::Internal) => return internal("internal".into()),
         Err(KeyWorkspaceRefusal::NotAMember(team)) => {
@@ -382,7 +483,7 @@ pub(crate) async fn resolve_answer(
             "user_id": row.user_id,
             "client_id": row.client_id,
             "client_name": row.client_name,
-            "workspace": row.workspace_tenant_id,
+            "workspace": workspace,
             "profile": row.profile_id,
         }),
     )
@@ -406,18 +507,18 @@ pub(crate) async fn list_answer(
     let mut by_workspace: HashMap<String, HashMap<Uuid, String>> = HashMap::new();
     let mut list = Vec::new();
     for row in rows.iter().filter(|r| r.revoked_at.is_none()) {
-        if !by_workspace.contains_key(&row.workspace_tenant_id) {
-            match profile_names(profiles, owner, &row.workspace_tenant_id).await {
-                Ok(names) => {
-                    by_workspace.insert(row.workspace_tenant_id.clone(), names);
-                }
-                Err(answer) => return answer,
-            }
+        let workspace = row.workspace_tenant_id.clone().unwrap_or_default();
+        if !by_workspace.contains_key(&workspace) {
+            let names = match &row.workspace_tenant_id {
+                Some(workspace) => match profile_names(profiles, owner, workspace).await {
+                    Ok(names) => names,
+                    Err(answer) => return answer,
+                },
+                None => HashMap::new(),
+            };
+            by_workspace.insert(workspace.clone(), names);
         }
-        list.push(connection_view(
-            row,
-            &by_workspace[&row.workspace_tenant_id],
-        ));
+        list.push(connection_view(row, &by_workspace[&workspace]));
     }
     let personal = resolve_effective_tenant(Some(owner), None);
     (
@@ -432,11 +533,14 @@ fn connection_view(row: &McpConnectionRow, names: &HashMap<Uuid, String>) -> ser
         "id": row.id,
         "client_id": row.client_id,
         "client_name": row.client_name,
+        "kind": row.kind.as_str(),
+        "note": row.note,
         "workspace": row.workspace_tenant_id,
         "profile": row.profile_id,
         "profile_name": row.profile_id.and_then(|id| names.get(&id).cloned()),
         "created_at": row.created_at,
         "last_used_at": row.last_used_at,
+        "noticed": row.noticed_at.is_some(),
     })
 }
 
@@ -464,7 +568,20 @@ pub(crate) async fn update_answer(
         Some(serde_json::Value::String(named)) => Some(named.clone()),
         Some(_) => return refused(WORKSPACE_REFUSAL),
     };
-    if profile.is_none() && workspace.is_none() {
+    let note = match body.get("note") {
+        None => None,
+        Some(serde_json::Value::String(raw)) => match checked_note(raw) {
+            Some(note) => Some(note),
+            None => return refused(NOTE_REFUSAL),
+        },
+        Some(_) => return refused(NOTE_REFUSAL),
+    };
+    let noticed = match body.get("noticed") {
+        None => false,
+        Some(serde_json::Value::Bool(true)) => true,
+        Some(_) => return refused(NOTICED_REFUSAL),
+    };
+    if profile.is_none() && workspace.is_none() && note.is_none() && !noticed {
         return refused(PROFILE_REFUSAL);
     }
     let not_found = || {
@@ -489,56 +606,164 @@ pub(crate) async fn update_answer(
         },
         Err(e) => return internal(e),
     };
-    let target = match workspace {
-        Some(workspace) => {
-            let own = resolve_effective_tenant(Some(identity), None);
-            if let Err(refusal) = key_workspace_team(teams, &identity.sub, &own, &workspace).await {
-                return workspace_refused(refusal);
-            }
-            workspace
-        }
-        None => before.workspace_tenant_id.clone(),
-    };
-    let names = match profile_names(profiles, identity, &target).await {
-        Ok(names) => names,
-        Err(answer) => return answer,
-    };
-    // A workspace changed with no profile named clears the profile; a
-    // profile alone keeps the workspace.
-    let chosen = match profile {
-        Some(chosen) => chosen,
-        None if target == before.workspace_tenant_id => before.profile_id,
-        None => None,
-    };
-    let chosen = match checked_profile(chosen, &names) {
-        Ok(chosen) => chosen,
-        Err(answer) => return answer,
-    };
-    match store.set_choice(id, &identity.sub, &target, chosen).await {
-        Ok(true) => {}
-        Ok(false) => return not_found(),
-        Err(e) => return internal(e),
-    }
     let mut after = before.clone();
-    after.workspace_tenant_id = target;
-    after.profile_id = chosen;
-    if (&before.workspace_tenant_id, before.profile_id)
-        != (&after.workspace_tenant_id, after.profile_id)
-    {
-        teams
-            .event_bus
-            .publish_iam_event(IamEvent::McpConnectionChanged {
-                connection_id: id,
-                user_id: identity.sub.clone(),
-                client_id: before.client_id.clone(),
-                from_workspace: before.workspace_tenant_id.clone(),
-                to_workspace: after.workspace_tenant_id.clone(),
-                from_profile: before.profile_id,
-                to_profile: after.profile_id,
-                changed_at: Utc::now(),
-            });
+    let mut names = HashMap::new();
+    if profile.is_some() || workspace.is_some() {
+        if before.kind == ConnectionKind::Cli {
+            return refused(CLI_HAS_NO_WORKSPACE);
+        }
+        let own = resolve_effective_tenant(Some(identity), None);
+        let current = before
+            .workspace_tenant_id
+            .clone()
+            .unwrap_or_else(|| own.as_str().to_string());
+        let target = match workspace {
+            Some(workspace) => {
+                if let Err(refusal) =
+                    key_workspace_team(teams, &identity.sub, &own, &workspace).await
+                {
+                    return workspace_refused(refusal);
+                }
+                workspace
+            }
+            None => current.clone(),
+        };
+        names = match profile_names(profiles, identity, &target).await {
+            Ok(names) => names,
+            Err(answer) => return answer,
+        };
+        // A workspace changed with no profile named clears the profile; a
+        // profile alone keeps the workspace.
+        let chosen = match profile {
+            Some(chosen) => chosen,
+            None if target == current => before.profile_id,
+            None => None,
+        };
+        let chosen = match checked_profile(chosen, &names) {
+            Ok(chosen) => chosen,
+            Err(answer) => return answer,
+        };
+        match store.set_choice(id, &identity.sub, &target, chosen).await {
+            Ok(true) => {}
+            Ok(false) => return not_found(),
+            Err(e) => return internal(e),
+        }
+        after.workspace_tenant_id = Some(target.clone());
+        after.profile_id = chosen;
+        if (&current, before.profile_id) != (&target, chosen) {
+            teams
+                .event_bus
+                .publish_iam_event(IamEvent::McpConnectionChanged {
+                    connection_id: id,
+                    user_id: identity.sub.clone(),
+                    client_id: before.client_id.clone(),
+                    from_workspace: current,
+                    to_workspace: target,
+                    from_profile: before.profile_id,
+                    to_profile: chosen,
+                    changed_at: Utc::now(),
+                });
+        }
+    } else if let Some(workspace) = &before.workspace_tenant_id {
+        names = match profile_names(profiles, identity, workspace).await {
+            Ok(names) => names,
+            Err(answer) => return answer,
+        };
+    }
+    if let Some(note) = note {
+        match store.set_note(id, &identity.sub, &note).await {
+            Ok(Some(_)) => after.note = note,
+            Ok(None) => return not_found(),
+            Err(e) => return internal(e),
+        }
+    }
+    if noticed {
+        match store.mark_noticed(id, &identity.sub).await {
+            Ok(Some(row)) => after.noticed_at = row.noticed_at,
+            Ok(None) => return not_found(),
+            Err(e) => return internal(e),
+        }
     }
     (StatusCode::OK, connection_view(&after, &names))
+}
+
+/// Whether `claims` are an `aegis-cli` token of a session revoked in Zaru:
+/// such a token is refused on every call from the revoke on, as an MCP
+/// connection's is, not only once it expires. Asked of the store on every
+/// call, as the MCP check is.
+pub(crate) async fn cli_session_revoked(
+    store: &dyn McpConnectionStore,
+    claims: &serde_json::Value,
+) -> Result<bool, String> {
+    if claims.get("azp").and_then(|v| v.as_str()) != Some(CLI_CLIENT_ID) {
+        return Ok(false);
+    }
+    match claims.get("sid").and_then(|v| v.as_str()) {
+        Some(sid) if !sid.is_empty() => store.cli_session_revoked(sid).await,
+        _ => Ok(false),
+    }
+}
+
+/// The refusal of a call on a revoked CLI sign-in.
+pub(crate) const CLI_SESSION_REVOKED: &str =
+    "This aegis CLI sign-in was revoked in Zaru. Run aegis auth login to sign in again.";
+
+/// `POST /v1/mcp-connections/cli-sessions`'s answer: record the CLI's
+/// session, the token's `sid`, as a CLI connection with `{"note"}`. Only a
+/// token of the `aegis-cli` client with a session is answered; the same
+/// session again keeps its connection and takes the new note.
+pub(crate) async fn cli_session_answer(
+    store: &dyn McpConnectionStore,
+    identity: &UserIdentity,
+    claims: &serde_json::Value,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let azp = claims.get("azp").and_then(|v| v.as_str());
+    let sid = claims
+        .get("sid")
+        .and_then(|v| v.as_str())
+        .filter(|sid| !sid.is_empty());
+    let Some(sid) = sid.filter(|_| azp == Some(CLI_CLIENT_ID)) else {
+        return (
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error": "not_a_cli_session",
+                "message": "Only the aegis CLI records its own sign-in."}),
+        );
+    };
+    let Some(note) = body
+        .get("note")
+        .and_then(|v| v.as_str())
+        .and_then(checked_note)
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": NOTE_REFUSAL}),
+        );
+    };
+    let now = Utc::now();
+    let row = McpConnectionRow {
+        id: Uuid::new_v4(),
+        user_id: identity.sub.clone(),
+        realm: identity.realm_slug.clone(),
+        client_id: CLI_CLIENT_ID.to_string(),
+        client_name: CLI_CLIENT_NAME.to_string(),
+        kind: ConnectionKind::Cli,
+        note,
+        session_id: Some(sid.to_string()),
+        workspace_tenant_id: None,
+        profile_id: None,
+        created_at: now,
+        last_used_at: Some(now),
+        noticed_at: None,
+        revoked_at: None,
+    };
+    match store.record_cli_session(&row).await {
+        Ok(recorded) => (StatusCode::OK, connection_view(&recorded, &HashMap::new())),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"error": e}),
+        ),
+    }
 }
 
 /// `DELETE /v1/mcp-connections/{id}`'s answer.
@@ -564,13 +789,17 @@ pub(crate) async fn revoke_answer(
         }
     };
     // The revoke holds from the next call whatever Keycloak answers; the
-    // consent's deletion ends the client's offline session, so its refresh
-    // token stops too.
+    // consent's deletion ends an MCP client's offline session, so its
+    // refresh token stops too. A CLI connection's own session is ended.
     let signed_out = match keycloak {
-        Some(keycloak) => match keycloak
-            .delete_consent(&row.realm, &row.user_id, &row.client_id)
-            .await
-        {
+        Some(keycloak) => match match (row.kind, row.session_id.as_deref()) {
+            (ConnectionKind::Cli, Some(sid)) => keycloak.delete_session(&row.realm, sid).await,
+            _ => {
+                keycloak
+                    .delete_consent(&row.realm, &row.user_id, &row.client_id)
+                    .await
+            }
+        } {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!(connection_id = %id, error = %e, "a revoked connection's Keycloak consent could not be deleted");
@@ -715,6 +944,24 @@ pub(crate) async fn resolve_mcp_connection_handler(
     (status, Json(body)).into_response()
 }
 
+/// `POST /v1/mcp-connections/cli-sessions`: called by `aegis auth login`
+/// with the token it has just signed in with.
+pub(crate) async fn record_cli_session_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<UserIdentity>,
+    claims: Option<Extension<TokenClaims>>,
+    Json(body): Json<serde_json::Value>,
+) -> axum::response::Response {
+    let Some(store) = state.mcp_connections.clone() else {
+        return unavailable();
+    };
+    let claims = claims
+        .map(|Extension(claims)| claims.0)
+        .unwrap_or(serde_json::Value::Null);
+    let (status, body) = cli_session_answer(store.as_ref(), &identity, &claims, body).await;
+    (status, Json(body)).into_response()
+}
+
 /// The realms whose dynamically registered clients the purge looks at: the
 /// consumer realm and every `tenant-*` realm.
 pub(crate) async fn purge_realms(
@@ -736,3 +983,7 @@ pub(crate) async fn purge_realms(
 #[cfg(test)]
 #[path = "mcp_connections_tests.rs"]
 mod mcp_connections_tests;
+
+#[cfg(test)]
+#[path = "connection_notes_tests.rs"]
+mod connection_notes_tests;

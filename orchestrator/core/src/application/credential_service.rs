@@ -311,6 +311,9 @@ pub fn validate_oauth_provider_registry(
 /// related operations. Wrapped in `anyhow::Result` at the trait boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialError {
+    /// A label that is blank or too long; nothing was stored or changed.
+    #[error("{}", crate::domain::credential::LABEL_REFUSAL)]
+    LabelRefused,
     /// The provider returned an RFC 6749 §5.2 error response (e.g. `invalid_grant`).
     #[error("OAuth token exchange rejected by provider: {error}{}",
         .description.as_ref().map(|d| format!(" — {d}")).unwrap_or_default())]
@@ -834,6 +837,17 @@ pub trait CredentialManagementService: Send + Sync {
         actor: &CredentialActor,
         binding_id: &CredentialBindingId,
     ) -> anyhow::Result<()>;
+
+    /// Rename a binding of any type: `label`, its surrounding space removed,
+    /// is what the binding is listed as. A blank or too long label is
+    /// [`CredentialError::LabelRefused`] and nothing changes; `actor` must be
+    /// able to manage the binding.
+    async fn relabel_binding(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+        label: &str,
+    ) -> anyhow::Result<UserCredentialBinding>;
 
     /// The OAuth providers this node's registry serves, by name and display
     /// name, never a client id or secret (AEGIS ADR-125, Update of
@@ -3486,6 +3500,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
             api_key_value,
             credential_type,
         } = cmd;
+        let label = crate::domain::credential::checked_label(&label)
+            .ok_or(CredentialError::LabelRefused)?;
         // Carbon Forge ADR-0198, Update of 2026-10-21, R3 step 1: a binding
         // stored for a former name is stored for its server.
         let provider = self.current_provider(provider);
@@ -3877,7 +3893,10 @@ impl CredentialManagementService for StandardCredentialManagementService {
             scope,
             status: CredentialStatus::Active,
             metadata: CredentialMetadata {
-                label: label.unwrap_or_else(|| settings.address.clone()),
+                label: label
+                    .as_deref()
+                    .and_then(crate::domain::credential::checked_label)
+                    .unwrap_or_else(|| settings.address.clone()),
                 tags: None,
                 service_url: None,
                 external_account_id: Some(settings.address.clone()),
@@ -4562,6 +4581,23 @@ impl CredentialManagementService for StandardCredentialManagementService {
     // -----------------------------------------------------------------------
     // revoke_binding
     // -----------------------------------------------------------------------
+
+    async fn relabel_binding(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+        label: &str,
+    ) -> anyhow::Result<UserCredentialBinding> {
+        let label =
+            crate::domain::credential::checked_label(label).ok_or(CredentialError::LabelRefused)?;
+        let mut binding = self
+            .load_for(actor, binding_id, BindingAccess::Manage)
+            .await?;
+        binding.metadata.label = label;
+        binding.updated_at = Utc::now();
+        self.repo.save(&binding).await?;
+        Ok(binding)
+    }
 
     async fn revoke_binding(
         &self,

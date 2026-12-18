@@ -199,6 +199,7 @@ fn gated_workflow() -> Workflow {
             }],
             timeout: None,
             max_state_visits: None,
+            outcome: Default::default(),
         },
     );
     states.insert(
@@ -212,6 +213,7 @@ fn gated_workflow() -> Workflow {
             transitions: vec![],
             timeout: None,
             max_state_visits: None,
+            outcome: Default::default(),
         },
     );
     Workflow::new(

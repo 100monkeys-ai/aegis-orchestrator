@@ -209,7 +209,7 @@ impl AegisCatalogue {
     /// Whether `tool` is granted only by name, never in one click: a tool
     /// the catalogue marks operator-only, a member of the `secrets` preset,
     /// a reveal, a delete or removal, the land or push tools, a schedule's
-    /// out-of-turn run, a system tool, or the fleet's dispatch and cancel.
+    /// out-of-turn run, or a system tool.
     pub fn granted_by_name_only(&self, tool: &str) -> bool {
         (self.is_operator_only)(tool)
             || self.preset_of(tool) == Some(SECRETS_PRESET)
@@ -220,11 +220,6 @@ impl AegisCatalogue {
             || tool == "aegis.git.land"
             || tool == "aegis.git.push"
             || tool.starts_with("aegis.system.")
-            // Fail closed until AEGIS security-audits/014 settles it: their
-            // "Operator-tier" label is under review. The read-only
-            // `aegis.edge.fleet.list` stays one click.
-            || tool == "aegis.edge.fleet.invoke"
-            || tool == "aegis.edge.fleet.cancel"
     }
 }
 
@@ -268,8 +263,7 @@ pub struct AegisAccess {
     pub preset: Option<String>,
     /// Whether granting the preset grants the tool: false when `preset` is
     /// null, and for a tool granted only by name (an operator-only tool, a
-    /// `secrets` member, a reveal, a delete or removal, a system tool, or
-    /// the fleet's dispatch and cancel).
+    /// `secrets` member, a reveal, a delete or removal, or a system tool).
     pub one_click: bool,
     /// Present, `true`, when the profile has no `aegis` entry at all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -542,13 +536,17 @@ mod tests {
         assert!(wrong.is_empty(), "excluded tools offered: {wrong:?}");
     }
 
-    /// The fleet's dispatch and cancel answer no one click until AEGIS
-    /// security-audits/014 settles their "Operator-tier" label; the
-    /// fleet's read-only listing still does.
+    /// The fleet's dispatch and cancel are one click from the
+    /// `infrastructure` preset, like the fleet's read-only listing: the
+    /// catalogue does not mark them operator-only.
     #[test]
-    fn fleet_invoke_and_cancel_are_never_one_click() {
+    fn fleet_invoke_and_cancel_are_one_click() {
         let id = Uuid::new_v4();
-        for tool in ["aegis.edge.fleet.invoke", "aegis.edge.fleet.cancel"] {
+        for tool in [
+            "aegis.edge.fleet.invoke",
+            "aegis.edge.fleet.cancel",
+            "aegis.edge.fleet.list",
+        ] {
             let access = AegisAccess::new(tool, id, None, false);
             assert_eq!(
                 (
@@ -556,15 +554,14 @@ mod tests {
                     access.one_click,
                     access.suggested_presets
                 ),
-                (Some("infrastructure"), false, Vec::<String>::new()),
-                "{tool} answered one click"
+                (
+                    Some("infrastructure"),
+                    true,
+                    vec!["infrastructure".to_string()]
+                ),
+                "{tool} did not answer one click"
             );
         }
-        let list = AegisAccess::new("aegis.edge.fleet.list", id, None, false);
-        assert_eq!(
-            (list.preset.as_deref(), list.one_click),
-            (Some("infrastructure"), true)
-        );
     }
 
     /// A test catalogue whose `ops` preset holds an operator-only tool and

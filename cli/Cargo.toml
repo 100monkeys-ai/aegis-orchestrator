@@ -24,6 +24,7 @@ colored = "3.1.1"
 indicatif = "0.18"
 dialoguer = "0.12.0"
 which = "8.0.2"
+hostname = "0.4"
 dirs-next = "2"
 
 # Async runtime

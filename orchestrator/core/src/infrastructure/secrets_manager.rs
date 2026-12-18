@@ -320,14 +320,54 @@ impl SecretStore for OpenBaoSecretStore {
     /// KV v2 metadata `LIST` of `<engine>/metadata/<prefix>` (AEGIS ADR-150
     /// V8): the key names under the folder, never a value; a folder nothing
     /// is under answers 404, which is an empty list.
+    ///
+    /// Sent as a plain HTTP `LIST`, not through `vaultrs::kv2::list`: the
+    /// latter's HTTP layer logs every non-success answer at ERROR before
+    /// this code sees it, so each empty folder wrote three ERROR lines.
     async fn list(&self, engine: &str, prefix: &str) -> Result<Vec<String>, SecretsError> {
         let folder = kv_list_folder(prefix);
-        let client = self.client.read().await;
-        let keys = match vaultrs::kv2::list(&*client, engine, &folder).await {
-            Ok(keys) => keys,
-            Err(vaultrs::error::ClientError::APIError { code: 404, .. }) => Vec::new(),
-            Err(e) => return Err(e.into()),
+        let (address, token, namespace) = {
+            let client = self.client.read().await;
+            let settings = client.settings();
+            (
+                settings.address.clone(),
+                settings.token.clone(),
+                settings.namespace.clone(),
+            )
         };
+        let url = format!("{address}v1/{engine}/metadata/{folder}");
+        let method = reqwest::Method::from_bytes(b"LIST").expect("LIST is a valid HTTP method");
+        let mut request = vault_http_client()
+            .request(method, &url)
+            .header("X-Vault-Token", &token);
+        if let Some(namespace) = namespace {
+            request = request.header("X-Vault-Namespace", namespace);
+        }
+        let response = request.send().await.map_err(|e| {
+            warn!(%engine, error = %e, "vault LIST failed");
+            SecretsError::ConnectionError(format!("secret list failed: {e}"))
+        })?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if !status.is_success() {
+            warn!(%status, %engine, "vault LIST returned non-success");
+            return Err(SecretsError::ConnectionError(format!(
+                "secret list returned status {status}"
+            )));
+        }
+        let body: serde_json::Value = response.json().await.map_err(|e| {
+            SecretsError::ConnectionError(format!("secret list response parse failed: {e}"))
+        })?;
+        let keys: Vec<String> = body["data"]["keys"]
+            .as_array()
+            .map(|keys| {
+                keys.iter()
+                    .filter_map(|key| key.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut paths: Vec<String> = keys
             .into_iter()
             .map(|key| format!("{folder}{key}"))
@@ -1940,6 +1980,144 @@ mod tests {
         OpenBaoSecretStore {
             client: Arc::new(RwLock::new(VaultClient::new(settings).unwrap())),
         }
+    }
+
+    /// Every log line written while it is the default subscriber, with its
+    /// level, so a test can say no line was an ERROR.
+    ///
+    /// While exactly one scoped subscriber is registered, tracing-core caches
+    /// a callsite's interest from the thread that reaches it first: a
+    /// neighbouring test reaching the HTTP library's span on a thread with no
+    /// subscriber caches it as `never`, and this capture would see nothing.
+    /// [`LevelLog::capture`] keeps a second, silent dispatcher registered for
+    /// as long as the capture lives, as `cli`'s `daemon::test_log_capture`
+    /// does, so every callsite's interest is computed from both.
+    #[derive(Clone, Default)]
+    struct LevelLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LevelLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl LevelLog {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+        /// Capture this thread's log lines until the guard is dropped.
+        fn capture(
+            &self,
+        ) -> (
+            tracing::dispatcher::Dispatch,
+            tracing::subscriber::DefaultGuard,
+        ) {
+            // Registered first, so the capturing subscriber is never the only one.
+            let second_registered =
+                tracing::dispatcher::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+            let writer = self.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::TRACE)
+                .finish();
+            (
+                second_registered,
+                tracing::subscriber::set_default(subscriber),
+            )
+        }
+    }
+
+    /// A KV v2 `LIST` of a folder nothing is under: OpenBao answers 404,
+    /// which is an empty list and nothing to log at ERROR. Production logged
+    /// three ERROR lines per such call (the HTTP library's own spans).
+    ///
+    /// The mutant: a 404 that fails the call, or that is logged at ERROR.
+    #[tokio::test]
+    async fn a_list_answered_404_is_an_empty_list_and_logs_no_error() {
+        let mut server = mockito::Server::new_async().await;
+        let list = server
+            .mock(
+                "LIST",
+                "/v1/tenant-t/kv/metadata/teams/t-1/pending-secret-writes/",
+            )
+            .match_header("x-vault-token", "test-token")
+            .with_status(404)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"errors":[]}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let store = openbao_at(&server.url());
+        let log = LevelLog::default();
+        let _capture = log.capture();
+
+        let listed = store
+            .list("tenant-t/kv", "teams/t-1/pending-secret-writes")
+            .await;
+
+        list.assert_async().await;
+        assert_eq!(listed.expect("an empty folder lists"), Vec::<String>::new());
+        let text = log.text();
+        assert!(
+            !text.contains("ERROR"),
+            "a 404 on LIST was logged at ERROR:\n{text}"
+        );
+    }
+
+    /// A folder with keys lists each, under the folder, sorted.
+    #[tokio::test]
+    async fn a_list_of_a_folder_names_its_keys_under_the_folder_sorted() {
+        let mut server = mockito::Server::new_async().await;
+        let _list = server
+            .mock("LIST", "/v1/tenant-t/kv/metadata/users/u-1/")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "request_id": "00000000-0000-0000-0000-000000000000",
+                    "lease_id": "",
+                    "renewable": false,
+                    "lease_duration": 0,
+                    "data": {"keys": ["zeta", "alpha/"]},
+                    "wrap_info": null,
+                    "warnings": null,
+                    "auth": null
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let store = openbao_at(&server.url());
+
+        let listed = store.list("tenant-t/kv", "users/u-1").await;
+
+        assert_eq!(
+            listed.expect("the folder lists"),
+            vec!["users/u-1/alpha/".to_string(), "users/u-1/zeta".to_string()]
+        );
+    }
+
+    /// Any other failure of a `LIST` still fails the call.
+    #[tokio::test]
+    async fn a_list_answered_500_fails() {
+        let mut server = mockito::Server::new_async().await;
+        let _list = server
+            .mock("LIST", "/v1/tenant-t/kv/metadata/clients/")
+            .with_status(500)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"errors":["internal error"]}"#)
+            .create_async()
+            .await;
+        let store = openbao_at(&server.url());
+
+        let listed = store.list("tenant-t/kv", "clients/").await;
+
+        assert!(listed.is_err(), "{listed:?}");
     }
 
     fn b64(text: &str) -> String {

@@ -33,11 +33,13 @@ spec:
           model: "llama3.2:latest"
           capabilities: ["code", "reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600  # required: bound on one attempt of a model call, in seconds
           cost_per_1k_tokens: 0.0
         - alias: "fast"
           model: "qwen2.5-coder:7b"
           capabilities: ["code"]
           context_window: 4096
+          attempt_timeout_secs: 600  # required: bound on one attempt of a model call, in seconds
           cost_per_1k_tokens: 0.0
 
   llm_selection:

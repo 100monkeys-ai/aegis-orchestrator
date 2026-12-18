@@ -69,6 +69,23 @@ pub(crate) const PROFILE_REFUSAL: &str =
 pub(crate) const WORKSPACE_REFUSAL: &str =
     "'workspace' must be your personal workspace or a team workspace you are a member of.";
 
+/// The refusal of a key's name that is blank or longer than 64 characters.
+pub(crate) const NAME_REFUSAL: &str =
+    "A key's name says what it is for: give it 1 to 64 characters, not only spaces.";
+
+/// A key's name with surrounding space removed, or the refusal of one that
+/// is blank or longer than 64 characters.
+fn checked_name(raw: &str) -> Result<String, (StatusCode, serde_json::Value)> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": NAME_REFUSAL}),
+        ));
+    }
+    Ok(name.to_string())
+}
+
 /// The refusal of a change of workspace on a key created by an operator,
 /// whose workspace is fixed.
 pub(crate) const WORKSPACE_FIXED: &str = "This key's workspace cannot be changed.";
@@ -81,6 +98,9 @@ pub(crate) const WORKSPACE_FIXED: &str = "This key's workspace cannot be changed
 pub(crate) trait ApiKeyStore: Send + Sync {
     async fn list_for_user(&self, user_id: &str) -> Result<Vec<ApiKeyRow>, String>;
     async fn create(&self, row: &CreateApiKeyRow) -> Result<ApiKeyRow, String>;
+    /// Rename `user_id`'s active key `id`; `false` when there is no such
+    /// key.
+    async fn set_name(&self, id: Uuid, user_id: &str, name: &str) -> Result<bool, String>;
     /// Set or clear the profile of `user_id`'s active key `id`; `false`
     /// when there is no such key.
     async fn set_profile(
@@ -103,6 +123,12 @@ pub(crate) trait ApiKeyStore: Send + Sync {
 
 #[async_trait::async_trait]
 impl ApiKeyStore for PostgresApiKeyRepository {
+    async fn set_name(&self, id: Uuid, user_id: &str, name: &str) -> Result<bool, String> {
+        PostgresApiKeyRepository::set_name(self, id, user_id, name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn list_for_user(&self, user_id: &str) -> Result<Vec<ApiKeyRow>, String> {
         PostgresApiKeyRepository::list_for_user(self, user_id)
             .await
@@ -354,13 +380,10 @@ pub(crate) async fn create_answer(
     tenant: &TenantId,
     payload: CreateApiKeyRequest,
 ) -> (StatusCode, serde_json::Value) {
-    let name_len = payload.name.len();
-    if name_len == 0 || name_len > 64 {
-        return (
-            StatusCode::BAD_REQUEST,
-            serde_json::json!({"error": "name must be between 1 and 64 characters"}),
-        );
-    }
+    let name = match checked_name(&payload.name) {
+        Ok(name) => name,
+        Err(answer) => return answer,
+    };
     // Capture identity context at creation time so the validate endpoint
     // can return it without hitting the IAM provider.
     let tenant_id = resolve_effective_tenant(Some(identity), None);
@@ -405,7 +428,7 @@ pub(crate) async fn create_answer(
     let row = CreateApiKeyRow {
         id: Uuid::new_v4(),
         user_id: identity.sub.clone(),
-        name: payload.name,
+        name,
         key_hash,
         scopes: payload.scopes,
         expires_at: payload.expires_at,
@@ -477,7 +500,15 @@ pub(crate) async fn update_answer(
         Some(serde_json::Value::String(named)) => Some(named.clone()),
         Some(_) => return refused(WORKSPACE_REFUSAL),
     };
-    if profile.is_none() && workspace.is_none() {
+    let name = match body.get("name") {
+        None => None,
+        Some(serde_json::Value::String(raw)) => match checked_name(raw) {
+            Ok(name) => Some(name),
+            Err(answer) => return answer,
+        },
+        Some(_) => return refused(NAME_REFUSAL),
+    };
+    if profile.is_none() && workspace.is_none() && name.is_none() {
         return refused(PROFILE_REFUSAL);
     }
     let not_found = || {
@@ -503,7 +534,16 @@ pub(crate) async fn update_answer(
         Err(e) => return internal(e),
     };
 
+    if let Some(name) = &name {
+        match store.set_name(id, &identity.sub, name).await {
+            Ok(true) => {}
+            Ok(false) => return not_found(),
+            Err(e) => return internal(e),
+        }
+    }
+    let renamed_only = profile.is_none() && workspace.is_none();
     let changed = match workspace {
+        _ if renamed_only => Ok(true),
         Some(workspace) => {
             if before.aegis_role.is_some() {
                 return refused(WORKSPACE_FIXED);
@@ -980,3 +1020,7 @@ mod deny_by_default_orchestrator_2_api_keys_tests;
 #[cfg(test)]
 #[path = "key_workspace_api_keys_tests.rs"]
 mod key_workspace_api_keys_tests;
+
+#[cfg(test)]
+#[path = "api_key_names_tests.rs"]
+mod api_key_names_tests;

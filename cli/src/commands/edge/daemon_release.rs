@@ -101,6 +101,7 @@ pub(crate) async fn release(
 mod tests {
     use super::*;
     use crate::commands::edge::{EdgeArgs, EdgeCommand};
+    use crate::daemon::handlers::tool_approvals::as_listed;
     use clap::Parser;
 
     #[derive(Parser)]
@@ -213,6 +214,27 @@ mod tests {
     }
     type Shared = std::sync::Arc<std::sync::Mutex<Fake>>;
 
+    /// The list, as the orchestrator answers it: through `as_listed`.
+    async fn listed(axum::extract::State(f): axum::extract::State<Shared>) -> axum::Json<Value> {
+        axum::Json(json!({"requests": [as_listed(card(&f))]}))
+    }
+
+    /// The request by its id, whole, as the orchestrator answers it.
+    async fn by_id(axum::extract::State(f): axum::extract::State<Shared>) -> axum::Json<Value> {
+        axum::Json(json!({"request": card(&f)}))
+    }
+
+    /// The request's whole view, as the person's card holds it.
+    fn card(f: &Shared) -> Value {
+        let mut f = f.lock().unwrap();
+        f.paths.push("approvals".into());
+        match f.decision {
+            "denied" => json!({"id": "ap-9", "status": "denied"}),
+            _ => json!({"id": "ap-9", "status": "approved_once",
+                        "result": {"hosts": [{"node_id": "n1", "ok": true}], "failed_hosts": 0}}),
+        }
+    }
+
     async fn serve(decision: &'static str) -> (Shared, u16) {
         use axum::extract::State;
         use axum::routing::{get, post};
@@ -237,19 +259,8 @@ mod tests {
                     },
                 ),
             )
-            .route(
-                "/v1/tool-approvals",
-                get(|State(f): State<Shared>| async move {
-                    let mut f = f.lock().unwrap();
-                    f.paths.push("approvals".into());
-                    let view = match f.decision {
-                        "denied" => json!({"id": "ap-9", "status": "denied"}),
-                        _ => json!({"id": "ap-9", "status": "approved_once",
-                                    "result": {"hosts": [{"node_id": "n1", "ok": true}], "failed_hosts": 0}}),
-                    };
-                    axum::Json(json!({"requests": [view]}))
-                }),
-            )
+            .route("/v1/tool-approvals", get(listed))
+            .route("/v1/tool-approvals/{id}", get(by_id))
             .route(
                 "/v1/edge/daemon-releases",
                 post(|State(f): State<Shared>| async move {

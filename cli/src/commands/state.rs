@@ -242,6 +242,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::handlers::tool_approvals::as_listed;
     use aegis_orchestrator_core::domain::seal_session::EnvelopeVerifier;
     use aegis_orchestrator_core::infrastructure::seal::envelope::SealEnvelope;
     use base64::Engine;
@@ -302,6 +303,31 @@ mod tests {
                 {"id": "www", "status": "changed", "diff": "content: 1.2.3.4 -> 5.6.7.8"},
             ],
         })
+    }
+
+    /// The list, as the orchestrator answers it: through `as_listed`.
+    async fn listed(axum::extract::State(f): axum::extract::State<Shared>) -> axum::Json<Value> {
+        axum::Json(json!({"requests": [as_listed(card(&f))]}))
+    }
+
+    /// The request by its id, whole, as the orchestrator answers it.
+    async fn by_id(axum::extract::State(f): axum::extract::State<Shared>) -> axum::Json<Value> {
+        axum::Json(json!({"request": card(&f)}))
+    }
+
+    /// The gated call's request, whole, as the person's card holds it.
+    fn card(f: &Shared) -> Value {
+        let mut f = f.lock().unwrap();
+        f.paths.push("approvals".into());
+        let (params, _) = f.calls.last().cloned().unwrap_or_default();
+        match f.gate {
+            Gate::Denied => json!({"id": "ap-7", "status": "denied"}),
+            _ => json!({"id": "ap-7", "status": "approved_once",
+            "result": answer(
+                params["name"].as_str().unwrap_or_default(),
+                &params["arguments"],
+            )}),
+        }
     }
 
     fn answer(name: &str, arguments: &Value) -> Value {
@@ -373,23 +399,8 @@ mod tests {
                     },
                 ),
             )
-            .route(
-                "/v1/tool-approvals",
-                get(|State(f): State<Shared>| async move {
-                    let mut f = f.lock().unwrap();
-                    f.paths.push("approvals".into());
-                    let (params, _) = f.calls.last().cloned().unwrap_or_default();
-                    let view = match f.gate {
-                        Gate::Denied => json!({"id": "ap-7", "status": "denied"}),
-                        _ => json!({"id": "ap-7", "status": "approved_once",
-                        "result": answer(
-                            params["name"].as_str().unwrap_or_default(),
-                            &params["arguments"],
-                        )}),
-                    };
-                    axum::Json(json!({"requests": [view]}))
-                }),
-            )
+            .route("/v1/tool-approvals", get(listed))
+            .route("/v1/tool-approvals/{id}", get(by_id))
             .fallback(|State(f): State<Shared>, request: Request| async move {
                 f.lock().unwrap().paths.push(format!(
                     "UNSEALED {} {}",

@@ -618,11 +618,24 @@ fn volume_spec_seal_backend() {
 // 8. ExecutionStrategy
 // ============================================================================
 
+/// A manifest that writes no `llm_timeout_seconds` leaves its per-call bound
+/// to its model's alias (AEGIS ADR-124, Update of 2026-12-17
+/// `update-2026-12-17-bounds-per-alias`, clause 4): no number is filled in
+/// for it, so the default strategy carries none.
+#[test]
+fn an_unwritten_llm_timeout_seconds_is_left_to_the_alias() {
+    let written = serde_json::to_value(ExecutionStrategy::default()).unwrap();
+    assert!(
+        written.get("llm_timeout_seconds").is_none(),
+        "no per-call bound is filled in for a manifest that writes none: {written}"
+    );
+}
+
 #[test]
 fn execution_strategy_defaults() {
     let es = ExecutionStrategy::default();
     assert_eq!(es.max_retries, 5);
-    assert_eq!(es.llm_timeout_seconds, 300);
+    assert_eq!(es.llm_timeout_seconds, None);
     assert!(matches!(es.mode, ExecutionMode::Iterative));
     assert!(es.validation.is_none());
     assert!(es.tool_validation.is_none());
@@ -636,7 +649,7 @@ fn execution_strategy_iterative_with_validation() {
         mode: ExecutionMode::Iterative,
         max_retries: 10,
         iteration_timeout: Some("60s".to_string()),
-        llm_timeout_seconds: 120,
+        llm_timeout_seconds: Some(120),
         validation: Some(vec![ValidatorSpec::ExitCode {
             expected: 0,
             min_score: 1.0,
@@ -923,7 +936,7 @@ fn execution_strategy_json_round_trip() {
         mode: ExecutionMode::Iterative,
         max_retries: 3,
         iteration_timeout: Some("120s".to_string()),
-        llm_timeout_seconds: 60,
+        llm_timeout_seconds: Some(60),
         validation: Some(vec![ValidatorSpec::ExitCode {
             expected: 0,
             min_score: 1.0,

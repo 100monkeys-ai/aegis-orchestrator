@@ -479,6 +479,19 @@ pub(crate) async fn connection_attest(
         connection_for_call, ConnectionCaller, ConnectionLookup,
     };
     let Some(caller) = ConnectionCaller::from_claims(identity, claims) else {
+        // An aegis-cli sign-in revoked in Zaru attests nothing from the
+        // revoke on (security-audits/018).
+        if let Some(store) = store {
+            match crate::daemon::handlers::mcp_connections::cli_session_revoked(store, claims).await
+            {
+                Ok(false) => {}
+                Ok(true) => return ConnectionAttest::Refused,
+                Err(e) => {
+                    tracing::warn!(target: "aegis::seal::attest", error = %e, "a CLI sign-in's revocation could not be read");
+                    return ConnectionAttest::Refused;
+                }
+            }
+        }
         return ConnectionAttest::NotAConnection;
     };
     let Some(store) = store else {
@@ -497,7 +510,10 @@ pub(crate) async fn connection_attest(
                 Box::new(AttestCaller {
                     identity: identity.clone(),
                     escalation: None,
-                    key_workspace: Some(row.workspace_tenant_id),
+                    key_workspace: Some(
+                        row.workspace_tenant_id
+                            .unwrap_or_else(|| caller.personal.as_str().to_string()),
+                    ),
                 }),
                 AttestingCredential::ApiKey {
                     profile: row.profile_id,

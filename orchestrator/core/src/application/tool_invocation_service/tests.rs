@@ -2214,9 +2214,8 @@ async fn workflow_create_from_a_chat_session_with_an_unstored_execution_id_deplo
     );
 }
 
-/// A judge whose own manifest bounds it at 300 s, as `code-quality-judge`'s
-/// does, and whose model takes 120 s to answer, as the `judge` alias does at
-/// times: the create run's step waits for it within its own bound and
+/// A judge whose own manifest bounds it at 300 s, and whose model takes
+/// 120 s to answer, as the `judge` alias does at times: the create run's step waits for it within its own bound and
 /// registers the workflow, never ending it as timed out at 90 s.
 #[tokio::test(start_paused = true)]
 async fn workflow_create_waits_for_each_judge_within_its_own_bound() {

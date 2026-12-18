@@ -779,6 +779,7 @@ async fn handle_webhook_rejects_bad_signature() {
             auto_refresh: true,
             shallow: true,
             ssh_host_keys: Vec::new(),
+            note: None,
         })
         .await
         .unwrap();
@@ -821,6 +822,7 @@ async fn handle_webhook_accepts_valid_github_signature() {
             auto_refresh: true,
             shallow: true,
             ssh_host_keys: Vec::new(),
+            note: None,
         })
         .await
         .unwrap();
@@ -881,6 +883,7 @@ async fn webhook_secret_is_persisted_as_ciphertext_plus_lookup_hash_only() {
             auto_refresh: true,
             shallow: true,
             ssh_host_keys: Vec::new(),
+            note: None,
         })
         .await
         .unwrap();
@@ -1573,4 +1576,74 @@ async fn an_oauth_binding_holding_no_token_is_no_credential() {
         "a binding with no token sent a credential: {:?}",
         seen.lock().unwrap()
     );
+}
+
+// ===========================================================================
+// A binding's label is the directory it mounts at, checked when the binding
+// is created; what the binding is for is its note, which its owner edits.
+// ===========================================================================
+
+#[tokio::test]
+async fn create_refuses_a_label_that_cannot_be_mounted_and_makes_nothing() {
+    let fx = build_fixture();
+    let t = TenantId::consumer();
+    for label in ["", " ", "..", "my repo", "a/b", "dir\\x"] {
+        let res = fx
+            .service
+            .create_binding(CreateGitRepoCommand::new(
+                t.clone(),
+                "alice",
+                ZaruTier::Pro,
+                "https://github.com/a/one.git",
+                label,
+            ))
+            .await;
+        assert!(
+            matches!(res, Err(GitRepoError::LabelNotMountable(_))),
+            "{label:?}: {res:?}"
+        );
+    }
+    assert!(
+        fx.service
+            .list_bindings(&t, "alice")
+            .await
+            .unwrap()
+            .is_empty(),
+        "a binding with an unmountable label was made"
+    );
+}
+
+#[tokio::test]
+async fn a_bindings_note_is_kept_and_its_owner_edits_or_clears_it() {
+    let fx = build_fixture();
+    let t = TenantId::consumer();
+    let mut cmd = CreateGitRepoCommand::new(
+        t.clone(),
+        "alice",
+        ZaruTier::Pro,
+        "https://github.com/a/one.git",
+        "one",
+    );
+    cmd.note = Some("  docs site, deployed nightly ".into());
+    let binding = fx.service.create_binding(cmd).await.unwrap();
+    assert_eq!(binding.note.as_deref(), Some("docs site, deployed nightly"));
+
+    let edited = fx
+        .service
+        .set_note(&binding.id, &t, "alice", Some("docs site".into()))
+        .await
+        .unwrap();
+    assert_eq!(edited.note.as_deref(), Some("docs site"));
+    let cleared = fx
+        .service
+        .set_note(&binding.id, &t, "alice", Some("   ".into()))
+        .await
+        .unwrap();
+    assert_eq!(cleared.note, None);
+
+    let res = fx
+        .service
+        .set_note(&binding.id, &t, "mallory", Some("mine".into()))
+        .await;
+    assert!(matches!(res, Err(GitRepoError::BindingNotFound)), "{res:?}");
 }

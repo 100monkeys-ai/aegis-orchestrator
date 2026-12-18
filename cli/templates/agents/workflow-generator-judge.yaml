@@ -126,7 +126,6 @@ spec:
   execution:
     mode: iterative
     max_iterations: 3
-    llm_timeout_seconds: 600
     validation:
       - type: json_schema
         schema:
@@ -172,7 +171,6 @@ spec:
       cpu: 1000
       memory: 512Mi
       disk: 1Gi
-      timeout: 300s
 
   tools:
     - aegis.workflow.export

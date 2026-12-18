@@ -118,15 +118,26 @@ pub struct ProviderRegistry {
     vision_aliases: std::collections::HashSet<String>,
     max_retries: u32,
     retry_delay_ms: u64,
-    /// Wall-clock budget for the full retry+fallback loop in `generate_chat` /
-    /// `generate`. On elapsed: return `LLMError::Network("upstream timeout
-    /// after Ns")`. Sourced from `LLMSelection::llm_overall_timeout_secs`.
-    llm_overall_timeout_secs: u64,
-    /// Bound on one attempt (primary or fallback) in `generate_chat` /
-    /// `generate`. On elapsed: the attempt fails with `LLMError::Network(
-    /// "attempt timeout after Ns: ...")`, retryable like an HTTP 408. `None`:
-    /// no bound. Sourced from `LLMSelection::llm_attempt_timeout_secs`.
-    llm_attempt_timeout_secs: Option<u64>,
+    /// alias → its winning entry's `attempt_timeout_secs`: the bound on one
+    /// attempt of a call on that alias. An attempt that runs it out ends the
+    /// call with `LLMError::Network("attempt timeout after Ns: ...")` and is
+    /// not sent again to the same model (AEGIS ADR-124, Update of 2026-12-17
+    /// `update-2026-12-17-bounds-per-alias`, clauses 1 and 2). Every chat
+    /// alias of a validated configuration is here (`validate` refuses a chat
+    /// entry without the key); only a registry built for a test without it
+    /// leaves an alias out.
+    alias_attempt_timeouts: HashMap<String, u64>,
+}
+
+/// The start of the error an attempt that ran out its alias's bound ends a
+/// call with ([`ProviderRegistry::bounded_attempt`]).
+const ATTEMPT_TIMEOUT: &str = "attempt timeout after ";
+
+/// True for the error of an attempt that ran out its alias's bound: such an
+/// attempt is not sent again to the same model (AEGIS ADR-124, Update of
+/// 2026-12-17, clause 2).
+fn is_attempt_timeout(e: &LLMError) -> bool {
+    matches!(e, LLMError::Network(msg) if msg.starts_with(ATTEMPT_TIMEOUT))
 }
 
 /// Returns true for `LLMError` variants that are deterministic upstream
@@ -206,7 +217,7 @@ fn images_refused_for_alias(e: &LLMError, alias: &str) -> Option<LLMError> {
 /// ADR-130 measured the fallback model to need, gpt-oss-20b (`coder`)
 /// answering the request `smart` lost in 34.64 to 77.45 s; 78 s is the
 /// longest, rounded up (AEGIS ADR-130, Update of 2026-10-05, D2a). Lowered to
-/// `llm_attempt_timeout_secs` where that is shorter.
+/// the fallback alias's `attempt_timeout_secs` where that is shorter.
 const FALLBACK_RESERVE: std::time::Duration = std::time::Duration::from_secs(78);
 
 /// The UTF-8 byte length of a chat request's messages and tool definitions
@@ -488,10 +499,9 @@ enum PrimaryEnd {
 /// Which bound ended a bounded call's attempt window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowEnd {
-    /// The agent's `llm_timeout_seconds`.
+    /// The agent's per-call bound: its `llm_timeout_seconds`, or its alias's
+    /// `attempt_timeout_secs` where it writes none.
     Attempt,
-    /// The node's `llm_overall_timeout_secs`.
-    Overall,
     /// The try's time left less the seconds kept for the answer's way back
     /// (AEGIS ADR-141, Update of 2026-10-16
     /// `tests-load-before-code-2026-10-16`, clause 3).
@@ -503,14 +513,11 @@ enum WindowEnd {
 /// amendment `upstream-rate-limit-spends-no-try-amend-bound-2026-10-15`).
 #[derive(Debug, Clone, Copy)]
 struct CallBound {
-    /// The agent's `llm_timeout_seconds`: the bound on one attempt window,
+    /// The agent's per-call bound: the bound on one attempt window,
     /// opened at the call's start and again after each wait on the
     /// provider's rate limit or unavailability; the other retries share the
     /// window they start in.
     attempt: std::time::Duration,
-    /// The node's `llm_overall_timeout_secs` where it applies, the window's
-    /// other bound; the same as `attempt` where it does not.
-    overall: std::time::Duration,
     /// The last moment an attempt starts after the provider's rate limit or
     /// unavailability: the try's time left less the command margin, or the
     /// call's own bound for a call outside a try.
@@ -527,10 +534,6 @@ impl CallBound {
     /// The error a run-out attempt window ends the call with.
     fn elapsed_error(&self, alias: &str, end: WindowEnd) -> LLMError {
         match end {
-            WindowEnd::Overall => LLMError::Network(format!(
-                "upstream timeout after {}s",
-                self.overall.as_secs()
-            )),
             WindowEnd::Attempt => llm_timeout_error(alias, self.attempt),
             WindowEnd::Try => try_time_up_error(alias, self.transport),
         }
@@ -559,11 +562,7 @@ struct AttemptWindow {
 impl AttemptWindow {
     fn open(bound: &CallBound) -> Self {
         let opened = tokio::time::Instant::now();
-        let (ends, end) = if bound.overall < bound.attempt {
-            (opened + bound.overall, WindowEnd::Overall)
-        } else {
-            (opened + bound.attempt, WindowEnd::Attempt)
-        };
+        let (ends, end) = (opened + bound.attempt, WindowEnd::Attempt);
         match bound.try_ends {
             Some(try_ends) if try_ends < ends => Self {
                 opened,
@@ -760,6 +759,7 @@ impl ProviderRegistry {
         let mut raw_api_keys: HashMap<String, Option<SensitiveString>> = HashMap::new();
         let mut alias_max_output_tokens: HashMap<String, u32> = HashMap::new();
         let mut alias_temperatures: HashMap<String, f32> = HashMap::new();
+        let mut alias_attempt_timeouts: HashMap<String, u64> = HashMap::new();
         let mut vision_aliases = std::collections::HashSet::new();
         // alias → its winning entry's `fallback_alias`, for aliases whose adapter built.
         let mut fallback_alias_names: Vec<(String, String)> = Vec::new();
@@ -818,6 +818,10 @@ impl ProviderRegistry {
                                 if let Some(temp) = model_config.temperature {
                                     info!("Alias '{}' temperature override: {}", alias, temp);
                                     alias_temperatures.insert(alias.clone(), temp);
+                                }
+                                if let Some(secs) = model_config.attempt_timeout_secs {
+                                    info!("Alias '{}' attempt bound: {}s", alias, secs);
+                                    alias_attempt_timeouts.insert(alias.clone(), secs);
                                 }
                                 if let Some(fallback) = &model_config.fallback_alias {
                                     fallback_alias_names.push((alias.clone(), fallback.clone()));
@@ -887,8 +891,7 @@ impl ProviderRegistry {
             vision_aliases,
             max_retries: config.spec.llm_selection.max_retries,
             retry_delay_ms: config.spec.llm_selection.retry_delay_ms,
-            llm_overall_timeout_secs: config.spec.llm_selection.llm_overall_timeout_secs,
-            llm_attempt_timeout_secs: config.spec.llm_selection.llm_attempt_timeout_secs,
+            alias_attempt_timeouts,
         })
     }
 
@@ -1028,12 +1031,13 @@ impl ProviderRegistry {
         opts
     }
 
-    /// Run one attempt of a model call, bounded by `llm_attempt_timeout_secs`
-    /// when it is set (AEGIS ADR-124, the measured Update of 2026-10-01: a
-    /// stalled attempt ended only at the provider's own 408 after about 235 s,
-    /// leaving too little of the judgment's budget for the retry). An elapsed
-    /// attempt is abandoned and returned as `LLMError::Network`, which the
-    /// retry loop treats as it treats a 408.
+    /// Run one attempt of a model call, bounded by `alias`'s
+    /// `attempt_timeout_secs` when its entry sets one (AEGIS ADR-124, the
+    /// measured Update of 2026-10-01, and the Update of 2026-12-17
+    /// `update-2026-12-17-bounds-per-alias`). An elapsed attempt is abandoned
+    /// and returned as `LLMError::Network("attempt timeout after Ns: ...")`
+    /// ([`is_attempt_timeout`]), which ends the call: it is not sent again to
+    /// the same model.
     async fn bounded_attempt<T>(
         &self,
         alias: &str,
@@ -1042,7 +1046,7 @@ impl ProviderRegistry {
         attempts: u32,
         call: impl std::future::Future<Output = Result<T, LLMError>>,
     ) -> Result<T, LLMError> {
-        let Some(secs) = self.llm_attempt_timeout_secs else {
+        let Some(&secs) = self.alias_attempt_timeouts.get(alias) else {
             return call.await;
         };
         match tokio::time::timeout(tokio::time::Duration::from_secs(secs), call).await {
@@ -1053,7 +1057,7 @@ impl ProviderRegistry {
                     alias, model, attempt, attempts, secs
                 );
                 Err(LLMError::Network(format!(
-                    "attempt timeout after {secs}s: model '{model}' on alias '{alias}' gave no answer (attempt {attempt} of {attempts})"
+                    "{ATTEMPT_TIMEOUT}{secs}s: model '{model}' on alias '{alias}' gave no answer (attempt {attempt} of {attempts}); not sent again to the same model"
                 )))
             }
         }
@@ -1084,7 +1088,8 @@ impl ProviderRegistry {
     }
 
     /// One request to the fallback alias with its own options, bounded by
-    /// `llm_attempt_timeout_secs`; an empty generation is a fault.
+    /// the fallback alias's `attempt_timeout_secs`; an empty generation is a
+    /// fault.
     async fn send_chat_to_fallback_alias(
         &self,
         alias: &str,
@@ -1145,13 +1150,13 @@ impl ProviderRegistry {
     }
 
     /// The primary model's attempts of a chat call: retries with backoff,
-    /// each attempt bounded by `llm_attempt_timeout_secs`, ended at once by
-    /// a non-retryable error or the provider's time limit. `sent` counts the
-    /// requests sent.
+    /// each attempt bounded by the alias's `attempt_timeout_secs`, ended at
+    /// once by an attempt that ran that bound out, a non-retryable error or
+    /// the provider's time limit. `sent` counts the requests sent.
     ///
     /// With a `bound` (a call inside a try), every attempt runs inside an
-    /// attempt window of the agent's `llm_timeout_seconds` (and the node's
-    /// overall budget where shorter); a window that runs out ends the call
+    /// attempt window of the agent's per-call bound; a window that runs out
+    /// ends the call
     /// as the call's bound always did. A provider's rate limit or
     /// unavailability ([`is_upstream_refusal`]) is retried past
     /// `max_retries` for as long as an attempt can start before the bound's
@@ -1230,6 +1235,17 @@ impl ProviderRegistry {
                         self.max_retries,
                         e
                     );
+
+                    if is_attempt_timeout(&e) {
+                        warn!(
+                            "LLM attempt ran out its alias's bound; not sent again to this model: alias='{}', model='{}', attempt={}/{}",
+                            alias,
+                            model_name,
+                            attempt + 1,
+                            self.max_retries
+                        );
+                        return PrimaryEnd::Exhausted(e);
+                    }
 
                     if let Some(timeout) = provider_timeout_for_alias(&e, alias) {
                         warn!(
@@ -1350,10 +1366,11 @@ impl ProviderRegistry {
     }
 
     /// [`Self::generate_chat`], with the bound of a call made inside a try
-    /// ([`Self::primary_attempts`]): its attempt windows also carry the
-    /// node's overall budget, and the call runs as long as its windows and
+    /// ([`Self::primary_attempts`]): the call runs as long as its windows and
     /// its rate-limit retries do. `None` sends every retryable error
-    /// `max_retries` times inside the overall budget.
+    /// `max_retries` times, each attempt bounded by its alias's
+    /// `attempt_timeout_secs`; no node-wide budget ends the call (AEGIS
+    /// ADR-124, Update of 2026-12-17, clause 3).
     async fn generate_chat_until(
         &self,
         alias: &str,
@@ -1370,12 +1387,6 @@ impl ProviderRegistry {
         info!("LLM inference: alias='{}', model='{}'", alias, model_name);
 
         let effective_options = self.apply_alias_options(alias, options);
-
-        let overall_budget = tokio::time::Duration::from_secs(self.llm_overall_timeout_secs.max(1));
-        let bound = bound.map(|b| CallBound {
-            overall: overall_budget,
-            ..b
-        });
 
         let inner = async {
             let sent = std::sync::atomic::AtomicU32::new(0);
@@ -1488,22 +1499,9 @@ impl ProviderRegistry {
             })
         };
 
-        // A bounded call is ended by its attempt windows and its retries'
-        // bound, never by one budget for the whole of it.
-        if bound.is_some() {
-            return inner.await;
-        }
-        match tokio::time::timeout(overall_budget, inner).await {
-            Ok(result) => result,
-            Err(_) => {
-                let secs = overall_budget.as_secs();
-                warn!(
-                    "generate_chat overall timeout: alias='{}', model='{}', budget={}s",
-                    alias, model_name, secs
-                );
-                Err(LLMError::Network(format!("upstream timeout after {secs}s")))
-            }
-        }
+        // A call is ended by its attempts' bounds, its windows and its
+        // retries' bound, never by one budget for the whole of it.
+        inner.await
     }
 
     /// A chat call bounded by the agent's `llm_timeout_seconds`. A call not
@@ -1563,7 +1561,6 @@ impl ProviderRegistry {
         // result, or the call's own bound outside a try.
         let bound = CallBound {
             attempt: llm_timeout,
-            overall: llm_timeout,
             retry_until: now
                 + try_left.map_or(llm_timeout, |left| left.saturating_sub(command_margin)),
             try_ends: try_left.map(|left| now + left.saturating_sub(transport)),
@@ -1691,8 +1688,9 @@ impl ProviderRegistry {
         };
 
         let bound = self
-            .llm_attempt_timeout_secs
-            .map(std::time::Duration::from_secs)
+            .alias_attempt_timeouts
+            .get(&own.alias)
+            .map(|&secs| std::time::Duration::from_secs(secs))
             .map_or(FALLBACK_RESERVE, |b| b.min(FALLBACK_RESERVE));
         // The fallback's bound, or the time left to the try's deadline where
         // that is shorter and at least half the bound; otherwise not tried.
@@ -1844,6 +1842,11 @@ impl ProviderRegistry {
                         self.max_retries,
                         e
                     );
+                    // An attempt that ran out its alias's bound ends the
+                    // call (AEGIS ADR-124, Update of 2026-12-17, clause 2).
+                    if is_attempt_timeout(&e) {
+                        return Err(e);
+                    }
                     let time_limit = provider_timeout_for_alias(&e, alias);
                     if time_limit.is_some() {
                         warn!(
@@ -1923,6 +1926,17 @@ impl ProviderRegistry {
     /// Get list of available model aliases
     pub fn available_aliases(&self) -> Vec<String> {
         self.alias_map.keys().cloned().collect()
+    }
+
+    /// The bound on one attempt of a call on `alias`, its model entry's
+    /// `attempt_timeout_secs`; `None` for an alias the registry does not hold
+    /// or holds with no bound (an image generation alias, or a test's). It is the per-call bound of an agent
+    /// on that alias that writes no `llm_timeout_seconds` (AEGIS ADR-124,
+    /// Update of 2026-12-17, clause 4).
+    pub fn attempt_timeout_for(&self, alias: &str) -> Option<std::time::Duration> {
+        self.alias_attempt_timeouts
+            .get(alias)
+            .map(|&secs| std::time::Duration::from_secs(secs))
     }
 
     /// Check if a model alias exists
@@ -2033,7 +2047,6 @@ impl ProviderRegistry {
         fallback: Option<Arc<dyn LLMProvider>>,
         max_retries: u32,
         retry_delay_ms: u64,
-        llm_overall_timeout_secs: u64,
     ) -> Self {
         let mut alias_map = HashMap::new();
         alias_map.insert(
@@ -2056,8 +2069,7 @@ impl ProviderRegistry {
             vision_aliases: std::collections::HashSet::new(),
             max_retries,
             retry_delay_ms,
-            llm_overall_timeout_secs,
-            llm_attempt_timeout_secs: None,
+            alias_attempt_timeouts: HashMap::new(),
         }
     }
 }
@@ -2085,7 +2097,7 @@ mod tests {
         /// When true, the mock panics if called — used to assert "this provider
         /// must NOT be invoked" in fallback short-circuit tests.
         panic_on_call: bool,
-        /// When true, every call blocks forever (used for overall-timeout test).
+        /// When true, every call blocks forever (used for the attempt-bound test).
         block_forever: bool,
     }
 
@@ -2188,12 +2200,17 @@ mod tests {
         })
     }
 
+    /// Three attempts, `default` bounded at `attempt_secs` an attempt.
     fn make_registry(
         primary: Arc<dyn LLMProvider>,
         fallback: Option<Arc<dyn LLMProvider>>,
-        timeout_secs: u64,
+        attempt_secs: u64,
     ) -> ProviderRegistry {
-        ProviderRegistry::new_for_test(primary, fallback, 3, 1, timeout_secs)
+        let mut registry = ProviderRegistry::new_for_test(primary, fallback, 3, 1);
+        registry
+            .alias_attempt_timeouts
+            .insert("default".to_string(), attempt_secs);
+        registry
     }
 
     #[tokio::test]
@@ -2279,8 +2296,10 @@ mod tests {
         assert_eq!(primary.call_count(), 3);
     }
 
+    /// An attempt that never answers ends the call at its alias's bound,
+    /// sent once (AEGIS ADR-124, Update of 2026-12-17, clauses 1 and 2).
     #[tokio::test]
-    async fn network_error_overall_timeout_fires() {
+    async fn a_blocked_attempt_ends_the_call_at_its_aliass_bound() {
         let primary = MockProvider::blocking();
         let registry = make_registry(primary as Arc<dyn LLMProvider>, None, 1);
 
@@ -2291,8 +2310,8 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert!(
-            matches!(&res, Err(LLMError::Network(msg)) if msg.contains("upstream timeout")),
-            "expected upstream timeout, got {res:?}"
+            matches!(&res, Err(LLMError::Network(msg)) if msg.contains("attempt timeout after 1s")),
+            "expected the alias's attempt timeout, got {res:?}"
         );
         assert!(
             elapsed < std::time::Duration::from_secs(3),
@@ -2481,6 +2500,7 @@ mod tests {
                         max_output_tokens: None,
                         temperature: None,
                         fallback_alias: None,
+                        attempt_timeout_secs: None,
                     }],
                 }],
                 llm_selection: LLMSelection::default(),
@@ -2757,7 +2777,7 @@ mod tests {
             "test-model".to_string(),
             reqwest::header::HeaderMap::new(),
         );
-        ProviderRegistry::new_for_test(Arc::new(adapter), None, max_retries, 1, 60)
+        ProviderRegistry::new_for_test(Arc::new(adapter), None, max_retries, 1)
     }
 
     /// AEGIS execution 18d8e0ca (2026-10-03): `smart` on nemotron-3-120b-a12b
@@ -2847,7 +2867,6 @@ mod tests {
             Some(adapter(fallback, "test-fallback-model")),
             3,
             1,
-            60,
         )
     }
 
@@ -3035,6 +3054,7 @@ mod tests {
       model: "m-smart"
       capabilities: ["chat"]
       context_window: 8192
+      attempt_timeout_secs: 600
       max_output_tokens: 16384
       temperature: 0.25
       {smart_fallback}
@@ -3047,6 +3067,7 @@ mod tests {
       model: "m-coder"
       capabilities: ["chat"]
       context_window: 8192
+      attempt_timeout_secs: 600
       max_output_tokens: 4321
       temperature: 0.5
 "#
@@ -3062,14 +3083,14 @@ mod tests {
       model: "m-node"
       capabilities: ["chat"]
       context_window: 8192
+      attempt_timeout_secs: 600
 "#
             ));
         }
         yaml
     }
 
-    const ALIAS_FALLBACK_SELECTION: &str =
-        "max_retries: 3\nretry_delay_ms: 1\nllm_overall_timeout_secs: 60\n";
+    const ALIAS_FALLBACK_SELECTION: &str = "max_retries: 3\nretry_delay_ms: 1\n";
 
     fn alias_fallback_registry(manifest: &NodeConfigManifest) -> ProviderRegistry {
         manifest
@@ -3537,10 +3558,15 @@ mod tests {
         }]
     }
 
-    /// `llm_attempt_timeout_secs: 2`, which lowers the fallback's 78 s bound
-    /// to 2 s so a silent fallback is seen inside a test.
-    const SHORT_ATTEMPT_SELECTION: &str =
-        "max_retries: 3\nretry_delay_ms: 1\nllm_overall_timeout_secs: 60\nllm_attempt_timeout_secs: 2\n";
+    /// [`alias_fallback_providers`] with `coder`'s entry bounded at
+    /// `attempt_timeout_secs: 2` in place of its 600, which lowers the fallback's 78 s bound to
+    /// 2 s so a silent fallback is seen inside a test.
+    fn short_attempt_providers(smart_url: &str, coder_url: &str, smart_fallback: &str) -> String {
+        alias_fallback_providers(smart_url, coder_url, None, smart_fallback).replace(
+            "      model: \"m-coder\"\n      capabilities: [\"chat\"]\n      context_window: 8192\n      attempt_timeout_secs: 600\n",
+            "      model: \"m-coder\"\n      capabilities: [\"chat\"]\n      context_window: 8192\n      attempt_timeout_secs: 2\n",
+        )
+    }
 
     /// The reproduction of execution a0a230fd: `smart` is silent for the
     /// agent's whole timeout, then its fallback alias `coder`, with time left
@@ -3637,8 +3663,8 @@ mod tests {
         let smart_url = silent_server().await;
         let coder_url = silent_server().await;
         let manifest = alias_fallback_manifest(
-            &alias_fallback_providers(&smart_url, &coder_url, None, r#"fallback_alias: "coder""#),
-            SHORT_ATTEMPT_SELECTION,
+            &short_attempt_providers(&smart_url, &coder_url, r#"fallback_alias: "coder""#),
+            ALIAS_FALLBACK_SELECTION,
         );
         let registry = alias_fallback_registry(&manifest);
 
@@ -4009,7 +4035,7 @@ mod tests {
             "test-model".to_string(),
             reqwest::header::HeaderMap::new(),
         ));
-        let registry = ProviderRegistry::new_for_test(adapter, None, 3, 1, 60);
+        let registry = ProviderRegistry::new_for_test(adapter, None, 3, 1);
 
         let res = registry
             .generate_chat_within(
@@ -4048,7 +4074,7 @@ mod tests {
             error: || LLMError::RateLimit(None),
             calls: AtomicUsize::new(0),
         });
-        let registry = ProviderRegistry::new_for_test(provider.clone(), None, 3, 1000, 60);
+        let registry = ProviderRegistry::new_for_test(provider.clone(), None, 3, 1000);
 
         let res = registry
             .generate_chat_within(
@@ -4086,7 +4112,7 @@ mod tests {
             error: || LLMError::RateLimit(None),
             calls: AtomicUsize::new(0),
         });
-        let registry = ProviderRegistry::new_for_test(provider.clone(), None, 3, 1000, 60);
+        let registry = ProviderRegistry::new_for_test(provider.clone(), None, 3, 1000);
 
         let res = registry
             .generate_chat_within(
@@ -4159,7 +4185,7 @@ mod tests {
         let primary = Arc::new(NeverAnswers {
             calls: AtomicUsize::new(0),
         });
-        let registry = ProviderRegistry::new_for_test(primary.clone(), None, 3, 1, 600);
+        let registry = ProviderRegistry::new_for_test(primary.clone(), None, 3, 1);
         let started = tokio::time::Instant::now();
         let failure = registry
             .generate_chat_within(
@@ -4195,7 +4221,7 @@ mod tests {
         let primary = Arc::new(NeverAnswers {
             calls: AtomicUsize::new(0),
         });
-        let registry = ProviderRegistry::new_for_test(primary.clone(), None, 3, 1, 600);
+        let registry = ProviderRegistry::new_for_test(primary.clone(), None, 3, 1);
         let started = tokio::time::Instant::now();
         let failure = registry
             .generate_chat_within(

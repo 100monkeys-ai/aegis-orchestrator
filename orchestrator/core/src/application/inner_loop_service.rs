@@ -896,7 +896,7 @@ impl InnerLoopService {
                     ),
                 };
 
-                let llm_timeout_seconds = self
+                let written_llm_timeout_seconds = self
                     .tool_invocation_service
                     .agent_llm_timeout_seconds(&tenant_id, parsed_agent_id)
                     .await
@@ -921,6 +921,11 @@ impl InnerLoopService {
                         )
                     })?;
                 let iteration_bound = crate::domain::supervisor::iteration_timeout(&strategy);
+                let llm_timeout_seconds = per_call_bound_secs(
+                    written_llm_timeout_seconds,
+                    self.provider_registry.attempt_timeout_for(&model_alias),
+                    iteration_bound,
+                );
                 let tool_call_requirement = self
                     .tool_invocation_service
                     .agent_tool_call_requirement(&tenant_id, parsed_agent_id)
@@ -2880,6 +2885,23 @@ pub fn call_transport_secs(iteration_bound: std::time::Duration) -> u64 {
 /// The line the bootstrap ends a timed-out command's stderr with.
 const COMMAND_TIMED_OUT: &str = "[AEGIS] Command timed out after";
 
+/// The bound on one of an agent's model calls, in seconds (AEGIS ADR-124,
+/// Update of 2026-12-17 `update-2026-12-17-bounds-per-alias`, clause 4): the
+/// manifest's `llm_timeout_seconds` where it writes one; else its model
+/// alias's `attempt_timeout_secs`, so a slow model is waited for to its own
+/// bound and never cut off at a number written for another; else, on an alias
+/// the registry holds with no bound (a test's; a validated configuration
+/// bounds every chat alias), the try's own bound.
+pub fn per_call_bound_secs(
+    written: Option<u64>,
+    alias_attempt: Option<std::time::Duration>,
+    iteration_bound: std::time::Duration,
+) -> u64 {
+    written
+        .or(alias_attempt.map(|bound| bound.as_secs()))
+        .unwrap_or(iteration_bound.as_secs())
+}
+
 /// Seconds of a try kept after a command for the model to read its result and
 /// act on it: one model call's bound (`llm_timeout_seconds`) and the result's
 /// way back, at most half the try, so that a try can always run a command.
@@ -3276,7 +3298,7 @@ mod tests {
     }
 
     fn slow_registry(delay_secs: u64) -> ProviderRegistry {
-        // One attempt and an overall budget far above the delay, so only the
+        // One attempt and no attempt bound on the alias, so only the
         // agent's llm_timeout_seconds can end the call.
         ProviderRegistry::new_for_test(
             Arc::new(SlowProvider {
@@ -3285,8 +3307,24 @@ mod tests {
             None,
             1,
             0,
-            3600,
         )
+    }
+
+    /// An agent's per-call bound (AEGIS ADR-124, Update of 2026-12-17,
+    /// clause 4): the manifest's written value first, then its alias's
+    /// attempt bound, then the try's own bound.
+    #[test]
+    fn a_per_call_bound_is_the_written_one_else_the_aliass_else_the_trys() {
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(
+            super::per_call_bound_secs(Some(120), Some(secs(480)), secs(600)),
+            120
+        );
+        assert_eq!(
+            super::per_call_bound_secs(None, Some(secs(480)), secs(600)),
+            480
+        );
+        assert_eq!(super::per_call_bound_secs(None, None, secs(600)), 600);
     }
 
     /// llm_timeout_seconds bounds one model call on the orchestrator's side:

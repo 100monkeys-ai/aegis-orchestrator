@@ -255,3 +255,49 @@ async fn generate(output: PathBuf, with_examples: bool, output_format: OutputFor
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use aegis_orchestrator_core::domain::node_config::NodeConfigManifest;
+
+    /// The configuration `aegis config generate` writes bounds every model
+    /// call: each chat model entry of both templates carries a positive
+    /// `attempt_timeout_secs`, without which the node refuses to start, and
+    /// each template's `llm_providers` and `llm_selection` validate.
+    #[test]
+    fn the_generated_templates_bound_every_model_call() {
+        for (name, yaml) in [
+            (
+                "config-minimal.yaml",
+                include_str!("../../templates/config-minimal.yaml"),
+            ),
+            (
+                "config-with-examples.yaml",
+                include_str!("../../templates/config-with-examples.yaml"),
+            ),
+        ] {
+            let doc: serde_yaml::Value =
+                serde_yaml::from_str(yaml).unwrap_or_else(|e| panic!("{name} parses: {e}"));
+            let mut manifest = NodeConfigManifest::default();
+            manifest.spec.llm_providers =
+                serde_yaml::from_value(doc["spec"]["llm_providers"].clone())
+                    .unwrap_or_else(|e| panic!("{name}: llm_providers parse: {e}"));
+            manifest.spec.llm_selection =
+                serde_yaml::from_value(doc["spec"]["llm_selection"].clone())
+                    .unwrap_or_else(|e| panic!("{name}: llm_selection parses: {e}"));
+            for provider in &manifest.spec.llm_providers {
+                for model in &provider.models {
+                    assert!(
+                        matches!(model.attempt_timeout_secs, Some(secs) if secs > 0),
+                        "{name}: {}/{} carries no attempt_timeout_secs",
+                        provider.name,
+                        model.alias
+                    );
+                }
+            }
+            manifest
+                .validate()
+                .unwrap_or_else(|e| panic!("{name}: the model configuration is refused: {e}"));
+        }
+    }
+}

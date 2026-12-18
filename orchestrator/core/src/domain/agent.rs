@@ -619,8 +619,12 @@ pub struct ExecutionStrategy {
     pub max_retries: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub iteration_timeout: Option<String>,
-    #[serde(default = "default_llm_timeout")]
-    pub llm_timeout_seconds: u64,
+    /// The bound on one of this agent's model calls, in seconds. Unwritten,
+    /// the call is bounded by its model alias's `attempt_timeout_secs`, read
+    /// from the node's configuration when the call is made, never by a number
+    /// filled in here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_timeout_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validation: Option<ValidationConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -739,7 +743,7 @@ impl Default for ExecutionStrategy {
             mode: ExecutionMode::Iterative,
             max_retries: default_max_retries(),
             iteration_timeout: None,
-            llm_timeout_seconds: default_llm_timeout(),
+            llm_timeout_seconds: None,
             validation: None,
             tool_validation: None,
             delivery: None,
@@ -1136,9 +1140,6 @@ fn default_volume_type() -> String {
 fn default_max_retries() -> u32 {
     5
 }
-fn default_llm_timeout() -> u64 {
-    300
-}
 /// A try's call budget when the manifest sets none (AEGIS ADR-141, Update of
 /// 2026-10-14, R4): the inner loop's fixed cap before it.
 pub fn default_max_tool_calls() -> u32 {
@@ -1148,7 +1149,7 @@ fn is_default_max_tool_calls(budget: &u32) -> bool {
     *budget == default_max_tool_calls()
 }
 fn default_validation_timeout() -> u64 {
-    // 300 s matches default_llm_timeout so a judge's LLM call (typically 30–120 s)
+    // 300 s, so a judge's LLM call (typically 30–120 s)
     // completes well within the polling window. The previous 30 s default caused
     // SemanticAgentValidator to time out before the judge finished, resulting in
     // Err(e) in the supervisor and missing Feedback: sections in subsequent prompts.

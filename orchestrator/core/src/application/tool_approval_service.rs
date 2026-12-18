@@ -62,8 +62,11 @@ pub enum ToolApprovalError {
     /// The request waited 72 hours with no answer; it is never run.
     #[error("approval request expired")]
     Expired,
-    #[error("{0} is answered on every call; it takes no standing allow")]
-    NoStandingAllow(String),
+    /// "Always allow" on a tool whose standing allow warns, asked without
+    /// the person's acknowledgement of the warning, which this carries;
+    /// nothing was decided.
+    #[error("{0}")]
+    StandingAllowWarning(String),
     #[error("approval store: {0}")]
     Repository(#[from] RepositoryError),
 }
@@ -291,9 +294,7 @@ impl ToolApprovalService {
                 }),
             });
         }
-        // A tool answered on every call proceeds on no standing allow.
-        let standing_allow = crate::domain::tool_approval::admits_standing_allow(call.tool_name);
-        if let Some(policy) = policy.filter(|_| standing_allow) {
+        if let Some(policy) = policy {
             request.status = ToolApprovalStatus::AutoAllowed;
             request.policy_id = Some(policy.id);
             request.decided_at = Some(now);
@@ -417,7 +418,9 @@ impl ToolApprovalService {
     }
 
     /// The user's answer (ADR-126 D4). Only the request's own user reaches
-    /// it; anyone else is answered [`ToolApprovalError::NotFound`].
+    /// it; anyone else is answered [`ToolApprovalError::NotFound`]. "Always
+    /// allow" on a tool whose standing allow warns is refused here: it needs
+    /// [`Self::decide_acknowledging`].
     pub async fn decide(
         &self,
         id: ToolApprovalId,
@@ -426,11 +429,35 @@ impl ToolApprovalService {
         decision: ToolApprovalDecision,
         runner: &dyn ApprovedCallRunner,
     ) -> Result<ToolApprovalRequest, ToolApprovalError> {
+        self.decide_acknowledging(id, tenant_id, user_sub, decision, false, runner)
+            .await
+    }
+
+    /// The user's answer, `acknowledged_warning` saying whether they were
+    /// shown the warning of a standing allow for the request's tool
+    /// ([`standing_allow_warning`]). "Always allow" on a tool that has one
+    /// is refused with it, deciding nothing, unless it was acknowledged.
+    ///
+    /// [`standing_allow_warning`]: crate::domain::tool_approval::standing_allow_warning
+    pub async fn decide_acknowledging(
+        &self,
+        id: ToolApprovalId,
+        tenant_id: &TenantId,
+        user_sub: &str,
+        decision: ToolApprovalDecision,
+        acknowledged_warning: bool,
+        runner: &dyn ApprovedCallRunner,
+    ) -> Result<ToolApprovalRequest, ToolApprovalError> {
         let request = self.get_for_user(id, tenant_id, user_sub).await?;
         if decision.policy_effect() == Some(ToolApprovalPolicyEffect::Allow)
-            && !crate::domain::tool_approval::admits_standing_allow(&request.tool_name)
+            && !acknowledged_warning
         {
-            return Err(ToolApprovalError::NoStandingAllow(request.tool_name));
+            if let Some(warning) = crate::domain::tool_approval::standing_allow_warning(
+                &request.tool_name,
+                request.profile_id.is_some(),
+            ) {
+                return Err(ToolApprovalError::StandingAllowWarning(warning));
+            }
         }
         let now = Utc::now();
         match request.status {

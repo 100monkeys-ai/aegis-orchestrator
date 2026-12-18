@@ -384,6 +384,17 @@ pub struct BindingReach {
     pub grounded_at: DateTime<Utc>,
 }
 
+/// The refusal of a credential's label that is blank or too long.
+pub const LABEL_REFUSAL: &str =
+    "A credential's label says what it is for: give it 1 to 128 characters, not only spaces.";
+
+/// A credential's label with surrounding space removed, or `None` for one
+/// that is blank or longer than 128 characters.
+pub fn checked_label(raw: &str) -> Option<String> {
+    let label = raw.trim();
+    (!label.is_empty() && label.chars().count() <= 128).then(|| label.to_string())
+}
+
 // ============================================================================
 // Entity — CredentialGrant
 // ============================================================================

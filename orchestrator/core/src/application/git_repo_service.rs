@@ -124,6 +124,8 @@ pub struct CreateGitRepoCommand {
     /// (`ssh-ed25519 AAAA…`). Required for an SSH remote on a host that is
     /// not well known; not allowed for an HTTPS remote.
     pub ssh_host_keys: Vec<String>,
+    /// What the repository is for, in its owner's words.
+    pub note: Option<String>,
 }
 
 impl CreateGitRepoCommand {
@@ -147,6 +149,7 @@ impl CreateGitRepoCommand {
             auto_refresh: false,
             shallow: true,
             ssh_host_keys: Vec::new(),
+            note: None,
         }
     }
 }
@@ -175,6 +178,11 @@ pub enum GitRepoError {
     /// `INVALID_ARGUMENTS`.
     #[error("The credential named for this repository is not an active credential of yours.")]
     CredentialNotYours,
+
+    /// A label that cannot be the directory the repository mounts at.
+    /// Maps to HTTP `422`.
+    #[error("The label {0:?} is the directory the repository mounts at: use letters, digits, '.', '_' or '-', and say what it is for in its note.")]
+    LabelNotMountable(String),
 
     #[error("clone failed: {0}")]
     CloneFailed(String),
@@ -566,6 +574,12 @@ impl GitRepoService {
         &self,
         cmd: CreateGitRepoCommand,
     ) -> Result<GitRepoBinding, GitRepoError> {
+        // The label is the directory the repository mounts at, checked
+        // before anything is made; until it was checked here, a binding
+        // with a label no run could mount was made and failed at mount.
+        if !is_mountable_label(&cmd.label) {
+            return Err(GitRepoError::LabelNotMountable(cmd.label.clone()));
+        }
         // Read to validate its form.
         validate_repo_url(cmd.repo_url.expose()).map_err(GitRepoError::UrlValidationFailed)?;
         let ssh_host_keys = binding_host_keys(cmd.repo_url.expose(), &cmd.ssh_host_keys)?;
@@ -670,6 +684,7 @@ impl GitRepoService {
         )
         .with_ssh_host_keys(ssh_host_keys)
         .with_shallow(cmd.shallow);
+        binding.note = crate::domain::git_repo::checked_note(cmd.note.as_deref());
 
         self.repo.save(&binding).await?;
         self.drain_and_publish(&mut binding);
@@ -1151,6 +1166,22 @@ impl GitRepoService {
         // so this holds regardless of the underlying repository impl (Postgres
         // never stores it; in-memory repos and tests would otherwise leak it).
         binding.webhook_secret = None;
+        Ok(binding)
+    }
+
+    /// Set or clear the note of the owner's binding: a blank note clears
+    /// it. Another person's binding is [`GitRepoError::BindingNotFound`].
+    pub async fn set_note(
+        &self,
+        id: &GitRepoBindingId,
+        tenant_id: &TenantId,
+        owner: &str,
+        note: Option<String>,
+    ) -> Result<GitRepoBinding, GitRepoError> {
+        let mut binding = self.get_binding(id, tenant_id, owner).await?;
+        binding.note = crate::domain::git_repo::checked_note(note.as_deref());
+        binding.updated_at = chrono::Utc::now();
+        self.repo.save(&binding).await?;
         Ok(binding)
     }
 

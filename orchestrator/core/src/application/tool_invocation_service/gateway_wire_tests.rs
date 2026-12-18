@@ -2553,7 +2553,6 @@ async fn run_inner_loop(
         None,
         1,
         0,
-        60,
     );
     let inner_loop = crate::application::inner_loop_service::InnerLoopService::new(
         Arc::new(h.service),

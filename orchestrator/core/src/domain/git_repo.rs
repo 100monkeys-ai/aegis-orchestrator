@@ -271,6 +271,9 @@ pub struct GitRepoBinding {
     /// well-known host, whose published keys are used
     /// ([`crate::domain::git_host_keys::host_keys_for`]).
     pub ssh_host_keys: Vec<SshHostKey>,
+    /// What the repository is for, in its owner's words; the label is the
+    /// directory it mounts at.
+    pub note: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// Event buffer. Drained by [`take_events`](Self::take_events) at the
@@ -325,6 +328,7 @@ impl GitRepoBinding {
             webhook_secret_ciphertext,
             webhook_lookup_hash,
             ssh_host_keys: Vec::new(),
+            note: None,
             created_at: now,
             updated_at: now,
             domain_events: Vec::new(),
@@ -1039,6 +1043,16 @@ pub fn is_branch_name(name: &str) -> bool {
 
 /// Whether `label` can name the directory `/workspace/<label>` (AEGIS
 /// ADR-136 G3a): letters, digits, '.', '_' or '-', and not `.` or `..`.
+/// The most characters a git binding's note holds.
+pub const NOTE_MAX_CHARS: usize = 200;
+
+/// A note with surrounding space removed, `None` for a blank one, cut to
+/// [`NOTE_MAX_CHARS`] characters.
+pub fn checked_note(raw: Option<&str>) -> Option<String> {
+    let note = raw?.trim();
+    (!note.is_empty()).then(|| note.chars().take(NOTE_MAX_CHARS).collect())
+}
+
 pub fn is_mountable_label(label: &str) -> bool {
     !label.is_empty()
         && label != "."

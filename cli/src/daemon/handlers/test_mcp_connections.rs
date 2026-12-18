@@ -9,7 +9,9 @@ use std::sync::Mutex;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use aegis_orchestrator_core::infrastructure::repositories::postgres_mcp_connection::McpConnectionRow;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_mcp_connection::{
+    ConnectionKind, McpConnectionRow,
+};
 
 use crate::daemon::handlers::mcp_connections::McpConnectionStore;
 
@@ -41,19 +43,79 @@ impl McpConnectionStore for Connections {
             .lock()
             .unwrap()
             .iter()
-            .filter(|r| r.user_id == user_id && r.client_id == client_id)
+            .filter(|r| {
+                r.kind == ConnectionKind::Mcp && r.user_id == user_id && r.client_id == client_id
+            })
             .max_by_key(|r| r.created_at)
             .cloned())
     }
     async fn record(&self, row: &McpConnectionRow) -> Result<McpConnectionRow, String> {
         let mut rows = self.rows.lock().unwrap();
         if let Some(held) = rows.iter().find(|r| {
-            r.user_id == row.user_id && r.client_id == row.client_id && r.revoked_at.is_none()
+            r.kind == ConnectionKind::Mcp
+                && r.user_id == row.user_id
+                && r.client_id == row.client_id
+                && r.revoked_at.is_none()
         }) {
             return Ok(held.clone());
         }
         rows.push(row.clone());
         Ok(row.clone())
+    }
+    async fn record_cli_session(&self, row: &McpConnectionRow) -> Result<McpConnectionRow, String> {
+        let mut rows = self.rows.lock().unwrap();
+        if let Some(held) = rows.iter_mut().find(|r| {
+            r.kind == ConnectionKind::Cli
+                && r.session_id == row.session_id
+                && r.revoked_at.is_none()
+        }) {
+            held.note = row.note.clone();
+            held.last_used_at = row.last_used_at;
+            return Ok(held.clone());
+        }
+        rows.push(row.clone());
+        Ok(row.clone())
+    }
+    async fn set_note(
+        &self,
+        id: Uuid,
+        user_id: &str,
+        note: &str,
+    ) -> Result<Option<McpConnectionRow>, String> {
+        let mut rows = self.rows.lock().unwrap();
+        Ok(rows
+            .iter_mut()
+            .find(|r| r.id == id && r.user_id == user_id && r.revoked_at.is_none())
+            .map(|r| {
+                r.note = note.to_string();
+                r.clone()
+            }))
+    }
+    async fn mark_noticed(
+        &self,
+        id: Uuid,
+        user_id: &str,
+    ) -> Result<Option<McpConnectionRow>, String> {
+        let mut rows = self.rows.lock().unwrap();
+        Ok(rows
+            .iter_mut()
+            .find(|r| r.id == id && r.user_id == user_id && r.revoked_at.is_none())
+            .map(|r| {
+                r.noticed_at.get_or_insert_with(Utc::now);
+                r.clone()
+            }))
+    }
+    async fn cli_session_revoked(&self, session_id: &str) -> Result<bool, String> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r.kind == ConnectionKind::Cli && r.session_id.as_deref() == Some(session_id)
+            })
+            .max_by_key(|r| r.created_at)
+            .is_some_and(|r| r.revoked_at.is_some()))
     }
     async fn touch(&self, id: Uuid) -> Result<(), String> {
         for r in self.rows.lock().unwrap().iter_mut().filter(|r| r.id == id) {
@@ -74,7 +136,7 @@ impl McpConnectionStore for Connections {
             .find(|r| r.id == id && r.user_id == user_id && r.revoked_at.is_none())
         {
             Some(r) => {
-                r.workspace_tenant_id = workspace.to_string();
+                r.workspace_tenant_id = Some(workspace.to_string());
                 r.profile_id = profile_id;
                 Ok(true)
             }

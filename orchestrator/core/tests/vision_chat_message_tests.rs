@@ -84,10 +84,12 @@ const VISION_AND_TEXT_MODELS: &str = r#"  - alias: "seeing"
     model: "@cf/meta/llama-3.2-11b-vision-instruct"
     capabilities: ["chat", "vision"]
     context_window: 131072
+    attempt_timeout_secs: 190
   - alias: "default"
     model: "@cf/openai/gpt-oss-120b"
     capabilities: ["chat"]
     context_window: 131072
+    attempt_timeout_secs: 190
 "#;
 
 fn image_message() -> Vec<ChatMessage> {
@@ -192,6 +194,7 @@ async fn an_adapter_without_an_image_form_refuses_an_image_part_naming_the_alias
     model: "claude-sonnet"
     capabilities: ["chat", "vision"]
     context_window: 200000
+    attempt_timeout_secs: 190
 "#,
     );
 

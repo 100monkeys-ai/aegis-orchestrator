@@ -181,6 +181,19 @@ impl PostgresApiKeyRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Rename the owner's active key; `false` when there is no such key.
+    pub async fn set_name(&self, id: Uuid, user_id: &str, name: &str) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query(
+            "UPDATE api_keys SET name = $3 WHERE id = $1 AND user_id = $2 AND status = 'active'",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(name)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Set the workspace and the profile of the owner's active key
     /// together (AEGIS ADR-093's entry of 2026-12-07): a workspace changed
     /// with no profile named clears the profile. Returns `true` if the key

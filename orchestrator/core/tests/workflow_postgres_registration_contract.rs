@@ -41,6 +41,7 @@ fn build_workflow_with_description(name: &str, description: Option<&str>) -> Wor
             }],
             timeout: None,
             max_state_visits: None,
+            outcome: Default::default(),
         },
     );
     states.insert(
@@ -54,6 +55,7 @@ fn build_workflow_with_description(name: &str, description: Option<&str>) -> Wor
             transitions: vec![],
             timeout: None,
             max_state_visits: None,
+            outcome: Default::default(),
         },
     );
 

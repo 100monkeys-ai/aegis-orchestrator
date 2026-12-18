@@ -940,7 +940,7 @@ async fn world_full(
         calls: StdMutex::new(Vec::new()),
         silent,
     });
-    let registry = ProviderRegistry::new_for_test(model.clone(), None, 1, 0, 600);
+    let registry = ProviderRegistry::new_for_test(model.clone(), None, 1, 0);
     let inner_loop = Arc::new(
         InnerLoopService::new(Arc::new(tools), records.clone(), Arc::new(registry))
             .with_context_source(alias_table()),

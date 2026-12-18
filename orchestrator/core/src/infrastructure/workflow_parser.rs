@@ -138,6 +138,10 @@ pub struct WorkflowStateYaml {
     /// before the workflow terminates. Default: 5. Ceiling: 20.
     #[serde(default)]
     pub max_state_visits: Option<u32>,
+    /// How the run ends in this terminal state: `completed` (default) or
+    /// `failed`. Only a state with `transitions: []` may say `failed`.
+    #[serde(default, skip_serializing_if = "StateOutcome::is_completed")]
+    pub outcome: StateOutcome,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -450,6 +454,7 @@ impl WorkflowParser {
                     transitions,
                     timeout: state_yaml.timeout,
                     max_state_visits: state_yaml.max_state_visits,
+                    outcome: state_yaml.outcome,
                 },
             );
         }
@@ -734,6 +739,7 @@ impl WorkflowParser {
                         .collect(),
                     timeout: state.timeout,
                     max_state_visits: state.max_state_visits,
+                    outcome: state.outcome,
                 },
             );
         }
@@ -1518,5 +1524,84 @@ spec:
             workflow.metadata.output_template, reparsed.metadata.output_template,
             "output_template must survive round-trip serialization"
         );
+    }
+
+    const A_FAILED_END: &str = r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: checks
+  version: "1.0.0"
+spec:
+  initial_state: CHECK
+  states:
+    CHECK:
+      kind: ContainerRun
+      name: check
+      image: "alpine:3.20"
+      command: ["false"]
+      transitions:
+        - condition: exit_code_zero
+          target: PASSED
+        - condition: exit_code_non_zero
+          target: FAILED
+    PASSED:
+      kind: Action
+      action: update_blackboard
+      args:
+        result: passed
+      transitions: []
+    FAILED:
+      kind: Action
+      action: update_blackboard
+      args:
+        result: failed
+      outcome: failed
+      transitions: []
+"#;
+
+    #[test]
+    fn a_terminal_state_that_says_outcome_failed_ends_the_run_failed() {
+        let workflow = WorkflowParser::parse_yaml(A_FAILED_END)
+            .expect("a terminal state may say outcome: failed");
+        let failed = StateName::new("FAILED").expect("state name");
+        let passed = StateName::new("PASSED").expect("state name");
+        assert_eq!(workflow.spec.states[&failed].outcome, StateOutcome::Failed);
+        assert_eq!(
+            workflow.spec.states[&passed].outcome,
+            StateOutcome::Completed
+        );
+    }
+
+    #[test]
+    fn a_state_with_transitions_cannot_say_outcome_failed() {
+        let yaml = A_FAILED_END.replace(
+            "      command: [\"false\"]\n",
+            "      command: [\"false\"]\n      outcome: failed\n",
+        );
+        let err = WorkflowParser::parse_yaml(&yaml)
+            .expect_err("a state with transitions cannot end the run failed");
+        assert!(
+            err.to_string().contains(
+                "state 'CHECK' has transitions, so it cannot end the run: only a terminal state (transitions: []) may say outcome: failed"
+            ),
+            "unexpected refusal: {err}"
+        );
+    }
+
+    #[test]
+    fn outcome_failed_survives_a_round_trip_and_completed_is_not_written() {
+        let workflow = WorkflowParser::parse_yaml(A_FAILED_END).expect("parses");
+        let yaml = WorkflowParser::to_yaml(&workflow).expect("serialises");
+        assert_eq!(yaml.matches("outcome:").count(), 1, "{yaml}");
+        assert!(yaml.contains("outcome: failed"), "{yaml}");
+        let again = WorkflowParser::parse_yaml(&yaml).expect("re-parses");
+        let failed = StateName::new("FAILED").expect("state name");
+        assert_eq!(again.spec.states[&failed].outcome, StateOutcome::Failed);
+    }
+
+    #[test]
+    fn an_unknown_outcome_is_refused() {
+        let yaml = A_FAILED_END.replace("outcome: failed", "outcome: aborted");
+        assert!(WorkflowParser::parse_yaml(&yaml).is_err());
     }
 }

@@ -1,7 +1,9 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! How one model call is bounded and when it is retried (AEGIS ADR-124, the
-//! measured Update of 2026-10-01).
+//! measured Update of 2026-10-01, and the Update of 2026-12-17
+//! `update-2026-12-17-bounds-per-alias`: each alias's model entry carries its
+//! own `attempt_timeout_secs`, and an attempt that runs it out ends the call).
 //!
 //! Measured in production: six judgments failed because a stalled call ended
 //! only at Workers AI's own 408 after about 235 s, leaving about 64 s of a
@@ -100,8 +102,16 @@ async fn stand_in(script: Vec<Answer>) -> (String, Arc<AtomicUsize>) {
 }
 
 /// The registry an operator's configuration builds: one openai-compatible
-/// provider on the stand-in, and the `llm_selection` block as written.
-fn registry(endpoint: &str, llm_selection_yaml: &str) -> ProviderRegistry {
+/// provider on the stand-in mapping the aliases `default` and `judge`, each
+/// entry with the `attempt_timeout_secs` given, which every chat entry must
+/// carry, and the `llm_selection` block as written.
+fn registry_with(
+    endpoint: &str,
+    default_attempt: u64,
+    judge_attempt: u64,
+    llm_selection_yaml: &str,
+) -> ProviderRegistry {
+    let bound = |secs: u64| format!("    attempt_timeout_secs: {secs}\n");
     let provider: LLMProviderConfig = serde_yaml::from_str(&format!(
         r#"name: workers-ai
 type: openai-compatible
@@ -113,7 +123,13 @@ models:
     model: "@cf/zai-org/glm-5.3-flash"
     capabilities: ["chat"]
     context_window: 8192
-"#
+{default_bound}  - alias: "judge"
+    model: "@cf/google/gemma-4-26b-a4b-it"
+    capabilities: ["chat"]
+    context_window: 8192
+{judge_bound}"#,
+        default_bound = bound(default_attempt),
+        judge_bound = bound(judge_attempt),
     ))
     .expect("the provider block parses");
     let selection: LLMSelection =
@@ -127,7 +143,19 @@ models:
     ProviderRegistry::from_config(&manifest).expect("registry builds")
 }
 
-async fn chat(registry: &ProviderRegistry) -> Result<ChatResponse, LLMError> {
+/// [`registry_with`], `default` bounded by `default_attempt` and `judge` by
+/// production's 480 s.
+fn registry(endpoint: &str, default_attempt: u64) -> ProviderRegistry {
+    registry_with(endpoint, default_attempt, 480, SELECTION)
+}
+
+/// A bound no test's stand-in comes near, for the tests of what is retried.
+const LONG_BOUND: u64 = 600;
+
+/// The `llm_selection` block of every test: three attempts, a short delay.
+const SELECTION: &str = "max_retries: 3\nretry_delay_ms: 10\n";
+
+async fn chat_on(registry: &ProviderRegistry, alias: &str) -> Result<ChatResponse, LLMError> {
     let messages = [ChatMessage {
         role: "user".to_string(),
         content: "hello".into(),
@@ -135,8 +163,12 @@ async fn chat(registry: &ProviderRegistry) -> Result<ChatResponse, LLMError> {
         tool_calls: None,
     }];
     registry
-        .generate_chat("default", &messages, &[], &GenerationOptions::default())
+        .generate_chat(alias, &messages, &[], &GenerationOptions::default())
         .await
+}
+
+async fn chat(registry: &ProviderRegistry) -> Result<ChatResponse, LLMError> {
+    chat_on(registry, "default").await
 }
 
 fn assert_ok(res: &Result<ChatResponse, LLMError>) {
@@ -146,58 +178,54 @@ fn assert_ok(res: &Result<ChatResponse, LLMError>) {
     }
 }
 
-// ── Item 1: one attempt is bounded by llm_attempt_timeout_secs ──────────────
+// ── Item 1: one attempt is bounded by its alias's attempt_timeout_secs ─────
 
-/// The first attempt stalls for 8 s and then gets the provider's own 408, as
-/// Workers AI answered after about 235 s; the second answers at once. With a
-/// 1 s attempt bound the registry abandons the first attempt at 1 s and the
-/// call succeeds on the second, well before the stand-in's own end.
+/// An attempt that runs out its alias's bound ends the call with the
+/// timeout error and is not sent again to the same model: a model that ran
+/// to its bound once is likely to again (ADR-124, Update of 2026-12-17,
+/// clause 2). The stand-in stalls 8 s on the first request and would answer
+/// at once on a second.
 #[tokio::test]
-async fn a_stalled_attempt_is_abandoned_at_the_attempt_timeout_and_retried() {
+async fn a_timed_out_attempt_ends_the_call_and_is_not_sent_again() {
     let (endpoint, count) = stand_in(vec![
-        Answer {
-            stall: Duration::from_secs(8),
-            ..error_answer(
-                408,
-                r#"{"errors":[{"message":"AiError: 3046: Request timeout"}]}"#,
-            )
-        },
+        ok_answer(Duration::from_secs(8)),
         ok_answer(Duration::ZERO),
     ])
     .await;
-    let registry = registry(
-        &endpoint,
-        "max_retries: 3\nretry_delay_ms: 10\nllm_overall_timeout_secs: 30\nllm_attempt_timeout_secs: 1\n",
-    );
+    let registry = registry(&endpoint, 1);
 
     let start = Instant::now();
     let res = chat(&registry).await;
     let elapsed = start.elapsed();
 
-    assert_ok(&res);
     assert_eq!(
         count.load(Ordering::SeqCst),
-        2,
-        "the stalled attempt is abandoned and the call retried once"
+        1,
+        "the timed-out attempt is not sent again to the same model; the call returned {res:?}"
+    );
+    let err = res.expect_err("a timed-out attempt ends the call");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("attempt timeout after 1s")
+            && msg.contains("default")
+            && msg.contains("glm-5.3-flash"),
+        "the error names the bound, the alias and the model, got: {msg}"
     );
     assert!(
         elapsed < Duration::from_secs(4),
-        "the call must end at the attempt timeout (1 s) plus the retry, not at the stand-in's own end after 8 s; it took {elapsed:?}"
+        "the call ends at the alias's 1 s bound, not at the stand-in's 8 s: {elapsed:?}"
     );
 }
 
-/// Absent the key, an attempt is not bounded: a slow answer is waited for and
-/// returned, from one request, as before the key existed.
+/// One alias's bound is its own: `judge`, bounded at 6 s, waits out a 3 s
+/// answer while `default` is bounded at 1 s.
 #[tokio::test]
-async fn without_the_key_a_slow_attempt_is_waited_for() {
+async fn a_slow_alias_is_waited_for_to_its_own_bound() {
     let (endpoint, count) = stand_in(vec![ok_answer(Duration::from_secs(3))]).await;
-    let registry = registry(
-        &endpoint,
-        "max_retries: 3\nretry_delay_ms: 10\nllm_overall_timeout_secs: 30\n",
-    );
+    let registry = registry_with(&endpoint, 1, 6, SELECTION);
 
     let start = Instant::now();
-    let res = chat(&registry).await;
+    let res = chat_on(&registry, "judge").await;
     let elapsed = start.elapsed();
 
     assert_ok(&res);
@@ -208,64 +236,37 @@ async fn without_the_key_a_slow_attempt_is_waited_for() {
     );
 }
 
-/// The overall timeout still ends the call: every attempt stalls, each is
-/// abandoned at 2 s and retried, and the 3 s overall budget ends the call
-/// with the same error as before.
+/// No node-wide budget ends a call: an answer at 31 s, inside its alias's
+/// 40 s bound, comes back, where the old node-wide 30 s default ended it.
 #[tokio::test]
-async fn the_overall_timeout_still_ends_the_call() {
-    let (endpoint, count) = stand_in(vec![ok_answer(Duration::from_secs(60))]).await;
-    let registry = registry(
-        &endpoint,
-        "max_retries: 3\nretry_delay_ms: 10\nllm_overall_timeout_secs: 3\nllm_attempt_timeout_secs: 2\n",
-    );
+async fn no_node_wide_budget_ends_a_call_inside_its_aliass_bound() {
+    let (endpoint, count) = stand_in(vec![ok_answer(Duration::from_secs(31))]).await;
+    let registry = registry(&endpoint, 40);
 
-    let start = Instant::now();
     let res = chat(&registry).await;
-    let elapsed = start.elapsed();
 
-    assert!(
-        matches!(&res, Err(LLMError::Network(msg)) if msg == "upstream timeout after 3s"),
-        "the overall timeout ends the call, got {res:?}"
-    );
-    assert!(
-        elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(5),
-        "the call ends at the overall budget: {elapsed:?}"
-    );
-    assert_eq!(
-        count.load(Ordering::SeqCst),
-        2,
-        "the first attempt was abandoned at 2 s and a second sent inside the budget"
-    );
+    assert_ok(&res);
+    assert_eq!(count.load(Ordering::SeqCst), 1, "one request, no retry");
 }
 
-/// An elapsed attempt counts against max_retries like a 408: with every
-/// attempt stalling and a budget that leaves room for all of them, the call
-/// makes exactly max_retries attempts and ends with an error naming the
-/// attempt timeout.
+/// A 5xx is still retried under an attempt bound: the provider's 500 comes
+/// back once and the call succeeds on the second request.
 #[tokio::test]
-async fn elapsed_attempts_count_against_max_retries() {
-    let (endpoint, count) = stand_in(vec![ok_answer(Duration::from_secs(60))]).await;
-    let registry = registry(
-        &endpoint,
-        "max_retries: 2\nretry_delay_ms: 10\nllm_overall_timeout_secs: 30\nllm_attempt_timeout_secs: 1\n",
-    );
+async fn a_5xx_is_retried_under_an_attempt_bound() {
+    let (endpoint, count) = stand_in(vec![
+        error_answer(500, r#"{"errors":[{"message":"transient"}]}"#),
+        ok_answer(Duration::ZERO),
+    ])
+    .await;
+    let registry = registry(&endpoint, 5);
 
-    let start = Instant::now();
     let res = chat(&registry).await;
-    let elapsed = start.elapsed();
 
+    assert_ok(&res);
     assert_eq!(
         count.load(Ordering::SeqCst),
         2,
-        "max_retries attempts, no more"
-    );
-    assert!(
-        matches!(&res, Err(LLMError::Network(msg)) if msg.contains("attempt timeout after 1s")),
-        "the last error names the attempt timeout, got {res:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(4),
-        "two 1 s attempts and one short backoff: {elapsed:?}"
+        "one failed request, one retry"
     );
 }
 
@@ -281,10 +282,7 @@ const CONTEXT_LENGTH_400: &str = r#"{"errors":[{"message":"AiError: Bad input: m
 #[tokio::test]
 async fn a_provider_400_fails_at_once_with_the_providers_message() {
     let (endpoint, count) = stand_in(vec![error_answer(400, CONTEXT_LENGTH_400)]).await;
-    let registry = registry(
-        &endpoint,
-        "max_retries: 3\nretry_delay_ms: 10\nllm_overall_timeout_secs: 30\n",
-    );
+    let registry = registry(&endpoint, LONG_BOUND);
 
     let res = chat(&registry).await;
 
@@ -311,10 +309,7 @@ async fn a_408_a_429_and_a_5xx_are_still_retried() {
             ok_answer(Duration::ZERO),
         ])
         .await;
-        let registry = registry(
-            &endpoint,
-            "max_retries: 3\nretry_delay_ms: 10\nllm_overall_timeout_secs: 30\n",
-        );
+        let registry = registry(&endpoint, LONG_BOUND);
 
         let res = chat(&registry).await;
 

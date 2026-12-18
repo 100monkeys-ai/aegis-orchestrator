@@ -188,6 +188,10 @@ fn reach_refusal(e: &anyhow::Error) -> Option<Response> {
             StatusCode::UNPROCESSABLE_ENTITY,
             json!({"error": "binding_reach_unknown", "message": message}),
         ),
+        CredentialError::LabelRefused => (
+            StatusCode::BAD_REQUEST,
+            json!({"error": "label_refused", "message": message}),
+        ),
         CredentialError::NotARemoteServerBinding { .. } => (
             StatusCode::UNPROCESSABLE_ENTITY,
             json!({"error": "not_a_remote_server_binding", "message": message}),
@@ -1075,6 +1079,13 @@ pub(crate) async fn update_own_mcp_server_handler(
                 .into_response();
         }
     };
+    // A label alone renames a binding of any type; an own MCP server's is
+    // checked with its other settings.
+    let label_only = payload.name.is_none()
+        && payload.url.is_none()
+        && scope.is_none()
+        && payload.credential_template.is_none();
+    let new_label = payload.label.clone();
     match svc
         .update_own_mcp_server(
             &actor,
@@ -1101,6 +1112,41 @@ pub(crate) async fn update_own_mcp_server_handler(
             )
             .await;
             (StatusCode::OK, Json(own_mcp_binding_body(&binding))).into_response()
+        }
+        Err(aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal::Unprocessable(sentence))
+            if label_only
+                && sentence == aegis_orchestrator_core::domain::own_mcp::NOT_AN_OWN_SERVER =>
+        {
+            let Some(label) = new_label else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "label_refused",
+                        "message": aegis_orchestrator_core::domain::credential::LABEL_REFUSAL})),
+                )
+                    .into_response();
+            };
+            match svc.relabel_binding(&actor, &binding_id, &label).await {
+                Ok(binding) => {
+                    append_after_act(
+                        state.audit.as_ref(),
+                        VaultAuditRow::binding(
+                            sub,
+                            VaultAction::BindingStored,
+                            binding.id,
+                            &lifecycle_state(actor_caller(&actor), Some(&binding)),
+                        ),
+                    )
+                    .await;
+                    (StatusCode::OK, Json(json!({"credential": binding}))).into_response()
+                }
+                Err(e) => reach_refusal(&e).unwrap_or_else(|| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"error": "Credential binding not found"})),
+                    )
+                        .into_response()
+                }),
+            }
         }
         Err(refusal) => own_mcp_refusal_answer(&refusal),
     }
@@ -2617,6 +2663,10 @@ pub(crate) async fn delete_secret_handler(
             .into_response(),
     }
 }
+
+#[cfg(test)]
+#[path = "binding_labels_tests.rs"]
+mod binding_labels_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5746,7 +5796,7 @@ mod own_mcp_route_tests {
     }
 
     #[tokio::test]
-    async fn a_binding_that_is_not_an_own_server_is_not_edited_here() {
+    async fn a_binding_that_is_not_an_own_server_has_only_its_label_edited_here() {
         let vault = vault().await;
         let id = vault
             .service
@@ -5765,7 +5815,7 @@ mod own_mcp_route_tests {
             &vault,
             Method::PATCH,
             &format!("/v1/credentials/{}", id.0),
-            Some(json!({"label": "x"})),
+            Some(json!({"url": "https://mcp.example.com/mcp"})),
             "admin-token",
             None,
         )

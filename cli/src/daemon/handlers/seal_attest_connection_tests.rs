@@ -10,7 +10,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 use aegis_orchestrator_core::domain::seal_session::AttestingCredential;
-use aegis_orchestrator_core::infrastructure::repositories::postgres_mcp_connection::McpConnectionRow;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_mcp_connection::{
+    ConnectionKind, McpConnectionRow,
+};
 
 use super::{connection_attest, ConnectionAttest};
 use crate::daemon::handlers::mcp_connections::McpConnectionStore;
@@ -34,10 +36,14 @@ async fn a_connection_token_attests_in_the_connections_workspace_with_its_profil
         realm: "zaru-consumer".into(),
         client_id: CLIENT.into(),
         client_name: "Gemini".into(),
-        workspace_tenant_id: "t-00000000-0000-4000-8000-0000000000aa".into(),
+        kind: ConnectionKind::Mcp,
+        note: "Gemini, 2026-12-01".into(),
+        session_id: None,
+        workspace_tenant_id: Some("t-00000000-0000-4000-8000-0000000000aa".into()),
         profile_id: Some(profile),
         created_at: Utc::now() - Duration::hours(1),
         last_used_at: None,
+        noticed_at: None,
         revoked_at: None,
     });
     let identity = consumer(MEMBER);

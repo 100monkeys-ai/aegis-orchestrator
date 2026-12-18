@@ -146,7 +146,7 @@ pub(crate) enum Outcome {
     Expired,
 }
 
-/// The outcome a request's view (`GET /v1/tool-approvals`) shows, or `None`
+/// The outcome a request's view (`GET /v1/tool-approvals/{id}`) shows, or `None`
 /// while it waits, or while an approved call has not yet recorded its
 /// result.
 pub(crate) fn outcome_of(view: &Value) -> Option<Outcome> {
@@ -167,8 +167,10 @@ pub(crate) fn outcome_of(view: &Value) -> Option<Outcome> {
     }
 }
 
-/// Wait for the answer to the request `approval_id`, reading the person's
-/// requests in the session's workspace every `every` until `wait` passes.
+/// Wait for the answer to the request `approval_id`, reading it by its id in
+/// the session's workspace every `every` until `wait` passes. The request
+/// is read whole: the list leaves out a settled request's `result` (ADR-126,
+/// Status tracking of 2026-12-13), so a wait on the list never ends.
 pub(crate) async fn wait_for_answer(
     session: &SealSession,
     approval_id: &str,
@@ -184,9 +186,7 @@ pub(crate) async fn wait_for_answer(
         let sent = client
             .request(
                 reqwest::Method::GET,
-                // No `status`: every request of the person (ADR-126 D4), decided
-                // or not; the route knows no `any`.
-                format!("{}/v1/tool-approvals", client.base_url()),
+                format!("{}/v1/tool-approvals/{approval_id}", client.base_url()),
             )
             .send()
             .await;
@@ -202,14 +202,7 @@ pub(crate) async fn wait_for_answer(
             }
             Ok(_) | Err(_) => None,
         };
-        let found = body
-            .as_ref()
-            .and_then(|b| b.get("requests"))
-            .and_then(Value::as_array)
-            .and_then(|all| {
-                all.iter()
-                    .find(|r| r.get("id").and_then(Value::as_str) == Some(approval_id))
-            });
+        let found = body.as_ref().and_then(|b| b.get("request"));
         if let Some(outcome) = found.and_then(outcome_of) {
             return Ok(outcome);
         }
@@ -403,6 +396,7 @@ pub async fn handle_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::handlers::tool_approvals::as_listed;
     use clap::Parser;
     use std::sync::{Arc, Mutex};
 
@@ -584,17 +578,37 @@ mod tests {
                 ));
             }
         }
+        let view = read_now(&fake, "/v1/tool-approvals", &headers);
+        Ok(axum::Json(json!({"requests": [as_listed(view)]})))
+    }
+
+    /// As the orchestrator's `GET /v1/tool-approvals/{id}` answers
+    /// (`read_tool_approval_handler`): the request whole, settled or not.
+    async fn approval(
+        axum::extract::State(fake): axum::extract::State<Shared>,
+        headers: axum::http::HeaderMap,
+        axum::extract::Path(id): axum::extract::Path<String>,
+    ) -> Result<axum::Json<Value>, axum::http::StatusCode> {
+        if id != "ap-1" {
+            return Err(axum::http::StatusCode::NOT_FOUND);
+        }
+        let view = read_now(&fake, "/v1/tool-approvals/{id}", &headers);
+        Ok(axum::Json(json!({"request": view})))
+    }
+
+    /// The request's whole view at this read: pending at the first, then
+    /// approved with the write's result.
+    fn read_now(fake: &Shared, route: &str, headers: &axum::http::HeaderMap) -> Value {
         let mut f = fake.lock().unwrap();
-        f.seen
-            .push(("/v1/tool-approvals".into(), tenant_of(&headers)));
+        f.seen.push((route.into(), tenant_of(headers)));
         f.reads += 1;
-        let view = if f.reads < 2 {
-            json!({"id": "ap-1", "status": "pending"})
+        if f.reads < 2 {
+            json!({"id": "ap-1", "status": "pending", "arguments": {"path": "github/deploy"}})
         } else {
             json!({"id": "ap-1", "status": "approved_once",
+                   "arguments": {"path": "github/deploy"},
                    "result": {"written": true, "store": "workspace", "path": "secrets/github/deploy", "field": "token"}})
-        };
-        Ok(axum::Json(json!({"requests": [view]})))
+        }
     }
 
     /// A write in a team workspace is attested, called and waited for in
@@ -607,6 +621,7 @@ mod tests {
             .route("/v1/seal/attest", axum::routing::post(attest))
             .route("/v1/seal/invoke", axum::routing::post(invoke))
             .route("/v1/tool-approvals", axum::routing::get(approvals))
+            .route("/v1/tool-approvals/{id}", axum::routing::get(approval))
             .with_state(fake.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -655,23 +670,28 @@ mod tests {
     /// then pending, then the decision.
     async fn session_whose_first_read_answers(first: u16) -> (SealSession, Shared) {
         let fake: Shared = Default::default();
-        let reads = move |axum::extract::State(fake): axum::extract::State<Shared>| async move {
+        // Both reads answer as the orchestrator does: the list through
+        // `as_listed`, the request by its id whole.
+        fn view_at(fake: &Shared, first: u16) -> Result<Value, axum::http::StatusCode> {
             let mut f = fake.lock().unwrap();
             f.reads += 1;
             match f.reads {
                 1 => Err(axum::http::StatusCode::from_u16(first).unwrap()),
-                2 => Ok(axum::Json(
-                    json!({"requests": [{"id": "ap-1", "status": "pending"}]}),
-                )),
-                _ => Ok(axum::Json(
-                    json!({"requests": [{"id": "ap-1", "status": "approved_once",
-                        "result": {"written": true, "path": "secrets/a", "field": "f"}}]}),
-                )),
+                2 => Ok(json!({"id": "ap-1", "status": "pending"})),
+                _ => Ok(json!({"id": "ap-1", "status": "approved_once",
+                    "result": {"written": true, "path": "secrets/a", "field": "f"}})),
             }
+        }
+        let listed = move |axum::extract::State(fake): axum::extract::State<Shared>| async move {
+            view_at(&fake, first).map(|v| axum::Json(json!({"requests": [as_listed(v)]})))
+        };
+        let by_id = move |axum::extract::State(fake): axum::extract::State<Shared>| async move {
+            view_at(&fake, first).map(|v| axum::Json(json!({"request": v})))
         };
         let app = axum::Router::new()
             .route("/v1/seal/attest", axum::routing::post(attest))
-            .route("/v1/tool-approvals", axum::routing::get(reads))
+            .route("/v1/tool-approvals", axum::routing::get(listed))
+            .route("/v1/tool-approvals/{id}", axum::routing::get(by_id))
             .with_state(fake.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

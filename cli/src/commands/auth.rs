@@ -40,6 +40,11 @@ pub enum AuthCommand {
         /// key's own profile governs every call.
         #[arg(long)]
         api_key: bool,
+        /// What this sign-in is for, as Zaru lists it under Connected
+        /// clients, where it can be revoked. Default: "aegis CLI on
+        /// `<host>`, `<date>`".
+        #[arg(long, conflicts_with = "api_key")]
+        note: Option<String>,
     },
     /// Revoke the current session and clear local credentials.
     Logout,
@@ -62,12 +67,24 @@ pub async fn handle_command(command: AuthCommand, output_format: OutputFormat) -
             non_interactive,
             operator,
             api_key,
+            note,
         } => {
             let env = login_env(env, crate::auth::env::aegis_env());
             if api_key {
                 login_with_api_key(&env).await
             } else {
-                login(&env, non_interactive, auth::Realm::for_login(operator)).await
+                let note = session_note(
+                    note.as_deref(),
+                    &this_host(),
+                    chrono::Utc::now().date_naive(),
+                )?;
+                login(
+                    &env,
+                    non_interactive,
+                    auth::Realm::for_login(operator),
+                    &note,
+                )
+                .await
             }
         }
         AuthCommand::Logout => logout().await,
@@ -87,7 +104,58 @@ pub(crate) fn login_env(flag: Option<String>, aegis_env: Option<String>) -> Stri
         .unwrap_or_else(|| DEFAULT_ENV.to_string())
 }
 
-async fn login(env: &str, non_interactive: bool, realm: auth::Realm) -> Result<()> {
+/// The longest note a sign-in may carry, in characters.
+const NOTE_MAX_CHARS: usize = 128;
+
+/// The note a browser sign-in is recorded with: `given`, trimmed, else
+/// "aegis CLI on `<host>`, `<date>`". A blank note, or one longer than
+/// [`NOTE_MAX_CHARS`], is refused.
+pub(crate) fn session_note(
+    given: Option<&str>,
+    host: &str,
+    today: chrono::NaiveDate,
+) -> Result<String> {
+    match given.map(str::trim) {
+        None => Ok(format!("aegis CLI on {host}, {}", today.format("%Y-%m-%d"))),
+        Some(note) if !note.is_empty() && note.chars().count() <= NOTE_MAX_CHARS => {
+            Ok(note.to_string())
+        }
+        Some(_) => anyhow::bail!(
+            "--note says what this sign-in is for: give it 1 to {NOTE_MAX_CHARS} characters, not only spaces."
+        ),
+    }
+}
+
+/// This machine's name, for the default note.
+fn this_host() -> String {
+    hostname::get()
+        .ok()
+        .and_then(|name| name.into_string().ok())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "this machine".to_string())
+}
+
+/// Record the session `access_token` was issued in with `note`, at the
+/// API `api_base`, so Zaru lists it under Connected clients.
+pub(crate) async fn record_session(api_base: &str, access_token: &str, note: &str) -> Result<()> {
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/v1/mcp-connections/cli-sessions",
+            api_base.trim_end_matches('/')
+        ))
+        .bearer_auth(access_token)
+        .json(&serde_json::json!({ "note": note }))
+        .send()
+        .await?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        anyhow::bail!("recording this sign-in answered {status}: {body}");
+    }
+    Ok(())
+}
+
+async fn login(env: &str, non_interactive: bool, realm: auth::Realm, note: &str) -> Result<()> {
     if non_interactive {
         match auth::require_key().await {
             Ok(_) => {
@@ -107,6 +175,20 @@ async fn login(env: &str, non_interactive: bool, realm: auth::Realm) -> Result<(
     let profile = auth::run_device_flow(env, realm).await?;
     let profile_name = profile.name.clone();
     let roles = profile.roles.join(", ");
+    // The sign-in holds whether or not it is recorded; unrecorded, it is
+    // not listed in Zaru, so say so.
+    let (api_base, port) = auth::api_target_from(None, None, Some(env));
+    let api_base = if port == 443 {
+        api_base
+    } else {
+        format!("{api_base}:{port}")
+    };
+    if let Err(e) = record_session(&api_base, profile.access_key.expose(), note).await {
+        eprintln!(
+            "{} This sign-in could not be recorded, so Zaru does not list it under Connected clients: {e}",
+            "!".yellow()
+        );
+    }
 
     keep_session(profile)?;
 
@@ -516,3 +598,7 @@ mod tests {
         assert!(Cli::try_parse_from(["aegis", "login", "--api-key=aegis_x"]).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "auth_note_tests.rs"]
+mod auth_note_tests;

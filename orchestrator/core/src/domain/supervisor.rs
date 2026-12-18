@@ -319,7 +319,9 @@ pub fn two_tries_bound(execution: &crate::domain::agent::ExecutionStrategy) -> D
 // the registry test in `cli/src/commands/builtins.rs`):
 // - aegis-code-validator-agent: ADR-124, Update of 2026-10-04;
 // - goal-judge: ADR-131 D3;
-// - the four judges: ADR-052, Update of 2026-10-04, and ADR-124;
+// (the four judges left this list by AEGIS ADR-124's Update of 2026-12-17
+// `update-2026-12-17-bounds-per-alias`, clause 5: a judge keeps no clock of
+// its own;)
 // - the three executors: ADR-087; the output formatter: ADR-103;
 // - aegis-document-renderer-agent: ADR-135 D1;
 // - the three generators: ADR-052, Update of 2026-10-04.
@@ -337,10 +339,6 @@ pub const TWO_TRIES_EXEMPT: &[(&str, &str)] = &[
         "goal-judge",
         "the goal judge's clock: resources.timeout 300s",
     ),
-    ("code-quality-judge", "a judge keeps 300 s"),
-    ("tool-call-policy-judge", "a judge keeps 300 s"),
-    ("agent-generator-judge", "a judge keeps 300 s"),
-    ("workflow-generator-judge", "a judge keeps 300 s"),
     (
         "aegis-python-executor-agent",
         "an executor of the intent-to-execution pipeline",
@@ -1774,7 +1772,7 @@ mod tests {
                 mode: crate::domain::agent::ExecutionMode::Iterative,
                 max_retries: 5,
                 iteration_timeout: None, // Use default 300s
-                llm_timeout_seconds: 300,
+                llm_timeout_seconds: Some(300),
                 validation: None,
                 tool_validation: None,
                 delivery: None,

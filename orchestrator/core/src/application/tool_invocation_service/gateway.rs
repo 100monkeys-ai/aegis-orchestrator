@@ -254,14 +254,15 @@ impl ToolInvocationService {
             .collect())
     }
 
-    /// The agent's `spec.execution.llm_timeout_seconds`: the bound on one of
-    /// its model calls, which the inner loop enforces (the default when the
-    /// manifest has no execution block).
+    /// The agent's `spec.execution.llm_timeout_seconds` where its manifest
+    /// writes one: the bound on one of its model calls, which the inner loop
+    /// enforces; `None` leaves the bound to the agent's model alias (AEGIS
+    /// ADR-124, Update of 2026-12-17, clause 4).
     pub(crate) async fn agent_llm_timeout_seconds(
         &self,
         tenant_id: &TenantId,
         agent_id: AgentId,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<Option<u64>> {
         let agent = self
             .agent_lifecycle
             .get_agent_visible(tenant_id, agent_id)
@@ -2807,7 +2808,7 @@ pub(super) fn gateway_refusal(
     }
 }
 
-fn llm_timeout_seconds_of(agent: &crate::domain::agent::Agent) -> u64 {
+fn llm_timeout_seconds_of(agent: &crate::domain::agent::Agent) -> Option<u64> {
     agent
         .manifest
         .spec
@@ -2854,12 +2855,14 @@ spec:
     #[test]
     fn the_manifests_llm_timeout_seconds_is_read() {
         let agent = agent("  execution:\n    llm_timeout_seconds: 45\n");
-        assert_eq!(llm_timeout_seconds_of(&agent), 45);
+        assert_eq!(llm_timeout_seconds_of(&agent), Some(45));
     }
 
+    /// Unwritten, no number is filled in: the bound is the agent's alias's
+    /// (AEGIS ADR-124, Update of 2026-12-17, clause 4).
     #[test]
-    fn without_an_execution_block_the_default_300_is_read() {
-        assert_eq!(llm_timeout_seconds_of(&agent("")), 300);
+    fn without_an_execution_block_no_bound_is_read() {
+        assert_eq!(llm_timeout_seconds_of(&agent("")), None);
     }
 }
 

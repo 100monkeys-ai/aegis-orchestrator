@@ -186,6 +186,9 @@ fn hydrate_binding(row: &sqlx::postgres::PgRow) -> Result<GitRepoBinding, Reposi
         .map_err(|e| RepositoryError::Serialization(format!("ssh_host_keys: {e}")))?;
     let ssh_host_keys = serde_json::from_value(ssh_host_keys_json)
         .map_err(|e| RepositoryError::Serialization(format!("ssh_host_keys deser: {e}")))?;
+    let note: Option<String> = row
+        .try_get("note")
+        .map_err(|e| RepositoryError::Serialization(format!("note: {e}")))?;
     let created_at: DateTime<Utc> = row
         .try_get("created_at")
         .map_err(|e| RepositoryError::Serialization(format!("created_at: {e}")))?;
@@ -226,6 +229,7 @@ fn hydrate_binding(row: &sqlx::postgres::PgRow) -> Result<GitRepoBinding, Reposi
         webhook_secret_ciphertext,
         webhook_lookup_hash,
         ssh_host_keys,
+        note,
         created_at,
         updated_at,
         domain_events: Vec::new(),
@@ -259,9 +263,9 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
                 label, status, status_error, clone_strategy,
                 last_cloned_at, last_commit_sha, auto_refresh,
                 webhook_secret_ciphertext, webhook_lookup_hash,
-                created_at, updated_at, ssh_host_keys, shallow
+                created_at, updated_at, ssh_host_keys, shallow, note
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
             ON CONFLICT (id) DO UPDATE SET
                 tenant_id                  = EXCLUDED.tenant_id,
                 credential_binding_id      = EXCLUDED.credential_binding_id,
@@ -282,6 +286,7 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
                 updated_at                 = EXCLUDED.updated_at,
                 ssh_host_keys              = EXCLUDED.ssh_host_keys,
                 shallow                    = EXCLUDED.shallow,
+                note                       = EXCLUDED.note,
                 interruptions              = CASE
                     WHEN EXCLUDED.status IN ('Cloning', 'Refreshing')
                         THEN git_repo_bindings.interruptions
@@ -312,6 +317,7 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
         .bind(binding.updated_at)
         .bind(ssh_host_keys_json)
         .bind(binding.shallow)
+        .bind(binding.note.as_deref())
         .execute(&self.pool)
         .await
         .map_err(|e| {

@@ -28,24 +28,64 @@ use crate::domain::tenant::TenantId;
 /// (ADR-126 D3).
 pub const PENDING_APPROVAL_TTL_HOURS: i64 = 72;
 
-/// The tools a person answers on every call: no standing allow is written
-/// for them, and none is honoured. A secret's write or delete changes what
-/// every later run reads, and a workload identity's issuer or binding
-/// changes who may act in the workspace without a person (AEGIS ADR-164
-/// W2), so each one is the person's own decision.
-pub const EACH_CALL_TOOLS: [&str; 6] = [
-    "aegis.secret.write",
-    "aegis.secret.delete",
+/// The tools whose standing allow lets infrastructure change with no one
+/// asked: a host's packages, users and firewall, a cloud account's
+/// resources, every node a fleet command reaches.
+pub const INFRASTRUCTURE_WARNED_TOOLS: [&str; 3] = [
+    "aegis.host_state.apply",
+    "aegis.provider_state.apply",
+    "aegis.edge.fleet.invoke",
+];
+
+/// The tools whose standing allow lets workload identity change with no one
+/// asked: which outside workloads may act in the workspace, under which
+/// profile, reading which secrets (AEGIS ADR-164 W2, as its Update of
+/// 2026-12-16 item 1 reads it).
+pub const IDENTITY_WARNED_TOOLS: [&str; 4] = [
     "aegis.identity.issuer.put",
     "aegis.identity.issuer.delete",
     "aegis.identity.binding.put",
     "aegis.identity.binding.delete",
 ];
 
-/// Whether a standing allow may be written for `tool_name`, or let its calls
-/// proceed: false for the [`EACH_CALL_TOOLS`].
-pub fn admits_standing_allow(tool_name: &str) -> bool {
-    !EACH_CALL_TOOLS.contains(&tool_name)
+/// The tools whose standing allow lets secrets change with no one asked:
+/// what every later run reads.
+pub const SECRET_WARNED_TOOLS: [&str; 2] = ["aegis.secret.write", "aegis.secret.delete"];
+
+/// The warning shown before a standing allow is granted for `tool_name`, for
+/// a call that carried a profile when `in_profile`; `None` for a tool whose
+/// standing allow warns of nothing.
+///
+/// Every tool takes a standing allow: the platform does not refuse a
+/// person's choice for their own calls (Jeshua, Council 449: "We should not
+/// arbitrarily restrict users from doing this if they want to ... We can
+/// sternly warn them against it", and "It's their risk!"). For these tools
+/// the decision refuses "always" until the person acknowledged the warning,
+/// so every surface shows it before the allow is granted.
+pub fn standing_allow_warning(tool_name: &str, in_profile: bool) -> Option<String> {
+    let scope = if in_profile { " in this profile" } else { "" };
+    if INFRASTRUCTURE_WARNED_TOOLS.contains(&tool_name) {
+        Some(format!(
+            "This lets every future {tool_name} call{scope} run without asking you, including scheduled and workflow runs. It changes real infrastructure. We strongly advise approving each call."
+        ))
+    } else if SECRET_WARNED_TOOLS.contains(&tool_name) {
+        // A secret's write or delete is a session's call only: no workflow
+        // or task run makes one.
+        let verb = if tool_name == "aegis.secret.delete" {
+            "delete"
+        } else {
+            "write"
+        };
+        Some(format!(
+            "This lets every future {tool_name} call{scope} {verb} secrets without asking you, from any conversation or connected client of yours. We strongly advise approving each call."
+        ))
+    } else if IDENTITY_WARNED_TOOLS.contains(&tool_name) {
+        Some(format!(
+            "This lets every future {tool_name} call{scope} change which outside workloads may act in your workspace, and what they may read, without asking you. We strongly advise approving each call."
+        ))
+    } else {
+        None
+    }
 }
 
 /// The number of characters of each argument a summary carries (ADR-126

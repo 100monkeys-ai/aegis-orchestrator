@@ -91,6 +91,18 @@ impl Reader {
         SensitiveString::new(self.url.clone())
     }
 
+    /// Run `sql` as the test server's superuser; `{role}` names the reader.
+    async fn admin(&self, sql: &str) {
+        let mut admin = PgConnection::connect(&self.admin_url)
+            .await
+            .expect("connect as admin");
+        sqlx::raw_sql(&sql.replace("{role}", &self.role))
+            .execute(&mut admin)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let _ = admin.close().await;
+    }
+
     async fn drop_role(self) {
         let mut admin = PgConnection::connect(&self.admin_url)
             .await
@@ -168,35 +180,129 @@ async fn a_connection_failure_is_answered_without_the_url() {
 }
 
 #[tokio::test]
-async fn a_read_only_role_answers_the_rows_of_every_statement() {
+async fn a_read_only_role_answers_the_rows() {
     let Some(reader) = Reader::create().await else {
         return;
     };
     let answer = run_read_only(
         &reader.secret(),
-        "BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout='30s';\n\
-         SELECT 1 AS a, NULL::text AS b, 'x|y' AS c;\n\
-         SELECT n FROM generate_series(1, 2) AS n;\n\
-         ROLLBACK;",
+        "-- one statement, its comment and its semicolon\n\
+         SELECT 1 AS a, NULL::text AS b, 'x|y' AS c;\n",
     )
     .await;
     reader.drop_role().await;
     let answer = answer.expect("the rows");
     assert!(!answer.truncated);
-    assert_eq!(answer.results.len(), 2, "{answer:?}");
+    assert_eq!(answer.results.len(), 1, "{answer:?}");
     assert_eq!(answer.results[0].columns, ["a", "b", "c"]);
     assert_eq!(
         answer.results[0].rows,
         vec![vec![Some("1".to_string()), None, Some("x|y".to_string())]]
     );
-    assert_eq!(
-        answer.results[1].rows,
-        vec![vec![Some("1".to_string())], vec![Some("2".to_string())]]
-    );
 }
 
-/// A write is refused, also after the file turns the session's read-only
-/// default off: the role cannot write.
+/// No statement can make its own session writable: a file is one
+/// statement, run inside a read-only transaction that has already taken
+/// its snapshot, so neither `SET TRANSACTION READ WRITE` nor turning the
+/// session's default off, before or after a `COMMIT`, reaches a write.
+/// The write tried is a temporary table, which every role may create
+/// outside a read-only transaction.
+#[tokio::test]
+async fn a_statement_cannot_make_its_session_writable() {
+    let Some(reader) = Reader::create().await else {
+        return;
+    };
+    let mut answers = Vec::new();
+    for sql in [
+        "CREATE TEMP TABLE pgq_t (x int)",
+        "SET TRANSACTION READ WRITE",
+        "SELECT set_config('transaction_read_only', 'off', true)",
+        "SET TRANSACTION READ WRITE; CREATE TEMP TABLE pgq_t (x int)",
+        "SET default_transaction_read_only = off; CREATE TEMP TABLE pgq_t (x int)",
+        "COMMIT; SET default_transaction_read_only = off; CREATE TEMP TABLE pgq_t (x int)",
+        "ROLLBACK; SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE; \
+         CREATE TEMP TABLE pgq_t (x int)",
+    ] {
+        answers.push((sql, run_read_only(&reader.secret(), sql).await));
+    }
+    let url = reader.url.clone();
+    reader.drop_role().await;
+    for (sql, answer) in answers {
+        match answer {
+            Err(QueryRefusal::Query(message)) => assert_no_leak(&message, &url),
+            other => panic!("{sql:?} was not refused: {other:?}"),
+        }
+    }
+}
+
+/// A role is not used when it can write any table: by a direct grant (a
+/// column's included), by owning it, or through a role it belongs to,
+/// inherited or not.
+#[tokio::test]
+async fn a_role_that_can_write_a_table_is_refused() {
+    for (case, setup) in [
+        ("insert", "GRANT INSERT ON pgq_w_{role} TO {role}"),
+        ("update", "GRANT UPDATE ON pgq_w_{role} TO {role}"),
+        ("delete", "GRANT DELETE ON pgq_w_{role} TO {role}"),
+        ("truncate", "GRANT TRUNCATE ON pgq_w_{role} TO {role}"),
+        ("column", "GRANT UPDATE (x) ON pgq_w_{role} TO {role}"),
+        (
+            "owner",
+            "CREATE ROLE {role}_g NOLOGIN; ALTER TABLE pgq_w_{role} OWNER TO {role}_g; \
+             GRANT {role}_g TO {role}",
+        ),
+        (
+            "member",
+            "CREATE ROLE {role}_g NOLOGIN; GRANT INSERT ON pgq_w_{role} TO {role}_g; \
+             GRANT {role}_g TO {role}",
+        ),
+        (
+            "noinherit",
+            "CREATE ROLE {role}_g NOLOGIN; GRANT DELETE ON pgq_w_{role} TO {role}_g; \
+             GRANT {role}_g TO {role}; ALTER ROLE {role} NOINHERIT",
+        ),
+    ] {
+        let Some(reader) = Reader::create().await else {
+            return;
+        };
+        reader
+            .admin(&format!("CREATE TABLE pgq_w_{{role}} (x int); {setup}"))
+            .await;
+        let answer = run_read_only(&reader.secret(), "SELECT 1").await;
+        reader
+            .admin("DROP TABLE pgq_w_{role}; DROP ROLE IF EXISTS {role}_g")
+            .await;
+        reader.drop_role().await;
+        assert_eq!(answer.err(), Some(QueryRefusal::RoleMayWrite), "{case}");
+    }
+}
+
+/// The write-role check leaves out exactly `pg_catalog` and
+/// `information_schema`, by name: a write grant on a table in a user schema
+/// whose name merely starts with `pg_` still refuses the role.
+#[tokio::test]
+async fn a_write_grant_in_a_pg_prefixed_user_schema_is_refused() {
+    let Some(reader) = Reader::create().await else {
+        return;
+    };
+    // `pg_` names are reserved; the superuser may take one with this set.
+    reader
+        .admin(
+            "SET allow_system_table_mods = on; CREATE SCHEMA pg_x_{role}; \
+             CREATE TABLE pg_x_{role}.t (x int); \
+             GRANT USAGE ON SCHEMA pg_x_{role} TO {role}; \
+             GRANT INSERT ON pg_x_{role}.t TO {role}",
+        )
+        .await;
+    let answer = run_read_only(&reader.secret(), "SELECT 1").await;
+    reader
+        .admin("SET allow_system_table_mods = on; DROP SCHEMA pg_x_{role} CASCADE")
+        .await;
+    reader.drop_role().await;
+    assert_eq!(answer.err(), Some(QueryRefusal::RoleMayWrite));
+}
+
+/// A write is refused: the session is read-only and the role cannot write.
 #[tokio::test]
 async fn a_write_is_refused() {
     let Some(reader) = Reader::create().await else {
@@ -205,7 +311,7 @@ async fn a_write_is_refused() {
     let mut refusals = Vec::new();
     for sql in [
         "CREATE TABLE pgq_should_not_exist (x int)",
-        "SET default_transaction_read_only = off; CREATE TABLE pgq_should_not_exist (x int)",
+        "INSERT INTO pg_catalog.pg_description VALUES (0, 0, 0, 'x')",
     ] {
         refusals.push(run_read_only(&reader.secret(), sql).await);
     }
@@ -414,7 +520,38 @@ async fn the_route_refuses_without_a_team_a_url_or_a_database() {
         .iter()
         .map(|r| r.after_state["outcome"].clone())
         .collect();
-    assert_eq!(outcomes, [json!("database_unreachable"), json!("bad_sql")]);
+    assert_eq!(
+        outcomes,
+        [
+            json!("not_a_team_workspace"),
+            json!("database_unreachable"),
+            json!("bad_sql")
+        ]
+    );
+}
+
+/// On a node with no authentication layer every request comes without an
+/// identity; the refusal still writes its audit row.
+#[tokio::test]
+async fn a_refusal_without_an_identity_writes_an_audit_row() {
+    let audit = Arc::new(InMemoryVaultAuditSink::new());
+    let router = db_query_router(DbQueryState {
+        secrets_manager: Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(EventBus::new(16)),
+        )),
+        audit: audit.clone() as Arc<dyn VaultAuditSink>,
+        teams: None,
+        memberships: None,
+    });
+    let base = serve_with_teams(router, None, None, None).await;
+    let (status, body) = post(&base, None, None, "SELECT 1").await;
+    assert_eq!(status, 401, "{body}");
+    let rows = audit.rows().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].action, VaultAction::WorkspaceSecretUsed);
+    assert_eq!(rows[0].actor_id, "anonymous");
+    assert_eq!(rows[0].after_state["outcome"], "authentication_required");
 }
 
 /// Membership alone is not enough: in the AEGIS Infrastructure team the
@@ -476,4 +613,13 @@ fn sslrootcert_system_is_the_clients_own_trust_roots() {
     assert_eq!(options.get_database(), Some("aegis"));
     let url = options.to_url_lossy().to_string();
     assert!(!url.contains("sslrootcert"), "{url}");
+}
+
+/// The query's future is `Send`, as the route's handler must be; built,
+/// never polled.
+#[test]
+fn the_query_future_is_send() {
+    fn send<T: Send>(_: T) {}
+    let url = SensitiveString::new(String::new());
+    send(run_read_only(&url, "SELECT 1"));
 }

@@ -52,6 +52,7 @@ dependencies = [
  "getrandom 0.4.2",
  "hex",
  "hmac 0.12.1",
+ "hostname",
  "indicatif",
  "infer",
  "jsonwebtoken",

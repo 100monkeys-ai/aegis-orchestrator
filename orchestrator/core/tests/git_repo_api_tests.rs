@@ -559,6 +559,7 @@ async fn webhook_rejects_bad_signature() {
             auto_refresh: true,
             shallow: true,
             ssh_host_keys: Vec::new(),
+            note: None,
         })
         .await
         .unwrap();
@@ -592,6 +593,7 @@ async fn webhook_accepts_valid_signature() {
             auto_refresh: true,
             shallow: true,
             ssh_host_keys: Vec::new(),
+            note: None,
         })
         .await
         .unwrap();

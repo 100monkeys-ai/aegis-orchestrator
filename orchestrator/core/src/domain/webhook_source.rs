@@ -40,6 +40,24 @@ pub struct WebhookSourceSpec {
     /// `repositories: [{ url: "/repository/clone_url", ref: "/workflow_run/head_sha" }]`.
     #[serde(default)]
     pub inputs: BTreeMap<String, Value>,
+    /// What the source is for, in its owner's words; its name is its
+    /// label. Kept with surrounding space removed; a blank note is none.
+    #[serde(
+        default,
+        deserialize_with = "trimmed_note",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub note: Option<String>,
+}
+
+/// The most characters a source's note holds.
+pub const NOTE_MAX_CHARS: usize = 200;
+
+fn trimmed_note<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let raw: Option<String> = Option::deserialize(d)?;
+    Ok(raw
+        .map(|note| note.trim().to_string())
+        .filter(|note| !note.is_empty()))
 }
 
 fn default_event_header() -> String {
@@ -111,7 +129,19 @@ impl WebhookSourceSpec {
         if self.inputs.keys().any(String::is_empty) {
             p.push("inputs: a key is empty".into());
         }
+        if self
+            .note
+            .as_deref()
+            .is_some_and(|note| note.chars().count() > NOTE_MAX_CHARS)
+        {
+            p.push(format!("note must be at most {NOTE_MAX_CHARS} characters"));
+        }
         p
+    }
+
+    /// What the source is for, when its owner said.
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
     }
 
     /// What a delivery with `headers` (lowercased names) and `payload` asks
@@ -241,6 +271,7 @@ mod tests {
                 "image_tag".into(),
                 json!("/registry_package/package_version/container_metadata/tag/name"),
             )]),
+            note: None,
         }
     }
 

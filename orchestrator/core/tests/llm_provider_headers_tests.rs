@@ -71,6 +71,7 @@ models:
     model: "@cf/zai-org/glm-5.3-flash"
     capabilities: ["chat"]
     context_window: 8192
+    attempt_timeout_secs: 190
 {extra}"#
     )
 }

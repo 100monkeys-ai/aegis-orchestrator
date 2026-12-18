@@ -190,6 +190,7 @@ fn forge() -> Workflow {
             }],
             timeout: None,
             max_state_visits: None,
+            outcome: Default::default(),
         },
     );
     states.insert(
@@ -203,6 +204,7 @@ fn forge() -> Workflow {
             transitions: vec![],
             timeout: None,
             max_state_visits: None,
+            outcome: Default::default(),
         },
     );
     Workflow::new(

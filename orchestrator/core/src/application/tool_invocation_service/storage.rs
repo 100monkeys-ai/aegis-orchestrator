@@ -170,7 +170,9 @@ impl IntoRefusal for GitRepoError {
             GitRepoError::UrlValidationFailed(_) | GitRepoError::SshHostKeys(_) => {
                 CallerAnswer::InvalidArguments(format!("Invalid tool arguments: {self}"))
             }
-            GitRepoError::CredentialNotYours => CallerAnswer::InvalidArguments(self.to_string()),
+            GitRepoError::CredentialNotYours | GitRepoError::LabelNotMountable(_) => {
+                CallerAnswer::InvalidArguments(self.to_string())
+            }
             // AEGIS ADR-136 G4a: a binding a run holds, in the run's words.
             GitRepoError::HeldByRun { .. } => CallerAnswer::Conflict(self.to_string()),
             // AEGIS ADR-136 G7c, G8a: a clean tree and a push the remote
@@ -565,6 +567,10 @@ impl ToolInvocationService {
             auto_refresh,
             shallow,
             ssh_host_keys,
+            note: args
+                .get("note")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
         };
 
         let binding = svc
@@ -1173,6 +1179,8 @@ fn redacted_binding(b: &crate::domain::git_repo::GitRepoBinding) -> Value {
         "sparse_paths": b.sparse_paths,
         "volume_id": b.volume_id.0,
         "label": b.label,
+        "mountable": crate::domain::git_repo::is_mountable_label(&b.label),
+        "note": b.note,
         "status": b.status,
         "clone_strategy": b.clone_strategy,
         "last_cloned_at": b.last_cloned_at,

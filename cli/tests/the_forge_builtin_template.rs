@@ -754,7 +754,9 @@ fn the_coder_can_run_a_command_412_seconds_into_a_try() {
         .expect("coder-agent declares spec.execution");
     let try_secs = iteration_timeout(&execution).as_secs();
     let margin_secs = command_margin_secs(
-        execution.llm_timeout_seconds,
+        execution
+            .llm_timeout_seconds
+            .expect("coder-agent writes llm_timeout_seconds"),
         std::time::Duration::from_secs(try_secs),
     );
     let window_secs = try_secs.saturating_sub(margin_secs);
