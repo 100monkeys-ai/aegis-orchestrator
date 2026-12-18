@@ -2017,6 +2017,9 @@ fn host_state_error(e: crate::application::host_state_service::HostStateError) -
         E::Invalid(_) | E::NoTargets(_) | E::Unavailable(_) => ApiError::bad_request(e.to_string()),
         E::NotFound(_) => ApiError::not_found(e.to_string()),
         E::Repository(_) => ApiError::internal(e.to_string()),
+        // ADR-157 D6: this node runs on a host the apply targets; another
+        // member can run it.
+        E::OwnHost(_) => ApiError::conflict(e.to_string()),
     }
 }
 

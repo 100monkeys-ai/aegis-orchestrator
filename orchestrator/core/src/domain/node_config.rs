@@ -1537,6 +1537,15 @@ pub struct ClusterMembershipConfig {
     /// through it. Absent: no stream is recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_node_id: Option<String>,
+    /// The edge daemon enrolled on this node's own host: its node id
+    /// (`env:VAR` is read from the environment). A host-state apply, or a
+    /// workflow's fleet invoke, whose targets include it is refused here with
+    /// the reason, so a step that rolls a host is never run from that host
+    /// (ADR-157 D6, Placement); a workflow's step is then placed on another
+    /// member. Absent: no host is this node's own, and nothing is refused on
+    /// that ground.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_edge: Option<String>,
 }
 
 fn default_drain_timeout_secs() -> u64 {
@@ -1567,6 +1576,7 @@ impl Default for ClusterMembershipConfig {
             drain_timeout_secs: default_drain_timeout_secs(),
             max_executions: None,
             member_node_id: None,
+            host_edge: None,
         }
     }
 }

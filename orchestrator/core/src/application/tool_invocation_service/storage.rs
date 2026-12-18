@@ -1213,7 +1213,7 @@ fn base64_encode(data: &[u8]) -> String {
 /// The security context a workflow's landing is stored at the approval gate
 /// under: the interpreter's call carries none of an agent's, and the
 /// context an identity-less interpreter call runs under elsewhere is this.
-const LANDING_SECURITY_CONTEXT: &str = "aegis-system-operator";
+pub(super) const LANDING_SECURITY_CONTEXT: &str = "aegis-system-operator";
 
 /// How often a landing waiting at the gate reads its request's answer.
 const LANDING_POLL: std::time::Duration = std::time::Duration::from_secs(2);

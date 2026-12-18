@@ -18,6 +18,13 @@ impl ApprovedCallRunner for ToolInvocationService {
     /// (its profile, else its contexts). The agent's iteration has ended, so
     /// the run carries iteration 0 and no tool history, as a SEAL call does.
     async fn run_approved_call(&self, request: &ToolApprovalRequest) -> Result<Value, String> {
+        // AEGIS ADR-157 D4, D6: a workflow's own host action runs here as
+        // that run's step, with its arguments and under its placement, never
+        // as the MCP tool of the same name; the run's authority (ADR-142),
+        // not a security context, is what admits it.
+        if let Some(outcome) = self.workflow_host_action_on_approval(request).await {
+            return outcome;
+        }
         let security_context = self
             .security_context_repo
             .find_by_name(&request.security_context_name)
