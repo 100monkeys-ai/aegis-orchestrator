@@ -139,6 +139,15 @@ fn profile_gone() -> SealSessionError {
     shown.answered(answer.needing(RefusalNeeds::profile(None)))
 }
 
+/// The sentence of the operator gate's refusal (403 `OPERATOR_ONLY`, AEGIS
+/// security-audits/014 §5, B): it names the tool.
+pub(super) fn operator_only_sentence(tool_name: &str) -> String {
+    format!(
+        "{tool_name} is an operator-only tool: only an AEGIS operator, or a session under an \
+         active operator escalation, may call it."
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 impl ToolInvocationService {
     /// Bind the `tenant_id` argument of an `aegis.*` tool call to the
@@ -1657,6 +1666,51 @@ impl ToolInvocationService {
                 format!("Policy violation: {details}"),
             );
             return Err(SealSessionError::PolicyViolation(violation));
+        }
+
+        // --- The per-tool operator gate (AEGIS security-audits/014 §5, B) ---
+        // After the context admitted the call and before the profile, the
+        // judge, the approval gate and the tool: a tool only an operator may
+        // call is refused to every caller who is not one, whatever context
+        // the call carries. Nothing runs and nothing is held for it.
+        if !crate::infrastructure::tool_router::ToolRouter::operator_gate_admits(
+            tenant_scope,
+            &security_context.name,
+            &tool_name,
+        ) {
+            let sentence = operator_only_sentence(&tool_name);
+            self.event_bus
+                .publish_mcp_event(MCPToolEvent::PolicyViolation {
+                    execution_id,
+                    agent_id: *agent_id,
+                    tool_name: tool_name.clone(),
+                    violation_type: crate::domain::events::ViolationType::ToolNotAllowed,
+                    details: sentence.clone(),
+                    blocked_at: Utc::now(),
+                });
+            if let Err(e) = self
+                .execution_service
+                .store_policy_violation(execution_id, tool_name.clone())
+                .await
+            {
+                tracing::warn!(
+                    execution_id = %execution_id,
+                    error = %e,
+                    "Failed to record policy violation on iteration"
+                );
+            }
+            self.publish_invocation_failed(
+                invocation_id,
+                execution_id,
+                *agent_id,
+                format!("Policy violation: {sentence}"),
+            );
+            return Err(SealSessionError::PolicyViolation(
+                crate::domain::mcp::PolicyViolation::ToolExplicitlyDenied {
+                    tool_name: tool_name.clone(),
+                },
+            )
+            .answered(CallerAnswer::OperatorOnly(sentence)));
         }
 
         // --- The run's profile (AEGIS ADR-140 D7) ---

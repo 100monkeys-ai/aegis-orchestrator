@@ -372,6 +372,9 @@ struct Harness {
     now: Arc<StdMutex<chrono::DateTime<chrono::Utc>>>,
     other_execution: ExecutionId,
     other_workflow_execution: ExecutionId,
+    /// A run in the operator's context with no escalation behind it, as a
+    /// tenant user's run is today (AEGIS security-audits/014 §4).
+    operator_context_execution: ExecutionId,
 }
 
 async fn harness() -> Harness {
@@ -383,6 +386,10 @@ async fn harness_with(role_lookup: Option<Arc<StubRoleLookup>>) -> Harness {
     let home_exec = execution_in(&home());
     let other_exec = execution_in(&other());
     let other_execution = other_exec.id;
+    let mut operator_context_exec = execution_in(&home());
+    operator_context_exec.security_context_name = OPERATOR_CONTEXT.to_string();
+    operator_context_exec.initiating_user_sub = Some(OTHER_SUB.to_string());
+    let operator_context_execution = operator_context_exec.id;
 
     let store = Arc::new(InMemoryExecutionRepository::new());
     store.save_for_tenant(&home(), &home_exec).await.unwrap();
@@ -458,7 +465,7 @@ async fn harness_with(role_lookup: Option<Arc<StubRoleLookup>>) -> Harness {
         NfsVolumeRegistry::new(),
         Arc::new(NoAgents),
         Arc::new(TwoTenantExecutions {
-            executions: [home_exec, other_exec]
+            executions: [home_exec, other_exec, operator_context_exec]
                 .into_iter()
                 .map(|e| (e.id, e))
                 .collect(),
@@ -485,6 +492,7 @@ async fn harness_with(role_lookup: Option<Arc<StubRoleLookup>>) -> Harness {
         now,
         other_execution,
         other_workflow_execution,
+        operator_context_execution,
     }
 }
 
@@ -1124,6 +1132,88 @@ async fn d_an_escalated_session_admits_the_persons_mail_list_and_the_operators_s
     match h.call(&token, "aegis.system.info", json!({})).await {
         Ok(value) if value["status"] == json!("approval_pending") => {}
         other => wrong.push(format!("aegis.system.info answered {other:?}")),
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// ── AEGIS security-audits/014 §5, B: the per-tool operator gate ─────────
+
+/// The operator gate's refusal, by its code, naming the tool.
+fn refused_operator_only(answer: &Result<Value, SealSessionError>, tool: &str) -> bool {
+    matches!(answer, Err(e) if e.refusal().code == "OPERATOR_ONLY"
+        && e.refusal().status == "policy_violation"
+        && e.refusal().http_status == 403
+        && e.refusal().message.contains(tool))
+}
+
+/// A session in the operator's context with no escalation behind it (as a
+/// tenant user's would be) is refused `aegis.system.info` and
+/// `aegis.system.config` at dispatch, before the tool runs: the gated
+/// `aegis.system.info` never reaches the approval gate, so no request is
+/// held. The same session still reaches a tool that is not operator-only.
+#[tokio::test]
+async fn an_unescalated_session_is_refused_operator_only_tools_before_they_run() {
+    let h = harness().await;
+    let plain = h.plain_session().await;
+    let mut wrong = Vec::new();
+    for tool in ["aegis.system.info", "aegis.system.config"] {
+        let answer = h.call(&plain, tool, json!({})).await;
+        if !refused_operator_only(&answer, tool) {
+            wrong.push(format!("{tool} answered {answer:?}"));
+        }
+    }
+    let held = h
+        .approvals_repo
+        .list_requests(None, crate::domain::tool_approval::RequestPage::ALL)
+        .await
+        .unwrap();
+    if !held.is_empty() {
+        wrong.push(format!(
+            "the refused call reached the approval gate: {held:?}"
+        ));
+    }
+    if let Err(e) = h.call(&plain, "aegis.task.list", json!({})).await {
+        wrong.push(format!("aegis.task.list was refused: {e:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A run in the operator's context (a tenant user's run, today) is refused
+/// the operator-only tools on the inner loop's path, before they run.
+#[tokio::test]
+async fn a_run_in_the_operator_context_is_refused_operator_only_tools_before_they_run() {
+    let h = harness().await;
+    let mut wrong = Vec::new();
+    for tool in ["aegis.system.info", "aegis.system.config"] {
+        let answer = h
+            .service
+            .invoke_tool_internal(
+                &AgentId::new(),
+                h.operator_context_execution,
+                home(),
+                0,
+                Vec::new(),
+                tool.to_string(),
+                json!({}),
+            )
+            .await
+            .map(|result| match result {
+                ToolInvocationResult::Direct(value) => value,
+                other => json!({ "other": format!("{other:?}") }),
+            });
+        if !refused_operator_only(&answer, tool) {
+            wrong.push(format!("{tool} answered {answer:?}"));
+        }
+    }
+    let held = h
+        .approvals_repo
+        .list_requests(None, crate::domain::tool_approval::RequestPage::ALL)
+        .await
+        .unwrap();
+    if !held.is_empty() {
+        wrong.push(format!(
+            "the refused call reached the approval gate: {held:?}"
+        ));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

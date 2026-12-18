@@ -238,6 +238,10 @@ pub enum CallerAnswer {
     /// A tool the chosen profile does not admit (403 `TOOL_NOT_IN_PROFILE`,
     /// AEGIS ADR-140 D7; Zaru ADR-0070 D1 (d)): the sentence alone.
     ToolNotInProfile(String),
+    /// A tool only an operator may call, called by a caller who is not one
+    /// (403 `OPERATOR_ONLY`, AEGIS security-audits/014 §5, fix B): the
+    /// sentence names the tool.
+    OperatorOnly(String),
     /// `answer`, with what the person lacks and where it is resolved
     /// (`error.needs`, Zaru ADR-0070 D1): the refusal keeps `answer`'s
     /// status, code and message.
@@ -554,6 +558,7 @@ impl CallerAnswer {
                 EXECUTION_BOUND_SESSION_MESSAGE.to_string(),
             ),
             Self::ToolNotInProfile(m) => SealRefusal::policy(403, "TOOL_NOT_IN_PROFILE", m.clone()),
+            Self::OperatorOnly(m) => SealRefusal::policy(403, "OPERATOR_ONLY", m.clone()),
             Self::Needs { answer, needs } => SealRefusal {
                 needs: Some(needs.clone()),
                 ..answer.refusal()

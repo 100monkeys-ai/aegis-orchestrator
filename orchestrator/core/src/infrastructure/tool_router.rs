@@ -29,6 +29,10 @@ use crate::domain::tool_approval::ApprovalContract;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+/// The SEAL security context of an AEGIS operator: the only context in
+/// which an operator-only tool is admitted ([`ToolRouter::operator_gate_admits`]).
+pub const OPERATOR_CONTEXT: &str = "aegis-system-operator";
+
 // =============================================================================
 // ToolRouter — Routes tool requests to the correct MCP server
 // =============================================================================
@@ -87,7 +91,9 @@ pub(crate) struct BuiltinToolDefinition {
     /// The tool only reads: no call of it changes anything (P1: only such
     /// a tool may be in the `platform` preset).
     read_only: bool,
-    /// Only an operator may use the tool: never granted in one click.
+    /// Only an operator may use the tool: refused at dispatch to every other
+    /// caller ([`ToolRouter::operator_gate_admits`]), and never granted in
+    /// one click.
     operator_only: bool,
 }
 
@@ -126,7 +132,8 @@ impl BuiltinToolDefinition {
         self
     }
 
-    /// Mark a tool only an operator may use: never granted in one click.
+    /// Mark a tool only an operator may use: refused at dispatch to every
+    /// other caller, and never granted in one click.
     const fn operator_only(mut self) -> Self {
         self.operator_only = true;
         self
@@ -3033,9 +3040,35 @@ impl ToolRouter {
     }
 
     /// Whether `tool_name` is a built-in tool marked operator-only on its
-    /// definition: a refusal of it is never one click.
+    /// definition: the operator gate refuses it to every caller who is not
+    /// an operator, and a refusal of it is never one click.
     pub fn builtin_is_operator_only(tool_name: &str) -> bool {
         BuiltinToolDefinition::lookup(tool_name).is_some_and(|d| d.operator_only)
+    }
+
+    /// The per-tool operator gate at dispatch (AEGIS security-audits/014
+    /// §5, fix B): whether a call of `tool_name` by the caller `scope`
+    /// names, in the security context `context_name`, may run.
+    ///
+    /// A tool not marked operator-only is always admitted here; the
+    /// context's allow-list and the profile decide it as before. A tool
+    /// marked operator-only is admitted only in [`OPERATOR_CONTEXT`], and
+    /// only for an operator: an `Operator` identity, or a dispatch under an
+    /// active operator escalation (AEGIS ADR-129 D14, D19), which is how an
+    /// escalated consumer's call reaches dispatch. A consumer user, a tenant
+    /// user and a service account are refused, whatever context they are in.
+    pub fn operator_gate_admits(
+        scope: &crate::domain::iam::tenant_scope::TenantScope,
+        context_name: &str,
+        tool_name: &str,
+    ) -> bool {
+        use crate::domain::iam::IdentityKind;
+        if !Self::builtin_is_operator_only(tool_name) {
+            return true;
+        }
+        context_name == OPERATOR_CONTEXT
+            && (matches!(scope.identity_kind, IdentityKind::Operator { .. })
+                || scope.is_escalated())
     }
 
     pub fn requires_approval(&self, tool_name: &str) -> bool {
@@ -3748,30 +3781,153 @@ mod tests {
         }
     }
 
-    /// The operator-only tools, pinned by hand: no code path yet refuses a
-    /// non-operator caller per tool, so there is no gate to derive this set
-    /// from. When the per-tool operator gate exists (a separate change),
-    /// derive the set from it and drop this hand list.
-    const PINNED_OPERATOR_ONLY_TOOLS: &[&str] = &["aegis.system.config", "aegis.system.info"];
+    // ── The per-tool operator gate (AEGIS security-audits/014 §5, B) ──
 
-    /// The operator-only marker is on exactly the pinned set (pinned by
-    /// hand until the per-tool operator gate exists).
-    #[test]
-    fn operator_only_set_is_pinned_by_hand_until_the_operator_gate_exists() {
-        let mut marked: Vec<&str> = BUILTIN_TOOL_DEFINITIONS
+    use crate::domain::iam::tenant_scope::{EscalationScope, TenantScope};
+    use crate::domain::iam::{AegisRole, IdentityKind, ZaruTier};
+    use crate::domain::tenant::TenantId;
+
+    fn scope_of(identity_kind: IdentityKind) -> TenantScope {
+        TenantScope::new(TenantId::consumer(), identity_kind)
+    }
+
+    fn consumer_user() -> TenantScope {
+        scope_of(IdentityKind::ConsumerUser {
+            zaru_tier: ZaruTier::Enterprise,
+            tenant_id: TenantId::consumer(),
+        })
+    }
+
+    fn tenant_user() -> TenantScope {
+        scope_of(IdentityKind::TenantUser {
+            tenant_slug: "acme".to_string(),
+        })
+    }
+
+    fn operator() -> TenantScope {
+        scope_of(IdentityKind::Operator {
+            aegis_role: AegisRole::Operator,
+        })
+    }
+
+    /// The tools the gate is asked about: every built-in tool.
+    fn operator_only_tools() -> Vec<&'static str> {
+        BUILTIN_TOOL_DEFINITIONS
             .iter()
             .filter(|def| def.operator_only)
             .map(|def| def.name)
-            .collect();
-        marked.sort_unstable();
-        assert_eq!(
-            marked, PINNED_OPERATOR_ONLY_TOOLS,
-            "the operator-only tools differ from the set pinned by hand until \
-             the per-tool operator gate exists"
-        );
-        for tool in PINNED_OPERATOR_ONLY_TOOLS {
+            .collect()
+    }
+
+    /// The two tools 014 found a tenant user must not reach are marked.
+    #[test]
+    fn system_info_and_system_config_are_marked_operator_only() {
+        for tool in ["aegis.system.info", "aegis.system.config"] {
             assert!(ToolRouter::builtin_is_operator_only(tool), "{tool}");
         }
+    }
+
+    /// A tenant user is mapped to the operator's context today (014 §3):
+    /// the gate refuses them the operator-only tools there all the same.
+    #[test]
+    fn a_tenant_user_is_refused_operator_only_tools_even_in_the_operator_context() {
+        for tool in operator_only_tools() {
+            assert!(
+                !ToolRouter::operator_gate_admits(&tenant_user(), OPERATOR_CONTEXT, tool),
+                "{tool}"
+            );
+        }
+    }
+
+    /// A consumer user is refused the operator-only tools, in their own
+    /// tier's context and in the operator's.
+    #[test]
+    fn a_consumer_user_is_refused_operator_only_tools() {
+        for tool in operator_only_tools() {
+            for context in ["zaru-enterprise", OPERATOR_CONTEXT] {
+                assert!(
+                    !ToolRouter::operator_gate_admits(&consumer_user(), context, tool),
+                    "{tool} in {context}"
+                );
+            }
+        }
+    }
+
+    /// A service account is not an operator: refused the operator-only tools.
+    #[test]
+    fn a_service_account_is_refused_operator_only_tools() {
+        let service_account = scope_of(IdentityKind::ServiceAccount {
+            client_id: "aegis-temporal-worker".to_string(),
+        });
+        for tool in operator_only_tools() {
+            assert!(
+                !ToolRouter::operator_gate_admits(&service_account, OPERATOR_CONTEXT, tool),
+                "{tool}"
+            );
+        }
+    }
+
+    /// An operator in the operator's context is admitted to the
+    /// operator-only tools; outside it, they are refused.
+    #[test]
+    fn an_operator_is_admitted_to_operator_only_tools() {
+        for tool in operator_only_tools() {
+            assert!(
+                ToolRouter::operator_gate_admits(&operator(), OPERATOR_CONTEXT, tool),
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_operator_outside_the_operator_context_is_refused_operator_only_tools() {
+        for tool in operator_only_tools() {
+            assert!(
+                !ToolRouter::operator_gate_admits(&operator(), "zaru-enterprise", tool),
+                "{tool}"
+            );
+        }
+    }
+
+    /// An escalated consumer's call reaches dispatch as a consumer under an
+    /// active escalation (AEGIS ADR-129 D14): admitted in the operator's
+    /// context.
+    #[test]
+    fn an_escalated_session_is_admitted_to_operator_only_tools() {
+        let escalated = consumer_user().with_operator_escalation(EscalationScope {
+            aegis_role: AegisRole::Operator,
+        });
+        for tool in operator_only_tools() {
+            assert!(
+                ToolRouter::operator_gate_admits(&escalated, OPERATOR_CONTEXT, tool),
+                "{tool}"
+            );
+        }
+    }
+
+    /// The guard, derived from the gate: for every built-in tool, a consumer
+    /// user and a tenant user are refused exactly when the tool is marked
+    /// operator-only, in the operator's context and in a consumer's.
+    #[test]
+    fn gate_refuses_exactly_the_operator_only_tools_for_non_operators() {
+        let mut wrong = Vec::new();
+        for def in BUILTIN_TOOL_DEFINITIONS {
+            for (who, scope) in [
+                ("consumer user", consumer_user()),
+                ("tenant user", tenant_user()),
+            ] {
+                for context in [OPERATOR_CONTEXT, "zaru-enterprise"] {
+                    let refused = !ToolRouter::operator_gate_admits(&scope, context, def.name);
+                    if refused != def.operator_only {
+                        wrong.push(format!(
+                            "{} for a {who} in {context}: refused {refused}, operator_only {}",
+                            def.name, def.operator_only
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
