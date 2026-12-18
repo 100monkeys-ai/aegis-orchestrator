@@ -44,6 +44,7 @@ pub(crate) mod log_sanitize;
 pub mod migrations;
 pub mod one_shot_tries_kept;
 pub mod operator_read_models;
+pub mod own_server_scope_suffix;
 pub(crate) mod ports;
 pub mod relay_server;
 pub(crate) mod router;

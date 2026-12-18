@@ -1181,8 +1181,17 @@ fn own_mcp_binding_body(
         "id".to_string(),
         serde_json::Value::String(binding.id.to_string()),
     );
+    // AEGIS ADR-137 Update 2026-12-05 N1: `name` is the name the person
+    // gave it; `family` prefixes its tools (the name and its scope's short
+    // id), as the model calls them.
     body.insert(
         "name".to_string(),
+        serde_json::Value::String(aegis_orchestrator_core::domain::own_mcp::binding_own_name(
+            binding,
+        )),
+    );
+    body.insert(
+        "family".to_string(),
         serde_json::Value::String(binding.provider.as_str().to_string()),
     );
     body.insert(
@@ -5588,6 +5597,11 @@ mod own_mcp_route_tests {
         .await;
         assert_eq!(status, 200, "the address was not edited: {body}");
         assert_eq!(body["name"], "acme-two");
+        let family = body["family"].as_str().expect("a family").to_string();
+        assert!(
+            family.starts_with("acme-two-") && family.len() == "acme-two-".len() + 8,
+            "the family is not the name and the scope's short id: {family}"
+        );
         assert_eq!(
             body["metadata"]["service_url"],
             "https://other.example.com/mcp"
@@ -5596,14 +5610,14 @@ mod own_mcp_route_tests {
         assert_eq!(body["metadata"]["reach"]["tool_count"], 4);
         let seen = vault.listing.seen.lock().unwrap().last().cloned().unwrap();
         assert_eq!(seen.server_url, "https://other.example.com/mcp");
-        assert_eq!(seen.server, "acme-two");
+        assert_eq!(seen.server, family);
         assert_eq!(
             seen.headers,
             vec![("Authorization".to_string(), "Bearer sekret".to_string())],
             "the new address was not listed with the stored token"
         );
         let stored = row(&vault, &id).await;
-        assert_eq!(stored.provider.as_str(), "acme-two");
+        assert_eq!(stored.provider.as_str(), family);
         assert_eq!(stored.metadata.label, "Renamed");
     }
 
@@ -5665,7 +5679,11 @@ mod own_mcp_route_tests {
         );
 
         let stored = row(&vault, &id).await;
-        assert_eq!(stored.provider.as_str(), "acme");
+        assert!(
+            stored.provider.as_str().starts_with("acme-"),
+            "{}",
+            stored.provider.as_str()
+        );
         assert_eq!(stored.metadata.label, "Notes");
         assert_eq!(stored.metadata.service_url.as_deref(), Some(URL));
     }

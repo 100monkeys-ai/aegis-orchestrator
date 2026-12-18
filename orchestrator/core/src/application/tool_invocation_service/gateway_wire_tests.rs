@@ -5125,6 +5125,11 @@ impl crate::domain::own_mcp::OwnMcpListing for OneToolListing {
 /// `owner`'s personal own server `acme` at `https://mcp.example.com/mcp`,
 /// stored through the route's service. Its template puts the secret's
 /// `token` in `X-Own`, which the stub gateway lists as `acme.<token>`.
+///
+/// The store gives it the family `acme-<owner's short id>` (AEGIS ADR-137
+/// Update 2026-12-05 N1); the gateway reads whatever family the binding
+/// holds, so this file's servers are kept at the family `acme`, as one
+/// stored before the suffix reads to the gateway.
 async fn store_acme(
     vault: &Vault,
     tenant: &TenantId,
@@ -5138,7 +5143,7 @@ async fn store_acme(
     .unwrap();
     let mut secret = serde_json::Map::new();
     secret.insert("token".to_string(), json!(token));
-    vault
+    let stored = vault
         .service
         .store_own_mcp_server(StoreOwnMcpServer {
             owner_user_id: owner.to_string(),
@@ -5152,7 +5157,27 @@ async fn store_acme(
             secret: Some(secret),
         })
         .await
-        .expect("the own server is stored")
+        .expect("the own server is stored");
+    kept_at_acme(vault, stored, owner).await
+}
+
+/// `stored`, the server named `acme` that `owner` stored, kept at the family
+/// `acme` (see [`store_acme`]), after checking the store gave it its scope's.
+async fn kept_at_acme(
+    vault: &Vault,
+    mut stored: UserCredentialBinding,
+    owner: &str,
+) -> UserCredentialBinding {
+    assert_eq!(
+        stored.provider.as_str(),
+        crate::domain::own_mcp::own_family("acme", &crate::domain::own_mcp::short_id(owner)),
+        "the store did not give the server its scope's family"
+    );
+    stored.provider = crate::domain::credential::CredentialProvider::new("acme");
+    crate::domain::credential::CredentialBindingRepository::save(vault.bindings.as_ref(), &stored)
+        .await
+        .expect("the family is kept at acme");
+    stored
 }
 
 /// AEGIS ADR-137 R8: a conversation's call of a person's own server through
@@ -5216,7 +5241,7 @@ async fn a_templated_own_server_hands_headers_and_not_the_secret_json() {
     .unwrap();
     let mut secret = serde_json::Map::new();
     secret.insert("token".to_string(), json!("sekret-value"));
-    vault
+    let stored = vault
         .service
         .store_own_mcp_server(StoreOwnMcpServer {
             owner_user_id: USER.to_string(),
@@ -5231,6 +5256,7 @@ async fn a_templated_own_server_hands_headers_and_not_the_secret_json() {
         })
         .await
         .expect("stored");
+    kept_at_acme(&vault, stored, USER).await;
     let token = h
         .session_for(AgentId::new(), ExecutionId::new(), PLAN_PATTERNS)
         .await;
@@ -5296,6 +5322,16 @@ async fn an_own_server_tool_the_conversation_lists_is_called_through_the_invoke_
         .await
         .expect("the conversation lists");
     assert_eq!(names(&listed), vec!["acme.whoami"]);
+    // ADR-137 Update 2026-12-05 N4: the model reads the server's label and
+    // its full name with the tool.
+    assert_eq!(
+        listed[0].description,
+        crate::domain::own_mcp::own_tool_description(
+            &format!("{USER}'s Acme"),
+            "acme",
+            "acme.whoami (stub)"
+        )
+    );
     if let Err(e) = h.route_with_meta(&token, "acme.whoami", meta()).await {
         panic!(
             "the listed tool was refused: {} {}",
@@ -5905,8 +5941,12 @@ async fn renaming_an_own_server_carries_its_standing_choices_to_the_new_tool_nam
         .collect();
     kept.sort();
     assert_eq!(kept.len(), 2, "{kept:?}");
+    let renamed = format!(
+        "{}.read",
+        crate::domain::own_mcp::own_family("acme-hub", &crate::domain::own_mcp::short_id(USER))
+    );
     assert!(
-        kept.contains(&("acme-hub.read".to_string(), bound)),
+        kept.contains(&(renamed, bound)),
         "the standing choice did not follow the rename: {kept:?}"
     );
     assert!(
@@ -6074,6 +6114,7 @@ async fn an_admitted_own_server_is_listed_and_an_unadmitted_one_is_not() {
         })
         .await
         .expect("the owner's server is stored");
+    let owner = kept_at_acme(&vault, owner, USER).await;
     let mut other_secret = serde_json::Map::new();
     other_secret.insert("token".to_string(), json!("other-secret"));
     let other = vault
@@ -6091,6 +6132,7 @@ async fn an_admitted_own_server_is_listed_and_an_unadmitted_one_is_not() {
         })
         .await
         .expect("the other person's server is stored");
+    let other = kept_at_acme(&vault, other, "user-2").await;
     h.choose("acme", owner.id);
 
     let names = |tools: Vec<crate::infrastructure::tool_router::ToolMetadata>| {

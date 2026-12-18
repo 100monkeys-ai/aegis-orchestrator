@@ -497,6 +497,22 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         Ok(bindings)
     }
 
+    async fn find_by_provider_suffix(
+        &self,
+        suffix: &str,
+    ) -> anyhow::Result<Vec<UserCredentialBinding>> {
+        // The suffix is a separator and hex (never `%` or `_`), so it is
+        // matched literally.
+        let rows = sqlx::query(
+            "SELECT * FROM credential_bindings WHERE right(provider, char_length($1)) = $1 ORDER BY created_at",
+        )
+        .bind(suffix)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to list bindings by provider suffix: {e}"))?;
+        rows.iter().map(hydrate_binding).collect()
+    }
+
     // -----------------------------------------------------------------------
     // find_by_owner
     // -----------------------------------------------------------------------

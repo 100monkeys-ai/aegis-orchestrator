@@ -527,6 +527,17 @@ pub trait CredentialBindingRepository: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Every binding, in any tenant, whose provider ends with `suffix`: the
+    /// own servers that may share a scope's short id (AEGIS ADR-137 Update
+    /// 2026-12-05 N2, N3). The default is empty, as for
+    /// [`Self::find_by_tenant`].
+    async fn find_by_provider_suffix(
+        &self,
+        _suffix: &str,
+    ) -> anyhow::Result<Vec<UserCredentialBinding>> {
+        Ok(Vec::new())
+    }
+
     /// Return all grants on bindings owned by `owner_user_id` in `tenant_id`
     /// for a specific `provider` and `target`.
     async fn find_active_grants_for_target(
