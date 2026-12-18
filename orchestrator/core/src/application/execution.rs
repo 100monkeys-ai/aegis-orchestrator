@@ -510,6 +510,27 @@ fn execution_timeout_seconds(manifest: &crate::domain::agent::AgentManifest) -> 
 /// or `None` when there is none or it has already ended (the container
 /// reaper, the restart pass or a cancel ended it first): such an execution
 /// keeps its terminal state, reason and events, as the cancel path keeps them.
+/// What an execution's start carries from its checks to its run's
+/// preparation and on (see `StandardExecutionService::finish_start`).
+struct StartRest {
+    tenant_id: TenantId,
+    agent: crate::domain::agent::Agent,
+    agent_id: AgentId,
+    caller_outputs: Vec<crate::domain::agent::DeclaredOutput>,
+    seal_security_context: String,
+    workspace_volume_id: Option<crate::domain::shared_kernel::VolumeId>,
+    workspace_volume_mount_path: Option<std::path::PathBuf>,
+    workspace_remote_path: Option<String>,
+    workflow_execution_id: Option<uuid::Uuid>,
+    persisted_input: ExecutionInput,
+    runtime_input: ExecutionInput,
+    program_files: Vec<crate::domain::agent::ProgramFile>,
+    program_input: Option<String>,
+    max_retries: u8,
+    execution: Execution,
+    identity: Option<UserIdentity>,
+}
+
 async fn unfinished_execution(
     repository: &dyn ExecutionRepository,
     tenant_id: &TenantId,
@@ -580,6 +601,9 @@ pub struct StandardExecutionService {
     /// states (AEGIS ADR-147 C4). Set once at the composition root via
     /// `set_trees()`; unset, a workflow's agent state mounts no tree.
     run_trees: std::sync::OnceLock<Arc<dyn crate::domain::run_tree::RunTrees>>,
+    /// The service itself, set by [`StandardExecutionService::shared`], so a
+    /// run's preparation runs in a task of its own.
+    this: std::sync::Weak<StandardExecutionService>,
     /// Optional ToolRouter used to validate that an agent's requested tools actually exist
     /// before spawning the container (Safety & Polish).
     tool_router: Option<Arc<crate::infrastructure::tool_router::ToolRouter>>,
@@ -1097,6 +1121,16 @@ impl StandardExecutionService {
         Ok(())
     }
 
+    /// The service, ready to use: shared, and holding its own handle so a
+    /// run's preparation runs in a task of its own, finished however the
+    /// start request ends.
+    pub fn shared(self) -> Arc<Self> {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
+            ..self
+        })
+    }
+
     pub fn new(
         agent_service: Arc<dyn AgentLifecycleService>,
         volume_service: Arc<dyn VolumeService>,
@@ -1123,6 +1157,7 @@ impl StandardExecutionService {
             run_profiles: std::sync::OnceLock::new(),
             run_repositories: std::sync::OnceLock::new(),
             run_trees: std::sync::OnceLock::new(),
+            this: std::sync::Weak::new(),
             tool_router: None,
             cortex_client: None,
             rate_limit_enforcer: None,
@@ -6071,7 +6106,8 @@ mod tests {
             Arc::new(InMemoryExecutionRepository::new()),
             Arc::new(EventBus::with_default_capacity()),
             Arc::new(crate::domain::node_config::NodeConfigManifest::default()),
-        );
+        )
+        .shared();
         let repositories = RecordingRunRepositories::new(None);
         service.set_repositories(repositories.clone());
 
@@ -6133,7 +6169,8 @@ mod tests {
             Arc::new(InMemoryExecutionRepository::new()),
             event_bus,
             Arc::new(crate::domain::node_config::NodeConfigManifest::default()),
-        );
+        )
+        .shared();
         let repositories = RecordingRunRepositories::new(None);
         service.set_repositories(repositories.clone());
 
@@ -6216,7 +6253,8 @@ mod tests {
             Arc::new(InMemoryExecutionRepository::new()),
             Arc::new(EventBus::with_default_capacity()),
             Arc::new(crate::domain::node_config::NodeConfigManifest::default()),
-        );
+        )
+        .shared();
         let repositories = RecordingRunRepositories::new(None);
         service.set_repositories(repositories.clone());
 
@@ -6283,8 +6321,34 @@ mod tests {
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
     }
 
+    /// The record of `id` once it has `Failed`, within 10 seconds: a run's
+    /// preparation runs after its start answered.
+    async fn failed_record(
+        service: &StandardExecutionService,
+        tenant_id: &CoreTenantId,
+        id: ExecutionId,
+    ) -> Execution {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let record = service
+                .get_execution_for_tenant(tenant_id, id)
+                .await
+                .unwrap_or_else(|e| panic!("the execution {id} has no record: {e}"));
+            if record.status == ExecutionStatus::Failed {
+                return record;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the execution {id} stayed {:?}",
+                record.status
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     /// G4: a run whose start fails after its repositories were prepared
-    /// releases them (here, no image can be resolved for the agent).
+    /// releases them (here, no image can be resolved for the agent), and
+    /// the run is `Failed`.
     #[tokio::test]
     async fn the_hold_is_released_when_the_run_fails() {
         let tenant_id = CoreTenantId::consumer();
@@ -6294,21 +6358,21 @@ mod tests {
         agent.manifest.spec.runtime.version = Some("3.11".to_string());
         let (service, runtime, _execution_repo, _event_bus) =
             refusal_service(&tenant_id, &[&agent], &[]).await;
+        let service = service.shared();
         let repositories = RecordingRunRepositories::new(None);
         service.set_repositories(repositories.clone());
 
-        let started = service
+        let id = service
             .start_execution(
                 agent.id,
                 repositories_input(),
                 "test-ctx".to_string(),
                 Some(&repository_person()),
             )
-            .await;
-        assert!(
-            started.is_err(),
-            "the run started with no image: {started:?}"
-        );
+            .await
+            .unwrap_or_else(|e| panic!("the start did not answer its execution: {e}"));
+        failed_record(&service, &tenant_id, id).await;
+
         let prepared: Vec<uuid::Uuid> = repositories
             .prepared
             .lock()
@@ -6324,20 +6388,22 @@ mod tests {
         assert_eq!(runtime.spawned.lock().unwrap().len(), 0);
     }
 
-    /// G3: a refusal of the run's repositories refuses the start in its own
-    /// words, and nothing is saved, started or spawned.
+    /// G3: a refusal of the run's repositories, met after the start
+    /// answered, fails the run in the refusal's own words: its record
+    /// `Failed` with the sentence, `ExecutionFailed` published with it, and
+    /// nothing spawned.
     #[tokio::test]
-    async fn a_refused_repository_refuses_the_start_and_nothing_starts() {
+    async fn a_refused_repository_fails_the_run_in_its_words_and_nothing_spawns() {
         const SENTENCE: &str = "repository '7d1c2b3a' is not one of yours";
         let tenant_id = CoreTenantId::consumer();
         let agent = make_agent("fixer", None, None);
-        let (service, runtime, execution_repo, event_bus) =
+        let (service, runtime, _execution_repo, event_bus) =
             refusal_service(&tenant_id, &[&agent], &[]).await;
+        let service = service.shared();
         service.set_repositories(RecordingRunRepositories::new(Some(SENTENCE)));
         let mut events = event_bus.subscribe();
 
-        let mut complaints = Vec::new();
-        match service
+        let id = service
             .start_execution(
                 agent.id,
                 repositories_input(),
@@ -6345,25 +6411,35 @@ mod tests {
                 Some(&repository_person()),
             )
             .await
-        {
-            Ok(id) => complaints.push(format!("the run started as {id}")),
-            Err(e) => {
-                if e.to_string() != format!("Execution refused: {SENTENCE}") {
-                    complaints.push(format!("the start answered \"{e}\""));
+            .unwrap_or_else(|e| panic!("the start did not answer its execution: {e}"));
+        let record = failed_record(&service, &tenant_id, id).await;
+
+        assert_eq!(record.error.as_deref(), Some(SENTENCE));
+        let mut failed_with = None;
+        while let Ok(event) = events.try_recv() {
+            if let crate::infrastructure::event_bus::DomainEvent::Execution(
+                ExecutionEvent::ExecutionFailed {
+                    execution_id,
+                    reason,
+                    ..
+                },
+            ) = event
+            {
+                if execution_id == id {
+                    failed_with = Some(reason);
                 }
             }
         }
-        complaints.extend(
-            left_behind(
-                &tenant_id,
-                agent.id,
-                &execution_repo,
-                &mut events,
-                runtime.as_ref(),
-            )
-            .await,
+        assert_eq!(
+            failed_with.as_deref(),
+            Some(SENTENCE),
+            "ExecutionFailed was not published with the sentence"
         );
-        assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+        assert_eq!(
+            runtime.spawned.lock().unwrap().len(),
+            0,
+            "a container was spawned"
+        );
     }
 
     /// G3: a reserved `repositories` of any other shape is refused at both
@@ -6645,6 +6721,7 @@ mod tests {
         let agent = make_agent("fixer", None, None);
         let (service, runtime, gateway) =
             workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let service = service.shared();
         service.set_repositories(RecordingRunRepositories::new(None));
 
         let id = service
@@ -8790,6 +8867,112 @@ impl StandardExecutionService {
         )
         .await?;
 
+        let rest = StartRest {
+            tenant_id: tenant_id.clone(),
+            agent,
+            agent_id,
+            caller_outputs,
+            seal_security_context,
+            workspace_volume_id,
+            workspace_volume_mount_path,
+            workspace_remote_path,
+            workflow_execution_id,
+            persisted_input,
+            runtime_input,
+            program_files,
+            program_input,
+            max_retries,
+            execution,
+            identity: identity.cloned(),
+        };
+        // A root agent execution whose run is given repositories prepares
+        // them first: a URL's clone, each work branch checked out, which
+        // take as long as the repositories do. That runs in a task of its
+        // own, after the record is saved, so the start answers the
+        // execution's id at once and a caller that stops waiting never cuts
+        // a preparation short; a preparation that fails fails the execution
+        // with its reason.
+        let prepares_repositories = workflow_execution_id.is_none()
+            && !Self::requested_repositories(&rest.execution.input)?.is_empty();
+        if !prepares_repositories {
+            self.finish_start(rest).await?;
+            return Ok(execution_id);
+        }
+        let Some(this) = self.this.upgrade() else {
+            return Err(anyhow!("the execution service was not shared"));
+        };
+        self.repository
+            .save_for_tenant(&tenant_id, &rest.execution)
+            .await?;
+        tokio::spawn(async move {
+            if let Err(e) = this.finish_start(rest).await {
+                this.fail_unstarted(&tenant_id, execution_id, agent_id, &e)
+                    .await;
+            }
+        });
+        Ok(execution_id)
+    }
+
+    /// Ends an execution whose start failed after its record was saved (its
+    /// run's preparation, or anything after it, before the supervisor took
+    /// it): `Failed` with the reason, and `ExecutionFailed` published, which
+    /// also releases the run's repositories (AEGIS ADR-136 G4).
+    async fn fail_unstarted(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: ExecutionId,
+        agent_id: AgentId,
+        error: &anyhow::Error,
+    ) {
+        let reason = match error.downcast_ref::<ExecutionError>() {
+            Some(ExecutionError::Refused(sentence)) => sentence.clone(),
+            _ => error.to_string(),
+        };
+        tracing::warn!(%execution_id, %reason, "an execution's start failed after its record was saved");
+        let Some(mut execution) =
+            unfinished_execution(self.repository.as_ref(), tenant_id, execution_id).await
+        else {
+            return;
+        };
+        execution.fail(reason.clone());
+        if let Err(e) = self.repository.save_for_tenant(tenant_id, &execution).await {
+            tracing::error!(%execution_id, error = %e, "the failed start could not be recorded");
+        }
+        self.event_bus
+            .publish_execution_event(ExecutionEvent::ExecutionFailed {
+                execution_id,
+                agent_id,
+                reason,
+                total_iterations: 0,
+                failed_at: Utc::now(),
+            });
+    }
+
+    /// The start of an execution from its run's repositories on: prepared
+    /// (or mounted, for a workflow's agent state), recorded, its SEAL
+    /// session made and its container handed to the supervisor's task.
+    async fn finish_start(&self, rest: StartRest) -> Result<()> {
+        let StartRest {
+            tenant_id,
+            agent,
+            agent_id,
+            caller_outputs,
+            seal_security_context,
+            workspace_volume_id,
+            workspace_volume_mount_path,
+            workspace_remote_path,
+            workflow_execution_id,
+            persisted_input,
+            runtime_input,
+            program_files,
+            program_input,
+            max_retries,
+            mut execution,
+            identity,
+        } = rest;
+        let identity = identity.as_ref();
+        let execution_id = execution.id;
+
         // AEGIS ADR-136 G3 to G5: the run's repositories, before any record
         // or container. A root agent execution is its own run and prepares
         // them (checked, held, each work branch checked out); a workflow's
@@ -9696,7 +9879,7 @@ impl StandardExecutionService {
             }
         });
 
-        Ok(execution_id)
+        Ok(())
     }
 }
 

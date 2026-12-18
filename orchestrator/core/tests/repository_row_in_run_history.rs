@@ -13,6 +13,8 @@
 //! |---|---|
 //! | A workflow's agent state prepares the run's repository | `a_workflow_agent_states_repository_row_is_stored_under_the_state_and_the_run` |
 //! | A root agent run's row stays its own | `a_root_runs_repository_row_is_stored_under_its_execution_alone` |
+//! | A slow preparation: the start answers at once, the run prepared after | `a_root_run_is_started_at_once_and_prepared_in_its_own_time` |
+//! | A preparation that fails fails the execution with its reason | `a_root_run_whose_preparation_fails_is_failed_with_its_reason` |
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -26,7 +28,9 @@ use aegis_orchestrator_core::application::git_repo_service::{
 };
 use aegis_orchestrator_core::application::volume_manager::VolumeService;
 use aegis_orchestrator_core::domain::agent::Agent;
-use aegis_orchestrator_core::domain::execution::{ExecutionId, ExecutionInput, ExecutionStatus};
+use aegis_orchestrator_core::domain::execution::{
+    Execution, ExecutionId, ExecutionInput, ExecutionStatus,
+};
 use aegis_orchestrator_core::domain::git_repo::{default_work_branch, RunRepository, TreeReset};
 use aegis_orchestrator_core::domain::repository::{
     AgentRepository, RepositoryError, WorkflowExecutionRepository,
@@ -232,6 +236,20 @@ impl WorkflowExecutionRepository for WorkflowRows {
 struct OneRepository {
     volume: VolumeId,
     prepared: Mutex<Vec<uuid::Uuid>>,
+    /// How the next preparation goes.
+    preparing: Mutex<Preparing>,
+}
+
+/// How a run's preparation goes.
+#[derive(Clone)]
+enum Preparing {
+    /// At once.
+    Now,
+    /// It says it started, then waits for a permit, as a work branch
+    /// checked out on a slow volume does.
+    Gated(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>),
+    /// Refused with this sentence.
+    Refused(&'static str),
 }
 
 impl OneRepository {
@@ -239,7 +257,12 @@ impl OneRepository {
         Arc::new(Self {
             volume: VolumeId::new(),
             prepared: Mutex::new(Vec::new()),
+            preparing: Mutex::new(Preparing::Now),
         })
+    }
+
+    fn preparing(&self, preparing: Preparing) {
+        *self.preparing.lock().unwrap() = preparing;
     }
 
     /// The run was prepared before its first agent state started, as a
@@ -258,6 +281,17 @@ impl RunRepositories for OneRepository {
         run: uuid::Uuid,
         entries: &[RunRepository],
     ) -> Result<Vec<RunRepository>, RunRepositoryError> {
+        let preparing = self.preparing.lock().unwrap().clone();
+        match preparing {
+            Preparing::Now => {}
+            Preparing::Gated(started, release) => {
+                started.notify_one();
+                release.acquire().await.expect("the gate is open").forget();
+            }
+            Preparing::Refused(sentence) => {
+                return Err(RunRepositoryError::Refused(sentence.to_string()));
+            }
+        }
         self.prepared.lock().unwrap().push(run);
         Ok(entries
             .iter()
@@ -421,7 +455,7 @@ impl VolumeService for NoVolumes {
 /// The execution service, its bus with the persister listening, the
 /// workflow executions and their rows, and the agent a state runs.
 struct Start {
-    executions: StandardExecutionService,
+    executions: Arc<StandardExecutionService>,
     rows: Arc<WorkflowRows>,
     repositories: Arc<OneRepository>,
     tenant: TenantId,
@@ -464,7 +498,8 @@ spec:
             bus,
             Arc::new(aegis_orchestrator_core::domain::node_config::NodeConfigManifest::default()),
         )
-        .with_workflow_executions(rows.clone());
+        .with_workflow_executions(rows.clone())
+        .shared();
         let repositories = OneRepository::new();
         executions.set_repositories(repositories.clone() as Arc<dyn RunRepositories>);
 
@@ -519,6 +554,50 @@ spec:
             "binding_id": BINDING,
             "branch": default_work_branch(run),
         }])
+    }
+
+    /// A root run's start with one repository, as it answered.
+    async fn try_start_root(&self) -> anyhow::Result<ExecutionId> {
+        self.executions
+            .start_execution(
+                self.agent.id,
+                ExecutionInput {
+                    intent: Some("analyze".to_string()),
+                    input: serde_json::json!({
+                        "tenant_id": self.tenant.as_str(),
+                        "repositories": [{ "binding_id": BINDING }],
+                    }),
+                    workspace_volume_id: None,
+                    workspace_volume_mount_path: None,
+                    workspace_remote_path: None,
+                    workflow_execution_id: None,
+                    attachments: Vec::new(),
+                },
+                "aegis-system-operator".to_string(),
+                None,
+            )
+            .await
+    }
+
+    /// The execution's record, once `ready` says it is, within 10 seconds.
+    async fn record_when(&self, id: ExecutionId, ready: impl Fn(&Execution) -> bool) -> Execution {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let record = self
+                .executions
+                .get_execution_for_tenant(&self.tenant, id)
+                .await
+                .unwrap_or_else(|e| panic!("the execution {id} has no record: {e}"));
+            if ready(&record) {
+                return record;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the execution {id} stayed {:?}",
+                record.status
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     /// Start the agent with `input`, under `workflow_execution_id` when it
@@ -628,5 +707,68 @@ async fn a_root_runs_repository_row_is_stored_under_its_execution_alone() {
         prepared,
         vec![root],
         "the root run's repository row is not stored under its execution alone"
+    );
+}
+
+/// Run #519 of 2026-12-12: a run naming a repository by URL with its full
+/// history waited for its work branch to be checked out, about twelve
+/// minutes on its volume, inside the start request; the caller's call timed
+/// out first, the preparation was cut short with the request, and no run
+/// started. The start now answers the execution's id at once and the run is
+/// prepared in its own time.
+#[tokio::test]
+async fn a_root_run_is_started_at_once_and_prepared_in_its_own_time() {
+    let fx = Start::new().await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    fx.repositories
+        .preparing(Preparing::Gated(started.clone(), release.clone()));
+
+    let answered =
+        tokio::time::timeout(std::time::Duration::from_secs(5), fx.try_start_root()).await;
+    let root = match answered {
+        Ok(Ok(root)) => root,
+        Ok(Err(e)) => panic!("the start was refused: {e}"),
+        Err(_) => panic!("the start waited for its run's preparation"),
+    };
+    started.notified().await;
+    let record = fx.record_when(root, |_| true).await;
+    assert_eq!(
+        record.status,
+        ExecutionStatus::Pending,
+        "the run is not pending while it is prepared"
+    );
+
+    release.add_permits(1);
+    fx.rows.wait_for(root, 2).await;
+    assert!(
+        fx.rows
+            .types_under(root)
+            .contains(&"repository_prepared".to_string()),
+        "the run was not prepared after its start answered: {:?}",
+        fx.rows.types_under(root)
+    );
+}
+
+/// A preparation that fails after the start answered fails the execution,
+/// with the preparation's own sentence.
+#[tokio::test]
+async fn a_root_run_whose_preparation_fails_is_failed_with_its_reason() {
+    let fx = Start::new().await;
+    const REASON: &str = "repository 'app' is not ready (cloning)";
+    fx.repositories.preparing(Preparing::Refused(REASON));
+
+    let root = fx
+        .try_start_root()
+        .await
+        .unwrap_or_else(|e| panic!("the start was refused, not failed: {e}"));
+
+    let record = fx
+        .record_when(root, |r| r.status == ExecutionStatus::Failed)
+        .await;
+    assert_eq!(
+        record.error.as_deref(),
+        Some(REASON),
+        "the failed execution does not carry its preparation's reason"
     );
 }

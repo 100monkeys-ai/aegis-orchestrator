@@ -2034,7 +2034,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     execution_service_builder = execution_service_builder
         .with_seal_session_precreation(seal_gateway_client, token_issuer.clone());
 
-    let execution_service = Arc::new(execution_service_builder);
+    let execution_service = execution_service_builder.shared();
     execution_ownership.on_fenced(execution_service.fence_handler())?;
     // Wire the self-reference so judge agents can be spawned as child executions (ADR-016).
     execution_service.set_child_execution_service(execution_service.clone());
