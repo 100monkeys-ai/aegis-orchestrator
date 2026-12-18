@@ -636,8 +636,12 @@ spec:
 
   grpc_auth:
     enabled: true
-    exempt_methods:
-      - "/aegis.orchestrator.v1.Health/Check"
+    # Methods served without a token, each as the full path gRPC serves it
+    # at: "/aegis.runtime.v1.AegisRuntime/<Method>" (main service) or
+    # "/aegis.cluster.v1.NodeClusterService/<Method>" (cluster service). An
+    # entry in any other form matches nothing. grpc.health.v1.Health is
+    # always served without a token and needs no entry.
+    exempt_methods: []
   #
   # seal_gateway:
   #   # https: dialled over TLS, the gateway's certificate verified. A call

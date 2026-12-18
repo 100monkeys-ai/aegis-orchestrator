@@ -42,9 +42,16 @@ use crate::presentation::metrics_middleware::GrpcMetricsLayer;
 // Generated protobuf code lives in infrastructure::aegis_runtime_proto (ADR-042)
 // so that both the server and the CortexGrpcClient client share the same Rust types.
 use crate::infrastructure::aegis_runtime_proto::aegis_runtime_server::{
-    AegisRuntime, AegisRuntimeServer,
+    AegisRuntime, AegisRuntimeServer, SERVICE_NAME as AEGIS_RUNTIME_SERVICE,
 };
 use crate::infrastructure::aegis_runtime_proto::*;
+
+/// The path gRPC serves an AegisRuntime RPC at, `/<package>.<Service>/<Method>`,
+/// built from the service name tonic generates from the proto, so it is the
+/// path a caller dials and the one `spec.grpc_auth.exempt_methods` matches.
+fn method_path(method: &str) -> String {
+    format!("/{AEGIS_RUNTIME_SERVICE}/{method}")
+}
 
 /// Normalizes the maximum number of attempts for running a container step.
 /// Treats `0` (the proto3 default for unset fields) as `1`, since at least
@@ -255,13 +262,16 @@ impl AegisRuntimeService {
     ///
     /// For service-account callers, the `x-tenant-id` delegation is applied
     /// on top of the interceptor-derived value via `tenant_id_from_request`.
+    ///
+    /// `method` is the RPC's name as the proto declares it (`ExecuteAgent`);
+    /// the path checked against `exempt_methods` is [`method_path`] of it.
     async fn authorize<T>(
         &self,
         request: &Request<T>,
         method: &str,
     ) -> Result<Option<(UserIdentity, TenantId, ScopeGuard)>, Status> {
         if let Some(interceptor) = &self.grpc_auth {
-            return validate_grpc_request(interceptor, request, method).await;
+            return validate_grpc_request(interceptor, request, &method_path(method)).await;
         }
 
         Ok(None)
@@ -340,9 +350,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<ExecuteAgentRequest>,
     ) -> Result<Response<Self::ExecuteAgentStream>, Status> {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/ExecuteAgent")
-            .await?;
+        let auth = self.authorize(&request, "ExecuteAgent").await?;
         let (identity, tenant_id, scope_guard) = match auth {
             Some((id, tid, sg)) => {
                 // For service accounts, apply x-tenant-id delegation on top of the
@@ -661,9 +669,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<ExecuteSystemCommandRequest>,
     ) -> Result<Response<ExecuteSystemCommandResponse>, Status> {
-        let _identity = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/ExecuteSystemCommand")
-            .await?;
+        let _identity = self.authorize(&request, "ExecuteSystemCommand").await?;
         let req = request.into_inner();
 
         // Execute command using tokio::process::Command
@@ -710,9 +716,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<ValidateRequest>,
     ) -> Result<Response<ValidateResponse>, Status> {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/ValidateWithJudges")
-            .await?;
+        let auth = self.authorize(&request, "ValidateWithJudges").await?;
         let tenant_id = match auth {
             Some((_id, tid, _sg)) => tid,
             None => Self::tenant_id_from_request(None, &request),
@@ -827,9 +831,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<AttestAgentRequest>,
     ) -> Result<Response<AttestAgentResponse>, Status> {
-        let _identity = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/AttestAgent")
-            .await?;
+        let _identity = self.authorize(&request, "AttestAgent").await?;
         let req = request.into_inner();
 
         let attestation_service = self.attestation_service.as_ref().ok_or_else(|| {
@@ -871,9 +873,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<InvokeToolRequest>,
     ) -> Result<Response<InvokeToolResponse>, Status> {
-        let _identity = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/InvokeTool")
-            .await?;
+        let _identity = self.authorize(&request, "InvokeTool").await?;
 
         // The SEAL protocol requires 'protocol' and 'timestamp' fields for replay
         // protection and canonical signing (ADR-035 §3). The current protobuf schema
@@ -890,9 +890,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<IngestStimulusRequest>,
     ) -> Result<Response<IngestStimulusResponse>, Status> {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/IngestStimulus")
-            .await?;
+        let auth = self.authorize(&request, "IngestStimulus").await?;
         let (identity, tenant_id, scope_guard) = match auth {
             Some((id, tid, sg)) => {
                 let effective_tid = Self::tenant_id_from_request(Some(&id), &request);
@@ -943,9 +941,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<ExecuteContainerRunRequest>,
     ) -> Result<Response<ExecuteContainerRunResponse>, Status> {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/ExecuteContainerRun")
-            .await?;
+        let auth = self.authorize(&request, "ExecuteContainerRun").await?;
         // The tenant the step's run is read in (AEGIS ADR-141 F6): a
         // service account's delegation, by `x-tenant-id` or else the
         // request's own `tenant_id`; any other caller's own tenant.
@@ -1105,9 +1101,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<RunRepositoryActionRequest>,
     ) -> Result<Response<RunRepositoryActionResponse>, Status> {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/RunRepositoryAction")
-            .await?;
+        let auth = self.authorize(&request, "RunRepositoryAction").await?;
         let tenant_id = Self::step_tenant(auth, &request, "");
         let req = request.into_inner();
         let run = uuid::Uuid::parse_str(&req.workflow_execution_id).map_err(|e| {
@@ -1136,9 +1130,7 @@ impl AegisRuntime for AegisRuntimeService {
         request: Request<crate::infrastructure::aegis_runtime_proto::RunHostActionRequest>,
     ) -> Result<Response<crate::infrastructure::aegis_runtime_proto::RunHostActionResponse>, Status>
     {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/RunHostAction")
-            .await?;
+        let auth = self.authorize(&request, "RunHostAction").await?;
         let tenant_id = Self::step_tenant(auth, &request, "");
         let req = request.into_inner();
         let run = uuid::Uuid::parse_str(&req.workflow_execution_id).map_err(|e| {
@@ -1172,9 +1164,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<RunImageGenerateRequest>,
     ) -> Result<Response<RunImageGenerateResponse>, Status> {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/RunImageGenerate")
-            .await?;
+        let auth = self.authorize(&request, "RunImageGenerate").await?;
         let tenant_id = Self::step_tenant(auth, &request, "");
         let req = request.into_inner();
         let run = uuid::Uuid::parse_str(&req.workflow_execution_id).map_err(|e| {
@@ -1201,9 +1191,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<SearchAgentsRequest>,
     ) -> Result<Response<SearchAgentsResponse>, Status> {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/SearchAgents")
-            .await?;
+        let auth = self.authorize(&request, "SearchAgents").await?;
         let (identity, tenant_id, scope_guard) = match auth {
             Some((id, _tid, sg)) => {
                 let effective_tid = Self::tenant_id_from_request(Some(&id), &request);
@@ -1285,9 +1273,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<SearchWorkflowsRequest>,
     ) -> Result<Response<SearchWorkflowsResponse>, Status> {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/SearchWorkflows")
-            .await?;
+        let auth = self.authorize(&request, "SearchWorkflows").await?;
         let (identity, tenant_id, scope_guard) = match auth {
             Some((id, _tid, sg)) => {
                 let effective_tid = Self::tenant_id_from_request(Some(&id), &request);
@@ -1365,9 +1351,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<CreateWorkspaceVolumeRequest>,
     ) -> Result<Response<CreateWorkspaceVolumeResponse>, Status> {
-        let _identity = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/CreateWorkspaceVolume")
-            .await?;
+        let _identity = self.authorize(&request, "CreateWorkspaceVolume").await?;
         let req = request.into_inner();
 
         let execution_id =
@@ -1454,9 +1438,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<DestroyWorkspaceVolumeRequest>,
     ) -> Result<Response<DestroyWorkspaceVolumeResponse>, Status> {
-        let _identity = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/DestroyWorkspaceVolume")
-            .await?;
+        let _identity = self.authorize(&request, "DestroyWorkspaceVolume").await?;
         let req = request.into_inner();
 
         if req.volume_id.is_empty() {
@@ -1536,9 +1518,7 @@ impl AegisRuntime for AegisRuntimeService {
         // string, which the Cortex service treats as "global") and read
         // patterns belonging to other tenants. Mirrors the SEAL-side fix
         // landed in 9a13cf4 — gRPC Cortex proxy was missed.
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/QueryCortexPatterns")
-            .await?;
+        let auth = self.authorize(&request, "QueryCortexPatterns").await?;
         let authenticated_tenant = match auth {
             Some((id, tid, _)) => {
                 let effective_tid = Self::tenant_id_from_request(Some(&id), &request);
@@ -1616,9 +1596,7 @@ impl AegisRuntime for AegisRuntimeService {
         // ADR-097: same shape as `query_cortex_patterns` — bind any
         // caller-supplied `req.tenant_id` to the authenticated tenant before
         // forwarding to Cortex.
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/StoreCortexPattern")
-            .await?;
+        let auth = self.authorize(&request, "StoreCortexPattern").await?;
         let authenticated_tenant = match auth {
             Some((id, tid, _)) => {
                 let effective_tid = Self::tenant_id_from_request(Some(&id), &request);
@@ -1688,9 +1666,7 @@ impl AegisRuntime for AegisRuntimeService {
         // handlers, and it acts in the tenant it delegates to by
         // `x-tenant-id`. The body's `tenant_id` is never trusted on its own:
         // one that names any other tenant is refused.
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/InvokeOutputHandler")
-            .await?;
+        let auth = self.authorize(&request, "InvokeOutputHandler").await?;
         let derived_tenant = match &auth {
             Some((identity, _, _)) => {
                 if !matches!(identity.identity_kind, IdentityKind::ServiceAccount { .. }) {
@@ -3826,7 +3802,7 @@ mod tests {
             }
         }
 
-        fn tenant_a_identity() -> UserIdentity {
+        pub(super) fn tenant_a_identity() -> UserIdentity {
             let tenant_a =
                 TenantId::for_consumer_user("user-a-sub").expect("tenant A construction");
             UserIdentity {
@@ -4122,8 +4098,9 @@ mod tests {
     /// `impl AegisRuntime for AegisRuntimeService` block out of this file,
     /// lists every method in it (the compiler guarantees that is every RPC of
     /// the service), and fails, naming each offender, unless every method
-    /// calls `self.authorize(&request, "/aegis.v1.AegisRuntime/<Method>")`
-    /// with its own path before it consumes the request.
+    /// calls `self.authorize(&request, "<Method>")` with its own RPC name
+    /// before it consumes the request. `aegis_runtime_served_paths` proves
+    /// each such name is a method the generated server really serves.
     mod aegis_runtime_auth_guard {
         /// This file reduced to code: comments dropped, whitespace collapsed
         /// (one space kept only between two identifier characters), string
@@ -4294,7 +4271,7 @@ mod tests {
             panic!("unbalanced braces from {open}");
         }
 
-        fn pascal_case(snake: &str) -> String {
+        pub(super) fn pascal_case(snake: &str) -> String {
             snake
                 .split('_')
                 .map(|part| {
@@ -4308,7 +4285,7 @@ mod tests {
         }
 
         /// Every method of the AegisRuntime impl, with its body.
-        fn aegis_runtime_methods(source: &str) -> Vec<(String, Vec<(char, bool)>)> {
+        pub(super) fn aegis_runtime_methods(source: &str) -> Vec<(String, Vec<(char, bool)>)> {
             let code = normalized(source);
             let header = "impl AegisRuntime for AegisRuntimeService{";
             let start = find_code(&code, header, 0).expect("the AegisRuntime impl block");
@@ -4369,10 +4346,7 @@ mod tests {
 
             let mut offenders = Vec::new();
             for (name, body) in &methods {
-                let call = format!(
-                    "self.authorize(&request,\"/aegis.v1.AegisRuntime/{}\"",
-                    pascal_case(name)
-                );
+                let call = format!("self.authorize(&request,\"{}\")", pascal_case(name));
                 match find_code(body, &call, 0) {
                     None => offenders.push(format!("{name}: never calls {call})")),
                     Some(at) => {
@@ -4389,6 +4363,174 @@ mod tests {
             assert!(
                 offenders.is_empty(),
                 "every AegisRuntime method must authorize its caller (security-audits/016); offenders:\n  {}",
+                offenders.join("\n  ")
+            );
+        }
+    }
+
+    /// security-audits/016 §7: the method string `authorize` matches against
+    /// `spec.grpc_auth.exempt_methods` must be the path the server really
+    /// serves. These tests run the real server in process and dial each RPC
+    /// of the `impl AegisRuntime` block (the compiler holds that block to
+    /// exactly the generated service's RPCs) at
+    /// `/<generated SERVICE_NAME>/<Method>`, so a method the generated server
+    /// does not serve answers Unimplemented and fails them.
+    mod aegis_runtime_served_paths {
+        use super::aegis_runtime_auth_guard::{aegis_runtime_methods, pascal_case};
+        use super::cortex_proxy_tenant_isolation::{tenant_a_identity, StaticIdentityProvider};
+        use super::*;
+        use crate::domain::node_config::GrpcAuthConfig;
+        use tonic::codegen::http::uri::PathAndQuery;
+
+        /// Every AegisRuntime RPC, by the name its `impl` method is
+        /// PascalCased to.
+        fn served_methods() -> Vec<String> {
+            let methods: Vec<String> = aegis_runtime_methods(include_str!("server.rs"))
+                .into_iter()
+                .map(|(name, _)| pascal_case(&name))
+                .collect();
+            assert!(methods.len() >= 17, "lost the impl block: {methods:?}");
+            methods
+        }
+
+        /// The served path, built here from the generated name, independent
+        /// of `method_path`.
+        fn served_path(method: &str) -> String {
+            format!(
+                "/{}/{method}",
+                crate::infrastructure::aegis_runtime_proto::aegis_runtime_server::SERVICE_NAME
+            )
+        }
+
+        /// Start the main gRPC server with grpc_auth on and `exempt` exempt.
+        async fn serve(
+            exempt: Vec<String>,
+        ) -> (tonic::transport::Channel, tokio::sync::oneshot::Sender<()>) {
+            let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+                execution_id: ExecutionId::new(),
+                stream_events: vec![],
+                persisted_execution: None,
+                tenant_lookups: Mutex::new(Vec::new()),
+            });
+            let validation_service = test_validation_service(execution_service.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind an ephemeral loopback port");
+            let addr = listener.local_addr().expect("local_addr");
+            let config = GrpcServerConfig {
+                addr,
+                execution_service,
+                validation_service,
+                grpc_auth: Some(GrpcIamAuthInterceptor::new(
+                    Arc::new(StaticIdentityProvider {
+                        identity: tenant_a_identity(),
+                    }),
+                    &GrpcAuthConfig {
+                        enabled: true,
+                        exempt_methods: exempt,
+                    },
+                )),
+                attestation_service: None,
+                tool_invocation_service: None,
+                cortex_client: None,
+                run_container_step_use_case: None,
+                agent_service: None,
+                stimulus_service: None,
+                discovery_service: None,
+                volume_service: None,
+                output_handler_service: None,
+                fsal: None,
+                fuse_mount_client: None,
+                readiness: vec![],
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = serve_grpc_server(config, listener, Duration::from_millis(25), async {
+                    let _ = rx.await;
+                })
+                .await;
+            });
+            let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
+                .expect("valid URI")
+                .connect()
+                .await
+                .expect("connect to the main gRPC server");
+            (channel, tx)
+        }
+
+        /// Dial `path` with an empty message and no credential. `None` when
+        /// the call is still running after a few seconds: it got past the
+        /// auth gate, which answers at once.
+        async fn dial(channel: tonic::transport::Channel, path: &str) -> Option<tonic::Code> {
+            let mut grpc = tonic::client::Grpc::new(channel);
+            grpc.ready().await.expect("channel ready");
+            let path = PathAndQuery::try_from(path.to_string()).expect("a path");
+            let codec = tonic_prost::ProstCodec::<(), ()>::default();
+            let call = grpc.unary(Request::new(()), path, codec);
+            match timeout(Duration::from_secs(5), call).await {
+                Ok(Ok(_)) => Some(tonic::Code::Ok),
+                Ok(Err(status)) => Some(status.code()),
+                Err(_) => None,
+            }
+        }
+
+        #[test]
+        fn method_path_is_the_served_path() {
+            assert_eq!(
+                crate::infrastructure::aegis_runtime_proto::aegis_runtime_server::SERVICE_NAME,
+                "aegis.runtime.v1.AegisRuntime",
+                "the Temporal worker dials aegis.runtime.v1.AegisRuntime"
+            );
+            for method in served_methods() {
+                assert_eq!(method_path(&method), served_path(&method));
+            }
+        }
+
+        /// Every RPC is served at `/<SERVICE_NAME>/<Method>` and refuses a
+        /// caller with no token there; a method the service does not have
+        /// answers Unimplemented, so the probe tells the two apart.
+        #[tokio::test]
+        async fn every_aegis_runtime_method_is_served_and_gated_at_its_path() {
+            let (channel, _stop) = serve(vec![]).await;
+            assert_eq!(
+                dial(channel.clone(), &served_path("NoSuchMethod")).await,
+                Some(tonic::Code::Unimplemented),
+                "an unserved path must answer Unimplemented"
+            );
+            let mut offenders = Vec::new();
+            for method in served_methods() {
+                let got = dial(channel.clone(), &served_path(&method)).await;
+                if got != Some(tonic::Code::Unauthenticated) {
+                    offenders.push(format!("{method}: {got:?}"));
+                }
+            }
+            assert!(
+                offenders.is_empty(),
+                "every served AegisRuntime method must refuse a caller with no token; offenders:\n  {}",
+                offenders.join("\n  ")
+            );
+        }
+
+        /// An `exempt_methods` entry written as the served path exempts that
+        /// method: the call gets past the auth gate for every RPC.
+        #[tokio::test]
+        async fn exempting_the_served_path_exempts_the_method() {
+            let methods = served_methods();
+            let (channel, _stop) = serve(methods.iter().map(|m| served_path(m)).collect()).await;
+            let mut offenders = Vec::new();
+            for method in &methods {
+                let got = dial(channel.clone(), &served_path(method)).await;
+                if matches!(
+                    got,
+                    Some(tonic::Code::Unauthenticated | tonic::Code::Unimplemented)
+                ) && !(method == "InvokeTool" && got == Some(tonic::Code::Unimplemented))
+                {
+                    offenders.push(format!("{method}: {got:?}"));
+                }
+            }
+            assert!(
+                offenders.is_empty(),
+                "an exempt_methods entry naming the served path must exempt the method; offenders:\n  {}",
                 offenders.join("\n  ")
             );
         }

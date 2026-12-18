@@ -3,8 +3,11 @@
 //! # IAM/OIDC gRPC Auth Interceptor (ADR-041)
 //!
 //! Tonic interceptor that validates IAM/OIDC Bearer JWTs on incoming gRPC calls.
-//! Exempted methods (e.g. inner loop channels) are configured via
-//! `spec.grpc_auth.exempt_methods` in `aegis-config.yaml`.
+//! Exempted methods are configured via `spec.grpc_auth.exempt_methods` in
+//! `aegis-config.yaml`, each as the full path gRPC serves the method at,
+//! `/<package>.<Service>/<Method>`: `/aegis.runtime.v1.AegisRuntime/<Method>`
+//! for the main service, `/aegis.cluster.v1.NodeClusterService/<Method>` for
+//! the cluster service. An entry in any other form matches nothing.
 //!
 //! When authentication succeeds, the resolved [`UserIdentity`] is inserted into
 //! the request's extensions so downstream handlers can access it.
@@ -216,7 +219,7 @@ mod tests {
     fn test_config() -> GrpcAuthConfig {
         GrpcAuthConfig {
             enabled: true,
-            exempt_methods: vec!["/aegis.v1.InnerLoop/Generate".to_string()],
+            exempt_methods: vec!["/aegis.runtime.v1.AegisRuntime/IngestStimulus".to_string()],
         }
     }
 
@@ -227,8 +230,8 @@ mod tests {
         let config = test_config();
         let exempt: HashSet<String> = config.exempt_methods.iter().cloned().collect();
 
-        assert!(exempt.contains("/aegis.v1.InnerLoop/Generate"));
-        assert!(!exempt.contains("/aegis.v1.AegisRuntime/ExecuteAgent"));
+        assert!(exempt.contains("/aegis.runtime.v1.AegisRuntime/IngestStimulus"));
+        assert!(!exempt.contains("/aegis.runtime.v1.AegisRuntime/ExecuteAgent"));
     }
 
     #[tokio::test]

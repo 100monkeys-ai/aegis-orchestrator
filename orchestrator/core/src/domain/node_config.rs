@@ -2003,7 +2003,8 @@ pub struct GrpcAuthConfig {
     /// Whether gRPC JWT auth is enabled.
     #[serde(default)]
     pub enabled: bool,
-    /// Methods exempt from token auth (e.g. inner loop bootstrap channel).
+    /// Methods exempt from token auth, each the full path gRPC serves it at,
+    /// e.g. `/aegis.runtime.v1.AegisRuntime/IngestStimulus`. Empty by default.
     #[serde(default)]
     pub exempt_methods: Vec<String>,
 }
