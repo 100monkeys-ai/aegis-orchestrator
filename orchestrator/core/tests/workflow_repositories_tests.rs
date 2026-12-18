@@ -53,14 +53,18 @@ spec:
   initial_state: START
 {repositories}  states:
     START:
-      kind: System
-      command: "echo ok"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: "echo ok"
       transitions:
         - condition: always
           target: END
     END:
-      kind: System
-      command: "echo done"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: "echo done"
       transitions: []
 "#
     )

@@ -1048,9 +1048,11 @@ pub enum StateKind {
         output_handler: Option<crate::domain::output_handler::OutputHandlerConfig>,
     },
 
-    /// Execute system command
+    /// A shell command, which no workflow runs (security-audits/019). The
+    /// parse refuses it with [`SYSTEM_STATE_REFUSAL`]; a workflow stored
+    /// before that still reads, and its state fails when reached.
     System {
-        /// Shell command to execute
+        /// Shell command, never run
         command: String,
 
         /// Environment variables (supports templates)
@@ -1203,6 +1205,11 @@ pub enum StateKind {
         input: Option<String>,
     },
 }
+
+/// Why a `kind: System` state is refused: it ran its command with `sh -c`
+/// inside the orchestrator (security-audits/019). The parse, the
+/// orchestrator's `ExecuteSystemCommand` and the Temporal worker answer it.
+pub const SYSTEM_STATE_REFUSAL: &str = "kind: System is not supported: a workflow runs a command in a container. Write kind: ContainerRun with an image and a command, or kind: Action for the workflow's own operations.";
 
 // The closed set of actions (AEGIS ADR-142 A2): each is declared once, with
 // its arguments, what it needs and whether it touches the world. A later action

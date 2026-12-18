@@ -688,8 +688,10 @@ spec:
   initial_state: A
   states:
     A:
-      kind: System
-      command: "true"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: "true"
       transitions: []
 "#,
         )

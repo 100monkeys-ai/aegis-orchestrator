@@ -207,63 +207,20 @@ fn the_mapper_validates_the_args_templates() {
     );
 }
 
-/// A one-state manifest whose state `STEP` is `kind: System` with `command`
-/// written as a quoted YAML string.
-fn system_manifest(command: &str) -> String {
-    format!(
-        "apiVersion: 100monkeys.ai/v1\nkind: Workflow\nmetadata:\n  name: system-kind\n  version: \"1.0.0\"\nspec:\n  repositories: 1\n  initial_state: STEP\n  states:\n    STEP:\n      kind: System\n      command: \"{command}\"\n      transitions: []\n"
-    )
-}
-
+/// A System state is refused whatever its command, an action's name
+/// included: no workflow runs a shell command (security-audits/019).
 #[test]
-fn a_system_state_written_as_an_action_is_refused() {
-    for name in [
-        "update_blackboard",
-        "repository_diff",
-        "repository_commit",
-        "repository_land",
-    ] {
-        let sentence = refusal(&system_manifest(name));
+fn a_system_state_is_refused_whatever_its_command() {
+    for command in ["update_blackboard", "repository_land", "echo done"] {
+        let manifest = format!(
+            "apiVersion: 100monkeys.ai/v1\nkind: Workflow\nmetadata:\n  name: system-kind\n  version: \"1.0.0\"\nspec:\n  initial_state: STEP\n  states:\n    STEP:\n      kind: System\n      command: \"{command}\"\n      transitions: []\n"
+        );
+        let sentence = refusal(&manifest);
         assert!(
-            sentence.contains(&format!(
-                "a System state runs a shell command; '{name}' is an action: write kind: Action, action: {name}"
-            )),
-            "{name}: {sentence}"
+            sentence.contains(aegis_orchestrator_core::domain::workflow::SYSTEM_STATE_REFUSAL),
+            "{command}: {sentence}"
         );
     }
-}
-
-#[test]
-fn a_system_state_written_as_an_action_with_surrounding_whitespace_is_refused() {
-    let sentence = refusal(&system_manifest("  repository_land \\n"));
-    assert!(
-        sentence.contains(
-            "a System state runs a shell command; 'repository_land' is an action: write kind: Action, action: repository_land"
-        ),
-        "{sentence}"
-    );
-}
-
-#[test]
-fn a_system_command_that_is_a_template_is_not_refused_at_parse() {
-    // The rendered form is the worker's to refuse.
-    let workflow = parse(&system_manifest("update_blackboard {{ x }}"));
-    let kind = step_kind(&workflow);
-    assert_eq!(kind["kind"], "System", "{kind}");
-    assert_eq!(kind["command"], "update_blackboard {{ x }}", "{kind}");
-}
-
-#[test]
-fn an_ordinary_shell_command_still_parses() {
-    let workflow = parse(&system_manifest(
-        "cargo test --workspace && echo update_blackboard",
-    ));
-    let kind = step_kind(&workflow);
-    assert_eq!(kind["kind"], "System", "{kind}");
-    assert_eq!(
-        kind["command"], "cargo test --workspace && echo update_blackboard",
-        "{kind}"
-    );
 }
 
 #[test]

@@ -927,7 +927,7 @@ mod tests {
     }
 
     const AGENT_YAML: &str = "apiVersion: 100monkeys.ai/v1\nkind: Agent\nmetadata:\n  name: NAME\n  version: \"1.0.0\"\nspec:\n  runtime:\n    language: python\n    version: \"3.11\"\n  task:\n    instruction: Triage the inbox.\n";
-    const WORKFLOW_YAML: &str = "apiVersion: 100monkeys.ai/v1\nkind: Workflow\nmetadata:\n  name: email-inbox-triage\n  version: \"1.0.0\"\nspec:\n  initial_state: done\n  states:\n    done:\n      kind: System\n      command: echo done\n      transitions: []\n";
+    const WORKFLOW_YAML: &str = "apiVersion: 100monkeys.ai/v1\nkind: Workflow\nmetadata:\n  name: email-inbox-triage\n  version: \"1.0.0\"\nspec:\n  initial_state: done\n  states:\n    done:\n      kind: Action\n      action: update_blackboard\n      args:\n        note: done\n      transitions: []\n";
     const DEFAULT: &str = "  default_schedule:\n    cron: \"0 15 * * 1-5\"\n    timezone: Europe/Berlin\n    jitter_seconds: 600\n";
 
     /// Store an agent named `name` in the owner's tenant, recommending

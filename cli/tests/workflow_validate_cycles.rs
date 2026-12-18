@@ -30,8 +30,10 @@ spec:
         - condition: always
           target: VALIDATE
     VALIDATE:
-      kind: System
-      command: check
+      kind: Action
+      action: update_blackboard
+      args:
+        note: check
       transitions:
         - condition: exit_code_zero
           target: COMPLETE
@@ -46,8 +48,10 @@ spec:
         - condition: always
           target: GENERATE
     COMPLETE:
-      kind: System
-      command: finalize
+      kind: Action
+      action: update_blackboard
+      args:
+        note: finalize
       transitions: []
 "#;
 
@@ -69,16 +73,20 @@ spec:
         - condition: always
           target: TEST
     TEST:
-      kind: System
-      command: check
+      kind: Action
+      action: update_blackboard
+      args:
+        note: check
       transitions:
         - condition: exit_code_zero
           target: COMPLETE
         - condition: exit_code_non_zero
           target: CODE
     COMPLETE:
-      kind: System
-      command: finalize
+      kind: Action
+      action: update_blackboard
+      args:
+        note: finalize
       transitions: []
 "#;
 

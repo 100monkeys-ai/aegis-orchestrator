@@ -2026,8 +2026,10 @@ spec:
   initial_state: DRAW
   states:
     DRAW:
-      kind: System
-      command: "true"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: "true"
       transitions: []
 "#,
             )

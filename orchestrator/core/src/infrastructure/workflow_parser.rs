@@ -45,8 +45,10 @@
 //!         - condition: always
 //!           target: END
 //!     END:
-//!       kind: System
-//!       command: finalize
+//!       kind: Action
+//!       action: update_blackboard
+//!       args:
+//!         outcome: "done"
 //!       transitions: []
 //! ```
 
@@ -162,6 +164,9 @@ pub enum StateKindYaml {
         #[serde(default)]
         output_handler: Option<crate::domain::output_handler::OutputHandlerConfig>,
     },
+    /// Read only to be refused with its own sentence (security-audits/019);
+    /// the published schema has no System state.
+    #[schemars(skip)]
     System {
         command: String,
         #[serde(default)]
@@ -503,27 +508,12 @@ impl WorkflowParser {
                 pre_execution_validator,
                 output_handler,
             },
-            // A System state runs a shell command; one written as an action
-            // is refused (AEGIS ADR-142 A8). No action name carries `{{`, so a
-            // template command is never refused here: its rendered form is
-            // the worker's to refuse.
-            StateKindYaml::System {
-                command,
-                env,
-                workdir,
-            } => {
-                let written = command.trim();
-                if let Ok(action) = ActionName::from_literal(written) {
-                    let name = action.as_str();
-                    return Err(WorkflowParseError::ValidationError(format!(
-                        "a System state runs a shell command; '{name}' is an action: write kind: Action, action: {name}"
-                    )));
-                }
-                StateKind::System {
-                    command,
-                    env,
-                    workdir,
-                }
+            // No workflow runs a shell command in the orchestrator
+            // (security-audits/019).
+            StateKindYaml::System { .. } => {
+                return Err(WorkflowParseError::ValidationError(
+                    crate::domain::workflow::SYSTEM_STATE_REFUSAL.to_string(),
+                ))
             }
             // The action is a literal and its arguments are declared
             // (AEGIS ADR-142 A1, A2).
@@ -1013,8 +1003,10 @@ spec:
         - condition: always
           target: END
     END:
-      kind: System
-      command: echo "done"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo "done"
       transitions: []
 "#;
 
@@ -1047,8 +1039,10 @@ spec:
   initial_state: START
   states:
     START:
-      kind: System
-      command: echo
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo
       transitions: []
 "#;
 
@@ -1075,8 +1069,10 @@ spec:
   initial_state: START
   states:
     START:
-      kind: System
-      command: echo "hello"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo "hello"
       transitions: []
 "#;
 
@@ -1356,8 +1352,10 @@ spec:
         - condition: on_success
           target: DONE
     DONE:
-      kind: System
-      command: "echo done"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: "echo done"
       transitions: []
 "#;
         let workflow = WorkflowParser::parse_yaml(yaml).expect("Should parse Subworkflow YAML");
@@ -1415,8 +1413,10 @@ spec:
   initial_state: START
   states:
     START:
-      kind: System
-      command: echo "done"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo "done"
       transitions: []
 "#;
 
@@ -1459,8 +1459,10 @@ spec:
   initial_state: START
   states:
     START:
-      kind: System
-      command: echo "done"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo "done"
       transitions: []
 "#;
 
@@ -1495,8 +1497,10 @@ spec:
   initial_state: START
   states:
     START:
-      kind: System
-      command: echo "done"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo "done"
       transitions: []
 "#;
 

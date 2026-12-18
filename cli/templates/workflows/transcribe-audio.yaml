@@ -59,8 +59,10 @@ spec:
     # speakers true goes to the speaker-turn model step; false or absent (its
     # default) to the base model step.
     ROUTE:
-      kind: System
-      command: "echo routed"
+      kind: Action
+      action: update_blackboard
+      args:
+        speakers: "{{default input.speakers false}}"
       transitions:
         - condition: custom
           expression: "(default input.speakers false)"
@@ -108,10 +110,14 @@ spec:
           target: FAILED
           feedback: "The recording could not be transcribed: {{{TRANSCRIBE_TURNS.stderr}}}"
     DONE:
-      kind: System
-      command: "echo transcribed"
+      kind: Action
+      action: update_blackboard
+      args:
+        outcome: "transcribed"
       transitions: []
     FAILED:
-      kind: System
-      command: "echo 'transcription failed' >&2; exit 1"
+      kind: Action
+      action: update_blackboard
+      args:
+        outcome: "failed"
       transitions: []

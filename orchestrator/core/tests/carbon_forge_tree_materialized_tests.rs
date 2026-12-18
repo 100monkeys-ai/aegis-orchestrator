@@ -101,8 +101,14 @@ spec:
   initial_state: ANALYZE
   states:
     ANALYZE:
-      kind: System
-      command: "true"
+      kind: ContainerRun
+      name: read-tree
+      image: "alpine:3.20"
+      command: ["cat", "/workspace/tree/README.md"]
+      volumes:
+        - name: tree
+          mount_path: /workspace/tree
+          read_only: true
       transitions: []
 "#
     ))

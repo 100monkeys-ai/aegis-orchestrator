@@ -3,7 +3,7 @@ kind: Workflow
 metadata:
   name: "skill-import"
   version: "1.0.0"
-  description: "Import a community SKILL.md definition and register it as an AEGIS agent baseline"
+  description: "Import a community SKILL.md definition and compose an AEGIS agent manifest from it for you to register"
   labels:
     category: "agent-management"
     pattern: "import-pipeline"
@@ -30,21 +30,26 @@ spec:
   context:
     security_preset: "minimal"
   states:
-    # A System state's command runs with `sh -c` in the core process, so no
-    # value is ever spliced into it: values arrive through `env` and the
-    # command names them in double-quoted expansions. A System state's output
-    # is {status, exit_code, stdout, stderr}, so the body is FETCH.stdout.
+    # The fetch runs in a container with egress, never in the orchestrator.
+    # The URL is one argument of the command, never spliced into a shell, and
+    # the input schema's pattern admits no quote, space or shell character.
     FETCH:
-      kind: System
-      command: 'curl -fsSL --proto =http,https --proto-redir =http,https -- "$SKILL_URL"'
-      env:
-        SKILL_URL: "{{{input.skill_url}}}"
+      kind: ContainerRun
+      name: "Fetch SKILL.md"
+      image: "buildpack-deps:bookworm-curl"
+      shell: false
+      command: ["curl", "-fsSL", "--proto", "=http,https", "--proto-redir", "=http,https", "--", "{{{input.skill_url}}}"]
+      network_mode: egress
+      resources:
+        cpu: 250
+        memory: "128Mi"
+        timeout: 60s
       transitions:
         - condition: exit_code_zero
           target: PARSE_AND_VALIDATE
         - condition: exit_code_non_zero
           target: FAILED
-          feedback: "Failed to fetch SKILL.md from {{{input.skill_url}}}: {{{FETCH.stderr}}}"
+          feedback: "Failed to fetch SKILL.md from {{{input.skill_url}}}: {{{FETCH.output.stderr}}}"
 
     PARSE_AND_VALIDATE:
       kind: Agent
@@ -53,7 +58,7 @@ spec:
         Parse and validate the following SKILL.md content. Extract structured data and assess safety.
 
         SKILL.md content:
-        {{{FETCH.stdout}}}
+        {{{FETCH.output.stdout}}}
 
         Output a JSON object with these fields:
         - name: skill name from frontmatter
@@ -118,7 +123,7 @@ spec:
         Output ONLY the complete YAML manifest, no commentary.
       transitions:
         - condition: always
-          target: REGISTER
+          target: COMPLETE
 
     # REVIEW:
     #   kind: Human
@@ -137,41 +142,36 @@ spec:
     #   transitions:
     #     - condition: input_equals
     #       value: "approve"
-    #       target: REGISTER
+    #       target: COMPLETE
     #     - condition: input_equals
     #       value: "reject"
     #       target: REJECTED
     #       feedback: "{{human.feedback}}"
 
-    REGISTER:
-      kind: System
-      command: 'manifest="$(mktemp)" && printf "%s\n" "$SKILL_MANIFEST" > "$manifest" && aegis agent deploy "$manifest"; status=$?; rm -f "$manifest"; exit "$status"'
-      env:
-        SKILL_MANIFEST: "{{{COMPOSE_MANIFEST.output}}}"
-      transitions:
-        - condition: exit_code_zero
-          target: COMPLETE
-        - condition: exit_code_non_zero
-          target: FAILED
-          feedback: "Agent registration failed: {{{REGISTER.stderr}}}"
-
+    # The composed manifest is the run's answer: the person registers it
+    # with `aegis agent deploy <file>` after reading it.
     COMPLETE:
-      kind: System
-      command: "echo 'Agent registered successfully from skill import'"
-      env:
-        SOURCE: "{{input.skill_url}}"
+      kind: Action
+      action: update_blackboard
+      args:
+        outcome: "composed"
+        source: "{{input.skill_url}}"
+        manifest: "{{{COMPOSE_MANIFEST.output}}}"
+        next_step: "Read the manifest, save it to a file and register it with: aegis agent deploy <file>"
       transitions: []
 
     FAILED:
-      kind: System
-      command: "echo 'Skill import failed'"
-      env:
-        REASON: "{{state.feedback}}"
+      kind: Action
+      action: update_blackboard
+      args:
+        outcome: "failed"
+        reason: "{{{state.feedback}}}"
       transitions: []
 
     # REJECTED:
-    #   kind: System
-    #   command: "echo 'Skill import rejected by reviewer'"
-    #   env:
-    #     REASON: "{{state.feedback}}"
+    #   kind: Action
+    #   action: update_blackboard
+    #   args:
+    #     outcome: "rejected"
+    #     reason: "{{state.feedback}}"
     #   transitions: []

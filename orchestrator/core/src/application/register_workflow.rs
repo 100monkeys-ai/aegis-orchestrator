@@ -493,8 +493,10 @@ spec:
         - condition: always
           target: END
     END:
-      kind: System
-      command: echo "done"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo "done"
       transitions: []
 "#;
 
@@ -939,8 +941,10 @@ spec:
         - condition: always
           target: done
     done:
-      kind: System
-      command: echo done
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo done
       transitions: []
 "#;
 
@@ -986,8 +990,10 @@ spec:
         - condition: always
           target: done
     done:
-      kind: System
-      command: echo done
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo done
       transitions: []
 "#;
 
@@ -1032,8 +1038,10 @@ spec:
   initial_state: START
   states:
     START:
-      kind: System
-      command: echo start
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo start
       transitions: []
 "#;
 

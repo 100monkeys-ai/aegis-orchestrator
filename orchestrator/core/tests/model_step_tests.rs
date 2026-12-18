@@ -90,12 +90,16 @@ spec:
         - condition: exit_code_non_zero
           target: FAILED
     DONE:
-      kind: System
-      command: "echo done"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: "echo done"
       transitions: []
     FAILED:
-      kind: System
-      command: "echo failed"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: "echo failed"
       transitions: []
 "#
     )

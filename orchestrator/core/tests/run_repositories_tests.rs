@@ -1480,8 +1480,10 @@ spec:
   initial_state: ANALYZE
   states:
     ANALYZE:
-      kind: System
-      command: "true"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: "true"
       transitions: []
 "#,
             )

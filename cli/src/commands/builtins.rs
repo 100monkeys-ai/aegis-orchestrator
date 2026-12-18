@@ -1521,11 +1521,9 @@ mod tests {
     }
 
     /// No built-in workflow splices an input or a state's output into shell
-    /// text: a System state's `command` runs with `sh -c` inside the core
-    /// process (`orchestrator/core/src/presentation/grpc/server.rs`
-    /// `execute_system_command`), and a ContainerRun state with `shell: true`
-    /// runs its joined command with `sh -c`, so a template expression there
-    /// would be parsed by a shell. A value reaches such a state through `env`,
+    /// text: a ContainerRun state with `shell: true` runs its joined command
+    /// with `sh -c`, so a template expression there would be parsed by a
+    /// shell. A value reaches such a state through `env`,
     /// which the worker renders and the process receives as its environment,
     /// and the command names it in a double-quoted expansion.
     #[test]
@@ -1541,7 +1539,6 @@ mod tests {
                 .unwrap();
             for (state_name, state) in &workflow.spec.states {
                 let shell_text = match &state.kind {
-                    StateKind::System { command, .. } => Some(command.clone()),
                     StateKind::ContainerRun { command, shell, .. } if *shell => {
                         Some(command.join(" "))
                     }

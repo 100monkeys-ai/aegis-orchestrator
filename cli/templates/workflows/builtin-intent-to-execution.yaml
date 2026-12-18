@@ -168,16 +168,19 @@ spec:
           target: EXECUTION_FAILED
 
     WRITE_FAILED:
-      kind: System
-      command: "echo 'Pipeline failed at WRITE_CODE'"
+      kind: Action
+      action: update_blackboard
+      args:
+        failed_at: "WRITE_CODE"
       transitions: []
 
     EXECUTION_FAILED:
-      kind: System
+      kind: Action
+      action: update_blackboard
       max_state_visits: 2
-      command: 'echo "Pipeline failed at EXECUTE_CODE, exit_code=$EXIT_CODE"'
-      env:
-        EXIT_CODE: "{{blackboard.EXECUTE_CODE.output.exit_code}}"
+      args:
+        failed_at: "EXECUTE_CODE"
+        exit_code: "{{blackboard.EXECUTE_CODE.output.exit_code}}"
       transitions:
         - condition: on_success
           target: WRITE_CODE

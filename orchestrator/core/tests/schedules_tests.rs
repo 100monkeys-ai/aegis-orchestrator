@@ -1182,8 +1182,10 @@ spec:
   initial_state: done
   states:
     done:
-      kind: System
-      command: echo done
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo done
       transitions: []
 "#;
 

@@ -239,13 +239,23 @@ mod tests {
     }
 
     #[test]
-    fn a_system_state_with_transitions_timeout_and_visits_validates() {
+    fn a_state_with_transitions_timeout_and_visits_validates() {
         let registry = SchemaRegistry::build();
         let manifest = one_state_workflow(
-            "      kind: System\n      command: \"true\"\n      timeout: 30s\n      max_state_visits: 3\n      transitions:\n        - condition: always\n          target: ONLY\n",
+            "      kind: Action\n      action: update_blackboard\n      args:\n        note: \"true\"\n      timeout: 30s\n      max_state_visits: 3\n      transitions:\n        - condition: always\n          target: ONLY\n",
         );
         let result = registry.validate("workflow", &manifest);
         assert!(result.valid, "refused: {:?}", result.errors);
+    }
+
+    #[test]
+    fn a_system_state_is_not_in_the_schema() {
+        let registry = SchemaRegistry::build();
+        let manifest = one_state_workflow(
+            "      kind: System\n      command: \"env\"\n      transitions: []\n",
+        );
+        let result = registry.validate("workflow", &manifest);
+        assert!(!result.valid, "a System state validated");
     }
 
     #[test]

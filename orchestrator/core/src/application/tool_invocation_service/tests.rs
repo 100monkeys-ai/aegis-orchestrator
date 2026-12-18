@@ -786,8 +786,10 @@ spec:
         - condition: always
           target: END
     END:
-      kind: System
-      command: echo "done"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo "done"
       transitions: []
 "#
     )
@@ -843,20 +845,28 @@ spec:
       transitions:
 {validation_transitions}
     SUCCESS:
-      kind: System
-      command: echo "success"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo "success"
       transitions: []
     PARTIAL_PASS:
-      kind: System
-      command: echo "partial"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo "partial"
       transitions: []
     VALIDATION_FAILED:
-      kind: System
-      command: echo "failed"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo "failed"
       transitions: []
     VALIDATION_ERROR:
-      kind: System
-      command: echo "error"
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo "error"
       transitions: []
 "#
     )
