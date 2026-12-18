@@ -109,7 +109,7 @@ pub fn spoke_lines(answer: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(super) async fn session(
+pub(crate) async fn session(
     host: &str,
     port: u16,
     workspace: Option<String>,
@@ -122,7 +122,7 @@ pub(super) async fn session(
     SealSession::attest(client, &context).await
 }
 
-pub(super) fn refused(tool: &str, answer: &Value) -> Result<()> {
+pub(crate) fn refused(tool: &str, answer: &Value) -> Result<()> {
     if let Some(error) = answer.get("error").and_then(Value::as_str) {
         anyhow::bail!("{tool} was refused: {error}");
     }

@@ -21,6 +21,7 @@ pub mod init;
 pub mod node;
 pub mod restart;
 pub mod secret;
+pub mod state;
 pub mod status;
 pub mod task;
 pub mod uninstall;

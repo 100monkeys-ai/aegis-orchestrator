@@ -133,6 +133,24 @@ enum Commands {
     #[command(name = "edge")]
     Edge(commands::edge::EdgeArgs),
 
+    /// HostStates: list, show, plan and apply the declared state of edge
+    /// hosts, each over a SEAL session (a gated apply waits for your answer
+    /// in Zaru, under Approvals)
+    #[command(name = "host-state")]
+    HostState {
+        #[command(subcommand)]
+        command: commands::state::StateCommand,
+    },
+
+    /// ProviderStates: list, show, plan and apply declared objects at a
+    /// provider, each over a SEAL session (a gated apply waits for your
+    /// answer in Zaru, under Approvals)
+    #[command(name = "provider-state")]
+    ProviderState {
+        #[command(subcommand)]
+        command: commands::state::StateCommand,
+    },
+
     /// Configuration management
     #[command(name = "config")]
     Config {
@@ -310,6 +328,26 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Edge(args)) => {
             commands::edge::run(args, cli.output, &api_host, api_port).await
+        }
+        Some(Commands::HostState { command }) => {
+            commands::state::run(
+                commands::state::Family::Host,
+                command,
+                &api_host,
+                api_port,
+                cli.output,
+            )
+            .await
+        }
+        Some(Commands::ProviderState { command }) => {
+            commands::state::run(
+                commands::state::Family::Provider,
+                command,
+                &api_host,
+                api_port,
+                cli.output,
+            )
+            .await
         }
         Some(Commands::Config { command }) => {
             commands::config::handle_command(command, cli.config, cli.output).await
