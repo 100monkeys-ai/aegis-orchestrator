@@ -8882,7 +8882,8 @@ impl StandardExecutionService {
             use ed25519_dalek::SigningKey;
 
             // 1. Generate ephemeral Ed25519 keypair
-            let signing_key = SigningKey::generate(&mut rand_core::OsRng);
+            let signing_key =
+                SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
             let public_key_bytes = signing_key.verifying_key().to_bytes();
             let public_key_b64 = STANDARD.encode(public_key_bytes);
             let private_key_b64 = STANDARD.encode(signing_key.to_bytes());

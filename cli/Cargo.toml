@@ -77,7 +77,9 @@ base64 = "0.22.1"
 rsa = { version = "0.9", features = ["pem"] }
 rand = "0.9"
 rand_core = { version = "0.6", features = ["getrandom"] }
-ed25519-dalek = { version = "2.1.1", features = ["rand_core"] }
+ed25519-dalek = { version = "3.0", features = ["rand_core"] }
+# SysRng for SigningKey::generate. See orchestrator/core/Cargo.toml.
+getrandom = { version = "0.4", features = ["sys_rng"] }
 sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"

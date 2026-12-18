@@ -792,6 +792,10 @@ impl ToolInvocationService {
                     kind: CredentialKind::BearerToken as i32,
                     value: credential.expose().to_string(),
                 }),
+                // aegis-proto #34 added these. Empty is the pre-hand-off call:
+                // the gateway already knows the server, and no header template ran.
+                server_url: String::new(),
+                credential_headers: Vec::new(),
             }),
             Ok(None) => None,
             Err(e) => {
@@ -1869,6 +1873,8 @@ impl ToolInvocationService {
                 kind: CredentialKind::BearerToken as i32,
                 value: credential.expose().to_string(),
             }),
+            server_url: String::new(),
+            credential_headers: Vec::new(),
         });
         drop(credential);
         self.authorize_gateway_request(&mut request).await?;
@@ -2241,6 +2247,8 @@ impl ToolInvocationService {
                 kind: CredentialKind::BearerToken as i32,
                 value: token.expose().to_string(),
             }),
+            server_url: String::new(),
+            credential_headers: Vec::new(),
         });
         self.authorize_gateway_request(&mut request)
             .await

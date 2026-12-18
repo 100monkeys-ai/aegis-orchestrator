@@ -391,7 +391,8 @@ mod tests {
     async fn challenge_node_signs_with_configured_key() {
         // Build a Worker-role challenge (Edge would require an
         // EnrollEdgeService stub; Worker exercises the same signing path).
-        let signing_key = SigningKey::generate(&mut rand_core::OsRng);
+        let signing_key =
+            SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
         let verifying_key = signing_key.verifying_key();
         let challenge_id = Uuid::new_v4();
         let node_id = NodeId::new();
@@ -659,7 +660,8 @@ mod tests {
     /// builder, but no boot path called it.
     #[tokio::test]
     async fn challenge_node_edge_role_persists_edge_daemon_via_enroll_service() {
-        let signing_key = SigningKey::generate(&mut rand_core::OsRng);
+        let signing_key =
+            SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
         let verifying_key = signing_key.verifying_key();
         let challenge_id = Uuid::new_v4();
         let node_id = NodeId::new();
@@ -743,7 +745,8 @@ mod tests {
     /// rather than silently re-issuing.
     #[tokio::test]
     async fn challenge_node_edge_role_rejects_replayed_enrollment_token() {
-        let signing_key = SigningKey::generate(&mut rand_core::OsRng);
+        let signing_key =
+            SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
         let verifying_key = signing_key.verifying_key();
         let challenge_id = Uuid::new_v4();
         let node_id = NodeId::new();

@@ -10,8 +10,9 @@
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use colored::Colorize;
+use ed25519_dalek::rand_core::UnwrapErr;
 use ed25519_dalek::{Signer, SigningKey};
-use rand_core::OsRng;
+use getrandom::SysRng;
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
@@ -130,7 +131,7 @@ async fn init_node(config: &NodeConfigManifest, output_format: OutputFormat) -> 
         return Ok(());
     }
 
-    let mut csprng = OsRng;
+    let mut csprng = UnwrapErr(SysRng);
     let signing_key = SigningKey::generate(&mut csprng);
     let bytes = signing_key.to_bytes();
 

@@ -92,7 +92,10 @@ html2md = "0.2"
 infer = "0.16"
 
 # Cryptography & Security (SEAL)
-ed25519-dalek = { version = "2.1.1", features = ["rand_core"] }
+ed25519-dalek = { version = "3.0", features = ["rand_core"] }
+# SysRng for SigningKey::generate. ed25519-dalek 3 signs with rand_core 0.10,
+# which no longer ships OsRng; getrandom 0.4 is already in the lockfile.
+getrandom = { version = "0.4", features = ["sys_rng"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 base64 = "0.22"
 # Mail bodies and header words in charsets other than UTF-8 (the mail tools).
