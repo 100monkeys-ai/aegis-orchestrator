@@ -23,7 +23,7 @@
 //!   volume's backend.
 //! - [`EphemeralCliEngine`] — containerised `git` fallback for storage
 //!   backends libgit2 cannot write to directly (SeaweedFS, OpenDAL, SEAL).
-//!   Spawns an `alpine/git` container through the ADR-050
+//!   Spawns a git step container (docker/Dockerfile.git) through the ADR-050
 //!   [`ContainerStepRunner`] and mounts the target volume via the
 //!   orchestrator's FUSE gateway.
 //! - Where a credential goes: in process, only into libgit2's credentials
@@ -71,7 +71,7 @@ use crate::infrastructure::secrets_manager::SecretsManager;
 /// the bound volume (SeaweedFS / OpenDAL / SEAL backends — ADR-081
 /// §Sub-Decision 2).
 ///
-/// The engine spawns an `alpine/git` container through the ADR-050
+/// The engine spawns a git step container (docker/Dockerfile.git) through the ADR-050
 /// [`ContainerStepRunner`] with the bound volume mounted at `/workspace`
 /// (FUSE transport — ADR-107). The credential is handed to the step on its
 /// standard input and never appears in its command, environment or labels,
@@ -158,10 +158,10 @@ impl Default for EphemeralCliPaths {
 }
 
 impl EphemeralCliEngine {
-    /// Default image tag. Pinned to a specific Alpine release at deploy
-    /// time by operators via `NodeConfigSpec.runtime`; this is a safe
-    /// fallback for local development.
-    const DEFAULT_IMAGE: &'static str = "alpine/git:latest";
+    /// The git step's image: Alpine with git, ssh and the CA certificates
+    /// (docker/Dockerfile.git), published by pipeline.yml to ghcr.io, never
+    /// pulled from docker.io (scripts/ci/base-images.sh).
+    const DEFAULT_IMAGE: &'static str = "ghcr.io/100monkeys-ai/aegis-git:git-2.54.1";
 
     pub fn new(
         runner: Arc<dyn ContainerStepRunner>,
@@ -585,7 +585,7 @@ impl EphemeralCliEngine {
             name: name.to_string(),
             image: self.image.clone(),
             image_pull_policy: ImagePullPolicy::IfNotPresent,
-            // The image's own entrypoint may be `git` (it is in `alpine/git`),
+            // An image's own entrypoint may be `git` (it is in `alpine/git`),
             // which would run `git sh -c …`; the script runs under `sh -c`,
             // bounded inside the container (see `git_step_entrypoint`).
             entrypoint: Some(git_step_entrypoint(GIT_STEP_KILL_AFTER)),
@@ -837,7 +837,7 @@ pub const GIT_STEP_KILL_AFTER: std::time::Duration =
 /// command, is the first argument of a shell that runs it under `sh -c`,
 /// killed with `SIGKILL` after `kill_after`; the shell answers its status.
 /// `timeout` is never the container's first process: busybox's (the step
-/// image's, `alpine/git`) runs the program in its own process and kills it
+/// image's, docker/Dockerfile.git's Alpine) runs the program in its own process and kills it
 /// from a child, and a container's first process ignores a signal sent from
 /// inside the container, so as the first process it killed nothing. The
 /// trailing `exit $?` keeps the shell from handing its process to `timeout`
@@ -2632,7 +2632,7 @@ mod credential_tests {
         let runner = container_runner(docker, Arc::new(EventBus::new(16)));
         let config = ContainerStepConfig {
             name: "deadline".to_string(),
-            image: "alpine/git:latest".to_string(),
+            image: crate::application::git_test_server::STEP_TEST_IMAGE.to_string(),
             image_pull_policy: ImagePullPolicy::IfNotPresent,
             entrypoint: Some(super::git_step_entrypoint(std::time::Duration::from_secs(
                 2,

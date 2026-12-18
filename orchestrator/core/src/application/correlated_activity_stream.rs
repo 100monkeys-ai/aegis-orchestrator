@@ -1376,7 +1376,7 @@ mod tests {
                 execution_id: ExecutionId::new(),
                 state_name: "GIT_CLONE".to_string(),
                 step_name: "git-clone".to_string(),
-                image: "alpine/git:latest".to_string(),
+                image: "ghcr.io/100monkeys-ai/aegis-git:git-2.54.1".to_string(),
                 command: vec![],
                 started_at: Utc::now(),
             },

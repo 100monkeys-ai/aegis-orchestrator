@@ -1744,7 +1744,7 @@ mod tests {
         };
         let runner = container_runner(docker.clone(), Arc::new(EventBus::new(16)));
         let prefix = format!("{STEP_CONTAINER_PREFIX}{}-", uuid::Uuid::new_v4());
-        let image = "alpine/git:latest";
+        let image = crate::application::git_test_server::STEP_TEST_IMAGE;
         runner
             .image_manager
             .ensure_image(
@@ -2145,7 +2145,7 @@ mod tests {
         let execution_id = ExecutionId::new();
         let config = ContainerStepConfig {
             name: "stdin".to_string(),
-            image: "alpine/git:latest".to_string(),
+            image: crate::application::git_test_server::STEP_TEST_IMAGE.to_string(),
             image_pull_policy: ImagePullPolicy::IfNotPresent,
             entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
             command: vec!["cat >/tmp/in; sleep 4; cat /tmp/in".to_string()],
@@ -2256,7 +2256,7 @@ mod tests {
         let timeout = std::time::Duration::from_secs(5);
         let config = ContainerStepConfig {
             name: "silent".to_string(),
-            image: "alpine/git:latest".to_string(),
+            image: crate::application::git_test_server::STEP_TEST_IMAGE.to_string(),
             image_pull_policy: ImagePullPolicy::IfNotPresent,
             entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
             // As the git step does: the credential read to its end, then a
@@ -2361,7 +2361,7 @@ mod tests {
         let execution_id = ExecutionId::new();
         let config = ContainerStepConfig {
             name: "abandoned".to_string(),
-            image: "alpine/git:latest".to_string(),
+            image: crate::application::git_test_server::STEP_TEST_IMAGE.to_string(),
             image_pull_policy: ImagePullPolicy::IfNotPresent,
             entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
             command: vec!["cat >/tmp/in; sleep 300".to_string()],

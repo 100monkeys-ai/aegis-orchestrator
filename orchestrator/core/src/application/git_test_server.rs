@@ -746,6 +746,12 @@ impl Drop for SshTestServer {
     }
 }
 
+/// The image a test runs a git step's shell in: the git step image's own
+/// base (docker/Dockerfile.git), whose BusyBox `sh` and `timeout` the step
+/// runs under, from public.ecr.aws (never docker.io:
+/// scripts/ci/base-images.sh).
+pub(crate) const STEP_TEST_IMAGE: &str = "public.ecr.aws/docker/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf";
+
 /// A container engine for a test that needs one, or `None` when there is
 /// none and none is required. Where `AEGIS_TEST_DOCKER` is set (CI sets it)
 /// a missing engine fails the test instead, so these tests cannot pass there

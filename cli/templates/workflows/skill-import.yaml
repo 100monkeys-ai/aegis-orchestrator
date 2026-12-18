@@ -36,7 +36,7 @@ spec:
     FETCH:
       kind: ContainerRun
       name: "Fetch SKILL.md"
-      image: "buildpack-deps:bookworm-curl"
+      image: "public.ecr.aws/docker/library/buildpack-deps:bookworm-curl@sha256:47829a8a72a39ce95fd43d0676572a3e6b7488caa2d6cadae9fe90b0ff77e755"
       shell: false
       command: ["curl", "-fsSL", "--proto", "=http,https", "--proto-redir", "=http,https", "--", "{{{input.skill_url}}}"]
       network_mode: egress

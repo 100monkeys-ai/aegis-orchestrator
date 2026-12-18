@@ -183,6 +183,20 @@ jobs:
           docker logs --tail 50 aegis-test-pgbouncer
           exit 1
 
+      # The git step's image (docker/Dockerfile.git), built here under the
+      # reference the core names (EphemeralCliEngine::DEFAULT_IMAGE), so the
+      # tests that run a git step in a container run it in this image, the
+      # one this commit publishes, and pull nothing (IfNotPresent).
+      - name: Build the git step image
+        run: |
+          src=aegis-orchestrator/orchestrator/core/src/application/git_clone_executor.rs
+          image="$(sed -n 's/.*const DEFAULT_IMAGE: &.static str = "\([^"]*\)";/\1/p' "$src")"
+          if [ -z "$image" ]; then
+            echo "::error::$src names no DEFAULT_IMAGE"
+            exit 1
+          fi
+          docker build -q -t "${image%@*}" -f aegis-orchestrator/docker/Dockerfile.git aegis-orchestrator/docker
+
       - name: Run tests
         working-directory: aegis-orchestrator
         env:
@@ -435,6 +449,28 @@ jobs:
             aegis-orchestrator/docker
           podman push "${PGBOUNCER_IMAGE}:pgbouncer-${version}"
           podman push "${PGBOUNCER_IMAGE}:sha-${GITHUB_SHA::7}"
+
+      # The git step's image (docker/Dockerfile.git), in place of Docker
+      # Hub's alpine/git. Its version tag is read from the Dockerfile's
+      # GIT_VERSION; the core's EphemeralCliEngine::DEFAULT_IMAGE names the
+      # digest this push gives.
+      - name: Build and push git step image
+        env:
+          GIT_IMAGE: ${{ env.REGISTRY }}/100monkeys-ai/aegis-git
+        run: |
+          dockerfile=aegis-orchestrator/docker/Dockerfile.git
+          version="$(sed -n 's/^ARG GIT_VERSION=//p' "$dockerfile")"
+          if [ -z "$version" ]; then
+            echo "::error::$dockerfile names no GIT_VERSION"
+            exit 1
+          fi
+          podman build \
+            -f "$dockerfile" \
+            -t "${GIT_IMAGE}:git-${version}" \
+            -t "${GIT_IMAGE}:sha-${GITHUB_SHA::7}" \
+            aegis-orchestrator/docker
+          podman push "${GIT_IMAGE}:git-${version}"
+          podman push "${GIT_IMAGE}:sha-${GITHUB_SHA::7}"
 
       # The speech-to-text model image (docker/Dockerfile.model-whisper), the
       # image a model step naming "model:speech-to-text/whisper-base" runs. Its

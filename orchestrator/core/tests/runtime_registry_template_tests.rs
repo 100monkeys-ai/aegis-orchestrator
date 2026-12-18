@@ -25,7 +25,10 @@ fn registry() -> StandardRuntimeRegistry {
 /// T8.
 #[test]
 fn template_registry_resolves_bash_5() {
-    assert_eq!(registry().resolve("bash", "5").unwrap(), "python:3.11-slim");
+    assert_eq!(
+        registry().resolve("bash", "5").unwrap(),
+        "public.ecr.aws/docker/library/python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34"
+    );
 }
 
 /// Every built-in agent template that names a StandardRuntime resolves in the

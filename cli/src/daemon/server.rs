@@ -3266,7 +3266,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         ) as Arc<dyn aegis_orchestrator_core::domain::git_repo::GitRepoBindingRepository>;
 
         // Phase 3: EphemeralCliEngine for non-HostPath volume backends
-        // (SeaweedFS / OpenDAL / SEAL). Spawns alpine/git through the
+        // (SeaweedFS / OpenDAL / SEAL). Spawns the git step image (docker/Dockerfile.git) through the
         // shared ADR-050 ContainerStepRunner with FUSE-mounted target.
         let cli_engine = Arc::new(
             aegis_orchestrator_core::application::git_clone_executor::EphemeralCliEngine::new(

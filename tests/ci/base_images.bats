@@ -99,3 +99,39 @@ dockerfile() {
     [ "$status" -eq 1 ]
     [[ "$output" == *".github/workflows/ci.yml,line=2"* ]]
 }
+
+@test "a runtime registry's short name is refused" {
+    printf '%s\n' "spec:" "  runtimes:" "    python:" "      \"3.11\":" "        image: \"python:3.11-slim\"" >"$DIR/runtime-registry.yaml"
+    run bash "$GUARD" "$DIR/runtime-registry.yaml"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"line=5::image: python:3.11-slim"* ]]
+}
+
+@test "a template is checked for the literal it falls back to" {
+    printf '%s\n' "      image: '{{{default input.build_image \"node:24-bookworm\"}}}'" \
+        "      image: \"{{input.test_image}}\"" \
+        "      image: '{{{default input.build_image \"public.ecr.aws/docker/library/node:24-bookworm\"}}}'" >"$DIR/wf.yaml"
+    run bash "$GUARD" "$DIR/wf.yaml"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"line=1::image: falls back to node:24-bookworm"* ]]
+    [[ "$output" != *line=2* && "$output" != *line=3* ]]
+}
+
+@test "an image input's default is checked, another input's is not" {
+    printf '%s\n' "  inputs:" "      container_image:" "        type: string" "        default: python:3.12-slim" \
+        "      language:" "        default: python" >"$DIR/wf.yaml"
+    run bash "$GUARD" "$DIR/wf.yaml"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"line=4::the default image python:3.12-slim"* ]]
+    [[ "$output" != *line=6* ]]
+}
+
+@test "a Rust const naming an image is checked" {
+    printf '%s\n' '    const DEFAULT_IMAGE: &'"'"'static str = "alpine/git:latest";' \
+        'pub const MODEL_IMAGE_PREFIX: &str = "model:";' \
+        'const GIT_IMAGE: &str = "ghcr.io/100monkeys-ai/aegis-git:2.49@sha256:0000000000000000000000000000000000000000000000000000000000000000";' >"$DIR/lib.rs"
+    run bash "$GUARD" "$DIR/lib.rs"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"line=1::const DEFAULT_IMAGE = alpine/git:latest"* ]]
+    [[ "$output" != *line=2* && "$output" != *line=3* ]]
+}

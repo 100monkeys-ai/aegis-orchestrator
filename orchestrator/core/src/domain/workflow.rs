@@ -796,6 +796,15 @@ pub enum ExecutionLanguage {
     Bash,
 }
 
+/// Python 3.11 on Debian slim, from public.ecr.aws (never docker.io:
+/// scripts/ci/base-images.sh), the runtime registry's python "3.11" and
+/// bash "5".
+const PYTHON_IMAGE: &str = "public.ecr.aws/docker/library/python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34";
+
+/// Node.js 20 on Alpine, from public.ecr.aws, the runtime registry's
+/// javascript "20".
+const JAVASCRIPT_IMAGE: &str = "public.ecr.aws/docker/library/node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293";
+
 impl ExecutionLanguage {
     /// The image the pipeline's EXECUTE_CODE runs the code in: the image the
     /// runtime registry gives the runtime of this language's executor agent
@@ -803,9 +812,8 @@ impl ExecutionLanguage {
     /// tested it. A test holds the two equal.
     pub fn container_image(&self) -> &'static str {
         match self {
-            Self::Python => "python:3.11-slim",
-            Self::JavaScript => "node:20-alpine",
-            Self::Bash => "python:3.11-slim",
+            Self::Python | Self::Bash => PYTHON_IMAGE,
+            Self::JavaScript => JAVASCRIPT_IMAGE,
         }
     }
     pub fn runner_command(&self) -> &'static str {

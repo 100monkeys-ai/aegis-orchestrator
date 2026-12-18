@@ -1,6 +1,6 @@
 # PgBouncer, built from its release source, for the deployment's database pod
-# and CI's Test job (AEGIS security-audits/020 follow-up: no image pulled from
-# docker.io). It replaces edoburu/pgbouncer, a Docker Hub image public.ecr.aws
+# and CI's Test job (no image is pulled from docker.io:
+# scripts/ci/base-images.sh). It replaces edoburu/pgbouncer, a Docker Hub image public.ecr.aws
 # does not serve, at the version production ran (1.26.1), reading the same
 # environment (docker/pgbouncer-entrypoint.sh).
 #

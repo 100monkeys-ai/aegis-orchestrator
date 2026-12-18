@@ -154,6 +154,10 @@ fn expand_tilde(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// The image the permission repair runs, from public.ecr.aws (never
+/// docker.io: scripts/ci/base-images.sh).
+const CLEANUP_IMAGE: &str = "public.ecr.aws/docker/library/alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc";
+
 /// Best-effort permission repair for docker-created root-owned files.
 /// Uses a root container to recursively chmod the target directory.
 fn repair_permissions_for_removal(dir: &Path) -> Result<()> {
@@ -164,7 +168,7 @@ fn repair_permissions_for_removal(dir: &Path) -> Result<()> {
             "--rm",
             "-v",
             &mount_arg,
-            "alpine:3.20",
+            CLEANUP_IMAGE,
             "sh",
             "-c",
             "chmod -R a+rwx /target",

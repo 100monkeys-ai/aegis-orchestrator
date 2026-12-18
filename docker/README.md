@@ -15,6 +15,15 @@ This directory contains the **build tooling** (Dockerfiles) for the AEGIS runtim
 
 Both produce `ghcr.io/100monkeys-ai/aegis-runtime`.
 
+| File | Image | Purpose |
+| --- | --- | --- |
+| **Dockerfile.pgbouncer** | `ghcr.io/100monkeys-ai/aegis-pgbouncer` | PgBouncer built from its release source, with `pgbouncer-entrypoint.sh` reading edoburu/pgbouncer's environment. The deployment's database pod and CI's Test job run it. |
+| **Dockerfile.git** | `ghcr.io/100monkeys-ai/aegis-git` | Alpine with git, ssh and the CA certificates: the container a repository binding's git steps run in. |
+
+### No base from Docker Hub
+
+Every image is built on, and every image the core pulls is, a fully qualified reference off `docker.io`, whose anonymous pulls are rate limited: the Docker Official Images from `public.ecr.aws/docker/library`, which serves them with the same digests. `scripts/ci/base-images.sh` (CI's Shell job) refuses a short name or a `docker.io` reference in a Dockerfile, a workflow, a `cli/templates` YAML or a Rust `const` naming an image.
+
 ### glibc Compatibility
 
 The `Dockerfile.runtime-slim` image is based on Ubuntu 24.04 (glibc 2.39). Any binary copied in **must** be built on a system with glibc <= 2.39 to avoid runtime linker errors. CI enforces this by building on Ubuntu 24.04 runners.
