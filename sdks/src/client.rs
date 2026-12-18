@@ -132,51 +132,6 @@ impl AegisClient {
 
         Ok(())
     }
-
-    /// Generate text using the orchestrator's LLM proxy.
-    ///
-    /// # Arguments
-    /// * `prompt` - The prompt to generate text from.
-    /// * `model` - Optional model alias to use.
-    /// * `execution_id` - Optional execution ID to associate logs with.
-    pub async fn generate_text(
-        &self,
-        prompt: &str,
-        model: Option<&str>,
-        execution_id: Option<&str>,
-    ) -> Result<String> {
-        let url = format!("{}/v1/dispatch-gateway", self.base_url);
-
-        let payload = serde_json::json!({
-            "prompt": prompt,
-            "model": model,
-            "execution_id": execution_id
-        });
-
-        let mut req = self.client.post(&url).json(&payload);
-
-        if let Some(key) = &self.api_key {
-            req = req.header("Authorization", format!("Bearer {key}"));
-        }
-
-        let response = req.send().await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "<failed to read body>".to_string());
-            bail!("Text generation request failed with status {status}: {body}");
-        }
-
-        let json: serde_json::Value = response.json().await?;
-
-        json["content"]
-            .as_str()
-            .map(|s| s.to_string())
-            .ok_or_else(|| anyhow::anyhow!("Invalid response format"))
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
