@@ -28,7 +28,9 @@ pub mod security_context;
 pub use capability::Capability;
 pub use repository::SecurityContextRepository;
 pub use security_context::{
+    refuse_tenant_context_unless_tenant_user, strips_operator_only_params,
     validate_context_ownership, PolicyViolation, SecurityContext, SecurityContextMetadata,
+    TENANT_USER_CONTEXT_PREFIX,
 };
 
 pub use crate::domain::rate_limit::{

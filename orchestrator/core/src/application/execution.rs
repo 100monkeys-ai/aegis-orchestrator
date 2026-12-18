@@ -3147,6 +3147,105 @@ mod tests {
         assert_eq!(execution.initiating_user_sub.as_deref(), Some("u-starter"));
     }
 
+    /// AEGIS security-audits/014: an agent whose manifest names the tenant
+    /// users' context, started for a consumer, is refused at start.
+    #[tokio::test]
+    async fn an_execution_whose_manifest_names_the_tenant_context_is_refused_for_a_consumer() {
+        let tenant_id = CoreTenantId::consumer();
+        let mut agent = make_agent("executor", None, None);
+        agent.manifest.spec.security_context = Some("aegis-tenant-user".to_string());
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let consumer = caller(
+            "u-consumer",
+            crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::Enterprise,
+                tenant_id: tenant_id.clone(),
+            },
+        );
+
+        let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
+        input.workflow_execution_id = None;
+        let err = service
+            .start_execution(
+                agent.id,
+                input,
+                "zaru-enterprise".to_string(),
+                Some(&consumer),
+            )
+            .await
+            .expect_err("a consumer's execution may not run in the tenant context");
+        assert!(
+            err.to_string().contains("aegis-tenant-user"),
+            "refusal: {err}"
+        );
+    }
+
+    /// A known limitation, pinned on purpose (AEGIS security-audits/014 §5,
+    /// security-audits/015): an agent whose manifest names the tenant users'
+    /// context is refused when a service account starts it (the Temporal
+    /// worker starting a workflow step) or when nobody does, because the
+    /// start is not yet attributed to the tenant user it acts for. 015
+    /// attributes workflow steps to their person; when it does, this test
+    /// changes with it.
+    #[tokio::test]
+    async fn a_service_account_start_of_an_aegis_tenant_manifest_is_refused_until_015_attributes_workflow_steps(
+    ) {
+        let tenant_id = CoreTenantId::consumer();
+        let mut agent = make_agent("executor", None, None);
+        agent.manifest.spec.security_context = Some("aegis-tenant-user".to_string());
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let worker = temporal_worker();
+        for identity in [Some(&worker), None] {
+            let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
+            input.workflow_execution_id = None;
+            let err = service
+                .start_execution(
+                    agent.id,
+                    input,
+                    "aegis-system-operator".to_string(),
+                    identity,
+                )
+                .await
+                .expect_err("a start with no tenant user is refused the tenant context");
+            assert!(
+                err.to_string().contains("aegis-tenant-user"),
+                "refusal: {err}"
+            );
+        }
+    }
+
+    /// The same agent started for a tenant user runs in the tenant context.
+    #[tokio::test]
+    async fn an_execution_whose_manifest_names_the_tenant_context_starts_for_a_tenant_user() {
+        let tenant_id = CoreTenantId::consumer();
+        let mut agent = make_agent("executor", None, None);
+        agent.manifest.spec.security_context = Some("aegis-tenant-user".to_string());
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
+        input.workflow_execution_id = None;
+        let tenant_user = caller(
+            "u-tenant",
+            crate::domain::iam::IdentityKind::TenantUser {
+                tenant_slug: "acme".to_string(),
+            },
+        );
+
+        let id = service
+            .start_execution(
+                agent.id,
+                input,
+                "aegis-tenant-user".to_string(),
+                Some(&tenant_user),
+            )
+            .await
+            .expect("a tenant user's execution runs in its own context");
+        let execution = service.get_execution_unscoped(id).await.unwrap();
+        assert_eq!(execution.security_context_name, "aegis-tenant-user");
+    }
+
     /// A service account is never the user an execution acts for: with no
     /// workflow (or one started by no person) the execution has no user, so
     /// a tool that needs one is refused, never run as the worker.
@@ -8989,6 +9088,16 @@ impl StandardExecutionService {
         self.resolve_former_contexts(&mut input)?;
         Self::refuse_malformed_repositories(&input)?;
         Self::refuse_unfilled_context(&agent, &input)?;
+
+        // AEGIS security-audits/014: a manifest's aegis-tenant-* context runs
+        // only for a tenant user, whoever registered the agent.
+        if let Some(manifest_context) = agent.manifest.spec.security_context.as_deref() {
+            crate::domain::security_context::refuse_tenant_context_unless_tenant_user(
+                manifest_context,
+                identity.map(|id| &id.identity_kind),
+            )
+            .map_err(|refusal| anyhow!("Forbidden: {refusal}"))?;
+        }
 
         // ADR-102: Use manifest-declared security_context if present; otherwise use caller's context.
         let security_context_name = agent

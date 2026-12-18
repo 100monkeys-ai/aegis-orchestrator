@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::capability::Capability;
-use crate::domain::iam::{RealmKind, ZaruTier};
+use crate::domain::iam::{IdentityKind, RealmKind, ZaruTier};
 use crate::domain::tenant::TenantId;
 
 /// Describes why a tool invocation was rejected by security policy evaluation.
@@ -384,6 +384,42 @@ pub fn validate_context_ownership(
         "SecurityContext '{}' does not follow the required tenant-namespaced naming convention. \
          Context names must start with 'zaru-', 'tenant-{{slug}}-', or 'aegis-system-'",
         context_name
+    ))
+}
+
+/// The prefix of the security contexts tenant users (a `tenant-{slug}`
+/// realm's identities) are given (AEGIS security-audits/014).
+pub const TENANT_USER_CONTEXT_PREFIX: &str = "aegis-tenant-";
+
+/// Whether a call in the security context `context_name` has the
+/// operator-level arguments `force` and `version` stripped (ADR-073): the
+/// consumer tiers' `zaru-*` contexts and the tenant users' `aegis-tenant-*`
+/// contexts (AEGIS security-audits/014). Every other context keeps them.
+pub fn strips_operator_only_params(context_name: &str) -> bool {
+    context_name.starts_with("zaru-") || context_name.starts_with(TENANT_USER_CONTEXT_PREFIX)
+}
+
+/// Refuse an agent manifest's `aegis-tenant-*` security context to any
+/// caller that is not a tenant user (AEGIS security-audits/014): such a
+/// context belongs to the tenant realms, and naming it in a manifest must not
+/// put anyone else's agent in it. A call with no caller identity is refused
+/// too. Every other context name is not this check's to judge.
+///
+/// # Errors
+///
+/// Returns the refusal sentence, naming the context.
+pub fn refuse_tenant_context_unless_tenant_user(
+    context_name: &str,
+    caller: Option<&IdentityKind>,
+) -> Result<(), String> {
+    if !context_name.starts_with(TENANT_USER_CONTEXT_PREFIX)
+        || matches!(caller, Some(IdentityKind::TenantUser { .. }))
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "SecurityContext '{context_name}' uses the '{TENANT_USER_CONTEXT_PREFIX}' prefix, \
+         which is reserved for tenant users; the caller is not one"
     ))
 }
 
@@ -745,5 +781,96 @@ mod tests {
         .filter(|(family, admitted)| ctx.admits_some_tool_of(family) != *admitted)
         .collect();
         assert!(wrong.is_empty(), "families answered wrongly: {wrong:?}");
+    }
+
+    /// The identity kinds the tenant context checks are asked about
+    /// (AEGIS security-audits/014).
+    fn consumer_kind() -> IdentityKind {
+        IdentityKind::ConsumerUser {
+            zaru_tier: ZaruTier::Enterprise,
+            tenant_id: TenantId::for_consumer_user("user-1").unwrap(),
+        }
+    }
+
+    fn tenant_user_kind() -> IdentityKind {
+        IdentityKind::TenantUser {
+            tenant_slug: "acme".to_string(),
+        }
+    }
+
+    fn operator_kind() -> IdentityKind {
+        IdentityKind::Operator {
+            aegis_role: crate::domain::iam::AegisRole::Operator,
+        }
+    }
+
+    fn service_account_kind() -> IdentityKind {
+        IdentityKind::ServiceAccount {
+            client_id: "aegis-temporal-worker".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_tenant_user_context_strips_force_and_version() {
+        assert!(strips_operator_only_params("aegis-tenant-user"));
+        assert!(strips_operator_only_params(&format!(
+            "{TENANT_USER_CONTEXT_PREFIX}other"
+        )));
+    }
+
+    /// Guard: the zaru-* contexts still strip them, and the operator's and
+    /// every other context still keep them.
+    #[test]
+    fn zaru_contexts_still_strip_and_other_contexts_still_keep_force_and_version() {
+        for tier in ["zaru-free", "zaru-pro", "zaru-business", "zaru-enterprise"] {
+            assert!(strips_operator_only_params(tier), "{tier}");
+        }
+        for other in [
+            "aegis-system-operator",
+            "aegis-system-agent-runtime",
+            "tenant-acme-research",
+            "test",
+        ] {
+            assert!(!strips_operator_only_params(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_tenant_context_is_refused_to_every_caller_but_a_tenant_user() {
+        for caller in [
+            Some(consumer_kind()),
+            Some(operator_kind()),
+            Some(service_account_kind()),
+            None,
+        ] {
+            let refusal =
+                refuse_tenant_context_unless_tenant_user("aegis-tenant-user", caller.as_ref())
+                    .expect_err("only a tenant user may have the tenant context");
+            assert!(refusal.contains("aegis-tenant-user"), "{refusal}");
+        }
+    }
+
+    #[test]
+    fn the_tenant_context_is_accepted_for_a_tenant_user() {
+        assert_eq!(
+            refuse_tenant_context_unless_tenant_user(
+                "aegis-tenant-user",
+                Some(&tenant_user_kind())
+            ),
+            Ok(())
+        );
+    }
+
+    /// Guard: the check judges only aegis-tenant-* names.
+    #[test]
+    fn the_tenant_context_check_leaves_every_other_context_alone() {
+        for name in ["zaru-pro", "aegis-system-operator", "tenant-acme-research"] {
+            assert_eq!(
+                refuse_tenant_context_unless_tenant_user(name, Some(&consumer_kind())),
+                Ok(()),
+                "{name}"
+            );
+            assert_eq!(refuse_tenant_context_unless_tenant_user(name, None), Ok(()));
+        }
     }
 }

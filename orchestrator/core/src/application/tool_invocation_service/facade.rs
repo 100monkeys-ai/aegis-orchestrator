@@ -1600,11 +1600,12 @@ impl ToolInvocationService {
             &args,
         );
 
-        // ADR-073: Strip operator-only parameters for consumer tier contexts.
-        // Consumer security contexts (zaru-*) must not pass `force` or `version`
+        // ADR-073: Strip operator-only parameters for consumer tier contexts
+        // (zaru-*) and tenant user contexts (aegis-tenant-*, AEGIS
+        // security-audits/014): neither may pass `force` or `version`
         // through to tool handlers — those are operator-level overrides.
         let mut args = args;
-        if security_context.name.starts_with("zaru-") {
+        if crate::domain::security_context::strips_operator_only_params(&security_context.name) {
             if let Some(map) = args.as_object_mut() {
                 for key in &["force", "version"] {
                     if map.remove(*key).is_some() {

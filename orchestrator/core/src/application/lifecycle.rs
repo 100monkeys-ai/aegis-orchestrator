@@ -250,6 +250,13 @@ impl AgentLifecycleService for StandardAgentLifecycleService {
                     );
                 }
             }
+            // AEGIS security-audits/014: an aegis-tenant-* context is the
+            // tenant users' own, never named by anyone else's agent.
+            crate::domain::security_context::refuse_tenant_context_unless_tenant_user(
+                ctx,
+                caller_identity.map(|id| &id.identity_kind),
+            )
+            .map_err(|refusal| anyhow::anyhow!("Forbidden: {refusal}"))?;
             // Validate the named security context exists.
             if self
                 .security_context_repo
@@ -1130,5 +1137,121 @@ spec:
         .await
         .expect("the fifth fits");
         assert_eq!(repo.count_active(&tenant).await.unwrap(), 5);
+    }
+
+    /// AEGIS security-audits/014: the service, its security context
+    /// repository holding the named contexts.
+    async fn service_with_contexts(names: &[&str]) -> StandardAgentLifecycleService {
+        use crate::domain::security_context::{SecurityContext, SecurityContextMetadata};
+        let sec_repo = Arc::new(InMemorySecurityContextRepository::new());
+        for name in names {
+            sec_repo
+                .save(SecurityContext {
+                    name: name.to_string(),
+                    description: String::new(),
+                    capabilities: vec![],
+                    deny_list: vec![],
+                    metadata: SecurityContextMetadata {
+                        created_at: Utc::now(),
+                        updated_at: Utc::now(),
+                        version: 1,
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        StandardAgentLifecycleService::new(
+            Arc::new(InMemoryAgentRepository::new()),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(64)),
+            sec_repo,
+        )
+    }
+
+    fn manifest_in(context: &str) -> AgentManifest {
+        let mut m = manifest("alpha", "1.0.0");
+        m.spec.security_context = Some(context.to_string());
+        m
+    }
+
+    fn identity(kind: IdentityKind) -> UserIdentity {
+        UserIdentity {
+            sub: "u-1".to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: kind,
+        }
+    }
+
+    fn consumer() -> UserIdentity {
+        identity(IdentityKind::ConsumerUser {
+            zaru_tier: crate::domain::iam::ZaruTier::Enterprise,
+            tenant_id: TenantId::for_consumer_user("alice").unwrap(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_consumer_registering_an_agent_in_the_tenant_context_is_refused() {
+        let svc = service_with_contexts(&["aegis-tenant-user"]).await;
+        let alice = TenantId::for_consumer_user("alice").unwrap();
+        let err = svc
+            .deploy_agent_for_tenant(
+                &alice,
+                manifest_in("aegis-tenant-user"),
+                false,
+                AgentScope::Tenant,
+                Some(&consumer()),
+            )
+            .await
+            .expect_err("a consumer may not name the tenant users' context");
+        assert!(
+            err.to_string().contains("aegis-tenant-user"),
+            "refusal: {err}"
+        );
+        assert_eq!(
+            svc.lookup_agent_for_tenant(&alice, "alpha").await.unwrap(),
+            None,
+            "a refused agent is not saved"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tenant_user_registers_an_agent_in_the_tenant_context() {
+        let svc = service_with_contexts(&["aegis-tenant-user"]).await;
+        let acme = TenantId::new("acme".to_string()).unwrap();
+        svc.deploy_agent_for_tenant(
+            &acme,
+            manifest_in("aegis-tenant-user"),
+            false,
+            AgentScope::Tenant,
+            Some(&identity(IdentityKind::TenantUser {
+                tenant_slug: "acme".to_string(),
+            })),
+        )
+        .await
+        .expect("a tenant user may name its own context");
+    }
+
+    /// Guard: the aegis-system-* refusal is unchanged.
+    #[tokio::test]
+    async fn a_consumer_registering_an_agent_in_a_system_context_is_still_refused() {
+        let svc = service_with_contexts(&["aegis-system-agent-runtime"]).await;
+        let alice = TenantId::for_consumer_user("alice").unwrap();
+        let err = svc
+            .deploy_agent_for_tenant(
+                &alice,
+                manifest_in("aegis-system-agent-runtime"),
+                false,
+                AgentScope::Tenant,
+                Some(&consumer()),
+            )
+            .await
+            .expect_err("a consumer may not name a system context");
+        assert_eq!(
+            err.to_string(),
+            "Forbidden: only platform operators may register agents \
+             with an aegis-system-* security context"
+        );
     }
 }

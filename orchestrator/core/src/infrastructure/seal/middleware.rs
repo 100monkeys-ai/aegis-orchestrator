@@ -190,10 +190,13 @@ impl SealMiddleware {
 
                 if let Some(mut args) = envelope.extract_arguments() {
                     // ADR-073: Strip operator-only parameters from consumer tier
-                    // contexts. Consumer security contexts (zaru-*) must not be
-                    // able to pass `force` or `version` to tool handlers — those
-                    // are operator-level overrides.
-                    if session.security_context.name.starts_with("zaru-") {
+                    // contexts (zaru-*) and tenant user contexts (aegis-tenant-*,
+                    // AEGIS security-audits/014). Neither may pass `force` or
+                    // `version` to tool handlers — those are operator-level
+                    // overrides.
+                    if crate::domain::security_context::strips_operator_only_params(
+                        &session.security_context.name,
+                    ) {
                         strip_operator_only_params(&mut args);
                     }
                     Ok(args)
@@ -357,7 +360,8 @@ async fn check_rate_limit(
 /// Parameters that are restricted to operator-tier security contexts (ADR-073).
 ///
 /// Consumer contexts (`zaru-free`, `zaru-pro`, `zaru-business`, `zaru-enterprise`)
-/// must not be able to pass these to tool handlers. The middleware strips them
+/// and tenant user contexts (`aegis-tenant-*`) must not be able to pass these
+/// to tool handlers. The middleware strips them
 /// from the arguments `Value` before returning to the caller.
 const OPERATOR_ONLY_PARAMS: &[&str] = &["force", "version"];
 
@@ -698,6 +702,34 @@ mod tests {
             "1.2.3",
             "version preserved for operator tier"
         );
+    }
+
+    /// AEGIS security-audits/014: the tenant users' context strips them too.
+    #[tokio::test]
+    async fn tenant_user_context_strips_force_and_version() {
+        let middleware = SealMiddleware::new();
+        let mut context = consumer_context("enterprise");
+        context.name = "aegis-tenant-user".to_string();
+        let mut session = session_with_context(context);
+        let envelope = DummyEnvelope {
+            signature_result: Ok(()),
+            tool_name: Some("aegis.agent.create".to_string()),
+            arguments: Some(json!({
+                "agent_name": "my-agent",
+                "force": true,
+                "version": "1.2.3"
+            })),
+            nonce: uuid::Uuid::new_v4().to_string(),
+        };
+
+        let args = middleware
+            .verify_and_unwrap(&mut session, &envelope)
+            .await
+            .unwrap();
+
+        assert!(args.get("force").is_none(), "force must be stripped");
+        assert!(args.get("version").is_none(), "version must be stripped");
+        assert_eq!(args.get("agent_name").unwrap(), "my-agent");
     }
 
     #[test]
