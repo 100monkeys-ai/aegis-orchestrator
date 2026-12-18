@@ -1716,3 +1716,74 @@ async fn available_tools_offers_the_live_plumbing_preset() {
         "{tools:?}"
     );
 }
+
+/// [`HeldBindings`], counting the listings of an owner's bindings.
+struct CountedBindings {
+    held: Arc<HeldBindings>,
+    listings: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl ProfileBindingSource for CountedBindings {
+    async fn owner_bindings(
+        &self,
+        tenant_id: &TenantId,
+        user_sub: &str,
+    ) -> anyhow::Result<Vec<UserCredentialBinding>> {
+        self.listings
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.held.owner_bindings(tenant_id, user_sub).await
+    }
+}
+
+/// A profile's connections and admission, read together for one call, list
+/// its owner's bindings once and answer what each read alone answers.
+#[tokio::test]
+async fn a_profile_read_for_a_call_lists_its_owners_bindings_once() {
+    use super::RunProfiles;
+    let h = harness().await;
+    let counted = Arc::new(CountedBindings {
+        held: h.held.clone(),
+        listings: Default::default(),
+    });
+    let service = ProfileService::new(
+        Arc::new(InMemoryProfileRepository::new()),
+        counted.clone(),
+        contexts().await,
+        Arc::new(Catalogue),
+        None,
+    );
+    let tenant = tenant_of(OWNER);
+    let made = service
+        .create(
+            &person(OWNER),
+            &tenant,
+            draft(json!({
+                "name": "Fundraising",
+                "bindings": [id_of(&h.b.gmail), id_of(&h.b.github)],
+                "tools": ["mail.reply"],
+            })),
+        )
+        .await
+        .expect("made");
+    let id = made.profile.id.0;
+    let contexts = service.contexts_of(&tenant, Some(OWNER), id).await.unwrap();
+    let admission = service
+        .admission_of(&tenant, Some(OWNER), id)
+        .await
+        .unwrap();
+    counted
+        .listings
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+
+    let read = service
+        .resolution_of(&tenant, Some(OWNER), id)
+        .await
+        .expect("the owner's profile is read");
+    assert_eq!((read.contexts, read.admission), (contexts, admission));
+    assert_eq!(
+        counted.listings.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "listings of the owner's bindings for one read"
+    );
+}

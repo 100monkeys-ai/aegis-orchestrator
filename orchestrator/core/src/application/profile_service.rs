@@ -162,6 +162,14 @@ impl ProfileAdmission {
     }
 }
 
+/// A profile as one call reads it: its connections and its admission,
+/// from one read of the profile and of its owner's bindings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileResolution {
+    pub contexts: Map<String, Value>,
+    pub admission: ProfileAdmission,
+}
+
 /// A run's profile, as a start and a call read it (AEGIS ADR-140 D6, D7).
 /// `ProfileError::NotFound` answers a profile that is not `person`'s in
 /// `tenant`, or that was deleted; the caller refuses with
@@ -194,6 +202,21 @@ pub trait RunProfiles: Send + Sync {
         _id: Uuid,
     ) -> Option<String> {
         None
+    }
+
+    /// The profile's connections and admission together, for a call that
+    /// needs both: [`Self::contexts_of`] and [`Self::admission_of`] unless
+    /// a store reads them in one.
+    async fn resolution_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: Uuid,
+    ) -> Result<ProfileResolution, ProfileError> {
+        Ok(ProfileResolution {
+            contexts: self.contexts_of(tenant, person, id).await?,
+            admission: self.admission_of(tenant, person, id).await?,
+        })
     }
 }
 
@@ -1249,6 +1272,46 @@ impl RunProfiles for ProfileService {
     ) -> Result<Map<String, Value>, ProfileError> {
         let profile = self.of_person(tenant, person, id).await?;
         let owned = self.owner_bindings(tenant, &profile.user_sub).await?;
+        Ok(Self::contexts_from(&profile, &owned))
+    }
+
+    async fn admission_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: Uuid,
+    ) -> Result<ProfileAdmission, ProfileError> {
+        let profile = self.of_person(tenant, person, id).await?;
+        let owned = self.owner_bindings(tenant, &profile.user_sub).await?;
+        Ok(Self::admission_from(profile, &owned))
+    }
+
+    /// One read of the profile and of its owner's bindings for both.
+    async fn resolution_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: Uuid,
+    ) -> Result<ProfileResolution, ProfileError> {
+        let profile = self.of_person(tenant, person, id).await?;
+        let owned = self.owner_bindings(tenant, &profile.user_sub).await?;
+        Ok(ProfileResolution {
+            contexts: Self::contexts_from(&profile, &owned),
+            admission: Self::admission_from(profile, &owned),
+        })
+    }
+
+    async fn name_of(&self, tenant: &TenantId, person: Option<&str>, id: Uuid) -> Option<String> {
+        self.of_person(tenant, person, id)
+            .await
+            .ok()
+            .map(|p| p.name)
+    }
+}
+
+impl ProfileService {
+    /// D6: the profile's active bindings as a run's per-server `contexts`.
+    fn contexts_from(profile: &Profile, owned: &[UserCredentialBinding]) -> Map<String, Value> {
         let mut contexts: Map<String, Value> = Map::new();
         for binding_id in &profile.bindings {
             // D4: a removed binding stays in the profile and is not used.
@@ -1267,28 +1330,15 @@ impl RunProfiles for ProfileService {
                 }
             }
         }
-        Ok(contexts)
+        contexts
     }
 
-    async fn admission_of(
-        &self,
-        tenant: &TenantId,
-        person: Option<&str>,
-        id: Uuid,
-    ) -> Result<ProfileAdmission, ProfileError> {
-        let profile = self.of_person(tenant, person, id).await?;
-        let owned = self.owner_bindings(tenant, &profile.user_sub).await?;
-        Ok(ProfileAdmission {
-            families: Self::active_families(&profile.bindings, &owned),
+    /// D7: the profile's allow-list and the families it governs.
+    fn admission_from(profile: Profile, owned: &[UserCredentialBinding]) -> ProfileAdmission {
+        ProfileAdmission {
+            families: Self::active_families(&profile.bindings, owned),
             tools: profile.tools,
-        })
-    }
-
-    async fn name_of(&self, tenant: &TenantId, person: Option<&str>, id: Uuid) -> Option<String> {
-        self.of_person(tenant, person, id)
-            .await
-            .ok()
-            .map(|p| p.name)
+        }
     }
 }
 

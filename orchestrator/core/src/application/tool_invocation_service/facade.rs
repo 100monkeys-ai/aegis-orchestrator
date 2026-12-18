@@ -2,6 +2,16 @@ use super::*;
 use crate::domain::iam::TenantScope;
 use crate::domain::seal_session::{CallerAnswer, RefusalNeeds};
 
+tokio::task_local! {
+    /// The profiles one call has read, by tenant, person and profile.
+    static CALL_PROFILES: std::sync::Mutex<
+        std::collections::HashMap<
+            (TenantId, Option<String>, uuid::Uuid),
+            crate::application::profile_service::ProfileResolution,
+        >,
+    >;
+}
+
 /// The tools that start an execution from a call (AEGIS ADR-126, Update of
 /// 2026-10-07 (2), clause 3).
 const STARTING_TOOLS: [&str; 5] = [
@@ -870,6 +880,21 @@ impl ToolInvocationService {
     /// has no record, and it never reaches the remote server. Any other
     /// shape is refused before anything runs.
     pub async fn invoke_tool_with_meta(
+        &self,
+        envelope: &(impl EnvelopeVerifier + Send + Sync),
+        meta: Option<&Value>,
+    ) -> Result<Value, SealSessionError> {
+        // A profile is read once per call (AEGIS ADR-152: from a member
+        // each read of its owner's bindings is several WAN round trips).
+        CALL_PROFILES
+            .scope(
+                std::sync::Mutex::default(),
+                self.invoke_tool_with_meta_once(envelope, meta),
+            )
+            .await
+    }
+
+    async fn invoke_tool_with_meta_once(
         &self,
         envelope: &(impl EnvelopeVerifier + Send + Sync),
         meta: Option<&Value>,
@@ -2819,6 +2844,34 @@ impl ToolInvocationService {
         Ok(held.unwrap_or_default())
     }
 
+    /// `profile` as this call reads it: read once, its connections and its
+    /// admission together, and kept for the rest of the call; outside a
+    /// call, read each time. Bindings do not change within a call: its
+    /// escalation is settled before either read, a gated call answers
+    /// pending without waiting (its approved run is a new call), and a run
+    /// it starts reads its profiles itself.
+    async fn call_profile(
+        profiles: &dyn crate::application::profile_service::RunProfiles,
+        tenant_id: &TenantId,
+        person: Option<&str>,
+        profile: uuid::Uuid,
+    ) -> Result<
+        crate::application::profile_service::ProfileResolution,
+        crate::application::profile_service::ProfileError,
+    > {
+        let key = (tenant_id.clone(), person.map(str::to_string), profile);
+        let kept = CALL_PROFILES
+            .try_with(|kept| kept.lock().unwrap().get(&key).cloned())
+            .ok()
+            .flatten();
+        if let Some(read) = kept {
+            return Ok(read);
+        }
+        let read = profiles.resolution_of(tenant_id, person, profile).await?;
+        let _ = CALL_PROFILES.try_with(|kept| kept.lock().unwrap().insert(key, read.clone()));
+        Ok(read)
+    }
+
     /// A conversation call's `contexts` from its profile (AEGIS ADR-140 D6,
     /// D12): the profile's active bindings, read as `person`'s.
     pub(super) async fn profile_contexts(
@@ -2833,9 +2886,9 @@ impl ToolInvocationService {
                 crate::domain::profile::UNAVAILABLE_REFUSAL.to_string(),
             )
         })?;
-        match profiles.contexts_of(tenant_id, person, profile).await {
-            Ok(map) => Ok(crate::domain::execution::ExecutionContexts::from_value(
-                Some(&Value::Object(self.resolve_former_contexts(map)?)),
+        match Self::call_profile(profiles.as_ref(), tenant_id, person, profile).await {
+            Ok(read) => Ok(crate::domain::execution::ExecutionContexts::from_value(
+                Some(&Value::Object(self.resolve_former_contexts(read.contexts)?)),
             )),
             Err(ProfileError::NotFound) => Err(profile_gone()),
             Err(e) => Err(SealSessionError::InternalError(format!(
@@ -2860,7 +2913,9 @@ impl ToolInvocationService {
     ) -> Result<(), ProfileRefusal> {
         use crate::application::profile_service::ProfileError;
         let read = match self.run_profiles.as_ref() {
-            Some(profiles) => profiles.admission_of(tenant_id, person, profile).await,
+            Some(profiles) => Self::call_profile(profiles.as_ref(), tenant_id, person, profile)
+                .await
+                .map(|read| read.admission),
             None => Err(ProfileError::Refused(
                 crate::domain::profile::UNAVAILABLE_REFUSAL.to_string(),
             )),

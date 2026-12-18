@@ -881,3 +881,90 @@ async fn a_keys_listing_naming_another_profile_lists_the_intersection() {
         "the listing for another profile was not the intersection"
     );
 }
+
+/// [`TwoProfiles`], counting every read of a profile's bindings: each
+/// `contexts_of`, `admission_of` or `resolution_of` lists its owner's
+/// bindings, a statement or more each, a WAN round trip from a member
+/// (AEGIS ADR-152).
+struct CountedProfiles {
+    inner: TwoProfiles,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl CountedProfiles {
+    fn read(&self) {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl RunProfiles for CountedProfiles {
+    async fn name_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Option<String> {
+        self.inner.name_of(tenant, person, id).await
+    }
+    async fn contexts_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<serde_json::Map<String, Value>, ProfileError> {
+        self.read();
+        self.inner.contexts_of(tenant, person, id).await
+    }
+    async fn admission_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<ProfileAdmission, ProfileError> {
+        self.read();
+        self.inner.admission_of(tenant, person, id).await
+    }
+    /// One read, as a store that reads a profile and its owner's bindings
+    /// once for both answers.
+    async fn resolution_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<crate::application::profile_service::ProfileResolution, ProfileError> {
+        self.read();
+        Ok(crate::application::profile_service::ProfileResolution {
+            contexts: self.inner.contexts_of(tenant, person, id).await?,
+            admission: self.inner.admission_of(tenant, person, id).await?,
+        })
+    }
+}
+
+/// A call on a key bound to a profile reads that profile once: its
+/// connections (for the call's contexts) and its admission (for the tool)
+/// come from one read, not one each.
+#[tokio::test]
+async fn a_keys_profile_is_read_once_per_call() {
+    let mut h = harness().await;
+    let (fundraising, monkeys) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let counted = Arc::new(CountedProfiles {
+        inner: TwoProfiles {
+            fundraising,
+            monkeys,
+        },
+        reads: Default::default(),
+    });
+    h.service = h.service.with_profiles(counted.clone());
+
+    let answer = keyed(&h, Some(fundraising), None, PLAN).await;
+    assert!(
+        answer.is_ok(),
+        "a key on Fundraising, which lists {PLAN}, was refused: {answer:?}"
+    );
+    assert_eq!(
+        counted.reads.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "reads of the key's profile in one call"
+    );
+}
