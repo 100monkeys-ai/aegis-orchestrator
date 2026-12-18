@@ -65,8 +65,10 @@ pub const CHILD_TOKEN_ID: &str = "7d1e0c4a-0000-4000-8000-00000000000a";
 pub const INSTANCE_ID: &str = "1b2c3d4e-0000-4000-8000-00000000000c";
 /// The person as a Carbon Forge user: the owner of the run's lane.
 pub const NN_USER_ID: &str = "5a5a5a5a-0000-4000-8000-00000000000b";
-/// The remote server's name, as `seal_gateway.remote_servers` names it.
-pub const SERVER: &str = "nuclear-notes";
+/// The remote server's name, as `seal_gateway.remote_servers` names it: any
+/// name the node gives its Carbon Forge, here one no code knows, so the
+/// run's tree server is the configured one and never a literal.
+pub const SERVER: &str = "acme-forge";
 /// The Carbon Forge workspace the run's tree lives in.
 pub const WORKSPACE: &str = "c8b0fadf-176c-418a-a8a4-a148dcf9fd1d";
 /// The tree's path in that workspace.
@@ -618,7 +620,8 @@ impl AgentLifecycleService for NoAgents {
 
 /// The interpreter's tool invocation service as the daemon wires it for a
 /// run's remote tools: dialling the gateway at `url` (its certificate in
-/// `ca`), knowing `nuclear-notes` as a remote server, resolving the
+/// `ca`), knowing [`SERVER`] as the remote server grounded with `cortex.ground`, so
+/// the run's tree server by detection, resolving the
 /// person's binding through [`OneBinding`], reading runs from
 /// `executions`, gating through `approvals`, and making a run's tree volume
 /// on `fsal`'s own storage (`local_host`, as a single node keeps it).
@@ -653,6 +656,7 @@ pub fn tool_service_with(
     approvals: Arc<ToolApprovalService>,
     binding: Arc<OneBinding>,
 ) -> Arc<ToolInvocationService> {
+    let url_for_config = url.as_str().into();
     let event_bus = Arc::new(EventBus::new(256));
     let volume_service =
         aegis_orchestrator_core::application::volume_manager::StandardVolumeService::new(
@@ -687,10 +691,22 @@ pub fn tool_service_with(
             event_bus,
             Some(url),
         )
-        .with_seal_gateway_ca_cert(ca)
-        .expect("the CA file reads")
-        .with_remote_tool_servers(vec![SERVER.to_string()])
-        .with_tool_credentials(binding)
+        .with_seal_gateway_config(
+            Some(&aegis_orchestrator_core::domain::node_config::SealGatewayConfig {
+                url: url_for_config,
+                ca_cert_path: Some(ca.to_path_buf()),
+                remote_servers: [
+                    aegis_orchestrator_core::domain::node_config::RemoteServer::grounded_with(
+                        SERVER,
+                        "cortex.ground",
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            }),
+            Some(binding),
+        )
+        .expect("the daemon's seal_gateway wiring accepts the configuration")
         .with_workflow_execution_repo(executions)
         .with_tool_approvals(approvals)
         .with_user_volume_service(user_volumes),

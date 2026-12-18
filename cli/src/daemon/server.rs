@@ -645,11 +645,15 @@ pub(crate) fn daemon_git_repo_wiring(
 /// remote MCP servers it serves by name, and the credential store each
 /// remote tool call resolves the acting user's credential through. With no
 /// `seal_gateway` (production today) the service is unchanged: a tool no
-/// builtin serves answers 404 and nothing dials. A configuration that cannot
-/// work stops the daemon with its reason.
+/// builtin serves answers 404 and nothing dials. The remote server runs'
+/// trees live on is `trees`' `server`, or the one remote server grounded
+/// with `cortex.ground` (AEGIS ADR-147). A configuration that cannot work,
+/// such as a `spec.trees.server` naming no remote server, stops the daemon
+/// with its reason.
 pub(crate) fn daemon_seal_gateway_wiring(
     service: aegis_orchestrator_core::application::tool_invocation_service::ToolInvocationService,
     gateway: Option<&aegis_orchestrator_core::domain::node_config::SealGatewayConfig>,
+    trees: Option<&aegis_orchestrator_core::domain::node_config::TreesConfig>,
     credentials: Option<Arc<dyn ToolCredentialSource>>,
 ) -> Result<aegis_orchestrator_core::application::tool_invocation_service::ToolInvocationService> {
     if let Some(gateway) = gateway {
@@ -662,7 +666,9 @@ pub(crate) fn daemon_seal_gateway_wiring(
     }
     service
         .with_seal_gateway_config(gateway, credentials)
-        .context("seal_gateway configuration")
+        .context("seal_gateway configuration")?
+        .with_trees_config(trees, gateway)
+        .context("trees configuration")
 }
 
 /// The remote servers' former names as `seal_gateway.remote_servers` names
@@ -2674,6 +2680,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     tool_invocation_service_builder = daemon_seal_gateway_wiring(
         tool_invocation_service_builder,
         config.spec.seal_gateway.as_ref(),
+        config.spec.trees.as_ref(),
         tool_credentials,
     )?;
     // The mail tools resolve the acting person's mailbox from the same store.

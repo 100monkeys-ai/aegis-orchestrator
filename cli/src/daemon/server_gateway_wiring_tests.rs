@@ -452,8 +452,8 @@ async fn unwired(
 /// (Zaru ADR-0071 D1, D3).
 async fn daemon(gateway: Option<&SealGatewayConfig>, credentials: Arc<Credentials>) -> Daemon {
     let (service, sessions) = unwired(gateway).await;
-    let service =
-        daemon_seal_gateway_wiring(service, gateway, Some(credentials)).expect("the daemon starts");
+    let service = daemon_seal_gateway_wiring(service, gateway, None, Some(credentials))
+        .expect("the daemon starts");
     let token = format!("token-{}", uuid::Uuid::new_v4());
     let session = SealSession::new(
         AgentId::new(),
@@ -632,12 +632,48 @@ async fn a_seal_gateway_the_daemon_cannot_use_stops_it_with_the_reason() {
         let (service, _) = unwired(Some(&config)).await;
         let credentials =
             credentials.then(|| Credentials::answering(None) as Arc<dyn ToolCredentialSource>);
-        let error = daemon_seal_gateway_wiring(service, Some(&config), credentials)
+        let error = daemon_seal_gateway_wiring(service, Some(&config), None, credentials)
             .err()
             .expect("the daemon does not start");
         let text = format!("{error:#}");
         assert!(text.contains(reason), "{reason}: {text}");
     }
+}
+
+/// AEGIS ADR-147: a `spec.trees.server` naming no remote server stops the
+/// daemon, naming the setting; unset with no server grounded with
+/// `cortex.ground`, the daemon starts (a node whose runs use no tree).
+#[tokio::test]
+async fn a_trees_server_naming_no_remote_server_stops_the_daemon_and_unset_starts_it() {
+    let url = "https://aegis-seal-gateway:50055";
+    let config = gateway(url, None, &[SERVER]);
+    let named_none = aegis_orchestrator_core::domain::node_config::TreesConfig {
+        server: Some("not-a-server".to_string()),
+    };
+
+    let (service, _) = unwired(Some(&config)).await;
+    let error = daemon_seal_gateway_wiring(
+        service,
+        Some(&config),
+        Some(&named_none),
+        Some(Credentials::answering(None) as Arc<dyn ToolCredentialSource>),
+    )
+    .err()
+    .expect("the daemon does not start");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("spec.trees.server") && text.contains("not-a-server"),
+        "{text}"
+    );
+
+    let (service, _) = unwired(Some(&config)).await;
+    daemon_seal_gateway_wiring(
+        service,
+        Some(&config),
+        None,
+        Some(Credentials::answering(None) as Arc<dyn ToolCredentialSource>),
+    )
+    .expect("a node with no tree server starts");
 }
 
 // ---------------------------------------------------------------------------

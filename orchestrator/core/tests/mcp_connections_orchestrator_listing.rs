@@ -19,7 +19,7 @@ use aegis_orchestrator_core::domain::seal_session_repository::SealSessionReposit
 use fixture::*;
 
 /// (b) D1: the listing holds the mail tools (a mailbox is connected) and no
-/// `calendar.`, `github.`, `nuclear-notes.` or `notes-own.` tool.
+/// `calendar.`, `github.`, `acme-forge.` or `notes-own.` tool.
 #[tokio::test]
 async fn b_the_sessions_listing_holds_no_tool_of_a_family_the_person_has_not_connected() {
     let f = fixture(1, Arc::new(StopAtTheServer)).await;
@@ -45,7 +45,7 @@ async fn b_the_sessions_listing_holds_no_tool_of_a_family_the_person_has_not_con
     let unconnected: Vec<&String> = listed
         .iter()
         .filter(|name| {
-            ["calendar.", "github.", "nuclear-notes.", "notes-own."]
+            ["calendar.", "github.", "acme-forge.", "notes-own."]
                 .iter()
                 .any(|family| name.starts_with(family))
         })

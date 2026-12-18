@@ -35,10 +35,79 @@ pub const RUN_TREE_VOLUME: &str = "tree";
 /// Where an agent state of the run sees its tree (C4).
 pub const RUN_TREE_MOUNT: &str = "/workspace";
 
-/// The name the remote MCP server a tree lives on is looked up by: the
-/// configured server whose name or former names include it (Carbon Forge
-/// ADR-0198, Update of 2026-10-21, R3 step 1), called by its own name.
-pub const NUCLEAR_NOTES_SERVER: &str = "nuclear-notes";
+/// The remote MCP server a run's tree lives on, as the node resolves it
+/// from `spec.trees.server` and `seal_gateway.remote_servers`
+/// ([`RunTreeServer::resolve`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunTreeServer {
+    /// The server, by its own name.
+    Server(String),
+    /// No server could be chosen: the sentence a tree call is refused with.
+    Unresolved(String),
+}
+
+impl Default for RunTreeServer {
+    /// A node with no remote server: no tree server.
+    fn default() -> Self {
+        Self::resolve(None, &[]).unwrap_or_else(Self::Unresolved)
+    }
+}
+
+impl RunTreeServer {
+    /// The server's own name, if one was chosen.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Server(name) => Some(name),
+            Self::Unresolved(_) => None,
+        }
+    }
+
+    /// The tree server of a node whose `spec.trees.server` is `configured`
+    /// and whose `seal_gateway.remote_servers` are `servers`.
+    ///
+    /// `configured` names an entry, by its name or a former name: that
+    /// entry. `configured` names none: `Err`, the reason the daemon does not
+    /// start. Unset: the one entry grounded with
+    /// [`CARBON_FORGE_GROUND_TOOL`]; with none or several, `Unresolved`, so
+    /// a node whose runs use no tree still starts and a tree call is
+    /// refused with the sentence naming the setting.
+    pub fn resolve(
+        configured: Option<&str>,
+        servers: &[crate::domain::node_config::RemoteServer],
+    ) -> Result<Self, String> {
+        if let Some(configured) = configured {
+            return servers
+                .iter()
+                .find(|server| server.is_named(configured))
+                .map(|server| Self::Server(server.name.clone()))
+                .ok_or_else(|| {
+                    let names: Vec<&str> = servers.iter().map(|s| s.name.as_str()).collect();
+                    format!(
+                        "spec.trees.server names '{configured}', which is no entry of \
+                         seal_gateway.remote_servers ({names:?})"
+                    )
+                });
+        }
+        let grounded: Vec<&str> = servers
+            .iter()
+            .filter(|server| server.grounding_tool.as_deref() == Some(CARBON_FORGE_GROUND_TOOL))
+            .map(|server| server.name.as_str())
+            .collect();
+        Ok(match grounded.as_slice() {
+            [one] => Self::Server((*one).to_string()),
+            [] => Self::Unresolved(format!(
+                "This node has no server for workflow trees: set spec.trees.server to the \
+                 seal_gateway.remote_servers entry your trees live on (no entry is grounded \
+                 with {CARBON_FORGE_GROUND_TOOL})."
+            )),
+            several => Self::Unresolved(format!(
+                "This node has several servers a workflow tree could live on ({}): set \
+                 spec.trees.server to the one your trees live on.",
+                several.join(", ")
+            )),
+        })
+    }
+}
 
 /// The Carbon Forge tool a run's execution token always holds (NN ADR-0179
 /// D4, AEGIS ADR-147 Update `execution-token-2026-10-17` X1).
@@ -407,6 +476,75 @@ fn hunks(edits: &[Edit<'_>]) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    mod tree_server {
+        use super::super::RunTreeServer;
+        use crate::domain::node_config::RemoteServer;
+
+        fn forge(name: &str) -> RemoteServer {
+            RemoteServer::grounded_with(name, "cortex.ground")
+        }
+
+        #[test]
+        fn the_configured_server_is_the_entry_it_names_by_name_or_former_name() {
+            let servers = [
+                RemoteServer::named("github"),
+                forge("my-forge").formerly(["old-forge"]),
+                forge("other-forge"),
+            ];
+            for named in ["my-forge", "old-forge"] {
+                assert_eq!(
+                    RunTreeServer::resolve(Some(named), &servers),
+                    Ok(RunTreeServer::Server("my-forge".to_string())),
+                    "{named}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_configured_server_naming_no_entry_is_refused_naming_the_setting() {
+            let refused = RunTreeServer::resolve(Some("elsewhere"), &[forge("my-forge")])
+                .expect_err("a name no entry has is refused");
+            assert!(
+                refused.contains("spec.trees.server") && refused.contains("elsewhere"),
+                "{refused}"
+            );
+        }
+
+        #[test]
+        fn unset_the_one_server_grounded_with_cortex_ground_is_the_tree_server() {
+            let servers = [
+                RemoteServer::grounded_with("github", "get_me"),
+                forge("my-forge"),
+            ];
+            assert_eq!(
+                RunTreeServer::resolve(None, &servers),
+                Ok(RunTreeServer::Server("my-forge".to_string()))
+            );
+        }
+
+        #[test]
+        fn unset_with_none_or_several_candidates_no_server_is_chosen_and_the_node_starts() {
+            let none = RunTreeServer::resolve(None, &[RemoteServer::named("github")]).unwrap();
+            let RunTreeServer::Unresolved(sentence) = &none else {
+                panic!("a server was chosen from none: {none:?}");
+            };
+            assert!(sentence.contains("spec.trees.server"), "{sentence}");
+
+            let several =
+                RunTreeServer::resolve(None, &[forge("a-forge"), forge("b-forge")]).unwrap();
+            let RunTreeServer::Unresolved(sentence) = &several else {
+                panic!("a server was chosen from several: {several:?}");
+            };
+            assert!(
+                sentence.contains("spec.trees.server")
+                    && sentence.contains("a-forge")
+                    && sentence.contains("b-forge"),
+                "{sentence}"
+            );
+            assert_eq!(RunTreeServer::default().name(), None);
+        }
+    }
 
     #[test]
     fn a_start_names_one_tree_by_workspace_path_and_revision() {

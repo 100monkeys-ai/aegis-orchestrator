@@ -1017,7 +1017,7 @@ impl ToolInvocationService {
             Some(execution.workflow_id.as_uuid()),
             contexts,
         );
-        let tree_server = server == self.run_tree_server();
+        let tree_server = self.run_tree_server() == Some(server);
         let call = || async {
             if tree_server {
                 self.invoke_remote_tool_for_run(

@@ -244,7 +244,7 @@ async fn b_every_family_is_named_from_its_binding_key() {
         ("mailbox", "mail.list", json!({})),
         ("calendar", "calendar.list", json!({ "calendar_id": "x" })),
         ("github", "github.list_issues", json!({})),
-        ("nuclear-notes", "nuclear-notes.pages.read", json!({})),
+        ("acme-forge", "acme-forge.pages.read", json!({})),
         ("notes-own", "notes-own.search", json!({})),
     ];
     let mut wrong = Vec::new();

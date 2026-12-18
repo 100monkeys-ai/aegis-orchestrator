@@ -168,6 +168,13 @@ pub struct ToolInvocationService {
     /// 1): a tool, a contexts key, a manifest or a pattern naming one is
     /// read as naming that server. Empty: every name reads as written.
     remote_tool_former_names: crate::domain::node_config::FormerNames,
+    /// The name a person reads each remote server by, keyed by the
+    /// server's own name: its configured `display_name`. A server with
+    /// none is read by its name.
+    remote_tool_display_names: std::collections::HashMap<String, String>,
+    /// The remote server a run's tree lives on (AEGIS ADR-147), as
+    /// `spec.trees.server` and `seal_gateway.remote_servers` resolve it.
+    run_tree_server: crate::domain::run_tree::RunTreeServer,
     /// The mail tools (AEGIS ADR-125 D4): the acting person's mailbox and
     /// the connector their sessions open over. `None`: every mail tool is
     /// answered as not configured.

@@ -2501,6 +2501,7 @@ mod tests {
                 iam: None,
                 grpc_auth: None,
                 seal_gateway: None,
+                trees: None,
                 image_tag: None,
                 deploy_builtins: false,
                 force_deploy_builtins: None,

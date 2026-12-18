@@ -7,6 +7,7 @@
 
 #![allow(dead_code)]
 
+use aegis_orchestrator_core::domain::node_config::RemoteServer;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -398,7 +399,7 @@ pub fn tier_context() -> SecurityContext {
             "mail.*",
             "calendar.*",
             "github.*",
-            "nuclear-notes.*",
+            "acme-forge.*",
             "notes-own.*",
             "aegis.*",
         ]
@@ -498,12 +499,23 @@ pub async fn fixture_over(
     )
     .with_mail_tools_over(mailboxes, connector)
     .with_calendar_tools(Arc::new(NoCalendars))
-    .with_tool_credentials(Arc::new(NoServerBindings))
-    .with_remote_tool_servers(vec![
-        "github".to_string(),
-        "nuclear-notes".to_string(),
-        "notes-own".to_string(),
-    ])
+    .with_seal_gateway_config(
+        Some(
+            &aegis_orchestrator_core::domain::node_config::SealGatewayConfig {
+                url: "https://aegis-seal-gateway:50055".into(),
+                ca_cert_path: None,
+                remote_servers: [
+                    RemoteServer::named("github"),
+                    RemoteServer::named("acme-forge").displayed_as("Carbon Forge"),
+                    RemoteServer::named("notes-own"),
+                ]
+                .into_iter()
+                .collect(),
+            },
+        ),
+        Some(Arc::new(NoServerBindings)),
+    )
+    .expect("the daemon's seal_gateway wiring accepts the configuration")
     .with_tool_approvals(Arc::new(ToolApprovalService::new(
         approvals.clone(),
         event_bus,

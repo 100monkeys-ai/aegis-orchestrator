@@ -9,7 +9,7 @@
 //!
 //! Trigger 1:
 //! - (c), the call half: a session attested by an API key, with no profile
-//!   and no choice, is refused `mail.`, `github.` and `nuclear-notes.` calls
+//!   and no choice, is refused `mail.`, `github.` and `acme-forge.` calls
 //!   with D1 (e)'s key sentence and `needs`
 //!   `{"family":"profile","page":"/vault/profiles"}`; the key's own profile
 //!   naming the mailbox, or bindings the call chose, reach it;
@@ -109,7 +109,7 @@ impl ToolCredentialSource for OneBindingPerServer {
     ) -> anyhow::Result<Vec<ContextBinding>> {
         let id = match (user_id, server) {
             (PERSON, "github") => self.github,
-            (PERSON, "nuclear-notes") => self.notes,
+            (PERSON, "acme-forge") => self.notes,
             _ => return Ok(Vec::new()),
         };
         Ok(vec![ContextBinding {
@@ -126,7 +126,7 @@ impl ToolCredentialSource for OneBindingPerServer {
         server: &str,
     ) -> anyhow::Result<Option<SensitiveString>> {
         Ok(
-            (user_id == PERSON && matches!(server, "github" | "nuclear-notes"))
+            (user_id == PERSON && matches!(server, "github" | "acme-forge"))
                 .then(|| SensitiveString::new(SERVER_TOKEN)),
         )
     }
@@ -272,11 +272,7 @@ fn needs(family: &str, page: &str) -> Option<RefusalNeeds> {
 #[tokio::test]
 async fn c_a_key_with_no_profile_and_no_choice_reaches_no_connection() {
     let (f, token) = node(|_| AttestingCredential::ApiKey { profile: None }).await;
-    for tool in [
-        "mail.list",
-        "github.list_issues",
-        "nuclear-notes.pages_read",
-    ] {
+    for tool in ["mail.list", "github.list_issues", "acme-forge.pages_read"] {
         for meta in [None, Some(json!({ "contexts": {} }))] {
             assert_eq!(
                 refused(&call(&f, &token, tool, meta.clone()).await),
@@ -381,7 +377,7 @@ fn the_not_chosen_sentences_are_as_written_and_name_no_record() {
         ("imap", "mailbox"),
         ("caldav", "calendar"),
         ("github", "GitHub"),
-        ("nuclear-notes", "Carbon Forge"),
+        ("Carbon Forge", "Carbon Forge"),
         ("notes-own", "notes-own"),
     ] {
         let sentence = not_chosen_sentence(key);

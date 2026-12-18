@@ -264,6 +264,8 @@ impl ToolInvocationService {
             tool_credentials: None,
             remote_tool_servers: Vec::new(),
             remote_tool_former_names: Default::default(),
+            remote_tool_display_names: Default::default(),
+            run_tree_server: Default::default(),
             mail_tools: None,
             calendar_tools: None,
             schema_registry: Arc::new(SchemaRegistry::build()),
@@ -655,6 +657,44 @@ impl ToolInvocationService {
         self
     }
 
+    /// The remote server a run's tree lives on, by its own name (AEGIS
+    /// ADR-147), as `spec.trees.server` names it.
+    pub fn with_run_tree_server(mut self, server: impl Into<String>) -> Self {
+        self.run_tree_server = crate::domain::run_tree::RunTreeServer::Server(server.into());
+        self
+    }
+
+    /// `spec.trees` as the node configures it (AEGIS ADR-147), resolved
+    /// against `gateway`'s remote servers by
+    /// [`crate::domain::run_tree::RunTreeServer::resolve`]: a
+    /// `spec.trees.server` naming no entry is refused with the reason, so
+    /// the daemon does not start with it. Unset, the server grounded with
+    /// `cortex.ground` is the tree server when exactly one is; otherwise a
+    /// tree call is refused at use, and the node starts.
+    pub fn with_trees_config(
+        mut self,
+        trees: Option<&crate::domain::node_config::TreesConfig>,
+        gateway: Option<&crate::domain::node_config::SealGatewayConfig>,
+    ) -> anyhow::Result<Self> {
+        let servers = match gateway {
+            Some(gateway) => gateway.remote_server_entries()?,
+            None => Vec::new(),
+        };
+        let configured = trees.and_then(|trees| trees.server.as_deref());
+        self.run_tree_server =
+            crate::domain::run_tree::RunTreeServer::resolve(configured, &servers)
+                .map_err(anyhow::Error::msg)?;
+        match &self.run_tree_server {
+            crate::domain::run_tree::RunTreeServer::Server(server) => {
+                tracing::info!(server = %server, "workflow runs' trees live on this remote server");
+            }
+            crate::domain::run_tree::RunTreeServer::Unresolved(sentence) => {
+                tracing::info!(reason = %sentence, "no remote server for workflow trees; a run naming a tree is refused");
+            }
+        }
+        Ok(self)
+    }
+
     /// The SEAL gateway's part of the service as the node configures it
     /// (AEGIS ADR-132 H1, H4, H8), the one way the daemon wires it:
     /// `seal_gateway.ca_cert_path`'s CA, `seal_gateway.remote_servers`'
@@ -677,6 +717,7 @@ impl ToolInvocationService {
             return Ok(self);
         };
         let names = gateway.remote_server_names()?;
+        let entries = gateway.remote_server_entries()?;
         let mut service = match &gateway.ca_cert_path {
             Some(ca) => self.with_seal_gateway_ca_cert(ca)?,
             None => self,
@@ -697,6 +738,17 @@ impl ToolInvocationService {
                  is refused CREDENTIAL_CHANNEL_NOT_CONFIDENTIAL and none of their tools is listed"
             );
         }
+        service.remote_tool_display_names = entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .display_name
+                    .clone()
+                    .map(|display| (entry.name.clone(), display))
+            })
+            .collect();
+        service.run_tree_server = crate::domain::run_tree::RunTreeServer::resolve(None, &entries)
+            .map_err(anyhow::Error::msg)?;
         service = service
             .with_remote_tool_servers(names)
             .with_remote_tool_former_names(gateway.former_names())
@@ -1271,7 +1323,7 @@ impl ToolInvocationService {
             AttestingCredential::Interactive => {
                 if call_profile.is_none() && call_contexts.is_some() && not_given(&call_contexts) {
                     return Err(super::gateway::binding_required_needing(
-                        not_chosen_sentence(key),
+                        not_chosen_sentence(self.server_display_name(key)),
                         connection_needs(key),
                     ));
                 }
@@ -1309,7 +1361,7 @@ impl ToolInvocationService {
         };
         if bindings.is_empty() {
             return Err(super::gateway::binding_required(
-                not_connected_sentence(key),
+                not_connected_sentence(self.server_display_name(key)),
                 Some(key),
             ));
         }

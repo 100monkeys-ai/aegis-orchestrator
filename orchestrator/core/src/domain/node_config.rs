@@ -206,6 +206,13 @@ pub struct NodeConfigSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seal_gateway: Option<SealGatewayConfig>,
 
+    /// Where workflow runs' code trees live (AEGIS ADR-147): the
+    /// `seal_gateway.remote_servers` entry a run's tree calls go to. If
+    /// omitted, the one entry grounded with `cortex.ground` is used, when
+    /// exactly one is ([`crate::domain::run_tree::RunTreeServer`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trees: Option<TreesConfig>,
+
     /// Whether to deploy vendored built-in agent and workflow templates on startup.
     /// Includes agent-creator-agent, workflow-generator-planner-agent, judge agents, etc.
     /// Default: false (disabled). Enable in deployment configs that need agent/workflow generation.
@@ -2045,6 +2052,17 @@ pub struct SealGatewayConfig {
     pub remote_servers: RemoteServers,
 }
 
+/// `spec.trees` (AEGIS ADR-147): where workflow runs' code trees live.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreesConfig {
+    /// The `seal_gateway.remote_servers` entry, by its name or a former
+    /// name, that runs' trees live on. `None`: the one entry grounded with
+    /// `cortex.ground`, when exactly one is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+}
+
 /// One remote server as `seal_gateway.remote_servers` names it (AEGIS
 /// ADR-136 G14): its name and, if it has one, the tool a person's token is
 /// grounded with.
@@ -2063,6 +2081,10 @@ pub struct RemoteServer {
     /// server, and none is listed. Empty: none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub former_names: Vec<String>,
+    /// The name a person reads the server by, in a refusal such as "You
+    /// have not connected Carbon Forge". `None`: its `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 impl RemoteServer {
@@ -2072,6 +2094,7 @@ impl RemoteServer {
             name: name.into(),
             grounding_tool: None,
             former_names: Vec::new(),
+            display_name: None,
         }
     }
 
@@ -2081,6 +2104,7 @@ impl RemoteServer {
             name: name.into(),
             grounding_tool: Some(tool.into()),
             former_names: Vec::new(),
+            display_name: None,
         }
     }
 
@@ -2093,6 +2117,18 @@ impl RemoteServer {
     {
         self.former_names = former_names.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// The server, read by people as `display_name`.
+    pub fn displayed_as(mut self, display_name: impl Into<String>) -> Self {
+        self.display_name = Some(display_name.into());
+        self
+    }
+
+    /// The name a person reads the server by: its `display_name`, or its
+    /// name.
+    pub fn display(&self) -> &str {
+        self.display_name.as_deref().unwrap_or(&self.name)
     }
 
     /// Whether `name` is this server's name or one of its former names.
@@ -2120,6 +2156,7 @@ pub struct RemoteServers {
     names: Vec<String>,
     grounding_tools: Vec<Option<String>>,
     former_names: Vec<Vec<String>>,
+    display_names: Vec<Option<String>>,
 }
 
 impl RemoteServers {
@@ -2135,11 +2172,15 @@ impl RemoteServers {
             .iter()
             .zip(&self.grounding_tools)
             .zip(&self.former_names)
-            .map(|((name, tool), former_names)| RemoteServer {
-                name: name.clone(),
-                grounding_tool: tool.clone(),
-                former_names: former_names.clone(),
-            })
+            .zip(&self.display_names)
+            .map(
+                |(((name, tool), former_names), display_name)| RemoteServer {
+                    name: name.clone(),
+                    grounding_tool: tool.clone(),
+                    former_names: former_names.clone(),
+                    display_name: display_name.clone(),
+                },
+            )
             .collect()
     }
 
@@ -2172,6 +2213,7 @@ impl FromIterator<RemoteServer> for RemoteServers {
             servers.names.push(server.name);
             servers.grounding_tools.push(server.grounding_tool);
             servers.former_names.push(server.former_names);
+            servers.display_names.push(server.display_name);
         }
         servers
     }
@@ -2195,14 +2237,17 @@ impl<'de> Deserialize<'de> for RemoteServers {
     }
 }
 
-/// A server with no grounding tool and no former name is written as its
-/// bare name.
+/// A server with no grounding tool, no former name and no display name is
+/// written as its bare name.
 impl Serialize for RemoteServers {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
         let mut seq = serializer.serialize_seq(Some(self.names.len()))?;
         for server in self.entries() {
-            if server.grounding_tool.is_none() && server.former_names.is_empty() {
+            if server.grounding_tool.is_none()
+                && server.former_names.is_empty()
+                && server.display_name.is_none()
+            {
                 seq.serialize_element(&server.name)?;
             } else {
                 seq.serialize_element(&server)?;
@@ -2542,6 +2587,16 @@ impl SealGatewayConfig {
                     );
                 }
             }
+            if entry
+                .display_name
+                .as_deref()
+                .is_some_and(|display| display.trim().is_empty())
+            {
+                anyhow::bail!(
+                    "seal_gateway.remote_servers: '{}' names an empty display_name",
+                    entry.name
+                );
+            }
         }
         Ok(entries)
     }
@@ -2793,6 +2848,7 @@ impl Default for NodeConfigSpec {
             iam: None,
             grpc_auth: None,
             seal_gateway: None,
+            trees: None,
             image_tag: None,
             deploy_builtins: false,
             force_deploy_builtins: None,
@@ -3539,6 +3595,7 @@ mod tests {
                 iam: None,
                 grpc_auth: None,
                 seal_gateway: None,
+                trees: None,
                 image_tag: None,
                 deploy_builtins: false,
                 force_deploy_builtins: None,

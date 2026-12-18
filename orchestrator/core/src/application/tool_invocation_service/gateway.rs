@@ -2119,13 +2119,31 @@ impl ToolInvocationService {
             .map(|name| (name.as_str(), tool))
     }
 
-    /// The remote server a run's tree lives on (AEGIS ADR-147): the
-    /// configured server whose name or former names include
-    /// [`crate::domain::run_tree::NUCLEAR_NOTES_SERVER`], by its own name
-    /// (Carbon Forge ADR-0198, Update of 2026-10-21, R3 step 1).
-    pub(super) fn run_tree_server(&self) -> &str {
-        self.remote_tool_former_names
-            .current(crate::domain::run_tree::NUCLEAR_NOTES_SERVER)
+    /// The remote server a run's tree lives on (AEGIS ADR-147), by its own
+    /// name, as `spec.trees.server` and `seal_gateway.remote_servers`
+    /// resolve it; `None` when the node has none.
+    pub(super) fn run_tree_server(&self) -> Option<&str> {
+        self.run_tree_server.name()
+    }
+
+    /// [`Self::run_tree_server`], or the refusal naming `spec.trees.server`
+    /// when the node has none.
+    pub(super) fn run_tree_server_or_refusal(&self) -> Result<&str, SealSessionError> {
+        match &self.run_tree_server {
+            crate::domain::run_tree::RunTreeServer::Server(name) => Ok(name),
+            crate::domain::run_tree::RunTreeServer::Unresolved(sentence) => {
+                Err(SealSessionError::ConfigurationError(sentence.clone()))
+            }
+        }
+    }
+
+    /// The name a person reads the remote server `server` by: its
+    /// configured `display_name`, or `server`.
+    pub(super) fn server_display_name<'a>(&'a self, server: &'a str) -> &'a str {
+        self.remote_tool_display_names
+            .get(server)
+            .map(String::as_str)
+            .unwrap_or(server)
     }
 
     /// The acting user's credential for `server` (AEGIS ADR-132 H1, H3,
@@ -2163,7 +2181,7 @@ impl ToolInvocationService {
             ))
             .answered(CallerAnswer::Internal(InternalFailure::Unavailable))
         })?;
-        if carries == CallCredential::ExecutionToken && server == self.run_tree_server() {
+        if carries == CallCredential::ExecutionToken && self.run_tree_server() == Some(server) {
             return match source
                 .execution_token(tenant_id, user_id, execution_id.0)
                 .await
@@ -2190,7 +2208,9 @@ impl ToolInvocationService {
                 {
                     Ok(Some(credential)) => Ok(credential),
                     Ok(None) => Err(binding_required(
-                        crate::application::credential_service::not_connected_sentence(server),
+                        crate::application::credential_service::not_connected_sentence(
+                            self.server_display_name(server),
+                        ),
                         Some(server),
                     )),
                     Err(e) => Err(SealSessionError::InternalError(format!(
@@ -2202,7 +2222,9 @@ impl ToolInvocationService {
             // the server reaches none of its person's bindings.
             ServerChoice::NotGiven => {
                 return Err(binding_required_needing(
-                    crate::application::credential_service::no_profile_names_sentence(server),
+                    crate::application::credential_service::no_profile_names_sentence(
+                        self.server_display_name(server),
+                    ),
                     crate::domain::seal_session::RefusalNeeds::profile(None),
                 ));
             }

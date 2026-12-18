@@ -1093,13 +1093,13 @@ pub fn connection_key<'a>(tool_name: &'a str, remote_servers: &[String]) -> Opti
 
 /// The sentence a call for a family its person has not connected is refused
 /// with (Zaru ADR-0069 D3), naming the family as a person reads it and the
-/// page where it is connected.
+/// page where it is connected. A remote server's `key` is the name a person
+/// reads it by: its configured `display_name`, or its name.
 pub fn not_connected_sentence(key: &str) -> String {
     let what = match key {
         CredentialProvider::IMAP => "a mailbox",
         CALENDAR_CHOICE_KEY => "a calendar",
         "github" => "GitHub",
-        "nuclear-notes" | "carbon-forge" => "Carbon Forge",
         server => server,
     };
     format!(
@@ -1108,14 +1108,14 @@ pub fn not_connected_sentence(key: &str) -> String {
 }
 
 /// A family as a person reads it after "your" (Zaru ADR-0071 D1 (e)):
-/// `imap` is a mailbox, `caldav` a calendar, a remote server its product's
-/// name, and a person's own server its own name.
+/// `imap` is a mailbox, `caldav` a calendar, and a remote server the name
+/// a person reads it by, which its caller passes as `key` (its configured
+/// `display_name`, or its name).
 fn your_family(key: &str) -> &str {
     match key {
         CredentialProvider::IMAP => "mailbox",
         CALENDAR_CHOICE_KEY => "calendar",
         "github" => "GitHub",
-        "nuclear-notes" | "carbon-forge" => "Carbon Forge",
         server => server,
     }
 }

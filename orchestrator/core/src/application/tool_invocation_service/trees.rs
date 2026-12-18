@@ -586,7 +586,7 @@ async fn write_file(storage: &dyn StorageProvider, path: &str, bytes: &[u8]) -> 
 impl ToolInvocationService {
     /// Call `tool` of Carbon Forge in `workspace` for the run `run`, as
     /// `acting`: the tool's own answer, or the refusal.
-    async fn nuclear_notes(
+    async fn carbon_forge(
         &self,
         run: uuid::Uuid,
         tenant_id: &TenantId,
@@ -599,7 +599,14 @@ impl ToolInvocationService {
             map.insert("workspace".to_string(), json!(workspace));
         }
         let result = self
-            .invoke_remote_tool_for_run(run, tenant_id, acting, self.run_tree_server(), tool, args)
+            .invoke_remote_tool_for_run(
+                run,
+                tenant_id,
+                acting,
+                self.run_tree_server_or_refusal()?,
+                tool,
+                args,
+            )
             .await?;
         tool_answer(result)
     }
@@ -641,7 +648,7 @@ impl ToolInvocationService {
                 run,
                 tenant_id,
                 acting,
-                self.run_tree_server(),
+                self.run_tree_server_or_refusal()?,
                 tool,
                 args,
             )
@@ -703,7 +710,7 @@ impl ToolInvocationService {
                 args["offset"] = json!(offset);
             }
             let page = self
-                .nuclear_notes(
+                .carbon_forge(
                     run,
                     tenant_id,
                     acting,
@@ -746,7 +753,7 @@ impl ToolInvocationService {
                 args["offset"] = json!(bytes.len());
             }
             let part = self
-                .nuclear_notes(run, tenant_id, acting, workspace, "blobs.get", args)
+                .carbon_forge(run, tenant_id, acting, workspace, "blobs.get", args)
                 .await?;
             let chunk = base64::engine::general_purpose::STANDARD
                 .decode(
@@ -782,7 +789,7 @@ impl ToolInvocationService {
     ) -> Result<(), SealSessionError> {
         let encode = |part: &[u8]| base64::engine::general_purpose::STANDARD.encode(part);
         if bytes.len() <= PART {
-            self.nuclear_notes(
+            self.carbon_forge(
                 run,
                 tenant_id,
                 acting,
@@ -794,7 +801,7 @@ impl ToolInvocationService {
             return Ok(());
         }
         let begun = self
-            .nuclear_notes(
+            .carbon_forge(
                 run,
                 tenant_id,
                 acting,
@@ -816,7 +823,7 @@ impl ToolInvocationService {
             })?
             .to_string();
         for (index, part) in bytes.chunks(PART).enumerate() {
-            self.nuclear_notes(
+            self.carbon_forge(
                 run,
                 tenant_id,
                 acting,
@@ -830,7 +837,7 @@ impl ToolInvocationService {
             )
             .await?;
         }
-        self.nuclear_notes(
+        self.carbon_forge(
             run,
             tenant_id,
             acting,
@@ -1404,7 +1411,7 @@ impl ToolInvocationService {
             create["owner"] = json!(owner);
         }
         if let Err(e) = self
-            .nuclear_notes(
+            .carbon_forge(
                 tree.run,
                 tenant_id,
                 &tree.acting,
@@ -1420,7 +1427,7 @@ impl ToolInvocationService {
             }
         }
         let put = self
-            .nuclear_notes(
+            .carbon_forge(
                 tree.run,
                 tenant_id,
                 &tree.acting,
@@ -1480,7 +1487,7 @@ impl ToolInvocationService {
             })?;
         let lane = tree_lane(tree.run);
         match self
-            .nuclear_notes(
+            .carbon_forge(
                 tree.run,
                 tenant_id,
                 &tree.acting,
@@ -1523,7 +1530,7 @@ impl ToolInvocationService {
     async fn drift_report(&self, tenant_id: &TenantId, tree: &TreeOfRun) -> Result<Value, String> {
         let lane = tree_lane(tree.run);
         match self
-            .nuclear_notes(
+            .carbon_forge(
                 tree.run,
                 tenant_id,
                 &tree.acting,
@@ -1568,7 +1575,7 @@ impl ToolInvocationService {
         name: &str,
     ) -> Result<Value, SealSessionError> {
         let cut = self
-            .nuclear_notes(
+            .carbon_forge(
                 tree.run,
                 tenant_id,
                 &tree.acting,
@@ -1598,7 +1605,7 @@ impl ToolInvocationService {
         cut: &str,
     ) -> Result<Value, SealSessionError> {
         let rendered = self
-            .nuclear_notes(
+            .carbon_forge(
                 tree.run,
                 tenant_id,
                 &tree.acting,
@@ -1631,7 +1638,7 @@ impl ToolInvocationService {
         let started = tokio::time::Instant::now();
         loop {
             let status = self
-                .nuclear_notes(
+                .carbon_forge(
                     tree.run,
                     tenant_id,
                     &tree.acting,
@@ -1683,7 +1690,7 @@ impl ToolInvocationService {
             return Err(not_the_workflows());
         }
         match self
-            .nuclear_notes(
+            .carbon_forge(
                 tree.run,
                 tenant_id,
                 &tree.acting,
@@ -1737,6 +1744,10 @@ impl ExecutionTokens for ToolInvocationService {
         tree: &RunTree,
         tools: &[&'static str],
     ) -> Result<(), RunTreeError> {
+        if let crate::domain::run_tree::RunTreeServer::Unresolved(sentence) = &self.run_tree_server
+        {
+            return Err(RunTreeError::Refused(sentence.clone()));
+        }
         let Some(person) = person.filter(|p| !p.is_empty()) else {
             return Err(RunTreeError::Refused(
                 "This run has no recorded person, so it cannot be given an execution token for Carbon Forge."
