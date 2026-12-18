@@ -550,6 +550,35 @@ async fn the_policy_admits_the_tool_approval_and_webhook_transit_keys_and_no_oth
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// The deployed policy admits signing and verifying machine tokens under
+/// their own Transit key, `workload-identity` (AEGIS ADR-164 W5), and
+/// nothing more of it: the deployment's bootstrap creates the RSA key, so
+/// core never creates, reads or rotates it.
+#[test]
+fn the_policy_admits_signing_and_verifying_machine_tokens_under_their_own_key_only() {
+    let rules = rules(&policy_text());
+    let granted = |api: &str, cap: &str| {
+        rules
+            .iter()
+            .any(|(rule, have)| matches(rule, api) && have.iter().any(|h| h == cap))
+    };
+    let key = crate::domain::workload_identity_exchange::MACHINE_TOKEN_TRANSIT_KEY;
+    for api in [
+        format!("transit/sign/{key}"),
+        format!("transit/verify/{key}"),
+    ] {
+        assert!(granted(&api, "update"), "{api} is not admitted");
+    }
+    for (api, cap) in [
+        (format!("transit/keys/{key}"), "create"),
+        (format!("transit/keys/{key}"), "read"),
+        (format!("transit/keys/{key}/rotate"), "update"),
+        (format!("transit/sign/{key}-other"), "update"),
+    ] {
+        assert!(!granted(&api, cap), "{cap} on {api} is admitted");
+    }
+}
+
 const CLIENTS_DATA_RULE: &str = "tenant-zaru-consumer/kv/data/clients/*";
 
 /// A declared client's session and revocation secrets are kept in the

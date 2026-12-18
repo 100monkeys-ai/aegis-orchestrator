@@ -129,6 +129,11 @@ const EXEMPT_PATH_PREFIXES: &[&str] = &[
     // (D11).
     "/v1/admin/operator-escalation",
     "/v1/operator-escalations",
+    // The token exchange (AEGIS ADR-164 W3): authenticated by the subject
+    // token it is given, a CI job's OIDC JWT of an issuer the named tenant
+    // trusts, never by a Keycloak token. The registry's list routes beside
+    // it, `/v1/identity/issuers` and `/v1/identity/bindings`, are not exempt.
+    "/v1/identity/token",
     "/v1/seal/attest",
     // The SEAL signing keys as a JWKS (the JWKS roll): public keys, read by
     // the SEAL gateway and every verifier of this deployment's tokens.
@@ -348,6 +353,13 @@ mod tests {
         assert!(!is_exempt("/v1/temporal-events"));
         // api-keys CRUD requires JWT; only /validate is exempt
         assert!(!is_exempt("/v1/api-keys"));
+    }
+
+    #[test]
+    fn the_token_exchange_alone_of_the_identity_routes_is_exempt() {
+        assert!(is_exempt("/v1/identity/token"));
+        assert!(!is_exempt("/v1/identity/issuers"));
+        assert!(!is_exempt("/v1/identity/bindings"));
     }
 
     /// ADR-157 D10 (Update of 2026-12-10): a hub fetches this node's own

@@ -590,6 +590,13 @@ pub trait WorkloadIdentityRepository: Send + Sync {
         name: &str,
     ) -> Result<Option<Binding>, RepositoryError>;
 
+    /// The tenant's binding of id `id`, under any of its issuers.
+    async fn find_binding_by_id(
+        &self,
+        tenant: &TenantId,
+        id: Uuid,
+    ) -> Result<Option<Binding>, RepositoryError>;
+
     /// Create or replace the tenant's issuer of `spec.issuer`, as `actor`.
     async fn put_issuer(
         &self,
@@ -707,6 +714,20 @@ impl WorkloadIdentityRepository for InMemoryWorkloadIdentityRepository {
             .bindings
             .iter()
             .find(|b| &b.tenant_id == tenant && b.issuer_id == issuer_id && b.spec.name == name)
+            .cloned())
+    }
+
+    async fn find_binding_by_id(
+        &self,
+        tenant: &TenantId,
+        id: Uuid,
+    ) -> Result<Option<Binding>, RepositoryError> {
+        Ok(self
+            .state
+            .lock()
+            .bindings
+            .iter()
+            .find(|b| &b.tenant_id == tenant && b.id == id)
             .cloned())
     }
 

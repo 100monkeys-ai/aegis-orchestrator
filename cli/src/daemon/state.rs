@@ -33,6 +33,13 @@ use super::operator_read_models::OperatorReadModelStore;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
+    /// The token exchange (AEGIS ADR-164 W3); `None` on a node with no
+    /// database or no `spec.workload_identity.api_origin`.
+    pub(crate) token_exchange: Option<
+        Arc<aegis_orchestrator_core::application::workload_identity_exchange::TokenExchangeService>,
+    >,
+    /// `spec.workload_identity.trusted_proxies`.
+    pub(crate) trusted_proxies: Arc<Vec<aegis_orchestrator_core::domain::client_address::Cidr>>,
     pub(crate) agent_service: Arc<StandardAgentLifecycleService>,
     pub(crate) execution_service: Arc<StandardExecutionService>,
     pub(crate) execution_repo:

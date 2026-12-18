@@ -12,6 +12,7 @@
 
 pub mod burst_enforcer;
 pub mod composite_enforcer;
+pub mod exchange_limits;
 pub mod override_repository;
 pub mod policy_resolver;
 pub mod postgres_enforcer;

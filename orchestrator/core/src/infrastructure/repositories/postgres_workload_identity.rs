@@ -187,6 +187,24 @@ impl WorkloadIdentityRepository for PostgresWorkloadIdentityRepository {
         .transpose()
     }
 
+    async fn find_binding_by_id(
+        &self,
+        tenant: &TenantId,
+        id: Uuid,
+    ) -> Result<Option<Binding>, RepositoryError> {
+        sqlx::query(&format!(
+            "SELECT {BINDING_COLUMNS} FROM workload_identity_bindings \
+             WHERE tenant_id = $1 AND id = $2"
+        ))
+        .bind(tenant.as_str())
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .as_ref()
+        .map(binding_from_row)
+        .transpose()
+    }
+
     async fn put_issuer(
         &self,
         tenant: &TenantId,

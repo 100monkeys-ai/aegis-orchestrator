@@ -51,6 +51,16 @@ path "transit/sign/edge-enrollment-token" {
 path "transit/verify/edge-enrollment-token" {
   capabilities = ["update"]
 }
+# Core signs a workload identity's machine tokens under their own Transit
+# key, workload-identity (RSA 2048, created by this script), and verifies
+# them where they are presented (AEGIS ADR-164 W5). Sign and verify only:
+# core never creates, reads or rotates the key.
+path "transit/sign/workload-identity" {
+  capabilities = ["update"]
+}
+path "transit/verify/workload-identity" {
+  capabilities = ["update"]
+}
 # Core seals a tool-approval row's arguments, summary, result and error under
 # its tenant's Transit key, tool-approvals-<tenant>, and a git binding's
 # webhook secret under webhook-secret (AEGIS ADR-126, Update of 2026-10-08,

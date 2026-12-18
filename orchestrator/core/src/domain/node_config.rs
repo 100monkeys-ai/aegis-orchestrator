@@ -2826,16 +2826,23 @@ impl Default for LLMSelection {
     }
 }
 
-/// `spec.workload_identity` (AEGIS ADR-164 W1). Its other keys (the token
-/// exchange's `trusted_proxies`) are read by the workload identity exchange
-/// itself, and are not refused here.
+/// `spec.workload_identity` (AEGIS ADR-164 W1, W10).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkloadIdentityConfig {
     /// The deployment's public API origin, e.g. `https://api.myzaru.com`:
     /// an https origin with no path. Literal or `env:VAR_NAME`. It is the
-    /// `iss` of every SEAL security token this deployment signs.
+    /// `iss` of every SEAL security token this deployment signs, and the
+    /// origin a trusted issuer's audience names.
     #[serde(default)]
     pub api_origin: Option<String>,
+    /// The socket peers whose `CF-Connecting-IP` header core believes, as
+    /// CIDR blocks: the edge proxies in front of it. The token exchange
+    /// limits refusals per client address; a request from one of these is
+    /// keyed on the address the edge forwards, any other on its socket peer.
+    /// `X-Forwarded-For` is never read. Empty by default: every request is
+    /// keyed on its socket peer.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 impl Default for NodeConfigSpec {
@@ -3261,6 +3268,12 @@ impl NodeConfigManifest {
                     .map_err(|e| anyhow::anyhow!("spec.workload_identity.api_origin: {e}"))?;
             }
         }
+        // AEGIS ADR-164 W10: the edge proxies whose forwarded address is
+        // believed.
+        crate::domain::client_address::parse_trusted_proxies(
+            &self.spec.workload_identity.trusted_proxies,
+        )
+        .map_err(|e| anyhow::anyhow!("spec.workload_identity.{e}"))?;
 
         // Validate OAuth providers (AEGIS ADR-125 D2)
         let mut seen_oauth_providers = std::collections::HashSet::new();
@@ -3724,6 +3737,24 @@ mod tests {
             enabled: true,
             models: vec![],
         });
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn trusted_proxies_are_cidr_blocks_and_empty_by_default() {
+        let mut manifest = NodeConfigManifest::default();
+        assert!(manifest.spec.workload_identity.trusted_proxies.is_empty());
+        manifest.spec.workload_identity.trusted_proxies = vec![
+            "10.0.0.0/8".into(),
+            "172.16.0.0/12".into(),
+            "192.168.0.0/16".into(),
+            "fd00::/8".into(),
+        ];
+        assert!(manifest.validate().is_ok());
+        manifest.spec.workload_identity.trusted_proxies = vec!["10.0.0.0/33".into()];
+        let err = manifest.validate().unwrap_err().to_string();
+        assert!(err.contains("trusted_proxies"), "{err}");
+        manifest.spec.workload_identity.trusted_proxies = vec!["edge-lb".into()];
         assert!(manifest.validate().is_err());
     }
 
@@ -4796,6 +4827,7 @@ goals:
         }))
         .expect("spec.workload_identity as the deployment writes it");
         assert_eq!(config.api_origin.as_deref(), Some("https://api.myzaru.com"));
+        assert_eq!(config.trusted_proxies, ["10.0.0.254/32"]);
     }
 
     /// `spec.seal` holds the settings that take effect and nothing else:

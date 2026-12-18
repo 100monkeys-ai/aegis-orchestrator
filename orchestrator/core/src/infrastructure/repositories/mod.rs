@@ -91,6 +91,7 @@ pub use postgres_team::{PgMembershipRepository, PgTeamInvitationRepository, PgTe
 pub mod postgres_workflow;
 pub mod postgres_workflow_execution;
 pub mod postgres_workload_identity;
+pub mod postgres_workload_identity_exchange;
 #[cfg(test)]
 pub(crate) mod test_db;
 

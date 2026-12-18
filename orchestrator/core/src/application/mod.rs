@@ -105,6 +105,7 @@ pub mod user_volume_service;
 pub mod volume_leases;
 pub mod volume_manager;
 pub mod workflow_scope;
+pub mod workload_identity_exchange;
 pub mod workload_identity_service;
 
 // Re-export use cases for convenience

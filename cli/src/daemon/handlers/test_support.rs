@@ -199,6 +199,38 @@ pub(crate) async fn serve_with_teams(
     format!("http://{addr}")
 }
 
+/// [`serve`], with each request's socket peer attached as the daemon's
+/// listener attaches it (`ConnectInfo<SocketAddr>`).
+pub(crate) async fn serve_connected(
+    router: Router,
+    iam: Option<Arc<dyn IdentityProvider>>,
+) -> String {
+    let app = apply_request_auth_layers(
+        router,
+        TenantMiddlewareState {
+            team_repo: None,
+            membership_repo: None,
+            event_bus: Arc::new(EventBus::new(16)),
+            team_access: Default::default(),
+        },
+        iam,
+        None,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener address");
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .expect("serve router under test");
+    });
+    format!("http://{addr}")
+}
+
 /// Send one request and return its status and JSON body (`Null` when the
 /// body is not JSON).
 pub(crate) async fn send(

@@ -32,11 +32,14 @@ fn last_versions() -> &'static Mutex<HashMap<String, String>> {
     LAST.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Signs `NodeSecurityToken`s with the cluster's Transit key.
+/// Signs `NodeSecurityToken`s with the cluster's Transit key, and any other
+/// RS256 JWT core signs through Transit under a key of its own (the
+/// workload identity's machine tokens, with their own `typ`).
 #[derive(Clone)]
 pub struct NodeTokenIssuer {
     secret_store: Arc<dyn SecretStore>,
     signing_key_path: String,
+    typ: &'static str,
 }
 
 impl NodeTokenIssuer {
@@ -44,14 +47,21 @@ impl NodeTokenIssuer {
         Self {
             secret_store,
             signing_key_path,
+            typ: "JWT",
         }
+    }
+
+    /// The same issuer writing `typ` into each header instead of `JWT`.
+    pub fn with_typ(mut self, typ: &'static str) -> Self {
+        self.typ = typ;
+        self
     }
 
     pub fn signing_key_path(&self) -> &str {
         &self.signing_key_path
     }
 
-    /// The signed JWT for `claims`: header `{alg: RS256, typ: JWT, kid:
+    /// The signed JWT for `claims`: header `{alg: RS256, typ, kid:
     /// v<Transit key version>}`, every segment base64url without padding,
     /// as `NodeTokenVerifier` reads it.
     pub async fn issue<C: Serialize + ?Sized>(&self, claims: &C) -> Result<String> {
@@ -65,7 +75,7 @@ impl NodeTokenIssuer {
             .unwrap_or_else(|| "v1".to_string());
         // Twice at most: a rotation changes the version once.
         for _ in 0..2 {
-            let header = serde_json::json!({ "alg": "RS256", "typ": "JWT", "kid": kid });
+            let header = serde_json::json!({ "alg": "RS256", "typ": self.typ, "kid": kid });
             let signing_input =
                 format!("{}.{claims_b64}", b64.encode(serde_json::to_vec(&header)?));
             let raw_sig = self

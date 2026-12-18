@@ -75,6 +75,7 @@ pub mod temporal_proto;
 pub mod tool_router;
 pub mod web_tools;
 pub mod workflow_parser;
+pub mod workload_identity_jwks;
 
 pub use cortex_client::CortexGrpcClient;
 pub use temporal_event_listener::{

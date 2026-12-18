@@ -2632,7 +2632,10 @@ mod credential_tests {
         let runner = container_runner(docker, Arc::new(EventBus::new(16)));
         let config = ContainerStepConfig {
             name: "deadline".to_string(),
-            image: crate::application::git_test_server::STEP_TEST_IMAGE.to_string(),
+            // The pipeline builds this image and tags it before the tests,
+            // so the deadline proof does not pull Alpine from the public
+            // registry (that pull is what `toomanyrequests` fails).
+            image: super::EphemeralCliEngine::DEFAULT_IMAGE.to_string(),
             image_pull_policy: ImagePullPolicy::IfNotPresent,
             entrypoint: Some(super::git_step_entrypoint(std::time::Duration::from_secs(
                 2,

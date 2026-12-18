@@ -166,9 +166,10 @@ impl ClusterDutyName {
     pub const EXECUTION_ADOPTION: Self = Self("execution-adoption");
     pub const SEAL_NONCE_GC: Self = Self("seal-nonce-gc");
     pub const VAULT_ORPHAN_REPORT: Self = Self("vault-orphan-report");
+    pub const WORKLOAD_IDENTITY_JTI_GC: Self = Self("workload-identity-jti-gc");
 
     /// Every cluster duty this binary knows (ADR-152 D2.4).
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::VOLUME_TTL_CLEANUP,
         Self::RATE_LIMIT_COUNTER_CLEANUP,
         Self::DISCOVERY_BACKFILL,
@@ -180,6 +181,7 @@ impl ClusterDutyName {
         Self::EXECUTION_ADOPTION,
         Self::SEAL_NONCE_GC,
         Self::VAULT_ORPHAN_REPORT,
+        Self::WORKLOAD_IDENTITY_JTI_GC,
     ];
 
     /// A name for a duty the catalogue above does not hold (tests).
@@ -289,6 +291,7 @@ mod tests {
                 "execution-adoption",
                 "seal-nonce-gc",
                 "vault-orphan-report",
+                "workload-identity-jti-gc",
             ]
         );
     }
