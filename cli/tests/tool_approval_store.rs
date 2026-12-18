@@ -653,6 +653,7 @@ async fn a_policy_keyed_on_a_contract_declared_argument_matches_only_its_own_too
             USER,
             Some(ToolApprovalStatus::Pending),
             aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+            aegis_orchestrator_core::domain::tool_approval::RequestFields::Whole,
         )
         .await
         .unwrap();
@@ -775,6 +776,7 @@ async fn a_conversation_id_round_trips_through_the_store_a_value_and_null() {
             USER,
             None,
             aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+            aegis_orchestrator_core::domain::tool_approval::RequestFields::Whole,
         )
         .await
         .unwrap();
@@ -925,6 +927,7 @@ async fn a_gated_call_of_a_scheduled_run_stores_its_schedule_and_reads_its_name(
             USER,
             Some(ToolApprovalStatus::Pending),
             aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+            aegis_orchestrator_core::domain::tool_approval::RequestFields::Whole,
         )
         .await
         .unwrap();
@@ -1279,7 +1282,9 @@ async fn a_persons_sealed_list_is_opened_in_one_transit_round_trip() {
 /// page of 4 costs one Transit round trip over its own 4 requests' fields.
 #[tokio::test]
 async fn a_page_of_a_persons_list_is_read_and_opened_alone() {
-    use aegis_orchestrator_core::domain::tool_approval::{RequestCursor, RequestPage};
+    use aegis_orchestrator_core::domain::tool_approval::{
+        RequestCursor, RequestFields, RequestPage,
+    };
     let Some(db) = TestDb::create().await else {
         return;
     };
@@ -1295,7 +1300,13 @@ async fn a_page_of_a_persons_list_is_read_and_opened_alone() {
     }
 
     let whole = store
-        .list_requests_for_user(&tenant(), USER, None, RequestPage::ALL)
+        .list_requests_for_user(
+            &tenant(),
+            USER,
+            None,
+            RequestPage::ALL,
+            RequestFields::Whole,
+        )
         .await
         .unwrap();
     let keys: Vec<_> = whole.iter().map(RequestCursor::key_of).collect();
@@ -1322,6 +1333,7 @@ async fn a_page_of_a_persons_list_is_read_and_opened_alone() {
                     limit: Some(4),
                     before,
                 },
+                RequestFields::Whole,
             )
             .await
             .unwrap();
@@ -1800,5 +1812,139 @@ async fn a_choice_made_in_a_profile_matches_only_that_profiles_calls() {
         ));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    db.remove().await;
+}
+
+/// AEGIS ADR-126, Status tracking of 2026-12-13: a request read by its id
+/// is opened only for its own user in its own tenant. Another person in its
+/// tenant, a person of another tenant, and its own person in another tenant
+/// are answered not found, and nothing is decrypted for them.
+#[tokio::test]
+async fn a_request_read_by_its_id_is_unsealed_only_for_its_own_user() {
+    use aegis_orchestrator_core::application::tool_approval_service::ToolApprovalError;
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let transit = Arc::new(TransitStandIn::default());
+    let svc = service_with(&db.pool, &transit);
+    let id = pending_id(gate(&svc, USER, "outbound.send", &planted_args()).await);
+    transit.decrypts.store(0, Ordering::SeqCst);
+
+    let mut failures = Vec::new();
+    let acme = TenantId::from_realm_slug("acme").unwrap();
+    let other = TenantId::for_consumer_user("other-sub").unwrap();
+    for (who, tenant_id, sub) in [
+        ("another person in its tenant", tenant(), "other-sub"),
+        ("a person of another tenant", other, "other-sub"),
+        ("its own person in another tenant", acme, USER),
+    ] {
+        match svc.get_for_user(id, &tenant_id, sub).await {
+            Err(ToolApprovalError::NotFound) => {}
+            Ok(read) => failures.push(format!("{who} read it: {:?}", read.arguments)),
+            Err(e) => failures.push(format!("{who} was answered {e}")),
+        }
+        let decrypts = transit.decrypts.swap(0, Ordering::SeqCst);
+        if decrypts != 0 {
+            failures.push(format!("{decrypts} values were decrypted for {who}"));
+        }
+    }
+
+    let read = svc.get_for_user(id, &tenant(), USER).await.unwrap();
+    if read.arguments != planted_args() {
+        failures.push(format!("its user read {}", read.arguments));
+    }
+    if transit.decrypts.load(Ordering::SeqCst) == 0 {
+        failures.push("its user's read decrypted nothing".to_string());
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    db.remove().await;
+}
+
+/// AEGIS ADR-126, Status tracking of 2026-12-13: a person's listing opens
+/// what the list shows and nothing more: every request's summary and error,
+/// and a pending request's arguments. A settled request's arguments and
+/// result, and every request's contexts, are left out and not decrypted.
+#[tokio::test]
+async fn a_persons_listing_decrypts_only_what_it_shows() {
+    use aegis_orchestrator_core::domain::tool_approval::RequestPage;
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let transit = Arc::new(TransitStandIn::default());
+    let svc = service_with(&db.pool, &transit);
+    let waiting = [
+        pending_id(gate(&svc, USER, "outbound.send", &planted_args()).await),
+        pending_id(gate(&svc, USER, "outbound.send", &planted_args()).await),
+    ];
+    let sent = pending_id(gate(&svc, USER, "outbound.send", &planted_args()).await);
+    svc.decide(
+        sent,
+        &tenant(),
+        USER,
+        ToolApprovalDecision::Once,
+        &EchoRunner,
+    )
+    .await
+    .unwrap();
+    let refused = pending_id(gate(&svc, USER, "outbound.send", &planted_args()).await);
+    svc.decide(
+        refused,
+        &tenant(),
+        USER,
+        ToolApprovalDecision::Once,
+        &RefusingRunner,
+    )
+    .await
+    .unwrap();
+    transit.decrypts.store(0, Ordering::SeqCst);
+
+    let listed = svc
+        .listing_for_user(&tenant(), USER, None, RequestPage::ALL)
+        .await
+        .unwrap();
+
+    let mut failures = Vec::new();
+    for request in &listed {
+        if request.summary.is_empty() || request.summary.starts_with("vault:v1:") {
+            failures.push(format!("{:?}: summary not opened", request.id));
+        }
+        if request.contexts.is_some() {
+            failures.push(format!("{:?}: contexts answered", request.id));
+        }
+        if waiting.contains(&request.id) {
+            if request.arguments != planted_args() {
+                failures.push(format!(
+                    "{:?}: a pending request's arguments answered {}",
+                    request.id, request.arguments
+                ));
+            }
+        } else if !request.arguments.is_null() || request.result.is_some() {
+            failures.push(format!(
+                "{:?}: a settled request's arguments or result answered: {} {:?}",
+                request.id, request.arguments, request.result
+            ));
+        }
+        if request.id == refused
+            && !request
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains(PLANTED))
+        {
+            failures.push(format!(
+                "the refused request's error answered {:?}",
+                request.error
+            ));
+        }
+    }
+    if listed.len() != 4 {
+        failures.push(format!("listed {} of 4 requests", listed.len()));
+    }
+    // Two pending: arguments and summary each; the sent: its summary; the
+    // refused: its summary and error.
+    let decrypts = transit.decrypts.load(Ordering::SeqCst);
+    if decrypts != 7 {
+        failures.push(format!("the listing decrypted {decrypts} values, not 7"));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
     db.remove().await;
 }

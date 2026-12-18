@@ -4506,6 +4506,7 @@ async fn the_stored_row(
             USER,
             None,
             crate::domain::tool_approval::RequestPage::ALL,
+            crate::domain::tool_approval::RequestFields::Whole,
         )
         .await
         .unwrap();

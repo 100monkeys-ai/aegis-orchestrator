@@ -86,6 +86,7 @@ async fn the_mail_send_contract_keys_the_request_and_the_policy_on_mailbox_and_l
             USER,
             None,
             aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+            aegis_orchestrator_core::domain::tool_approval::RequestFields::Whole,
         )
         .await
         .unwrap();

@@ -578,6 +578,7 @@ impl Harness {
                 USER,
                 None,
                 aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+                aegis_orchestrator_core::domain::tool_approval::RequestFields::Whole,
             )
             .await
             .unwrap()

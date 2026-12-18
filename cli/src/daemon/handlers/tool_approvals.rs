@@ -8,6 +8,7 @@
 //! | Route | Caller | Scope |
 //! |-------|--------|-------|
 //! | `GET /v1/tool-approvals?status=` | the user (own requests); an operator (every request) | `tool_approval:read` |
+//! | `GET /v1/tool-approvals/{id}` | the request's own user | `tool_approval:read` |
 //! | `POST /v1/tool-approvals/{id}/decision` | the request's own user | `tool_approval:decide` |
 //! | `GET /v1/tool-approval-policies` | the user (own policies) | `tool_approval:read` |
 //! | `DELETE /v1/tool-approval-policies/{id}` | the policy's own user | `tool_approval:decide` |
@@ -64,6 +65,7 @@ pub(crate) struct ToolApprovalsState {
 pub(crate) fn tool_approvals_router(state: ToolApprovalsState) -> Router {
     Router::new()
         .route("/v1/tool-approvals", get(list_tool_approvals_handler))
+        .route("/v1/tool-approvals/{id}", get(read_tool_approval_handler))
         .route(
             "/v1/tool-approvals/{id}/decision",
             post(decide_tool_approval_handler),
@@ -177,6 +179,20 @@ fn request_view(request: &ToolApprovalRequest) -> Value {
     })
 }
 
+/// A request as the list shows it (AEGIS ADR-126, Status tracking of
+/// 2026-12-13): a settled request's `arguments` and `result` are left out,
+/// and its card reads them by the request's id when opened.
+fn listed_view(request: &ToolApprovalRequest) -> Value {
+    let mut view = request_view(request);
+    if request.status != ToolApprovalStatus::Pending {
+        if let Some(fields) = view.as_object_mut() {
+            fields.remove("arguments");
+            fields.remove("result");
+        }
+    }
+    view
+}
+
 fn policy_view(policy: &ToolApprovalPolicy) -> Value {
     json!({
         "id": policy.id.to_string(),
@@ -251,7 +267,9 @@ pub(crate) async fn list_tool_approvals_handler(
     };
     let mut requests = match caller {
         Caller::User { tenant_id, sub } => {
-            service.page_for_user(&tenant_id, &sub, status, page).await
+            service
+                .listing_for_user(&tenant_id, &sub, status, page)
+                .await
         }
         Caller::Operator => service.list_all(status, page).await,
     }
@@ -265,13 +283,36 @@ pub(crate) async fn list_tool_approvals_handler(
     };
     let mut body = json!({
         "count": requests.len(),
-        "requests": requests.iter().map(request_view).collect::<Vec<_>>(),
+        "requests": requests.iter().map(listed_view).collect::<Vec<_>>(),
     });
     if let Some(next) = next {
         body["next"] = Value::String(next);
     }
     aegis_orchestrator_core::infrastructure::server_timing::close_handler(began);
     Ok(Json(body))
+}
+
+/// `GET /v1/tool-approvals/{id}`: the request, whole, to its own user in
+/// its own tenant, by the predicate the list selects by; anyone else is
+/// answered 404, as for a request that does not exist, and nothing is
+/// opened for them (AEGIS ADR-126, Status tracking of 2026-12-13).
+pub(crate) async fn read_tool_approval_handler(
+    State(state): State<ToolApprovalsState>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    tenant: Option<Extension<TenantId>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    scope_guard.require("tool_approval:read")?;
+    let (tenant_id, sub) = user(caller(identity.as_deref(), tenant.as_deref())?)?;
+    let service = service(&state)?;
+    let id = ToolApprovalId::from_string(&id)
+        .map_err(|_| refusal(StatusCode::NOT_FOUND, "Not found"))?;
+    let request = service
+        .get_for_user(id, &tenant_id, &sub)
+        .await
+        .map_err(from_service_error)?;
+    Ok(Json(json!({ "request": request_view(&request) })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -351,6 +392,7 @@ mod tests {
     use super::{tool_approvals_router, ToolApprovalsState};
     use crate::daemon::handlers::test_support::{
         consumer, identity_provider, operator, send, send_with_headers, serve, service_account,
+        tenant_user,
     };
     use aegis_orchestrator_core::application::tool_approval_service::{
         ApprovedCallRunner, GateOutcome, GatedCall, ToolApprovalService,
@@ -927,5 +969,193 @@ mod tests {
         )
         .await;
         assert_eq!(body["count"], 0, "{body}");
+    }
+
+    /// A request read by its id: `GET /v1/tool-approvals/{id}`.
+    async fn read_one(f: &Fixture, token: &str, id: ToolApprovalId) -> (u16, Value) {
+        send(
+            &f.base,
+            &Method::GET,
+            &format!("/v1/tool-approvals/{id}"),
+            &None,
+            Some(token),
+        )
+        .await
+    }
+
+    /// A pending request of `sub`'s in `tenant`.
+    async fn pending_for(
+        service: &ToolApprovalService,
+        tenant: &TenantId,
+        sub: &str,
+        args: Value,
+    ) -> ToolApprovalId {
+        let outcome = service
+            .gate(GatedCall {
+                tenant_id: tenant,
+                user_sub: Some(sub),
+                execution_id: ExecutionId::new(),
+                agent_id: AgentId::new(),
+                tool_name: "mail.send",
+                arguments: &args,
+                security_context_name: "zaru-pro",
+                conversation_id: None,
+                profile_id: None,
+                contexts: None,
+                contract: ApprovalContract {
+                    binding_argument: Some("mailbox".into()),
+                    approval_summary: Some(vec!["mailbox".into(), "subject".into()]),
+                },
+            })
+            .await
+            .expect("gate");
+        match outcome {
+            GateOutcome::Pending { result } => {
+                ToolApprovalId::from_string(result["approval_id"].as_str().unwrap()).unwrap()
+            }
+            other => panic!("expected pending, got {other:?}"),
+        }
+    }
+
+    /// AEGIS ADR-126, Status tracking of 2026-12-13: the request's own user
+    /// reads it whole by its id, arguments and outcome included, settled or
+    /// not.
+    #[tokio::test]
+    async fn the_user_reads_their_request_whole_by_its_id() {
+        let f = fixture(&[("owner", owner(), SCOPES)]).await;
+        let args =
+            json!({"mailbox": "b-1", "to": "x@example.com", "subject": "Hi", "body": "Hello"});
+        let id = pending(&f.service, args.clone()).await;
+
+        let (status, body) = read_one(&f, "owner", id).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["request"]["id"], id.to_string(), "{body}");
+        assert_eq!(body["request"]["status"], "pending", "{body}");
+        assert_eq!(body["request"]["arguments"], args, "{body}");
+
+        let (status, _) = decide(&f, "owner", id, "once").await;
+        assert_eq!(status, 200);
+        let (status, body) = read_one(&f, "owner", id).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["request"]["status"], "approved_once", "{body}");
+        assert_eq!(body["request"]["arguments"], args, "{body}");
+        assert_eq!(body["request"]["result"], json!({"sent": true}), "{body}");
+
+        let (status, body) = read_one(&f, "owner", ToolApprovalId::new()).await;
+        assert_eq!(status, 404, "a request that does not exist: {body}");
+        let (status, body) = send(
+            &f.base,
+            &Method::GET,
+            "/v1/tool-approvals/not-an-id",
+            &None,
+            Some("owner"),
+        )
+        .await;
+        assert_eq!(status, 404, "an id that is not one: {body}");
+    }
+
+    /// Anyone but the request's own user in its own tenant is answered 404,
+    /// exactly as for a request that does not exist, so a request's
+    /// existence does not leak: another person in the same team tenant,
+    /// another tenant's person, and the request's own person while active in
+    /// another tenant. The read needs `tool_approval:read`; an operator, who
+    /// never answers for a user, and a service account are refused.
+    #[tokio::test]
+    async fn only_the_requests_own_user_in_its_tenant_reads_it_by_its_id() {
+        let f = fixture(&[
+            ("owner", owner(), SCOPES),
+            ("owner-in-acme", tenant_user("owner-sub", "acme"), SCOPES),
+            ("other", consumer("other-sub"), SCOPES),
+            ("member-a", tenant_user("member-a", "acme"), SCOPES),
+            ("member-b", tenant_user("member-b", "acme"), SCOPES),
+            ("no-read", owner(), "tool_approval:decide"),
+            ("op", operator(AegisRole::Admin), SCOPES),
+            ("svc", service_account(), SCOPES),
+        ])
+        .await;
+        let owners = pending(&f.service, json!({"mailbox": "b-1"})).await;
+        let acme = TenantId::from_realm_slug("acme").unwrap();
+        let member_bs = pending_for(&f.service, &acme, "member-b", json!({"mailbox": "b-2"})).await;
+
+        let mut answered = Vec::new();
+        for (token, id) in [
+            ("owner", owners),
+            ("member-b", member_bs),
+            ("member-a", member_bs),
+            ("other", owners),
+            ("owner-in-acme", owners),
+            ("owner", member_bs),
+            ("no-read", owners),
+            ("op", owners),
+            ("svc", owners),
+        ] {
+            let (status, body) = read_one(&f, token, id).await;
+            if status == 200 {
+                assert_eq!(body["request"]["id"], id.to_string(), "{token}: {body}");
+            }
+            answered.push((token, status));
+        }
+        assert_eq!(
+            answered,
+            vec![
+                ("owner", 200),
+                ("member-b", 200),
+                ("member-a", 404),
+                ("other", 404),
+                ("owner-in-acme", 404),
+                ("owner", 404),
+                ("no-read", 403),
+                ("op", 403),
+                ("svc", 403),
+            ]
+        );
+    }
+
+    /// AEGIS ADR-126, Status tracking of 2026-12-13: the list answers a
+    /// pending request's arguments, which its open card shows, and leaves
+    /// out a settled request's arguments and outcome, which its card reads
+    /// by the request's id when opened; the list opens nothing it does not
+    /// show.
+    #[tokio::test]
+    async fn the_list_leaves_out_a_settled_requests_arguments_and_result() {
+        let f = fixture(&[("owner", owner(), SCOPES)]).await;
+        let waiting_args = json!({"mailbox": "b-1", "subject": "Waiting"});
+        let waiting = pending(&f.service, waiting_args.clone()).await;
+        let settled = pending(&f.service, json!({"mailbox": "b-1", "subject": "Sent"})).await;
+        let (status, _) = decide(&f, "owner", settled, "once").await;
+        assert_eq!(status, 200);
+
+        let (status, body) = send(
+            &f.base,
+            &Method::GET,
+            "/v1/tool-approvals",
+            &None,
+            Some("owner"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let listed = |id: ToolApprovalId| {
+            body["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == id.to_string())
+                .cloned()
+                .unwrap_or_else(|| panic!("{id} is not listed: {body}"))
+        };
+        let waiting_row = listed(waiting);
+        assert_eq!(waiting_row["arguments"], waiting_args, "{waiting_row}");
+        let settled_row = listed(settled);
+        assert_eq!(settled_row["status"], "approved_once", "{settled_row}");
+        assert!(
+            settled_row["summary"].as_str().unwrap().contains("Sent"),
+            "{settled_row}"
+        );
+        for left_out in ["arguments", "result"] {
+            assert!(
+                settled_row.get(left_out).is_none(),
+                "the list answers a settled request's {left_out}: {settled_row}"
+            );
+        }
     }
 }

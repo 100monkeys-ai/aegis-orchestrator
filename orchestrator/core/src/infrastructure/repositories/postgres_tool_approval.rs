@@ -33,8 +33,10 @@
 //!
 //! The reads that answer the request's own user or run its stored call
 //! ([`ToolApprovalRepository::find_request`],
+//! [`ToolApprovalRepository::find_request_for_user`],
 //! [`ToolApprovalRepository::list_requests_for_user`],
-//! [`ToolApprovalRepository::decide_pending`]) unseal; the operator's list
+//! [`ToolApprovalRepository::decide_pending`]) unseal; the person's list
+//! opens only what it shows ([`RequestFields::Listed`]); the operator's list
 //! ([`ToolApprovalRepository::list_requests`]) and the expiry sweep
 //! ([`ToolApprovalRepository::expire_pending_before`]) answer the sealed fields
 //! still sealed and decrypt nothing. A refused seal stores nothing, and a
@@ -57,7 +59,7 @@ use crate::domain::execution::ExecutionId;
 use crate::domain::repository::RepositoryError;
 use crate::domain::tenant::TenantId;
 use crate::domain::tool_approval::{
-    RequestPage, ToolApprovalId, ToolApprovalPolicy, ToolApprovalPolicyEffect,
+    RequestFields, RequestPage, ToolApprovalId, ToolApprovalPolicy, ToolApprovalPolicyEffect,
     ToolApprovalPolicyId, ToolApprovalRepository, ToolApprovalRequest, ToolApprovalStatus,
 };
 use crate::infrastructure::secrets_manager::SecretsManager;
@@ -66,6 +68,11 @@ const REQUEST_COLUMNS: &str = "id, tenant_id, user_sub, execution_id, agent_id, 
      arguments, summary, binding_id, security_context_name, policy_id, status, created_at, \
      decided_at, decided_by, result, error, conversation_id, schedule_id, profile_id, contexts, \
      sealed";
+
+/// Whose a request is: `$1` the tenant, `$2` the person
+/// ([`ToolApprovalRequest::belongs_to`]). The person's list and their read
+/// of one request by its id both select by it, so the two never drift.
+const OWNED_BY_USER: &str = "tenant_id = $1 AND user_sub = $2";
 
 /// What a read answers: the stored columns and the name of the schedule
 /// whose run made the call (AEGIS ADR-139 N9). A deleted schedule keeps its
@@ -327,7 +334,7 @@ impl PostgresToolApprovalRepository {
     /// the migration is answered as stored. Its fields are opened in one
     /// batch ([`Self::open_all`]).
     async fn open(&self, stored: StoredRequest) -> Result<ToolApprovalRequest, RepositoryError> {
-        let mut opened = self.open_all(vec![stored]).await?;
+        let mut opened = self.open_all(vec![stored], RequestFields::Whole).await?;
         opened.pop().ok_or_else(|| {
             RepositoryError::Database("unseal approval request: nothing answered".to_string())
         })
@@ -340,9 +347,13 @@ impl PostgresToolApprovalRepository {
     /// field: until 2026-12-13 a person's 45 pending requests took about 120
     /// serial decrypts and 9 s to list. A field that does not open fails the
     /// read, as before.
+    ///
+    /// `opened` names the fields answered; the rest are left out, cleared
+    /// ([`RequestFields::narrow`]) and not decrypted.
     async fn open_all(
         &self,
         stored: Vec<StoredRequest>,
+        opened: RequestFields,
     ) -> Result<Vec<ToolApprovalRequest>, RepositoryError> {
         let mut requests = Vec::with_capacity(stored.len());
         let mut sealed: BTreeMap<String, Vec<(usize, SealedField, String)>> = BTreeMap::new();
@@ -350,28 +361,33 @@ impl PostgresToolApprovalRepository {
             let request = row.request;
             if row.sealed {
                 let fields = sealed.entry(transit_key(&request.tenant_id)).or_default();
-                fields.push((
-                    at,
-                    SealedField::Arguments,
-                    ciphertext_of("arguments", &request.arguments)?,
-                ));
-                if let Some(contexts) = &request.contexts {
+                if opened.answers_arguments(&request) {
                     fields.push((
                         at,
-                        SealedField::Contexts,
-                        ciphertext_of("contexts", contexts)?,
+                        SealedField::Arguments,
+                        ciphertext_of("arguments", &request.arguments)?,
                     ));
                 }
-                fields.push((at, SealedField::Summary, request.summary.clone()));
-                if let Some(result) = &request.result {
-                    fields.push((at, SealedField::Result, ciphertext_of("result", result)?));
+                if opened.answers_contexts_and_result() {
+                    if let Some(contexts) = &request.contexts {
+                        fields.push((
+                            at,
+                            SealedField::Contexts,
+                            ciphertext_of("contexts", contexts)?,
+                        ));
+                    }
+                    if let Some(result) = &request.result {
+                        fields.push((at, SealedField::Result, ciphertext_of("result", result)?));
+                    }
                 }
+                fields.push((at, SealedField::Summary, request.summary.clone()));
                 if let Some(error) = &request.error {
                     fields.push((at, SealedField::Error, error.clone()));
                 }
             }
-            requests.push(request);
+            requests.push(opened.narrow(request));
         }
+        sealed.retain(|_, fields| !fields.is_empty());
         for (key, fields) in sealed {
             let ciphertexts: Vec<String> = fields.iter().map(|(_, _, c)| c.clone()).collect();
             let began = std::time::Instant::now();
@@ -565,17 +581,39 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         }
     }
 
+    async fn find_request_for_user(
+        &self,
+        id: ToolApprovalId,
+        tenant_id: &TenantId,
+        user_sub: &str,
+    ) -> Result<Option<ToolApprovalRequest>, RepositoryError> {
+        let row = sqlx::query(&format!(
+            "SELECT {READ_COLUMNS} FROM tool_approval_requests \
+             WHERE {OWNED_BY_USER} AND id = $3"
+        ))
+        .bind(tenant_id.as_str())
+        .bind(user_sub)
+        .bind(id.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row.as_ref().map(hydrate_request).transpose()? {
+            Some(stored) => Ok(Some(self.open(stored).await?)),
+            None => Ok(None),
+        }
+    }
+
     async fn list_requests_for_user(
         &self,
         tenant_id: &TenantId,
         user_sub: &str,
         status: Option<ToolApprovalStatus>,
         page: RequestPage,
+        fields: RequestFields,
     ) -> Result<Vec<ToolApprovalRequest>, RepositoryError> {
         let (before_at, before_id, limit) = page_binds(page)?;
         let rows = sqlx::query(&format!(
             "SELECT {READ_COLUMNS} FROM tool_approval_requests \
-             WHERE tenant_id = $1 AND user_sub = $2 AND ($3::TEXT IS NULL OR status = $3) \
+             WHERE {OWNED_BY_USER} AND ($3::TEXT IS NULL OR status = $3) \
              AND ($4::TIMESTAMPTZ IS NULL OR (created_at, id) < ($4, $5)) \
              ORDER BY created_at DESC, id DESC LIMIT $6"
         ))
@@ -588,7 +626,7 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         .fetch_all(&self.pool)
         .await?;
         let stored = rows.iter().map(hydrate_request).collect::<Result<_, _>>()?;
-        self.open_all(stored).await
+        self.open_all(stored, fields).await
     }
 
     async fn list_requests(
@@ -957,22 +995,42 @@ impl ToolApprovalRepository for InMemoryToolApprovalRepository {
         Ok(self.requests.read().await.get(&id).cloned())
     }
 
+    async fn find_request_for_user(
+        &self,
+        id: ToolApprovalId,
+        tenant_id: &TenantId,
+        user_sub: &str,
+    ) -> Result<Option<ToolApprovalRequest>, RepositoryError> {
+        Ok(self
+            .requests
+            .read()
+            .await
+            .get(&id)
+            .filter(|r| r.belongs_to(tenant_id, user_sub))
+            .cloned())
+    }
+
     async fn list_requests_for_user(
         &self,
         tenant_id: &TenantId,
         user_sub: &str,
         status: Option<ToolApprovalStatus>,
         page: RequestPage,
+        fields: RequestFields,
     ) -> Result<Vec<ToolApprovalRequest>, RepositoryError> {
-        Ok(page.of(self
-            .requests
-            .read()
-            .await
-            .values()
-            .filter(|r| r.belongs_to(tenant_id, user_sub))
-            .filter(|r| status.is_none_or(|s| r.status == s))
-            .cloned()
-            .collect()))
+        Ok(page
+            .of(self
+                .requests
+                .read()
+                .await
+                .values()
+                .filter(|r| r.belongs_to(tenant_id, user_sub))
+                .filter(|r| status.is_none_or(|s| r.status == s))
+                .cloned()
+                .collect())
+            .into_iter()
+            .map(|r| fields.narrow(r))
+            .collect())
     }
 
     async fn list_requests(

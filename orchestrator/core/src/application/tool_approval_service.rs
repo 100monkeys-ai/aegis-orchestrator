@@ -34,9 +34,9 @@ use crate::domain::execution::{ExecutionContexts, ExecutionId, ServerChoice};
 use crate::domain::repository::RepositoryError;
 use crate::domain::tenant::TenantId;
 use crate::domain::tool_approval::{
-    ApprovalContract, RequestPage, ToolApprovalDecision, ToolApprovalId, ToolApprovalPolicy,
-    ToolApprovalPolicyEffect, ToolApprovalPolicyId, ToolApprovalRepository, ToolApprovalRequest,
-    ToolApprovalStatus, PENDING_APPROVAL_TTL_HOURS,
+    ApprovalContract, RequestFields, RequestPage, ToolApprovalDecision, ToolApprovalId,
+    ToolApprovalPolicy, ToolApprovalPolicyEffect, ToolApprovalPolicyId, ToolApprovalRepository,
+    ToolApprovalRequest, ToolApprovalStatus, PENDING_APPROVAL_TTL_HOURS,
 };
 use crate::infrastructure::event_bus::EventBus;
 
@@ -342,17 +342,20 @@ impl ToolApprovalService {
         Ok(())
     }
 
-    /// One request, if it is `user_sub`'s in `tenant_id`.
+    /// One request, whole, if it is `user_sub`'s in `tenant_id`: by the
+    /// predicate the user's list selects by, checked before anything is
+    /// opened. Anyone else is answered [`ToolApprovalError::NotFound`], as
+    /// for a request that does not exist.
     pub async fn get_for_user(
         &self,
         id: ToolApprovalId,
         tenant_id: &TenantId,
         user_sub: &str,
     ) -> Result<ToolApprovalRequest, ToolApprovalError> {
-        match self.repo.find_request(id).await? {
-            Some(request) if request.belongs_to(tenant_id, user_sub) => Ok(request),
-            _ => Err(ToolApprovalError::NotFound),
-        }
+        self.repo
+            .find_request_for_user(id, tenant_id, user_sub)
+            .await?
+            .ok_or(ToolApprovalError::NotFound)
     }
 
     /// All of one user's requests, newest first.
@@ -377,7 +380,24 @@ impl ToolApprovalService {
     ) -> Result<Vec<ToolApprovalRequest>, ToolApprovalError> {
         Ok(self
             .repo
-            .list_requests_for_user(tenant_id, user_sub, status, page)
+            .list_requests_for_user(tenant_id, user_sub, status, page, RequestFields::Whole)
+            .await?)
+    }
+
+    /// One page of one user's requests as the request list shows them
+    /// ([`RequestFields::Listed`]): a settled request's arguments, contexts
+    /// and result are left out and not decrypted, and are read by the
+    /// request's id ([`Self::get_for_user`]).
+    pub async fn listing_for_user(
+        &self,
+        tenant_id: &TenantId,
+        user_sub: &str,
+        status: Option<ToolApprovalStatus>,
+        page: RequestPage,
+    ) -> Result<Vec<ToolApprovalRequest>, ToolApprovalError> {
+        Ok(self
+            .repo
+            .list_requests_for_user(tenant_id, user_sub, status, page, RequestFields::Listed)
             .await?)
     }
 

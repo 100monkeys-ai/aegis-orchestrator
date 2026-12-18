@@ -462,6 +462,47 @@ impl RequestPage {
     }
 }
 
+/// Which of a request's sealed fields a read opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestFields {
+    /// Every field: what the request's user reads by its id, and what runs
+    /// its stored call.
+    Whole,
+    /// What the request list shows (AEGIS ADR-126, Status tracking of
+    /// 2026-12-13): the summary and error of every request and the
+    /// arguments of a pending one, whose card is open. A settled request's
+    /// arguments are left out as `null`, and every request's contexts and
+    /// result as `None`; none of them is decrypted.
+    Listed,
+}
+
+impl RequestFields {
+    /// Whether this read answers `request`'s arguments.
+    pub fn answers_arguments(self, request: &ToolApprovalRequest) -> bool {
+        match self {
+            Self::Whole => true,
+            Self::Listed => request.status == ToolApprovalStatus::Pending,
+        }
+    }
+
+    /// Whether this read answers a request's contexts and result.
+    pub fn answers_contexts_and_result(self) -> bool {
+        self == Self::Whole
+    }
+
+    /// `request` as this read answers it: the fields it leaves out cleared.
+    pub fn narrow(self, mut request: ToolApprovalRequest) -> ToolApprovalRequest {
+        if !self.answers_arguments(&request) {
+            request.arguments = Value::Null;
+        }
+        if !self.answers_contexts_and_result() {
+            request.contexts = None;
+            request.result = None;
+        }
+        request
+    }
+}
+
 /// Durable store of approval requests and policies (ADR-126 D3).
 #[async_trait]
 pub trait ToolApprovalRepository: Send + Sync {
@@ -472,15 +513,27 @@ pub trait ToolApprovalRepository: Send + Sync {
         id: ToolApprovalId,
     ) -> Result<Option<ToolApprovalRequest>, RepositoryError>;
 
-    /// One page of one user's requests, newest first (ties by id,
-    /// descending), optionally of one status. Only that page is read and
-    /// opened.
+    /// The request `id`, whole, if it is `user_sub`'s in `tenant_id`
+    /// ([`ToolApprovalRequest::belongs_to`], the predicate
+    /// [`Self::list_requests_for_user`] lists by); `None` otherwise, as for
+    /// one that does not exist. Nothing is opened for anyone else.
+    async fn find_request_for_user(
+        &self,
+        id: ToolApprovalId,
+        tenant_id: &TenantId,
+        user_sub: &str,
+    ) -> Result<Option<ToolApprovalRequest>, RepositoryError>;
+
+    /// One page of one user's requests ([`ToolApprovalRequest::belongs_to`]),
+    /// newest first (ties by id, descending), optionally of one status, with
+    /// `fields` opened. Only that page is read and opened.
     async fn list_requests_for_user(
         &self,
         tenant_id: &TenantId,
         user_sub: &str,
         status: Option<ToolApprovalStatus>,
         page: RequestPage,
+        fields: RequestFields,
     ) -> Result<Vec<ToolApprovalRequest>, RepositoryError>;
 
     /// One page of every user's requests, in the same order (an operator's
