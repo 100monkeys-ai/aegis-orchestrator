@@ -440,6 +440,25 @@ mod tests {
 
     #[async_trait]
     impl AgentLifecycleService for TestAgentService {
+        async fn list_agent_versions_by_name(
+            &self,
+            _: &crate::domain::tenant::TenantId,
+            _: &str,
+        ) -> anyhow::Result<Vec<crate::domain::agent::Agent>> {
+            Ok(Vec::new())
+        }
+
+        async fn change_agent_status(
+            &self,
+            _: &crate::domain::tenant::TenantId,
+            _: &str,
+            _: Option<&str>,
+            _: crate::domain::agent::AgentStatus,
+        ) -> anyhow::Result<crate::domain::repository::StatusChange<crate::domain::agent::Agent>>
+        {
+            Ok(crate::domain::repository::StatusChange::NotFound)
+        }
+
         async fn deploy_agent_for_tenant(
             &self,
             _tenant_id: &TenantId,
@@ -466,14 +485,6 @@ mod tests {
             _manifest: AgentManifest,
         ) -> anyhow::Result<()> {
             panic!("test-only fixture: update_agent_for_tenant is not exercised in this test")
-        }
-
-        async fn delete_agent_for_tenant(
-            &self,
-            _tenant_id: &TenantId,
-            _id: AgentId,
-        ) -> anyhow::Result<()> {
-            panic!("test-only fixture: delete_agent_for_tenant is not exercised in this test")
         }
 
         async fn list_agents_for_tenant(
@@ -697,14 +708,6 @@ spec:
 
         async fn list_all(&self) -> Result<Vec<Workflow>, RepositoryError> {
             Ok(vec![])
-        }
-
-        async fn delete_for_tenant(
-            &self,
-            _tenant_id: &TenantId,
-            _id: WorkflowId,
-        ) -> Result<(), RepositoryError> {
-            Ok(())
         }
 
         async fn resolve_by_name(

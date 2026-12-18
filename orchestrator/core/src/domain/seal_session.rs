@@ -242,6 +242,12 @@ pub enum CallerAnswer {
     /// (403 `OPERATOR_ONLY`, AEGIS security-audits/014 §5, fix B): the
     /// sentence names the tool.
     OperatorOnly(String),
+    /// A direct change to an agent or a workflow made from a Zaru chat
+    /// turn, a call attested by the person's own session token (403
+    /// `GENERATE_ONLY_IN_CHAT`, AEGIS ADR-148, Update of 2026-12-16): in a
+    /// chat, agents and workflows are built by generation. The sentence
+    /// names the generation tools.
+    GenerateOnlyInChat(String),
     /// `answer`, with what the person lacks and where it is resolved
     /// (`error.needs`, Zaru ADR-0070 D1): the refusal keeps `answer`'s
     /// status, code and message.
@@ -559,6 +565,9 @@ impl CallerAnswer {
             ),
             Self::ToolNotInProfile(m) => SealRefusal::policy(403, "TOOL_NOT_IN_PROFILE", m.clone()),
             Self::OperatorOnly(m) => SealRefusal::policy(403, "OPERATOR_ONLY", m.clone()),
+            Self::GenerateOnlyInChat(m) => {
+                SealRefusal::policy(403, "GENERATE_ONLY_IN_CHAT", m.clone())
+            }
             Self::Needs { answer, needs } => SealRefusal {
                 needs: Some(needs.clone()),
                 ..answer.refusal()

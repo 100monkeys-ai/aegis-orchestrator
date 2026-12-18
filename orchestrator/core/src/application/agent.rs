@@ -75,8 +75,6 @@ pub trait AgentLifecycleService: Send + Sync {
         manifest: AgentManifest,
     ) -> Result<()>;
 
-    async fn delete_agent_for_tenant(&self, tenant_id: &TenantId, id: AgentId) -> Result<()>;
-
     async fn list_agents_for_tenant(&self, tenant_id: &TenantId) -> Result<Vec<Agent>>;
 
     async fn list_agents_visible_for_tenant(&self, tenant_id: &TenantId) -> Result<Vec<Agent>>;
@@ -98,6 +96,26 @@ pub trait AgentLifecycleService: Send + Sync {
         tenant_id: &TenantId,
         agent_id: AgentId,
     ) -> Result<Vec<AgentVersion>>;
+
+    /// Every row of the name the tenant sees, any status, newest first: its
+    /// own rows and, for a tenant other than the system's, the global rows
+    /// (AEGIS ADR-148).
+    async fn list_agent_versions_by_name(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+    ) -> Result<Vec<Agent>>;
+
+    /// Archive or unarchive the tenant's agent row named by `id_or_name`
+    /// (and `version`); a built-in is answered `Global` (AEGIS ADR-148).
+    /// Nothing is ever deleted: archive is how a version leaves.
+    async fn change_agent_status(
+        &self,
+        tenant_id: &TenantId,
+        id_or_name: &str,
+        version: Option<&str>,
+        status: crate::domain::agent::AgentStatus,
+    ) -> Result<crate::domain::repository::StatusChange<Agent>>;
 
     /// Resolve an agent name + version to its [`AgentId`], or `None` if not found.
     async fn lookup_agent_for_tenant_with_version(

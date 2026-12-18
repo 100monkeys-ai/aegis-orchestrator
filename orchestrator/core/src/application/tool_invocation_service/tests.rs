@@ -206,6 +206,24 @@ fn test_agent_with_tools_non_empty_preserves_entries() {
 struct TestAgentLifecycleService;
 #[async_trait]
 impl AgentLifecycleService for TestAgentLifecycleService {
+    async fn list_agent_versions_by_name(
+        &self,
+        _: &crate::domain::tenant::TenantId,
+        _: &str,
+    ) -> anyhow::Result<Vec<crate::domain::agent::Agent>> {
+        Ok(Vec::new())
+    }
+
+    async fn change_agent_status(
+        &self,
+        _: &crate::domain::tenant::TenantId,
+        _: &str,
+        _: Option<&str>,
+        _: crate::domain::agent::AgentStatus,
+    ) -> anyhow::Result<crate::domain::repository::StatusChange<crate::domain::agent::Agent>> {
+        Ok(crate::domain::repository::StatusChange::NotFound)
+    }
+
     async fn deploy_agent_for_tenant(
         &self,
         _tenant_id: &TenantId,
@@ -231,12 +249,6 @@ impl AgentLifecycleService for TestAgentLifecycleService {
     ) -> Result<()> {
         anyhow::bail!(
             "TestAgentLifecycleService::update_agent_for_tenant not exercised in this test"
-        )
-    }
-
-    async fn delete_agent_for_tenant(&self, _tenant_id: &TenantId, _id: AgentId) -> Result<()> {
-        anyhow::bail!(
-            "TestAgentLifecycleService::delete_agent_for_tenant not exercised in this test"
         )
     }
 
@@ -306,6 +318,24 @@ impl FilteringAgentLifecycleService {
 
 #[async_trait]
 impl AgentLifecycleService for FilteringAgentLifecycleService {
+    async fn list_agent_versions_by_name(
+        &self,
+        _: &crate::domain::tenant::TenantId,
+        _: &str,
+    ) -> anyhow::Result<Vec<crate::domain::agent::Agent>> {
+        Ok(Vec::new())
+    }
+
+    async fn change_agent_status(
+        &self,
+        _: &crate::domain::tenant::TenantId,
+        _: &str,
+        _: Option<&str>,
+        _: crate::domain::agent::AgentStatus,
+    ) -> anyhow::Result<crate::domain::repository::StatusChange<crate::domain::agent::Agent>> {
+        Ok(crate::domain::repository::StatusChange::NotFound)
+    }
+
     async fn deploy_agent_for_tenant(
         &self,
         _tenant_id: &TenantId,
@@ -335,12 +365,6 @@ impl AgentLifecycleService for FilteringAgentLifecycleService {
     ) -> Result<()> {
         anyhow::bail!(
             "FilteringAgentLifecycleService::update_agent_for_tenant not exercised in this test"
-        )
-    }
-
-    async fn delete_agent_for_tenant(&self, _tenant_id: &TenantId, _id: AgentId) -> Result<()> {
-        anyhow::bail!(
-            "FilteringAgentLifecycleService::delete_agent_for_tenant not exercised in this test"
         )
     }
 
@@ -3488,11 +3512,11 @@ async fn get_available_tools_for_context_hides_destructive_workflow_tools_for_lo
             api_key: None,
         },
         BuiltinDispatcherConfig {
-            name: "aegis.workflow.delete".to_string(),
+            name: "aegis.workflow.archive".to_string(),
             description: "Delete workflow definitions".to_string(),
             enabled: true,
             capabilities: vec![CapabilityConfig {
-                name: "aegis.workflow.delete".to_string(),
+                name: "aegis.workflow.archive".to_string(),
                 skip_judge: false,
                 requires_approval: false,
                 binding_argument: None,
@@ -3518,7 +3542,7 @@ async fn get_available_tools_for_context_hides_destructive_workflow_tools_for_lo
                 rate_limit: None,
                 max_concurrent: None,
             }],
-            deny_list: vec!["aegis.workflow.delete".to_string()],
+            deny_list: vec!["aegis.workflow.archive".to_string()],
             metadata: crate::domain::security_context::SecurityContextMetadata {
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
@@ -3552,13 +3576,13 @@ async fn get_available_tools_for_context_hides_destructive_workflow_tools_for_lo
         .any(|tool| tool.name == "aegis.workflow.status"));
     assert!(!tools
         .iter()
-        .any(|tool| tool.name == "aegis.workflow.delete"));
+        .any(|tool| tool.name == "aegis.workflow.archive"));
 }
 
 #[tokio::test]
 async fn invoke_tool_internal_blocks_destructive_workflow_tools_for_low_trust_tiers() {
     let repo = Arc::new(InMemorySealSessionRepository::new());
-    let agent = test_agent_with_tools(&["aegis.workflow.delete"]);
+    let agent = test_agent_with_tools(&["aegis.workflow.archive"]);
     let agent_id = agent.id;
     let exec_id = ExecutionId::new();
 
@@ -3575,7 +3599,7 @@ async fn invoke_tool_internal_blocks_destructive_workflow_tools_for_low_trust_ti
             rate_limit: None,
             max_concurrent: None,
         }],
-        deny_list: vec!["aegis.workflow.delete".to_string()],
+        deny_list: vec!["aegis.workflow.archive".to_string()],
         metadata: crate::domain::security_context::SecurityContextMetadata {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -3631,7 +3655,7 @@ async fn invoke_tool_internal_blocks_destructive_workflow_tools_for_low_trust_ti
             crate::domain::tenant::TenantId::consumer(),
             1,
             vec![],
-            "aegis.workflow.delete".to_string(),
+            "aegis.workflow.archive".to_string(),
             serde_json::json!({ "name": "cleanup-me" }),
         )
         .await;
@@ -3748,6 +3772,24 @@ struct VersionAwareAgentLifecycleService {
 
 #[async_trait]
 impl AgentLifecycleService for VersionAwareAgentLifecycleService {
+    async fn list_agent_versions_by_name(
+        &self,
+        _: &crate::domain::tenant::TenantId,
+        _: &str,
+    ) -> anyhow::Result<Vec<crate::domain::agent::Agent>> {
+        Ok(Vec::new())
+    }
+
+    async fn change_agent_status(
+        &self,
+        _: &crate::domain::tenant::TenantId,
+        _: &str,
+        _: Option<&str>,
+        _: crate::domain::agent::AgentStatus,
+    ) -> anyhow::Result<crate::domain::repository::StatusChange<crate::domain::agent::Agent>> {
+        Ok(crate::domain::repository::StatusChange::NotFound)
+    }
+
     async fn deploy_agent_for_tenant(
         &self,
         _tenant_id: &TenantId,
@@ -3769,10 +3811,6 @@ impl AgentLifecycleService for VersionAwareAgentLifecycleService {
         _id: AgentId,
         _manifest: AgentManifest,
     ) -> Result<()> {
-        anyhow::bail!("not exercised")
-    }
-
-    async fn delete_agent_for_tenant(&self, _tenant_id: &TenantId, _id: AgentId) -> Result<()> {
         anyhow::bail!("not exercised")
     }
 
@@ -4578,6 +4616,25 @@ async fn tool_invocation_propagates_initiating_user_sub_to_child_execution() {
 
     #[async_trait]
     impl AgentLifecycleService for ResolvingAgentLifecycleService {
+        async fn list_agent_versions_by_name(
+            &self,
+            _: &crate::domain::tenant::TenantId,
+            _: &str,
+        ) -> anyhow::Result<Vec<crate::domain::agent::Agent>> {
+            Ok(Vec::new())
+        }
+
+        async fn change_agent_status(
+            &self,
+            _: &crate::domain::tenant::TenantId,
+            _: &str,
+            _: Option<&str>,
+            _: crate::domain::agent::AgentStatus,
+        ) -> anyhow::Result<crate::domain::repository::StatusChange<crate::domain::agent::Agent>>
+        {
+            Ok(crate::domain::repository::StatusChange::NotFound)
+        }
+
         async fn deploy_agent_for_tenant(
             &self,
             _: &TenantId,
@@ -4599,10 +4656,6 @@ async fn tool_invocation_propagates_initiating_user_sub_to_child_execution() {
             _: AgentId,
             _: AgentManifest,
         ) -> Result<()> {
-            anyhow::bail!("not exercised")
-        }
-
-        async fn delete_agent_for_tenant(&self, _: &TenantId, _: AgentId) -> Result<()> {
             anyhow::bail!("not exercised")
         }
 
@@ -7894,6 +7947,24 @@ struct RenderLifecycle {
 
 #[async_trait]
 impl AgentLifecycleService for RenderLifecycle {
+    async fn list_agent_versions_by_name(
+        &self,
+        _: &crate::domain::tenant::TenantId,
+        _: &str,
+    ) -> anyhow::Result<Vec<crate::domain::agent::Agent>> {
+        Ok(Vec::new())
+    }
+
+    async fn change_agent_status(
+        &self,
+        _: &crate::domain::tenant::TenantId,
+        _: &str,
+        _: Option<&str>,
+        _: crate::domain::agent::AgentStatus,
+    ) -> anyhow::Result<crate::domain::repository::StatusChange<crate::domain::agent::Agent>> {
+        Ok(crate::domain::repository::StatusChange::NotFound)
+    }
+
     async fn deploy_agent_for_tenant(
         &self,
         _: &TenantId,
@@ -7917,9 +7988,6 @@ impl AgentLifecycleService for RenderLifecycle {
         _: AgentId,
         _: AgentManifest,
     ) -> Result<()> {
-        anyhow::bail!("not exercised")
-    }
-    async fn delete_agent_for_tenant(&self, _: &TenantId, _: AgentId) -> Result<()> {
         anyhow::bail!("not exercised")
     }
     async fn list_agents_for_tenant(&self, _: &TenantId) -> Result<Vec<Agent>> {

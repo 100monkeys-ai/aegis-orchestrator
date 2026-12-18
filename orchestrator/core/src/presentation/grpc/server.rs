@@ -2798,6 +2798,25 @@ mod tests {
 
     #[async_trait]
     impl crate::application::agent::AgentLifecycleService for NoopAgentLifecycleService {
+        async fn list_agent_versions_by_name(
+            &self,
+            _: &crate::domain::tenant::TenantId,
+            _: &str,
+        ) -> anyhow::Result<Vec<crate::domain::agent::Agent>> {
+            Ok(Vec::new())
+        }
+
+        async fn change_agent_status(
+            &self,
+            _: &crate::domain::tenant::TenantId,
+            _: &str,
+            _: Option<&str>,
+            _: crate::domain::agent::AgentStatus,
+        ) -> anyhow::Result<crate::domain::repository::StatusChange<crate::domain::agent::Agent>>
+        {
+            Ok(crate::domain::repository::StatusChange::NotFound)
+        }
+
         async fn deploy_agent_for_tenant(
             &self,
             _tenant_id: &crate::domain::tenant::TenantId,
@@ -2833,16 +2852,6 @@ mod tests {
         ) -> Result<()> {
             Err(anyhow!(
                 "NoopAgentLifecycleService: update_agent_for_tenant not implemented"
-            ))
-        }
-
-        async fn delete_agent_for_tenant(
-            &self,
-            _tenant_id: &crate::domain::tenant::TenantId,
-            _id: AgentId,
-        ) -> Result<()> {
-            Err(anyhow!(
-                "NoopAgentLifecycleService: delete_agent_for_tenant not implemented"
             ))
         }
 

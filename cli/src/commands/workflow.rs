@@ -53,7 +53,7 @@ pub enum WorkflowCommand {
         #[arg(long, short = 'f')]
         force: bool,
 
-        /// Workflow visibility scope (user, tenant, global). Default: tenant.
+        /// Workflow visibility scope (tenant, global). Default: tenant.
         #[arg(long, value_name = "SCOPE")]
         scope: Option<String>,
     },
@@ -103,11 +103,11 @@ pub enum WorkflowCommand {
         #[arg(long = "label", value_name = "KEY=VALUE")]
         labels: Vec<String>,
 
-        /// Filter by scope (global, tenant, user)
+        /// Filter by scope (global, tenant)
         #[arg(long, value_name = "SCOPE")]
         scope: Option<String>,
 
-        /// Show all visible workflows (user + tenant + global)
+        /// Show all visible workflows (tenant + global)
         #[arg(long)]
         visible: bool,
     },
@@ -142,15 +142,34 @@ pub enum WorkflowCommand {
         errors_only: bool,
     },
 
-    /// Delete a workflow from registry
-    Delete {
-        /// Workflow name
+    /// Archive a workflow version: it leaves your lists and no longer runs.
+    /// Nothing is deleted; `unarchive` brings it back.
+    Archive {
+        /// Workflow name or ID
         #[arg(value_name = "NAME")]
         name: String,
 
-        /// Skip confirmation prompt
-        #[arg(long, short = 'y')]
-        yes: bool,
+        /// The version, when the workflow has several
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+    },
+
+    /// Unarchive an archived workflow version
+    Unarchive {
+        /// Workflow name or ID
+        #[arg(value_name = "NAME")]
+        name: String,
+
+        /// The version, when the workflow has several
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+    },
+
+    /// List every version of a workflow, with its status and scope
+    Versions {
+        /// Workflow name
+        #[arg(value_name = "NAME")]
+        name: String,
     },
 
     /// Generate a workflow from natural-language input
@@ -213,7 +232,7 @@ pub enum WorkflowCommand {
         #[arg(value_name = "NAME_OR_ID")]
         name_or_id: String,
 
-        /// Target scope to demote to (tenant, user)
+        /// Target scope to demote to (tenant)
         #[arg(long, value_name = "SCOPE")]
         to: String,
     },
@@ -321,8 +340,14 @@ pub async fn handle_command(
                 .await
             }
         }
-        WorkflowCommand::Delete { name, yes } => {
-            delete_workflow(name, yes, host, port, output_format).await
+        WorkflowCommand::Archive { name, version } => {
+            set_workflow_status(name, version, "archived", host, port, output_format).await
+        }
+        WorkflowCommand::Unarchive { name, version } => {
+            set_workflow_status(name, version, "active", host, port, output_format).await
+        }
+        WorkflowCommand::Versions { name } => {
+            workflow_versions(name, host, port, output_format).await
         }
         WorkflowCommand::Generate { input, follow } => {
             generate_workflow(
@@ -432,12 +457,6 @@ struct WorkflowListOutput {
 struct WorkflowExecutionsOutput {
     count: usize,
     executions: Vec<crate::daemon::client::WorkflowExecutionInfo>,
-}
-
-#[derive(Serialize)]
-struct WorkflowDeleteOutput {
-    name: String,
-    status: &'static str,
 }
 
 #[derive(Serialize)]
@@ -1283,69 +1302,68 @@ async fn remove_workflow_execution(
     Ok(())
 }
 
-/// Delete a workflow from registry
-async fn delete_workflow(
+/// Archive or unarchive one version of a workflow (AEGIS ADR-148): nothing
+/// is deleted.
+async fn set_workflow_status(
     name: String,
-    skip_confirmation: bool,
+    version: Option<String>,
+    status: &str,
     host: &str,
     port: u16,
     output_format: OutputFormat,
 ) -> Result<()> {
-    // Confirmation prompt — run blocking stdin/stdout I/O on a dedicated
-    // thread so we don't park the Tokio executor while waiting for user input.
-    if output_format.is_structured() && !skip_confirmation {
-        anyhow::bail!("Use --yes when requesting structured output for `aegis workflow delete`");
-    }
-
-    if !skip_confirmation {
-        let name_for_prompt = name.clone();
-        let confirmed = tokio::task::spawn_blocking(move || {
-            use std::io::{self, Write};
-            print!(
-                "{}",
-                format!("Delete workflow '{name_for_prompt}' (y/N)? ").yellow()
-            );
-            io::stdout().flush()?;
-            let mut response = String::new();
-            io::stdin().read_line(&mut response)?;
-            Ok::<bool, anyhow::Error>(response.trim().eq_ignore_ascii_case("y"))
-        })
-        .await
-        .context("Confirmation prompt failed")??;
-
-        if !confirmed {
-            if output_format.is_structured() {
-                return render_serialized(
-                    output_format,
-                    &WorkflowDeleteOutput {
-                        name,
-                        status: "cancelled",
-                    },
-                );
-            }
-            println!("{}", "Cancelled.".yellow());
-            return Ok(());
-        }
-    }
-
     let client = crate::auth::api_client(host, port).await?;
-    client
-        .delete_workflow(&name)
-        .await
-        .context("Failed to delete workflow")?;
-
+    let changed = client
+        .set_status("workflows", &name, version.as_deref(), status)
+        .await?;
     if output_format.is_structured() {
-        return render_serialized(
-            output_format,
-            &WorkflowDeleteOutput {
-                name,
-                status: "deleted",
-            },
+        return render_serialized(output_format, &changed);
+    }
+    let version = changed
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+    let verb = if status == "archived" {
+        "archived"
+    } else {
+        "unarchived"
+    };
+    println!("{}", format!("✓ Workflow {name} {version} {verb}").green());
+    Ok(())
+}
+
+/// Every version of a workflow, with its status and scope.
+async fn workflow_versions(
+    name: String,
+    host: &str,
+    port: u16,
+    output_format: OutputFormat,
+) -> Result<()> {
+    let client = crate::auth::api_client(host, port).await?;
+    let rows = client.workflow_versions(&name).await?;
+    if output_format.is_structured() {
+        return render_serialized(output_format, &rows);
+    }
+    if rows.is_empty() {
+        println!("{}", format!("No workflow named {name}").yellow());
+        return Ok(());
+    }
+    println!("{:<12} {:<10} {:<8} ID", "VERSION", "STATUS", "SCOPE");
+    for row in rows {
+        let field = |key: &str| {
+            row.get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("-")
+                .to_string()
+        };
+        println!(
+            "{:<12} {:<10} {:<8} {}",
+            field("version"),
+            field("status"),
+            field("scope"),
+            field("id")
         );
     }
-
-    println!("{}", "✓ Workflow deleted successfully!".green().bold());
-
     Ok(())
 }
 
@@ -1358,6 +1376,28 @@ mod tests {
     struct WorkflowTestCli {
         #[command(subcommand)]
         command: WorkflowCommand,
+    }
+
+    /// Nothing is deleted (AEGIS ADR-148 A2, its Update of 2026-12-16): a
+    /// workflow version is archived or unarchived, and its versions listed;
+    /// `workflow delete` is gone, with no alias.
+    #[test]
+    fn a_workflow_is_archived_unarchived_and_listed_by_version_never_deleted() {
+        for args in [
+            vec!["workflow", "archive", "triage", "--version", "1.1.0"],
+            vec!["workflow", "archive", "triage"],
+            vec!["workflow", "unarchive", "triage", "--version", "1.1.0"],
+            vec!["workflow", "versions", "triage"],
+        ] {
+            assert!(
+                WorkflowTestCli::try_parse_from(&args).is_ok(),
+                "{args:?} does not parse"
+            );
+        }
+        assert!(
+            WorkflowTestCli::try_parse_from(["workflow", "delete", "triage"]).is_err(),
+            "workflow delete still parses"
+        );
     }
 
     #[test]

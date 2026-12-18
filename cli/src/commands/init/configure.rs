@@ -1061,11 +1061,6 @@ impl ConfigWizard {
       capabilities:
         - name: "aegis.agent.export"
           skip_judge: true
-    - name: "aegis.agent.delete"
-      enabled: true
-      description: "Removes a deployed agent from the registry by UUID."
-      capabilities:
-        - name: "aegis.agent.delete"
     - name: "aegis.agent.generate"
       enabled: true
       description: "Generates an Agent manifest from a natural-language intent."
@@ -1088,11 +1083,6 @@ impl ConfigWizard {
       capabilities:
         - name: "aegis.workflow.export"
           skip_judge: true
-    - name: "aegis.workflow.delete"
-      enabled: true
-      description: "Removes a registered workflow from the registry by name."
-      capabilities:
-        - name: "aegis.workflow.delete"
     - name: "aegis.workflow.run"
       enabled: true
       description: "Executes a registered workflow by name with optional input parameters."

@@ -386,23 +386,6 @@ impl DaemonClient {
         Ok(wrapper.manifest)
     }
 
-    pub async fn delete_agent(&self, agent_id: Uuid) -> Result<()> {
-        let response = self
-            .request(
-                reqwest::Method::DELETE,
-                format!("{}/v1/agents/{}", self.base_url, agent_id),
-            )
-            .send()
-            .await
-            .context("Failed to delete agent")?;
-
-        if !response.status().is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            anyhow::bail!("Failed to delete agent: {error_text}");
-        }
-
-        Ok(())
-    }
     pub async fn lookup_agent(&self, name: &str) -> Result<Option<Uuid>> {
         let response = self
             .request(
@@ -1254,7 +1237,104 @@ impl DaemonClient {
         Ok(workflows)
     }
 
+    /// Archive or unarchive one version of an agent or a workflow
+    /// (`kind` is `agents` or `workflows`; AEGIS ADR-148): nothing is
+    /// deleted.
+    pub async fn set_status(
+        &self,
+        kind: &str,
+        name: &str,
+        version: Option<&str>,
+        status: &str,
+    ) -> Result<serde_json::Value> {
+        let url = format!("{}/v1/{kind}/{name}/status", self.base_url);
+        let body = serde_json::json!({ "status": status, "version": version });
+        let response = self
+            .request(reqwest::Method::POST, &url)
+            .json(&body)
+            .send()
+            .await
+            .context("Failed to change the status")?;
+        if !response.status().is_success() {
+            let error_text = response.text().await.unwrap_or_default();
+            anyhow::bail!("Failed to change the status: {error_text}");
+        }
+        response
+            .json()
+            .await
+            .context("Failed to parse the status change response")
+    }
+
+    /// Every version of the agent of that name the caller sees, any status.
+    pub async fn agent_versions(&self, name: &str) -> Result<Vec<serde_json::Value>> {
+        let response = self
+            .request(
+                reqwest::Method::GET,
+                format!("{}/v1/agents?status=all", self.base_url),
+            )
+            .send()
+            .await
+            .context("Failed to list agents")?;
+        if !response.status().is_success() {
+            let error_text = response.text().await.unwrap_or_default();
+            anyhow::bail!("Failed to list agents: {error_text}");
+        }
+        let rows: Vec<serde_json::Value> = response
+            .json()
+            .await
+            .context("Failed to parse agents response")?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| row.get("name").and_then(|n| n.as_str()) == Some(name))
+            .collect())
+    }
+
+    /// Every version of the workflow of that name the caller sees, any
+    /// status, newest first.
+    pub async fn workflow_versions(&self, name: &str) -> Result<Vec<serde_json::Value>> {
+        let response = self
+            .request(
+                reqwest::Method::GET,
+                format!("{}/v1/workflows/{name}/versions", self.base_url),
+            )
+            .send()
+            .await
+            .context("Failed to list the workflow's versions")?;
+        if !response.status().is_success() {
+            let error_text = response.text().await.unwrap_or_default();
+            anyhow::bail!("Failed to list the workflow's versions: {error_text}");
+        }
+        response
+            .json()
+            .await
+            .context("Failed to parse the workflow's versions")
+    }
+
     /// Change workflow scope (promote/demote).
+    /// Change an agent's scope to `target_scope` (`global` or `tenant`),
+    /// an operator's alone.
+    pub async fn change_agent_scope(
+        &self,
+        agent_id: Uuid,
+        target_scope: &str,
+    ) -> Result<serde_json::Value> {
+        let url = format!("{}/v1/agents/{agent_id}/scope", self.base_url);
+        let response = self
+            .request(reqwest::Method::POST, &url)
+            .json(&serde_json::json!({ "target_scope": target_scope }))
+            .send()
+            .await
+            .context("Failed to change agent scope")?;
+        if !response.status().is_success() {
+            let error_text = response.text().await.unwrap_or_default();
+            anyhow::bail!("Failed to change agent scope: {error_text}");
+        }
+        response
+            .json()
+            .await
+            .context("Failed to parse scope change response")
+    }
+
     pub async fn change_workflow_scope(
         &self,
         name_or_id: &str,
@@ -1335,25 +1415,6 @@ impl DaemonClient {
             .context("Failed to parse workflow JSON")?;
 
         Ok(value)
-    }
-
-    /// Delete a workflow
-    pub async fn delete_workflow(&self, name: &str) -> Result<()> {
-        let response = self
-            .request(
-                reqwest::Method::DELETE,
-                format!("{}/v1/workflows/{}", self.base_url, name),
-            )
-            .send()
-            .await
-            .context("Failed to delete workflow")?;
-
-        if !response.status().is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            anyhow::bail!("Failed to delete workflow: {error_text}");
-        }
-
-        Ok(())
     }
 
     pub async fn get_workflow_execution(

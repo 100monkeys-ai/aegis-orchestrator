@@ -409,11 +409,17 @@ impl ToolInputContract {
             "aegis.execute" => &["prompt"],
             "aegis.agent.create" | "aegis.agent.update" => &["manifest_yaml"],
             "aegis.agent.export" => &["name"],
-            "aegis.agent.delete" | "aegis.task.execute" | "aegis.agent.logs" => &["agent_id"],
+            "aegis.task.execute" | "aegis.agent.logs" => &["agent_id"],
             "aegis.agent.generate" | "aegis.workflow.generate" => &["input"],
             "aegis.workflow.validate" => &["manifest_yaml"],
             "aegis.workflow.create" | "aegis.workflow.update" => &["manifest_yaml"],
-            "aegis.workflow.export" | "aegis.workflow.delete" | "aegis.workflow.run" => &["name"],
+            "aegis.workflow.export" | "aegis.workflow.run" => &["name"],
+            "aegis.agent.archive"
+            | "aegis.agent.unarchive"
+            | "aegis.agent.versions"
+            | "aegis.workflow.archive"
+            | "aegis.workflow.unarchive"
+            | "aegis.workflow.versions" => &["name"],
             "aegis.workflow.logs"
             | "aegis.workflow.status"
             | "aegis.workflow.executions.get"

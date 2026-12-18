@@ -135,45 +135,6 @@ impl StandardAgentLifecycleService {
             .map_err(|e| anyhow::anyhow!("Failed to list agents: {e}"))
     }
 
-    /// Every row of the name the tenant sees, any status, newest first: its
-    /// own rows and, for a tenant other than the system's, the global rows.
-    pub async fn list_agent_versions_by_name(
-        &self,
-        tenant_id: &TenantId,
-        name: &str,
-    ) -> Result<Vec<Agent>> {
-        let mut rows = self
-            .repository
-            .list_by_name_for_tenant(tenant_id, name)
-            .await?;
-        if !tenant_id.is_system() {
-            rows.extend(
-                self.repository
-                    .list_by_name_for_tenant(&TenantId::system(), name)
-                    .await?
-                    .into_iter()
-                    .filter(|a| a.scope == AgentScope::Global),
-            );
-        }
-        rows.sort_by_key(|a| std::cmp::Reverse(a.created_at));
-        Ok(rows)
-    }
-
-    /// Archive or unarchive the tenant's agent row named by `id_or_name`
-    /// (and `version`); a built-in is answered `Global` (AEGIS ADR-148).
-    pub async fn change_agent_status(
-        &self,
-        tenant_id: &TenantId,
-        id_or_name: &str,
-        version: Option<&str>,
-        status: crate::domain::agent::AgentStatus,
-    ) -> Result<crate::domain::repository::StatusChange<Agent>> {
-        Ok(self
-            .repository
-            .change_status(tenant_id, id_or_name, version, status)
-            .await?)
-    }
-
     /// Cross-tenant agent list (ADR-097). Operator-only — callers MUST gate
     /// on [`crate::domain::iam::IdentityKind::Operator`]. Each returned
     /// [`Agent`] carries its own `tenant_id`; surface it in projections.
@@ -218,6 +179,45 @@ fn refuse_a_bound_under_two_tries(tenant_id: &TenantId, manifest: &AgentManifest
 
 #[async_trait]
 impl AgentLifecycleService for StandardAgentLifecycleService {
+    /// Every row of the name the tenant sees, any status, newest first: its
+    /// own rows and, for a tenant other than the system's, the global rows.
+    async fn list_agent_versions_by_name(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+    ) -> Result<Vec<Agent>> {
+        let mut rows = self
+            .repository
+            .list_by_name_for_tenant(tenant_id, name)
+            .await?;
+        if !tenant_id.is_system() {
+            rows.extend(
+                self.repository
+                    .list_by_name_for_tenant(&TenantId::system(), name)
+                    .await?
+                    .into_iter()
+                    .filter(|a| a.scope == AgentScope::Global),
+            );
+        }
+        rows.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(rows)
+    }
+
+    /// Archive or unarchive the tenant's agent row named by `id_or_name`
+    /// (and `version`); a built-in is answered `Global` (AEGIS ADR-148).
+    async fn change_agent_status(
+        &self,
+        tenant_id: &TenantId,
+        id_or_name: &str,
+        version: Option<&str>,
+        status: crate::domain::agent::AgentStatus,
+    ) -> Result<crate::domain::repository::StatusChange<Agent>> {
+        Ok(self
+            .repository
+            .change_status(tenant_id, id_or_name, version, status)
+            .await?)
+    }
+
     async fn deploy_agent_for_tenant(
         &self,
         tenant_id: &TenantId,
@@ -401,26 +401,6 @@ impl AgentLifecycleService for StandardAgentLifecycleService {
                 new_version,
                 updated_at: Utc::now(),
             });
-        Ok(())
-    }
-
-    async fn delete_agent_for_tenant(&self, tenant_id: &TenantId, id: AgentId) -> Result<()> {
-        self.repository.delete_for_tenant(tenant_id, id).await?;
-
-        self.event_bus
-            .publish_agent_event(AgentLifecycleEvent::AgentRemoved {
-                agent_id: id,
-                tenant_id: tenant_id.clone(),
-                removed_at: Utc::now(),
-            });
-
-        metrics::counter!(
-            "aegis_agent_lifecycle_operations_total",
-            "operation" => "delete",
-            "result" => "success"
-        )
-        .increment(1);
-
         Ok(())
     }
 
@@ -638,45 +618,6 @@ mod tests {
                 assert_eq!(new_version, "1.1.0");
             }
             other => panic!("expected AgentUpdated, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn agent_removed_event_carries_owning_tenant_id() {
-        let (svc, bus) = make_service();
-        let mut rx = bus.subscribe();
-
-        let alice =
-            TenantId::for_consumer_user("alice").expect("valid per-user tenant id for alice");
-
-        let id = svc
-            .deploy_agent_for_tenant(
-                &alice,
-                manifest("alpha", "1.0.0"),
-                false,
-                AgentScope::Tenant,
-                None,
-            )
-            .await
-            .expect("deploy ok");
-        // drain deploy event
-        let _ = rx.recv().await.expect("deploy event");
-
-        svc.delete_agent_for_tenant(&alice, id)
-            .await
-            .expect("delete ok");
-
-        let received = rx.recv().await.expect("remove event");
-        match received {
-            DomainEvent::AgentLifecycle(AgentLifecycleEvent::AgentRemoved {
-                agent_id,
-                tenant_id,
-                ..
-            }) => {
-                assert_eq!(agent_id, id);
-                assert_eq!(tenant_id, alice);
-            }
-            other => panic!("expected AgentRemoved, got {other:?}"),
         }
     }
 

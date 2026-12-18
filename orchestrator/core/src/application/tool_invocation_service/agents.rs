@@ -209,45 +209,6 @@ impl ToolInvocationService {
         })))
     }
 
-    pub(super) async fn invoke_aegis_agent_delete_tool(
-        &self,
-        args: &mut Value,
-        _scope: &crate::domain::iam::TenantScope,
-    ) -> Result<ToolInvocationResult, SealSessionError> {
-        let agent_id_str = args
-            .get("agent_id")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| {
-                SealSessionError::InvalidArguments(
-                    "aegis.agent.delete requires 'agent_id' string".to_string(),
-                )
-            })?;
-
-        let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
-        let agent_id = crate::domain::agent::AgentId(
-            uuid::Uuid::parse_str(&agent_id_str)
-                .map_err(|e| SealSessionError::InvalidArguments(format!("Invalid UUID: {e}")))?,
-        );
-
-        match self
-            .agent_lifecycle
-            .delete_agent_for_tenant(&tenant_id, agent_id)
-            .await
-        {
-            Ok(_) => Ok(ToolInvocationResult::Direct(serde_json::json!({
-                "tool": "aegis.agent.delete",
-                "deleted": true,
-                "agent_id": agent_id_str
-            }))),
-            Err(e) => Ok(ToolInvocationResult::Direct(serde_json::json!({
-                "tool": "aegis.agent.delete",
-                "deleted": false,
-                "error": format!("Failed to delete agent: {e}")
-            }))),
-        }
-    }
-
     pub(super) async fn invoke_aegis_agent_generate_tool(
         &self,
         args: &mut Value,
@@ -2599,7 +2560,13 @@ spec:
     /// The tool service over the lifecycle service the daemon wires, so
     /// `aegis.agent.create` and `aegis.agent.update` reach its checks.
     fn service_over_the_lifecycle_service() -> ToolInvocationService {
-        let agents = Arc::new(InMemoryAgentRepository::new());
+        service_over_the_lifecycle_service_on(Arc::new(InMemoryAgentRepository::new()))
+    }
+
+    /// The same service, its agents kept in `agents`.
+    fn service_over_the_lifecycle_service_on(
+        agents: Arc<InMemoryAgentRepository>,
+    ) -> ToolInvocationService {
         let event_bus = Arc::new(EventBus::new(256));
         let lifecycle = Arc::new(
             crate::application::lifecycle::StandardAgentLifecycleService::new(
@@ -2779,5 +2746,435 @@ spec:
             complaints.push(format!("update to the 900 s bound answered {answer}"));
         }
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+
+    /// `aegis.agent.promote` and `aegis.agent.demote` (AEGIS ADR-148,
+    /// Update of 2026-12-16; security-audits/020): an agent's scope changes
+    /// to or from global by the operator alone, whose being one comes from
+    /// the authenticated identity, and every change is audited.
+    mod agent_scope_tools {
+        use super::*;
+        use crate::domain::agent::AgentScope;
+        use crate::domain::global_scope::{GlobalScopeAction, GLOBAL_SCOPE_OPERATOR_ONLY};
+        use crate::domain::iam::{AegisRole, UserIdentity};
+        use crate::infrastructure::repositories::postgres_global_scope_audit::InMemoryGlobalScopeAuditSink;
+
+        struct Scoped {
+            service: ToolInvocationService,
+            agents: Arc<InMemoryAgentRepository>,
+            audit: Arc<InMemoryGlobalScopeAuditSink>,
+        }
+
+        fn scoped() -> Scoped {
+            let agents = Arc::new(InMemoryAgentRepository::new());
+            let audit = Arc::new(InMemoryGlobalScopeAuditSink::new());
+            let service = service_over_the_lifecycle_service_on(agents.clone())
+                .with_agent_repository(agents.clone())
+                .with_global_scope_audit(audit.clone());
+            Scoped {
+                service,
+                agents,
+                audit,
+            }
+        }
+
+        fn identity(sub: &str, identity_kind: IdentityKind) -> UserIdentity {
+            UserIdentity {
+                sub: sub.to_string(),
+                realm_slug: "example-realm".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind,
+            }
+        }
+
+        fn operator() -> (UserIdentity, TenantScope) {
+            let kind = IdentityKind::Operator {
+                aegis_role: AegisRole::Operator,
+            };
+            (
+                identity("operator-sub", kind.clone()),
+                TenantScope::new(TenantId::system(), kind),
+            )
+        }
+
+        fn consumer() -> (UserIdentity, TenantScope) {
+            let tenant = TenantId::from_realm_slug("u-example").unwrap();
+            let kind = IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Pro,
+                tenant_id: tenant.clone(),
+            };
+            (
+                identity("consumer-sub", kind.clone()),
+                TenantScope::new(tenant, kind),
+            )
+        }
+
+        async fn stored(agents: &InMemoryAgentRepository, tenant: &TenantId) -> Agent {
+            let agent = Agent::new(manifest(
+                "unit-converter-with-volume",
+                EARLIER_TOOLS,
+                WORKSPACE,
+            ));
+            agents.save_for_tenant(tenant, &agent).await.unwrap();
+            agent
+        }
+
+        async fn scope_of(agents: &InMemoryAgentRepository, agent: &Agent) -> AgentScope {
+            agents
+                .list_all()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|a| a.id == agent.id)
+                .expect("the agent is kept")
+                .scope
+        }
+
+        /// The tool's answer as the dispatch gives it, `None` when no tool
+        /// of the name is dispatched.
+        async fn call(
+            service: &ToolInvocationService,
+            tool: &str,
+            mut args: Value,
+            caller: &UserIdentity,
+            scope: &TenantScope,
+        ) -> Option<Value> {
+            service
+                .try_dispatch_aegis_tool(
+                    tool,
+                    &mut args,
+                    ExecutionId::new(),
+                    crate::domain::agent::AgentId::new(),
+                    0,
+                    &[],
+                    &security_context(),
+                    Some(caller),
+                    scope,
+                    None,
+                    None,
+                    &crate::domain::execution::ProfileChain::default(),
+                )
+                .await
+                .map(|answer| direct(answer.expect("the tool answers")))
+        }
+
+        #[tokio::test]
+        async fn an_operator_promotes_an_agent_to_global_and_demotes_it_and_each_is_audited() {
+            let s = scoped();
+            let (caller, scope) = operator();
+            let agent = stored(&s.agents, &TenantId::system()).await;
+
+            let Some(answer) = call(
+                &s.service,
+                "aegis.agent.promote",
+                json!({ "name": "unit-converter-with-volume" }),
+                &caller,
+                &scope,
+            )
+            .await
+            else {
+                panic!("aegis.agent.promote is not dispatched");
+            };
+            assert_eq!(answer["promoted"], true, "{answer}");
+            assert_eq!(answer["previous_scope"], "tenant", "{answer}");
+            assert_eq!(answer["new_scope"], "global", "{answer}");
+            assert_eq!(scope_of(&s.agents, &agent).await, AgentScope::Global);
+
+            let Some(answer) = call(
+                &s.service,
+                "aegis.agent.demote",
+                json!({ "name": agent.id.0.to_string() }),
+                &caller,
+                &scope,
+            )
+            .await
+            else {
+                panic!("aegis.agent.demote is not dispatched");
+            };
+            assert_eq!(answer["demoted"], true, "{answer}");
+            assert_eq!(answer["new_scope"], "tenant", "{answer}");
+            assert_eq!(scope_of(&s.agents, &agent).await, AgentScope::Tenant);
+
+            let rows = s.audit.rows().await;
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            for row in &rows {
+                assert_eq!(row.action, GlobalScopeAction::AgentScopeChange);
+                assert_eq!(row.actor_id, "operator-sub");
+            }
+        }
+
+        /// A consumer is no operator whatever `roles` and `user_id` its
+        /// call names: the promotion is refused, the agent stays its own,
+        /// and nothing is audited.
+        #[tokio::test]
+        async fn a_consumer_is_refused_promotion_whatever_roles_it_names() {
+            let s = scoped();
+            let (caller, scope) = consumer();
+            let agent = stored(&s.agents, &scope.authenticated_tenant).await;
+
+            let Some(answer) = call(
+                &s.service,
+                "aegis.agent.promote",
+                json!({
+                    "name": "unit-converter-with-volume",
+                    "roles": ["aegis:operator"],
+                    "user_id": "operator-sub",
+                }),
+                &caller,
+                &scope,
+            )
+            .await
+            else {
+                panic!("aegis.agent.promote is not dispatched");
+            };
+            assert_eq!(answer["promoted"], false, "{answer}");
+            assert!(
+                answer["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains(GLOBAL_SCOPE_OPERATOR_ONLY)),
+                "{answer}"
+            );
+            assert_eq!(scope_of(&s.agents, &agent).await, AgentScope::Tenant);
+            assert!(s.audit.rows().await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn promoting_an_agent_the_tenant_does_not_have_answers_not_found() {
+            let s = scoped();
+            let (caller, scope) = operator();
+            let Some(answer) = call(
+                &s.service,
+                "aegis.agent.promote",
+                json!({ "name": "no-such-agent" }),
+                &caller,
+                &scope,
+            )
+            .await
+            else {
+                panic!("aegis.agent.promote is not dispatched");
+            };
+            assert_eq!(answer["promoted"], false, "{answer}");
+            assert_eq!(answer["error"], "Agent not found", "{answer}");
+        }
+    }
+}
+
+impl ToolInvocationService {
+    /// `aegis.agent.promote` and `aegis.agent.demote` (AEGIS ADR-148, Update
+    /// of 2026-12-16): one of the tenant's agents, by name or id, changes
+    /// scope to or from global. Every such change is an operator's alone,
+    /// whose being one comes from the identity the dispatch was
+    /// authenticated as and nothing the call names (AEGIS
+    /// security-audits/020), and each is audited.
+    pub(super) async fn invoke_aegis_agent_scope_tool(
+        &self,
+        tool_name: &str,
+        args: &mut Value,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
+        security_context: &crate::domain::security_context::SecurityContext,
+        scope: &crate::domain::iam::TenantScope,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        use crate::application::agent_scope::AgentScopeService;
+        use crate::domain::agent::{AgentId, AgentScope};
+
+        let (changed_key, default_scope) = if tool_name == "aegis.agent.promote" {
+            ("promoted", "global")
+        } else {
+            ("demoted", "tenant")
+        };
+        let tenant_id = Self::enforce_tenant_arg(args, scope)?;
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                SealSessionError::InvalidArguments(format!("{tool_name} requires 'name' string"))
+            })?;
+        let target_scope_str = args
+            .get("target_scope")
+            .and_then(|v| v.as_str())
+            .unwrap_or(default_scope);
+        let target_scope = match target_scope_str {
+            "global" => AgentScope::Global,
+            "tenant" => AgentScope::Tenant,
+            other => {
+                return Err(SealSessionError::InvalidArguments(format!(
+                    "Invalid target_scope '{other}': expected 'tenant' or 'global'"
+                )))
+            }
+        };
+        let refused = |error: String| {
+            let mut answer = serde_json::json!({ "tool": tool_name, "error": error });
+            answer[changed_key] = Value::Bool(false);
+            Ok(ToolInvocationResult::Direct(answer))
+        };
+        let Some(repo) = &self.agent_repository else {
+            return refused("Agent repository not configured".to_string());
+        };
+
+        let by_name = repo.find_by_name_for_tenant(&tenant_id, &name).await;
+        let agent = match by_name {
+            Ok(Some(agent)) => Some(agent),
+            _ => match uuid::Uuid::parse_str(&name) {
+                Ok(id) => repo
+                    .find_by_id_for_tenant(&tenant_id, AgentId(id))
+                    .await
+                    .ok()
+                    .flatten(),
+                Err(_) => None,
+            },
+        };
+        let Some(agent) = agent else {
+            return refused("Agent not found".to_string());
+        };
+
+        let requester = Self::resolve_scope_change_requester(
+            caller_identity,
+            security_context,
+            &tenant_id,
+            scope,
+        );
+        let service = AgentScopeService::new(repo.clone(), self.event_bus.clone());
+        let service = match &self.global_scope_audit {
+            Some(sink) => service.with_audit(sink.clone()),
+            None => service,
+        };
+        match service
+            .change_scope(agent.id, target_scope.clone(), &requester)
+            .await
+        {
+            Ok(()) => {
+                let mut answer = serde_json::json!({
+                    "tool": tool_name,
+                    "agent_id": agent.id.0.to_string(),
+                    "name": agent.name,
+                    "previous_scope": agent.scope.to_string(),
+                    "new_scope": target_scope.to_string(),
+                });
+                answer[changed_key] = Value::Bool(true);
+                Ok(ToolInvocationResult::Direct(answer))
+            }
+            Err(e) => refused(e.to_string()),
+        }
+    }
+}
+
+impl ToolInvocationService {
+    /// `aegis.agent.archive` and `aegis.agent.unarchive` (AEGIS ADR-148 A2):
+    /// one of the tenant's agent versions leaves its lists, or comes back.
+    /// Nothing is deleted; a built-in's status is set by its deploy.
+    pub(super) async fn invoke_aegis_agent_archive_tool(
+        &self,
+        tool_name: &str,
+        args: &mut Value,
+        scope: &crate::domain::iam::TenantScope,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        use crate::domain::agent::AgentStatus;
+        use crate::domain::repository::{StatusChange, BUILTIN_STATUS_REFUSAL};
+
+        let tenant_id = Self::enforce_tenant_arg(args, scope)?;
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                SealSessionError::InvalidArguments(format!("{tool_name} requires 'name' string"))
+            })?;
+        let version = args
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let status = if tool_name == "aegis.agent.archive" {
+            AgentStatus::Archived
+        } else {
+            AgentStatus::Active
+        };
+        let answer = match self
+            .agent_lifecycle
+            .change_agent_status(&tenant_id, &name, version.as_deref(), status)
+            .await
+        {
+            Ok(StatusChange::Changed(agent)) => serde_json::json!({
+                "tool": tool_name,
+                "changed": true,
+                "id": agent.id.0.to_string(),
+                "name": agent.name,
+                "version": agent.manifest.metadata.version,
+                "status": format!("{:?}", agent.status).to_lowercase(),
+            }),
+            Ok(StatusChange::NotFound) => serde_json::json!({
+                "tool": tool_name,
+                "changed": false,
+                "error": format!("agent '{name}' not found"),
+            }),
+            Ok(StatusChange::Global) => serde_json::json!({
+                "tool": tool_name,
+                "changed": false,
+                "error": BUILTIN_STATUS_REFUSAL,
+            }),
+            Ok(StatusChange::Ambiguous { name, versions }) => serde_json::json!({
+                "tool": tool_name,
+                "changed": false,
+                "error": StatusChange::<()>::ambiguous_sentence(&name, versions),
+            }),
+            Err(e) => serde_json::json!({
+                "tool": tool_name,
+                "changed": false,
+                "error": e.to_string(),
+            }),
+        };
+        Ok(ToolInvocationResult::Direct(answer))
+    }
+
+    /// `aegis.agent.versions`: every version of the name the tenant sees,
+    /// newest first, each with its status and scope (AEGIS ADR-148).
+    pub(super) async fn invoke_aegis_agent_versions_tool(
+        &self,
+        args: &mut Value,
+        scope: &crate::domain::iam::TenantScope,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        let tenant_id = Self::enforce_tenant_arg(args, scope)?;
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                SealSessionError::InvalidArguments(
+                    "aegis.agent.versions requires 'name' string".to_string(),
+                )
+            })?;
+        let answer = match self
+            .agent_lifecycle
+            .list_agent_versions_by_name(&tenant_id, &name)
+            .await
+        {
+            Ok(rows) => {
+                let versions: Vec<Value> = rows
+                    .iter()
+                    .map(|agent| {
+                        serde_json::json!({
+                            "id": agent.id.0.to_string(),
+                            "version": agent.manifest.metadata.version,
+                            "status": format!("{:?}", agent.status).to_lowercase(),
+                            "scope": agent.scope.to_string(),
+                            "created_at": agent.created_at.to_rfc3339(),
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "tool": "aegis.agent.versions",
+                    "name": name,
+                    "count": versions.len(),
+                    "versions": versions,
+                })
+            }
+            Err(e) => serde_json::json!({
+                "tool": "aegis.agent.versions",
+                "error": e.to_string(),
+            }),
+        };
+        Ok(ToolInvocationResult::Direct(answer))
     }
 }

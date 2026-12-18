@@ -40,6 +40,28 @@ struct MockAgentServiceInt;
 
 #[async_trait]
 impl AgentLifecycleService for MockAgentServiceInt {
+    async fn list_agent_versions_by_name(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+        _: &str,
+    ) -> anyhow::Result<Vec<aegis_orchestrator_core::domain::agent::Agent>> {
+        Ok(Vec::new())
+    }
+
+    async fn change_agent_status(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+        _: &str,
+        _: Option<&str>,
+        _: aegis_orchestrator_core::domain::agent::AgentStatus,
+    ) -> anyhow::Result<
+        aegis_orchestrator_core::domain::repository::StatusChange<
+            aegis_orchestrator_core::domain::agent::Agent,
+        >,
+    > {
+        Ok(aegis_orchestrator_core::domain::repository::StatusChange::NotFound)
+    }
+
     async fn deploy_agent_for_tenant(
         &self,
         _tenant_id: &TenantId,
@@ -69,16 +91,6 @@ impl AgentLifecycleService for MockAgentServiceInt {
     ) -> anyhow::Result<()> {
         panic!(
             "test-only mock: update_agent_for_tenant is not exercised in this integration fixture"
-        )
-    }
-
-    async fn delete_agent_for_tenant(
-        &self,
-        _tenant_id: &TenantId,
-        _id: AgentId,
-    ) -> anyhow::Result<()> {
-        panic!(
-            "test-only mock: delete_agent_for_tenant is not exercised in this integration fixture"
         )
     }
 
@@ -183,14 +195,6 @@ impl WorkflowRepository for MockWorkflowRepo {
         Ok(vec![])
     }
 
-    async fn delete_for_tenant(
-        &self,
-        _tenant_id: &TenantId,
-        _workflow_id: WorkflowId,
-    ) -> Result<(), RepositoryError> {
-        Ok(())
-    }
-
     async fn resolve_by_name(
         &self,
         _tenant_id: &TenantId,
@@ -288,18 +292,6 @@ impl WorkflowRepository for StaticWorkflowRepo {
 
     async fn list_all(&self) -> Result<Vec<Workflow>, RepositoryError> {
         Ok(vec![self.workflow.clone()])
-    }
-
-    async fn delete_for_tenant(
-        &self,
-        _tenant_id: &TenantId,
-        workflow_id: WorkflowId,
-    ) -> Result<(), RepositoryError> {
-        if self.workflow.id == workflow_id {
-            Ok(())
-        } else {
-            Err(RepositoryError::NotFound(workflow_id.to_string()))
-        }
     }
 
     async fn resolve_by_name(

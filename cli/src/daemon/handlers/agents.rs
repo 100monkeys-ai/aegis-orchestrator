@@ -567,89 +567,7 @@ pub(crate) async fn list_agents_handler(
     }
 }
 
-pub(crate) async fn delete_agent_handler(
-    State(state): State<Arc<AppState>>,
-    scope_guard: ScopeGuard,
-    identity: Option<Extension<UserIdentity>>,
-    workspace: Option<Extension<TenantId>>,
-    headers: HeaderMap,
-    Path(agent_id): Path<Uuid>,
-) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
-    scope_guard.require("agent:delete")?;
-    let delegation = headers
-        .get(TENANT_DELEGATION_HEADER)
-        .and_then(|v| v.to_str().ok());
-    let tenant_id = agent_request_tenant(
-        identity.as_ref().map(|e| &e.0),
-        workspace.as_ref().map(|w| &w.0),
-        delegation,
-    );
-
-    // Check scope authorization before deleting
-    let aid = AgentId(agent_id);
-    match state
-        .agent_service
-        .get_agent_for_tenant(&tenant_id, aid)
-        .await
-    {
-        Ok(agent) => {
-            let authorized = agent_admin_authorized(&agent.scope, identity.as_ref().map(|e| &e.0));
-
-            if !authorized {
-                // Audit 002 §4.37.7 — for Global-scope agents, an unauthorised
-                // tenant user cannot prove the agent exists by probing the
-                // delete endpoint. Returning 403 leaks the existence of the
-                // Global agent (the only branch that returns 404 is "agent
-                // not visible to this tenant"). Collapse the unauthorised
-                // case into the same 404 the lookup path returns so an
-                // attacker cannot distinguish "exists but I can't touch it"
-                // from "doesn't exist".
-                tracing::warn!(
-                    agent_id = %agent_id,
-                    scope = ?agent.scope,
-                    "rejected delete on Global agent without operator/admin role; surfacing as 404"
-                );
-                return Ok((
-                    StatusCode::NOT_FOUND,
-                    Json(serde_json::json!({"error": "Agent not found"})),
-                ));
-            }
-
-            match state
-                .agent_service
-                .delete_agent_for_tenant(&tenant_id, aid)
-                .await
-            {
-                Ok(_) => {
-                    if matches!(agent.scope, AgentScope::Global) {
-                        append_after_write(
-                            state.global_scope_audit.as_ref(),
-                            global_agent_audit_row(
-                                identity.as_ref().map(|e| &e.0),
-                                GlobalScopeAction::AgentDelete,
-                                &agent.name,
-                                &agent.manifest.metadata.version,
-                                false,
-                            ),
-                        )
-                        .await;
-                    }
-                    Ok((StatusCode::OK, Json(serde_json::json!({"success": true}))))
-                }
-                Err(e) => Ok((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": e.to_string()})),
-                )),
-            }
-        }
-        Err(_) => Ok((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Agent not found"})),
-        )),
-    }
-}
-
-/// Audit 002 §4.37.7 — whether the caller may update or delete an agent of
+/// Audit 002 §4.37.7 — whether the caller may update an agent of
 /// `scope`. A `Tenant`-scoped agent is the caller's own (tenant isolation is
 /// enforced upstream by `get_agent_for_tenant`); a `Global` agent is an
 /// operator's alone (AEGIS security-audits/020): a service account, a tenant
@@ -940,7 +858,7 @@ pub(crate) async fn update_agent_handler(
             let authorized = agent_admin_authorized(&agent.scope, identity.as_ref().map(|e| &e.0));
 
             if !authorized {
-                // Audit 002 §4.37.7 — same info-leak fix as `delete_agent_handler`.
+                // Audit 002 §4.37.7 — an unauthorised caller cannot prove a Global agent exists.
                 // Collapse 403-on-Global to 404 so the existence of a Global
                 // agent cannot be probed by an unauthorised tenant.
                 tracing::warn!(

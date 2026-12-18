@@ -233,16 +233,23 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.agent.list", "Lists currently deployed agents and metadata.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.agent.update", "Updates an existing Agent manifest in the registry.").skip_judge(),
     BuiltinToolDefinition::new("aegis.agent.export", "Exports an Agent manifest by name.").read_only().skip_judge(),
-    BuiltinToolDefinition::new("aegis.agent.delete", "Removes a deployed agent from the registry by UUID.").skip_judge(),
     BuiltinToolDefinition::new("aegis.agent.generate", "Generates an Agent manifest from a natural-language intent."),
     BuiltinToolDefinition::new("aegis.agent.logs", "Retrieve agent-level activity log snapshot.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.agent.search", "Semantic search over deployed agents by natural-language query.").read_only().skip_judge(),
+    // AEGIS ADR-148 A2: nothing is deleted; a version leaves its tenant's
+    // lists by archive and comes back by unarchive.
+    BuiltinToolDefinition::new("aegis.agent.archive", "Archives one of your agents' versions: it leaves your lists and can no longer start, and nothing is deleted.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.agent.unarchive", "Unarchives one of your agents' archived versions, so it is listed and starts again.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.agent.versions", "Lists every version of an agent by name, each with its status (active or archived) and scope.").read_only().skip_judge(),
+    // AEGIS ADR-148, Update of 2026-12-16; security-audits/020: an agent's
+    // scope changes to or from global by an operator alone.
+    BuiltinToolDefinition::new("aegis.agent.promote", "Promotes one of your agents to global scope, where every tenant can run it. Only an operator may."),
+    BuiltinToolDefinition::new("aegis.agent.demote", "Demotes a global agent to tenant scope. Only an operator may."),
     BuiltinToolDefinition::new("aegis.workflow.create", "Checks a workflow manifest at once (it parses, has no cycle, and its judges exist), then starts a run that judges it and registers it on pass. Answers at once with that run's execution_id; the workflow is not registered yet. Call aegis.workflow.wait with that execution_id and timeout_seconds 45, again while it answers timed_out: true. When the run ends, its blackboard's outcome is created, with the workflow's name and version, or not_created, with the reason.").skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.list", "Lists currently registered workflows and metadata.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.validate", "Validate a workflow manifest against the schema.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.update", "Updates an existing Workflow manifest in the registry.").skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.export", "Exports a Workflow manifest by name.").read_only().skip_judge(),
-    BuiltinToolDefinition::new("aegis.workflow.delete", "Removes a registered workflow from the registry by workflow name (not UUID)."),
     BuiltinToolDefinition::new("aegis.workflow.run", "Executes a registered workflow by name with optional input parameters."),
     BuiltinToolDefinition::new("aegis.workflow.generate", "Generates a Workflow manifest from a natural-language objective."),
     BuiltinToolDefinition::new("aegis.workflow.logs", "Returns paginated workflow execution events.").read_only().skip_judge(),
@@ -250,12 +257,15 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.workflow.cancel", "Cancel one running workflow execution by its id. The person's goal stays open, so you can start the corrected run next. To end the whole request, call aegis.goal.cancel.").skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.signal", "Send human input response to a paused workflow execution.").skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.remove", "Remove a workflow execution record.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.workflow.promote", "Promote a workflow from user scope to tenant scope."),
-    BuiltinToolDefinition::new("aegis.workflow.demote", "Demote a workflow from tenant scope to user scope."),
+    BuiltinToolDefinition::new("aegis.workflow.promote", "Promotes one of your workflows to global scope, where every tenant can run it. Only an operator may."),
+    BuiltinToolDefinition::new("aegis.workflow.demote", "Demotes a global workflow to tenant scope. Only an operator may."),
     BuiltinToolDefinition::new("aegis.workflow.executions.list", "Lists workflow executions, optionally filtered.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.executions.get", "Returns details of a specific workflow execution.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.status", "Returns current status of a workflow execution.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.search", "Semantic search over registered workflows.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.workflow.archive", "Archives one of your workflows' versions: it leaves your lists and can no longer run, and nothing is deleted.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.workflow.unarchive", "Unarchives one of your workflows' archived versions, so it is listed and runs again.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.workflow.versions", "Lists every version of a workflow by name, each with its status (active or archived) and scope.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.task.execute", "Starts a new agent execution (task) by agent UUID or name."),
     BuiltinToolDefinition::new("aegis.task.status", "Returns the current status and output of an execution by UUID.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.task.list", "Lists recent executions, optionally filtered by agent.").read_only().skip_judge(),
@@ -499,14 +509,12 @@ impl ToolRouter {
             "aegis.agent.list" => Self::schema_aegis_agent_list(),
             "aegis.agent.update" => Self::schema_aegis_agent_update(),
             "aegis.agent.export" => Self::schema_aegis_agent_export(),
-            "aegis.agent.delete" => Self::schema_aegis_agent_delete(),
             "aegis.agent.generate" => Self::schema_aegis_agent_generate(),
             "aegis.agent.logs" => Self::schema_aegis_agent_logs(),
             "aegis.workflow.list" => Self::schema_aegis_workflow_list(),
             "aegis.workflow.validate" => Self::schema_aegis_workflow_validate(),
             "aegis.workflow.update" => Self::schema_aegis_workflow_update(),
             "aegis.workflow.export" => Self::schema_aegis_workflow_export(),
-            "aegis.workflow.delete" => Self::schema_aegis_workflow_delete(),
             "aegis.workflow.run" => Self::schema_aegis_workflow_run(),
             "aegis.workflow.executions.list" => Self::schema_aegis_workflow_executions_list(),
             "aegis.workflow.executions.get" => Self::schema_aegis_workflow_executions_get(),
@@ -517,7 +525,15 @@ impl ToolRouter {
             "aegis.workflow.signal" => Self::schema_aegis_workflow_signal(),
             "aegis.workflow.remove" => Self::schema_aegis_workflow_remove(),
             "aegis.workflow.promote" => Self::schema_aegis_workflow_promote(),
+            "aegis.agent.archive" | "aegis.agent.unarchive" => Self::schema_status_change("agent"),
+            "aegis.workflow.archive" | "aegis.workflow.unarchive" => {
+                Self::schema_status_change("workflow")
+            }
+            "aegis.agent.versions" => Self::schema_versions("agent"),
+            "aegis.workflow.versions" => Self::schema_versions("workflow"),
             "aegis.workflow.demote" => Self::schema_aegis_workflow_demote(),
+            "aegis.agent.promote" => Self::schema_scope_change("agent", "promote", "global"),
+            "aegis.agent.demote" => Self::schema_scope_change("agent", "demote", "tenant"),
             "aegis.execute.intent" => Self::schema_aegis_execute_intent(),
             "aegis.execute.status" => Self::schema_aegis_execute_status(),
             "aegis.execute.wait" => Self::schema_aegis_execute_wait(),
@@ -1793,20 +1809,6 @@ impl ToolRouter {
         })
     }
 
-    /// JSON schema for the `aegis.agent.delete` builtin tool.
-    fn schema_aegis_agent_delete() -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "agent_id": {
-                    "type": "string",
-                    "description": "UUID of the agent to remove."
-                }
-            },
-            "required": ["agent_id"]
-        })
-    }
-
     /// JSON schema for the `aegis.agent.generate` builtin tool.
     /// A starting tool's schema with its `repositories`: the person's git
     /// repositories for the run, each a binding by its id or a repository by
@@ -1977,20 +1979,6 @@ impl ToolRouter {
                 "name": {
                     "type": "string",
                     "description": "Name of the workflow to export."
-                }
-            },
-            "required": ["name"]
-        })
-    }
-
-    /// JSON schema for the `aegis.workflow.delete` builtin tool.
-    fn schema_aegis_workflow_delete() -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "description": "Name of the workflow to delete."
                 }
             },
             "required": ["name"]
@@ -2180,6 +2168,62 @@ impl ToolRouter {
         })
     }
 
+    /// JSON schema for `aegis.{kind}.archive` and `unarchive` (AEGIS ADR-148
+    /// A4): the name, and the version when the name has several.
+    fn schema_status_change(kind: &str) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": format!("The {kind}'s name, or its id.")
+                },
+                "version": {
+                    "type": "string",
+                    "description": format!("The version to change. Required when the {kind} has several versions.")
+                }
+            },
+            "required": ["name"]
+        })
+    }
+
+    /// JSON schema for `aegis.{kind}.versions`.
+    fn schema_versions(kind: &str) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": format!("The {kind}'s name.")
+                }
+            },
+            "required": ["name"]
+        })
+    }
+
+    /// JSON schema for `aegis.agent.promote` and `aegis.agent.demote`.
+    fn schema_scope_change(kind: &str, verb: &str, default_scope: &str) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": format!("The {kind}'s name or ID to {verb}.")
+                },
+                "target_scope": {
+                    "type": "string",
+                    "enum": ["tenant", "global"],
+                    "description": format!("Target scope (default: {default_scope}).")
+                },
+                "tenant_id": {
+                    "type": "string",
+                    "description": "Optional tenant identifier. Defaults to the local tenant."
+                }
+            },
+            "required": ["name"]
+        })
+    }
+
     /// JSON schema for the `aegis.workflow.promote` builtin tool.
     fn schema_aegis_workflow_promote() -> Value {
         json!({
@@ -2214,7 +2258,7 @@ impl ToolRouter {
                 },
                 "target_scope": {
                     "type": "string",
-                    "enum": ["tenant", "user"],
+                    "enum": ["tenant", "global"],
                     "description": "Target scope (default: tenant)."
                 },
                 "tenant_id": {
@@ -3535,7 +3579,14 @@ mod tests {
         "aegis.schema.validate",
         "aegis.agent.create",
         "aegis.agent.update",
-        "aegis.agent.delete",
+        // AEGIS ADR-148, Update of 2026-12-16: archive, unarchive and
+        // versions change or read a row's status, never what runs.
+        "aegis.agent.archive",
+        "aegis.agent.unarchive",
+        "aegis.agent.versions",
+        "aegis.workflow.archive",
+        "aegis.workflow.unarchive",
+        "aegis.workflow.versions",
         "aegis.workflow.create",
         "aegis.workflow.update",
         "aegis.workflow.list",

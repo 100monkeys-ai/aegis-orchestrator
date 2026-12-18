@@ -667,36 +667,4 @@ impl WorkflowRepository for PostgresWorkflowRepository {
         }
         Ok(None)
     }
-
-    async fn delete_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        id: WorkflowId,
-    ) -> Result<(), RepositoryError> {
-        sqlx::query(
-            r#"
-            DELETE FROM workflow_definitions
-            WHERE tenant_id = $1 AND workflow_id = $2
-            "#,
-        )
-        .bind(tenant_id.as_str())
-        .bind(id.0)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| RepositoryError::Database(e.to_string()))?;
-
-        sqlx::query(
-            r#"
-            DELETE FROM workflows
-            WHERE tenant_id = $1 AND id = $2
-            "#,
-        )
-        .bind(tenant_id.as_str())
-        .bind(id.0)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| RepositoryError::Database(e.to_string()))?;
-
-        Ok(())
-    }
 }

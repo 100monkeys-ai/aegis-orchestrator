@@ -385,6 +385,24 @@ struct OneAgent(Agent);
 
 #[async_trait]
 impl AgentLifecycleService for OneAgent {
+    async fn list_agent_versions_by_name(
+        &self,
+        _: &crate::domain::tenant::TenantId,
+        _: &str,
+    ) -> anyhow::Result<Vec<crate::domain::agent::Agent>> {
+        Ok(Vec::new())
+    }
+
+    async fn change_agent_status(
+        &self,
+        _: &crate::domain::tenant::TenantId,
+        _: &str,
+        _: Option<&str>,
+        _: crate::domain::agent::AgentStatus,
+    ) -> anyhow::Result<crate::domain::repository::StatusChange<crate::domain::agent::Agent>> {
+        Ok(crate::domain::repository::StatusChange::NotFound)
+    }
+
     async fn deploy_agent_for_tenant(
         &self,
         _: &TenantId,
@@ -404,9 +422,6 @@ impl AgentLifecycleService for OneAgent {
         _: AgentId,
         _: AgentManifest,
     ) -> anyhow::Result<()> {
-        anyhow::bail!("not exercised")
-    }
-    async fn delete_agent_for_tenant(&self, _: &TenantId, _: AgentId) -> anyhow::Result<()> {
         anyhow::bail!("not exercised")
     }
     async fn list_agents_for_tenant(&self, _: &TenantId) -> anyhow::Result<Vec<Agent>> {

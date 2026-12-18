@@ -259,12 +259,6 @@ pub trait AgentRepository: Send + Sync {
     /// operations.
     async fn list_all(&self) -> Result<Vec<Agent>, RepositoryError>;
 
-    async fn delete_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        id: AgentId,
-    ) -> Result<(), RepositoryError>;
-
     async fn list_versions_for_tenant(
         &self,
         tenant_id: &TenantId,
@@ -655,12 +649,6 @@ pub trait WorkflowRepository: Send + Sync {
     /// its own `tenant_id` field — callers MUST use it for downstream
     /// tenant-scoped operations.
     async fn list_all(&self) -> Result<Vec<Workflow>, RepositoryError>;
-
-    async fn delete_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        id: WorkflowId,
-    ) -> Result<(), RepositoryError>;
 
     // --- Scope-aware methods (ADR-076) ---
 

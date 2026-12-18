@@ -47,8 +47,6 @@ pub enum GlobalScopeAction {
     AgentScopeChange,
     /// A global agent's manifest updated.
     AgentUpdate,
-    /// A global agent deleted.
-    AgentDelete,
 }
 
 impl GlobalScopeAction {
@@ -60,7 +58,6 @@ impl GlobalScopeAction {
             Self::AgentRegister => "global_agent_register",
             Self::AgentScopeChange => "global_agent_scope_change",
             Self::AgentUpdate => "global_agent_update",
-            Self::AgentDelete => "global_agent_delete",
         }
     }
 }

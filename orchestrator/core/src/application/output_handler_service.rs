@@ -515,6 +515,25 @@ mod tests {
 
     #[async_trait]
     impl AgentLifecycleService for OneAgentLifecycle {
+        async fn list_agent_versions_by_name(
+            &self,
+            _: &crate::domain::tenant::TenantId,
+            _: &str,
+        ) -> anyhow::Result<Vec<crate::domain::agent::Agent>> {
+            Ok(Vec::new())
+        }
+
+        async fn change_agent_status(
+            &self,
+            _: &crate::domain::tenant::TenantId,
+            _: &str,
+            _: Option<&str>,
+            _: crate::domain::agent::AgentStatus,
+        ) -> anyhow::Result<crate::domain::repository::StatusChange<crate::domain::agent::Agent>>
+        {
+            Ok(crate::domain::repository::StatusChange::NotFound)
+        }
+
         async fn deploy_agent_for_tenant(
             &self,
             _tenant_id: &TenantId,
@@ -534,9 +553,6 @@ mod tests {
             _id: AgentId,
             _manifest: AgentManifest,
         ) -> Result<()> {
-            unimplemented!("not exercised")
-        }
-        async fn delete_agent_for_tenant(&self, _tenant_id: &TenantId, _id: AgentId) -> Result<()> {
             unimplemented!("not exercised")
         }
         async fn list_agents_for_tenant(&self, _tenant_id: &TenantId) -> Result<Vec<Agent>> {

@@ -1331,7 +1331,7 @@ fn the_07993000_grant_admits_its_families_and_named_aegis_tools_only() {
     .filter(|tool| !grant.admits(tool))
     .map(|tool| format!("{tool} refused"))
     .collect();
-    for tool in ["aegis.secret.write", "aegis.agent.delete"] {
+    for tool in ["aegis.secret.write", "aegis.workflow.promote"] {
         if grant.admits(tool) {
             wrong.push(format!("{tool} admitted"));
         }
@@ -1361,7 +1361,7 @@ async fn available_tools_carries_each_aegis_tools_preset() {
             preset("aegis.task.execute"),
             preset("aegis.host_state.apply"),
             preset("aegis.secret.write"),
-            preset("aegis.agent.delete"),
+            preset("aegis.workflow.promote"),
             preset("mail.send"),
         ],
         [

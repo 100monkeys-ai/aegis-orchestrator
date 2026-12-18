@@ -8,7 +8,6 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
-use chrono::Utc;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -468,54 +467,6 @@ pub(crate) async fn get_workflow_handler(
             })),
         )
             .into_response()),
-    }
-}
-
-/// DELETE /v1/workflows/:name - Delete workflow
-pub(crate) async fn delete_workflow_handler(
-    State(state): State<Arc<AppState>>,
-    scope_guard: ScopeGuard,
-    identity: Option<Extension<UserIdentity>>,
-    workspace: Option<Extension<TenantId>>,
-    Path(name): Path<String>,
-) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
-    scope_guard.require("workflow:delete")?;
-    let tenant_id = tenant_for_request(
-        identity.as_ref().map(|identity| &identity.0),
-        workspace.as_ref().map(|w| &w.0),
-    );
-    match state
-        .workflow_repo
-        .find_by_name_for_tenant(&tenant_id, &name)
-        .await
-    {
-        Ok(Some(workflow)) => {
-            let workflow_id = workflow.id;
-            let workflow_name = workflow.metadata.name.clone();
-            if let Err(e) = state
-                .workflow_repo
-                .delete_for_tenant(&tenant_id, workflow_id)
-                .await
-            {
-                return Ok((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": e.to_string()})),
-                ));
-            }
-            state.event_bus.publish_workflow_event(
-                aegis_orchestrator_core::domain::events::WorkflowEvent::WorkflowRemoved {
-                    workflow_id,
-                    tenant_id: tenant_id.clone(),
-                    workflow_name,
-                    removed_at: Utc::now(),
-                },
-            );
-            Ok((StatusCode::OK, Json(serde_json::json!({"success": true}))))
-        }
-        _ => Ok((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "not found"})),
-        )),
     }
 }
 

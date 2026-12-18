@@ -214,6 +214,28 @@ struct UnusedAgentLifecycleService;
 
 #[async_trait]
 impl AgentLifecycleService for UnusedAgentLifecycleService {
+    async fn list_agent_versions_by_name(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+        _: &str,
+    ) -> anyhow::Result<Vec<aegis_orchestrator_core::domain::agent::Agent>> {
+        Ok(Vec::new())
+    }
+
+    async fn change_agent_status(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+        _: &str,
+        _: Option<&str>,
+        _: aegis_orchestrator_core::domain::agent::AgentStatus,
+    ) -> anyhow::Result<
+        aegis_orchestrator_core::domain::repository::StatusChange<
+            aegis_orchestrator_core::domain::agent::Agent,
+        >,
+    > {
+        Ok(aegis_orchestrator_core::domain::repository::StatusChange::NotFound)
+    }
+
     async fn deploy_agent_for_tenant(
         &self,
         _tenant_id: &TenantId,
@@ -243,16 +265,6 @@ impl AgentLifecycleService for UnusedAgentLifecycleService {
     ) -> anyhow::Result<()> {
         unreachable!(
             "update_agent_for_tenant must not be called for deferred output handler variants"
-        )
-    }
-
-    async fn delete_agent_for_tenant(
-        &self,
-        _tenant_id: &TenantId,
-        _id: AgentId,
-    ) -> anyhow::Result<()> {
-        unreachable!(
-            "delete_agent_for_tenant must not be called for deferred output handler variants"
         )
     }
 

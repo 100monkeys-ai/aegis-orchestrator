@@ -69,6 +69,27 @@ enum ProfileRefusal {
     Other(String),
 }
 
+/// The direct changes to an agent or a workflow a Zaru chat turn is refused
+/// (AEGIS ADR-148, Update of 2026-12-16): in a chat they are made by
+/// `aegis.agent.generate` and `aegis.workflow.generate`.
+pub(crate) const CHAT_TURN_REFUSED_TOOLS: &[&str] = &[
+    "aegis.agent.create",
+    "aegis.agent.update",
+    "aegis.agent.archive",
+    "aegis.agent.unarchive",
+    "aegis.agent.promote",
+    "aegis.agent.demote",
+    "aegis.workflow.create",
+    "aegis.workflow.update",
+    "aegis.workflow.archive",
+    "aegis.workflow.unarchive",
+    "aegis.workflow.promote",
+    "aegis.workflow.demote",
+];
+
+/// The refusal's sentence for [`CHAT_TURN_REFUSED_TOOLS`].
+pub(crate) const GENERATE_ONLY_IN_CHAT_SENTENCE: &str = "In a Zaru chat, agents and workflows are created and changed by generation: call aegis.agent.generate or aegis.workflow.generate and say what to build or change.";
+
 impl ProfileRefusal {
     /// The refusal's sentence, a run's or a conversation's.
     fn sentence(&self, in_run: bool) -> String {
@@ -254,6 +275,7 @@ impl ToolInvocationService {
             register_workflow_use_case: None,
             validation_service: None,
             workflow_repository: None,
+            agent_repository: None,
             global_scope_audit: None,
             workflow_execution_repo: None,
             start_workflow_execution_use_case: None,
@@ -793,6 +815,15 @@ impl ToolInvocationService {
         self
     }
 
+    /// The agents `aegis.agent.promote` and `demote` change the scope of.
+    pub fn with_agent_repository(
+        mut self,
+        agent_repository: Arc<dyn crate::domain::repository::AgentRepository>,
+    ) -> Self {
+        self.agent_repository = Some(agent_repository);
+        self
+    }
+
     /// Record every change `aegis.workflow.promote` and `demote` make to or
     /// from global in `sink` (AEGIS security-audits/020).
     pub fn with_global_scope_audit(
@@ -1068,6 +1099,26 @@ impl ToolInvocationService {
         // A call dispatched before the end runs to its own completion; one
         // arriving after it is refused `operator_escalation_expired`.
         let escalation = self.active_session_escalation(&session).await?;
+
+        // 2d. AEGIS ADR-148, Update of 2026-12-16: a call attested by the
+        // person's own session token is a Zaru chat turn, and in a chat an
+        // agent or a workflow is built by generation. Its direct changes
+        // are refused before anything runs; reads and generation stay
+        // open, and an API key's or a run's call is not a chat turn.
+        if matches!(
+            session.attested_by,
+            crate::domain::seal_session::AttestingCredential::Interactive
+        ) && CHAT_TURN_REFUSED_TOOLS.contains(&tool_name.as_str())
+        {
+            return Err(SealSessionError::PolicyViolation(
+                crate::domain::mcp::PolicyViolation::ToolExplicitlyDenied {
+                    tool_name: tool_name.clone(),
+                },
+            )
+            .answered(CallerAnswer::GenerateOnlyInChat(
+                GENERATE_ONLY_IN_CHAT_SENTENCE.to_string(),
+            )));
+        }
 
         // 3. Get security context and tenant_id from the session.
         let security_context = session.security_context;
@@ -3806,7 +3857,7 @@ impl ToolInvocationService {
             .map_err(|e| record_failed(e.to_string()))
     }
 
-    async fn try_dispatch_aegis_tool(
+    pub(super) async fn try_dispatch_aegis_tool(
         &self,
         tool_name: &str,
         args: &mut Value,
@@ -3929,9 +3980,23 @@ impl ToolInvocationService {
                         .await,
                 )
             }
-            "aegis.agent.delete" => Some(
-                self.invoke_aegis_agent_delete_tool(args, tenant_scope)
+            "aegis.agent.archive" | "aegis.agent.unarchive" => Some(
+                self.invoke_aegis_agent_archive_tool(tool_name, args, tenant_scope)
                     .await,
+            ),
+            "aegis.agent.versions" => Some(
+                self.invoke_aegis_agent_versions_tool(args, tenant_scope)
+                    .await,
+            ),
+            "aegis.agent.promote" | "aegis.agent.demote" => Some(
+                self.invoke_aegis_agent_scope_tool(
+                    tool_name,
+                    args,
+                    caller_identity,
+                    security_context,
+                    tenant_scope,
+                )
+                .await,
             ),
             "aegis.agent.generate" => Some(
                 self.invoke_aegis_agent_generate_tool(
@@ -3948,8 +4013,12 @@ impl ToolInvocationService {
             ),
             "aegis.agent.list" => Some(self.invoke_aegis_agent_list_tool(args, tenant_scope).await),
             "aegis.agent.logs" => Some(self.invoke_aegis_agent_logs_tool(args, tenant_scope).await),
-            "aegis.workflow.delete" => Some(
-                self.invoke_aegis_workflow_delete_tool(args, tenant_scope)
+            "aegis.workflow.archive" | "aegis.workflow.unarchive" => Some(
+                self.invoke_aegis_workflow_archive_tool(tool_name, args, tenant_scope)
+                    .await,
+            ),
+            "aegis.workflow.versions" => Some(
+                self.invoke_aegis_workflow_versions_tool(args, tenant_scope)
                     .await,
             ),
             "aegis.workflow.validate" => Some(self.invoke_aegis_workflow_validate_tool(args).await),

@@ -2687,6 +2687,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             validation_service.clone(),
         )
         .with_workflow_repository(workflow_repo.clone())
+        .with_agent_repository(agent_repo.clone())
         .with_global_scope_audit(global_scope_audit.clone())
         .with_workflow_execution_repo(workflow_execution_repo.clone())
         .with_workflow_execution(start_workflow_execution_use_case.clone())
@@ -5481,7 +5482,7 @@ fn share_llm_registry<L>(
 // list_stimuli_handler, get_stimulus_handler, list_security_incidents_handler,
 // list_storage_violations_handler, dashboard_summary_handler moved to handlers/observability.rs
 // deploy_agent_handler, execute_agent_handler, stream_agent_events_handler,
-// list_agents_handler, delete_agent_handler, get_agent_handler, lookup_agent_handler moved to handlers/agents.rs
+// list_agents_handler, get_agent_handler, lookup_agent_handler moved to handlers/agents.rs
 
 // dispatch_gateway_handler moved to handlers/dispatch.rs
 

@@ -429,20 +429,6 @@ impl AgentRepository for PostgresAgentRepository {
         Ok(())
     }
 
-    async fn delete_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        id: AgentId,
-    ) -> Result<(), RepositoryError> {
-        sqlx::query("DELETE FROM agents WHERE tenant_id = $1 AND id = $2")
-            .bind(tenant_id.as_str())
-            .bind(id.0)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| RepositoryError::Database(e.to_string()))?;
-        Ok(())
-    }
-
     async fn list_versions_for_tenant(
         &self,
         tenant_id: &TenantId,

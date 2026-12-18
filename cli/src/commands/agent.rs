@@ -52,11 +52,57 @@ pub enum AgentCommand {
         agent_id: Uuid,
     },
 
-    /// Remove a deployed agent
-    Remove {
-        /// Agent ID
-        #[arg(value_name = "AGENT_ID")]
-        agent_id: Uuid,
+    /// Archive an agent version: it leaves your lists and no longer starts.
+    /// Nothing is deleted; `unarchive` brings it back.
+    Archive {
+        /// Agent name or ID
+        #[arg(value_name = "AGENT")]
+        name: String,
+
+        /// The version, when the agent has several
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+    },
+
+    /// Unarchive an archived agent version
+    Unarchive {
+        /// Agent name or ID
+        #[arg(value_name = "AGENT")]
+        name: String,
+
+        /// The version, when the agent has several
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+    },
+
+    /// Promote an agent to global scope, where every tenant can run it.
+    /// Only an operator may.
+    Promote {
+        /// Agent name or ID
+        #[arg(value_name = "AGENT")]
+        name: String,
+
+        /// Target scope
+        #[arg(long, value_name = "SCOPE", default_value = "global")]
+        to: String,
+    },
+
+    /// Demote a global agent to tenant scope. Only an operator may.
+    Demote {
+        /// Agent name or ID
+        #[arg(value_name = "AGENT")]
+        name: String,
+
+        /// Target scope
+        #[arg(long, value_name = "SCOPE", default_value = "tenant")]
+        to: String,
+    },
+
+    /// List every version of an agent, with its status and scope
+    Versions {
+        /// Agent name
+        #[arg(value_name = "AGENT")]
+        name: String,
     },
 
     /// Stream logs for an agent
@@ -153,7 +199,16 @@ pub async fn handle_command(
             force,
         } => deploy_agent(manifest, validate_only, force, client, output_format).await,
         AgentCommand::Show { agent_id } => show_agent(agent_id, client, output_format).await,
-        AgentCommand::Remove { agent_id } => remove_agent(agent_id, client, output_format).await,
+        AgentCommand::Archive { name, version } => {
+            set_agent_status(name, version, "archived", client, output_format).await
+        }
+        AgentCommand::Unarchive { name, version } => {
+            set_agent_status(name, version, "active", client, output_format).await
+        }
+        AgentCommand::Versions { name } => agent_versions(name, client, output_format).await,
+        AgentCommand::Promote { name, to } | AgentCommand::Demote { name, to } => {
+            change_agent_scope(name, to, client, output_format).await
+        }
         AgentCommand::Logs {
             agent_id,
             follow,
@@ -216,12 +271,6 @@ struct AgentDeployOutput {
 }
 
 #[derive(Serialize)]
-struct AgentMutationOutput {
-    agent_id: Uuid,
-    status: &'static str,
-}
-
-#[derive(Serialize)]
 struct AgentGenerateOutput {
     generator_agent_id: Uuid,
     execution_id: Uuid,
@@ -280,22 +329,85 @@ async fn list_agents(client: DaemonClient, output_format: OutputFormat) -> Resul
     Ok(())
 }
 
-async fn remove_agent(
-    agent_id: Uuid,
+async fn set_agent_status(
+    name: String,
+    version: Option<String>,
+    status: &str,
     client: DaemonClient,
     output_format: OutputFormat,
 ) -> Result<()> {
-    client.delete_agent(agent_id).await?;
+    let changed = client
+        .set_status("agents", &name, version.as_deref(), status)
+        .await?;
     if output_format.is_structured() {
-        return render_serialized(
-            output_format,
-            &AgentMutationOutput {
-                agent_id,
-                status: "removed",
-            },
+        return render_serialized(output_format, &changed);
+    }
+    let version = changed
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+    let verb = if status == "archived" {
+        "archived"
+    } else {
+        "unarchived"
+    };
+    println!("{}", format!("✓ Agent {name} {version} {verb}").green());
+    Ok(())
+}
+
+async fn change_agent_scope(
+    name: String,
+    to: String,
+    client: DaemonClient,
+    output_format: OutputFormat,
+) -> Result<()> {
+    let agent_id = if let Ok(uuid) = Uuid::parse_str(&name) {
+        uuid
+    } else {
+        match client.lookup_agent(&name).await? {
+            Some(id) => id,
+            None => anyhow::bail!("Agent '{name}' not found"),
+        }
+    };
+    let changed = client.change_agent_scope(agent_id, &to).await?;
+    if output_format.is_structured() {
+        return render_serialized(output_format, &changed);
+    }
+    println!("{}", format!("✓ Agent {name} is now {to}-scoped").green());
+    Ok(())
+}
+
+async fn agent_versions(
+    name: String,
+    client: DaemonClient,
+    output_format: OutputFormat,
+) -> Result<()> {
+    let rows = client.agent_versions(&name).await?;
+    if output_format.is_structured() {
+        return render_serialized(output_format, &rows);
+    }
+    if rows.is_empty() {
+        println!("{}", format!("No agent named {name}").yellow());
+        return Ok(());
+    }
+    println!("{:<12} {:<10} {:<8} ID", "VERSION", "STATUS", "SCOPE");
+    for row in rows {
+        let field = |key: &str| {
+            row.get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("-")
+                .to_string()
+        };
+        println!(
+            "{:<12} {:<10} {:<8} {}",
+            field("version"),
+            field("status"),
+            field("scope"),
+            row.get("id")
+                .map(|v| v.to_string().trim_matches('"').to_string())
+                .unwrap_or_default()
         );
     }
-    println!("{}", format!("✓ Agent {agent_id} removed").green());
     Ok(())
 }
 
@@ -654,4 +766,60 @@ async fn generate_agent(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct AgentTestCli {
+        #[command(subcommand)]
+        command: AgentCommand,
+    }
+
+    /// Nothing is deleted (AEGIS ADR-148 A2, its Update of 2026-12-16): an
+    /// agent version is archived or unarchived, and its versions listed;
+    /// `agent remove` is gone, with no alias.
+    #[test]
+    fn an_agent_is_archived_unarchived_and_listed_never_removed() {
+        for args in [
+            vec!["agent", "archive", "triage", "--version", "1.1.0"],
+            vec!["agent", "archive", "triage"],
+            vec!["agent", "unarchive", "triage", "--version", "1.1.0"],
+            vec!["agent", "versions", "triage"],
+        ] {
+            assert!(
+                AgentTestCli::try_parse_from(&args).is_ok(),
+                "{args:?} does not parse"
+            );
+        }
+        assert!(
+            AgentTestCli::try_parse_from([
+                "agent",
+                "remove",
+                "00000000-0000-0000-0000-000000000001"
+            ])
+            .is_err(),
+            "agent remove still parses"
+        );
+    }
+
+    /// An agent's scope changes as a workflow's does (AEGIS ADR-148, Update
+    /// of 2026-12-16): `promote` to global, `demote` back to the tenant,
+    /// each an operator's alone.
+    #[test]
+    fn an_agent_is_promoted_and_demoted() {
+        for args in [
+            vec!["agent", "promote", "triage"],
+            vec!["agent", "promote", "triage", "--to", "global"],
+            vec!["agent", "demote", "triage"],
+            vec!["agent", "demote", "triage", "--to", "tenant"],
+        ] {
+            if let Err(e) = AgentTestCli::try_parse_from(&args) {
+                panic!("{args:?} does not parse: {e}");
+            }
+        }
+    }
 }
