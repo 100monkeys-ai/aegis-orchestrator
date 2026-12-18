@@ -2514,14 +2514,41 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             edge_repo.clone(),
             conn_registry.clone(),
         ));
-        let resolver = Arc::new(EdgeFleetResolver::new(
-            edge_repo.clone(),
-            group_repo.clone(),
-            conn_registry.clone(),
+        // ADR-157 Update R1 to R6: ring members are routed through their
+        // ring's effective hub, and every process heals the rings; a step
+        // recorded first by another process is dropped.
+        let ring_repo: Arc<dyn aegis_orchestrator_core::domain::edge_ring::HubRingRepository> =
             Arc::new(
-                aegis_orchestrator_core::infrastructure::edge::PgSpokeRepository::new(pool.clone()),
-            ),
-        ));
+                aegis_orchestrator_core::infrastructure::edge::PgHubRingRepository::new(
+                    pool.clone(),
+                ),
+            );
+        let resolver = Arc::new(
+            EdgeFleetResolver::new(
+                edge_repo.clone(),
+                group_repo.clone(),
+                conn_registry.clone(),
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::edge::PgSpokeRepository::new(
+                        pool.clone(),
+                    ),
+                ),
+            )
+            .with_rings(ring_repo.clone()),
+        );
+        {
+            use aegis_orchestrator_core::application::edge::manage_rings::{
+                ManageRingsService, DEFAULT_HEAL_INTERVAL,
+            };
+            // Detached: it runs for the life of the process.
+            let _healer = Arc::new(ManageRingsService::new(
+                edge_repo.clone(),
+                resolver.spokes().clone(),
+                ring_repo,
+                conn_registry.clone(),
+            ))
+            .spawn_healer(DEFAULT_HEAL_INTERVAL);
+        }
         let fleet_registry = FleetRegistry::new();
         let fleet_dispatcher = Arc::new(FleetDispatcher::new(
             dispatch.clone(),

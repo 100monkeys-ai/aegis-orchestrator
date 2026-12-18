@@ -110,6 +110,9 @@ pub fn router(state: EdgeApiState) -> Router {
         .route("/v1/edge/spokes/{id}", get(get_spoke).delete(delete_spoke))
         .route("/v1/edge/spokes/{id}/bootstrap", post(bootstrap_spoke))
         .route("/v1/edge/daemon-releases", post(release_daemons))
+        .route("/v1/edge/rings", get(list_rings).post(declare_ring))
+        .route("/v1/edge/rings/{id}", get(get_ring).delete(delete_ring))
+        .route("/v1/edge/rings/{id}/moves", get(ring_moves))
         .route("/v1/edge/fleet/preview", post(fleet_preview))
         .route("/v1/edge/fleet/invoke", post(fleet_invoke))
         .route("/v1/edge/fleet/{id}/cancel", post(fleet_cancel))
@@ -2138,6 +2141,145 @@ async fn delete_spoke(
         .await
         .map_err(spoke_error)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ── Hub rings (ADR-157 Update R1 to R6) ────────────────────────────────
+
+/// A ring as the API shows it: its declared order, and for each member
+/// whether the ring counts it live and the hub that reaches it now.
+#[derive(Debug, Serialize)]
+struct RingView {
+    id: String,
+    name: String,
+    members: Vec<String>,
+    grace_seconds: u32,
+    hold_seconds: u32,
+    health: Vec<RingMemberView>,
+    created_by: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Serialize)]
+struct RingMemberView {
+    node_id: String,
+    live: bool,
+    settled: bool,
+    declared_hub: Option<String>,
+    hub: Option<String>,
+    hub_since: chrono::DateTime<chrono::Utc>,
+}
+
+fn ring_view(state: &crate::domain::edge_ring::RingState) -> RingView {
+    let r = &state.ring;
+    RingView {
+        id: r.id.to_string(),
+        name: r.name.clone(),
+        members: r.members.iter().map(|m| m.to_string()).collect(),
+        grace_seconds: r.grace_seconds,
+        hold_seconds: r.hold_seconds,
+        health: state
+            .health
+            .iter()
+            .map(|h| RingMemberView {
+                node_id: h.node.to_string(),
+                live: h.live,
+                settled: h.settled,
+                declared_hub: r.declared_hub(&h.node).map(|n| n.to_string()),
+                hub: h.hub.map(|n| n.to_string()),
+                hub_since: h.hub_since,
+            })
+            .collect(),
+        created_by: r.created_by.clone(),
+        created_at: r.created_at,
+    }
+}
+
+fn rings(
+    s: &EdgeApiState,
+) -> Result<crate::application::edge::manage_rings::ManageRingsService, ApiError> {
+    let repo = s
+        .resolver
+        .rings()
+        .ok_or_else(|| ApiError::internal("hub rings need the orchestrator's database"))?;
+    Ok(
+        crate::application::edge::manage_rings::ManageRingsService::new(
+            s.edge_repo.clone(),
+            s.resolver.spokes().clone(),
+            repo.clone(),
+            s.connection_registry.clone(),
+        ),
+    )
+}
+
+fn ring_error(e: crate::application::edge::manage_rings::RingError) -> ApiError {
+    use crate::application::edge::manage_rings::RingError as E;
+    match e {
+        E::Invalid(_) => ApiError::bad_request(e.to_string()),
+        E::NotFound(_) => ApiError::not_found(e.to_string()),
+        E::Exists(_) => ApiError::conflict(e.to_string()),
+        E::Repository(_) => ApiError::internal(e.to_string()),
+    }
+}
+
+fn ring_id(id: &str) -> Result<uuid::Uuid, ApiError> {
+    uuid::Uuid::parse_str(id).map_err(|_| ApiError::bad_request(format!("{id:?} is not a ring id")))
+}
+
+async fn declare_ring(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    identity: Option<Extension<UserIdentity>>,
+    Json(body): Json<crate::domain::edge_ring::HubRingDeclaration>,
+) -> Result<Json<RingView>, ApiError> {
+    let state = rings(&s)?
+        .declare(&tenant, body, &actor(&identity))
+        .await
+        .map_err(ring_error)?;
+    Ok(Json(ring_view(&state)))
+}
+
+async fn list_rings(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+) -> Result<Json<Vec<RingView>>, ApiError> {
+    let list = rings(&s)?.list(&tenant).await.map_err(ring_error)?;
+    Ok(Json(list.iter().map(ring_view).collect()))
+}
+
+async fn get_ring(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+) -> Result<Json<RingView>, ApiError> {
+    let state = rings(&s)?
+        .get(&tenant, &ring_id(&id)?)
+        .await
+        .map_err(ring_error)?;
+    Ok(Json(ring_view(&state)))
+}
+
+async fn delete_ring(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    rings(&s)?
+        .delete(&tenant, &ring_id(&id)?)
+        .await
+        .map_err(ring_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn ring_moves(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<crate::domain::edge_ring::RingMoveRecord>>, ApiError> {
+    let moves = rings(&s)?
+        .moves(&tenant, &ring_id(&id)?)
+        .await
+        .map_err(ring_error)?;
+    Ok(Json(moves))
 }
 
 #[derive(Debug, Deserialize)]
