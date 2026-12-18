@@ -124,20 +124,6 @@ impl EdgeApiClient {
         Self::decode(resp).await
     }
 
-    pub async fn post_streamed(
-        &self,
-        path: &str,
-        body: &impl Serialize,
-    ) -> Result<reqwest::Response> {
-        self.inner
-            .post(self.url(path))
-            .headers(self.headers.clone())
-            .json(body)
-            .send()
-            .await
-            .with_context(|| format!("POST {path}"))
-    }
-
     async fn decode<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
         let status = resp.status();
         let bytes = resp.bytes().await.context("read body")?;
