@@ -530,6 +530,27 @@ pub trait GitRepoBindingRepository: Send + Sync {
     /// Permanently delete a binding. The associated volume is cascaded via
     /// the `ON DELETE CASCADE` on the `volume_id` foreign key.
     async fn delete(&self, id: &GitRepoBindingId) -> Result<(), RepositoryError>;
+
+    /// Every tenant's bindings left `Cloning` or `Refreshing` whose last
+    /// change is before `changed_before`. Every git step ends within its
+    /// timeout, so one past it is a clone or refresh whose process died.
+    async fn find_interrupted(
+        &self,
+        changed_before: DateTime<Utc>,
+    ) -> Result<Vec<GitRepoBinding>, RepositoryError>;
+
+    /// Take binding `id`, as read with its last change at `seen`, to deal
+    /// with its interrupted clone or refresh: counts the interruption and
+    /// marks the binding changed now. `None` when it is no longer
+    /// `Cloning` or `Refreshing` at `seen` (another process took it first,
+    /// or it moved on). Answers the interruptions counted since the binding
+    /// was last neither `Cloning` nor `Refreshing`; a save that leaves it
+    /// so clears them.
+    async fn claim_interrupted(
+        &self,
+        id: &GitRepoBindingId,
+        seen: DateTime<Utc>,
+    ) -> Result<Option<u32>, RepositoryError>;
 }
 
 // ============================================================================

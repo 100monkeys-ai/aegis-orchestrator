@@ -21,12 +21,19 @@
 //! | A shallow binding is not reused for full history | `a_shallow_binding_of_that_url_and_ref_is_not_reused_for_full_history` |
 //! | The workflow start resolves before it prepares | `a_workflow_start_resolves_a_url_entry_before_its_repositories_are_prepared` |
 //! | A refused URL starts nothing | `a_workflow_start_whose_url_is_refused_prepares_nothing_and_starts_nothing` |
+//! | A git step that never ends fails its clone at the step timeout | `a_git_step_that_never_ends_fails_its_clone_at_the_step_timeout` |
+//! | A caller giving up leaves its clone to finish | `a_caller_that_gives_up_leaves_its_clone_to_finish` |
+//! | A clone its process died in is retried, once | `a_clone_its_process_died_in_is_retried_and_becomes_ready` |
+//! | Interrupted again after its retry: Failed, with the reason | `a_clone_interrupted_again_after_its_retry_is_failed_with_the_reason` |
+//! | A refresh its process died in is retried | `a_refresh_its_process_died_in_is_retried_and_becomes_ready` |
+//! | A clone inside its step timeout is its process's | `a_clone_inside_its_step_timeout_is_left_to_the_process_running_it` |
 
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -90,6 +97,21 @@ const TOKEN: &str = "Mk21-stored-token";
 struct ShellStepRunner {
     home: tempfile::TempDir,
     seen: Mutex<Vec<ContainerStepConfig>>,
+    mode: Mutex<StepMode>,
+}
+
+/// How the runner's next steps go.
+#[derive(Clone)]
+enum StepMode {
+    /// The step's script runs.
+    Run,
+    /// The step never ends on its own, as a git step on a mount that went
+    /// away: like the platform's runner, a step given a timeout ends at it
+    /// with `TimeoutExpired`, and one given none waits for ever.
+    Hang,
+    /// The step says it started, then waits for a permit before its script
+    /// runs.
+    Gated(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>),
 }
 
 impl ShellStepRunner {
@@ -108,11 +130,16 @@ impl ShellStepRunner {
         Self {
             home,
             seen: Mutex::new(Vec::new()),
+            mode: Mutex::new(StepMode::Run),
         }
     }
 
     fn steps(&self) -> usize {
         self.seen.lock().unwrap().len()
+    }
+
+    fn set_mode(&self, mode: StepMode) {
+        *self.mode.lock().unwrap() = mode;
     }
 }
 
@@ -123,6 +150,23 @@ impl ContainerStepRunner for ShellStepRunner {
         config: ContainerStepConfig,
     ) -> Result<ContainerStepResult, ContainerStepError> {
         self.seen.lock().unwrap().push(config.clone());
+        let mode = self.mode.lock().unwrap().clone();
+        match mode {
+            StepMode::Run => {}
+            StepMode::Hang => match config.resources.as_ref().and_then(|r| r.timeout) {
+                Some(timeout) => {
+                    tokio::time::sleep(timeout).await;
+                    return Err(ContainerStepError::TimeoutExpired {
+                        timeout_secs: timeout.as_secs(),
+                    });
+                }
+                None => std::future::pending::<()>().await,
+            },
+            StepMode::Gated(started, release) => {
+                started.notify_one();
+                release.acquire().await.expect("the gate is open").forget();
+            }
+        }
         let mut argv: Vec<String> = config.entrypoint.clone().unwrap_or_default();
         argv.extend(config.command.iter().cloned());
         let home = self.home.path().to_path_buf();
@@ -176,22 +220,80 @@ impl ContainerStepRunner for ShellStepRunner {
 #[derive(Default)]
 struct Bindings {
     bindings: RwLock<HashMap<GitRepoBindingId, GitRepoBinding>>,
+    /// Each binding's interruptions, kept as the table keeps them: counted
+    /// by a claim, cleared by a save that leaves the binding neither
+    /// `Cloning` nor `Refreshing`.
+    interruptions: Mutex<HashMap<GitRepoBindingId, u32>>,
 }
 
 impl Bindings {
     fn all(&self) -> Vec<GitRepoBinding> {
         self.bindings.read().unwrap().values().cloned().collect()
     }
+
+    fn get(&self, id: &GitRepoBindingId) -> GitRepoBinding {
+        self.bindings
+            .read()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .expect("the binding")
+    }
+
+    /// Put `id`'s last change `ago` in the past, as time passing would.
+    fn age(&self, id: &GitRepoBindingId, ago: chrono::Duration) {
+        let mut map = self.bindings.write().unwrap();
+        let binding = map.get_mut(id).expect("the binding");
+        binding.updated_at = chrono::Utc::now() - ago;
+    }
+}
+
+fn in_flight(status: &GitRepoStatus) -> bool {
+    matches!(status, GitRepoStatus::Cloning | GitRepoStatus::Refreshing)
 }
 
 #[async_trait]
 impl GitRepoBindingRepository for Bindings {
     async fn save(&self, binding: &GitRepoBinding) -> Result<(), RepositoryError> {
+        if !in_flight(&binding.status) {
+            self.interruptions.lock().unwrap().remove(&binding.id);
+        }
         self.bindings
             .write()
             .unwrap()
             .insert(binding.id, binding.clone());
         Ok(())
+    }
+    async fn find_interrupted(
+        &self,
+        changed_before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<GitRepoBinding>, RepositoryError> {
+        Ok(self
+            .bindings
+            .read()
+            .unwrap()
+            .values()
+            .filter(|b| in_flight(&b.status) && b.updated_at < changed_before)
+            .cloned()
+            .collect())
+    }
+    async fn claim_interrupted(
+        &self,
+        id: &GitRepoBindingId,
+        seen: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<u32>, RepositoryError> {
+        let mut map = self.bindings.write().unwrap();
+        let Some(binding) = map.get_mut(id) else {
+            return Ok(None);
+        };
+        if !in_flight(&binding.status) || binding.updated_at != seen {
+            return Ok(None);
+        }
+        binding.updated_at = chrono::Utc::now();
+        let mut interruptions = self.interruptions.lock().unwrap();
+        let count = interruptions.entry(*id).or_insert(0);
+        *count += 1;
+        Ok(Some(*count))
     }
     async fn find_by_id(
         &self,
@@ -518,6 +620,7 @@ struct Fixture {
     volume_repo: Arc<InMemoryVolumeRepository>,
     runner: Arc<ShellStepRunner>,
     bare: PathBuf,
+    workspace: PathBuf,
     tenant: TenantId,
     _dirs: tempfile::TempDir,
 }
@@ -576,16 +679,15 @@ async fn fixture() -> Fixture {
     ));
     let bindings = Arc::new(Bindings::default());
     let credentials = Arc::new(Credentials::default());
-    let service = Arc::new(
-        GitRepoService::new(
-            bindings.clone() as Arc<dyn GitRepoBindingRepository>,
-            user_volume_service,
-            clone_executor,
-            secrets_manager,
-            event_bus,
-        )
-        .with_credential_repo(credentials.clone() as Arc<dyn CredentialBindingRepository>),
-    );
+    let service = GitRepoService::new(
+        bindings.clone() as Arc<dyn GitRepoBindingRepository>,
+        user_volume_service,
+        clone_executor,
+        secrets_manager,
+        event_bus,
+    )
+    .with_credential_repo(credentials.clone() as Arc<dyn CredentialBindingRepository>)
+    .shared();
     Fixture {
         service,
         bindings,
@@ -594,6 +696,7 @@ async fn fixture() -> Fixture {
         volume_repo,
         runner,
         bare,
+        workspace,
         tenant: TenantId::consumer(),
         _dirs: dirs,
     }
@@ -1003,6 +1106,245 @@ async fn a_url_the_clone_cannot_reach_is_refused_with_the_clones_sentence_and_le
         1,
         "a step ran beside the one clone (no run's container may start)"
     );
+}
+
+// ===========================================================================
+// A clone the request or the process gives up on
+// ===========================================================================
+
+/// A binding of the person's of `URL` on main, with no credential, its
+/// clone (or, with `refreshing`, its refresh) started by a process and its
+/// last change two hours ago: past every git step's timeout, so no live
+/// process is running it.
+async fn interrupted_binding(fx: &Fixture, refreshing: bool) -> GitRepoBindingId {
+    let volume = Volume::new(
+        "git-repo".to_string(),
+        fx.tenant.clone(),
+        StorageClass::persistent(),
+        VolumeBackend::SeaweedFS {
+            filer_endpoint: FilerEndpoint::new("http://filer:8888").unwrap(),
+            remote_path: "/aegis/seaweedfs/repo".to_string(),
+        },
+        64 * 1024 * 1024,
+        VolumeOwnership::persistent(PERSON),
+    )
+    .unwrap();
+    fx.volume_repo.save(&volume).await.unwrap();
+    let mut binding = GitRepoBinding::new(
+        fx.tenant.clone(),
+        None,
+        URL.to_string(),
+        GitRef::Branch("main".to_string()),
+        None,
+        volume.id,
+        "repo".to_string(),
+        CloneStrategy::EphemeralCli {
+            reason: "SeaweedFS volume requires FUSE-mounted container".to_string(),
+        },
+        false,
+        None,
+        None,
+        None,
+    );
+    binding.start_clone();
+    if refreshing {
+        binding.complete_clone("0".repeat(40), 0);
+        binding.start_refresh();
+    }
+    let _ = binding.take_events();
+    fx.bindings.save(&binding).await.unwrap();
+    fx.bindings.age(&binding.id, chrono::Duration::hours(2));
+    binding.id
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_git_step_that_never_ends_fails_its_clone_at_the_step_timeout() {
+    let fx = fixture().await;
+    let github = fx.credential("github", CredentialStatus::Active).await;
+    fx.runner.set_mode(StepMode::Hang);
+
+    let ended = tokio::time::timeout(
+        Duration::from_secs(6 * 3600),
+        fx.resolve(
+            json!([{ "url": URL }]),
+            ServerChoice::Bindings(vec![github]),
+        ),
+    )
+    .await;
+
+    let Ok(result) = ended else {
+        panic!(
+            "a git step that never ends held its clone for six hours, its binding {:?}",
+            fx.bindings
+                .all()
+                .iter()
+                .map(|b| b.status.clone())
+                .collect::<Vec<_>>()
+        );
+    };
+    let sentence = refusal(result);
+    assert!(
+        sentence.contains("timed out"),
+        "the refusal does not say the git step timed out: {sentence}"
+    );
+    assert!(
+        fx.bindings.all().is_empty(),
+        "the binding of the clone that timed out was left: {:?}",
+        fx.bindings.all()
+    );
+}
+
+#[tokio::test]
+async fn a_caller_that_gives_up_leaves_its_clone_to_finish() {
+    let fx = fixture().await;
+    let github = fx.credential("github", CredentialStatus::Active).await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    fx.runner
+        .set_mode(StepMode::Gated(started.clone(), release.clone()));
+
+    tokio::select! {
+        result = fx.resolve(json!([{ "url": URL }]), ServerChoice::Bindings(vec![github])) => {
+            panic!("the resolution ended before its clone step started: {result:?}")
+        }
+        _ = started.notified() => {}
+    }
+    // The caller gave up mid-clone: its request is gone. The step goes on.
+    release.add_permits(1);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let all = fx.bindings.all();
+        if all.len() == 1 && all[0].status == GitRepoStatus::Ready {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the clone its caller gave up on did not finish: {:?}",
+            all.iter().map(|b| b.status.clone()).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_clone_its_process_died_in_is_retried_and_becomes_ready() {
+    let fx = fixture().await;
+    let id = interrupted_binding(&fx, false).await;
+    // What the dead process's clone left on the volume.
+    std::fs::create_dir_all(fx.workspace.join("repo").join(".git")).unwrap();
+    std::fs::write(fx.workspace.join("repo").join("partial"), "half").unwrap();
+
+    fx.service
+        .reconcile_interrupted()
+        .await
+        .unwrap_or_else(|e| panic!("the reconciliation failed: {e:?}"));
+
+    let binding = fx.bindings.get(&id);
+    assert_eq!(
+        binding.status,
+        GitRepoStatus::Ready,
+        "the interrupted clone was not retried to Ready"
+    );
+    assert_eq!(
+        binding.last_commit_sha.as_deref(),
+        Some(git(&fx.bare, &["rev-parse", "refs/heads/main"]).as_str()),
+        "the retried clone is not the repository's main"
+    );
+    assert!(
+        !fx.workspace.join("repo").join("partial").exists(),
+        "the retried clone kept what the interrupted one left"
+    );
+}
+
+#[tokio::test]
+async fn a_clone_interrupted_again_after_its_retry_is_failed_with_the_reason() {
+    let fx = fixture().await;
+    let id = interrupted_binding(&fx, false).await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    fx.runner
+        .set_mode(StepMode::Gated(started.clone(), release.clone()));
+
+    // The retry's process dies mid-clone too.
+    tokio::select! {
+        result = fx.service.reconcile_interrupted() => {
+            panic!("the reconciliation ended before its retry's step started: {result:?}")
+        }
+        _ = started.notified() => {}
+    }
+    fx.bindings.age(&id, chrono::Duration::hours(2));
+    fx.runner.set_mode(StepMode::Run);
+
+    fx.service
+        .reconcile_interrupted()
+        .await
+        .unwrap_or_else(|e| panic!("the reconciliation failed: {e:?}"));
+
+    match fx.bindings.get(&id).status {
+        GitRepoStatus::Failed { error } => assert!(
+            error.contains("interrupted"),
+            "the Failed binding does not say its clone was interrupted: {error}"
+        ),
+        other => panic!("a clone interrupted twice is {other:?}, not Failed"),
+    }
+    assert_eq!(fx.runner.steps(), 1, "the clone was retried more than once");
+}
+
+#[tokio::test]
+async fn a_refresh_its_process_died_in_is_retried_and_becomes_ready() {
+    let fx = fixture().await;
+    let github = fx.credential("github", CredentialStatus::Active).await;
+    let entries = fx
+        .resolve(
+            json!([{ "url": URL }]),
+            ServerChoice::Bindings(vec![github]),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the URL was refused: {e:?}"));
+    let id = entries[0].binding_id;
+    let mut binding = fx.bindings.get(&id);
+    binding.start_refresh();
+    let _ = binding.take_events();
+    fx.bindings.save(&binding).await.unwrap();
+    fx.bindings.age(&id, chrono::Duration::hours(2));
+    let head = second_commit(&fx.bare);
+
+    fx.service
+        .reconcile_interrupted()
+        .await
+        .unwrap_or_else(|e| panic!("the reconciliation failed: {e:?}"));
+
+    let binding = fx.bindings.get(&id);
+    assert_eq!(
+        binding.status,
+        GitRepoStatus::Ready,
+        "the interrupted refresh was not retried to Ready"
+    );
+    assert_eq!(
+        binding.last_commit_sha.as_deref(),
+        Some(head.as_str()),
+        "the retried refresh did not fetch the repository's main"
+    );
+}
+
+#[tokio::test]
+async fn a_clone_inside_its_step_timeout_is_left_to_the_process_running_it() {
+    let fx = fixture().await;
+    let id = interrupted_binding(&fx, false).await;
+    fx.bindings.age(&id, chrono::Duration::minutes(5));
+
+    fx.service
+        .reconcile_interrupted()
+        .await
+        .unwrap_or_else(|e| panic!("the reconciliation failed: {e:?}"));
+
+    assert_eq!(
+        fx.bindings.get(&id).status,
+        GitRepoStatus::Cloning,
+        "a clone another process may still be running was taken from it"
+    );
+    assert_eq!(fx.runner.steps(), 0, "a step ran");
 }
 
 // ===========================================================================

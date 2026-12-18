@@ -2288,9 +2288,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             step_credential_resolver,
         ),
     );
-    let container_step_runner: Arc<
-        dyn aegis_orchestrator_core::domain::runtime::ContainerStepRunner,
-    > = Arc::new(
+    let step_runner = Arc::new(
         aegis_orchestrator_core::infrastructure::container_step_runner::ContainerStepRunnerImpl::new(
             docker_for_steps,
             step_image_manager,
@@ -2306,6 +2304,27 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             Some(volume_service.clone()),
         ),
     );
+    // A step container whose process died is never removed by its runner:
+    // swept now and every few minutes after.
+    {
+        let step_runner = step_runner.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(
+                aegis_orchestrator_core::application::git_repo_service::RECONCILE_EVERY,
+            );
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                let removed = step_runner.remove_orphaned_steps().await;
+                if removed > 0 {
+                    info!(removed, "orphaned step containers removed");
+                }
+            }
+        });
+    }
+    let container_step_runner: Arc<
+        dyn aegis_orchestrator_core::domain::runtime::ContainerStepRunner,
+    > = step_runner;
     let run_container_step_use_case = Arc::new(
         aegis_orchestrator_core::application::run_container_step::RunContainerStepUseCase::new(
             container_step_runner.clone(),
@@ -3112,7 +3131,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             )),
             None => service,
         };
-        Arc::new(service)
+        service.shared()
     });
     // The aegis.git.* tools answer through the service the routes use.
     tool_invocation_service_builder =
@@ -3259,6 +3278,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             nfs_gateway.volume_registry().clone(),
         );
         service.clone().release_runs_on_end();
+        // A clone or refresh a dead process left is retried once, then
+        // failed with the reason.
+        service.clone().reconcile_interrupted_periodically();
     }
     // AEGIS ADR-147 C4: a run's Carbon Forge tree is materialized, mounted at /workspace and written back through the SEAL gateway.
     start_workflow_execution_use_case.set_trees(tool_invocation_service.clone());

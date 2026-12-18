@@ -139,7 +139,7 @@ fn git_repo_error_response(e: GitRepoError) -> (StatusCode, Json<serde_json::Val
         GitRepoError::VolumeProvisioningFailed(_) => {
             (StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
         }
-        GitRepoError::SecretResolutionFailed(_) => {
+        GitRepoError::SecretResolutionFailed(_) | GitRepoError::Internal(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
         }
         GitRepoError::WebhookRejected(_) => (StatusCode::UNAUTHORIZED, e.to_string()),

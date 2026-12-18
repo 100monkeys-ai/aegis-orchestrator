@@ -905,6 +905,22 @@ impl aegis_orchestrator_core::domain::git_repo::GitRepoBindingRepository for NoB
     ) -> Result<(), aegis_orchestrator_core::domain::repository::RepositoryError> {
         Ok(())
     }
+    async fn find_interrupted(
+        &self,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<
+        Vec<aegis_orchestrator_core::domain::git_repo::GitRepoBinding>,
+        aegis_orchestrator_core::domain::repository::RepositoryError,
+    > {
+        Ok(Vec::new())
+    }
+    async fn claim_interrupted(
+        &self,
+        _: &aegis_orchestrator_core::domain::git_repo::GitRepoBindingId,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<u32>, aegis_orchestrator_core::domain::repository::RepositoryError> {
+        Ok(None)
+    }
 }
 
 /// No volume is created, attached or read through this service: listing a

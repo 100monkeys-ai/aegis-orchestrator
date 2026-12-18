@@ -281,7 +281,12 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
                 webhook_lookup_hash        = EXCLUDED.webhook_lookup_hash,
                 updated_at                 = EXCLUDED.updated_at,
                 ssh_host_keys              = EXCLUDED.ssh_host_keys,
-                shallow                    = EXCLUDED.shallow
+                shallow                    = EXCLUDED.shallow,
+                interruptions              = CASE
+                    WHEN EXCLUDED.status IN ('Cloning', 'Refreshing')
+                        THEN git_repo_bindings.interruptions
+                    ELSE 0
+                END
             "#,
         )
         .bind(binding.id.0)
@@ -317,6 +322,52 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
         })?;
 
         Ok(())
+    }
+
+    async fn find_interrupted(
+        &self,
+        changed_before: DateTime<Utc>,
+    ) -> Result<Vec<GitRepoBinding>, RepositoryError> {
+        let rows = sqlx::query(
+            "SELECT * FROM git_repo_bindings \
+             WHERE status IN ('Cloning', 'Refreshing') AND updated_at < $1 \
+             ORDER BY updated_at",
+        )
+        .bind(changed_before)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            RepositoryError::Database(format!("Failed to list interrupted git_repo_bindings: {e}"))
+        })?;
+        rows.iter().map(hydrate_binding).collect()
+    }
+
+    async fn claim_interrupted(
+        &self,
+        id: &GitRepoBindingId,
+        seen: DateTime<Utc>,
+    ) -> Result<Option<u32>, RepositoryError> {
+        let row = sqlx::query(
+            "UPDATE git_repo_bindings \
+             SET interruptions = interruptions + 1, updated_at = now() \
+             WHERE id = $1 AND updated_at = $2 AND status IN ('Cloning', 'Refreshing') \
+             RETURNING interruptions",
+        )
+        .bind(id.0)
+        .bind(seen)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            RepositoryError::Database(format!(
+                "Failed to claim interrupted git_repo_binding {id}: {e}"
+            ))
+        })?;
+        row.map(|row| {
+            row.try_get::<i32, _>("interruptions")
+                .map(|n| n.max(0) as u32)
+                .map_err(|e| RepositoryError::Serialization(format!("interruptions: {e}")))
+        })
+        .transpose()
     }
 
     async fn find_by_id(

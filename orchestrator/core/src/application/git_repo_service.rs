@@ -49,7 +49,8 @@ use chrono::Utc;
 use crate::application::credential_service::{CredentialError, CredentialManagementService};
 use crate::application::git_clone_executor::{
     clone_credential, credential_secrets, redact_git_output, strip_remote_user_info, CloneError,
-    GitCloneExecutor, ResolvedCredential, WorkBranchCheckout, PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
+    GitCloneExecutor, ResolvedCredential, WorkBranchCheckout, GIT_STEP_TIMEOUT,
+    PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
 };
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key};
 use crate::application::user_volume_service::{
@@ -183,6 +184,11 @@ pub enum GitRepoError {
 
     #[error("secret resolution failed: {0}")]
     SecretResolutionFailed(String),
+
+    /// The service could not do the work at all: a fault of the
+    /// orchestrator's own, not of the request. Maps to HTTP `500`.
+    #[error("internal error: {0}")]
+    Internal(String),
 
     #[error("url validation failed: {0}")]
     UrlValidationFailed(String),
@@ -346,6 +352,15 @@ pub const RUN_AUTHOR_UNREAD: &str =
 // Service
 // ============================================================================
 
+/// How long after its last change a binding still `Cloning` or
+/// `Refreshing` is one whose process died: past every git step's timeout,
+/// with a margin.
+pub const INTERRUPTED_AFTER: std::time::Duration =
+    GIT_STEP_TIMEOUT.saturating_add(std::time::Duration::from_secs(5 * 60));
+
+/// How often a process looks for clones and refreshes whose process died.
+pub const RECONCILE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 /// Application service for [`GitRepoBinding`] lifecycle management.
 pub struct GitRepoService {
     repo: Arc<dyn GitRepoBindingRepository>,
@@ -371,6 +386,9 @@ pub struct GitRepoService {
     /// is released.
     run_preparations:
         std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Vec<PreparedRepository>>>,
+    /// The service itself, set by [`GitRepoService::shared`], so a clone
+    /// runs in its own task, outside the request that asked for it.
+    this: std::sync::Weak<GitRepoService>,
 }
 
 impl GitRepoService {
@@ -393,7 +411,18 @@ impl GitRepoService {
             orchestrator_id: "git-repo-service".to_string(),
             run_holds: std::sync::Mutex::new(std::collections::HashMap::new()),
             run_preparations: std::sync::Mutex::new(std::collections::HashMap::new()),
+            this: std::sync::Weak::new(),
         }
+    }
+
+    /// The service, ready to use: shared, and holding its own handle so a
+    /// clone a request asked for runs in its own task, finished however the
+    /// request ends.
+    pub fn shared(self) -> Arc<Self> {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
+            ..self
+        })
     }
 
     /// Inject the credential-binding repository. When present, the
@@ -762,6 +791,80 @@ impl GitRepoService {
     }
 
     // -----------------------------------------------------------------------
+    // Clones and refreshes whose process died
+    // -----------------------------------------------------------------------
+
+    /// Deal with every binding a dead process left `Cloning` or
+    /// `Refreshing`: one past [`INTERRUPTED_AFTER`] since its last change,
+    /// which no live process can still be running, as every git step ends
+    /// within [`GIT_STEP_TIMEOUT`]. Its first interruption is retried, a
+    /// clone afresh and a refresh as a refresh; interrupted again, it is
+    /// `Failed` with the reason. Each binding is taken by one process only
+    /// ([`GitRepoBindingRepository::claim_interrupted`]). Answers how many
+    /// this pass took.
+    pub async fn reconcile_interrupted(&self) -> Result<usize, GitRepoError> {
+        let cutoff =
+            Utc::now() - chrono::Duration::from_std(INTERRUPTED_AFTER).expect("a bounded duration");
+        let mut taken = 0;
+        for binding in self.repo.find_interrupted(cutoff).await? {
+            let Some(interruptions) = self
+                .repo
+                .claim_interrupted(&binding.id, binding.updated_at)
+                .await?
+            else {
+                continue;
+            };
+            taken += 1;
+            let refreshing = binding.status == GitRepoStatus::Refreshing;
+            let Some(mut binding) = self.repo.find_by_id(&binding.id).await? else {
+                continue;
+            };
+            if interruptions > 1 {
+                let reason = format!(
+                    "the {} was interrupted {interruptions} times by the orchestrator stopping; \
+                     refresh the repository to try again",
+                    if refreshing { "refresh" } else { "clone" }
+                );
+                if refreshing {
+                    self.fail_refresh(&mut binding, reason).await;
+                } else {
+                    self.fail(&mut binding, reason).await;
+                }
+                continue;
+            }
+            info!(binding_id = %binding.id, refreshing, "retrying a clone or refresh whose process died");
+            let retried = if refreshing {
+                self.do_refresh(&mut binding).await
+            } else {
+                self.clone_repo(&binding.id).await
+            };
+            if let Err(error) = retried {
+                warn!(binding_id = %binding.id, %error, "the retried clone or refresh failed");
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Run [`GitRepoService::reconcile_interrupted`] now and every
+    /// [`RECONCILE_EVERY`] after, for the life of the process.
+    pub fn reconcile_interrupted_periodically(self: Arc<Self>) {
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(RECONCILE_EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                match self.reconcile_interrupted().await {
+                    Ok(0) => {}
+                    Ok(taken) => info!(taken, "interrupted clones and refreshes dealt with"),
+                    Err(error) => {
+                        warn!(%error, "interrupted clones and refreshes could not be read")
+                    }
+                }
+            }
+        });
+    }
+
+    // -----------------------------------------------------------------------
     // A repository named by its URL (AEGIS ADR-141 F2a)
     // -----------------------------------------------------------------------
 
@@ -833,10 +936,27 @@ impl GitRepoService {
         cmd.git_ref = wanted_ref;
         cmd.shallow = !by_url.full_history;
         let binding = self.create_binding(cmd).await.map_err(refusal_of)?;
-        if let Err(e) = self.clone_repo(&binding.id).await {
-            if let Err(error) = self.delete_binding(&binding.id, tenant_id, owner).await {
-                warn!(binding_id = %binding.id, %error, "the binding of a clone that failed could not be removed");
+        // The clone, and the removal of its binding when it fails, run in
+        // their own task: a caller that gives up never leaves the binding
+        // `Cloning`.
+        let Some(this) = self.this.upgrade() else {
+            return Err(refusal_of(GitRepoError::Internal(
+                "the git repository service was not shared".to_string(),
+            )));
+        };
+        let (id, tenant, person) = (binding.id, tenant_id.clone(), owner.to_string());
+        let cloned = tokio::spawn(async move {
+            let result = this.clone_repo(&id).await;
+            if result.is_err() {
+                if let Err(error) = this.delete_binding(&id, &tenant, &person).await {
+                    warn!(binding_id = %id, %error, "the binding of a clone that failed could not be removed");
+                }
             }
+            result
+        })
+        .await
+        .map_err(|e| refusal_of(GitRepoError::Internal(format!("the clone task ended: {e}"))))?;
+        if let Err(e) = cloned {
             return Err(match e {
                 GitRepoError::CloneFailed(sentence) => RunRepositoryError::Refused(sentence),
                 other => refusal_of(other),
@@ -2488,9 +2608,9 @@ impl GitRepoService {
 /// own words; a store or secret failure is a failure.
 fn refusal_of(e: GitRepoError) -> RunRepositoryError {
     match e {
-        GitRepoError::Repository(_) | GitRepoError::SecretResolutionFailed(_) => {
-            RunRepositoryError::Failed(e)
-        }
+        GitRepoError::Repository(_)
+        | GitRepoError::SecretResolutionFailed(_)
+        | GitRepoError::Internal(_) => RunRepositoryError::Failed(e),
         other => RunRepositoryError::Refused(other.to_string()),
     }
 }
