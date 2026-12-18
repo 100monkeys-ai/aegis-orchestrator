@@ -25,12 +25,50 @@ pub enum OwnMcpListFailure {
     Unreachable,
 }
 
+/// One tool an own server lists: its name as the platform calls it
+/// (`<server>.<tool>`) and the server's description of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnMcpTool {
+    pub name: String,
+    pub description: String,
+}
+
 /// Lists one own server's tools through the SEAL gateway (ADR-137 R7).
 /// The gateway dials `server_url` and sends `headers`. It does not read
 /// OpenBao.
 #[async_trait]
 pub trait OwnMcpListing: Send + Sync {
-    async fn list_own_server(&self, request: &OwnMcpListRequest) -> Result<u32, OwnMcpListFailure>;
+    async fn list_own_server(
+        &self,
+        request: &OwnMcpListRequest,
+    ) -> Result<Vec<OwnMcpTool>, OwnMcpListFailure>;
+}
+
+/// Which act an own server's listing serves. Each refusal sentence opens
+/// with what was not done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnMcpStage {
+    /// `POST /v1/credentials/mcp-servers`: nothing is stored.
+    Store,
+    /// `POST /v1/credentials/{id}/rotate`: the stored token or secret is
+    /// kept.
+    Replace,
+    /// `PATCH /v1/credentials/{id}`: the stored settings are kept.
+    Edit,
+    /// `GET /v1/credentials/{id}/tools`: nothing is listed.
+    List,
+}
+
+impl OwnMcpStage {
+    /// The opening of every refusal sentence of this stage.
+    pub fn lead(&self) -> &'static str {
+        match self {
+            Self::Store => "The server was not stored",
+            Self::Replace => "The credential was not replaced",
+            Self::Edit => "The server's settings were not saved",
+            Self::List => "The server's tools were not listed",
+        }
+    }
 }
 
 /// What `POST /v1/credentials/mcp-servers` refuses before anything is stored
@@ -42,23 +80,56 @@ pub enum OwnMcpRefusal {
     /// 403. Nothing is stored.
     Forbidden,
     /// The gateway could not be reached. 502. Nothing is stored.
-    GatewayUnreachable,
+    GatewayUnreachable(OwnMcpStage),
+    /// No such binding, or one the caller may not reach: answered exactly
+    /// as the other by-id routes answer a binding that does not exist.
+    NotFound,
+    /// The binding store or the secret store could not be read or
+    /// written. 503. Nothing changed.
+    Unavailable,
 }
 
 impl OwnMcpRefusal {
-    pub fn sentence(&self) -> &str {
+    pub fn sentence(&self) -> String {
         match self {
-            Self::Unprocessable(sentence) => sentence,
-            Self::Forbidden => FORBIDDEN,
-            Self::GatewayUnreachable => GATEWAY_UNREACHABLE,
+            Self::Unprocessable(sentence) => sentence.clone(),
+            Self::Forbidden => FORBIDDEN.to_string(),
+            Self::GatewayUnreachable(stage) => gateway_unreachable(*stage),
+            Self::NotFound => NOT_FOUND.to_string(),
+            Self::Unavailable => UNAVAILABLE.to_string(),
         }
     }
 }
 
+impl std::fmt::Display for OwnMcpRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.sentence())
+    }
+}
+
+impl std::error::Error for OwnMcpRefusal {}
+
 pub const FORBIDDEN: &str = "Only a tenant administrator, or an administrator of that team, can add a server for a team or a tenant.";
 
-pub const GATEWAY_UNREACHABLE: &str =
-    "The server was not stored: the platform could not reach its gateway to list the server's tools.";
+pub const NOT_FOUND: &str = "Credential binding not found";
+
+pub const UNAVAILABLE: &str = "The vault could not be read right now. Try again in a moment.";
+
+/// An edit of a binding that is not an own MCP server.
+pub const NOT_AN_OWN_SERVER: &str =
+    "This credential is not an MCP server of your own; only an MCP server's settings are edited here.";
+
+/// A template put on a server whose stored credential is a token, with no
+/// secret JSON sent beside it.
+pub const TEMPLATE_NEEDS_SECRET: &str =
+    "The secret must be a JSON object holding the keys the template places; paste it with the template.";
+
+pub fn gateway_unreachable(stage: OwnMcpStage) -> String {
+    format!(
+        "{}: the platform could not reach its gateway to list the server's tools.",
+        stage.lead()
+    )
+}
 
 pub const EMPTY_TOKEN: &str =
     "Paste the token the server gave you; a server that needs no token cannot be added yet.";
@@ -83,12 +154,21 @@ pub fn reserved_refusal(name: &str) -> String {
     format!("'{name}' is already the name of a tool family on this platform; choose another.")
 }
 
-pub fn listing_refused(host: &str, code: &str, text: &str) -> String {
-    format!("The server was not stored: listing its tools at {host} was refused ({code}): {text}")
+pub fn listing_refused(stage: OwnMcpStage, host: &str, code: &str, text: &str) -> String {
+    format!(
+        "{}: listing its tools at {host} was refused ({code}): {text}",
+        stage.lead()
+    )
 }
 
-pub fn listing_empty(host: &str) -> String {
-    format!("The server was not stored: {host} lists no tools for this token.")
+pub fn listing_empty(stage: OwnMcpStage, host: &str) -> String {
+    format!("{}: {host} lists no tools for this token.", stage.lead())
+}
+
+/// A template places `{{key}}` and the secret JSON holds no `key`: the
+/// sentence names the placeholder as the template wrote it.
+pub fn missing_key_refusal(key: &str) -> String {
+    format!("The template places '{{{{{key}}}}}', and the secret has no such key.")
 }
 
 /// One placement of a credential template (ADR-158 R15). Exactly one of
@@ -356,9 +436,7 @@ fn apply_pattern(
                 ));
             }
             let Some(value) = secret.get(key) else {
-                return Err(OwnMcpRefusal::Unprocessable(
-                    "The template places '{{key}}', and the secret has no such key.".to_string(),
-                ));
+                return Err(OwnMcpRefusal::Unprocessable(missing_key_refusal(key)));
             };
             out.push_str(value);
             i += 2 + end + 2;
@@ -562,5 +640,32 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.sentence(), EMPTY_TOKEN);
+    }
+
+    #[test]
+    fn a_placeholder_the_secret_lacks_is_named_in_the_refusal() {
+        let template = CredentialTemplate {
+            apply: vec![CredentialPlacement {
+                header: Some("Authorization".to_string()),
+                query: None,
+                value: "Bearer {{api_key}}".to_string(),
+            }],
+        };
+        let secret = json!({"token": "sekret"}).as_object().unwrap().clone();
+        let err = prepare_own_mcp(
+            "linear",
+            "Work",
+            "https://mcp.example.com/mcp",
+            None,
+            Some(&template),
+            Some(&secret),
+            &reserved(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.sentence(),
+            "The template places '{{api_key}}', and the secret has no such key.",
+            "the refusal printed the placeholder's pattern, not the key the template places"
+        );
     }
 }

@@ -14,7 +14,7 @@ use aegis_orchestrator_core::domain::credential::{
 };
 use aegis_orchestrator_core::domain::own_mcp::{
     CredentialTemplate, OwnMcpListFailure, OwnMcpListRequest, OwnMcpListing, OwnMcpRefusal,
-    EMPTY_TOKEN, FORBIDDEN, URL_REFUSAL,
+    OwnMcpTool, EMPTY_TOKEN, FORBIDDEN, URL_REFUSAL,
 };
 use aegis_orchestrator_core::domain::repository::RepositoryError;
 use aegis_orchestrator_core::domain::secrets::{AccessContext, SensitiveString};
@@ -117,22 +117,41 @@ impl CredentialBindingRepository for Bindings {
 
 struct Listing {
     calls: AtomicUsize,
-    answer: Mutex<Result<u32, OwnMcpListFailure>>,
+    answer: Mutex<Result<Vec<OwnMcpTool>, OwnMcpListFailure>>,
+    /// The headers of every listing, in order.
+    seen: Mutex<Vec<Vec<(String, String)>>>,
+}
+
+fn tools(count: u32) -> Vec<OwnMcpTool> {
+    (0..count)
+        .map(|n| OwnMcpTool {
+            name: format!("acme.tool-{n}"),
+            description: format!("Tool {n}"),
+        })
+        .collect()
 }
 
 impl Listing {
     fn ok(count: u32) -> Self {
         Self {
             calls: AtomicUsize::new(0),
-            answer: Mutex::new(Ok(count)),
+            answer: Mutex::new(Ok(tools(count))),
+            seen: Mutex::new(Vec::new()),
         }
     }
 }
 
 #[async_trait]
 impl OwnMcpListing for Listing {
-    async fn list_own_server(&self, request: &OwnMcpListRequest) -> Result<u32, OwnMcpListFailure> {
+    async fn list_own_server(
+        &self,
+        request: &OwnMcpListRequest,
+    ) -> Result<Vec<OwnMcpTool>, OwnMcpListFailure> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen
+            .lock()
+            .expect("seen")
+            .push(request.headers.clone());
         assert!(
             request
                 .headers
@@ -546,4 +565,139 @@ async fn a_template_stores_the_json_as_value_and_hands_headers() {
     assert!(handover.server_url.contains("team=platform"));
     assert!(handover.headers.iter().all(|(_, value)| value != &stored));
     assert!(!stored_value(&vault, binding.id).await.is_empty());
+}
+
+fn alice() -> CredentialActor {
+    CredentialActor::User {
+        user_id: ALICE.to_string(),
+        tenant_id: tenant_of(ALICE),
+    }
+}
+
+/// ADR-137 R7's store check, applied to a replacement: the new token lists
+/// the server's tools before it is kept, and the reach is rewritten.
+#[tokio::test]
+async fn a_replaced_token_is_listed_with_the_new_token_before_it_is_kept() {
+    let vault = vault();
+    let binding = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "acme", Some("sekret")))
+        .await
+        .expect("stored");
+    *vault.listing.answer.lock().unwrap() = Ok(tools(5));
+
+    vault
+        .service
+        .rotate_credential(&alice(), &binding.id, SensitiveString::new("fresh"))
+        .await
+        .expect("the new token lists tools and is kept");
+
+    let seen = vault.listing.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        2,
+        "the replacement was not listed at the server"
+    );
+    assert_eq!(
+        seen[1],
+        vec![("Authorization".to_string(), "Bearer fresh".to_string())],
+        "the listing did not carry the new token"
+    );
+    assert_eq!(stored_value(&vault, binding.id).await, "fresh");
+    let after = vault
+        .bindings
+        .find_by_id(&binding.id)
+        .await
+        .unwrap()
+        .expect("kept");
+    assert_eq!(after.metadata.reach.and_then(|r| r.tool_count), Some(5));
+}
+
+#[tokio::test]
+async fn a_replacement_the_server_refuses_is_not_kept_and_names_the_server() {
+    let vault = vault();
+    let binding = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "acme", Some("sekret")))
+        .await
+        .expect("stored");
+    *vault.listing.answer.lock().unwrap() = Err(OwnMcpListFailure::Refused {
+        code: "CREDENTIAL_REJECTED".to_string(),
+        text: "401 Unauthorized".to_string(),
+    });
+
+    let err = vault
+        .service
+        .rotate_credential(&alice(), &binding.id, SensitiveString::new("wrong"))
+        .await
+        .expect_err("a token the server refuses was kept");
+    assert_eq!(
+        err.to_string(),
+        "The credential was not replaced: listing its tools at mcp.example.com was refused (CREDENTIAL_REJECTED): 401 Unauthorized"
+    );
+    assert_eq!(stored_value(&vault, binding.id).await, "sekret");
+
+    *vault.listing.answer.lock().unwrap() = Ok(Vec::new());
+    let err = vault
+        .service
+        .rotate_credential(&alice(), &binding.id, SensitiveString::new("empty"))
+        .await
+        .expect_err("a token that lists no tools was kept");
+    assert_eq!(
+        err.to_string(),
+        "The credential was not replaced: mcp.example.com lists no tools for this token."
+    );
+    assert_eq!(stored_value(&vault, binding.id).await, "sekret");
+}
+
+#[tokio::test]
+async fn a_replaced_secret_is_checked_against_the_template_and_listed() {
+    let vault = vault();
+    let template: CredentialTemplate = serde_json::from_value(serde_json::json!({
+        "apply": [{"header": "Authorization", "value": "Bearer {{token}}"}]
+    }))
+    .unwrap();
+    let mut secret = serde_json::Map::new();
+    secret.insert("token".to_string(), serde_json::json!("sekret"));
+    let binding = vault
+        .service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            token: None,
+            template: Some(template),
+            secret: Some(secret),
+            ..personal(ALICE, "acme", None)
+        })
+        .await
+        .expect("stored");
+    let before = stored_value(&vault, binding.id).await;
+
+    let err = vault
+        .service
+        .rotate_credential(
+            &alice(),
+            &binding.id,
+            SensitiveString::new(r#"{"api_key":"fresh"}"#),
+        )
+        .await
+        .expect_err("a secret the template cannot place was kept");
+    assert_eq!(
+        err.to_string(),
+        "The template places '{{token}}', and the secret has no such key."
+    );
+    assert_eq!(stored_value(&vault, binding.id).await, before);
+
+    vault
+        .service
+        .rotate_credential(
+            &alice(),
+            &binding.id,
+            SensitiveString::new(r#"{"token":"fresh"}"#),
+        )
+        .await
+        .expect("a secret the template places is listed and kept");
+    let seen = vault.listing.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.last().cloned().unwrap(),
+        vec![("Authorization".to_string(), "Bearer fresh".to_string())]
+    );
 }

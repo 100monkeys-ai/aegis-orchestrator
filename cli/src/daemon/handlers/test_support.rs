@@ -14,7 +14,7 @@ use aegis_orchestrator_core::domain::iam::{
     ValidatedIdentityToken, ZaruTier,
 };
 use aegis_orchestrator_core::domain::shared_kernel::TenantId;
-use aegis_orchestrator_core::domain::team::MembershipRepository;
+use aegis_orchestrator_core::domain::team::{MembershipRepository, TeamRepository};
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
 use aegis_orchestrator_core::presentation::tenant_middleware::TenantMiddlewareState;
 use axum::Router;
@@ -160,10 +160,22 @@ pub(crate) async fn serve(
     iam: Option<Arc<dyn IdentityProvider>>,
     membership_repo: Option<Arc<dyn MembershipRepository>>,
 ) -> String {
+    serve_with_teams(router, iam, membership_repo, None).await
+}
+
+/// [`serve`] with the team aggregate wired into the tenant middleware, so a
+/// person's `X-Tenant-Id: t-{uuid}` switches the request to that team's
+/// tenant when they are an active member of it (ADR-111).
+pub(crate) async fn serve_with_teams(
+    router: Router,
+    iam: Option<Arc<dyn IdentityProvider>>,
+    membership_repo: Option<Arc<dyn MembershipRepository>>,
+    team_repo: Option<Arc<dyn TeamRepository>>,
+) -> String {
     let app = apply_request_auth_layers(
         router,
         TenantMiddlewareState {
-            team_repo: None,
+            team_repo,
             membership_repo,
             event_bus: Arc::new(EventBus::new(16)),
         },
