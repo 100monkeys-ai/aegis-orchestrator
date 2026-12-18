@@ -93,6 +93,26 @@ pub fn selected_workspace() -> Result<Option<String>> {
     workspace_choice(None, active_profile()?.and_then(|p| p.workspace))
 }
 
+/// The workspace this invocation names explicitly, with `--workspace` or
+/// `AEGIS_WORKSPACE`: commands that change a workspace's hosts never fall
+/// back to the stored choice, so they act only where the person said.
+pub fn explicit_workspace(what: &str) -> Result<Option<String>> {
+    let named = WORKSPACE_FLAG
+        .get()
+        .cloned()
+        .or_else(|| std::env::var("AEGIS_WORKSPACE").ok());
+    explicit_workspace_from(named.as_deref(), what)
+}
+
+pub(crate) fn explicit_workspace_from(named: Option<&str>, what: &str) -> Result<Option<String>> {
+    match named.filter(|v| !v.is_empty()) {
+        None => anyhow::bail!(
+            "{what} changes a workspace's hosts: name the workspace with --workspace (`personal`, or a team's tenant id t-...)."
+        ),
+        some => workspace_choice(some, None),
+    }
+}
+
 /// Store `workspace` as the active session's choice.
 pub fn set_workspace(workspace: Option<String>) -> Result<()> {
     let mut store = load_store()?;

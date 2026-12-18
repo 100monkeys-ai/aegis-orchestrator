@@ -2574,6 +2574,18 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     resolver.spokes().clone(),
                 ),
             ));
+        // The hub-ring tools use the rings the `/v1/edge/rings` routes use.
+        if let Some(rings) = resolver.rings() {
+            tool_invocation_service_builder = tool_invocation_service_builder
+                .with_ring_service(Arc::new(
+                aegis_orchestrator_core::application::edge::manage_rings::ManageRingsService::new(
+                    edge_repo.clone(),
+                    resolver.spokes().clone(),
+                    rings.clone(),
+                    conn_registry.clone(),
+                ),
+            ));
+        }
         if let Some(issuer) = enrollment_token_issuer.clone() {
             tool_invocation_service_builder =
                 tool_invocation_service_builder.with_enrollment_token_issuer(issuer);

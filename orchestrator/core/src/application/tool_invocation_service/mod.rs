@@ -243,6 +243,8 @@ pub struct ToolInvocationService {
         Option<Arc<crate::application::provider_state_service::ProviderStateService>>,
     /// ADR-157 D10: a tenant's spokes, for the `aegis.edge.spoke.*` tools.
     spoke_service: Option<Arc<crate::application::edge::manage_spokes::ManageSpokesService>>,
+    /// ADR-157 D10: a tenant's hub rings, for the `aegis.edge.ring.*` tools.
+    ring_service: Option<Arc<crate::application::edge::manage_rings::ManageRingsService>>,
     /// ADR-157 D10: the enrollment tokens `aegis.edge.spoke.bootstrap`
     /// enrolls a new host with.
     enrollment_token_issuer:

@@ -13,6 +13,7 @@ use crate::application::edge::fleet::{EdgeFleetResolver, FleetDispatcher, FleetR
 use crate::application::edge::issue_enrollment_token::{
     EnrollmentCaller, EnrollmentTokenIssuer, IssuedEnrollmentToken,
 };
+use crate::application::edge::manage_rings::ManageRingsService;
 use crate::application::edge::manage_spokes::ManageSpokesService;
 use crate::application::host_state_service::HostStateService;
 use crate::domain::cluster::NodePeerStatus;
@@ -20,6 +21,7 @@ use crate::domain::edge::{
     EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeGroup,
     EdgeGroupId, EdgeGroupRepoError, EdgeGroupRepository,
 };
+use crate::domain::edge_ring::InMemoryHubRingRepository;
 use crate::domain::edge_spoke::{InMemorySpokeRepository, SpokeRepository, SSH_HUB_CAPABILITY};
 use crate::domain::host_state::{HostState, HostStateManifest, HostStateRepository};
 use crate::domain::iam::{IdentityKind, TenantScope, UserIdentity, ZaruTier};
@@ -273,6 +275,12 @@ fn world_with(
     .with_spoke_service(Arc::new(ManageSpokesService::new(
         edges.clone(),
         spokes.clone(),
+    )))
+    .with_ring_service(Arc::new(ManageRingsService::new(
+        edges.clone(),
+        spokes.clone(),
+        Arc::new(InMemoryHubRingRepository::default()),
+        registry.clone(),
     )))
     .with_enrollment_token_issuer(issuer.clone())
     .with_workflow_execution_repo(runs.clone());
@@ -870,4 +878,67 @@ async fn a_gated_host_action_answers_pending_at_once_and_runs_as_the_run_once_ap
     assert_eq!(sent.len(), 1, "released once, on approval");
     assert_eq!(sent[0].0, "ssh.edge.install");
     assert_eq!(sent[0].2["spoke"]["daemon"], member.node_id.to_string());
+}
+
+/// Each member a spoke of the other's hub, with its pinned host key.
+async fn trust(w: &World, sub: &str, a: NodeId, b: NodeId) {
+    for (hub, member, name) in [(a, b, "b-by-a"), (b, a, "a-by-b")] {
+        let mut r = registration(name, hub);
+        r["daemon"] = json!(member.to_string());
+        let answer = call(w, sub, "aegis.edge.spoke.register", r).await;
+        assert!(answer.get("spoke").is_some(), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn the_ring_tools_declare_list_and_get_in_the_callers_tenant_only() {
+    let w = world();
+    let a = edge(&tenant(ALICE), &[SSH_HUB_CAPABILITY]);
+    let b = edge(&tenant(ALICE), &[SSH_HUB_CAPABILITY]);
+    w.edges.upsert(&a).await.unwrap();
+    w.edges.upsert(&b).await.unwrap();
+    let ring = json!({
+        "name": "hubs",
+        "members": [a.node_id.to_string(), b.node_id.to_string()],
+    });
+
+    // Refused, with its reason, until each member is a spoke of the other's hub.
+    let early = call(&w, ALICE, "aegis.edge.ring.declare", ring.clone()).await;
+    assert!(
+        early["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("is not a spoke of hub"),
+        "{early}"
+    );
+
+    trust(&w, ALICE, a.node_id, b.node_id).await;
+    let declared = call(&w, ALICE, "aegis.edge.ring.declare", ring.clone()).await;
+    let id = declared["ring"]["id"].as_str().expect("a ring").to_string();
+    assert_eq!(
+        declared["ring"]["members"],
+        json!([a.node_id.to_string(), b.node_id.to_string()]),
+        "{declared}"
+    );
+    assert_eq!(declared["ring"]["grace_seconds"], 120);
+
+    let listed = call(&w, ALICE, "aegis.edge.ring.list", json!({})).await;
+    assert_eq!(listed["rings"].as_array().unwrap().len(), 1, "{listed}");
+    let got = call(&w, ALICE, "aegis.edge.ring.get", json!({ "ring_id": id })).await;
+    assert_eq!(got["ring"]["name"], "hubs", "{got}");
+    assert_eq!(got["ring"]["health"].as_array().unwrap().len(), 2, "{got}");
+
+    // Bob sees none of it, and cannot declare a ring over Alice's hubs.
+    let bobs = call(&w, BOB, "aegis.edge.ring.list", json!({})).await;
+    assert_eq!(bobs["rings"], json!([]), "{bobs}");
+    let read = call(&w, BOB, "aegis.edge.ring.get", json!({ "ring_id": id })).await;
+    assert!(read.get("error").is_some(), "{read}");
+    let borrowed = call(&w, BOB, "aegis.edge.ring.declare", ring).await;
+    assert!(
+        borrowed["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("is not one of this tenant's edges"),
+        "{borrowed}"
+    );
 }
