@@ -11,6 +11,7 @@ mod audit;
 mod context_args;
 mod discovery;
 mod documents;
+mod edge_spokes;
 mod execute;
 mod facade;
 mod gateway;
@@ -235,6 +236,12 @@ pub struct ToolInvocationService {
     /// ADR-157 D11: the provider states a workflow plans and applies.
     provider_state_service:
         Option<Arc<crate::application::provider_state_service::ProviderStateService>>,
+    /// ADR-157 D10: a tenant's spokes, for the `aegis.edge.spoke.*` tools.
+    spoke_service: Option<Arc<crate::application::edge::manage_spokes::ManageSpokesService>>,
+    /// ADR-157 D10: the enrollment tokens `aegis.edge.spoke.bootstrap`
+    /// enrolls a new host with.
+    enrollment_token_issuer:
+        Option<Arc<dyn crate::application::edge::issue_enrollment_token::EnrollmentTokenIssuer>>,
     /// AEGIS ADR-143 I2: the node's image generation models, for
     /// `aegis.image.generate`. `None` answers it as a node with none.
     image_generation: Option<Arc<dyn crate::domain::vision::ImageGenerationModels>>,

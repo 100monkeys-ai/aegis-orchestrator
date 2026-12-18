@@ -4197,6 +4197,8 @@ async fn list_tools_does_not_duplicate_when_dispatchers_present() {
 // of gateway health.
 // ============================================================================
 
+mod edge_hub_tools;
+
 mod gateway_timeout_regression {
     use super::*;
     use crate::infrastructure::seal_gateway_proto::gateway_invocation_service_server::{

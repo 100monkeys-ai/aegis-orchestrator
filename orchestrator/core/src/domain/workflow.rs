@@ -1254,6 +1254,11 @@ pub enum ActionName {
     /// `security_context`, sequentially or in parallel (`mode`); gated
     /// (AEGIS ADR-157 D4).
     EdgeFleetInvoke,
+    /// Installs the daemon release at `url` (https, its SHA-256 `sha256`) on
+    /// every host `target` names, one at a time, each by a hub that is not
+    /// the daemon being replaced; stops at the first failure; gated (AEGIS
+    /// ADR-157 D10).
+    EdgeDaemonRelease,
     /// Waits for `url` to answer `expect_status` (default 200), trying
     /// `attempts` times `interval_secs` apart: a rollout's health gate
     /// (AEGIS ADR-157 D4); touches nothing.
@@ -1314,7 +1319,7 @@ pub enum ActionNeed {
 
 impl ActionName {
     /// Every action, in the order the refusal lists them.
-    pub const ALL: [ActionName; 20] = [
+    pub const ALL: [ActionName; 21] = [
         ActionName::UpdateBlackboard,
         ActionName::RepositoryDiff,
         ActionName::RepositoryCommit,
@@ -1331,6 +1336,7 @@ impl ActionName {
         ActionName::HostStatePlan,
         ActionName::HostStateApply,
         ActionName::EdgeFleetInvoke,
+        ActionName::EdgeDaemonRelease,
         ActionName::HttpCheck,
         ActionName::ToolCall,
         ActionName::ProviderStatePlan,
@@ -1356,6 +1362,7 @@ impl ActionName {
             ActionName::HostStatePlan => "host_state_plan",
             ActionName::HostStateApply => "host_state_apply",
             ActionName::EdgeFleetInvoke => "edge_fleet_invoke",
+            ActionName::EdgeDaemonRelease => "edge_daemon_release",
             ActionName::HttpCheck => "http_check",
             ActionName::ToolCall => "tool_call",
             ActionName::ProviderStatePlan => "provider_state_plan",
@@ -1419,6 +1426,10 @@ impl ActionName {
                 required: &["target", "tool"],
                 optional: &["args", "security_context", "mode"],
             },
+            ActionName::EdgeDaemonRelease => ActionArguments::Declared {
+                required: &["target", "url", "sha256"],
+                optional: &[],
+            },
             ActionName::HttpCheck => ActionArguments::Declared {
                 required: &["url"],
                 optional: &["expect_status", "attempts", "interval_secs"],
@@ -1452,6 +1463,7 @@ impl ActionName {
             ActionName::HostStatePlan
             | ActionName::HostStateApply
             | ActionName::EdgeFleetInvoke
+            | ActionName::EdgeDaemonRelease
             | ActionName::HttpCheck
             | ActionName::ToolCall
             | ActionName::ProviderStatePlan
@@ -1469,6 +1481,7 @@ impl ActionName {
                 | ActionName::ArchivePush
                 | ActionName::HostStateApply
                 | ActionName::EdgeFleetInvoke
+                | ActionName::EdgeDaemonRelease
                 | ActionName::ToolCall
                 | ActionName::ProviderStateApply
         )
