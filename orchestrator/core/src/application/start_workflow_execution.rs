@@ -480,8 +480,21 @@ impl StandardStartWorkflowExecutionUseCase {
         input: &mut serde_json::Value,
     ) -> Result<Vec<crate::domain::execution::DroppedConnection>> {
         use crate::application::profile_chain::{resolve_start, ChainRefusal};
-        let person = crate::application::execution::person_sub(identity);
         let profiles = self.run_profiles.get().map(|profiles| profiles.as_ref());
+        let mut person = crate::application::execution::person_sub(identity);
+        // A workload is no person of its own: its binding's profile, the
+        // one its session's call gave the run, is read as that profile's
+        // owner reads it, as each of its calls is (AEGIS ADR-164 W6).
+        if let (Some(profiles), Some(crate::domain::iam::IdentityKind::Workload { .. })) =
+            (profiles, identity.map(|identity| &identity.identity_kind))
+        {
+            let key = crate::domain::execution::ProfileChain::from_input(input)
+                .ok()
+                .and_then(|chain| chain.primary());
+            if let Some(key) = key {
+                person = profiles.owner_of(tenant_id, key).await;
+            }
+        }
         match resolve_start(profiles, tenant_id, person.as_deref(), definition, input).await {
             Ok(dropped) => Ok(dropped),
             Err(ChainRefusal::Refused(sentence)) => Err(anyhow::anyhow!(
@@ -1432,6 +1445,123 @@ mod tests {
             Some(workload.identity_kind)
         );
         assert_eq!(record.workload_initiator, Some(initiator));
+    }
+
+    /// The profiles of one owner, read only as that owner reads them.
+    struct OwnersProfiles {
+        owner: &'static str,
+        profile: uuid::Uuid,
+    }
+
+    #[async_trait]
+    impl crate::application::profile_service::RunProfiles for OwnersProfiles {
+        async fn contexts_of(
+            &self,
+            _tenant: &TenantId,
+            person: Option<&str>,
+            id: uuid::Uuid,
+        ) -> Result<
+            serde_json::Map<String, serde_json::Value>,
+            crate::application::profile_service::ProfileError,
+        > {
+            if id == self.profile && person == Some(self.owner) {
+                Ok(serde_json::Map::new())
+            } else {
+                Err(crate::application::profile_service::ProfileError::NotFound)
+            }
+        }
+        async fn admission_of(
+            &self,
+            _tenant: &TenantId,
+            _person: Option<&str>,
+            _id: uuid::Uuid,
+        ) -> Result<
+            crate::application::profile_service::ProfileAdmission,
+            crate::application::profile_service::ProfileError,
+        > {
+            Err(crate::application::profile_service::ProfileError::NotFound)
+        }
+        async fn owner_of(&self, _tenant: &TenantId, id: uuid::Uuid) -> Option<String> {
+            (id == self.profile).then(|| self.owner.to_string())
+        }
+    }
+
+    /// AEGIS ADR-164 W6: a run a workload's session starts carries its
+    /// binding's profile, and the start reads that profile as its owner
+    /// reads it, as each of the session's calls is read. The workload's own
+    /// subject owns no profile, so read as the workload the start was
+    /// refused "The profile chosen for this run no longer exists."
+    #[tokio::test]
+    async fn a_workload_started_run_reads_its_binding_profile_as_its_owner() {
+        let (initiator, workload) = a_workload();
+        let profile = uuid::Uuid::new_v4();
+        let workflow = build_test_workflow("deploy");
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        workflow_repo
+            .save_for_tenant(&TenantId::consumer(), &workflow)
+            .await
+            .unwrap();
+        let execution_repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        let engine = Arc::new(RecordingWorkflowEngine::new("temporal-run-wi"));
+        let service = StandardStartWorkflowExecutionUseCase::new(
+            workflow_repo,
+            execution_repo.clone(),
+            Arc::new(tokio::sync::RwLock::new(Some(engine))),
+            Arc::new(EventBus::new(32)),
+        );
+        service.set_profiles(Arc::new(OwnersProfiles {
+            owner: "binding-owner-sub",
+            profile,
+        }));
+        let request = |input: serde_json::Value| StartWorkflowExecutionRequest {
+            workload_initiator: Some(initiator.clone()),
+            workflow_id: workflow.metadata.name.clone(),
+            input,
+            blackboard: None,
+            version: None,
+            tenant_id: Some(TenantId::consumer()),
+            security_context_name: None,
+            intent: None,
+        };
+
+        let started = service
+            .start_execution_for_tenant(
+                &TenantId::consumer(),
+                request(
+                    json!({ crate::domain::execution::PROFILE_INPUT_KEY: profile.to_string() }),
+                ),
+                Some(&workload),
+            )
+            .await
+            .expect("the workload's run starts under its binding's profile");
+        let record = execution_repo
+            .find_by_id_for_tenant(
+                &TenantId::consumer(),
+                ExecutionId::from_string(&started.execution_id).unwrap(),
+            )
+            .await
+            .unwrap()
+            .expect("the workflow execution is stored");
+        assert_eq!(
+            record.initiating_user_sub.as_deref(),
+            Some(workload.sub.as_str())
+        );
+
+        // A profile its owner does not hold is still refused.
+        let refused = service
+            .start_execution_for_tenant(
+                &TenantId::consumer(),
+                request(json!({
+                    crate::domain::execution::PROFILE_INPUT_KEY: uuid::Uuid::new_v4().to_string()
+                })),
+                Some(&workload),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("no longer exists"),
+            "{refused}"
+        );
     }
 
     /// An operator's run records the operator's kind, a person's run the
