@@ -1288,8 +1288,16 @@ impl ToolInvocationService {
                 .unwrap_or(crate::domain::iam::ZaruTier::Free),
                 tenant_id: tenant_id.clone(),
             });
+        // The envelope this call arrived in: its session's id and digest,
+        // which a run it starts keeps (AEGIS ADR-167 D1; ADR-164 W6).
         let mut tenant_scope = TenantScope::new(tenant_id.clone(), scope_identity_kind)
-            .with_workload(session.workload.clone());
+            .with_workload(session.workload.clone())
+            .with_seal_attestation(
+                crate::domain::seal_session::SealStartAttestation::of_envelope(
+                    envelope.security_token().expose(),
+                    &envelope.replay_nonce(),
+                ),
+            );
         if let Some(escalation) = &escalation {
             tenant_scope = tenant_scope.with_operator_escalation(
                 crate::domain::iam::tenant_scope::EscalationScope {

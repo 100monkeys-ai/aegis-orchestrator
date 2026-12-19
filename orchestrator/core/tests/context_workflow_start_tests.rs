@@ -136,6 +136,7 @@ async fn the_contexts_reach_the_persisted_execution_and_never_the_schema_or_temp
     let started = use_case
         .start_execution(StartWorkflowExecutionRequest {
             workload_initiator: None,
+            seal_attestation: None,
             workflow_id: workflow.metadata.name.clone(),
             input: json!({ "topic": "units", "contexts": contexts }),
             blackboard: None,
@@ -194,6 +195,7 @@ async fn the_conversation_reaches_the_persisted_execution_and_never_the_schema_o
     let started = use_case
         .start_execution(StartWorkflowExecutionRequest {
             workload_initiator: None,
+            seal_attestation: None,
             workflow_id: workflow.metadata.name.clone(),
             input: json!({ "topic": "units", "conversation_id": CONVERSATION }),
             blackboard: None,
@@ -309,6 +311,7 @@ async fn a_workflow_on_a_profile_keeps_it_and_its_bindings_for_its_agent_states(
                     &tenant,
                     StartWorkflowExecutionRequest {
                         workload_initiator: None,
+                        seal_attestation: None,
                         workflow_id: name,
                         input,
                         blackboard: None,
@@ -492,6 +495,7 @@ async fn a_workflow_definitions_profile_narrows_its_starters() {
                         security_context_name: None,
                         intent: None,
                         workload_initiator: None,
+                        seal_attestation: None,
                     },
                     Some(&identity),
                 )

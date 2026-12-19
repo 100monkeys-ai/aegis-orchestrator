@@ -788,6 +788,7 @@ async fn run_with_input(w: &World, sub: &str, input: Value) -> uuid::Uuid {
     let now = chrono::Utc::now();
     let run = WorkflowExecution {
         workload_initiator: None,
+        seal_attestation: None,
         id,
         workflow_id: WorkflowId::new(),
         tenant_id: tenant(sub),

@@ -764,6 +764,7 @@ async fn harness(setup: Setup) -> Harness {
         Some(workflow_id) => {
             let run = crate::domain::workflow::WorkflowExecution {
                 workload_initiator: None,
+                seal_attestation: None,
                 id: ExecutionId::new(),
                 workflow_id: crate::domain::workflow::WorkflowId::from_uuid(workflow_id),
                 tenant_id: tenant.clone(),

@@ -273,7 +273,7 @@ impl crate::domain::fsal::EventPublisher for NoOpPublisher {
     async fn publish_storage_event(&self, _event: crate::domain::events::StorageEvent) {}
 }
 
-fn security_context(tool_pattern: &str) -> SecurityContext {
+pub(super) fn security_context(tool_pattern: &str) -> SecurityContext {
     SecurityContext {
         name: "gate-test-context".to_string(),
         description: "gate test".to_string(),

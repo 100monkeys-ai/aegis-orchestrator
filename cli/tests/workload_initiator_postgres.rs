@@ -24,7 +24,7 @@ use aegis_orchestrator_core::domain::iam::{AegisRole, IdentityKind};
 use aegis_orchestrator_core::domain::repository::{
     ExecutionRepository, WorkflowExecutionRepository,
 };
-use aegis_orchestrator_core::domain::seal_session::SealSession;
+use aegis_orchestrator_core::domain::seal_session::{SealSession, SealStartAttestation};
 use aegis_orchestrator_core::domain::seal_session_repository::SealSessionRepository;
 use aegis_orchestrator_core::domain::security_context::{SecurityContext, SecurityContextMetadata};
 use aegis_orchestrator_core::domain::tenant::TenantId;
@@ -150,6 +150,7 @@ fn workflow_run(
     WorkflowExecution {
         initiating_identity_kind: kind,
         workload_initiator: workload,
+        seal_attestation: None,
         id: ExecutionId::new(),
         workflow_id: WorkflowId(workflow),
         tenant_id: tenant(),
@@ -321,6 +322,112 @@ async fn a_workflow_runs_kind_and_workload_round_trip_and_survive_a_transition()
         Some(workload_kind(&workload))
     );
     assert_eq!(read.workload_initiator, Some(workload));
+    db.drop().await;
+}
+
+/// Migration 101 adds one nullable column, and run again changes nothing; a
+/// run's SEAL start round-trips through every read, a later save (a
+/// transition) never changes it, and a run no envelope started reads with
+/// none.
+#[tokio::test]
+async fn migration_101_keeps_a_runs_seal_start_through_every_read() {
+    let Some(db) = Db::new().await else { return };
+    let column = || async {
+        sqlx::query(
+            "SELECT data_type, is_nullable FROM information_schema.columns \
+              WHERE table_name = 'workflow_executions' AND column_name = 'seal_attestation'",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row.get::<String, _>("data_type"),
+                row.get::<String, _>("is_nullable"),
+            )
+        })
+        .collect::<Vec<_>>()
+    };
+    let before = column().await;
+    assert_eq!(before, vec![("jsonb".to_string(), "YES".to_string())]);
+
+    let repo = PostgresWorkflowExecutionRepository::new(db.pool.clone());
+    let workflow = insert_workflow(&db.pool).await;
+    let workload = initiator();
+    let seal = SealStartAttestation {
+        session_id: Uuid::new_v4().to_string(),
+        envelope_digest: "ab".repeat(32),
+    };
+    let mut sealed = workflow_run(
+        workflow,
+        Some("wi:aegis-system:x"),
+        Some(workload_kind(&workload)),
+        Some(workload),
+    );
+    sealed.seal_attestation = Some(seal.clone());
+    repo.save_for_tenant(&tenant(), &sealed).await.unwrap();
+    let unsealed = workflow_run(workflow, Some("u-person"), None, None);
+    repo.save_for_tenant(&tenant(), &unsealed).await.unwrap();
+
+    let migration = MIGRATOR
+        .iter()
+        .find(|m| m.version == 101)
+        .expect("migration 101 ships");
+    sqlx::raw_sql(&migration.sql)
+        .execute(&db.pool)
+        .await
+        .expect("migration 101 run again");
+    assert_eq!(column().await, before);
+
+    let check = |found: &WorkflowExecution| {
+        if found.id == sealed.id {
+            assert_eq!(found.seal_attestation.as_ref(), Some(&seal));
+        } else if found.id == unsealed.id {
+            assert_eq!(found.seal_attestation, None);
+        }
+    };
+    for id in [sealed.id, unsealed.id] {
+        check(
+            &repo
+                .find_by_id_for_tenant(&tenant(), id)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let listed = repo
+        .list_paginated_for_tenant(&tenant(), 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 2);
+    listed.iter().for_each(check);
+    repo.find_by_workflow_for_tenant(&tenant(), WorkflowId(workflow), 10, 0)
+        .await
+        .unwrap()
+        .iter()
+        .for_each(check);
+    repo.list_paginated_all(10, 0)
+        .await
+        .unwrap()
+        .iter()
+        .for_each(check);
+
+    sealed.seal_attestation = None;
+    sealed.status = ExecutionStatus::Completed;
+    repo.save_for_tenant(&tenant(), &sealed).await.unwrap();
+    let mut other = seal.clone();
+    other.session_id = "another-session".to_string();
+    let mut resealed = sealed.clone();
+    resealed.seal_attestation = Some(other);
+    repo.save_for_tenant(&tenant(), &resealed).await.unwrap();
+    let read = repo
+        .find_by_id_for_tenant(&tenant(), sealed.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(read.status, ExecutionStatus::Completed));
+    assert_eq!(read.seal_attestation, Some(seal));
     db.drop().await;
 }
 

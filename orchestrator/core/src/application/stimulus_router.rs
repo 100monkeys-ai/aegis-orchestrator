@@ -376,6 +376,7 @@ fn start_request(
         security_context_name: None,
         intent: None,
         workload_initiator: None,
+        seal_attestation: None,
     }
 }
 

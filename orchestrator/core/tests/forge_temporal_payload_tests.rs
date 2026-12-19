@@ -205,6 +205,7 @@ async fn a_start_with_prepared_repositories_puts_the_filled_entries_in_the_tempo
     use_case
         .start_execution(StartWorkflowExecutionRequest {
             workload_initiator: None,
+            seal_attestation: None,
             workflow_id: "the-forge".to_string(),
             input: json!({ "task": "x", "repositories": [{ "binding_id": BINDING }] }),
             blackboard: None,

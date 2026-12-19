@@ -1753,6 +1753,7 @@ mod tests {
         use crate::domain::workflow::{Blackboard, WorkflowExecution, WorkflowId};
         WorkflowExecution {
             workload_initiator: None,
+            seal_attestation: None,
             id: ExecutionId::new(),
             workflow_id: WorkflowId::new(),
             tenant_id: tenant.clone(),

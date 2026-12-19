@@ -481,6 +481,7 @@ async fn harness_with(role_lookup: Option<Arc<StubRoleLookup>>) -> Harness {
             &other(),
             &crate::domain::workflow::WorkflowExecution {
                 workload_initiator: None,
+                seal_attestation: None,
                 id: other_workflow_execution,
                 workflow_id: crate::domain::workflow::WorkflowId::new(),
                 tenant_id: other(),

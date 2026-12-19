@@ -42,6 +42,10 @@ pub struct TenantScope {
     /// of the workspace and pass on no standing allow, and a run it starts
     /// records it.
     pub workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+    /// The SEAL envelope the dispatch was called with (AEGIS ADR-167 D1): a
+    /// run this call starts keeps it on its start record. `None` for a call
+    /// no envelope carried, a run's own agents' calls among them.
+    pub seal_attestation: Option<crate::domain::seal_session::SealStartAttestation>,
 }
 
 /// What an active operator escalation adds to a dispatch (AEGIS ADR-129
@@ -61,6 +65,7 @@ impl TenantScope {
             identity_kind,
             operator_escalation: None,
             workload: None,
+            seal_attestation: None,
         }
     }
 
@@ -70,6 +75,16 @@ impl TenantScope {
         workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
     ) -> Self {
         self.workload = workload;
+        self
+    }
+
+    /// The same scope, called with the SEAL envelope `attestation` names
+    /// (AEGIS ADR-167 D1).
+    pub fn with_seal_attestation(
+        mut self,
+        attestation: Option<crate::domain::seal_session::SealStartAttestation>,
+    ) -> Self {
+        self.seal_attestation = attestation;
         self
     }
 

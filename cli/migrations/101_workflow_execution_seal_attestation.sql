@@ -1,0 +1,23 @@
+-- Migration 101: the SEAL envelope that started a workflow run (AEGIS
+-- ADR-167 D1; ADR-164 W6).
+--
+-- A run started over /v1/seal/invoke, or a sealed route, keeps the envelope
+-- that started it: the attested session's id (its security token's jti, as
+-- /v1/seal/attest answered it) and the hex SHA-256 of the envelope's
+-- signature. A workload's run is then traced from its record to the session
+-- its machine token attested, and from there, by the session's
+-- identity.session_attested audit row, to the machine token and its source
+-- claims.
+--
+-- workflow_executions.seal_attestation, JSON `{session_id, envelope_digest}`,
+-- is set only from the verified envelope of the call that started the run,
+-- never from the input, and never changed once written.
+--
+-- No backfill: a row written before this migration, and a run no envelope
+-- started, holds NULL.
+--
+-- Forward-only, additive and idempotent: running this again changes
+-- nothing. No UPDATE or DELETE (pg_strict); nothing needs a session
+-- (PgBouncer, transaction mode).
+
+ALTER TABLE workflow_executions ADD COLUMN IF NOT EXISTS seal_attestation JSONB;

@@ -3265,6 +3265,7 @@ mod tests {
             tenant_id,
             &crate::domain::workflow::WorkflowExecution {
                 workload_initiator: None,
+                seal_attestation: None,
                 id: crate::domain::execution::ExecutionId(id),
                 workflow_id: crate::domain::workflow::WorkflowId::new(),
                 tenant_id: tenant_id.clone(),
@@ -6526,6 +6527,7 @@ mod tests {
             &tenant_id,
             &crate::domain::workflow::WorkflowExecution {
                 workload_initiator: None,
+                seal_attestation: None,
                 id: crate::domain::execution::ExecutionId(workflow_execution_id),
                 workflow_id: crate::domain::workflow::WorkflowId::new(),
                 tenant_id: tenant_id.clone(),
@@ -6680,6 +6682,7 @@ mod tests {
             &tenant_id,
             &crate::domain::workflow::WorkflowExecution {
                 workload_initiator: None,
+                seal_attestation: None,
                 id: crate::domain::execution::ExecutionId(workflow_execution_id),
                 workflow_id: crate::domain::workflow::WorkflowId::new(),
                 tenant_id: tenant_id.clone(),
@@ -7632,6 +7635,7 @@ mod tests {
             &tenant_id,
             &crate::domain::workflow::WorkflowExecution {
                 workload_initiator: None,
+                seal_attestation: None,
                 id: crate::domain::execution::ExecutionId(workflow_execution_id),
                 workflow_id: crate::domain::workflow::WorkflowId::new(),
                 tenant_id: tenant_id.clone(),
@@ -7794,6 +7798,7 @@ mod tests {
             &tenant_id,
             &crate::domain::workflow::WorkflowExecution {
                 workload_initiator: None,
+                seal_attestation: None,
                 id: crate::domain::execution::ExecutionId(workflow_execution_id),
                 workflow_id: crate::domain::workflow::WorkflowId::new(),
                 tenant_id: tenant_id.clone(),

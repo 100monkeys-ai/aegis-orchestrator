@@ -2317,6 +2317,13 @@ pub struct WorkflowExecution {
     /// workload did not start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload_initiator: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+
+    /// The SEAL envelope that started the run (AEGIS ADR-167 D1; migration
+    /// 100): its attested session's id and the envelope's digest. Set only
+    /// from the verified envelope of the call that started it; `None` for a
+    /// run no envelope started, a child run among them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_attestation: Option<crate::domain::seal_session::SealStartAttestation>,
 }
 
 impl WorkflowExecution {
@@ -2326,6 +2333,7 @@ impl WorkflowExecution {
 
         Self {
             workload_initiator: None,
+            seal_attestation: None,
             id,
             workflow_id: workflow.id,
             tenant_id: TenantId::default(),

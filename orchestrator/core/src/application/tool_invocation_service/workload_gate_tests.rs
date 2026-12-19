@@ -502,3 +502,421 @@ async fn a_gated_call_in_a_workload_started_run_is_held_with_its_card() {
     );
     assert_ne!(value["status"], "approval_pending", "{value}");
 }
+
+// ============================================================================
+// The chain a CI pipeline runs to start a workflow (AEGIS ADR-164 W3, W5, W6;
+// ADR-167 D1, D7): its OIDC token exchanged for a machine token, the machine
+// token attested as a SEAL session, then `aegis.workflow.run` sent as an
+// envelope that session's key signed. The run acts as the workload, records
+// it, and keeps the envelope that started it.
+// ============================================================================
+
+const CHAIN_ORIGIN: &str = "https://api.test.example";
+const CHAIN_JWKS: &str = "https://token.actions.githubusercontent.com/.well-known/jwks";
+const CHAIN_WORKFLOW: &str = "deploy-docs";
+const CHAIN_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// Temporal, accepting every start.
+struct AcceptingEngine;
+
+#[async_trait]
+impl crate::application::ports::WorkflowEnginePort for AcceptingEngine {
+    async fn register_workflow(
+        &self,
+        _: &crate::application::temporal_mapper::TemporalWorkflowDefinition,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn start_workflow(
+        &self,
+        _: crate::application::ports::StartWorkflowParams<'_>,
+    ) -> anyhow::Result<String> {
+        Ok("temporal-run-1".to_string())
+    }
+}
+
+/// A registered workflow of two system states, named [`CHAIN_WORKFLOW`].
+fn chain_workflow() -> crate::domain::workflow::Workflow {
+    use crate::domain::workflow::{
+        StateKind, StateName, TransitionCondition, TransitionRule, Workflow, WorkflowMetadata,
+        WorkflowSpec, WorkflowState,
+    };
+    use std::collections::HashMap;
+    let state = |command: &str, transitions: Vec<TransitionRule>| WorkflowState {
+        kind: StateKind::System {
+            command: command.to_string(),
+            env: HashMap::new(),
+            workdir: None,
+        },
+        transitions,
+        timeout: None,
+        max_state_visits: None,
+        outcome: Default::default(),
+    };
+    let mut states = HashMap::new();
+    states.insert(
+        StateName::new("START").unwrap(),
+        state(
+            "echo ready",
+            vec![TransitionRule {
+                condition: TransitionCondition::Always,
+                target: StateName::new("END").unwrap(),
+                feedback: None,
+            }],
+        ),
+    );
+    states.insert(StateName::new("END").unwrap(), state("echo done", vec![]));
+    Workflow::new(
+        WorkflowMetadata {
+            name: CHAIN_WORKFLOW.to_string(),
+            version: Some("1.0.0".to_string()),
+            description: None,
+            labels: HashMap::new(),
+            annotations: HashMap::new(),
+            input_schema: None,
+            output_schema: None,
+            output_template: None,
+        },
+        WorkflowSpec {
+            initial_state: StateName::new("START").unwrap(),
+            context: HashMap::new(),
+            states,
+            storage: Default::default(),
+            max_total_transitions: None,
+            default_schedule: None,
+            repositories: None,
+            profile: None,
+            approvals: Vec::new(),
+        },
+    )
+    .unwrap()
+}
+
+/// The claims segment of a JWT.
+fn jwt_claims(token: &str) -> Value {
+    use base64::Engine;
+    serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(token.split('.').nth(1).unwrap())
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// A pipeline's GitHub OIDC token is exchanged for a machine token, which
+/// attests a SEAL session under its binding's context; the session's signed
+/// envelope calls `aegis.workflow.run`. The run is started as the workload
+/// (its subject and kind), records the workload (binding, issuer, commit),
+/// and keeps the envelope that started it: the session's id, which the
+/// session's `identity.session_attested` row names beside the machine
+/// token's `jti`, and the envelope's digest.
+#[tokio::test]
+async fn a_pipelines_sealed_workflow_run_records_its_workload_and_its_envelope() {
+    use crate::application::attestation_service::AttestationServiceImpl;
+    use crate::application::start_workflow_execution::StandardStartWorkflowExecutionUseCase;
+    use crate::application::workload_attest::WorkloadAttestor;
+    use crate::application::workload_identity_exchange::tests::{
+        rsa_jwk, FakeIssuers, FakeTransit, RSA_PEM,
+    };
+    use crate::application::workload_identity_exchange::{
+        MachineTokenVerifier, TokenExchangeService,
+    };
+    use crate::domain::repository::{WorkflowExecutionRepository, WorkflowRepository};
+    use crate::domain::seal_session::SealStartAttestation;
+    use crate::domain::secrets::SecretStore;
+    use crate::domain::security_context::repository::SecurityContextRepository;
+    use crate::domain::workload_identity_exchange::{
+        machine_subject, InMemorySubjectJtiStore, InMemoryWorkloadAuditLog,
+        GRANT_TYPE_TOKEN_EXCHANGE, TOKEN_TYPE_JWT,
+    };
+    use crate::infrastructure::rate_limit::exchange_limits::ExchangeRateLimits;
+    use crate::infrastructure::repositories::{
+        InMemoryWorkflowExecutionRepository, InMemoryWorkflowRepository,
+    };
+    use crate::infrastructure::seal::attestation::AttestationService;
+    use crate::infrastructure::seal::envelope::{canonical_message, SealEnvelope};
+    use crate::infrastructure::seal::signature::SecurityTokenIssuer;
+    use crate::infrastructure::workload_identity_jwks::IssuerKeyCache;
+    use base64::Engine;
+    use ed25519_dalek::Signer;
+    use sha2::{Digest, Sha256};
+
+    let mut h = harness().await;
+    let tenant = h.tenant.clone();
+    // A context of the workspace's own, as `/v1/seal/attest` admits one.
+    let context = format!("tenant-{}-pipelines", tenant.as_str());
+
+    // The workspace trusts GitHub's issuer and binds the repository to a
+    // profile listing `aegis.workflow.run`, under the context its sessions
+    // attest.
+    h.service = h
+        .service
+        .with_profiles(Arc::new(RepoProfiles(h.identity_profiles.clone())));
+    let now = chrono::Utc::now();
+    let profile = Profile {
+        id: ProfileId::new(),
+        tenant_id: tenant.clone(),
+        user_sub: USER.to_string(),
+        name: "pipelines".to_string(),
+        bindings: vec![],
+        tools: ToolAllowList(vec![ToolPattern::parse("aegis.workflow.run").unwrap()]),
+        repository: None,
+        notes_workspace: None,
+        instructions: None,
+        created_at: now,
+        updated_at: now,
+        deleted_at: None,
+    };
+    h.identity_profiles.insert(&profile).await.unwrap();
+    let issuer = h
+        .identity_repo
+        .put_issuer(
+            &tenant,
+            &IssuerSpec {
+                name: "github".into(),
+                issuer: GITHUB_ACTIONS_ISSUER.into(),
+                jwks_url: CHAIN_JWKS.into(),
+                kind: IssuerKind::Github,
+                audience: tenant_audience(CHAIN_ORIGIN, &tenant),
+                algorithms: vec!["RS256".into()],
+                max_token_lifetime_seconds: 3600,
+                run_url_template: Some(
+                    "https://github.com/{repository}/actions/runs/{run_id}".into(),
+                ),
+                status: RegistryStatus::Active,
+            },
+            USER,
+        )
+        .await
+        .unwrap()
+        .after
+        .unwrap();
+    let spec: BindingSpec = serde_json::from_value(json!({
+        "name": "docs-pipeline",
+        "claim_matches": {
+            "repository_id": "123",
+            "repository_owner_id": "456",
+            "ref": "refs/heads/main",
+        },
+        "profile": profile.id.0,
+        "security_context": context,
+        "vault_paths": [],
+    }))
+    .unwrap();
+    let binding = h
+        .identity_repo
+        .put_binding(&tenant, issuer.id, &spec, USER)
+        .await
+        .unwrap()
+        .after
+        .unwrap();
+
+    // The workspace's registered workflow, and the start the tool calls.
+    let workflows = Arc::new(InMemoryWorkflowRepository::new());
+    workflows
+        .save_for_tenant(&tenant, &chain_workflow())
+        .await
+        .unwrap();
+    let runs = Arc::new(InMemoryWorkflowExecutionRepository::new());
+    let engine: Arc<dyn crate::application::ports::WorkflowEnginePort> = Arc::new(AcceptingEngine);
+    let start = StandardStartWorkflowExecutionUseCase::new(
+        workflows,
+        runs.clone(),
+        Arc::new(tokio::sync::RwLock::new(Some(engine))),
+        Arc::new(crate::infrastructure::event_bus::EventBus::new(32)),
+    );
+    // The run carries the binding's profile, read from the registry as the
+    // node wires it at startup.
+    start.set_profiles(Arc::new(RepoProfiles(h.identity_profiles.clone())));
+    h.service = h.service.with_workflow_execution(Arc::new(start));
+
+    // 1. The exchange (W3): the pipeline's OIDC token for a machine token.
+    let issuers = Arc::new(FakeIssuers::default());
+    issuers
+        .docs
+        .lock()
+        .insert(CHAIN_JWKS.into(), json!({ "keys": [rsa_jwk("gh-1")] }));
+    let transit: Arc<dyn SecretStore> = Arc::new(FakeTransit);
+    let audit = Arc::new(InMemoryWorkloadAuditLog::new());
+    let exchange = TokenExchangeService::new(
+        h.identity_repo.clone(),
+        Arc::new(IssuerKeyCache::new(issuers)),
+        Arc::new(InMemorySubjectJtiStore::new()),
+        audit.clone(),
+        transit.clone(),
+        CHAIN_ORIGIN.to_string(),
+        Arc::new(ExchangeRateLimits::new()),
+    );
+    let at = chrono::Utc::now().timestamp();
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("gh-1".to_string());
+    let oidc = jsonwebtoken::encode(
+        &header,
+        &json!({
+            "iss": GITHUB_ACTIONS_ISSUER,
+            "aud": tenant_audience(CHAIN_ORIGIN, &tenant),
+            "sub": "repo:acme/docs:ref:refs/heads/main",
+            "repository": "acme/docs",
+            "repository_id": "123",
+            "repository_owner": "acme",
+            "repository_owner_id": "456",
+            "ref": "refs/heads/main",
+            "workflow_ref": "acme/docs/.github/workflows/publish.yml@refs/heads/main",
+            "sha": CHAIN_SHA,
+            "run_id": "987",
+            "event_name": "push",
+            "iat": at,
+            "nbf": at,
+            "exp": at + 300,
+            "jti": uuid::Uuid::new_v4().to_string(),
+        }),
+        &jsonwebtoken::EncodingKey::from_rsa_pem(RSA_PEM.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    let mut form = url::form_urlencoded::Serializer::new(String::new());
+    form.append_pair("grant_type", GRANT_TYPE_TOKEN_EXCHANGE)
+        .append_pair("subject_token", &oidc)
+        .append_pair("subject_token_type", TOKEN_TYPE_JWT)
+        .append_pair("audience", tenant.as_str());
+    let grant = exchange
+        .exchange(
+            Some("application/x-www-form-urlencoded"),
+            form.finish().as_bytes(),
+            "198.51.100.7".parse().unwrap(),
+        )
+        .await
+        .map_err(|refused| refused.description)
+        .expect("the pipeline's token is exchanged");
+    let machine_token = grant.access_token.expose().to_string();
+
+    // 2. The attestation (W6; ADR-167 D7): the machine token becomes a SEAL
+    // session for the key the pipeline holds, under the binding's context.
+    let attestor = WorkloadAttestor::new(
+        Arc::new(MachineTokenVerifier::new(
+            transit,
+            CHAIN_ORIGIN.to_string(),
+            h.identity_repo.clone(),
+        )),
+        Arc::new(
+            crate::application::workload_session::RegistryWorkloadSessions::new(
+                h.identity_repo.clone(),
+                h.identity_profiles.clone(),
+            ),
+        ),
+        audit.clone(),
+    );
+    let Ok(admitted) = attestor.admit(&machine_token).await else {
+        panic!("the machine token is not admitted");
+    };
+    let contexts =
+        Arc::new(crate::infrastructure::security_context::InMemorySecurityContextRepository::new());
+    let mut session_context = super::approval_gate_tests::security_context("aegis.*");
+    session_context.name = context.clone();
+    contexts.save(session_context).await.unwrap();
+    let attestation = AttestationServiceImpl::new(
+        contexts,
+        h.sessions.clone(),
+        Arc::new(
+            SecurityTokenIssuer::new(RSA_PEM, "aegis-orchestrator", &Default::default()).unwrap(),
+        ),
+    );
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+    let attested = attestation
+        .attest_with_escalation(
+            admitted.attestation_request(
+                base64::engine::general_purpose::STANDARD.encode(key.verifying_key().as_bytes()),
+                None,
+                None,
+            ),
+            None,
+        )
+        .await
+        .expect("the workload's session is attested");
+    let session_id = attested
+        .session_id
+        .clone()
+        .expect("the attestation answers the session's id");
+    attestor
+        .record(&admitted, Some(session_id.as_str()))
+        .await
+        .expect("the session's audit row is written");
+    let security_token = attested.security_token.expose().to_string();
+
+    // 3. The call (W6; ADR-167 D1): `aegis.workflow.run` as an envelope the
+    // session's key signed, through what `/v1/seal/invoke` calls.
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "aegis.workflow.run",
+            "arguments": { "name": CHAIN_WORKFLOW, "input": { "revision": "r-42" } },
+        },
+    });
+    let signed_at = chrono::Utc::now();
+    let signature = base64::engine::general_purpose::STANDARD.encode(
+        key.sign(&canonical_message(&security_token, &payload, signed_at).unwrap())
+            .to_bytes(),
+    );
+    let envelope = SealEnvelope {
+        protocol: "seal/v1".to_string(),
+        security_token: security_token.clone().into(),
+        signature: signature.clone(),
+        payload,
+        timestamp: signed_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    };
+    let answer = h
+        .service
+        .invoke_tool(&envelope)
+        .await
+        .expect("aegis.workflow.run answers");
+    let run_id = answer["execution_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the run's execution_id in {answer}"));
+
+    // 4. The run's start record.
+    let run = runs
+        .find_by_id_for_tenant(&tenant, ExecutionId::from_string(run_id).unwrap())
+        .await
+        .unwrap()
+        .expect("the run is stored");
+    let subject = machine_subject(&tenant, issuer.id);
+    assert_eq!(run.initiating_user_sub.as_deref(), Some(subject.as_str()));
+    assert!(
+        matches!(
+            &run.initiating_identity_kind,
+            Some(crate::domain::iam::IdentityKind::Workload { binding: b, issuer: i, .. })
+                if *b == binding.id && *i == issuer.id
+        ),
+        "{:?}",
+        run.initiating_identity_kind
+    );
+    let workload = run
+        .workload_initiator
+        .clone()
+        .expect("the run records its workload");
+    assert_eq!(workload.binding.id, binding.id);
+    assert_eq!(workload.binding.revision, binding.revision);
+    assert_eq!(workload.issuer, issuer.id);
+    assert_eq!(workload.src["sha"], CHAIN_SHA);
+    assert_eq!(
+        run.seal_attestation,
+        Some(SealStartAttestation {
+            session_id: session_id.clone(),
+            envelope_digest: hex::encode(Sha256::digest(signature.as_bytes())),
+        })
+    );
+
+    // The session's id leads to the machine token that attested it.
+    let rows = audit.rows();
+    let attested_row = rows
+        .iter()
+        .find(|row| row.after_state["session_id"] == session_id.as_str())
+        .expect("the session's identity.session_attested row");
+    assert_eq!(
+        attested_row.after_state["token_jti"],
+        jwt_claims(&machine_token)["jti"]
+    );
+    assert_eq!(attested_row.after_state["src"]["sha"], CHAIN_SHA);
+}

@@ -577,4 +577,4 @@ impl MachineTokenVerifier {
 
 #[cfg(test)]
 #[path = "workload_identity_exchange_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -676,6 +676,47 @@ pub enum AttestingCredential {
     Workload { profile: Uuid, binding: Uuid },
 }
 
+/// The SEAL envelope that started a run, kept on the run's start record
+/// (AEGIS ADR-167 D1; ADR-164 W6): which attested session's envelope it was,
+/// and which envelope. A run started over `/v1/seal/invoke` (or a sealed
+/// route) records it; a run started any other way records none.
+///
+/// - `session_id`: the attested session's id, which is its security token's
+///   `jti`: the value `/v1/seal/attest` answered as `session_id`, and the one
+///   a workload's `identity.session_attested` audit row names beside the
+///   machine token's own `jti`.
+/// - `envelope_digest`: the lowercase hex SHA-256 of the envelope's Ed25519
+///   signature as sent (base64). The signature covers the security token,
+///   the payload and the timestamp, so the digest names exactly this
+///   envelope, and it is the value the replay guard holds for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealStartAttestation {
+    pub session_id: String,
+    pub envelope_digest: String,
+}
+
+impl SealStartAttestation {
+    /// The attestation of the envelope carrying `security_token` and
+    /// `signature`, read after the envelope was verified. `None` when the
+    /// token carries no `jti`, which no attested session's token lacks.
+    pub fn of_envelope(security_token: &str, signature: &str) -> Option<Self> {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        let claims = security_token.split('.').nth(1)?;
+        let claims: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(claims.trim_end_matches('='))
+                .ok()?,
+        )
+        .ok()?;
+        let session_id = claims.get("jti")?.as_str()?.to_string();
+        Some(Self {
+            session_id,
+            envelope_digest: hex::encode(Sha256::digest(signature.as_bytes())),
+        })
+    }
+}
+
 /// Aggregate root for the SEAL session lifecycle (BC-12, ADR-035).
 ///
 /// Represents the security contract between one agent execution and the orchestrator.

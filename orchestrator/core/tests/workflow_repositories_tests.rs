@@ -159,6 +159,7 @@ impl Start {
         self.use_case
             .start_execution(StartWorkflowExecutionRequest {
                 workload_initiator: None,
+                seal_attestation: None,
                 workflow_id: name.to_string(),
                 input,
                 blackboard: None,
