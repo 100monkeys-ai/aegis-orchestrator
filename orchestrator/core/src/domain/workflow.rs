@@ -1604,6 +1604,13 @@ pub enum ActionName {
     /// conclude, up to `timeout_seconds`, answering `no_run` when none
     /// appeared within `no_run_grace_seconds` (AEGIS ADR-149 C2).
     ArchiveDeployWait,
+    /// Raises an alert in the run's tree's workspace with `alerts.raise`
+    /// (Carbon Forge ADR-0228 D2, D5): from `source`, at `severity`, with
+    /// `subject` and `dedupe_key`, and optionally `link` and `details`.
+    AlertRaise,
+    /// Resolves the run's tree's workspace's open alert of `source` and
+    /// `dedupe_key` with `alerts.resolve` (Carbon Forge ADR-0228 D1).
+    AlertResolve,
     /// Plans the HostState named by the argument `name` over its target:
     /// each edge reports what it would change, and changes nothing (AEGIS
     /// ADR-157 D4).
@@ -1684,7 +1691,7 @@ pub enum ActionNeed {
 
 impl ActionName {
     /// Every action, in the order the refusal lists them.
-    pub const ALL: [ActionName; 22] = [
+    pub const ALL: [ActionName; 24] = [
         ActionName::UpdateBlackboard,
         ActionName::RepositoryDiff,
         ActionName::RepositoryCommit,
@@ -1698,6 +1705,8 @@ impl ActionName {
         ActionName::ArchiveRender,
         ActionName::ArchivePush,
         ActionName::ArchiveDeployWait,
+        ActionName::AlertRaise,
+        ActionName::AlertResolve,
         ActionName::HostStatePlan,
         ActionName::HostStateApply,
         ActionName::EdgeFleetInvoke,
@@ -1725,6 +1734,8 @@ impl ActionName {
             ActionName::ArchiveRender => "archive_render",
             ActionName::ArchivePush => "archive_push",
             ActionName::ArchiveDeployWait => "archive_deploy_wait",
+            ActionName::AlertRaise => "alert_raise",
+            ActionName::AlertResolve => "alert_resolve",
             ActionName::HostStatePlan => "host_state_plan",
             ActionName::HostStateApply => "host_state_apply",
             ActionName::EdgeFleetInvoke => "edge_fleet_invoke",
@@ -1782,6 +1793,11 @@ impl ActionName {
                 required: &["cut"],
                 optional: &["timeout_seconds", "no_run_grace_seconds"],
             },
+            ActionName::AlertRaise => ActionArguments::Declared {
+                required: &["source", "severity", "subject", "dedupe_key"],
+                optional: &["link", "details"],
+            },
+            ActionName::AlertResolve => ActionArguments::Required(&["source", "dedupe_key"]),
             ActionName::HostStatePlan => ActionArguments::Required(&["name"]),
             // `vars`, a JSON object of strings, is set on the state as its next
             // version before the apply: a deploy of a new image tag.
@@ -1827,7 +1843,9 @@ impl ActionName {
             | ActionName::TreeCut
             | ActionName::ArchiveRender
             | ActionName::ArchivePush
-            | ActionName::ArchiveDeployWait => ActionNeed::RunTreeRef,
+            | ActionName::ArchiveDeployWait
+            | ActionName::AlertRaise
+            | ActionName::AlertResolve => ActionNeed::RunTreeRef,
             ActionName::HostStatePlan
             | ActionName::HostStateApply
             | ActionName::EdgeFleetInvoke

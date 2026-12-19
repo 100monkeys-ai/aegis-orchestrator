@@ -34,6 +34,7 @@
 //! | Update `execution-token-2026-10-17` X3: the child, never the binding | `execution_token_carries_every_carbon_forge_call_of_the_run_never_the_binding` |
 //! | X3: a run with no child is refused | `execution_token_absent_refuses_every_carbon_forge_call_of_the_run` |
 //! | X5: the lane's owner is the run's person | `execution_token_run_lane_is_created_owned_by_the_runs_person` |
+//! | Carbon Forge ADR-0228 D2, D5: a run raises and resolves an alert in its workspace | `alert_raise_raises_into_the_runs_workspace_with_the_runs_execution_token` |
 
 mod carbon_forge_support;
 
@@ -1231,5 +1232,240 @@ async fn archive_deploy_wait_refuses_a_json_message_it_cannot_read_and_waits_for
     assert!(
         deploy_status_calls(&fx).is_empty(),
         "AEGIS ADR-149: a message without its cut was waited for"
+    );
+}
+
+// ===========================================================================
+// Carbon Forge ADR-0228 D2, D5: a run raises an alert into its workspace
+// ===========================================================================
+
+/// The refusal of an alert step whose arguments do not read, as
+/// `trees.rs` words it; nothing is sent to Carbon Forge.
+const ALERT_ARGUMENTS: &str = "alert_raise takes source, severity, subject and dedupe_key, and optionally link and details (a JSON object); alert_resolve takes source and dedupe_key; nothing was sent";
+
+/// Carbon Forge's answer to a first raise (`catalog-alerts.ts`,
+/// `alerts.server.ts` `raiseToolCore`): the outcome and the alert.
+fn alert_answer(result: &str, key: &str) -> Answer {
+    Answer::Result(json!({
+        "result": result,
+        "alert": {
+            "id": "a1e47000-0000-4000-8000-000000000001",
+            "key": key,
+            "state": if result == "resolved" { "resolved" } else { "open" },
+            "severity": "high",
+            "subject": "The nightly deploy failed",
+            "source": "aegis",
+            "dedupe_key": "deploy:main",
+            "count": 1
+        }
+    }))
+}
+
+fn alert_calls(fx: &Fixture, tool: &str) -> Vec<Value> {
+    fx.calls()
+        .into_iter()
+        .filter(|(t, _)| t == tool)
+        .map(|(_, a)| a)
+        .collect()
+}
+
+#[test]
+fn the_alert_actions_name_the_tree_touch_no_world_and_reach_only_their_tool() {
+    use aegis_orchestrator_core::domain::execution_token::action_tools;
+    for (literal, tool) in [
+        ("alert_raise", "alerts.raise"),
+        ("alert_resolve", "alerts.resolve"),
+    ] {
+        let action = ActionName::from_literal(literal).unwrap_or_else(|e| {
+            panic!("Carbon Forge ADR-0228 D5: {literal} is not an action: {e}")
+        });
+        assert_eq!(action.as_str(), literal);
+        assert!(
+            ActionName::ALL.contains(&action),
+            "{literal} is missing from ActionName::ALL"
+        );
+        // An alert says something is wrong: it never waits for a person's
+        // approval before it is raised.
+        assert!(
+            !action.touches_the_world(),
+            "Carbon Forge ADR-0228: {literal} waits at the approval gate"
+        );
+        // The workspace an alert is raised into is the run's tree's, and the
+        // call rides the run's execution token, narrowed to that workspace.
+        assert_eq!(format!("{:?}", action.needs()), "RunTreeRef", "{literal}");
+        assert_eq!(
+            action_tools(action),
+            &[tool],
+            "Carbon Forge ADR-0228 D2: {literal}'s execution token reaches {tool} and nothing else"
+        );
+    }
+    let args = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    let raise = ActionName::from_literal("alert_raise").unwrap();
+    let full = args(&[
+        ("source", "aegis"),
+        ("severity", "high"),
+        ("subject", "The nightly deploy failed"),
+        ("dedupe_key", "deploy:main"),
+        ("link", "https://example.test/runs/1"),
+        ("details", "{\"run\": 1}"),
+    ]);
+    assert!(raise.check_args(&full).is_ok());
+    assert!(
+        raise
+            .check_args(&args(&[("source", "aegis"), ("severity", "high")]))
+            .is_err(),
+        "alert_raise requires its subject and dedupe_key"
+    );
+    let resolve = ActionName::from_literal("alert_resolve").unwrap();
+    assert!(resolve
+        .check_args(&args(&[("source", "aegis"), ("dedupe_key", "deploy:main")]))
+        .is_ok());
+    assert!(
+        resolve.check_args(&full).is_err(),
+        "alert_resolve takes no severity, subject, link or details"
+    );
+}
+
+#[tokio::test]
+async fn alert_raise_raises_into_the_runs_workspace_with_the_runs_execution_token() {
+    // Given: the state's arguments, carried as the step's message, a JSON
+    // object of strings as the worker sends it.
+    let fx = fixture_answering(|_, answers| {
+        answers.insert(
+            "alerts.raise".to_string(),
+            alert_answer("raised", "ALERT-7"),
+        );
+    })
+    .await;
+    let message = r#"{"source": "aegis", "severity": "high", "subject": "The nightly deploy failed", "dedupe_key": "deploy:main", "link": "https://example.test/runs/1", "details": "{\"run\": 1, \"stage\": \"deploy\"}"}"#;
+    let answer = answered(run_action(&fx, "alert_raise", Some(message))).await;
+
+    assert_eq!(
+        answer.sentence, None,
+        "Carbon Forge ADR-0228 D5: {answer:?}"
+    );
+    let raises = alert_calls(&fx, "alerts.raise");
+    assert_eq!(raises.len(), 1, "one raise: {:?}", fx.calls());
+    let sent = &raises[0];
+    assert_eq!(sent["source"].as_str(), Some("aegis"));
+    assert_eq!(sent["severity"].as_str(), Some("high"));
+    assert_eq!(sent["subject"].as_str(), Some("The nightly deploy failed"));
+    assert_eq!(sent["dedupe_key"].as_str(), Some("deploy:main"));
+    assert_eq!(sent["link"].as_str(), Some("https://example.test/runs/1"));
+    assert_eq!(
+        sent["details"],
+        json!({ "run": 1, "stage": "deploy" }),
+        "details are sent as the JSON object they spell, never as a string"
+    );
+    assert_eq!(
+        (answer.git_ref.as_str(), answer.branch.as_str()),
+        ("ALERT-7", "raised"),
+        "the alert's key rides `ref` and the outcome `branch`: {answer:?}"
+    );
+    assert!(
+        answer
+            .diff
+            .as_deref()
+            .is_some_and(|d| d.contains("ALERT-7")),
+        "Carbon Forge's whole answer rides `diff`: {answer:?}"
+    );
+    fx.assert_each_call_is_the_persons_in_the_workspace();
+}
+
+#[tokio::test]
+async fn alert_raise_sends_no_link_or_details_it_was_not_given() {
+    let fx = fixture_answering(|_, answers| {
+        answers.insert(
+            "alerts.raise".to_string(),
+            alert_answer("repeated", "ALERT-7"),
+        );
+    })
+    .await;
+    let message =
+        r#"{"source": "aegis", "severity": "critical", "subject": "Down", "dedupe_key": "up"}"#;
+    let answer = answered(run_action(&fx, "alert_raise", Some(message))).await;
+    assert_eq!(answer.branch, "repeated", "{answer:?}");
+    let sent = &alert_calls(&fx, "alerts.raise")[0];
+    assert!(
+        sent.get("link").is_none() && sent.get("details").is_none(),
+        "an argument the state does not set is not sent: {sent}"
+    );
+}
+
+#[tokio::test]
+async fn alert_resolve_resolves_by_source_and_key_and_answers_not_open_as_an_outcome() {
+    let fx = fixture_answering(|_, answers| {
+        answers.insert(
+            "alerts.resolve".to_string(),
+            Answer::Result(json!({ "result": "not_open" })),
+        );
+    })
+    .await;
+    let message = r#"{"source": "aegis", "dedupe_key": "deploy:main"}"#;
+    let answer = answered(run_action(&fx, "alert_resolve", Some(message))).await;
+    // Nothing open is an outcome, not a failure: a run that resolves after
+    // every success resolves nothing most days.
+    assert_eq!(answer.sentence, None, "{answer:?}");
+    assert_eq!(answer.branch, "not_open", "{answer:?}");
+    let sent = alert_calls(&fx, "alerts.resolve");
+    assert_eq!(
+        sent,
+        vec![json!({ "workspace": WORKSPACE, "source": "aegis", "dedupe_key": "deploy:main" })]
+    );
+    fx.assert_each_call_is_the_persons_in_the_workspace();
+}
+
+#[tokio::test]
+async fn a_refused_raise_answers_carbon_forges_own_sentence() {
+    // Carbon Forge refuses an execution whose attestation did not verify
+    // (ADR-0228 D2, `alert-auth.ts` `grantCallRefusal`); the step fails
+    // with that sentence, so its on_failure transition takes it.
+    let sentence = "alerts.raise from an AEGIS execution needs an execution token whose attestation verified; this one's did not.";
+    let fx = fixture_answering(|_, answers| {
+        answers.insert(
+            "alerts.raise".to_string(),
+            Answer::RemoteError(sentence.to_string()),
+        );
+    })
+    .await;
+    let message = r#"{"source": "aegis", "severity": "high", "subject": "x", "dedupe_key": "k"}"#;
+    let answer = answered(run_action(&fx, "alert_raise", Some(message))).await;
+    assert_eq!(answer.sentence.as_deref(), Some(sentence), "{answer:?}");
+}
+
+#[tokio::test]
+async fn an_alert_step_whose_arguments_do_not_read_sends_nothing() {
+    let fx = fixture().await;
+    for (action, message) in [
+        ("alert_raise", None),
+        ("alert_raise", Some("deploy failed")),
+        (
+            "alert_raise",
+            Some(r#"{"source": "aegis", "severity": "high"}"#),
+        ),
+        (
+            "alert_raise",
+            Some(
+                r#"{"source": "aegis", "severity": "high", "subject": "x", "dedupe_key": "k", "details": "not json"}"#,
+            ),
+        ),
+        ("alert_resolve", Some(r#"{"source": "aegis"}"#)),
+    ] {
+        let answer = answered(run_action(&fx, action, message)).await;
+        assert_eq!(
+            answer.sentence.as_deref(),
+            Some(ALERT_ARGUMENTS),
+            "{action} {message:?} was not refused: {answer:?}"
+        );
+    }
+    assert!(
+        alert_calls(&fx, "alerts.raise").is_empty()
+            && alert_calls(&fx, "alerts.resolve").is_empty(),
+        "an alert step that did not read was sent"
     );
 }

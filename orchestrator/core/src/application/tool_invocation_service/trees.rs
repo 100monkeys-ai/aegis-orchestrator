@@ -195,6 +195,55 @@ const DEPLOY_NO_RUN_GRACE_SECONDS: u64 = 300;
 /// `deploy-wait-arguments-2026-10-17`).
 const DEPLOY_WAIT_ARGUMENTS: &str = "archive_deploy_wait takes a cut name, or a JSON object {\"cut\": ..., \"timeout_seconds\": ..., \"no_run_grace_seconds\": ...}; nothing was waited for";
 
+/// The refusal of an alert step whose arguments do not read (Carbon Forge
+/// ADR-0228 D5); nothing is sent to Carbon Forge.
+const ALERT_ARGUMENTS: &str = "alert_raise takes source, severity, subject and dedupe_key, and optionally link and details (a JSON object); alert_resolve takes source and dedupe_key; nothing was sent";
+
+/// The arguments of an `alert_raise` or `alert_resolve` step (Carbon Forge
+/// ADR-0228 D5), as Carbon Forge's `alerts.raise` and `alerts.resolve`
+/// take them, or `None` for a `message` that does not read.
+///
+/// The state's arguments ride the step's `message` as one JSON object of
+/// strings, since the proto is not changed. An argument the state does not
+/// set, or sets empty, is not sent. `details`, a string in the state, is
+/// sent as the JSON object it spells; anything else in it does not read.
+/// The severity, the lengths and the link are Carbon Forge's to judge,
+/// whose refusal the step answers in its own words.
+fn alert_arguments(action: &str, message: &str) -> Option<serde_json::Map<String, Value>> {
+    let given: serde_json::Map<String, Value> = serde_json::from_str(message).ok()?;
+    let (required, optional): (&[&str], &[&str]) = match action {
+        "alert_raise" => (
+            &["source", "severity", "subject", "dedupe_key"],
+            &["link", "details"],
+        ),
+        "alert_resolve" => (&["source", "dedupe_key"], &[]),
+        _ => return None,
+    };
+    let text = |key: &str| {
+        given
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|v| !v.trim().is_empty())
+    };
+    let mut sent = serde_json::Map::new();
+    for key in required {
+        sent.insert((*key).to_string(), json!(text(key)?));
+    }
+    for key in optional {
+        let Some(value) = text(key) else { continue };
+        let value = if *key == "details" {
+            match serde_json::from_str::<Value>(value).ok()? {
+                object @ Value::Object(_) => object,
+                _ => return None,
+            }
+        } else {
+            json!(value)
+        };
+        sent.insert((*key).to_string(), value);
+    }
+    Some(sent)
+}
+
 /// The arguments of one `archive_deploy_wait` (AEGIS ADR-149 C2, Update
 /// `deploy-wait-arguments-2026-10-17`).
 ///
@@ -1288,6 +1337,54 @@ impl ToolInvocationService {
                     Err(e) => refused_or_failed(e, answer),
                 }
             }
+            // Carbon Forge ADR-0228 D2, D5: an alert raised or resolved in the
+            // run's workspace with its execution token, never gated; the
+            // alert's key rides `ref`, the outcome (raised, repeated,
+            // resolved or not_open) `branch`, and Carbon Forge's whole answer
+            // `diff`. Nothing open to resolve is an outcome, not a refusal.
+            "alert_raise" | "alert_resolve" => {
+                let Some(arguments) = message.and_then(|m| alert_arguments(action, m)) else {
+                    return Ok(RepositoryActionAnswer {
+                        sentence: Some(ALERT_ARGUMENTS.to_string()),
+                        ..answer
+                    });
+                };
+                let tool = if action == "alert_raise" {
+                    "alerts.raise"
+                } else {
+                    "alerts.resolve"
+                };
+                match self
+                    .carbon_forge(
+                        tree.run,
+                        tenant_id,
+                        &tree.acting,
+                        &tree.tree.workspace,
+                        tool,
+                        Value::Object(arguments),
+                    )
+                    .await
+                {
+                    Ok(answered) => {
+                        tracing::info!(
+                            workflow_execution_id = %tree.run,
+                            tool = %tool,
+                            result = %answered.get("result").cloned().unwrap_or_default(),
+                            "A run raised or resolved an alert in its workspace"
+                        );
+                        Ok(RepositoryActionAnswer {
+                            git_ref: answered
+                                .get("alert")
+                                .and_then(|alert| string_of(alert, "key"))
+                                .unwrap_or_default(),
+                            branch: string_of(&answered, "result").unwrap_or_default(),
+                            diff: Some(answered.to_string()),
+                            ..answer
+                        })
+                    }
+                    Err(e) => refused_or_failed(e, answer),
+                }
+            }
             "tree_land" => {
                 let message = message
                     .filter(|m| !m.trim().is_empty())
@@ -1347,7 +1444,7 @@ impl ToolInvocationService {
             }
             other => Ok(RepositoryActionAnswer {
                 sentence: Some(format!(
-                    "unknown tree action '{other}': expected tree_diff, tree_write, drift_report, tree_land, tree_cut, archive_render, archive_push or archive_deploy_wait"
+                    "unknown tree action '{other}': expected tree_diff, tree_write, drift_report, tree_land, tree_cut, archive_render, archive_push, archive_deploy_wait, alert_raise or alert_resolve"
                 )),
                 ..answer
             }),

@@ -1397,7 +1397,8 @@ impl ToolInvocationService {
     ) -> Result<RepositoryActionAnswer, RepositoryActionError> {
         // AEGIS ADR-147 C3: carbon-forge's steps on the run's Carbon Forge
         // tree ride the same step, as do the cut, the render and the push of
-        // AEGIS ADR-149 C1, C2.
+        // AEGIS ADR-149 C1, C2, and an alert raised or resolved in its
+        // workspace (Carbon Forge ADR-0228 D5).
         if matches!(
             action,
             "tree_diff"
@@ -1408,6 +1409,8 @@ impl ToolInvocationService {
                 | "archive_render"
                 | "archive_push"
                 | "archive_deploy_wait"
+                | "alert_raise"
+                | "alert_resolve"
         ) {
             return self.run_tree_action(tenant_id, run, action, message).await;
         }

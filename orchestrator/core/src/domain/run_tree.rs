@@ -147,6 +147,11 @@ pub const CARBON_FORGE_ACTION_TOOLS: &[(ActionName, &[&str])] = &[
     (ActionName::ArchiveRender, &["archives.render"]),
     (ActionName::ArchivePush, &["archives.push"]),
     (ActionName::ArchiveDeployWait, &["archives.deploy_status"]),
+    // Carbon Forge ADR-0228 D2: an alert raised or resolved in the run's
+    // workspace, admitted there only for an execution whose attestation
+    // verified.
+    (ActionName::AlertRaise, &["alerts.raise"]),
+    (ActionName::AlertResolve, &["alerts.resolve"]),
 ];
 
 /// The refusal of a start naming a tree on a node that cannot materialize
