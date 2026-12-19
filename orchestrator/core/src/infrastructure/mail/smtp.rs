@@ -17,6 +17,25 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 /// The name the client gives in `EHLO`.
 const EHLO_NAME: &str = "localhost";
 
+/// What a failed SMTP connection says. A timeout is what a provider that
+/// drops outbound SMTP produces (the production members drop 465 and 587
+/// alike), so it says the port is blocked from this host and names the
+/// host; it names no other port, which would be blocked too. A refused
+/// connection is the server's answer, not a blocked port.
+fn connect_failure(host: &str, port: u16, e: &std::io::Error) -> String {
+    let failed = format!("connect to {host}:{port} failed: {e}");
+    if e.kind() != std::io::ErrorKind::TimedOut {
+        return failed;
+    }
+    let this_host = hostname::get()
+        .map(|h| h.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "unnamed".to_string());
+    format!(
+        "{failed}; outbound SMTP to port {port} is blocked from this host ({this_host}), \
+         so this mailbox cannot send from here"
+    )
+}
+
 /// Run the SMTP session with `settings`, authenticating by `auth`, over
 /// the endpoint the connector admitted.
 pub async fn check(
@@ -55,7 +74,7 @@ pub(super) async fn open(
     let stream = connector.connect(admitted).await.map_err(|e| {
         failure(
             MailProtocol::Smtp,
-            &format!("connect to {host}:{} failed: {e}", settings.smtp_port),
+            &connect_failure(host, settings.smtp_port, &e),
             &secrets,
         )
     })?;
