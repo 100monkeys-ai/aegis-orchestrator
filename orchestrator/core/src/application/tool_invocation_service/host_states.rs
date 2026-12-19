@@ -323,6 +323,9 @@ impl ToolInvocationService {
                 .provider_state_run(tenant, run, &args, action == "provider_state_plan")
                 .await;
         }
+        if action == "agent_create" {
+            return self.agent_create_run(tenant, run, &args).await;
+        }
         if action == "workflow_create" {
             return self.workflow_create_run(tenant, run, &args).await;
         }
@@ -1246,6 +1249,110 @@ fn workflow_create_answer(answer: Value) -> HostActionAnswer {
     }
 }
 
+impl ToolInvocationService {
+    /// A run's `agent_create` (AEGIS ADR-142, Update of 2026-12-16): the
+    /// manifest `manifest` registered in the run's tenant, as the run's
+    /// person, through `aegis.agent.create`'s own path. It waits at the
+    /// approval gate as that tool, gated exactly as the tool is; on the
+    /// person's approval the gate runs the stored call. A manifest the tool
+    /// does not deploy fails the step with the tool's own reason.
+    async fn agent_create_run(
+        &self,
+        tenant: &TenantId,
+        run: uuid::Uuid,
+        args: &serde_json::Map<String, Value>,
+    ) -> HostActionAnswer {
+        let Some(manifest) = args
+            .get("manifest")
+            .and_then(Value::as_str)
+            .filter(|m| !m.trim().is_empty())
+        else {
+            return HostActionAnswer::refused("`manifest` is required");
+        };
+        let Some(executions) = self.workflow_execution_repo.as_ref() else {
+            return HostActionAnswer::refused("the workflow execution store is not configured");
+        };
+        let person = match executions
+            .find_by_id_for_tenant(tenant, crate::domain::execution::ExecutionId(run))
+            .await
+        {
+            Ok(Some(execution)) => execution.initiating_user_sub.clone().unwrap_or_default(),
+            Ok(None) => return HostActionAnswer::refused(format!("no workflow run {run}")),
+            Err(e) => return HostActionAnswer::refused(e.to_string()),
+        };
+        let arguments = json!({ "manifest_yaml": manifest });
+        let register = || async {
+            let scope = TenantScope::new(
+                tenant.clone(),
+                crate::domain::iam::IdentityKind::ServiceAccount {
+                    client_id: format!("workflow_run:{run}"),
+                },
+            );
+            let mut call = arguments.clone();
+            match self
+                .invoke_aegis_agent_create_tool(&mut call, &scope, None)
+                .await?
+            {
+                ToolInvocationResult::Direct(answer) => Ok(answer),
+                _ => Err(SealSessionError::InternalError(
+                    "aegis.agent.create answered no result".to_string(),
+                )),
+            }
+        };
+        let outcome = self
+            .land_at_gate(
+                tenant,
+                crate::domain::execution::ExecutionId(run),
+                &person,
+                "aegis.agent.create",
+                arguments.clone(),
+                register,
+            )
+            .await;
+        match outcome {
+            Ok(super::storage::GatedLanding::Landed(answer)) => agent_create_answer(answer),
+            Ok(super::storage::GatedLanding::NotApproved(sentence)) => HostActionAnswer::refused(
+                sentence.replace("nothing was landed", "nothing was registered"),
+            ),
+            Err(e) => HostActionAnswer::refused(e.to_string()),
+        }
+    }
+}
+
+/// `aegis.agent.create`'s answer as the step's: done when it deployed, else
+/// failed with the tool's own reason (its errors, or its conflict's error).
+fn agent_create_answer(answer: Value) -> HostActionAnswer {
+    if answer.get("deployed").and_then(Value::as_bool) == Some(true) {
+        return HostActionAnswer {
+            ok: true,
+            result: answer,
+            sentence: None,
+        };
+    }
+    let reasons: Vec<String> = answer
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(|errors| {
+            errors
+                .iter()
+                .filter_map(|e| e.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let sentence = if !reasons.is_empty() {
+        reasons.join("; ")
+    } else if let Some(error) = answer.get("error").and_then(Value::as_str) {
+        error.to_string()
+    } else {
+        "the agent was not registered".to_string()
+    };
+    HostActionAnswer {
+        ok: false,
+        result: answer,
+        sentence: Some(sentence),
+    }
+}
+
 #[cfg(test)]
 mod host_action_tests {
     use super::*;
@@ -1307,6 +1414,7 @@ mod host_action_tests {
             ("tool_call", true),
             ("provider_state_plan", false),
             ("provider_state_apply", true),
+            ("agent_create", true),
             ("workflow_create", false),
         ] {
             let action = ActionName::from_literal(name).expect(name);

@@ -3,7 +3,7 @@ kind: Workflow
 metadata:
   name: "skill-import"
   version: "1.0.0"
-  description: "Import a community SKILL.md definition and compose an AEGIS agent manifest from it for you to register"
+  description: "Import a community SKILL.md definition, compose an AEGIS agent manifest from it and register the agent on your approval"
   labels:
     category: "agent-management"
     pattern: "import-pipeline"
@@ -123,41 +123,76 @@ spec:
         Output ONLY the complete YAML manifest, no commentary.
       transitions:
         - condition: always
+          target: REVIEW
+
+    # A community skill is registered only on your word: you read the
+    # composed manifest here, and an answer other than approve, or none
+    # within the hour, registers nothing.
+    REVIEW:
+      kind: Human
+      prompt: |
+        A community skill has been imported and converted to an AEGIS agent manifest.
+
+        Source: {{input.skill_url}}
+
+        Composed manifest:
+        {{{COMPOSE_MANIFEST.output}}}
+
+        Approve to register this agent, or reject to discard it.
+        Respond: approve / reject
+      default_response: "reject"
+      timeout: 3600s
+      transitions:
+        - condition: input_equals
+          value: "approve"
+          target: REGISTER
+        - condition: input_equals
+          value: "reject"
+          target: REJECTED
+          feedback: "{{human.feedback}}"
+
+    # The run registers the composed manifest as its own step, as you, in
+    # your tenant, through aegis.agent.create's own path and its gate.
+    REGISTER:
+      kind: Action
+      action: agent_create
+      args:
+        manifest: "{{{COMPOSE_MANIFEST.output}}}"
+      transitions:
+        - condition: on_success
           target: COMPLETE
+        - condition: on_failure
+          target: NOT_REGISTERED
 
-    # REVIEW:
-    #   kind: Human
-    #   prompt: |
-    #     A community skill has been imported and converted to an AEGIS agent manifest.
-    #
-    #     Source: {{input.skill_url}}
-    #
-    #     Composed manifest:
-    #     {{COMPOSE_MANIFEST.output}}
-    #
-    #     Approve to register this agent, or reject to discard.
-    #     Respond: approve / reject
-    #   default_response: "reject"
-    #   timeout: 3600s
-    #   transitions:
-    #     - condition: input_equals
-    #       value: "approve"
-    #       target: COMPLETE
-    #     - condition: input_equals
-    #       value: "reject"
-    #       target: REJECTED
-    #       feedback: "{{human.feedback}}"
-
-    # The composed manifest is the run's answer: the person registers it
-    # with `aegis agent deploy <file>` after reading it.
     COMPLETE:
       kind: Action
       action: update_blackboard
       args:
-        outcome: "composed"
+        outcome: "registered"
         source: "{{input.skill_url}}"
+        name: "{{REGISTER.output.result.name}}"
+        version: "{{REGISTER.output.result.version}}"
+      transitions: []
+
+    # Not registered: refused at the gate, or the manifest was not deployed.
+    # The composed manifest stays in the run's answer with the reason.
+    NOT_REGISTERED:
+      kind: Action
+      action: update_blackboard
+      args:
+        outcome: "not_registered"
+        source: "{{input.skill_url}}"
+        sentence: "{{{REGISTER.output.sentence}}}"
         manifest: "{{{COMPOSE_MANIFEST.output}}}"
-        next_step: "Read the manifest, save it to a file and register it with: aegis agent deploy <file>"
+      transitions: []
+
+    REJECTED:
+      kind: Action
+      action: update_blackboard
+      args:
+        outcome: "rejected"
+        source: "{{input.skill_url}}"
+        reason: "{{state.feedback}}"
       transitions: []
 
     FAILED:
@@ -167,11 +202,3 @@ spec:
         outcome: "failed"
         reason: "{{{state.feedback}}}"
       transitions: []
-
-    # REJECTED:
-    #   kind: Action
-    #   action: update_blackboard
-    #   args:
-    #     outcome: "rejected"
-    #     reason: "{{state.feedback}}"
-    #   transitions: []

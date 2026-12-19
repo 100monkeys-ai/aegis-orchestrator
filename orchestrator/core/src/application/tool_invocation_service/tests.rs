@@ -4967,6 +4967,7 @@ async fn list_tools_does_not_duplicate_when_dispatchers_present() {
 // of gateway health.
 // ============================================================================
 
+mod agent_create_action;
 mod edge_hub_tools;
 mod provider_state_tools;
 mod registration_card_conversation;

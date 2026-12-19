@@ -363,3 +363,57 @@ fn the_mapper_sends_image_generate_as_kind_action_with_its_args_templates() {
         "{error:#}"
     );
 }
+
+// `agent_create` (AEGIS ADR-142 A2, its Update of 2026-12-16): the run
+// registers an agent manifest as its person; gated as `aegis.agent.create`.
+
+#[test]
+fn agent_create_parses_with_its_manifest_and_round_trips() {
+    let workflow = parse(&manifest(
+        "agent_create",
+        &[("manifest", "{{{COMPOSE_MANIFEST.output}}}")],
+        None,
+    ));
+    let kind = step_kind(&workflow);
+    assert_eq!(kind["kind"], "Action", "{kind}");
+    assert_eq!(kind["action"], "agent_create", "{kind}");
+    assert_eq!(kind["args"]["manifest"], "{{{COMPOSE_MANIFEST.output}}}");
+
+    let yaml = WorkflowParser::to_yaml(&workflow).expect("the workflow serialises to YAML");
+    assert!(yaml.contains("action: agent_create"), "{yaml}");
+    assert_eq!(step_kind(&parse(&yaml)), kind, "round-trips: {yaml}");
+}
+
+#[test]
+fn agent_create_without_a_manifest_is_refused() {
+    let sentence = refusal(&manifest("agent_create", &[], None));
+    assert!(
+        sentence.contains("action 'agent_create' needs the argument 'manifest'"),
+        "{sentence}"
+    );
+}
+
+#[test]
+fn agent_create_takes_only_its_manifest() {
+    let sentence = refusal(&manifest(
+        "agent_create",
+        &[("manifest", "kind: Agent"), ("force", "true")],
+        None,
+    ));
+    assert!(
+        sentence.contains("action 'agent_create' takes manifest; 'force' is not one"),
+        "{sentence}"
+    );
+}
+
+#[test]
+fn agent_create_is_in_the_list_of_actions_and_touches_the_world() {
+    use aegis_orchestrator_core::domain::workflow::ActionName;
+    let sentence = refusal(&manifest("agent_register", &[], None));
+    assert!(
+        sentence.contains("provider_state_apply, agent_create"),
+        "{sentence}"
+    );
+    let action = ActionName::from_literal("agent_create").expect("agent_create is an action");
+    assert!(action.touches_the_world());
+}

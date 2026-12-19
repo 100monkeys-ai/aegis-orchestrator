@@ -1644,6 +1644,10 @@ pub enum ActionName {
     /// object's difference, stopping at the first that fails; waits at the
     /// approval gate as the run's person (AEGIS ADR-157 D11).
     ProviderStateApply,
+    /// Registers the agent manifest `manifest` in the run's tenant, as the
+    /// run's person, through `aegis.agent.create`'s own path; waits at the
+    /// approval gate as that tool (AEGIS ADR-142, Update of 2026-12-16).
+    AgentCreate,
     /// Judges the workflow manifest of `request`, `aegis.workflow.create`'s
     /// arguments as one JSON object, and registers it in the run's tenant
     /// when its judges pass it: the step of the run that tool starts.
@@ -1691,7 +1695,7 @@ pub enum ActionNeed {
 
 impl ActionName {
     /// Every action, in the order the refusal lists them.
-    pub const ALL: [ActionName; 24] = [
+    pub const ALL: [ActionName; 25] = [
         ActionName::UpdateBlackboard,
         ActionName::RepositoryDiff,
         ActionName::RepositoryCommit,
@@ -1715,6 +1719,7 @@ impl ActionName {
         ActionName::ToolCall,
         ActionName::ProviderStatePlan,
         ActionName::ProviderStateApply,
+        ActionName::AgentCreate,
         ActionName::WorkflowCreate,
     ];
 
@@ -1744,6 +1749,7 @@ impl ActionName {
             ActionName::ToolCall => "tool_call",
             ActionName::ProviderStatePlan => "provider_state_plan",
             ActionName::ProviderStateApply => "provider_state_apply",
+            ActionName::AgentCreate => "agent_create",
             ActionName::WorkflowCreate => "workflow_create",
         }
     }
@@ -1824,6 +1830,7 @@ impl ActionName {
             ActionName::ProviderStatePlan | ActionName::ProviderStateApply => {
                 ActionArguments::Required(&["name"])
             }
+            ActionName::AgentCreate => ActionArguments::Required(&["manifest"]),
             ActionName::WorkflowCreate => ActionArguments::Required(&["request"]),
         }
     }
@@ -1854,6 +1861,7 @@ impl ActionName {
             | ActionName::ToolCall
             | ActionName::ProviderStatePlan
             | ActionName::ProviderStateApply
+            | ActionName::AgentCreate
             | ActionName::WorkflowCreate => ActionNeed::Nothing,
         }
     }
@@ -1887,6 +1895,7 @@ impl ActionName {
                 | ActionName::EdgeDaemonRelease
                 | ActionName::ToolCall
                 | ActionName::ProviderStateApply
+                | ActionName::AgentCreate
         )
     }
 

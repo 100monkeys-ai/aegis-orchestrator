@@ -1598,6 +1598,95 @@ mod tests {
             .map(|t| t.target.as_str().to_string())
     }
 
+    /// AEGIS ADR-142 A2, its Update of 2026-12-16: `skill-import` registers
+    /// the manifest it composed as its own step, `agent_create`, only after
+    /// the person approves it at REVIEW (a community skill is never
+    /// registered unread); a refused or failed registration ends the run
+    /// with its reason, never as registered.
+    #[test]
+    fn skill_import_registers_the_composed_manifest_through_agent_create() {
+        use aegis_orchestrator_core::domain::workflow::StateKind;
+        let raw: serde_yaml::Value = serde_yaml::from_str(SKILL_IMPORT_WORKFLOW_TEMPLATE).unwrap();
+        let states = &raw["spec"]["states"];
+        let compose_next: Vec<&str> = states["COMPOSE_MANIFEST"]["transitions"]
+            .as_sequence()
+            .expect("COMPOSE_MANIFEST has transitions")
+            .iter()
+            .filter_map(|t| t["target"].as_str())
+            .collect();
+        assert_eq!(
+            compose_next,
+            vec!["REVIEW"],
+            "COMPOSE_MANIFEST goes on to the person's REVIEW"
+        );
+        assert_eq!(states["REVIEW"]["kind"].as_str(), Some("Human"));
+        assert_eq!(
+            states["REVIEW"]["default_response"].as_str(),
+            Some("reject")
+        );
+        let review: Vec<(&str, &str)> = states["REVIEW"]["transitions"]
+            .as_sequence()
+            .expect("REVIEW has transitions")
+            .iter()
+            .map(|t| {
+                (
+                    t["value"].as_str().unwrap_or_default(),
+                    t["target"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            review,
+            vec![("approve", "REGISTER"), ("reject", "REJECTED")],
+            "only the person's approve reaches REGISTER"
+        );
+        assert_eq!(
+            states["REGISTER"]["args"]["manifest"].as_str(),
+            Some("{{{COMPOSE_MANIFEST.output}}}"),
+            "REGISTER registers the composed manifest as it was composed"
+        );
+        let routes: Vec<(&str, &str)> = states["REGISTER"]["transitions"]
+            .as_sequence()
+            .expect("REGISTER has transitions")
+            .iter()
+            .map(|t| {
+                (
+                    t["condition"].as_str().unwrap_or_default(),
+                    t["target"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            routes,
+            vec![("on_success", "COMPLETE"), ("on_failure", "NOT_REGISTERED")]
+        );
+        assert_eq!(
+            states["COMPLETE"]["args"]["outcome"].as_str(),
+            Some("registered")
+        );
+        assert_eq!(
+            states["NOT_REGISTERED"]["args"]["sentence"].as_str(),
+            Some("{{{REGISTER.output.sentence}}}")
+        );
+
+        let workflow =
+            aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser::parse_yaml(
+                SKILL_IMPORT_WORKFLOW_TEMPLATE,
+            )
+            .unwrap_or_else(|e| panic!("skill-import does not parse: {e}"));
+        let register = workflow
+            .spec
+            .states
+            .iter()
+            .find(|(name, _)| name.as_str() == "REGISTER")
+            .map(|(_, state)| state)
+            .expect("skill-import has a REGISTER state");
+        match &register.kind {
+            StateKind::Action { action, .. } => assert_eq!(action.as_str(), "agent_create"),
+            other => panic!("REGISTER is not an Action: {other:?}"),
+        }
+    }
+
     /// Regression test for the built-in `skill-import` workflow ending in
     /// FAILED on every run (AEGIS ADR-017, Update of 2026-10-02): its
     /// validation state asked its agent for `quality_score`, while the worker
