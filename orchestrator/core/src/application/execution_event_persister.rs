@@ -348,6 +348,23 @@ mod tests {
 
     #[async_trait]
     impl WorkflowExecutionRepository for RecordingRepo {
+        async fn add_running_state(
+            &self,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _execution_id: crate::domain::execution::ExecutionId,
+            _state: &crate::domain::workflow::StateName,
+        ) -> Result<(), crate::domain::repository::RepositoryError> {
+            Ok(())
+        }
+
+        async fn remove_running_state(
+            &self,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _execution_id: crate::domain::execution::ExecutionId,
+            _state: &crate::domain::workflow::StateName,
+        ) -> Result<(), crate::domain::repository::RepositoryError> {
+            Ok(())
+        }
         async fn save_for_tenant(
             &self,
             _tenant_id: &TenantId,

@@ -147,6 +147,10 @@ pub struct WorkflowStateYaml {
     /// `failed`. Only a state with `transitions: []` may say `failed`.
     #[serde(default, skip_serializing_if = "StateOutcome::is_completed")]
     pub outcome: StateOutcome,
+    /// The states this one needs: it starts once every one of them has
+    /// succeeded, and no transition enters it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -478,6 +482,15 @@ impl WorkflowParser {
                 .map(Self::convert_transition)
                 .collect::<Result<Vec<_>, _>>()?;
 
+            let needs = state_yaml
+                .needs
+                .into_iter()
+                .map(|needed| {
+                    StateName::new(needed)
+                        .map_err(|e| WorkflowParseError::ValidationError(e.to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
             states.insert(
                 state_name,
                 WorkflowState {
@@ -486,6 +499,7 @@ impl WorkflowParser {
                     timeout: state_yaml.timeout,
                     max_state_visits: state_yaml.max_state_visits,
                     outcome: state_yaml.outcome,
+                    needs,
                 },
             );
         }
@@ -786,6 +800,11 @@ impl WorkflowParser {
                     timeout: state.timeout,
                     max_state_visits: state.max_state_visits,
                     outcome: state.outcome,
+                    needs: state
+                        .needs
+                        .iter()
+                        .map(|needed| needed.as_str().to_string())
+                        .collect(),
                 },
             );
         }
@@ -1655,5 +1674,139 @@ spec:
     fn an_unknown_outcome_is_refused() {
         let yaml = A_FAILED_END.replace("outcome: failed", "outcome: aborted");
         assert!(WorkflowParser::parse_yaml(&yaml).is_err());
+    }
+
+    // AEGIS ADR-015, Update of 2026-12-19 (`needs`): a state may name the
+    // states it needs; registration refuses an unknown or self name, a
+    // cycle, `needs` on the initial state and a transition into such a state.
+    const A_DIAMOND: &str = r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: diamond
+  version: "1.0.0"
+spec:
+  initial_state: A
+  states:
+    A:
+      kind: ContainerRun
+      name: a
+      image: "alpine:3.20"
+      command: ["true"]
+      transitions: []
+    B:
+      kind: ContainerRun
+      name: b
+      image: "alpine:3.20"
+      command: ["true"]
+      needs: [A]
+      transitions: []
+    C:
+      kind: ContainerRun
+      name: c
+      image: "alpine:3.20"
+      command: ["true"]
+      needs: [A]
+      transitions: []
+    D:
+      kind: ContainerRun
+      name: d
+      image: "alpine:3.20"
+      command: ["true"]
+      needs: [B, C]
+      transitions: []
+"#;
+
+    fn needs_refusal(yaml: &str) -> String {
+        WorkflowParser::parse_yaml(yaml)
+            .expect_err("the manifest is refused")
+            .to_string()
+    }
+
+    #[test]
+    fn a_state_names_the_states_it_needs() {
+        let workflow = WorkflowParser::parse_yaml(A_DIAMOND).expect("a diamond parses");
+        let d = StateName::new("D").expect("state name");
+        let needs: Vec<&str> = workflow.spec.states[&d]
+            .needs
+            .iter()
+            .map(|n| n.as_str())
+            .collect();
+        assert_eq!(needs, vec!["B", "C"]);
+        let a = StateName::new("A").expect("state name");
+        assert!(workflow.spec.states[&a].needs.is_empty());
+    }
+
+    #[test]
+    fn needs_survives_a_round_trip_and_is_not_written_when_empty() {
+        let workflow = WorkflowParser::parse_yaml(A_DIAMOND).expect("parses");
+        let yaml = WorkflowParser::to_yaml(&workflow).expect("serialises");
+        assert_eq!(yaml.matches("needs:").count(), 3, "{yaml}");
+        let again = WorkflowParser::parse_yaml(&yaml).expect("re-parses");
+        let d = StateName::new("D").expect("state name");
+        assert_eq!(again.spec.states[&d].needs.len(), 2);
+    }
+
+    #[test]
+    fn needs_naming_an_unknown_state_is_refused() {
+        let yaml = A_DIAMOND.replace("needs: [B, C]", "needs: [B, NOPE]");
+        assert!(
+            needs_refusal(&yaml)
+                .contains("state 'D' needs 'NOPE', which is not a state of this workflow"),
+            "{}",
+            needs_refusal(&yaml)
+        );
+    }
+
+    #[test]
+    fn a_state_that_needs_itself_is_refused() {
+        let yaml = A_DIAMOND.replace("needs: [B, C]", "needs: [B, D]");
+        assert!(
+            needs_refusal(&yaml).contains("state 'D' needs itself"),
+            "{}",
+            needs_refusal(&yaml)
+        );
+    }
+
+    #[test]
+    fn a_cycle_of_needs_is_refused_and_quoted() {
+        let yaml = A_DIAMOND
+            .replace("      needs: [A]\n      transitions: []\n    C:", "      needs: [C]\n      transitions: []\n    C:")
+            .replace("      name: c\n      image: \"alpine:3.20\"\n      command: [\"true\"]\n      needs: [A]", "      name: c\n      image: \"alpine:3.20\"\n      command: [\"true\"]\n      needs: [B]");
+        let refusal = needs_refusal(&yaml);
+        assert!(
+            refusal.contains("the needs of states form a cycle: B → C → B")
+                || refusal.contains("the needs of states form a cycle: C → B → C"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn the_initial_state_cannot_name_needs() {
+        let yaml = A_DIAMOND.replace(
+            "      name: a\n      image: \"alpine:3.20\"\n      command: [\"true\"]\n",
+            "      name: a\n      image: \"alpine:3.20\"\n      command: [\"true\"]\n      needs: [B]\n",
+        );
+        assert!(
+            needs_refusal(&yaml)
+                .contains("state 'A' is the initial state, so it cannot name needs"),
+            "{}",
+            needs_refusal(&yaml)
+        );
+    }
+
+    #[test]
+    fn a_transition_into_a_state_with_needs_is_refused() {
+        let yaml = A_DIAMOND.replacen(
+            "      transitions: []\n    B:",
+            "      transitions:\n        - condition: always\n          target: D\n    B:",
+            1,
+        );
+        assert!(
+            needs_refusal(&yaml).contains(
+                "state 'D' is started by its needs; remove the transition into it from state 'A'"
+            ),
+            "{}",
+            needs_refusal(&yaml)
+        );
     }
 }

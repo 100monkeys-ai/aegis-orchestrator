@@ -1408,6 +1408,23 @@ mod tests {
 
     #[async_trait]
     impl WorkflowExecutionRepository for FailingAppendRepo {
+        async fn add_running_state(
+            &self,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _execution_id: crate::domain::execution::ExecutionId,
+            _state: &crate::domain::workflow::StateName,
+        ) -> Result<(), crate::domain::repository::RepositoryError> {
+            Ok(())
+        }
+
+        async fn remove_running_state(
+            &self,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _execution_id: crate::domain::execution::ExecutionId,
+            _state: &crate::domain::workflow::StateName,
+        ) -> Result<(), crate::domain::repository::RepositoryError> {
+            Ok(())
+        }
         async fn find_tenant_id_by_execution(
             &self,
             _id: ExecutionId,
@@ -1692,6 +1709,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
         states.insert(
@@ -1706,6 +1724,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
 

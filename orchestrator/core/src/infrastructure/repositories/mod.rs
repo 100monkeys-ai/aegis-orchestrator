@@ -1100,8 +1100,59 @@ impl crate::domain::repository::WorkflowExecutionRepository
             if stored.workload_initiator.is_none() {
                 stored.workload_initiator = previous.workload_initiator.clone();
             }
+            // Running states are written by add and remove alone, as the
+            // Postgres repository's upsert keeps them.
+            stored.running_states = previous.running_states.clone();
+        }
+        if matches!(
+            stored.status,
+            crate::domain::execution::ExecutionStatus::Completed
+                | crate::domain::execution::ExecutionStatus::Failed
+                | crate::domain::execution::ExecutionStatus::Cancelled
+        ) {
+            stored.running_states.clear();
         }
         tenant_executions.insert(execution.id, stored);
+        Ok(())
+    }
+
+    async fn add_running_state(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: crate::domain::execution::ExecutionId,
+        state: &crate::domain::workflow::StateName,
+    ) -> Result<(), RepositoryError> {
+        let mut executions = self.executions.write().unwrap();
+        if let Some(execution) = executions
+            .get_mut(tenant_id)
+            .and_then(|tenant| tenant.get_mut(&execution_id))
+        {
+            let ended = matches!(
+                execution.status,
+                crate::domain::execution::ExecutionStatus::Completed
+                    | crate::domain::execution::ExecutionStatus::Failed
+                    | crate::domain::execution::ExecutionStatus::Cancelled
+            );
+            if !ended && !execution.running_states.contains(state) {
+                execution.running_states.push(state.clone());
+            }
+        }
+        Ok(())
+    }
+
+    async fn remove_running_state(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: crate::domain::execution::ExecutionId,
+        state: &crate::domain::workflow::StateName,
+    ) -> Result<(), RepositoryError> {
+        let mut executions = self.executions.write().unwrap();
+        if let Some(execution) = executions
+            .get_mut(tenant_id)
+            .and_then(|tenant| tenant.get_mut(&execution_id))
+        {
+            execution.running_states.retain(|running| running != state);
+        }
         Ok(())
     }
 
@@ -1767,6 +1818,7 @@ mod tests {
             last_transition_at: chrono::DateTime::from_timestamp(started_secs, 0).unwrap(),
             initiating_user_sub: None,
             initiating_identity_kind: None,
+            running_states: Vec::new(),
         }
     }
 

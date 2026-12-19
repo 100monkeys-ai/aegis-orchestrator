@@ -198,6 +198,11 @@ pub struct TemporalWorkflowState {
     #[serde(default, skip_serializing_if = "StateOutcome::is_completed")]
     pub outcome: StateOutcome,
 
+    /// The states this one needs (AEGIS ADR-015, Update of 2026-12-19); sent
+    /// only when it names some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
+
     // Transitions
     pub transitions: Vec<TemporalTransitionRule>,
 }
@@ -273,7 +278,12 @@ impl TemporalWorkflowMapper {
         // Map states
         let mut temporal_states = HashMap::new();
         for (state_name, state) in &workflow.spec.states {
-            let temporal_state = Self::map_workflow_state(state)?;
+            let mut temporal_state = Self::map_workflow_state(state)?;
+            temporal_state.needs = state
+                .needs
+                .iter()
+                .map(|needed| needed.as_str().to_string())
+                .collect();
             temporal_states.insert(state_name.as_str().to_string(), temporal_state);
         }
 
@@ -388,6 +398,7 @@ impl TemporalWorkflowMapper {
                         .map(|h| serde_json::to_value(h).unwrap_or(serde_json::Value::Null)),
                     max_state_visits: state.max_state_visits,
                     outcome: state.outcome,
+                    needs: Vec::new(),
                     transitions,
                 })
             }
@@ -439,6 +450,7 @@ impl TemporalWorkflowMapper {
                 output_handler: None,
                 max_state_visits: state.max_state_visits,
                 outcome: state.outcome,
+                needs: Vec::new(),
                 transitions,
             }),
 
@@ -487,6 +499,7 @@ impl TemporalWorkflowMapper {
                 output_handler: None,
                 max_state_visits: state.max_state_visits,
                 outcome: state.outcome,
+                needs: Vec::new(),
                 transitions,
             }),
 
@@ -536,6 +549,7 @@ impl TemporalWorkflowMapper {
                 output_handler: None,
                 max_state_visits: state.max_state_visits,
                 outcome: state.outcome,
+                needs: Vec::new(),
                 transitions,
             }),
 
@@ -621,6 +635,7 @@ impl TemporalWorkflowMapper {
                         .map(|h| serde_json::to_value(h).unwrap_or(serde_json::Value::Null)),
                     max_state_visits: state.max_state_visits,
                     outcome: state.outcome,
+                    needs: Vec::new(),
                     transitions,
                 })
             }
@@ -701,6 +716,7 @@ impl TemporalWorkflowMapper {
                         .map(|h| serde_json::to_value(h).unwrap_or(serde_json::Value::Null)),
                     max_state_visits: state.max_state_visits,
                     outcome: state.outcome,
+                    needs: Vec::new(),
                     transitions,
                 })
             }
@@ -758,6 +774,7 @@ impl TemporalWorkflowMapper {
                     output_handler: None,
                     max_state_visits: state.max_state_visits,
                     outcome: state.outcome,
+                    needs: Vec::new(),
                     transitions,
                 })
             }
@@ -824,6 +841,7 @@ impl TemporalWorkflowMapper {
                     // Transitions
                     max_state_visits: state.max_state_visits,
                     outcome: state.outcome,
+                    needs: Vec::new(),
                     transitions,
                 })
             }
@@ -1140,6 +1158,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
         states.insert(
@@ -1154,6 +1173,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
 
@@ -1221,6 +1241,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
 
@@ -1283,6 +1304,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
 
@@ -1349,6 +1371,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
 

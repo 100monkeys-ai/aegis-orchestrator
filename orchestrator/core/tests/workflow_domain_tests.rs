@@ -58,6 +58,7 @@ fn single_system_state_spec(state_name: &str) -> WorkflowSpec {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     WorkflowSpec {
@@ -94,6 +95,7 @@ fn two_state_spec(from: &str, to: &str) -> WorkflowSpec {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     states.insert(
@@ -108,6 +110,7 @@ fn two_state_spec(from: &str, to: &str) -> WorkflowSpec {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     WorkflowSpec {
@@ -219,6 +222,7 @@ fn workflow_rejects_missing_initial_state() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -256,6 +260,7 @@ fn workflow_rejects_transition_to_nonexistent_state() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -291,6 +296,7 @@ fn workflow_allows_duplicate_state_name_inserts_overwrite_in_hashmap() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     states.insert(
@@ -305,6 +311,7 @@ fn workflow_allows_duplicate_state_name_inserts_overwrite_in_hashmap() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let wf = Workflow::new(
@@ -541,6 +548,7 @@ fn workflow_validates_all_transition_targets() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     states.insert(
@@ -555,6 +563,7 @@ fn workflow_validates_all_transition_targets() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
 
@@ -1008,6 +1017,7 @@ fn container_run_rejects_empty_name() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1037,6 +1047,7 @@ fn container_run_rejects_empty_image() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1066,6 +1077,7 @@ fn container_run_rejects_empty_command() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1104,6 +1116,7 @@ fn container_run_rejects_non_absolute_mount_path() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1142,6 +1155,7 @@ fn container_run_accepts_valid_mount() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1177,6 +1191,7 @@ fn parallel_container_run_rejects_empty_steps() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1220,6 +1235,7 @@ fn parallel_container_run_rejects_duplicate_step_names() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1266,6 +1282,7 @@ fn parallel_container_run_rejects_non_absolute_step_mount() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1308,6 +1325,7 @@ fn parallel_container_run_rejects_empty_step_image() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1350,6 +1368,7 @@ fn parallel_container_run_rejects_empty_step_command() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1388,6 +1407,7 @@ fn subworkflow_blocking_requires_result_key() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1422,6 +1442,7 @@ fn subworkflow_fire_and_forget_forbids_result_key() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1456,6 +1477,7 @@ fn subworkflow_rejects_empty_workflow_id() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1490,6 +1512,7 @@ fn subworkflow_blocking_with_result_key_accepted() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1523,6 +1546,7 @@ fn subworkflow_fire_and_forget_without_result_key_accepted() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1564,6 +1588,7 @@ fn volume_mount_rejects_undeclared_volume() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1610,6 +1635,7 @@ fn volume_mount_accepts_declared_volume() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1655,6 +1681,7 @@ fn volume_mount_skips_validation_when_no_volumes_declared() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {
@@ -1700,6 +1727,7 @@ fn parallel_container_run_mount_rejects_undeclared_volume() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     let spec = WorkflowSpec {

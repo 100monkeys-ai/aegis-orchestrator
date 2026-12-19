@@ -46,6 +46,23 @@ impl EventListRepo {
 
 #[async_trait]
 impl WorkflowExecutionRepository for EventListRepo {
+    async fn add_running_state(
+        &self,
+        _tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+        _execution_id: aegis_orchestrator_core::domain::execution::ExecutionId,
+        _state: &aegis_orchestrator_core::domain::workflow::StateName,
+    ) -> Result<(), aegis_orchestrator_core::domain::repository::RepositoryError> {
+        Ok(())
+    }
+
+    async fn remove_running_state(
+        &self,
+        _tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+        _execution_id: aegis_orchestrator_core::domain::execution::ExecutionId,
+        _state: &aegis_orchestrator_core::domain::workflow::StateName,
+    ) -> Result<(), aegis_orchestrator_core::domain::repository::RepositoryError> {
+        Ok(())
+    }
     async fn save_for_tenant(
         &self,
         tenant_id: &TenantId,
@@ -200,6 +217,7 @@ fn gated_workflow() -> Workflow {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     states.insert(
@@ -214,6 +232,7 @@ fn gated_workflow() -> Workflow {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     Workflow::new(

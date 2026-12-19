@@ -1164,6 +1164,9 @@ async fn list_workflow_executions(
             if let Some(state) = execution.current_state.as_deref() {
                 println!("  State:        {state}");
             }
+            if execution.running_states.len() > 1 {
+                println!("  Running:      {}", execution.running_states.join(", "));
+            }
             if let Some(started) = execution.started_at.as_deref() {
                 println!("  Started:      {started}");
             }
@@ -1287,6 +1290,9 @@ async fn get_workflow_execution(
     println!("  Status: {}", execution.status);
     if let Some(state) = execution.current_state.as_deref() {
         println!("  State: {state}");
+    }
+    if execution.running_states.len() > 1 {
+        println!("  Running: {}", execution.running_states.join(", "));
     }
     if let Some(started_at) = execution.started_at.as_deref() {
         println!("  Started: {started_at}");

@@ -699,6 +699,10 @@ pub struct WorkflowExecutionInfo {
     pub status: String,
     #[serde(default)]
     pub current_state: Option<String>,
+    /// The states running now; more than one while the run's branches run
+    /// at once (AEGIS ADR-015, Update of 2026-12-19, `needs`).
+    #[serde(default)]
+    pub running_states: Vec<String>,
     #[serde(default)]
     pub started_at: Option<String>,
     #[serde(default)]

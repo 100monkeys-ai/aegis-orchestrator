@@ -577,6 +577,7 @@ pub(crate) async fn list_workflow_executions_handler(
                         "workflow_name": workflow_name,
                         "status": format!("{:?}", e.status).to_lowercase(),
                         "current_state": e.current_state.as_str(),
+                        "running_states": e.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                         "started_at": e.started_at,
                         "last_transition_at": e.last_transition_at,
                         "tenant_id": e.tenant_id.as_str(),
@@ -658,6 +659,7 @@ pub(crate) async fn get_workflow_execution_handler(
             "workflow_name": workflow_name,
             "status": format!("{:?}", execution.status).to_lowercase(),
             "current_state": execution.current_state.as_str(),
+            "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
             "started_at": execution.started_at,
             "last_transition_at": execution.last_transition_at,
             "blackboard": execution.blackboard.to_json(),
@@ -1116,6 +1118,23 @@ mod workflow_log_page_tests {
 
     #[async_trait::async_trait]
     impl WorkflowExecutionRepository for Trail {
+        async fn add_running_state(
+            &self,
+            _tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+            _execution_id: aegis_orchestrator_core::domain::execution::ExecutionId,
+            _state: &aegis_orchestrator_core::domain::workflow::StateName,
+        ) -> Result<(), aegis_orchestrator_core::domain::repository::RepositoryError> {
+            Ok(())
+        }
+
+        async fn remove_running_state(
+            &self,
+            _tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+            _execution_id: aegis_orchestrator_core::domain::execution::ExecutionId,
+            _state: &aegis_orchestrator_core::domain::workflow::StateName,
+        ) -> Result<(), aegis_orchestrator_core::domain::repository::RepositoryError> {
+            Ok(())
+        }
         async fn save_for_tenant(
             &self,
             _: &TenantId,

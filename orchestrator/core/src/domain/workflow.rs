@@ -171,6 +171,108 @@ impl std::fmt::Display for WorkflowStatus {
 // Aggregate Root: Workflow
 // ============================================================================
 
+/// The registration rules of `needs` (AEGIS ADR-015, Update of 2026-12-19,
+/// item 2): a state other than the initial one names states of this
+/// workflow other than itself, each once; no transition enters a state that
+/// names `needs`; and the needs form no cycle. States are checked in name
+/// order, so the same manifest is always refused with the same sentence.
+fn validate_needs(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
+    let mut names: Vec<&StateName> = spec.states.keys().collect();
+    names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+
+    for name in &names {
+        let state = &spec.states[*name];
+        if state.needs.is_empty() {
+            continue;
+        }
+        if *name == &spec.initial_state {
+            return Err(WorkflowError::NeedsOnInitialState((*name).clone()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for needed in &state.needs {
+            if needed == *name {
+                return Err(WorkflowError::NeedsItself((*name).clone()));
+            }
+            if !spec.states.contains_key(needed) {
+                return Err(WorkflowError::NeedsUnknownState {
+                    state: (*name).clone(),
+                    needed: needed.clone(),
+                });
+            }
+            if !seen.insert(needed) {
+                return Err(WorkflowError::NeedsRepeated {
+                    state: (*name).clone(),
+                    needed: needed.clone(),
+                });
+            }
+        }
+    }
+
+    for name in &names {
+        for transition in &spec.states[*name].transitions {
+            if spec
+                .states
+                .get(&transition.target)
+                .is_some_and(|target| !target.needs.is_empty())
+            {
+                return Err(WorkflowError::TransitionIntoNeedsState {
+                    from_state: (*name).clone(),
+                    target: transition.target.clone(),
+                });
+            }
+        }
+    }
+
+    // A cycle: a depth-first walk along `needs`, quoting the path back to
+    // the state it returns to.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        Unvisited,
+        OnPath,
+        Done,
+    }
+    fn walk<'a>(
+        spec: &'a WorkflowSpec,
+        name: &'a StateName,
+        marks: &mut std::collections::HashMap<&'a StateName, Mark>,
+        path: &mut Vec<&'a StateName>,
+    ) -> Option<String> {
+        marks.insert(name, Mark::OnPath);
+        path.push(name);
+        let mut needed: Vec<&StateName> = spec.states[name].needs.iter().collect();
+        needed.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        for next in needed {
+            match marks.get(next).copied().unwrap_or(Mark::Unvisited) {
+                Mark::OnPath => {
+                    let from = path.iter().position(|n| *n == next).unwrap_or(0);
+                    let mut cycle: Vec<&str> = path[from..].iter().map(|n| n.as_str()).collect();
+                    cycle.push(next.as_str());
+                    return Some(cycle.join(" → "));
+                }
+                Mark::Unvisited => {
+                    if let Some(cycle) = walk(spec, next, marks, path) {
+                        return Some(cycle);
+                    }
+                }
+                Mark::Done => {}
+            }
+        }
+        path.pop();
+        marks.insert(name, Mark::Done);
+        None
+    }
+    let mut marks = std::collections::HashMap::new();
+    for name in &names {
+        if marks.get(*name).copied().unwrap_or(Mark::Unvisited) == Mark::Unvisited {
+            let mut path = Vec::new();
+            if let Some(cycle) = walk(spec, name, &mut marks, &mut path) {
+                return Err(WorkflowError::NeedsCycle(cycle));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Workflow Aggregate Root
 ///
 /// Represents a complete workflow definition with metadata and state machine specification.
@@ -368,6 +470,9 @@ impl Workflow {
                 }
             }
         }
+
+        // Validate: `needs` (AEGIS ADR-015, Update of 2026-12-19)
+        validate_needs(&spec)?;
 
         // Validate: only a terminal state may end the run failed
         for (state_name, state) in &spec.states {
@@ -1243,6 +1348,12 @@ pub struct WorkflowState {
     /// (no transitions) may be `Failed`.
     #[serde(default, skip_serializing_if = "StateOutcome::is_completed")]
     pub outcome: StateOutcome,
+
+    /// The states this one needs (AEGIS ADR-015, Update of 2026-12-19): it
+    /// is entered by no transition, and starts once every one of them has
+    /// ended a visit other than `failed`, beside the run's other branches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<StateName>,
 }
 
 /// How a run ends in a terminal state: `Completed` (the default) or `Failed`.
@@ -2296,8 +2407,20 @@ pub struct WorkflowExecution {
     /// Execution status
     pub status: ExecutionStatus,
 
-    /// Current state name
+    /// Current state name: the state most recently entered.
     pub current_state: StateName,
+
+    /// The states entered and not yet exited (AEGIS ADR-015, Update of
+    /// 2026-12-19, `needs`, item 9): more than one while the run's branches
+    /// run at once, none once the run has ended. Written only by
+    /// [`WorkflowExecutionRepository::add_running_state`] and
+    /// [`WorkflowExecutionRepository::remove_running_state`], each atomic, and
+    /// emptied when the run is saved terminal; a save otherwise keeps it.
+    ///
+    /// [`WorkflowExecutionRepository::add_running_state`]: crate::domain::repository::WorkflowExecutionRepository::add_running_state
+    /// [`WorkflowExecutionRepository::remove_running_state`]: crate::domain::repository::WorkflowExecutionRepository::remove_running_state
+    #[serde(default)]
+    pub running_states: Vec<StateName>,
 
     /// Blackboard state: seeded from `StartWorkflowExecutionRequest` before the Temporal worker
     /// starts; overwritten with the final snapshot captured from `WorkflowExecutionCompleted`.
@@ -2366,6 +2489,7 @@ impl WorkflowExecution {
             tenant_id: TenantId::default(),
             status: ExecutionStatus::Running,
             current_state: initial_state,
+            running_states: Vec::new(),
             blackboard: Blackboard::new(),
             input,
             state_outputs: HashMap::new(),
@@ -2440,6 +2564,27 @@ pub enum WorkflowError {
 
     #[error("state '{0}' has transitions, so it cannot end the run: only a terminal state (transitions: []) may say outcome: failed")]
     FailedOutcomeOnNonTerminalState(StateName),
+
+    #[error("state '{state}' needs '{needed}', which is not a state of this workflow")]
+    NeedsUnknownState { state: StateName, needed: StateName },
+
+    #[error("state '{0}' needs itself")]
+    NeedsItself(StateName),
+
+    #[error("state '{state}' names '{needed}' more than once in its needs")]
+    NeedsRepeated { state: StateName, needed: StateName },
+
+    #[error("state '{0}' is the initial state, so it cannot name needs")]
+    NeedsOnInitialState(StateName),
+
+    #[error("the needs of states form a cycle: {0}")]
+    NeedsCycle(String),
+
+    #[error("state '{target}' is started by its needs; remove the transition into it from state '{from_state}'")]
+    TransitionIntoNeedsState {
+        from_state: StateName,
+        target: StateName,
+    },
 
     #[error("Invalid state name: {0}")]
     InvalidStateName(String),
@@ -2700,6 +2845,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
         states.insert(
@@ -2739,6 +2885,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
 
@@ -2838,6 +2985,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
 
@@ -2897,6 +3045,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
         let spec = WorkflowSpec {
@@ -2965,6 +3114,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
         let spec = WorkflowSpec {
@@ -3027,6 +3177,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
         let spec = WorkflowSpec {
@@ -3074,6 +3225,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
         let spec = WorkflowSpec {
@@ -3122,6 +3274,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
         let spec = WorkflowSpec {
@@ -3170,6 +3323,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
         let spec = WorkflowSpec {
@@ -3213,6 +3367,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
         let spec = WorkflowSpec {
@@ -3260,6 +3415,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
 
@@ -3314,6 +3470,7 @@ mod tests {
                 timeout: None,
                 max_state_visits: None,
                 outcome: Default::default(),
+                needs: Vec::new(),
             },
         );
 

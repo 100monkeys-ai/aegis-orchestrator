@@ -154,6 +154,7 @@ fn execution(workflow: Uuid, starter: Option<&str>) -> WorkflowExecution {
         last_transition_at: now,
         initiating_user_sub: starter.map(str::to_string),
         initiating_identity_kind: None,
+        running_states: Vec::new(),
     }
 }
 

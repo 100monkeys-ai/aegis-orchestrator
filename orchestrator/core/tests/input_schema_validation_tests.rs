@@ -80,6 +80,7 @@ fn workflow_with_schema(name: &str, schema: serde_json::Value) -> Workflow {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     states.insert(
@@ -94,6 +95,7 @@ fn workflow_with_schema(name: &str, schema: serde_json::Value) -> Workflow {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     Workflow::new(

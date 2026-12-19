@@ -44,6 +44,7 @@ fn test_map_100monkeys_workflow() {
             timeout: Some(std::time::Duration::from_secs(60)),
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
 
@@ -64,6 +65,7 @@ fn test_map_100monkeys_workflow() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
 
@@ -80,6 +82,7 @@ fn test_map_100monkeys_workflow() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
 
@@ -151,6 +154,7 @@ fn test_map_workflow_defaults_missing_version_to_one_zero_zero() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
 
@@ -200,6 +204,7 @@ fn test_spec_storage_is_mapped_to_temporal_definition() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
 
@@ -294,6 +299,7 @@ fn test_scope_mapped_to_temporal_definition() {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
 
@@ -362,4 +368,42 @@ fn test_scope_mapped_to_temporal_definition() {
             .expect("Mapping failed");
 
     assert_eq!(def.scope, Some("global".to_string()));
+}
+
+/// AEGIS ADR-015, Update of 2026-12-19 (`needs`): the worker is sent each
+/// state's needs, and a state that names none is sent no `needs` key.
+#[test]
+fn needs_is_mapped_to_the_worker_and_omitted_when_empty() {
+    let yaml = r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: fan-in
+  version: "1.0.0"
+spec:
+  initial_state: A
+  states:
+    A:
+      kind: ContainerRun
+      name: a
+      image: "alpine:3.20"
+      command: ["true"]
+      transitions: []
+    B:
+      kind: ContainerRun
+      name: b
+      image: "alpine:3.20"
+      command: ["true"]
+      needs: [A]
+      transitions: []
+"#;
+    let workflow = WorkflowParser::parse_yaml(yaml).expect("parses");
+    let def = TemporalWorkflowMapper::to_temporal_definition(&workflow, &TenantId::consumer())
+        .expect("maps");
+    let json = serde_json::to_value(&def).expect("serialises");
+    assert_eq!(json["states"]["B"]["needs"], serde_json::json!(["A"]));
+    assert!(
+        json["states"]["A"].get("needs").is_none(),
+        "{}",
+        json["states"]["A"]
+    );
 }

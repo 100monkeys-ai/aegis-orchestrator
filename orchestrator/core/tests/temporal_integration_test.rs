@@ -346,6 +346,23 @@ impl WorkflowRepository for StaticWorkflowRepo {
 struct MockWorkflowExecRepo;
 #[async_trait]
 impl WorkflowExecutionRepository for MockWorkflowExecRepo {
+    async fn add_running_state(
+        &self,
+        _tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+        _execution_id: aegis_orchestrator_core::domain::execution::ExecutionId,
+        _state: &aegis_orchestrator_core::domain::workflow::StateName,
+    ) -> Result<(), aegis_orchestrator_core::domain::repository::RepositoryError> {
+        Ok(())
+    }
+
+    async fn remove_running_state(
+        &self,
+        _tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+        _execution_id: aegis_orchestrator_core::domain::execution::ExecutionId,
+        _state: &aegis_orchestrator_core::domain::workflow::StateName,
+    ) -> Result<(), aegis_orchestrator_core::domain::repository::RepositoryError> {
+        Ok(())
+    }
     async fn find_tenant_id_by_execution(
         &self,
         _id: ExecutionId,
@@ -449,6 +466,23 @@ struct FailingWorkflowExecRepo;
 
 #[async_trait]
 impl WorkflowExecutionRepository for FailingWorkflowExecRepo {
+    async fn add_running_state(
+        &self,
+        _tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+        _execution_id: aegis_orchestrator_core::domain::execution::ExecutionId,
+        _state: &aegis_orchestrator_core::domain::workflow::StateName,
+    ) -> Result<(), aegis_orchestrator_core::domain::repository::RepositoryError> {
+        Ok(())
+    }
+
+    async fn remove_running_state(
+        &self,
+        _tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+        _execution_id: aegis_orchestrator_core::domain::execution::ExecutionId,
+        _state: &aegis_orchestrator_core::domain::workflow::StateName,
+    ) -> Result<(), aegis_orchestrator_core::domain::repository::RepositoryError> {
+        Ok(())
+    }
     async fn find_tenant_id_by_execution(
         &self,
         _id: ExecutionId,
@@ -619,6 +653,7 @@ fn build_test_workflow(name: &str) -> Workflow {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     states.insert(
@@ -633,6 +668,7 @@ fn build_test_workflow(name: &str) -> Workflow {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
 

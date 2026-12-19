@@ -195,6 +195,7 @@ pub(crate) async fn execution_or_workflow_status(
         "workflow_name": workflow_name,
         "status": format!("{:?}", run.status).to_lowercase(),
         "current_state": run.current_state.as_str(),
+        "running_states": run.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
         "started_at": run.started_at,
         "last_transition_at": run.last_transition_at,
         "tenant_id": run.tenant_id.as_str(),
@@ -1107,6 +1108,7 @@ mod tests {
                     timeout: None,
                     max_state_visits: None,
                     outcome: Default::default(),
+                    needs: Vec::new(),
                 },
             );
         }

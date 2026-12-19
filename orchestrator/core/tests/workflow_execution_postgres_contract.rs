@@ -47,6 +47,7 @@ fn build_workflow(name: &str) -> Workflow {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     states.insert(
@@ -61,6 +62,7 @@ fn build_workflow(name: &str) -> Workflow {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
 
@@ -318,5 +320,74 @@ async fn a_blackboard_round_trips_flat_through_save_and_load() {
             "a second save nests nothing"
         );
     }
+    db.drop().await;
+}
+
+/// AEGIS ADR-015, Update of 2026-12-19 (`needs`), item 9; migration 103: two
+/// states entered at once are both kept, even when a save of the row loaded
+/// before either lands between them; a state exited leaves; the run's end
+/// empties the set, and a state entered after it changes nothing.
+#[tokio::test]
+async fn running_states_are_kept_across_concurrent_entries_and_emptied_at_the_end() {
+    let Some(db) = TestDb::migrated().await else {
+        return;
+    };
+    let pool = db.pool.clone();
+    let tenant_id = TenantId::from_string("tenant-green").unwrap();
+    a_tenant(&pool, tenant_id.as_str()).await;
+    let workflow = build_workflow("running-states");
+    PostgresWorkflowRepository::new_with_pool(pool.clone())
+        .save_for_tenant(&tenant_id, &workflow)
+        .await
+        .expect("register the workflow");
+    let repo = PostgresWorkflowExecutionRepository::new(pool.clone());
+    let mut execution =
+        WorkflowExecution::new(&workflow, ExecutionId::new(), serde_json::json!({}));
+    repo.save_for_tenant(&tenant_id, &execution)
+        .await
+        .expect("save the run");
+    let start = StateName::new("START").unwrap();
+    let end = StateName::new("END").unwrap();
+    let running = || async {
+        let mut names: Vec<String> = repo
+            .find_by_id_for_tenant(&tenant_id, execution.id)
+            .await
+            .expect("read the run")
+            .expect("the run exists")
+            .running_states
+            .iter()
+            .map(|s| s.as_str().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // A copy loaded before either state was entered.
+    let stale = execution.clone();
+    repo.add_running_state(&tenant_id, execution.id, &start)
+        .await
+        .expect("enter START");
+    repo.add_running_state(&tenant_id, execution.id, &end)
+        .await
+        .expect("enter END");
+    repo.save_for_tenant(&tenant_id, &stale)
+        .await
+        .expect("a save of the stale copy");
+    assert_eq!(running().await, vec!["END", "START"]);
+
+    repo.remove_running_state(&tenant_id, execution.id, &start)
+        .await
+        .expect("exit START");
+    assert_eq!(running().await, vec!["END"]);
+
+    execution.status = ExecutionStatus::Completed;
+    repo.save_for_tenant(&tenant_id, &execution)
+        .await
+        .expect("end the run");
+    assert!(running().await.is_empty());
+    repo.add_running_state(&tenant_id, execution.id, &start)
+        .await
+        .expect("a late entry");
+    assert!(running().await.is_empty());
     db.drop().await;
 }

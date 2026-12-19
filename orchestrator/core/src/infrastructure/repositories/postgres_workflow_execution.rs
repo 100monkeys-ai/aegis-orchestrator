@@ -83,6 +83,17 @@ fn recorded_seal_attestation(
         .and_then(|v| serde_json::from_value(v).ok())
 }
 
+/// The states a row records as running (AEGIS ADR-015, Update of
+/// 2026-12-19, item 9; migration 103). A query that does not select the
+/// column reads none.
+fn recorded_running_states(row: &sqlx::postgres::PgRow) -> Vec<StateName> {
+    row.try_get::<Vec<String>, _>("running_states")
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|name| StateName::new(name).ok())
+        .collect()
+}
+
 /// A `workflow_executions` row selected with the columns `id`,
 /// `workflow_id`, `input_params`, `status`, `current_state`, `blackboard`,
 /// `state_outputs`, `final_output`, `started_at`, `last_transition_at` and
@@ -125,6 +136,7 @@ fn workflow_execution_from_row(
         status,
         current_state: StateName::new(&current_state_str)
             .unwrap_or_else(|_| StateName::new("start").unwrap()),
+        running_states: recorded_running_states(row),
         blackboard: Blackboard::from_json(&blackboard_val).unwrap_or_else(|_| Blackboard::new()),
         input: row.get("input_params"),
         state_outputs,
@@ -233,7 +245,11 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 seal_attestation = COALESCE(
                     workflow_executions.seal_attestation,
                     EXCLUDED.seal_attestation
-                )
+                ),
+                running_states = CASE
+                    WHEN EXCLUDED.status IN ('completed', 'failed', 'cancelled') THEN '{}'::text[]
+                    ELSE workflow_executions.running_states
+                END
             "#,
         )
         .bind(execution.id.0)
@@ -281,6 +297,53 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
             RepositoryError::Database(format!("Failed to save workflow execution: {e}"))
         })?;
 
+        Ok(())
+    }
+
+    async fn add_running_state(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: ExecutionId,
+        state: &StateName,
+    ) -> Result<(), RepositoryError> {
+        // One statement, so two states entered at once are both kept
+        // (migration 103).
+        sqlx::query(
+            r#"
+            UPDATE workflow_executions
+            SET running_states = array_append(array_remove(running_states, $3), $3)
+            WHERE tenant_id = $1 AND id = $2
+              AND status NOT IN ('completed', 'failed', 'cancelled')
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(execution_id.0)
+        .bind(state.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn remove_running_state(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: ExecutionId,
+        state: &StateName,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query(
+            r#"
+            UPDATE workflow_executions
+            SET running_states = array_remove(running_states, $3)
+            WHERE tenant_id = $1 AND id = $2
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(execution_id.0)
+        .bind(state.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
         Ok(())
     }
 
@@ -333,7 +396,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs,
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
-                initiating_identity_kind, workload_initiator, seal_attestation
+                initiating_identity_kind, workload_initiator, seal_attestation,
+                running_states
             FROM workflow_executions
             WHERE tenant_id = $1 AND id = $2
             "#,
@@ -411,6 +475,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 status,
                 current_state: StateName::new(&current_state_str)
                     .unwrap_or_else(|_| StateName::new("start").unwrap()),
+                running_states: recorded_running_states(&row),
                 blackboard,
                 input: input_val,
                 state_outputs,
@@ -461,7 +526,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs,
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
-                initiating_identity_kind, workload_initiator, seal_attestation
+                initiating_identity_kind, workload_initiator, seal_attestation,
+                running_states
             FROM workflow_executions
             WHERE tenant_id = $1 AND status = 'running'
             "#,
@@ -516,6 +582,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 status,
                 current_state: StateName::new(&current_state_str)
                     .unwrap_or_else(|_| StateName::new("start").unwrap()),
+                running_states: recorded_running_states(&row),
                 blackboard,
                 input: input_val,
                 state_outputs,
@@ -543,7 +610,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs,
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
-                initiating_identity_kind, workload_initiator, seal_attestation
+                initiating_identity_kind, workload_initiator, seal_attestation,
+                running_states
             FROM workflow_executions
             WHERE tenant_id = $1 AND workflow_id = $2
             ORDER BY started_at DESC
@@ -607,6 +675,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 status,
                 current_state: StateName::new(&current_state_str)
                     .unwrap_or_else(|_| StateName::new("start").unwrap()),
+                running_states: recorded_running_states(&row),
                 blackboard,
                 input: input_val,
                 state_outputs,
@@ -984,7 +1053,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs,
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
-                initiating_identity_kind, workload_initiator, seal_attestation
+                initiating_identity_kind, workload_initiator, seal_attestation,
+                running_states
             FROM workflow_executions
             WHERE tenant_id = $1
             ORDER BY started_at DESC
@@ -1047,6 +1117,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 status,
                 current_state: StateName::new(&current_state_str)
                     .unwrap_or_else(|_| StateName::new("start").unwrap()),
+                running_states: recorded_running_states(&row),
                 blackboard,
                 input: input_val,
                 state_outputs,
@@ -1072,7 +1143,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs,
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
-                initiating_identity_kind, workload_initiator, seal_attestation
+                initiating_identity_kind, workload_initiator, seal_attestation,
+                running_states
             FROM workflow_executions
             ORDER BY started_at DESC
             LIMIT $1 OFFSET $2
@@ -1138,6 +1210,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 status,
                 current_state: StateName::new(&current_state_str)
                     .unwrap_or_else(|_| StateName::new("start").unwrap()),
+                running_states: recorded_running_states(&row),
                 blackboard,
                 input: input_val,
                 state_outputs,

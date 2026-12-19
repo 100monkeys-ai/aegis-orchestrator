@@ -470,6 +470,7 @@ fn one_state_workflow(name: &str) -> Workflow {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     Workflow::new(

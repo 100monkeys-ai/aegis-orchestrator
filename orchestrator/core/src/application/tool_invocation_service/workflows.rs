@@ -576,6 +576,7 @@ impl ToolInvocationService {
                             "workflow_id": execution.workflow_id.to_string(),
                             "status": format!("{:?}", execution.status).to_lowercase(),
                             "current_state": execution.current_state.as_str(),
+                            "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                             "started_at": execution.started_at,
                             "last_transition_at": execution.last_transition_at,
                             "summary": super::summary::summarize_intent(
@@ -644,6 +645,7 @@ impl ToolInvocationService {
                     "workflow_id": execution.workflow_id.to_string(),
                     "status": format!("{:?}", execution.status).to_lowercase(),
                     "current_state": execution.current_state.as_str(),
+                    "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                     "input": execution.input,
                     "blackboard": execution.blackboard.data(),
                     "state_outputs": execution.state_outputs,
@@ -747,6 +749,7 @@ impl ToolInvocationService {
                             "workflow_id": execution.workflow_id.to_string(),
                             "status": status_str,
                             "current_state": execution.current_state.as_str(),
+                            "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                             "blackboard": execution.blackboard.data(),
                             "last_output": execution.final_output,
                             "started_at": execution.started_at,
@@ -846,6 +849,7 @@ impl ToolInvocationService {
                             "execution_id": execution_id_str,
                             "status": status_str,
                             "current_state": execution.current_state.as_str(),
+                            "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                             "timed_out": true,
                             "message": format!("Workflow execution still {} after {}s timeout", status_str, timeout),
                         })));
@@ -2501,6 +2505,23 @@ mod workflow_log_page_tests {
 
     #[async_trait::async_trait]
     impl WorkflowExecutionRepository for Trail {
+        async fn add_running_state(
+            &self,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _execution_id: crate::domain::execution::ExecutionId,
+            _state: &crate::domain::workflow::StateName,
+        ) -> Result<(), crate::domain::repository::RepositoryError> {
+            Ok(())
+        }
+
+        async fn remove_running_state(
+            &self,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _execution_id: crate::domain::execution::ExecutionId,
+            _state: &crate::domain::workflow::StateName,
+        ) -> Result<(), crate::domain::repository::RepositoryError> {
+            Ok(())
+        }
         async fn save_for_tenant(
             &self,
             _: &TenantId,

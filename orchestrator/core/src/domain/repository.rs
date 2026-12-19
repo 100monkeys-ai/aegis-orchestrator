@@ -928,6 +928,24 @@ pub trait WorkflowExecutionRepository: Send + Sync {
         Ok(total)
     }
 
+    /// Mark `state` running on the execution's record (AEGIS ADR-015, Update
+    /// of 2026-12-19, `needs`, item 9), atomically, so two states entered at
+    /// once are both kept. A run already ended is left alone.
+    async fn add_running_state(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: ExecutionId,
+        state: &crate::domain::workflow::StateName,
+    ) -> Result<(), RepositoryError>;
+
+    /// Take `state` off the execution's running states, atomically.
+    async fn remove_running_state(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: ExecutionId,
+        state: &crate::domain::workflow::StateName,
+    ) -> Result<(), RepositoryError>;
+
     /// Persist Temporal workflow/run linkage for an already-created workflow execution.
     async fn update_temporal_linkage_for_tenant(
         &self,

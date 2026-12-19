@@ -553,6 +553,7 @@ fn chain_workflow() -> crate::domain::workflow::Workflow {
         timeout: None,
         max_state_visits: None,
         outcome: Default::default(),
+        needs: Vec::new(),
     };
     let mut states = HashMap::new();
     states.insert(

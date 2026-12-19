@@ -96,6 +96,7 @@ fn build_workflow(name: &str) -> Workflow {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
     states.insert(
@@ -110,6 +111,7 @@ fn build_workflow(name: &str) -> Workflow {
             timeout: None,
             max_state_visits: None,
             outcome: Default::default(),
+            needs: Vec::new(),
         },
     );
 
