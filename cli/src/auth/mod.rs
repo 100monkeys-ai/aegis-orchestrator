@@ -83,10 +83,7 @@ pub(crate) fn workspace_choice(
 /// tenant id), else the active session's choice (`aegis workspace use`);
 /// `None` is the person's own workspace.
 pub fn selected_workspace() -> Result<Option<String>> {
-    let named = WORKSPACE_FLAG
-        .get()
-        .cloned()
-        .or_else(|| std::env::var("AEGIS_WORKSPACE").ok());
+    let named = named_workspace();
     if named.as_deref().is_some_and(|v| !v.is_empty()) {
         return workspace_choice(named.as_deref(), None);
     }
@@ -97,18 +94,35 @@ pub fn selected_workspace() -> Result<Option<String>> {
 /// `AEGIS_WORKSPACE`: commands that change a workspace's hosts never fall
 /// back to the stored choice, so they act only where the person said.
 pub fn explicit_workspace(what: &str) -> Result<Option<String>> {
-    let named = WORKSPACE_FLAG
+    explicit_workspace_from(named_workspace().as_deref(), what)
+}
+
+/// The workspace `--workspace` or `AEGIS_WORKSPACE` names for this
+/// invocation, as given; `None` when neither names one.
+pub fn named_workspace() -> Option<String> {
+    WORKSPACE_FLAG
         .get()
         .cloned()
-        .or_else(|| std::env::var("AEGIS_WORKSPACE").ok());
-    explicit_workspace_from(named.as_deref(), what)
+        .or_else(|| std::env::var("AEGIS_WORKSPACE").ok())
 }
 
 pub(crate) fn explicit_workspace_from(named: Option<&str>, what: &str) -> Result<Option<String>> {
-    match named.filter(|v| !v.is_empty()) {
-        None => anyhow::bail!(
+    named_or_refused(named, || {
+        format!(
             "{what} changes a workspace's hosts: name the workspace with --workspace (`personal`, or a team's tenant id t-...)."
-        ),
+        )
+    })
+}
+
+/// The workspace `named` explicitly, or `refusal` when none is: for a
+/// command that acts only where the person said, never on the stored
+/// choice.
+pub(crate) fn named_or_refused(
+    named: Option<&str>,
+    refusal: impl FnOnce() -> String,
+) -> Result<Option<String>> {
+    match named.filter(|v| !v.is_empty()) {
+        None => anyhow::bail!(refusal()),
         some => workspace_choice(some, None),
     }
 }

@@ -205,6 +205,21 @@ pub(crate) fn outcome(family: Family, answer: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The workspace an apply in `family` acts in: the one `named` by
+/// `--workspace` or `AEGIS_WORKSPACE`, never the stored choice; refused,
+/// saying what the apply changes, when none is named.
+fn apply_workspace(family: Family, named: Option<&str>) -> Result<Option<String>> {
+    let what = format!("{} apply", family.command());
+    match family {
+        Family::Host => crate::auth::explicit_workspace_from(named, &what),
+        Family::Provider => crate::auth::named_or_refused(named, || {
+            format!(
+                "{what} changes a workspace's provider resources: name the workspace with --workspace or AEGIS_WORKSPACE (`personal`, or a team's tenant id t-...)."
+            )
+        }),
+    }
+}
+
 pub async fn run(
     family: Family,
     cmd: StateCommand,
@@ -216,7 +231,7 @@ pub async fn run(
     // An apply changes the workspace's hosts or provider objects: it acts
     // only where the person named, never on the stored choice.
     let workspace = if matches!(cmd, StateCommand::Apply { .. }) {
-        crate::auth::explicit_workspace(&format!("{} apply", family.command()))?
+        apply_workspace(family, crate::auth::named_workspace().as_deref())?
     } else {
         crate::auth::selected_workspace()?
     };
@@ -604,6 +619,24 @@ mod tests {
         assert_eq!(
             lines(Family::Provider, &providers),
             vec!["dns  v2  active  cloudflare  2 resources"]
+        );
+    }
+
+    #[test]
+    fn state_an_apply_without_a_named_workspace_says_what_it_changes() {
+        let refused = apply_workspace(Family::Provider, None).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "aegis provider-state apply changes a workspace's provider resources: name the workspace with --workspace or AEGIS_WORKSPACE (`personal`, or a team's tenant id t-...)."
+        );
+        let refused = apply_workspace(Family::Host, None).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "aegis host-state apply changes a workspace's hosts: name the workspace with --workspace (`personal`, or a team's tenant id t-...)."
+        );
+        assert_eq!(
+            apply_workspace(Family::Provider, Some("personal")).unwrap(),
+            None
         );
     }
 
