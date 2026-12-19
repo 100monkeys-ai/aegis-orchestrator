@@ -236,6 +236,66 @@ impl FilerChunks {
         ))))
     }
 
+    /// Store `data`, the bytes at `offset` of the file at `path`, as one
+    /// chunk no entry holds yet (the write-back queue's upload).
+    pub(crate) async fn upload(
+        &self,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<FileChunk, StorageError> {
+        let mut client = self.client().await?;
+        self.upload_chunk(&mut client, path, offset, data, 0)
+            .await
+            .map_err(|e| match e {
+                ChunkStepError::Storage(s) => s,
+                other => StorageError::Unknown(format!("upload of {path}: {other:?}")),
+            })
+    }
+
+    /// Send `requests` on one `StreamMutateEntry` stream and answer each
+    /// one's final response, in the order sent.
+    pub(crate) async fn stream_mutate(
+        &self,
+        requests: Vec<filer_pb::StreamMutateEntryRequest>,
+        timeout: Duration,
+    ) -> Result<Vec<filer_pb::StreamMutateEntryResponse>, StorageError> {
+        let mut client = self.client().await?;
+        let sent = requests.len();
+        let mut request = tonic::Request::new(futures::stream::iter(requests));
+        request.set_timeout(timeout);
+        let mut responses = client
+            .stream_mutate_entry(request)
+            .await
+            .map_err(|s| StorageError::Unavailable(format!("filer mutate stream: {s}")))?
+            .into_inner();
+        let mut answers: std::collections::HashMap<u64, filer_pb::StreamMutateEntryResponse> =
+            std::collections::HashMap::with_capacity(sent);
+        while answers.len() < sent {
+            match responses.message().await {
+                Ok(Some(response)) if response.is_last => {
+                    answers.insert(response.request_id, response);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(s) => {
+                    return Err(StorageError::Unavailable(format!(
+                        "filer mutate stream: {s}"
+                    )))
+                }
+            }
+        }
+        (0..sent as u64)
+            .map(|id| {
+                answers.remove(&id).ok_or_else(|| {
+                    StorageError::Unavailable(format!(
+                        "filer mutate stream ended before change {id} of {sent} was answered"
+                    ))
+                })
+            })
+            .collect()
+    }
+
     /// One chunk of `data` on a volume server the filer assigns for `path`.
     async fn upload_chunk(
         &self,

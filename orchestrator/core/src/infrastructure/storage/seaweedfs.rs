@@ -478,6 +478,40 @@ impl SeaweedFSAdapter {
 }
 
 #[async_trait]
+impl crate::domain::write_back::FilerBatchPort for SeaweedFSAdapter {
+    async fn upload(
+        &self,
+        path: &str,
+        offset: u64,
+        data: Vec<u8>,
+        _deadline: std::time::Instant,
+    ) -> Result<crate::domain::write_back::UploadedChunk, StorageError> {
+        let chunk = self.chunks()?.upload(path, offset, &data).await?;
+        Ok(super::seaweedfs_write_back::uploaded(chunk))
+    }
+
+    async fn apply(
+        &self,
+        epoch: crate::domain::volume_lease::LeaseEpoch,
+        batch: Vec<crate::domain::write_back::Mutation>,
+        deadline: std::time::Instant,
+    ) -> Result<Vec<crate::domain::write_back::Applied>, StorageError> {
+        let requests = batch
+            .iter()
+            .enumerate()
+            .map(|(id, m)| super::seaweedfs_write_back::request(id as u64, epoch, m))
+            .collect::<Result<Vec<_>, _>>()?;
+        let _changes = self.changes(batch.iter().map(|m| m.path()).collect(), vec![]);
+        let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+        let responses = self.chunks()?.stream_mutate(requests, timeout).await?;
+        Ok(responses
+            .iter()
+            .map(super::seaweedfs_write_back::applied)
+            .collect())
+    }
+}
+
+#[async_trait]
 impl StorageProvider for SeaweedFSAdapter {
     async fn create_directory(&self, path: &str) -> Result<(), StorageError> {
         // Validate path

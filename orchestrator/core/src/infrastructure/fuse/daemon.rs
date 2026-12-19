@@ -889,6 +889,26 @@ impl FuseFsal {
             .flush(ino, |offset, data| self.pass_on(ino, offset, data))
     }
 
+    /// Everything the volume's write-back queue holds on the serving host is
+    /// in storage: fsync (ADR-036 Updates, storage step 4).
+    fn sync_volume(&self) -> Result<(), Errno> {
+        match self.block_on(self.backend.sync(
+            self.context.execution_id,
+            self.context.volume_id,
+            self.context.workflow_execution_id,
+        )) {
+            Ok(()) => {
+                metrics::counter!("aegis_fuse_operations_total", "operation" => "fsync", "result" => "success").increment(1);
+                Ok(())
+            }
+            Err(e) => {
+                error!(error = %e, "FUSE fsync failed");
+                metrics::counter!("aegis_fuse_operations_total", "operation" => "fsync", "result" => "error").increment(1);
+                Err(fsal_error_to_errno(&e))
+            }
+        }
+    }
+
     /// Pass every file's gathered bytes on: before a rename, and at unmount.
     fn flush_all_files(&self) -> Result<(), Errno> {
         self.buffers
@@ -1490,7 +1510,23 @@ impl Filesystem for FuseFsal {
         let ino: u64 = ino.into();
         debug!(ino = ino, "FUSE FSYNC");
         let _guard = OpGuard::enter(self);
-        match self.flush_file(ino) {
+        match self.flush_file(ino).and_then(|()| self.sync_volume()) {
+            Ok(()) => reply.ok(),
+            Err(errno) => reply.error(errno),
+        }
+    }
+
+    fn fsyncdir(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: fuser::ReplyEmpty,
+    ) {
+        debug!("FUSE FSYNCDIR");
+        let _guard = OpGuard::enter(self);
+        match self.sync_volume() {
             Ok(()) => reply.ok(),
             Err(errno) => reply.error(errno),
         }
@@ -1578,6 +1614,15 @@ mod tests {
 
     #[async_trait]
     impl FsalBackend for StubBackend {
+        async fn sync(
+            &self,
+            _: ExecutionId,
+            _: VolumeId,
+            _: Option<uuid::Uuid>,
+        ) -> Result<(), FsalError> {
+            Ok(())
+        }
+
         async fn getattr(
             &self,
             _: ExecutionId,
@@ -2478,6 +2523,15 @@ mod inode_tests {
 
     #[async_trait]
     impl FsalBackend for MemoryVolume {
+        async fn sync(
+            &self,
+            _: ExecutionId,
+            _: VolumeId,
+            _: Option<uuid::Uuid>,
+        ) -> Result<(), FsalError> {
+            Ok(())
+        }
+
         async fn getattr(
             &self,
             _: ExecutionId,
@@ -2955,6 +3009,15 @@ mod inode_tests {
 
         #[async_trait]
         impl FsalBackend for MemoryBackend {
+            async fn sync(
+                &self,
+                _: ExecutionId,
+                _: VolumeId,
+                _: Option<uuid::Uuid>,
+            ) -> Result<(), FsalError> {
+                Ok(())
+            }
+
             async fn getattr(
                 &self,
                 _: ExecutionId,
@@ -3391,6 +3454,15 @@ mod lookup_error_tests {
 
     #[async_trait]
     impl FsalBackend for Probing {
+        async fn sync(
+            &self,
+            _: ExecutionId,
+            _: VolumeId,
+            _: Option<uuid::Uuid>,
+        ) -> Result<(), FsalError> {
+            Ok(())
+        }
+
         async fn getattr(
             &self,
             _: ExecutionId,

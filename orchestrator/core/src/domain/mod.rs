@@ -119,3 +119,4 @@ pub mod workflow_registry;
 pub mod workload_identity;
 pub mod workload_identity_exchange;
 pub mod workspace_secrets;
+pub mod write_back;

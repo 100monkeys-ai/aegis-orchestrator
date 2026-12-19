@@ -17,6 +17,7 @@ pub mod seaweedfs;
 pub(crate) mod seaweedfs_chunks;
 pub(crate) mod seaweedfs_metadata_cache;
 pub(crate) mod seaweedfs_metadata_events;
+pub(crate) mod seaweedfs_write_back;
 
 use crate::domain::storage::{
     DirEntry, FileAttributes, FileHandle, FileType, OpenMode, StorageProvider,

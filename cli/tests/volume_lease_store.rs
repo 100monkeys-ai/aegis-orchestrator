@@ -12,10 +12,12 @@
 
 use aegis_orchestrator::daemon::migrations::{apply_migrations, MIGRATOR};
 use aegis_orchestrator_core::domain::volume::VolumeId;
-use aegis_orchestrator_core::domain::volume_lease::{LeaseHolder, VolumeLeaseRepository};
+use aegis_orchestrator_core::domain::volume_lease::{
+    LeaseEpoch, LeaseGrant, LeaseHolder, VolumeLeaseRepository,
+};
 use aegis_orchestrator_core::infrastructure::repositories::postgres_volume_lease::{
-    PgVolumeLeaseRepository, ACQUIRE_LEASE_SQL, ENSURE_LEASE_SQL, HOLDS_LEASE_SQL,
-    RELEASE_LEASE_SQL,
+    PgVolumeLeaseRepository, ACQUIRE_LEASE_SQL, DRAINED_SINCE_SQL, ENSURE_LEASE_SQL,
+    HOLDS_LEASE_SQL, RELEASE_LEASE_SQL, WANT_LEASE_SQL,
 };
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use std::time::Duration;
@@ -38,17 +40,24 @@ fn unbounded_writes(sql: &str) -> Vec<String> {
 }
 
 #[test]
-fn every_lease_statement_and_migration_087_passes_pg_strict() {
-    let migration = MIGRATOR
-        .iter()
-        .find(|m| m.version == 87)
-        .expect("migration 087 ships");
+fn every_lease_statement_and_migrations_087_and_102_pass_pg_strict() {
+    let migration = |version| {
+        MIGRATOR
+            .iter()
+            .find(|m| m.version == version)
+            .unwrap_or_else(|| panic!("migration {version} ships"))
+            .sql
+            .as_ref()
+    };
     for sql in [
         ENSURE_LEASE_SQL,
         ACQUIRE_LEASE_SQL,
         RELEASE_LEASE_SQL,
         HOLDS_LEASE_SQL,
-        migration.sql.as_ref(),
+        WANT_LEASE_SQL,
+        DRAINED_SINCE_SQL,
+        migration(87),
+        migration(102),
     ] {
         assert!(unbounded_writes(sql).is_empty(), "{sql}");
     }
@@ -138,6 +147,10 @@ fn holder(n: u128, incarnation: i64) -> LeaseHolder {
 
 const TTL: Duration = Duration::from_secs(30);
 
+fn epoch_of(grant: Option<LeaseGrant>) -> Option<LeaseEpoch> {
+    grant.map(|g| g.epoch)
+}
+
 #[tokio::test]
 async fn two_holders_contending_only_one_wins() {
     let Some(db) = Db::new().await else {
@@ -149,10 +162,10 @@ async fn two_holders_contending_only_one_wins() {
     let (a, b) = (holder(1, 1), holder(2, 1));
 
     let (first, second) = tokio::join!(
-        leases.acquire(volume, a, TTL),
-        leases.acquire(volume, b, TTL)
+        leases.acquire(volume, a, TTL, false),
+        leases.acquire(volume, b, TTL, false)
     );
-    let (first, second) = (first.unwrap(), second.unwrap());
+    let (first, second) = (epoch_of(first.unwrap()), epoch_of(second.unwrap()));
     assert!(
         first.is_some() != second.is_some(),
         "exactly one of two contenders holds it: {first:?} {second:?}"
@@ -162,9 +175,12 @@ async fn two_holders_contending_only_one_wins() {
         (None, Some(epoch)) => (b, a, epoch),
         _ => unreachable!(),
     };
-    assert_eq!(leases.acquire(volume, loser, TTL).await.unwrap(), None);
     assert_eq!(
-        leases.acquire(volume, winner, TTL).await.unwrap(),
+        leases.acquire(volume, loser, TTL, false).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        epoch_of(leases.acquire(volume, winner, TTL, false).await.unwrap()),
         Some(epoch),
         "a renewal keeps the epoch"
     );
@@ -174,11 +190,11 @@ async fn two_holders_contending_only_one_wins() {
     // A newer incarnation of the winner's node takes over at once.
     let restarted = holder(winner.node_id.as_u128(), 2);
     let taken = leases
-        .acquire(volume, restarted, TTL)
+        .acquire(volume, restarted, TTL, false)
         .await
         .unwrap()
         .unwrap();
-    assert!(taken > epoch);
+    assert!(taken.epoch > epoch);
     assert!(!leases.holds(volume, winner, epoch).await.unwrap());
     db.drop().await;
 }
@@ -194,19 +210,32 @@ async fn the_lease_runs_out_by_the_database_clock_and_the_old_epoch_is_fenced() 
     let (a, b) = (holder(1, 1), holder(2, 1));
     let short = Duration::from_millis(1500);
 
-    let epoch = leases.acquire(volume, a, short).await.unwrap().unwrap();
+    let epoch = leases
+        .acquire(volume, a, short, false)
+        .await
+        .unwrap()
+        .unwrap()
+        .epoch;
     // Renewed before it runs out, it stays a's at the same epoch, past the
     // end of the first grant.
     for _ in 0..3 {
         tokio::time::sleep(Duration::from_millis(700)).await;
-        assert_eq!(leases.acquire(volume, a, short).await.unwrap(), Some(epoch));
-        assert_eq!(leases.acquire(volume, b, short).await.unwrap(), None);
+        assert_eq!(
+            epoch_of(leases.acquire(volume, a, short, false).await.unwrap()),
+            Some(epoch)
+        );
+        assert_eq!(leases.acquire(volume, b, short, false).await.unwrap(), None);
     }
 
     // Not renewed, it runs out and b takes it at a new epoch.
     tokio::time::sleep(short + Duration::from_millis(300)).await;
     assert!(!leases.holds(volume, a, epoch).await.unwrap(), "expired");
-    let taken = leases.acquire(volume, b, TTL).await.unwrap().unwrap();
+    let taken = leases
+        .acquire(volume, b, TTL, false)
+        .await
+        .unwrap()
+        .unwrap()
+        .epoch;
     assert!(taken > epoch);
 
     // The old epoch is fenced: no flush under it, and no release of b's.
@@ -216,7 +245,12 @@ async fn the_lease_runs_out_by_the_database_clock_and_the_old_epoch_is_fenced() 
 
     // b gives it up; a takes it again, at yet another epoch.
     assert!(leases.release(volume, b, taken).await.unwrap());
-    let again = leases.acquire(volume, a, TTL).await.unwrap().unwrap();
+    let again = leases
+        .acquire(volume, a, TTL, false)
+        .await
+        .unwrap()
+        .unwrap()
+        .epoch;
     assert!(again > taken);
     db.drop().await;
 }
@@ -230,7 +264,7 @@ async fn a_volumes_lease_goes_with_the_volume() {
     let volume = a_volume(&pool).await;
     let leases = PgVolumeLeaseRepository::new(pool.clone());
     leases
-        .acquire(volume, holder(1, 1), TTL)
+        .acquire(volume, holder(1, 1), TTL, false)
         .await
         .unwrap()
         .unwrap();
@@ -245,5 +279,116 @@ async fn a_volumes_lease_goes_with_the_volume() {
         .await
         .unwrap();
     assert_eq!(left, 0);
+    db.drop().await;
+}
+
+/// Storage step 4: a host that does not hold the volume asks for a drain;
+/// the holder learns of it on its next renewal, and the asking host waits
+/// for a drain stamped at or after its asking, or for no live holder.
+#[tokio::test]
+async fn a_drain_is_asked_for_seen_by_the_holder_and_waited_on() {
+    let Some(db) = Db::new().await else {
+        return;
+    };
+    let pool = db.pool.clone();
+    let volume = a_volume(&pool).await;
+    let leases = PgVolumeLeaseRepository::new(pool.clone());
+    let (a, b) = (holder(1, 1), holder(2, 1));
+
+    let held = leases
+        .acquire(volume, a, TTL, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!held.wanted, "nobody has asked yet");
+
+    // b cannot hold it, so b asks for a drain.
+    assert_eq!(leases.acquire(volume, b, TTL, false).await.unwrap(), None);
+    let asked = leases.want(volume, TTL).await.unwrap();
+    assert!(
+        !leases.drained_since(volume, asked).await.unwrap(),
+        "a holds it and has not drained since b asked"
+    );
+
+    // a's renewal says so, at the same epoch; a renewal that is not yet
+    // drained stamps nothing.
+    let renewed = leases
+        .acquire(volume, a, TTL, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        renewed,
+        LeaseGrant {
+            epoch: held.epoch,
+            wanted: true
+        }
+    );
+    assert!(!leases.drained_since(volume, asked).await.unwrap());
+
+    // a drains and says so on its next renewal: b may read.
+    leases.acquire(volume, a, TTL, true).await.unwrap().unwrap();
+    assert!(leases.drained_since(volume, asked).await.unwrap());
+
+    // A later ask waits for a later drain.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let later = leases.want(volume, TTL).await.unwrap();
+    assert!(later > asked);
+    assert!(!leases.drained_since(volume, later).await.unwrap());
+    leases.acquire(volume, a, TTL, true).await.unwrap().unwrap();
+    assert!(leases.drained_since(volume, later).await.unwrap());
+
+    // The ask runs out: a may queue again.
+    let short = Duration::from_millis(300);
+    sqlx::query("UPDATE volume_leases SET wanted_until = now() + make_interval(secs => $2) WHERE volume_id = $1")
+        .bind(volume.0)
+        .bind(short.as_secs_f64())
+        .execute(&pool)
+        .await
+        .unwrap();
+    tokio::time::sleep(short + Duration::from_millis(200)).await;
+    let free = leases
+        .acquire(volume, a, TTL, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!free.wanted, "the ask ran out");
+
+    // A change of holder clears the ask: it was asked of the old holder.
+    let asked_of_a = leases.want(volume, TTL).await.unwrap();
+    assert!(leases.release(volume, a, held.epoch).await.unwrap());
+    assert!(leases.drained_since(volume, asked_of_a).await.unwrap());
+    let b_holds = leases
+        .acquire(volume, b, TTL, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!b_holds.wanted, "b is not asked to drain for a's sake");
+    assert!(leases.release(volume, b, b_holds.epoch).await.unwrap());
+    let held = leases
+        .acquire(volume, a, TTL, false)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // With no live holder, everything is in storage already.
+    assert!(leases.release(volume, a, held.epoch).await.unwrap());
+    let unheld = leases.want(volume, TTL).await.unwrap();
+    assert!(leases.drained_since(volume, unheld).await.unwrap());
+    db.drop().await;
+}
+
+/// Asking for a drain of a volume no host has ever held creates its row and
+/// answers at once.
+#[tokio::test]
+async fn a_drain_of_a_volume_never_held_is_answered_at_once() {
+    let Some(db) = Db::new().await else {
+        return;
+    };
+    let pool = db.pool.clone();
+    let volume = a_volume(&pool).await;
+    let leases = PgVolumeLeaseRepository::new(pool.clone());
+    let asked = leases.want(volume, TTL).await.unwrap();
+    assert!(leases.drained_since(volume, asked).await.unwrap());
     db.drop().await;
 }

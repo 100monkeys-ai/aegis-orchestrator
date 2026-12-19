@@ -31,6 +31,7 @@ use crate::domain::{
     storage::{DirEntry, FileAttributes, FileHandle, OpenMode, StorageError, StorageProvider},
     volume::{Volume, VolumeId, VolumeStatus},
     volume_usage::VolumeUsageLedger,
+    write_back::{Gate, WriteBack},
 };
 
 /// Transport-agnostic access policy for FSAL operations.
@@ -320,6 +321,10 @@ pub struct AegisFSAL {
     /// The running usage count of every volume this FSAL writes, which the
     /// quota check reads (`volume_usage`).
     usage: Arc<VolumeUsageLedger>,
+    /// This host's write-back queues, once it holds volume leases (ADR-036
+    /// Updates, storage step 4): a SeaweedFS volume's new files go there
+    /// while this host holds the volume's lease.
+    write_back: Arc<std::sync::OnceLock<Arc<WriteBack>>>,
 }
 
 /// Event publisher trait (abstraction for event bus)
@@ -409,7 +414,72 @@ impl AegisFSAL {
             authorization_ttl: AUTHORIZED_VOLUME_TTL,
             authorized: Arc::new(RwLock::new(HashMap::new())),
             usage: Arc::new(VolumeUsageLedger::default()),
+            write_back: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Queue a leased SeaweedFS volume's new files in `write_back` from now
+    /// on. Called once, when the node has joined a cluster.
+    pub fn write_back_with(&self, write_back: Arc<WriteBack>) {
+        let _ = self.write_back.set(write_back);
+    }
+
+    /// The write-back queue of `volume` while this host writes it back:
+    /// `None` for every other volume, whose operations go to storage as
+    /// before (after the queue drained, if the lease just stopped covering
+    /// it).
+    async fn write_back_gate(&self, volume: &Volume) -> Result<Option<Gate<'_>>, FsalError> {
+        let Some(write_back) = self.write_back.get() else {
+            return Ok(None);
+        };
+        if !matches!(
+            volume.backend,
+            crate::domain::volume::VolumeBackend::SeaweedFS { .. }
+        ) {
+            return Ok(None);
+        }
+        let gate = write_back.gate(volume.id).await?;
+        if gate.writes_back() {
+            return Ok(Some(gate));
+        }
+        drop(gate);
+        // Another host may hold the volume with changes queued: they reach
+        // storage before this host reads or writes it.
+        write_back.clear_to_read(volume.id).await?;
+        Ok(None)
+    }
+
+    /// Make the names of `parent` known to `gate` by one listing, so a
+    /// create in it needs no lookup. A parent storage cannot list is left
+    /// unknown.
+    async fn learn_directory(&self, gate: &mut Gate<'_>, parent: &str) {
+        if gate.knows(parent) {
+            return;
+        }
+        if let Ok(entries) = self.storage_provider.readdir(parent).await {
+            gate.listed(parent, &entries);
+        }
+    }
+
+    /// Send what `volume`'s write-back queue holds and wait for it: fsync.
+    pub async fn sync(
+        &self,
+        execution_id: ExecutionId,
+        volume_id: VolumeId,
+        workflow_execution_id: Option<uuid::Uuid>,
+    ) -> Result<(), FsalError> {
+        let volume = self
+            .authorize_inner(Some(execution_id), workflow_execution_id, volume_id)
+            .await?;
+        if let Some(write_back) = self.write_back.get() {
+            if matches!(
+                volume.backend,
+                crate::domain::volume::VolumeBackend::SeaweedFS { .. }
+            ) {
+                write_back.sync(volume.id).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Use `ttl` for the volume rows cached to authorize a registration's
@@ -904,16 +974,26 @@ impl AegisFSAL {
         }
         let full_path = self.routed_storage_path(&volume, path_str);
 
-        // 3. Read via storage provider
-        let storage_handle = self
-            .storage_provider
-            .open_file(&full_path, OpenMode::ReadOnly)
-            .await?;
-        let data = self
-            .storage_provider
-            .read_at(&storage_handle, offset, length)
-            .await?;
-        let _ = self.storage_provider.close_file(&storage_handle).await;
+        // 3. Read from the write-back queue, else via storage provider
+        let queued = match self.write_back_gate(&volume).await? {
+            Some(mut gate) => gate.read(&full_path, offset, length),
+            None => None,
+        };
+        let data = match queued {
+            Some(data) => data,
+            None => {
+                let storage_handle = self
+                    .storage_provider
+                    .open_file(&full_path, OpenMode::ReadOnly)
+                    .await?;
+                let data = self
+                    .storage_provider
+                    .read_at(&storage_handle, offset, length)
+                    .await?;
+                let _ = self.storage_provider.close_file(&storage_handle).await;
+                data
+            }
+        };
 
         // 4. Publish event
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -1016,15 +1096,30 @@ impl AegisFSAL {
         }
 
         // 4. Write via storage provider
-        let storage_handle = self
-            .storage_provider
-            .open_file(&full_path, OpenMode::WriteOnly)
-            .await?;
-        let bytes_written = self
-            .storage_provider
-            .write_at(&storage_handle, offset, data)
-            .await?;
-        let _ = self.storage_provider.close_file(&storage_handle).await;
+        // Into the write-back queue when it holds the file; otherwise what
+        // it holds goes first, and the write goes to storage after it.
+        let mut gate = self.write_back_gate(&volume).await?;
+        let queued = gate
+            .as_mut()
+            .and_then(|gate| gate.try_write(&full_path, offset, data));
+        let bytes_written = if queued.is_some() {
+            data.len()
+        } else {
+            if let Some(gate) = gate.as_mut() {
+                gate.barrier().await?;
+            }
+            let storage_handle = self
+                .storage_provider
+                .open_file(&full_path, OpenMode::WriteOnly)
+                .await?;
+            let bytes_written = self
+                .storage_provider
+                .write_at(&storage_handle, offset, data)
+                .await?;
+            let _ = self.storage_provider.close_file(&storage_handle).await;
+            bytes_written
+        };
+        drop(gate);
         self.usage.record_write(
             &usage_path,
             &full_path,
@@ -1090,7 +1185,11 @@ impl AegisFSAL {
         let usage_path = self.routed_usage_path(&volume);
 
         // 3. A truncate that grows the file is held to the quota by its growth
-        let current_size = self.storage_provider.stat(&full_path).await?.size;
+        let mut gate = self.write_back_gate(&volume).await?;
+        let current_size = match gate.as_mut().and_then(|gate| gate.stat(&full_path)) {
+            Some(attrs) => attrs?.size,
+            None => self.storage_provider.stat(&full_path).await?.size,
+        };
         if size > current_size {
             let current_usage = self
                 .usage
@@ -1119,7 +1218,16 @@ impl AegisFSAL {
         }
 
         // 4. Set the length via the storage provider
-        self.storage_provider.truncate(&full_path, size).await?;
+        let queued = gate
+            .as_mut()
+            .and_then(|gate| gate.try_truncate(&full_path, size));
+        if queued.is_none() {
+            if let Some(gate) = gate.as_mut() {
+                gate.barrier().await?;
+            }
+            self.storage_provider.truncate(&full_path, size).await?;
+        }
+        drop(gate);
         self.usage
             .record_size(&usage_path, &full_path, Some(current_size), size);
         Ok(())
@@ -1176,29 +1284,101 @@ impl AegisFSAL {
         // 4. Build full remote path
         let full_path = self.routed_storage_path(&volume, path_str);
 
-        // 5. Ensure parent directory exists (SeaweedFS does not auto-create parent dirs)
-        if let Some(parent) = std::path::Path::new(&full_path).parent() {
-            let parent_str = parent.to_string_lossy();
-            if !parent_str.is_empty() && parent_str != "/" {
-                self.storage_provider
-                    .create_directory(&parent_str)
-                    .await
-                    .map_err(FsalError::Storage)?;
+        let usage_path = self.routed_usage_path(&volume);
+        let parent = std::path::Path::new(&full_path)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|p| !p.is_empty() && p != "/");
+
+        // 5. Into the write-back queue when the parent's names are known
+        // (learned by one listing per directory), with no lookup at all.
+        let mut gate = self.write_back_gate(&volume).await?;
+        let mut queued = false;
+        if let (Some(gate), Some(parent)) = (gate.as_mut(), parent.as_deref()) {
+            self.learn_directory(gate, parent).await;
+            let size_before = match gate.stat(&full_path) {
+                Some(Ok(attrs)) => Some(attrs.size),
+                Some(Err(_)) => Some(0),
+                None => None,
+            };
+            queued = size_before.is_some() && gate.try_create_file(&full_path, 0o644);
+            if queued {
+                self.usage
+                    .record_size(&usage_path, &full_path, size_before, 0);
+            } else {
+                gate.barrier().await?;
             }
         }
+        if queued {
+            drop(gate);
+            return self
+                .created_file(CreateFsalFileRequest {
+                    execution_id,
+                    volume_id,
+                    path: path_str,
+                    policy,
+                    emit_event,
+                    caller_node_id,
+                    host_node_id,
+                    workflow_execution_id,
+                })
+                .await;
+        }
 
-        // 6. Create file via storage provider (using default mode 0o644),
+        // 6. Ensure parent directory exists (SeaweedFS does not auto-create parent dirs)
+        if let Some(parent) = parent.as_deref() {
+            self.storage_provider
+                .create_directory(parent)
+                .await
+                .map_err(FsalError::Storage)?;
+        }
+
+        // 7. Create file via storage provider (using default mode 0o644),
         // which leaves it empty
-        let usage_path = self.routed_usage_path(&volume);
         let size_before = self
             .usage
             .size_before(&self.storage_provider, &usage_path, &full_path)
             .await;
         let handle = self.storage_provider.create_file(&full_path, 0o644).await?;
         let _ = self.storage_provider.close_file(&handle).await; // Close immediately
+        if let Some(gate) = gate.as_mut() {
+            if let Some(parent) = parent.as_deref() {
+                gate.created(parent, crate::domain::storage::FileType::Directory);
+            }
+            gate.created(&full_path, crate::domain::storage::FileType::File);
+        }
+        drop(gate);
         self.usage
             .record_size(&usage_path, &full_path, size_before, 0);
 
+        self.created_file(CreateFsalFileRequest {
+            execution_id,
+            volume_id,
+            path: path_str,
+            policy,
+            emit_event,
+            caller_node_id,
+            host_node_id,
+            workflow_execution_id,
+        })
+        .await
+    }
+
+    /// The handle and event of a file `create_file` made.
+    async fn created_file(
+        &self,
+        req: CreateFsalFileRequest<'_>,
+    ) -> Result<AegisFileHandle, FsalError> {
+        let CreateFsalFileRequest {
+            execution_id,
+            volume_id,
+            path: path_str,
+            emit_event,
+            caller_node_id,
+            host_node_id,
+            workflow_execution_id,
+            ..
+        } = req;
         // 7. Create Aegis file handle
         let aegis_handle = AegisFileHandle::new(execution_id, volume_id, path_str);
         aegis_handle.validate_size()?;
@@ -1247,8 +1427,15 @@ impl AegisFSAL {
         // 4. Build full remote path
         let full_path = self.routed_storage_path(&volume, path_str);
 
-        // 5. Get attributes from storage provider
-        let mut attrs = self.storage_provider.stat(&full_path).await?;
+        // 5. Get attributes from the write-back queue, else storage provider
+        let queued = match self.write_back_gate(&volume).await? {
+            Some(mut gate) => gate.stat(&full_path),
+            None => None,
+        };
+        let mut attrs = match queued {
+            Some(attrs) => attrs?,
+            None => self.storage_provider.stat(&full_path).await?,
+        };
 
         // 6. Override UID/GID (permission squashing per ADR-036)
         attrs.uid = container_uid;
@@ -1304,7 +1491,20 @@ impl AegisFSAL {
         let full_path = self.routed_storage_path(&volume, path_str);
 
         // 5. List directory via storage provider
-        let entries = self.storage_provider.readdir(&full_path).await?;
+        // A directory the write-back queue knows whole is answered from it;
+        // any other listing is learned, the queue held so no change of the
+        // volume races it.
+        let entries = match self.write_back_gate(&volume).await? {
+            Some(mut gate) => match gate.readdir(&full_path) {
+                Some(entries) => entries,
+                None => {
+                    let entries = self.storage_provider.readdir(&full_path).await?;
+                    gate.listed(&full_path, &entries);
+                    entries
+                }
+            },
+            None => self.storage_provider.readdir(&full_path).await?,
+        };
 
         // 6. Publish event
         self.event_publisher
@@ -1374,7 +1574,28 @@ impl AegisFSAL {
         let full_path = self.routed_storage_path(&volume, path_str);
 
         // 5. Create directory via storage provider
-        self.storage_provider.create_directory(&full_path).await?;
+        let mut gate = self.write_back_gate(&volume).await?;
+        let queued = match gate.as_mut() {
+            Some(gate) => {
+                if let Some((parent, _)) = full_path.rsplit_once('/') {
+                    if !parent.is_empty() {
+                        self.learn_directory(gate, parent).await;
+                    }
+                }
+                gate.try_create_directory(&full_path)
+            }
+            None => false,
+        };
+        if !queued {
+            if let Some(gate) = gate.as_mut() {
+                gate.barrier().await?;
+            }
+            self.storage_provider.create_directory(&full_path).await?;
+            if let Some(gate) = gate.as_mut() {
+                gate.created(&full_path, crate::domain::storage::FileType::Directory);
+            }
+        }
+        drop(gate);
 
         // 6. Publish event
         self.event_publisher
@@ -1448,7 +1669,20 @@ impl AegisFSAL {
             .usage
             .size_before(&self.storage_provider, &usage_path, &full_path)
             .await;
-        self.storage_provider.delete_file(&full_path).await?;
+        let mut gate = self.write_back_gate(&volume).await?;
+        let queued = gate
+            .as_mut()
+            .and_then(|gate| gate.try_delete_file(&full_path));
+        if queued.is_none() {
+            if let Some(gate) = gate.as_mut() {
+                gate.barrier().await?;
+            }
+            self.storage_provider.delete_file(&full_path).await?;
+            if let Some(gate) = gate.as_mut() {
+                gate.removed(&full_path);
+            }
+        }
+        drop(gate);
         self.usage
             .record_removed(&usage_path, &full_path, size_before);
 
@@ -1520,8 +1754,21 @@ impl AegisFSAL {
 
         // 5. Delete directory via storage provider; the bytes it held are
         // not known file by file, so the volume's count is read again
-        self.storage_provider.delete_directory(&full_path).await?;
-        self.usage.forget(&self.routed_usage_path(&volume));
+        let mut gate = self.write_back_gate(&volume).await?;
+        let queued = gate
+            .as_mut()
+            .is_some_and(|gate| gate.try_delete_directory(&full_path));
+        if !queued {
+            if let Some(gate) = gate.as_mut() {
+                gate.barrier().await?;
+            }
+            self.storage_provider.delete_directory(&full_path).await?;
+            if let Some(gate) = gate.as_mut() {
+                gate.removed(&full_path);
+            }
+            self.usage.forget(&self.routed_usage_path(&volume));
+        }
+        drop(gate);
 
         // 6. Publish event
         self.event_publisher
@@ -1613,7 +1860,12 @@ impl AegisFSAL {
         let from_full = self.routed_storage_path(&volume, from_str);
         let to_full = self.routed_storage_path(&volume, to_str);
 
-        // 5. Rename via storage provider
+        // 5. Rename via storage provider, after what the write-back queue
+        // holds
+        let mut gate = self.write_back_gate(&volume).await?;
+        if let Some(gate) = gate.as_mut() {
+            gate.barrier().await?;
+        }
         let usage_path = self.routed_usage_path(&volume);
         let from_size = self
             .usage
@@ -1624,6 +1876,10 @@ impl AegisFSAL {
             .size_before(&self.storage_provider, &usage_path, &to_full)
             .await;
         self.storage_provider.rename(&from_full, &to_full).await?;
+        if let Some(gate) = gate.as_mut() {
+            gate.renamed(&from_full, &to_full);
+        }
+        drop(gate);
         self.usage
             .record_rename(&usage_path, &from_full, from_size, &to_full, to_size);
 
@@ -3282,5 +3538,226 @@ mod tests {
             matches!(stranger, Err(FsalError::UnauthorizedAccess { .. })),
             "an execution without a registration was allowed: {stranger:?}"
         );
+    }
+
+    // ── The write-back queue under the FSAL (ADR-036 step 4) ───────────────
+
+    mod write_back {
+        use super::*;
+        use crate::domain::volume_lease::{Fence, LeaseEpoch, WriteBackLease, WriteMode};
+        use crate::domain::write_back::{
+            Applied, Content, FilerBatchPort, Mutation, UploadedChunk,
+        };
+
+        struct Lease(
+            parking_lot::Mutex<WriteMode>,
+            std::sync::atomic::AtomicUsize,
+        );
+
+        #[async_trait::async_trait]
+        impl WriteBackLease for Lease {
+            fn mode(&self, _: VolumeId) -> WriteMode {
+                *self.0.lock()
+            }
+            async fn fence(&self, _: VolumeId, _: LeaseEpoch) -> Fence {
+                Fence::Held {
+                    until: std::time::Instant::now() + std::time::Duration::from_secs(20),
+                }
+            }
+            fn set_drained(&self, _: VolumeId, _: bool) {}
+            async fn clear_to_read(&self, _: VolumeId) -> anyhow::Result<()> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        /// The filer, writing each batch into the counted storage.
+        struct Filer(Arc<CountedFiles>, std::sync::atomic::AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl FilerBatchPort for Filer {
+            async fn upload(
+                &self,
+                _: &str,
+                offset: u64,
+                data: Vec<u8>,
+                _: std::time::Instant,
+            ) -> Result<UploadedChunk, StorageError> {
+                Ok(UploadedChunk {
+                    offset,
+                    size: data.len() as u64,
+                    stored: data,
+                })
+            }
+            async fn apply(
+                &self,
+                _: LeaseEpoch,
+                batch: Vec<Mutation>,
+                _: std::time::Instant,
+            ) -> Result<Vec<Applied>, StorageError> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut files = self.0.files.lock();
+                for m in &batch {
+                    if let Mutation::File { path, content, .. } = m {
+                        let data = match content {
+                            Content::Inline(d) => d.clone(),
+                            Content::Chunks { chunks, .. } => {
+                                chunks.iter().flat_map(|c| c.stored.clone()).collect()
+                            }
+                        };
+                        files.insert(path.clone(), data);
+                    }
+                }
+                Ok(vec![Applied::Done; batch.len()])
+            }
+        }
+
+        async fn leased(epoch: Option<i64>) -> (Counted, Arc<Lease>, Arc<Filer>) {
+            let counted = Counted::new(10_000_000, VolumeUsageLedger::default()).await;
+            let mode = epoch.map_or(WriteMode::WriteThrough, |e| {
+                WriteMode::WriteBack(LeaseEpoch(e))
+            });
+            let lease = Arc::new(Lease(parking_lot::Mutex::new(mode), Default::default()));
+            let filer = Arc::new(Filer(counted.storage.clone(), Default::default()));
+            counted
+                .fsal
+                .write_back_with(Arc::new(WriteBack::new(lease.clone(), filer.clone())));
+            (counted, lease, filer)
+        }
+
+        fn stored(counted: &Counted, path: &str) -> Option<Vec<u8>> {
+            counted
+                .storage
+                .files
+                .lock()
+                .get(&format!("{VOLUME_ROOT}{path}"))
+                .cloned()
+        }
+
+        async fn read(counted: &Counted, path: &str) -> Vec<u8> {
+            counted
+                .fsal
+                .read(
+                    &AegisFileHandle::new(counted.execution_id, counted.volume.id, path),
+                    path,
+                    &counted.policy,
+                    0,
+                    1 << 20,
+                )
+                .await
+                .unwrap()
+        }
+
+        async fn sync(counted: &Counted) {
+            counted
+                .fsal
+                .sync(counted.execution_id, counted.volume.id, None)
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_leased_volumes_new_files_are_queued_and_answered_until_the_drain() {
+            let (counted, _lease, filer) = leased(Some(1)).await;
+            counted.create("/src/a.rs").await;
+            counted
+                .write("/src/a.rs", 0, b"fn main() {}")
+                .await
+                .unwrap();
+            assert_eq!(
+                stored(&counted, "/src/a.rs"),
+                None,
+                "queued, not in storage"
+            );
+
+            let attrs = counted
+                .fsal
+                .getattr(
+                    counted.execution_id,
+                    counted.volume.id,
+                    "/src/a.rs",
+                    1,
+                    1,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(attrs.size, 12);
+            assert_eq!(read(&counted, "/src/a.rs").await, b"fn main() {}");
+            assert!(matches!(
+                counted
+                    .fsal
+                    .getattr(
+                        counted.execution_id,
+                        counted.volume.id,
+                        "/src/nope",
+                        1,
+                        1,
+                        None
+                    )
+                    .await,
+                Err(FsalError::Storage(StorageError::FileNotFound(_)))
+            ));
+
+            sync(&counted).await;
+            assert_eq!(filer.1.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(stored(&counted, "/src/a.rs").unwrap(), b"fn main() {}");
+        }
+
+        #[tokio::test]
+        async fn a_volume_not_leased_here_goes_to_storage_as_before() {
+            let (counted, lease, filer) = leased(None).await;
+            counted.create("/a").await;
+            counted.write("/a", 0, b"x").await.unwrap();
+            assert_eq!(stored(&counted, "/a").unwrap(), b"x");
+            assert!(
+                lease.1.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+                "each waited for the holder's drain"
+            );
+            sync(&counted).await;
+            assert_eq!(filer.1.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn a_change_the_queue_does_not_hold_goes_after_everything_queued() {
+            let (counted, _lease, _filer) = leased(Some(1)).await;
+            counted
+                .storage
+                .files
+                .lock()
+                .insert(format!("{VOLUME_ROOT}/old.log"), b"old".to_vec());
+            counted.create("/new").await;
+            counted.write("/new", 0, b"queued").await.unwrap();
+            // A write to a file storage already holds: a barrier.
+            counted.write("/old.log", 3, b"+").await.unwrap();
+            assert_eq!(
+                stored(&counted, "/new").unwrap(),
+                b"queued",
+                "drained first"
+            );
+            assert_eq!(stored(&counted, "/old.log").unwrap(), b"old+");
+
+            counted.create("/tmp1").await;
+            counted.write("/tmp1", 0, b"t").await.unwrap();
+            counted.rename("/tmp1", "/final").await;
+            assert_eq!(
+                stored(&counted, "/final").unwrap(),
+                b"t",
+                "a rename drains first"
+            );
+        }
+
+        #[tokio::test]
+        async fn when_the_lease_stops_covering_the_volume_the_queue_drains_first() {
+            let (counted, lease, _filer) = leased(Some(1)).await;
+            counted.create("/a").await;
+            *lease.0.lock() = WriteMode::WriteThrough;
+            counted.create("/b").await;
+            assert!(stored(&counted, "/a").is_some(), "drained");
+            assert!(
+                stored(&counted, "/b").is_some(),
+                "and the next goes through"
+            );
+        }
     }
 }

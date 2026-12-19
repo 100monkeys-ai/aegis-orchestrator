@@ -227,6 +227,12 @@ jobs:
             echo "::error::$((free_kb / 1024 / 1024))G free after building the tests; at least 20G must remain"
             exit 1
           fi
+      # SeaweedFS 4.55 as the deployment runs it, two filers on one
+      # PostgreSQL store, for the write-back queue's live tests (ADR-036
+      # Updates, storage step 4).
+      - name: Start SeaweedFS
+        working-directory: aegis-orchestrator
+        run: scripts/ci/start-seaweedfs.sh docker 127.0.0.1 5432
 
       - name: Run tests
         working-directory: aegis-orchestrator
@@ -243,6 +249,11 @@ jobs:
           # openssh-server is installed above. With this set, a test that
           # needs sshd fails when it cannot start one, instead of skipping.
           AEGIS_TEST_SSHD: "1"
+          # The two filers started above. With this set, the write-back
+          # queue's live tests run instead of skipping.
+          AEGIS_SEAWEEDFS_WRITE_BACK_E2E: "1"
+          AEGIS_SEAWEEDFS_FILER_A: http://127.0.0.1:8888
+          AEGIS_SEAWEEDFS_FILER_B: http://127.0.0.1:8889
         run: cargo test --workspace --locked
 
       - name: "Disk: after the tests"

@@ -19,7 +19,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::domain::volume::VolumeId;
-use crate::domain::volume_lease::{LeaseEpoch, LeaseHolder, VolumeLeaseRepository};
+use crate::domain::volume_lease::{
+    LeaseEpoch, LeaseGrant, LeaseHolder, StoreInstant, VolumeLeaseRepository,
+};
 
 /// Create a volume's lease row if it has none.
 pub const ENSURE_LEASE_SQL: &str = r#"
@@ -37,7 +39,14 @@ UPDATE volume_leases SET
     END,
     holder_node_id     = $2,
     holder_incarnation = $3,
-    lease_expires_at   = now() + make_interval(secs => $4)
+    lease_expires_at   = now() + make_interval(secs => $4),
+    drained_at         = CASE WHEN $5 THEN now() ELSE drained_at END,
+    -- A drain is asked of the holder it was asked of: a change of holder
+    -- clears it, and a host still wanting it asks again on its next pass.
+    wanted_until       = CASE
+        WHEN holder_node_id = $2 AND holder_incarnation = $3 THEN wanted_until
+        ELSE NULL
+    END
 WHERE volume_id = $1
   AND (
         holder_node_id IS NULL
@@ -45,7 +54,31 @@ WHERE volume_id = $1
      OR lease_expires_at < now()
      OR (holder_node_id = $2 AND holder_incarnation <= $3)
   )
-RETURNING epoch
+RETURNING epoch, COALESCE(wanted_until > now(), false) AS wanted
+"#;
+
+/// Ask the holder, whoever it is, for a drain: the ask runs until the later
+/// of any ask already running and `$2` seconds from now. Answers the store's
+/// time of asking, in microseconds since the Unix epoch.
+pub const WANT_LEASE_SQL: &str = r#"
+UPDATE volume_leases SET
+    wanted_until = GREATEST(wanted_until, now() + make_interval(secs => $2))
+WHERE volume_id = $1
+RETURNING (extract(epoch FROM now()) * 1000000)::bigint
+"#;
+
+/// Whether every write the holder made before `$2` (microseconds since the
+/// Unix epoch, on the store's clock) is in storage: it drained at or after
+/// then, or no live holder remains.
+pub const DRAINED_SINCE_SQL: &str = r#"
+SELECT COALESCE((
+    SELECT holder_node_id IS NULL
+        OR lease_expires_at IS NULL
+        OR lease_expires_at < now()
+        OR (drained_at IS NOT NULL
+            AND (extract(epoch FROM drained_at) * 1000000)::bigint >= $2)
+    FROM volume_leases WHERE volume_id = $1
+), true)
 "#;
 
 /// Give a lease up, only under the epoch it was held at.
@@ -83,19 +116,21 @@ impl VolumeLeaseRepository for PgVolumeLeaseRepository {
         volume: VolumeId,
         holder: LeaseHolder,
         ttl: Duration,
-    ) -> anyhow::Result<Option<LeaseEpoch>> {
-        sqlx::query(ENSURE_LEASE_SQL)
-            .bind(volume.0)
-            .execute(&self.pool)
-            .await?;
-        let epoch: Option<i64> = sqlx::query_scalar(ACQUIRE_LEASE_SQL)
+        drained: bool,
+    ) -> anyhow::Result<Option<LeaseGrant>> {
+        self.ensure(volume).await?;
+        let granted: Option<(i64, bool)> = sqlx::query_as(ACQUIRE_LEASE_SQL)
             .bind(volume.0)
             .bind(holder.node_id)
             .bind(holder.incarnation)
             .bind(ttl.as_secs_f64())
+            .bind(drained)
             .fetch_optional(&self.pool)
             .await?;
-        Ok(epoch.map(LeaseEpoch))
+        Ok(granted.map(|(epoch, wanted)| LeaseGrant {
+            epoch: LeaseEpoch(epoch),
+            wanted,
+        }))
     }
 
     async fn release(
@@ -128,6 +163,34 @@ impl VolumeLeaseRepository for PgVolumeLeaseRepository {
             .fetch_one(&self.pool)
             .await?)
     }
+
+    async fn want(&self, volume: VolumeId, ttl: Duration) -> anyhow::Result<StoreInstant> {
+        self.ensure(volume).await?;
+        let asked: i64 = sqlx::query_scalar(WANT_LEASE_SQL)
+            .bind(volume.0)
+            .bind(ttl.as_secs_f64())
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(StoreInstant(asked))
+    }
+
+    async fn drained_since(&self, volume: VolumeId, asked: StoreInstant) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(DRAINED_SINCE_SQL)
+            .bind(volume.0)
+            .bind(asked.0)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+}
+
+impl PgVolumeLeaseRepository {
+    async fn ensure(&self, volume: VolumeId) -> anyhow::Result<()> {
+        sqlx::query(ENSURE_LEASE_SQL)
+            .bind(volume.0)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -135,6 +198,8 @@ struct LeaseRow {
     holder: Option<LeaseHolder>,
     epoch: i64,
     expires_at: Option<Duration>,
+    wanted_until: Option<Duration>,
+    drained_at: Option<Duration>,
 }
 
 /// The same rules in memory, against a clock that only [`Self::advance`]
@@ -163,7 +228,8 @@ impl VolumeLeaseRepository for InMemoryVolumeLeaseRepository {
         volume: VolumeId,
         holder: LeaseHolder,
         ttl: Duration,
-    ) -> anyhow::Result<Option<LeaseEpoch>> {
+        drained: bool,
+    ) -> anyhow::Result<Option<LeaseGrant>> {
         let now = *self.now.lock();
         let mut rows = self.rows.lock();
         let row = rows.entry(volume).or_default();
@@ -179,10 +245,17 @@ impl VolumeLeaseRepository for InMemoryVolumeLeaseRepository {
         }
         if row.holder != Some(holder) {
             row.epoch += 1;
+            row.wanted_until = None;
         }
         row.holder = Some(holder);
         row.expires_at = Some(now + ttl);
-        Ok(Some(LeaseEpoch(row.epoch)))
+        if drained {
+            row.drained_at = Some(now);
+        }
+        Ok(Some(LeaseGrant {
+            epoch: LeaseEpoch(row.epoch),
+            wanted: row.wanted_until.is_some_and(|until| until > now),
+        }))
     }
 
     async fn release(
@@ -213,6 +286,25 @@ impl VolumeLeaseRepository for InMemoryVolumeLeaseRepository {
             row.holder == Some(holder)
                 && row.epoch == epoch.0
                 && row.expires_at.is_some_and(|expires| expires > now)
+        }))
+    }
+
+    async fn want(&self, volume: VolumeId, ttl: Duration) -> anyhow::Result<StoreInstant> {
+        let now = *self.now.lock();
+        let mut rows = self.rows.lock();
+        let row = rows.entry(volume).or_default();
+        row.wanted_until = Some(row.wanted_until.map_or(now + ttl, |w| w.max(now + ttl)));
+        Ok(StoreInstant(now.as_micros() as i64))
+    }
+
+    async fn drained_since(&self, volume: VolumeId, asked: StoreInstant) -> anyhow::Result<bool> {
+        let now = *self.now.lock();
+        Ok(self.rows.lock().get(&volume).is_none_or(|row| {
+            row.holder.is_none()
+                || row.expires_at.is_none_or(|expires| expires < now)
+                || row
+                    .drained_at
+                    .is_some_and(|at| at.as_micros() as i64 >= asked.0)
         }))
     }
 }

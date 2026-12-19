@@ -1339,15 +1339,21 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             ));
         };
 
+    // The SeaweedFS adapter itself, kept for the write-back queue (ADR-036
+    // Updates, storage step 4): its batches go through the same adapter, so
+    // the adapter's read cache forgets what they write.
+    let seaweedfs_adapter = (storage_config.backend == "seaweedfs").then(|| {
+        Arc::new(
+            aegis_orchestrator_core::infrastructure::storage::SeaweedFSAdapter::new(
+                filer_url.clone(),
+            ),
+        )
+    });
     let storage_provider: Arc<dyn aegis_orchestrator_core::domain::storage::StorageProvider> =
         match storage_config.backend.as_str() {
-            "seaweedfs" => {
-                aegis_orchestrator_core::infrastructure::storage::create_storage_provider(
-                    aegis_orchestrator_core::infrastructure::storage::StorageBackend::SeaweedFS {
-                        filer_url: filer_url.clone(),
-                    },
-                )?
-            }
+            "seaweedfs" => seaweedfs_adapter
+                .clone()
+                .expect("the SeaweedFS adapter is built for the seaweedfs backend"),
             "local_host" => {
                 let mount_point = storage_config
                     .local_host
@@ -1475,8 +1481,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
 
     // One writer per volume across the cluster (ADR-036 Updates, storage
     // step 3a): every volume mounted on this host holds its lease while it
-    // is mounted. Writes still go straight to storage; the lease is what a
-    // write-back queue will be held under.
+    // is mounted, and the write-back queue (step 4) is held under it.
+    let mut write_back_queues: Option<Arc<aegis_orchestrator_core::domain::write_back::WriteBack>> =
+        None;
     if let Some(joined) = joined_cluster.as_ref() {
         let process = joined.membership.process();
         let leases = Arc::new(
@@ -1493,7 +1500,20 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             ),
         );
         nfs_gateway.volume_registry().hold_leases(leases.clone());
-        leases.spawn();
+        leases.clone().spawn();
+
+        // Storage step 4: while this host holds a SeaweedFS volume's lease,
+        // the files the volume gains here are queued and sent in batches.
+        if let Some(adapter) = seaweedfs_adapter.clone() {
+            let write_back = Arc::new(aegis_orchestrator_core::domain::write_back::WriteBack::new(
+                leases.clone(),
+                adapter,
+            ));
+            leases.listen(write_back.clone());
+            nfs_gateway.fsal().write_back_with(write_back.clone());
+            write_back.clone().spawn();
+            write_back_queues = Some(write_back);
+        }
     }
 
     // Start NFS server and await successful startup before continuing
@@ -5478,6 +5498,14 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 .unwrap_or(25),
         );
         execution_service.drain(timeout).await;
+    }
+    // What the write-back queues hold goes to storage before the leases it
+    // is held under lapse with this process.
+    if let Some(write_back) = write_back_queues.as_ref() {
+        match write_back.sync_all().await {
+            Ok(()) => info!("write-back queues drained"),
+            Err(e) => error!(error = %e, "write-back queues not all drained at shutdown"),
+        }
     }
     duty_runner.shutdown().await;
 

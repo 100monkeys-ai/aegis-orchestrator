@@ -141,6 +141,15 @@ pub trait FsalBackend: Send + Sync + 'static {
         policy: &FsalAccessPolicy,
         workflow_execution_id: Option<uuid::Uuid>,
     ) -> Result<(), FsalError>;
+
+    /// fsync: everything the volume's write-back queue holds is in storage
+    /// before this answers (ADR-036 Updates, storage step 4).
+    async fn sync(
+        &self,
+        execution_id: ExecutionId,
+        volume_id: VolumeId,
+        workflow_execution_id: Option<uuid::Uuid>,
+    ) -> Result<(), FsalError>;
 }
 
 /// Direct in-process FSAL backend — wraps `Arc<AegisFSAL>`.
@@ -340,6 +349,17 @@ impl FsalBackend for DirectFsalBackend {
                 host_node_id: None,
                 workflow_execution_id,
             })
+            .await
+    }
+
+    async fn sync(
+        &self,
+        execution_id: ExecutionId,
+        volume_id: VolumeId,
+        workflow_execution_id: Option<uuid::Uuid>,
+    ) -> Result<(), FsalError> {
+        self.0
+            .sync(execution_id, volume_id, workflow_execution_id)
             .await
     }
 }

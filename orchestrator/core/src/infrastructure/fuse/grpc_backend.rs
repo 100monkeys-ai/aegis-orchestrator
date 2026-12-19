@@ -23,8 +23,8 @@ use crate::domain::volume::VolumeId;
 use crate::infrastructure::aegis_runtime_proto::{
     fsal_service_client::FsalServiceClient, FsalAccessPolicy as ProtoPolicy,
     FsalCreateFileRequest as ProtoCreateFile, FsalGetattrRequest, FsalLookupRequest,
-    FsalMutateRequest, FsalReadRequest, FsalReaddirRequest, FsalRenameRequest, FsalTruncateRequest,
-    FsalWriteRequest,
+    FsalMutateRequest, FsalReadRequest, FsalReaddirRequest, FsalRenameRequest, FsalSyncRequest,
+    FsalTruncateRequest, FsalWriteRequest,
 };
 
 use super::fsal_backend::FsalBackend;
@@ -453,6 +453,26 @@ impl FsalBackend for GrpcFsalBackend {
                 from_path: from_path.to_string(),
                 to_path: to_path.to_string(),
                 policy: policy_to_proto(policy),
+                workflow_execution_id: wf_id_to_proto(workflow_execution_id),
+            }),
+        )
+        .await
+        .map_err(timeout_to_fsal_error)?
+        .map_err(grpc_to_fsal_error)?;
+        Ok(())
+    }
+
+    async fn sync(
+        &self,
+        execution_id: ExecutionId,
+        volume_id: VolumeId,
+        workflow_execution_id: Option<uuid::Uuid>,
+    ) -> Result<(), FsalError> {
+        tokio::time::timeout(
+            GRPC_CALL_TIMEOUT,
+            self.client.clone().sync(FsalSyncRequest {
+                execution_id: execution_id.0.to_string(),
+                volume_id: volume_id.0.to_string(),
                 workflow_execution_id: wf_id_to_proto(workflow_execution_id),
             }),
         )

@@ -2180,14 +2180,24 @@ impl FsalGrpcService {
     }
 }
 
-/// FsalService.Sync (fsync): everything the volume's write-back queue holds
-/// on this host is in storage before the answer (AEGIS ADR-036 Updates,
-/// storage step 4). This host writes no volume back, so it answers at once
-/// for any well-formed request.
-fn answer_sync(req: &ProtoSyncReq) -> Result<FsalMutateResponse, Status> {
-    resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
-    parse_uuid_field(&req.volume_id, "volume_id")?;
-    Ok(FsalMutateResponse {})
+/// FsalService.Sync (fsync): the execution, volume and workflow execution
+/// a Sync names, each refused `InvalidArgument` when malformed, as every
+/// other FSAL call is. The volume's write-back queue is then drained before
+/// the answer (AEGIS ADR-036 Updates, storage step 4).
+fn sync_target(
+    req: &ProtoSyncReq,
+) -> Result<
+    (
+        crate::domain::execution::ExecutionId,
+        crate::domain::volume::VolumeId,
+        Option<uuid::Uuid>,
+    ),
+    Status,
+> {
+    let execution_id = resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
+    let volume_id = crate::domain::volume::VolumeId(parse_uuid_field(&req.volume_id, "volume_id")?);
+    let wf_id = parse_optional_wf_id(&req.workflow_execution_id)?;
+    Ok((execution_id, volume_id, wf_id))
 }
 
 /// Parse a UUID string from a proto field, returning a gRPC `InvalidArgument` on failure.
@@ -2482,13 +2492,6 @@ impl FsalServiceTrait for FsalGrpcService {
         Ok(Response::new(FsalMutateResponse {}))
     }
 
-    async fn sync(
-        &self,
-        request: Request<ProtoSyncReq>,
-    ) -> Result<Response<FsalMutateResponse>, Status> {
-        answer_sync(&request.into_inner()).map(Response::new)
-    }
-
     async fn create_file(
         &self,
         request: Request<ProtoCreateFileReq>,
@@ -2635,6 +2638,20 @@ impl FsalServiceTrait for FsalGrpcService {
                 host_node_id: None,
                 workflow_execution_id: wf_id,
             })
+            .await
+            .map_err(fsal_error_to_status)?;
+
+        Ok(Response::new(FsalMutateResponse {}))
+    }
+
+    async fn sync(
+        &self,
+        request: Request<ProtoSyncReq>,
+    ) -> Result<Response<FsalMutateResponse>, Status> {
+        let (execution_id, volume_id, wf_id) = sync_target(&request.into_inner())?;
+
+        self.fsal
+            .sync(execution_id, volume_id, wf_id)
             .await
             .map_err(fsal_error_to_status)?;
 
@@ -3906,25 +3923,6 @@ mod tests {
         }
     }
 
-    /// **Sync answers at once for a volume this host does not write back**
-    /// (aegis_runtime.proto, FsalService.Sync): nothing is queued here, so
-    /// an fsync from the FUSE daemon completes, for a run's own volume and
-    /// for a workflow's.
-    #[test]
-    fn sync_answers_at_once_for_a_volume_this_host_does_not_write_back() {
-        let volume = uuid::Uuid::new_v4().to_string();
-        for req in [
-            sync_request(&uuid::Uuid::new_v4().to_string(), &volume, ""),
-            sync_request("", &volume, &uuid::Uuid::new_v4().to_string()),
-        ] {
-            assert!(
-                answer_sync(&req).is_ok(),
-                "sync was refused: {:?}",
-                answer_sync(&req).err()
-            );
-        }
-    }
-
     /// **A Sync that names no volume, or no execution, is refused**
     /// `InvalidArgument`, as every other FSAL call is.
     #[test]
@@ -3936,7 +3934,7 @@ mod tests {
             sync_request("", &id, ""),
         ] {
             assert_eq!(
-                answer_sync(&req)
+                sync_target(&req)
                     .expect_err("a malformed sync was answered")
                     .code(),
                 tonic::Code::InvalidArgument,
