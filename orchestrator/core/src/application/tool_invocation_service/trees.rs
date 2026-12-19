@@ -1966,6 +1966,12 @@ impl ToolInvocationService {
 
 #[async_trait::async_trait]
 impl ExecutionTokens for ToolInvocationService {
+    /// `spec.trees.server` as this node resolved it, the server `tool_call`
+    /// reaches with the run's execution token.
+    fn tree_server(&self) -> Option<String> {
+        self.run_tree_server().map(str::to_string)
+    }
+
     /// X2, X3: ground the run's workspace and mint its execution token with
     /// the binding its `contexts` chose, then keep the child's secret in the
     /// secret store keyed by the run. A child that cannot be kept is
@@ -1978,7 +1984,7 @@ impl ExecutionTokens for ToolInvocationService {
         workflow: &RunWorkflow,
         contexts: &ExecutionContexts,
         tree: &RunTree,
-        tools: &[&'static str],
+        tools: &[&str],
     ) -> Result<(), RunTreeError> {
         if let crate::domain::run_tree::RunTreeServer::Unresolved(sentence) = &self.run_tree_server
         {

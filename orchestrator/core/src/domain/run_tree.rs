@@ -272,7 +272,32 @@ impl RunTree {
     pub fn lane_of_run(&self, run: uuid::Uuid) -> String {
         self.lane.clone().unwrap_or_else(|| tree_lane(run))
     }
+
+    /// The run's tree as its workflow's templates read it, under
+    /// [`TREE_BLACKBOARD_KEY`]: its workspace, path, the lane the run acts
+    /// on, and the composition its start pinned when it started on a lane.
+    /// What a `tool_call` on the tree server names its lane by (ADR-167
+    /// D12.2: carbon-tree-check approves the lane it checked, at the
+    /// composition read before materialisation). Never its volume or blobs.
+    pub fn on_blackboard(&self, run: uuid::Uuid) -> Value {
+        let mut tree = serde_json::json!({
+            "workspace": self.workspace,
+            "path": self.path,
+            "lane": self.lane_of_run(run),
+        });
+        if let Some(revision) = self.revision {
+            tree["revision"] = revision.into();
+        }
+        if let Some(composition_hash) = &self.composition_hash {
+            tree["composition_hash"] = composition_hash.clone().into();
+        }
+        tree
+    }
 }
+
+/// The blackboard key a run's tree is read under by its templates
+/// (`{{tree.lane}}`); the platform's, never a caller's.
+pub const TREE_BLACKBOARD_KEY: &str = "tree";
 
 /// The refusal of a start on a lane that is not open.
 pub fn lane_not_open(lane: &str, status: &str) -> String {
@@ -692,7 +717,10 @@ mod tests {
         ]
         .into();
         assert_eq!(
-            declared_reach(&forge),
+            declared_reach(&forge, Some("carbon-forge"))
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<&str>>(),
             forge_tools,
             "carbon-forge 1.2.0's declared reach is not the table's union over its Action states"
         );
@@ -704,7 +732,10 @@ mod tests {
         ]
         .into();
         assert_eq!(
-            declared_reach(&deploy),
+            declared_reach(&deploy, Some("carbon-forge"))
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<&str>>(),
             deploy_tools,
             "carbon-deploy 1.1.0's declared reach is not the table's union over its Action states"
         );
@@ -721,6 +752,80 @@ mod tests {
                 "{action:?} reaches Carbon Forge"
             );
         }
+    }
+
+    /// ADR-167 D12: carbon-tree-check gives its verdict with a `tool_call`
+    /// on `carbon-forge.lanes.approve`, so the run's execution token is
+    /// minted with `lanes.approve` in its reach (X1), read from the
+    /// manifest's `tool_call` states naming the node's tree server.
+    #[test]
+    fn a_tool_call_on_the_tree_server_puts_its_tool_in_the_reach() {
+        use crate::domain::execution_token::{declared_reach, tool_call_tools};
+        use crate::infrastructure::workflow_parser::WorkflowParser;
+        use std::collections::BTreeSet;
+        let check = WorkflowParser::parse_yaml(include_str!(
+            "../../../../cli/templates/workflows/carbon-tree-check.yaml"
+        ))
+        .unwrap();
+        let reach = declared_reach(&check, Some("carbon-forge"));
+        let reach: BTreeSet<&str> = reach.iter().map(String::as_str).collect();
+        assert_eq!(
+            reach,
+            BTreeSet::from([
+                "cortex.ground",
+                "trees.materialize",
+                "blobs.get",
+                "lanes.approve"
+            ]),
+            "carbon-tree-check's token cannot reach the lanes.approve its verdict calls"
+        );
+        // Another server's tool is not Carbon Forge's: its call goes with
+        // the run's binding for that server, never the execution token.
+        assert!(
+            tool_call_tools(&check, Some("other-forge")).is_empty(),
+            "a tool_call on another server widened the run's Carbon Forge reach"
+        );
+        assert!(
+            tool_call_tools(&check, None).is_empty(),
+            "a node with no tree server gave a tool_call a Carbon Forge reach"
+        );
+    }
+
+    /// X1: the reach is read from the manifest as written; a `tool` that is
+    /// rendered at run time names nothing the mint can know.
+    #[test]
+    fn a_templated_tool_call_reaches_nothing() {
+        use crate::domain::execution_token::tool_call_tools;
+        use crate::infrastructure::workflow_parser::WorkflowParser;
+        let workflow = WorkflowParser::parse_yaml(
+            r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: templated-tool-call
+spec:
+  initial_state: CALL
+  states:
+    CALL:
+      kind: Action
+      action: tool_call
+      args:
+        tool: "carbon-forge.{{input.tool}}"
+      transitions:
+        - condition: on_success
+          target: LAND
+    LAND:
+      kind: Action
+      action: tool_call
+      args:
+        tool: "carbon-forge.lanes.land"
+      transitions: []
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            tool_call_tools(&workflow, Some("carbon-forge")),
+            ["lanes.land".to_string()].into(),
+        );
     }
 
     #[test]

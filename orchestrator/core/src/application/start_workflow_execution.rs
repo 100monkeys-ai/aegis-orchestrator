@@ -234,13 +234,14 @@ impl StandardStartWorkflowExecutionUseCase {
         Ok(Some(ArchivedTarget::workflow(workflow, active_version)))
     }
 
-    const RESERVED_BLACKBOARD_KEYS: [&'static str; 6] = [
+    const RESERVED_BLACKBOARD_KEYS: [&'static str; 7] = [
         "instruction",
         "input",
         "iteration_number",
         "previous_error",
         "context",
         "workflow",
+        crate::domain::run_tree::TREE_BLACKBOARD_KEY,
     ];
 
     pub fn new(
@@ -347,13 +348,16 @@ impl StandardStartWorkflowExecutionUseCase {
         let Some(tree) = requested.first() else {
             return Ok(unarmed);
         };
-        let reach: Vec<&'static str> = declared_reach(workflow).into_iter().collect();
+        let tokens = self.execution_tokens.get();
+        let tree_server = tokens.and_then(|tokens| tokens.tree_server());
+        let reach = declared_reach(workflow, tree_server.as_deref());
         if reach.is_empty() {
             return Ok(unarmed);
         }
-        let Some(tokens) = self.execution_tokens.get() else {
+        let Some(tokens) = tokens else {
             return Err(ExecutionError::Refused(NO_TREE_SERVICE.to_string()).into());
         };
+        let reach: Vec<&str> = reach.iter().map(String::as_str).collect();
         let person = crate::application::execution::person_sub(identity);
         let contexts = crate::domain::execution::ExecutionContexts::from_value(
             input.get(crate::domain::execution::CONTEXTS_INPUT_KEY),
@@ -676,7 +680,7 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
         request: StartWorkflowExecutionRequest,
         identity: Option<&UserIdentity>,
     ) -> Result<StartedWorkflowExecution> {
-        let normalized_blackboard = Self::normalize_blackboard(request.blackboard.clone())?;
+        let mut normalized_blackboard = Self::normalize_blackboard(request.blackboard.clone())?;
 
         // Step 0: Rate limit check (ADR-072): enforce WorkflowExecution quota at tenant scope
         if let (Some(enforcer), Some(resolver)) =
@@ -909,6 +913,22 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
             requested_trees,
         )
         .await?;
+        // ADR-167 D12.2: the run's tree, as its templates read it, so a
+        // `tool_call` on the tree server names the lane the run checked and
+        // the composition its start pinned (`{{tree.lane}}`).
+        if let Some(tree) = persisted_input
+            .get(crate::domain::run_tree::TREES_INPUT_KEY)
+            .and_then(|trees| trees.get(0))
+            .cloned()
+            .and_then(|tree| serde_json::from_value::<crate::domain::run_tree::RunTree>(tree).ok())
+        {
+            normalized_blackboard
+                .get_or_insert_with(HashMap::new)
+                .insert(
+                    crate::domain::run_tree::TREE_BLACKBOARD_KEY.to_string(),
+                    tree.on_blackboard(execution_id.0),
+                );
+        }
         let mut workflow_execution =
             WorkflowExecution::new(&workflow, execution_id, persisted_input);
         // The person who started it, never a service account: the agents its

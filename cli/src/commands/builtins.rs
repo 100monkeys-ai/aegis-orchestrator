@@ -192,6 +192,10 @@ pub const BUILTIN_WORKFLOWS: &[(&str, &str)] = &[
         include_str!("../../templates/workflows/carbon-deploy.yaml"),
     ),
     (
+        "carbon-tree-check",
+        include_str!("../../templates/workflows/carbon-tree-check.yaml"),
+    ),
+    (
         "transcribe-audio",
         include_str!("../../templates/workflows/transcribe-audio.yaml"),
     ),
@@ -3504,6 +3508,98 @@ mod tests {
             states["COMPLETE"]["args"]["deployment_url"].as_str(),
             Some("{{trim DEPLOY.output.stdout}}"),
             "COMPLETE records the deployment's URL"
+        );
+    }
+
+    /// `carbon-tree-check` runs a check on a Carbon Forge lane and gives the
+    /// run's verdict on it with the existing `tool_call` action on
+    /// `carbon-forge.lanes.approve` (AEGIS ADR-167 D12; no `lane_approve`
+    /// action): success when the check exits zero, failure with a note
+    /// otherwise, naming the run's lane at the composition its start
+    /// pinned. It reads no secret: the verdict goes with the run's own
+    /// execution token.
+    #[test]
+    fn carbon_tree_check_checks_a_lane_and_gives_its_verdict_with_a_tool_call_on_lanes_approve() {
+        let Some((_, yaml)) = BUILTIN_WORKFLOWS
+            .iter()
+            .find(|(n, _)| *n == "carbon-tree-check")
+        else {
+            let names: Vec<&str> = BUILTIN_WORKFLOWS.iter().map(|(n, _)| *n).collect();
+            panic!("carbon-tree-check is not registered; the built-in workflows are {names:?}");
+        };
+        aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser::parse_yaml(yaml)
+            .unwrap_or_else(|e| panic!("carbon-tree-check does not parse: {e}"));
+        let wf: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(wf["metadata"]["name"].as_str(), Some("carbon-tree-check"));
+        assert_eq!(wf["metadata"]["labels"]["builtin"].as_str(), Some("true"));
+
+        // `trees` is a dispatch key the start removes before it checks the
+        // schema, so the schema requires only the check.
+        let required: Vec<&str> = wf["metadata"]["input_schema"]["required"]
+            .as_sequence()
+            .expect("required inputs")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(required, vec!["check_command"], "the required inputs");
+
+        let states = &wf["spec"]["states"];
+        assert_eq!(wf["spec"]["initial_state"].as_str(), Some("CHECK"));
+        let check = &states["CHECK"];
+        assert_eq!(check["kind"].as_str(), Some("ContainerRun"));
+        let mounts_tree = check["volumes"]
+            .as_sequence()
+            .is_some_and(|v| v.iter().any(|m| m["name"].as_str() == Some("tree")));
+        assert!(mounts_tree, "CHECK does not mount the run's tree");
+        let reads_a_secret = serde_yaml::to_string(&wf).unwrap().contains("((secret.");
+        assert!(!reads_a_secret, "carbon-tree-check reads no secret");
+        assert!(
+            !yaml.contains("lane_approve"),
+            "ADR-167 D12: no lane_approve action is added"
+        );
+        let target = |state: &serde_yaml::Value, condition: &str| -> Option<String> {
+            state["transitions"].as_sequence().and_then(|ts| {
+                ts.iter()
+                    .find(|t| t["condition"].as_str() == Some(condition))
+                    .and_then(|t| t["target"].as_str().map(str::to_string))
+            })
+        };
+        assert_eq!(target(check, "exit_code_zero").as_deref(), Some("APPROVE"));
+        assert_eq!(
+            target(check, "exit_code_non_zero").as_deref(),
+            Some("REPORT_FAILURE")
+        );
+        for (name, conclusion) in [("APPROVE", "success"), ("REPORT_FAILURE", "failure")] {
+            let state = &states[name];
+            assert_eq!(state["kind"].as_str(), Some("Action"), "{name}");
+            assert_eq!(state["action"].as_str(), Some("tool_call"), "{name}");
+            assert_eq!(
+                state["args"]["tool"].as_str(),
+                Some("carbon-forge.lanes.approve"),
+                "{name}"
+            );
+            let args = state["args"]["args"].as_str().expect("the call's args");
+            for names in [
+                "{{{json tree.workspace}}}",
+                "{{{json tree.lane}}}",
+                "{{{json tree.composition_hash}}}",
+                &format!("\"conclusion\": \"{conclusion}\""),
+            ] {
+                assert!(
+                    args.contains(names),
+                    "{name}'s args do not carry {names}: {args}"
+                );
+            }
+            assert_eq!(
+                target(state, "on_failure").as_deref(),
+                Some("VERDICT_REFUSED")
+            );
+        }
+        assert!(
+            states["REPORT_FAILURE"]["args"]["args"]
+                .as_str()
+                .is_some_and(|args| args.contains("\"note\": {{{json CHECK.output.stderr}}}")),
+            "a failure is reported with the end of the check's output as its note"
         );
     }
 }

@@ -1,0 +1,158 @@
+# Copyright (c) 2026 100monkeys.ai
+# SPDX-License-Identifier: AGPL-3.0
+#
+# Carbon Tree Check: a check run on a Carbon Forge lane, and its verdict
+# given on that lane (AEGIS ADR-167 D12).
+#
+#   CHECK (ContainerRun) ─► APPROVE (tool_call carbon-forge.lanes.approve: success)
+#      │ exit non-zero
+#      ▼
+#   REPORT_FAILURE (tool_call carbon-forge.lanes.approve: failure, with the
+#                   end of the check's output as its note)
+#
+# The run names its lane by the dispatch key `trees`, [{workspace, path,
+# lane}]: the lane is materialized into the run's volume `tree`, every file
+# checked against its SHA-256, and CHECK mounts it at /workspace. The start
+# reads the lane's composition hash before the run's execution token is
+# minted and again after the tree is materialized, and puts the run's tree
+# on the blackboard as `tree`: {workspace, path, lane, composition_hash}.
+# The verdict names that lane at that composition, so a lane that changed
+# after the check is refused by Carbon Forge and needs a new run.
+#
+# CHECK reads no secret. The verdict is the existing `tool_call` action on
+# the tree server: it goes with the run's own execution token, minted with
+# lanes.approve in its reach because this manifest names it. It counts for
+# a `.landing-rules` gate naming `workflow:<this workflow's id>` only when
+# your Carbon Forge workspace trusts this AEGIS as an execution issuer and
+# links the workspace (Carbon Forge ADR-0222): the mint carries a SEAL mint
+# attestation of this run, its workflow and the lane's composition.
+
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+
+metadata:
+  name: "carbon-tree-check"
+  version: "1.0.0"
+  description: |-
+    Runs a check on a lane of one of your Carbon Forge trees and gives its
+    verdict on that lane: success when the check exits zero, failure with
+    the end of the check's output as a note otherwise. Name the lane in
+    `trees`. The verdict is bound to the lane's composition the run checked,
+    and meets a landing rule that names this workflow.
+  labels:
+    builtin: "true"
+    category: "development"
+  input_schema:
+    type: object
+    properties:
+      check_command:
+        type: string
+        description: "The shell command that checks the lane, run in the check directory (e.g. npm ci && npm test)."
+      check_dir:
+        type: string
+        description: "The directory the check runs in, relative to the tree's root. Default . (the root)."
+      image:
+        type: string
+        description: "The container image the check runs in. Default ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-bookworm."
+    required:
+      - check_command
+
+spec:
+  initial_state: CHECK
+
+  states:
+
+    # The check runs on a copy on the container's own disk, so nothing it
+    # writes changes the tree. A path that is absolute or climbs out of the
+    # tree is refused before anything runs. Its whole output is stdout; on
+    # failure stderr is its exit code and the output's last 900 bytes, the
+    # verdict's note (Carbon Forge keeps 1 to 1,024 characters).
+    CHECK:
+      kind: ContainerRun
+      name: "Check the lane"
+      image: '{{{default input.image "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-bookworm@sha256:2eff7bfe375e165896a9398f15ec98647a1882909c9fb31fca16dd3e1dfe3624"}}}'
+      shell: true
+      command:
+        - |
+          set -u
+          case "$CHECK_DIR" in
+            /*|*..*) echo "check_dir is a path inside the tree: $CHECK_DIR" >&2; exit 2 ;;
+          esac
+          src="/workspace/$CHECK_DIR"
+          [ -d "$src" ] || { echo "the tree has no directory $CHECK_DIR" >&2; exit 2; }
+          rm -rf /check && mkdir -p /check && cp -a "$src/." /check/ || exit 2
+          cd /check
+          ( eval "$CHECK_COMMAND" ) >/tmp/check.log 2>&1
+          code=$?
+          cat /tmp/check.log
+          if [ "$code" -ne 0 ]; then
+            echo "the check exited $code" >&2
+            tail -c 900 /tmp/check.log >&2
+          fi
+          exit "$code"
+      env:
+        CHECK_COMMAND: "{{{input.check_command}}}"
+        CHECK_DIR: '{{{default input.check_dir "."}}}'
+      workdir: "/workspace"
+      volumes:
+        - name: tree
+          mount_path: "/workspace"
+          read_only: true
+      network_mode: egress
+      resources:
+        cpu: 2000
+        memory: "4Gi"
+        timeout: 1800s
+      transitions:
+        - condition: exit_code_zero
+          target: APPROVE
+        - condition: exit_code_non_zero
+          target: REPORT_FAILURE
+
+    APPROVE:
+      kind: Action
+      action: tool_call
+      args:
+        tool: "carbon-forge.lanes.approve"
+        args: '{"workspace": {{{json tree.workspace}}}, "lane": {{{json tree.lane}}}, "composition_hash": {{{json tree.composition_hash}}}, "conclusion": "success" }'
+      transitions:
+        - condition: on_success
+          target: COMPLETE
+        - condition: on_failure
+          target: VERDICT_REFUSED
+
+    REPORT_FAILURE:
+      kind: Action
+      action: tool_call
+      args:
+        tool: "carbon-forge.lanes.approve"
+        args: '{"workspace": {{{json tree.workspace}}}, "lane": {{{json tree.lane}}}, "composition_hash": {{{json tree.composition_hash}}}, "conclusion": "failure", "note": {{{json CHECK.output.stderr}}} }'
+      transitions:
+        - condition: on_success
+          target: CHECK_FAILED
+        - condition: on_failure
+          target: VERDICT_REFUSED
+
+    COMPLETE:
+      kind: Action
+      action: update_blackboard
+      args:
+        outcome: "approved"
+        sentence: ""
+      transitions: []
+
+    CHECK_FAILED:
+      kind: Action
+      action: update_blackboard
+      args:
+        outcome: "check_failed"
+        sentence: "{{{CHECK.output.stderr}}}"
+      transitions: []
+
+    VERDICT_REFUSED:
+      kind: Action
+      action: update_blackboard
+      args:
+        outcome: "verdict_refused"
+        sentence: "{{{default APPROVE.output.sentence REPORT_FAILURE.output.sentence}}}"
+      transitions: []

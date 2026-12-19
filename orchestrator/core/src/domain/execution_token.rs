@@ -83,10 +83,15 @@ pub fn materializes(workflow: &Workflow) -> bool {
 
 /// The run's declared Carbon Forge reach (X1): the union, over the Action
 /// states `workflow` names, of the tools each calls, the materializing
-/// tools when it materializes, and `cortex.ground`. Empty when the workflow
-/// calls no Carbon Forge tool.
-pub fn declared_reach(workflow: &Workflow) -> BTreeSet<&'static str> {
-    let mut reach: BTreeSet<&'static str> = workflow
+/// tools when it materializes, and `cortex.ground`. A `tool_call` state
+/// (AEGIS ADR-157 D11) calls one tool: when its `tool` names the run's tree
+/// server `tree_server` as `<server>.<tool>`, that `<tool>` is in the reach
+/// (ADR-167 D12: carbon-tree-check's verdict is a `tool_call` on
+/// `carbon-forge.lanes.approve`). Read from the manifest as written, never
+/// from a rendered value: a `tool` that is a template reaches nothing.
+/// Empty when the workflow calls no Carbon Forge tool.
+pub fn declared_reach(workflow: &Workflow, tree_server: Option<&str>) -> BTreeSet<String> {
+    let mut reach: BTreeSet<String> = workflow
         .spec
         .states
         .values()
@@ -95,15 +100,48 @@ pub fn declared_reach(workflow: &Workflow) -> BTreeSet<&'static str> {
             _ => None,
         })
         .flatten()
-        .copied()
+        .map(|tool| tool.to_string())
         .collect();
+    reach.extend(tool_call_tools(workflow, tree_server));
     if materializes(workflow) {
-        reach.extend(CARBON_FORGE_MATERIALIZE_TOOLS.iter().copied());
+        reach.extend(
+            CARBON_FORGE_MATERIALIZE_TOOLS
+                .iter()
+                .map(|tool| tool.to_string()),
+        );
     }
     if !reach.is_empty() {
-        reach.insert(CARBON_FORGE_GROUND_TOOL);
+        reach.insert(CARBON_FORGE_GROUND_TOOL.to_string());
     }
     reach
+}
+
+/// The tools of the tree server `tree_server` the `tool_call` states of
+/// `workflow` name (ADR-157 D11, ADR-167 D12): each state's static `tool`
+/// argument `<tree_server>.<tool>`, as `tool_call` routes it to the run's
+/// execution token. None when the node has no tree server.
+pub fn tool_call_tools(workflow: &Workflow, tree_server: Option<&str>) -> BTreeSet<String> {
+    let Some(tree_server) = tree_server.filter(|server| !server.is_empty()) else {
+        return BTreeSet::new();
+    };
+    workflow
+        .spec
+        .states
+        .values()
+        .filter_map(|state| match &state.kind {
+            StateKind::Action {
+                action: ActionName::ToolCall,
+                args,
+                ..
+            } => args.get("tool"),
+            _ => None,
+        })
+        .map(|tool| tool.trim())
+        .filter(|tool| !tool.contains("{{"))
+        .filter_map(|tool| tool.split_once('.'))
+        .filter(|(server, name)| *server == tree_server && !name.is_empty())
+        .map(|(_, name)| name.to_string())
+        .collect()
 }
 
 /// The workflow a run runs, by identity: its id and its version, as the
@@ -131,6 +169,14 @@ impl RunWorkflow {
 /// child's secret in the secret store.
 #[async_trait]
 pub trait ExecutionTokens: Send + Sync {
+    /// The remote server a run's tree lives on, by the name a workflow's
+    /// `tool_call` names it (`spec.trees.server`); `None` when the node has
+    /// none. A `tool_call` on it is reached with the run's execution token,
+    /// so its tools are in the token's reach ([`declared_reach`]).
+    fn tree_server(&self) -> Option<String> {
+        None
+    }
+
     /// Mint the execution token of the workflow execution `run` of
     /// `workflow` from its person's binding, for `tree` and `tools`, and
     /// keep its secret keyed by `run` (X2, X3). A refusal is Carbon Forge's
@@ -147,7 +193,7 @@ pub trait ExecutionTokens: Send + Sync {
         workflow: &RunWorkflow,
         contexts: &ExecutionContexts,
         tree: &RunTree,
-        tools: &[&'static str],
+        tools: &[&str],
     ) -> Result<(), RunTreeError>;
 
     /// Revoke the execution token of `run`, if it holds one, and delete its

@@ -27,6 +27,7 @@
 //! | X4: the terminal event revokes the child and deletes its secret | `execution_token_terminal_event_revokes_the_child_and_deletes_its_secret` |
 //! | X3: the child's secret is in no record or event | `execution_token_secret_is_in_no_serialized_execution_record_or_event` |
 //! | Carbon Forge ADR-0222: the mint sends no `workflow` argument | `execution_token_mint_sends_no_workflow_argument` |
+//! | ADR-167 D12: carbon-tree-check's `tool_call` verdict on its lane, with the run's token | `carbon_tree_check_approves_its_lane_at_its_composition_with_the_runs_token` |
 
 mod carbon_forge_support;
 
@@ -60,10 +61,11 @@ use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
 
 use carbon_forge_support::*;
 
-/// Records the input each workflow start hands Temporal.
+/// Records the input and the blackboard each workflow start hands Temporal.
 #[derive(Default)]
 struct RecordingEngine {
     inputs: Mutex<Vec<HashMap<String, Value>>>,
+    blackboards: Mutex<Vec<Option<HashMap<String, Value>>>>,
 }
 
 #[async_trait]
@@ -74,6 +76,10 @@ impl WorkflowEnginePort for RecordingEngine {
 
     async fn start_workflow(&self, params: StartWorkflowParams<'_>) -> anyhow::Result<String> {
         self.inputs.lock().unwrap().push(params.input.clone());
+        self.blackboards
+            .lock()
+            .unwrap()
+            .push(params.blackboard.clone());
         Ok("recorded-run-id".to_string())
     }
 }
@@ -123,6 +129,7 @@ struct Started {
     event_bus: Arc<EventBus>,
     events: aegis_orchestrator_core::infrastructure::event_bus::EventReceiver,
     temporal: Vec<HashMap<String, Value>>,
+    blackboards: Vec<Option<HashMap<String, Value>>>,
     calls: Arc<
         Mutex<Vec<aegis_orchestrator_core::infrastructure::seal_gateway_proto::InvokeToolRequest>>,
     >,
@@ -166,6 +173,25 @@ async fn start_workflow_answering(
 async fn start_naming(
     workflow: aegis_orchestrator_core::domain::workflow::Workflow,
     tree: Value,
+    bytes: &str,
+    answers: impl FnOnce(&mut HashMap<String, Answer>),
+) -> Started {
+    start_naming_with(
+        workflow,
+        tree,
+        json!({ "task": "the task" }),
+        bytes,
+        answers,
+    )
+    .await
+}
+
+/// [`start_naming`], the start's own input `input` beside its `trees` and
+/// `contexts`.
+async fn start_naming_with(
+    workflow: aegis_orchestrator_core::domain::workflow::Workflow,
+    tree: Value,
+    input: Value,
     bytes: &str,
     answers: impl FnOnce(&mut HashMap<String, Answer>),
 ) -> Started {
@@ -249,11 +275,12 @@ async fn start_naming(
                 workload_initiator: None,
                 seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
-                input: json!({
-                    "task": "the task",
-                    "trees": [tree],
-                    "contexts": { SERVER: BINDING }
-                }),
+                input: {
+                    let mut input = input;
+                    input["trees"] = json!([tree]);
+                    input["contexts"] = json!({ SERVER: BINDING });
+                    input
+                },
                 blackboard: None,
                 version: None,
                 tenant_id: Some(tenant.clone()),
@@ -265,6 +292,7 @@ async fn start_naming(
         .await
         .map(|s| s.execution_id);
     let temporal = engine.inputs.lock().unwrap().clone();
+    let blackboards = engine.blackboards.lock().unwrap().clone();
     Started {
         answer,
         service,
@@ -272,6 +300,7 @@ async fn start_naming(
         event_bus,
         events,
         temporal,
+        blackboards,
         calls,
         executions,
         volumes,
@@ -990,4 +1019,137 @@ async fn a_start_naming_both_a_revision_and_a_lane_is_refused() {
         calls_of(&started.calls).is_empty(),
         "a malformed start reached Carbon Forge"
     );
+}
+
+// ===========================================================================
+// AEGIS ADR-167 D12: carbon-tree-check's verdict, a `tool_call` on
+// `lanes.approve` with the run's execution token
+// ===========================================================================
+
+/// carbon-tree-check as registered, its `tool_call`s naming this node's tree
+/// server `SERVER` as the template names `carbon-forge`.
+fn carbon_tree_check() -> aegis_orchestrator_core::domain::workflow::Workflow {
+    let yaml = include_str!("../../../cli/templates/workflows/carbon-tree-check.yaml").replace(
+        "carbon-forge.lanes.approve",
+        &format!("{SERVER}.lanes.approve"),
+    );
+    WorkflowParser::parse_yaml(&yaml).expect("carbon-tree-check parses")
+}
+
+/// `state`'s `args.args` of carbon-tree-check, rendered against
+/// `blackboard` as the worker renders an Action's args (its `json` helper
+/// is `JSON.stringify`).
+fn rendered_call(state: &str, blackboard: &Value) -> Value {
+    use aegis_orchestrator_core::domain::workflow::{StateKind, StateName};
+    let workflow = carbon_tree_check();
+    let name = StateName::new(state).expect("a state name");
+    let StateKind::Action { args, .. } = &workflow.spec.states[&name].kind else {
+        panic!("{state} is not an Action");
+    };
+    let mut handlebars = handlebars::Handlebars::new();
+    handlebars::handlebars_helper!(json: |v: Json| serde_json::to_string(v).unwrap());
+    handlebars.register_helper("json", Box::new(json));
+    let rendered = handlebars
+        .render_template(&args["args"], blackboard)
+        .unwrap_or_else(|e| panic!("{state}'s args do not render: {e}"));
+    let call: Value = serde_json::from_str(&rendered)
+        .unwrap_or_else(|e| panic!("{state}'s args render to no JSON ({e}): {rendered}"));
+    json!({ "tool": args["tool"], "args": call })
+}
+
+/// ADR-167 D12 with X1: carbon-tree-check started on a lane is minted for
+/// with `lanes.approve` in its token's reach, because its manifest's
+/// `tool_call` states name it on the tree server; its blackboard carries
+/// the run's tree; and its verdict, the `tool_call` the worker sends,
+/// reaches `lanes.approve` with the run's execution token, naming the lane
+/// it checked at the composition its start pinned (D12.2).
+#[tokio::test]
+async fn carbon_tree_check_approves_its_lane_at_its_composition_with_the_runs_token() {
+    let started = start_naming_with(
+        carbon_tree_check(),
+        json!({ "workspace": WORKSPACE, "path": TREE_PATH, "lane": LANE }),
+        json!({ "check_command": "true" }),
+        README_BEFORE,
+        |answers| {
+            answers.insert(
+                "lanes.approve".to_string(),
+                Answer::Result(json!({ "approval_id": "a1", "conclusion": "success" })),
+            );
+        },
+    )
+    .await;
+    let run = run_of(&started);
+
+    let tools: Vec<String> = the_mint(&started)["tools"]
+        .as_array()
+        .expect("the mint names its tools")
+        .iter()
+        .filter_map(|t| t.as_str().map(str::to_string))
+        .collect();
+    assert!(
+        tools.iter().any(|t| t == "lanes.approve"),
+        "X1: carbon-tree-check's token cannot reach the lanes.approve its verdict calls: {tools:?}"
+    );
+
+    let blackboard = started.blackboards[0]
+        .clone()
+        .expect("the start handed Temporal a blackboard");
+    assert_eq!(
+        blackboard.get("tree"),
+        Some(&json!({
+            "workspace": WORKSPACE,
+            "path": TREE_PATH,
+            "lane": LANE,
+            "composition_hash": LANE_COMPOSITION,
+        })),
+        "D12.2: the run's blackboard does not name the lane it checks at its pinned composition"
+    );
+
+    let call = rendered_call("APPROVE", &serde_json::to_value(&blackboard).unwrap());
+    let answer = started
+        .service
+        .run_host_action(
+            &started.tenant,
+            run,
+            Some("APPROVE"),
+            "tool_call",
+            &json!({
+                "tool": call["tool"],
+                "args": serde_json::to_string(&call["args"]).unwrap(),
+            })
+            .to_string(),
+        )
+        .await;
+    assert!(
+        answer.ok,
+        "the verdict's tool_call was refused: {:?}",
+        answer.sentence
+    );
+    let calls = started.calls.lock().unwrap().clone();
+    let Some(approve) = calls.iter().find(|c| c.tool == "lanes.approve") else {
+        let tools: Vec<&str> = calls.iter().map(|c| c.tool.as_str()).collect();
+        panic!("the verdict did not reach lanes.approve: {tools:?}");
+    };
+    assert_eq!(
+        approve.credential.as_ref().map(|c| c.value.as_str()),
+        Some(CHILD_TOKEN),
+        "X3: the verdict did not go with the run's execution token"
+    );
+    let args: Value = serde_json::from_str(&approve.arguments_json).unwrap();
+    assert_eq!(args["lane"].as_str(), Some(LANE));
+    assert_eq!(args["composition_hash"].as_str(), Some(LANE_COMPOSITION));
+    assert_eq!(args["workspace"].as_str(), Some(WORKSPACE));
+    assert_eq!(args["conclusion"].as_str(), Some("success"));
+
+    // A failed check's verdict carries its note, rendered to one JSON
+    // string whatever the output holds.
+    let mut failed = serde_json::to_value(&blackboard).unwrap();
+    failed["CHECK"] = json!({ "output": { "stderr": "the check exited 1\n\"quoted\" \\ path\n" } });
+    let failure = rendered_call("REPORT_FAILURE", &failed);
+    assert_eq!(failure["args"]["conclusion"].as_str(), Some("failure"));
+    assert_eq!(
+        failure["args"]["note"].as_str(),
+        Some("the check exited 1\n\"quoted\" \\ path\n")
+    );
+    assert_eq!(failure["args"]["lane"].as_str(), Some(LANE));
 }
