@@ -12,7 +12,11 @@
 //!
 //! Each test runs every migration before 088 in a PostgreSQL database of its
 //! own through PgBouncer (`test_db`), stores blackboards as the old code
-//! did, then applies 088.
+//! did, then applies 088. The store uses the current repository writer,
+//! which names `workload_initiator` (migration 095) and
+//! `initiating_identity_kind` (migration 097). Those columns are unrelated to
+//! the blackboard, so the harness applies 095 and 097 before the save and
+//! still applies 088 only after the old blackboard values are in place.
 //!
 //! # Architecture
 //!
@@ -40,6 +44,9 @@ use test_db::TestDb;
 
 const MIGRATION_088: &str =
     include_str!("../../../cli/migrations/088_workflow_execution_blackboard_flat.sql");
+const MIGRATION_095: &str = include_str!("../../../cli/migrations/095_workload_approvals.sql");
+const MIGRATION_097: &str =
+    include_str!("../../../cli/migrations/097_workflow_execution_initiating_identity_kind.sql");
 
 /// A database holding every migration before 088.
 async fn before_088() -> Option<TestDb> {
@@ -60,6 +67,14 @@ async fn before_088() -> Option<TestDb> {
             .await
             .unwrap_or_else(|e| panic!("{}: {e}", migration.display()));
     }
+    // The writer this test uses to plant a row names columns 095 and 097
+    // add. 088 is applied later, after those rows hold the old blackboard.
+    db.apply(MIGRATION_095)
+        .await
+        .expect("migration 095, so the current writer can store a row");
+    db.apply(MIGRATION_097)
+        .await
+        .expect("migration 097, so the current writer can store a row");
     Some(db)
 }
 

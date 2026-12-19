@@ -145,6 +145,9 @@ impl UserIdentity {
             IdentityKind::TenantUser { .. } => {
                 crate::domain::security_context::TENANT_USER_CONTEXT.to_string()
             }
+            // A workload attests under its binding's context alone (AEGIS
+            // ADR-164 W6); derived from the identity, it is the least one.
+            IdentityKind::Workload { .. } => ZaruTier::Free.to_security_context_name().to_string(),
         }
     }
 
@@ -180,6 +183,9 @@ impl UserIdentity {
             IdentityKind::TenantUser { tenant_slug } => RealmKind::Tenant {
                 slug: tenant_slug.clone(),
             },
+            // A workload acts in its workspace as the workspace's people do,
+            // never in the system realm (AEGIS ADR-164 W6).
+            IdentityKind::Workload { .. } => RealmKind::Consumer,
         }
     }
 }
@@ -198,6 +204,16 @@ pub enum IdentityKind {
     ServiceAccount { client_id: String },
     /// tenant-{slug} realm enterprise user
     TenantUser { tenant_slug: String },
+    /// A workload identity (AEGIS ADR-164 W6): a CI job whose OIDC token was
+    /// exchanged for a machine token, acting in `tenant_id` through
+    /// `binding` of `issuer`. It has no person and no realm session: it is
+    /// never an operator, never holds an escalation, and never answers an
+    /// approval.
+    Workload {
+        tenant_id: TenantId,
+        binding: uuid::Uuid,
+        issuer: uuid::Uuid,
+    },
 }
 
 /// ZaruTier is owned by BC-13 (IAM) and sourced from an OIDC custom claim.
@@ -220,6 +236,17 @@ impl ZaruTier {
             ZaruTier::Pro => "zaru-pro",
             ZaruTier::Business => "zaru-business",
             ZaruTier::Enterprise => "zaru-enterprise",
+        }
+    }
+
+    /// The tier's place in Free < Pro < Business < Enterprise, as
+    /// [`crate::domain::tenancy::TenantTier::rank`] orders the same tiers.
+    pub fn rank(&self) -> u8 {
+        match self {
+            ZaruTier::Free => 0,
+            ZaruTier::Pro => 1,
+            ZaruTier::Business => 2,
+            ZaruTier::Enterprise => 3,
         }
     }
 

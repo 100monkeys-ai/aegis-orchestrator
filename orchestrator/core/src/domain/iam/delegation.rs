@@ -90,6 +90,7 @@ pub fn derive_tenant_id_strict(identity: &UserIdentity) -> Result<TenantId, IamE
         }
         IdentityKind::Operator { .. } => Ok(TenantId::system()),
         IdentityKind::ServiceAccount { .. } => Ok(TenantId::system()),
+        IdentityKind::Workload { tenant_id, .. } => Ok(tenant_id.clone()),
     }
 }
 

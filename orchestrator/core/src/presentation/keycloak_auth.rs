@@ -134,6 +134,10 @@ const EXEMPT_PATH_PREFIXES: &[&str] = &[
     // trusts, never by a Keycloak token. The registry's list routes beside
     // it, `/v1/identity/issuers` and `/v1/identity/bindings`, are not exempt.
     "/v1/identity/token",
+    // The machine read (AEGIS ADR-164 W7) is authenticated by the issued
+    // machine token, verified in its own handler with its binding re-read,
+    // never by a Keycloak token. Every other `/v1/vault/` route is not exempt.
+    "/v1/vault/machine-read",
     "/v1/seal/attest",
     // The SEAL signing keys as a JWKS (the JWKS roll): public keys, read by
     // the SEAL gateway and every verifier of this deployment's tokens.
@@ -360,6 +364,14 @@ mod tests {
         assert!(is_exempt("/v1/identity/token"));
         assert!(!is_exempt("/v1/identity/issuers"));
         assert!(!is_exempt("/v1/identity/bindings"));
+    }
+
+    #[test]
+    fn the_machine_read_alone_of_the_vault_routes_is_exempt() {
+        assert!(is_exempt("/v1/vault/machine-read"));
+        assert!(!is_exempt("/v1/vault/client-secrets/user/x/value"));
+        assert!(!is_exempt("/v1/vault/bindings"));
+        assert!(!is_exempt("/v1/vault"));
     }
 
     /// ADR-157 D10 (Update of 2026-12-10): a hub fetches this node's own

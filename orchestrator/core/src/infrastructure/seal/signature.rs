@@ -134,8 +134,10 @@ impl SecurityTokenIssuer {
     /// Sign and encode `claims` as an RS256 JWT string.
     ///
     /// Sets `claims.iss` to the issuer, `claims.aud` to the configured
-    /// audiences, and `claims.iat` and `claims.exp` to now and now plus the
-    /// configured lifetime, before encoding; the caller reads them back.
+    /// audiences, and `claims.iat` to now. `claims.exp` is now plus the
+    /// configured lifetime, or sooner when the caller already set an earlier
+    /// `exp` (a workload session ends no later than its machine token). The
+    /// caller reads them back.
     /// The returned string is the raw JWT (three base64url-encoded segments
     /// separated by `.`) suitable for embedding in an [`crate::infrastructure::seal::envelope::SealEnvelope`].
     ///
@@ -150,7 +152,11 @@ impl SecurityTokenIssuer {
             audiences => AudienceClaim::Multiple(audiences.to_vec()),
         });
         claims.iat = Some(now);
-        claims.exp = Some(now + self.token_ttl_seconds);
+        let lifetime = now + self.token_ttl_seconds;
+        claims.exp = Some(match claims.exp {
+            Some(earlier) if earlier < lifetime => earlier,
+            _ => lifetime,
+        });
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some(self.kid.clone());
         let token_str = encode(&header, claims, &self.encoding_key)?;

@@ -60,7 +60,8 @@ pub(crate) async fn ensure_provisioned_handler(
         // the client's unconditional "call on login" flow stays simple.
         IdentityKind::Operator { .. }
         | IdentityKind::ServiceAccount { .. }
-        | IdentityKind::TenantUser { .. } => {
+        | IdentityKind::TenantUser { .. }
+        | IdentityKind::Workload { .. } => {
             return StatusCode::NO_CONTENT.into_response();
         }
     };

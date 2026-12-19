@@ -69,7 +69,7 @@ fn every_ownership_statement_and_migration_059_passes_pg_strict() {
         );
     }
     assert!(
-        owned_save_sql().contains("WHERE executions.owner_node_id = $19"),
+        owned_save_sql().contains("WHERE executions.owner_node_id = $21"),
         "the owner's update is conditional on owning the row"
     );
 }

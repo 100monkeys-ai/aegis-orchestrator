@@ -18,7 +18,7 @@ use crate::domain::workload_identity::{
     GITHUB_ACTIONS_ISSUER, GITLAB_ISSUER,
 };
 use crate::domain::workload_identity_exchange::{
-    InMemoryExchangeAuditLog, InMemorySubjectJtiStore, GRANT_TYPE_TOKEN_EXCHANGE, TOKEN_TYPE_JWT,
+    InMemorySubjectJtiStore, InMemoryWorkloadAuditLog, GRANT_TYPE_TOKEN_EXCHANGE, TOKEN_TYPE_JWT,
 };
 use crate::infrastructure::workload_identity_jwks::{JwksFetchError, JwksSource};
 
@@ -129,7 +129,7 @@ struct Fixture {
     verifier: MachineTokenVerifier,
     registry: Arc<InMemoryWorkloadIdentityRepository>,
     issuers: Arc<FakeIssuers>,
-    audit: Arc<InMemoryExchangeAuditLog>,
+    audit: Arc<InMemoryWorkloadAuditLog>,
     gh: Issuer,
     forge: Issuer,
     gitlab: Issuer,
@@ -275,7 +275,7 @@ async fn fixture() -> Fixture {
         .lock()
         .insert(GITLAB_JWKS.into(), json!({ "keys": [rsa_jwk("gl-1")] }));
 
-    let audit = Arc::new(InMemoryExchangeAuditLog::new());
+    let audit = Arc::new(InMemoryWorkloadAuditLog::new());
     let transit: Arc<dyn SecretStore> = Arc::new(FakeTransit);
     let service = TokenExchangeService::new(
         registry.clone(),
@@ -493,7 +493,7 @@ async fn a_github_rs256_token_is_exchanged_for_a_machine_token_of_its_binding() 
 
     let rows = f.audit.rows();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].action, ExchangeAuditAction::Exchanged);
+    assert_eq!(rows[0].action, WorkloadAuditAction::TokenExchanged);
     assert_eq!(rows[0].after_state["src_fp"], fp);
     assert_eq!(rows[0].after_state["issued_jti"], claims["jti"]);
     assert_eq!(rows[0].after_state["outcome"], "issued");
@@ -806,7 +806,7 @@ async fn no_matching_binding_is_refused_and_its_closest_unmatched_claim_audited(
     assert_refused(&r, 400, "invalid_grant", "no_binding_matches");
     let rows = f.audit.rows();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].action, ExchangeAuditAction::Refused);
+    assert_eq!(rows[0].action, WorkloadAuditAction::ExchangeRefused);
     assert_eq!(rows[0].after_state["outcome"], "no_binding_matches");
     assert_eq!(rows[0].after_state["unmatched_claim"], "repository_id");
     assert_eq!(
@@ -1080,13 +1080,13 @@ async fn the_verifier_accepts_a_machine_token_until_its_binding_changes() {
         .put_binding(&tenant(), f.gh.id, &spec, "owner")
         .await
         .unwrap();
-    assert_eq!(
+    assert!(matches!(
         f.verifier
             .verify(&grant.access_token.expose())
             .await
             .unwrap_err(),
-        MachineTokenRefusal::BindingWithdrawn
-    );
+        MachineTokenRefusal::BindingWithdrawn(_)
+    ));
 
     // A deleted binding, likewise.
     let grant = exchange(&f, &es256(&f, &forge_claims())).await.unwrap();
@@ -1099,13 +1099,13 @@ async fn the_verifier_accepts_a_machine_token_until_its_binding_changes() {
         .delete_binding(&tenant(), f.forge.id, "archive", "owner")
         .await
         .unwrap();
-    assert_eq!(
+    assert!(matches!(
         f.verifier
             .verify(&grant.access_token.expose())
             .await
             .unwrap_err(),
-        MachineTokenRefusal::BindingWithdrawn
-    );
+        MachineTokenRefusal::BindingWithdrawn(_)
+    ));
 }
 
 #[tokio::test]

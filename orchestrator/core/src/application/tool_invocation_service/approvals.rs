@@ -47,23 +47,34 @@ impl ApprovedCallRunner for ToolInvocationService {
                     request.security_context_name
                 )
             })?;
-        let identity = UserIdentity {
-            sub: request.user_sub.clone(),
-            realm_slug: "zaru-consumer".to_string(),
-            email: None,
-            email_verified: false,
-            name: None,
-            identity_kind: IdentityKind::ConsumerUser {
-                // The person's tier now (AEGIS ADR-081, Update of 2026-12-12).
-                zaru_tier: self
-                    .person_tier(&request.user_sub, &security_context)
-                    .await
-                    .map_err(|e| e.to_string())?,
-                tenant_id: request.tenant_id.clone(),
+        // A workload's call runs as that workload, never as a consumer
+        // (AEGIS ADR-164 W9).
+        let identity = match super::facade::recorded_caller(
+            &request.user_sub,
+            None,
+            request.workload_initiator.as_ref(),
+            &request.tenant_id,
+        ) {
+            Some(workload) => workload,
+            None => UserIdentity {
+                sub: request.user_sub.clone(),
+                realm_slug: "zaru-consumer".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ConsumerUser {
+                    // The person's tier now (AEGIS ADR-081, Update of 2026-12-12).
+                    zaru_tier: self
+                        .person_tier(&request.user_sub, &security_context)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                    tenant_id: request.tenant_id.clone(),
+                },
             },
         };
         let tenant_scope =
-            TenantScope::new(request.tenant_id.clone(), identity.identity_kind.clone());
+            TenantScope::new(request.tenant_id.clone(), identity.identity_kind.clone())
+                .with_workload(request.workload_initiator.clone());
         // ADR-126, Update of 2026-10-14, clause 2: the stored call acts under
         // the choice it was made with: its profiles, resolved to the
         // bindings every one holds as a start resolves them (AEGIS ADR-140

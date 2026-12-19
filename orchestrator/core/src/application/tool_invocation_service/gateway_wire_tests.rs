@@ -763,6 +763,7 @@ async fn harness(setup: Setup) -> Harness {
     let workflow_run = match setup.workflow_id {
         Some(workflow_id) => {
             let run = crate::domain::workflow::WorkflowExecution {
+                workload_initiator: None,
                 id: ExecutionId::new(),
                 workflow_id: crate::domain::workflow::WorkflowId::from_uuid(workflow_id),
                 tenant_id: tenant.clone(),
@@ -4638,6 +4639,7 @@ async fn the_stored_row(
         .list_requests_for_user(
             tenant,
             USER,
+            false,
             None,
             crate::domain::tool_approval::RequestPage::ALL,
             crate::domain::tool_approval::RequestFields::Whole,

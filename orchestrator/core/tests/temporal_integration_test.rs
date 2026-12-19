@@ -705,6 +705,7 @@ states:
 
     let reg = register_result.expect("Failed to register workflow in temporal integration test");
     let req = StartWorkflowExecutionRequest {
+        workload_initiator: None,
         workflow_id: reg.workflow_id.clone(),
         input: serde_json::json!({"message": "hello testing"}),
         blackboard: None,
@@ -741,6 +742,7 @@ async fn start_execution_surfaces_repository_save_failure_before_temporal_start(
 
     let err = service
         .start_execution(StartWorkflowExecutionRequest {
+            workload_initiator: None,
             workflow_id: workflow.metadata.name.clone(),
             input: json!({"topic": "copy"}),
             blackboard: None,

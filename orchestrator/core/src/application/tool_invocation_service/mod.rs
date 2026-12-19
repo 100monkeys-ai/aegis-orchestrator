@@ -43,6 +43,8 @@ mod tasks;
 mod tests;
 mod trees;
 mod workflows;
+#[cfg(test)]
+mod workload_gate_tests;
 
 pub use facade::{GeneratedImageFile, ImageGenerateAnswer, ImageGenerateError, ImageGenerateStep};
 pub use gateway::{ContextToolListing, StaleListing, UnlistedServer};
@@ -237,6 +239,10 @@ pub struct ToolInvocationService {
     /// ADR-126: the approval gate; `None` leaves every tool ungated.
     tool_approval_service:
         Option<Arc<crate::application::tool_approval_service::ToolApprovalService>>,
+    /// AEGIS ADR-164 W5, W6: whether a workload's binding still stands,
+    /// re-read at every call of a session a machine token attested. Such a
+    /// session's calls are refused when this is `None`.
+    workload_sessions: Option<Arc<dyn crate::application::workload_session::WorkloadSessions>>,
     /// A run's or a conversation call's profile, read at each call of a
     /// governed tool (AEGIS ADR-140 D6, D7); unset, a call carrying a profile
     /// is refused.

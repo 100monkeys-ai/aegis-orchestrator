@@ -2309,6 +2309,14 @@ pub struct WorkflowExecution {
     /// system-started workflow and for a row written before migration 097.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initiating_identity_kind: Option<crate::domain::iam::IdentityKind>,
+
+    /// The workload that started the run (AEGIS ADR-164 W9; migration 095):
+    /// set only from the attested SEAL session that started it, and carried
+    /// to every agent state it runs. Its gated steps wait for a person of the
+    /// workspace and pass on no standing allow. `None` for every run a
+    /// workload did not start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_initiator: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
 }
 
 impl WorkflowExecution {
@@ -2317,6 +2325,7 @@ impl WorkflowExecution {
         let now = Utc::now();
 
         Self {
+            workload_initiator: None,
             id,
             workflow_id: workflow.id,
             tenant_id: TenantId::default(),

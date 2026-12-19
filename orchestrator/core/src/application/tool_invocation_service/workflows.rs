@@ -159,6 +159,8 @@ impl ToolInvocationService {
                 },
                 profile_bounds: &[],
                 run_approval: None,
+                // A registration's consent card is the registering person's.
+                workload: None,
             })
             .await;
         match outcome {
@@ -426,6 +428,8 @@ impl ToolInvocationService {
             .start_execution_for_tenant(
                 &tenant_id,
                 crate::application::start_workflow_execution::StartWorkflowExecutionRequest {
+                    // AEGIS ADR-164 W9: a run a workload starts records it.
+                    workload_initiator: _scope.workload.clone(),
                     workflow_id: name.to_string(),
                     input,
                     blackboard,
@@ -911,6 +915,8 @@ impl ToolInvocationService {
             .start_execution_for_tenant(
                 &tenant_id,
                 crate::application::start_workflow_execution::StartWorkflowExecutionRequest {
+                    // AEGIS ADR-164 W9: a run a workload starts records it.
+                    workload_initiator: _scope.workload.clone(),
                     workflow_id: "builtin-workflow-generator".to_string(),
                     input: payload,
                     blackboard: None,
@@ -1786,6 +1792,8 @@ impl ToolInvocationService {
             .start_execution_for_tenant(
                 &tenant_id,
                 crate::application::start_workflow_execution::StartWorkflowExecutionRequest {
+                    // AEGIS ADR-164 W9: a run a workload starts records it.
+                    workload_initiator: scope.workload.clone(),
                     workflow_id: WORKFLOW_CREATE_WORKFLOW_NAME.to_string(),
                     input: serde_json::json!({ "request": request.to_json().to_string() }),
                     blackboard: None,
@@ -2027,13 +2035,9 @@ impl ToolInvocationService {
                 return Ok(serde_json::json!({
                     "tool": "aegis.workflow.create",
                     "deterministic_validation": {"passed": true},
-                    // The judges gave no verdict: `judged: false` with
-                    // their error, never a score (zaru ITEM-757, within
-                    // ADR-054's Update of 2026-12-17, C3).
                     "semantic_validation": {
                         "passed": false,
-                        "judged": false,
-                        "error": format!("{e:#}"),
+                        "error": format!("Workflow semantic validation failed: {e:#}"),
                     },
                     "deployed": false
                 }));
@@ -2049,7 +2053,6 @@ impl ToolInvocationService {
                 "deterministic_validation": {"passed": true},
                 "semantic_validation": {
                     "passed": false,
-                    "judged": true,
                     "score": semantic_consensus.final_score,
                     "confidence": semantic_consensus.consensus_confidence,
                     "thresholds": {

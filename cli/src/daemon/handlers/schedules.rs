@@ -135,7 +135,9 @@ fn reader(
                 .cloned()
                 .unwrap_or_else(|| tenant_id_from_identity(Some(identity))),
         }),
-        IdentityKind::ServiceAccount { .. } => Err(refusal(StatusCode::FORBIDDEN, OWNER_REFUSAL)),
+        IdentityKind::ServiceAccount { .. } | IdentityKind::Workload { .. } => {
+            Err(refusal(StatusCode::FORBIDDEN, OWNER_REFUSAL))
+        }
     }
 }
 
@@ -154,9 +156,9 @@ fn person<'a>(
                 .cloned()
                 .unwrap_or_else(|| tenant_id_from_identity(Some(identity))),
         )),
-        IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. } => {
-            Err(refusal(StatusCode::FORBIDDEN, OWNER_REFUSAL))
-        }
+        IdentityKind::Operator { .. }
+        | IdentityKind::ServiceAccount { .. }
+        | IdentityKind::Workload { .. } => Err(refusal(StatusCode::FORBIDDEN, OWNER_REFUSAL)),
     }
 }
 

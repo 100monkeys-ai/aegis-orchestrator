@@ -19,12 +19,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 
+use crate::application::person_tier::PersonTiers;
 use crate::domain::profile::{ProfileId, ProfileRepository};
 use crate::domain::shared_kernel::TenantId;
 use crate::domain::team::{MembershipRepository, MembershipStatus, TeamRepository};
 use crate::domain::workload_identity::{
-    validate_binding, validate_issuer, Binding, BindingSpec, Issuer, IssuerSpec,
-    WorkloadIdentityRepository,
+    context_within_tier, validate_binding, validate_issuer, Binding, BindingSpec, Issuer,
+    IssuerSpec, WorkloadIdentityRepository,
 };
 
 /// The argument a change's stored call carries the record as it stood when
@@ -71,6 +72,48 @@ impl TeamManagers for MembershipTeamManagers {
     }
 }
 
+/// Whether `user_sub` may change `tenant`'s workload identities: the person
+/// of their own workspace, or a manager of a team's. The same people answer
+/// a workload's calls (AEGIS ADR-164 W9).
+async fn authorize_person(
+    managers: &dyn TeamManagers,
+    tenant: &TenantId,
+    user_sub: &str,
+) -> Result<(), String> {
+    if user_sub.is_empty() {
+        return Err("A workload identity is changed by a person, on their approval.".into());
+    }
+    if tenant.is_team() {
+        return match managers.manages(tenant, user_sub).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(MANAGERS_ONLY.to_string()),
+            Err(e) => Err(store_failed(e)),
+        };
+    }
+    if tenant.as_str().starts_with("u-")
+        && TenantId::for_consumer_user(user_sub).ok().as_ref() == Some(tenant)
+    {
+        return Ok(());
+    }
+    Err("Workload identities belong to a person's or a team's workspace, changed by its person or its managers.".to_string())
+}
+
+/// Who answers a workload's call (AEGIS ADR-164 W9): exactly those
+/// [`WorkloadIdentityService::authorize`] admits, a personal workspace's
+/// person or a team's managers.
+pub struct RegistryApprovers {
+    pub managers: Arc<dyn TeamManagers>,
+}
+
+#[async_trait]
+impl crate::application::tool_approval_service::WorkloadApprovers for RegistryApprovers {
+    async fn may_answer(&self, tenant: &TenantId, user_sub: &str) -> bool {
+        authorize_person(self.managers.as_ref(), tenant, user_sub)
+            .await
+            .is_ok()
+    }
+}
+
 /// Which change a call makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistryChangeKind {
@@ -88,6 +131,10 @@ pub struct WorkloadIdentityService {
     /// The deployment's public API origin, e.g. `https://api.myzaru.com`;
     /// `None` refuses every issuer put.
     api_origin: Option<String>,
+    /// Each person's tier, read when a binding is put: its context is
+    /// capped at the tier of the person putting it (ADR-164 W1, Update of
+    /// 2026-12-17). The daemon always sets it; `None` caps nothing.
+    tiers: Option<Arc<dyn PersonTiers>>,
 }
 
 fn arg_str<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -123,28 +170,35 @@ impl WorkloadIdentityService {
             profiles,
             managers,
             api_origin: api_origin.map(|o| o.trim_end_matches('/').to_string()),
+            tiers: None,
         }
+    }
+
+    /// Read each person's tier from `tiers`, to cap the context of a binding
+    /// they put at their own tier (ADR-164 W1, Update of 2026-12-17).
+    pub fn with_person_tiers(mut self, tiers: Arc<dyn PersonTiers>) -> Self {
+        self.tiers = Some(tiers);
+        self
+    }
+
+    /// Refuse a binding whose context carries a Zaru tier above the tier of
+    /// `user_sub`, the person putting it, read now. A tier that cannot be
+    /// read refuses the change rather than guess.
+    async fn within_owners_tier(&self, spec: &BindingSpec, user_sub: &str) -> Result<(), String> {
+        let Some(tiers) = self.tiers.as_ref() else {
+            return Ok(());
+        };
+        let tier = tiers.tier_of(user_sub).await.map_err(|e| {
+            tracing::warn!(error = %e, "a binding's owner's tier could not be read");
+            "Your tier could not be read; nothing was changed.".to_string()
+        })?;
+        context_within_tier(&spec.security_context, &tier)
     }
 
     /// Whether `user_sub` may change `tenant`'s registry: the person of
     /// their own workspace, or a manager of a team's.
     pub async fn authorize(&self, tenant: &TenantId, user_sub: &str) -> Result<(), String> {
-        if user_sub.is_empty() {
-            return Err("A workload identity is changed by a person, on their approval.".into());
-        }
-        if tenant.is_team() {
-            return match self.managers.manages(tenant, user_sub).await {
-                Ok(true) => Ok(()),
-                Ok(false) => Err(MANAGERS_ONLY.to_string()),
-                Err(e) => Err(store_failed(e)),
-            };
-        }
-        if tenant.as_str().starts_with("u-")
-            && TenantId::for_consumer_user(user_sub).ok().as_ref() == Some(tenant)
-        {
-            return Ok(());
-        }
-        Err("Workload identities belong to a person's or a team's workspace, changed by its person or its managers.".to_string())
+        authorize_person(self.managers.as_ref(), tenant, user_sub).await
     }
 
     fn parse_issuer(&self, tenant: &TenantId, args: &Value) -> Result<IssuerSpec, String> {
@@ -219,6 +273,7 @@ impl WorkloadIdentityService {
             }
             RegistryChangeKind::BindingPut => {
                 let (issuer, spec) = self.parse_binding(tenant, args).await?;
+                self.within_owners_tier(&spec, user_sub).await?;
                 self.repo
                     .find_binding(tenant, issuer.id, &spec.name)
                     .await
@@ -291,6 +346,7 @@ impl WorkloadIdentityService {
             }
             RegistryChangeKind::BindingPut => {
                 let (issuer, spec) = self.parse_binding(tenant, args).await?;
+                self.within_owners_tier(&spec, user_sub).await?;
                 let change = self
                     .repo
                     .put_binding(tenant, issuer.id, &spec, user_sub)
@@ -323,3 +379,7 @@ impl WorkloadIdentityService {
         self.repo.list_bindings(tenant).await.map_err(store_failed)
     }
 }
+
+#[cfg(test)]
+#[path = "workload_identity_service_tests.rs"]
+mod tests;

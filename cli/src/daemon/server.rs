@@ -3016,14 +3016,20 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             secrets_manager.clone(),
         ),
     );
-    let tool_approval_service = Arc::new(
+    let mut tool_approvals =
         aegis_orchestrator_core::application::tool_approval_service::ToolApprovalService::new(
             tool_approval_repo,
             event_bus.clone(),
         )
         .with_former_names(daemon_former_names(config.spec.seal_gateway.as_ref()))
-        .with_held_values(secret_writes.clone()),
-    );
+        .with_held_values(secret_writes.clone());
+    // AEGIS ADR-164 W9: a workload's held call is answered by the people
+    // who may change the workspace's workload identities; with no database,
+    // by no one.
+    if let Some(pool) = db_pool.as_ref() {
+        tool_approvals = tool_approvals.with_workload_approvers(workload_approvers(pool));
+    }
+    let tool_approval_service = Arc::new(tool_approvals);
     {
         let sweeper = tool_approval_service.clone();
         duty_runner.register(
@@ -3126,6 +3132,15 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     let mut token_exchange: Option<
         Arc<aegis_orchestrator_core::application::workload_identity_exchange::TokenExchangeService>,
     > = None;
+    // W7: the machine read, over the same registry, verifying the tokens
+    // the exchange issues and reading the tenant's `secrets/` store.
+    let mut machine_read: Option<
+        Arc<aegis_orchestrator_core::application::machine_read_service::MachineReadService>,
+    > = None;
+    // W6, W8: a machine token at `/v1/seal/attest`, over the same registry.
+    let mut workload_attestor: Option<
+        Arc<aegis_orchestrator_core::application::workload_attest::WorkloadAttestor>,
+    > = None;
     let trusted_proxies = Arc::new(
         aegis_orchestrator_core::domain::client_address::parse_trusted_proxies(
             &config.spec.workload_identity.trusted_proxies,
@@ -3155,7 +3170,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         );
         if let Some(origin) = api_origin.as_ref() {
             use aegis_orchestrator_core::infrastructure::repositories::postgres_workload_identity_exchange::{
-                PostgresExchangeAuditLog, PostgresSubjectJtiStore,
+                PostgresMachineTokenReadStore, PostgresSubjectJtiStore, PostgresWorkloadAuditLog,
             };
             token_exchange = Some(Arc::new(
                 aegis_orchestrator_core::application::workload_identity_exchange::TokenExchangeService::new(
@@ -3168,7 +3183,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         ),
                     ),
                     Arc::new(PostgresSubjectJtiStore::new(pool.clone())),
-                    Arc::new(PostgresExchangeAuditLog::new(pool.clone())),
+                    Arc::new(PostgresWorkloadAuditLog::new(pool.clone())),
                     secrets_manager.secret_store(),
                     origin.clone(),
                     Arc::new(
@@ -3176,11 +3191,45 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     ),
                 ),
             ));
-            // The workload-identity-jti-gc cluster duty: replay guard rows
-            // leave a minute after their token expired. Idempotent, so no
-            // fence.
-            let jtis = PostgresSubjectJtiStore::new(pool.clone());
-            let jtis = Arc::new(jtis);
+            machine_read = Some(Arc::new(
+                aegis_orchestrator_core::application::machine_read_service::MachineReadService::new(
+                    Arc::new(
+                        aegis_orchestrator_core::application::workload_identity_exchange::MachineTokenVerifier::new(
+                            secrets_manager.secret_store(),
+                            origin.clone(),
+                            registry.clone(),
+                        ),
+                    ),
+                    Arc::new(PostgresMachineTokenReadStore::new(pool.clone())),
+                    Arc::new(PostgresWorkloadAuditLog::new(pool.clone())),
+                    secrets_manager.secret_store(),
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::rate_limit::exchange_limits::MachineCallLimits::new(),
+                    ),
+                ),
+            ));
+            workload_attestor = Some(Arc::new(
+                aegis_orchestrator_core::application::workload_attest::WorkloadAttestor::new(
+                    Arc::new(
+                        aegis_orchestrator_core::application::workload_identity_exchange::MachineTokenVerifier::new(
+                            secrets_manager.secret_store(),
+                            origin.clone(),
+                            registry.clone(),
+                        ),
+                    ),
+                    workload_sessions(registry.clone(), pool),
+                    Arc::new(PostgresWorkloadAuditLog::new(pool.clone())),
+                )
+                // ADR-164 W1, Update of 2026-12-17: the binding's context
+                // is capped at its owner's tier at every attestation.
+                .with_person_tiers(daemon_person_tiers(pool)),
+            ));
+            // The workload-identity-jti-gc cluster duty: the exchange's
+            // replay guard rows and the machine read's once-per-token rows
+            // both leave a minute after their token expired. Idempotent, so
+            // no fence.
+            let jtis = Arc::new(PostgresSubjectJtiStore::new(pool.clone()));
+            let reads = Arc::new(PostgresMachineTokenReadStore::new(pool.clone()));
             duty_runner.register(
                 aegis_orchestrator_core::domain::cluster_membership::ClusterDutyName::WORKLOAD_IDENTITY_JTI_GC,
                 aegis_orchestrator_core::application::cluster::DutySchedule::every(
@@ -3188,15 +3237,25 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 ),
                 move |_fence| {
                     let jtis = jtis.clone();
+                    let reads = reads.clone();
                     async move {
+                        use aegis_orchestrator_core::domain::machine_read::MachineTokenReadStore;
                         use aegis_orchestrator_core::domain::workload_identity_exchange::SubjectJtiStore;
-                        if let Err(e) = jtis.delete_expired(chrono::Utc::now()).await {
+                        let now = chrono::Utc::now();
+                        if let Err(e) = jtis.delete_expired(now).await {
                             tracing::warn!(error = %e, "the token exchange's replay guard cleanup failed");
+                        }
+                        if let Err(e) = reads.delete_expired(now).await {
+                            tracing::warn!(error = %e, "the machine read's once-per-token guard cleanup failed");
                         }
                     }
                 },
             );
         }
+        // W6, W9: every call of a workload's session, and every gated step
+        // of a run it started, re-reads its binding and profile.
+        tool_invocation_service_builder = tool_invocation_service_builder
+            .with_workload_sessions(workload_sessions(registry.clone(), pool));
         tool_invocation_service_builder = tool_invocation_service_builder.with_workload_identity(
             Arc::new(
                 aegis_orchestrator_core::application::workload_identity_service::WorkloadIdentityService::new(
@@ -3215,7 +3274,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         },
                     ),
                     api_origin,
-                ),
+                )
+                // ADR-164 W1, Update of 2026-12-17: a binding's context is
+                // capped at the tier of the person putting it.
+                .with_person_tiers(daemon_person_tiers(pool)),
             ),
         );
     }
@@ -3991,6 +4053,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     ));
     let app_state = AppState {
         token_exchange,
+        workload_attestor,
+        machine_read,
         trusted_proxies,
         stimulus_router,
         seal_jwks,
@@ -6687,3 +6751,46 @@ models:
 #[cfg(test)]
 #[path = "server_gateway_wiring_tests.rs"]
 mod gateway_wiring_tests;
+
+/// Who answers a workload's held call (AEGIS ADR-164 W9): a personal
+/// workspace's person or a team's managers, read from the database.
+fn workload_approvers(
+    pool: &sqlx::PgPool,
+) -> Arc<dyn aegis_orchestrator_core::application::tool_approval_service::WorkloadApprovers> {
+    use aegis_orchestrator_core::application::workload_identity_service::{
+        MembershipTeamManagers, RegistryApprovers,
+    };
+    Arc::new(RegistryApprovers {
+        managers: Arc::new(MembershipTeamManagers {
+            teams: Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
+                    pool.clone(),
+                ),
+            ),
+            memberships: Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::PgMembershipRepository::new(
+                    pool.clone(),
+                ),
+            ),
+        }),
+    })
+}
+
+/// A workload's standing, read from `registry` and the profiles in `pool`.
+fn workload_sessions(
+    registry: Arc<
+        dyn aegis_orchestrator_core::domain::workload_identity::WorkloadIdentityRepository,
+    >,
+    pool: &sqlx::PgPool,
+) -> Arc<dyn aegis_orchestrator_core::application::workload_session::WorkloadSessions> {
+    Arc::new(
+        aegis_orchestrator_core::application::workload_session::RegistryWorkloadSessions::new(
+            registry,
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::postgres_profile::PostgresProfileRepository::new(
+                    pool.clone(),
+                ),
+            ),
+        ),
+    )
+}

@@ -888,6 +888,7 @@ impl ServiceRunStarter {
             .start_execution_for_tenant(
                 &schedule.tenant_id,
                 StartWorkflowExecutionRequest {
+                    workload_initiator: None,
                     workflow_id: schedule.target.clone(),
                     input: schedule.start_input(),
                     blackboard: None,

@@ -75,6 +75,7 @@ pub mod goal;
 pub mod host_state;
 pub mod iam;
 pub mod llm;
+pub mod machine_read;
 pub mod mcp;
 pub mod node_config;
 pub mod operator_escalation;

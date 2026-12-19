@@ -530,9 +530,9 @@ impl ScheduleOwner {
                 realm: identity.realm_slug.clone(),
                 kind: OwnerKind::TenantUser,
             }),
-            IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. } => {
-                Err(OWNER_REFUSAL.to_string())
-            }
+            IdentityKind::Operator { .. }
+            | IdentityKind::ServiceAccount { .. }
+            | IdentityKind::Workload { .. } => Err(OWNER_REFUSAL.to_string()),
         }
     }
 

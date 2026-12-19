@@ -309,6 +309,7 @@ impl ToolInvocationService {
             edge_fleet_dispatcher: None,
             edge_fleet_cancel: None,
             tool_approval_service: None,
+            workload_sessions: None,
             run_profiles: None,
             operator_escalations: None,
             execution_repository: None,
@@ -512,6 +513,16 @@ impl ToolInvocationService {
         repository: Arc<dyn crate::domain::repository::ExecutionRepository>,
     ) -> Self {
         self.execution_repository = Some(repository);
+        self
+    }
+
+    /// AEGIS ADR-164 W5, W6: re-read a workload's binding at every call of
+    /// its session.
+    pub fn with_workload_sessions(
+        mut self,
+        sessions: Arc<dyn crate::application::workload_session::WorkloadSessions>,
+    ) -> Self {
+        self.workload_sessions = Some(sessions);
         self
     }
 
@@ -1025,7 +1036,10 @@ impl ToolInvocationService {
         // 1b. Zaru ADR-0069: a session acting as its person, with no
         // execution record (a remote MCP client on the person's key, or a
         // conversation), calls what the person connected.
+        // A workload's session has a subject but no person (AEGIS ADR-164
+        // W6): it never acts as one.
         let acts_as_person = session.user_id.is_some()
+            && session.workload.is_none()
             && self
                 .execution_service
                 .get_execution_unscoped(execution_id)
@@ -1108,7 +1122,12 @@ impl ToolInvocationService {
         // arriving after it is refused `operator_escalation_expired`.
         let escalation = self.active_session_escalation(&session).await?;
 
-        // 2d. AEGIS ADR-148, Update of 2026-12-16: a call attested by the
+        // 2d. AEGIS ADR-164 W5, W6: a workload's session runs a call only
+        // while its binding stands at the revision its token named, its
+        // issuer is active and its profile exists, each re-read here.
+        self.workload_session_stands(&session).await?;
+
+        // 2e. AEGIS ADR-148, Update of 2026-12-16: a call attested by the
         // person's own session token is a Zaru chat turn, and in a chat an
         // agent or a workflow is built by generation. Its direct changes
         // are refused before anything runs; reads and generation stay
@@ -1152,8 +1171,13 @@ impl ToolInvocationService {
         // every tool of the call, and the call's own `_meta.profile` or
         // `_meta.contexts` only narrows it (AEGIS ADR-140 Updates,
         // 2026-12-13, D-b revised item 1 (a)).
+        // A workload's session is bounded by its binding's profile on every
+        // call, whatever its execution (AEGIS ADR-164 W6).
         let key_profile = match (acts_as_person, session.attested_by) {
             (true, crate::domain::seal_session::AttestingCredential::ApiKey { profile }) => profile,
+            (_, crate::domain::seal_session::AttestingCredential::Workload { profile, .. }) => {
+                Some(profile)
+            }
             _ => None,
         };
         let (call_profile, call_contexts) = match (acts_as_person, session.user_id.as_deref()) {
@@ -1222,20 +1246,33 @@ impl ToolInvocationService {
         }
 
         // 5. Build caller identity from the session's user_id, if present.
-        //    Its tier is the person's (AEGIS ADR-081, Update of 2026-12-12).
+        //    An operator recorded at attestation is rebuilt an operator
+        //    (AEGIS security-audits/014 §5, B's caveat); every other caller
+        //    is rebuilt a consumer, as before, its tier the person's (AEGIS
+        //    ADR-081, Update of 2026-12-12).
         let seal_caller_identity: Option<crate::domain::iam::UserIdentity> =
             match session.user_id.as_ref() {
-                Some(uid) => Some(crate::domain::iam::UserIdentity {
-                    sub: uid.clone(),
-                    realm_slug: "zaru-consumer".to_string(),
-                    email: None,
-                    email_verified: false,
-                    name: None,
-                    identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
-                        zaru_tier: self.person_tier(uid, &security_context).await?,
-                        tenant_id: tenant_id.clone(),
+                Some(uid) => Some(
+                    match recorded_caller(
+                        uid,
+                        session.caller_identity_kind.as_ref(),
+                        session.workload.as_ref(),
+                        &tenant_id,
+                    ) {
+                        Some(recorded) => recorded,
+                        None => crate::domain::iam::UserIdentity {
+                            sub: uid.clone(),
+                            realm_slug: "zaru-consumer".to_string(),
+                            email: None,
+                            email_verified: false,
+                            name: None,
+                            identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
+                                zaru_tier: self.person_tier(uid, &security_context).await?,
+                                tenant_id: tenant_id.clone(),
+                            },
+                        },
                     },
-                }),
+                ),
                 None => None,
             };
 
@@ -1251,7 +1288,8 @@ impl ToolInvocationService {
                 .unwrap_or(crate::domain::iam::ZaruTier::Free),
                 tenant_id: tenant_id.clone(),
             });
-        let mut tenant_scope = TenantScope::new(tenant_id.clone(), scope_identity_kind);
+        let mut tenant_scope = TenantScope::new(tenant_id.clone(), scope_identity_kind)
+            .with_workload(session.workload.clone());
         if let Some(escalation) = &escalation {
             tenant_scope = tenant_scope.with_operator_escalation(
                 crate::domain::iam::tenant_scope::EscalationScope {
@@ -1364,6 +1402,10 @@ impl ToolInvocationService {
         let (call_profile, call_contexts) = match attested_by {
             AttestingCredential::ApiKey {
                 profile: Some(key_profile),
+            }
+            | AttestingCredential::Workload {
+                profile: key_profile,
+                ..
             } => {
                 let key_contexts = self
                     .profile_contexts(tenant_id, Some(user_id), key_profile)
@@ -1399,7 +1441,9 @@ impl ToolInvocationService {
                 .is_none_or(|contexts| contexts.server(key) == ServerChoice::NotGiven)
         };
         match attested_by {
-            AttestingCredential::ApiKey { .. } | AttestingCredential::Issued => {
+            AttestingCredential::ApiKey { .. }
+            | AttestingCredential::Issued
+            | AttestingCredential::Workload { .. } => {
                 if not_given(&call_contexts) {
                     return Err(super::gateway::binding_required_needing(
                         KEY_REACHES_NONE.to_string(),
@@ -1527,6 +1571,37 @@ impl ToolInvocationService {
         }
     }
 
+    /// Refuse a call of a workload's session whose binding no longer stands
+    /// (AEGIS ADR-164 W5, W6): revised, withdrawn or deleted, its issuer
+    /// withdrawn, or its profile deleted. The session is refused as revoked.
+    /// A node that cannot read the registry refuses the call and ends
+    /// nothing; a session no machine token attested is not read.
+    async fn workload_session_stands(
+        &self,
+        session: &crate::domain::seal_session::SealSession,
+    ) -> Result<(), SealSessionError> {
+        use crate::application::workload_session::WorkloadStanding;
+        let Some(workload) = &session.workload else {
+            return Ok(());
+        };
+        let Some(sessions) = self.workload_sessions.as_ref() else {
+            return Err(SealSessionError::InternalError(
+                "workload identity is not configured on this node".to_string(),
+            ));
+        };
+        match sessions.standing(&session.tenant_id, workload).await {
+            WorkloadStanding::Stands => Ok(()),
+            WorkloadStanding::Withdrawn => Err(SealSessionError::SessionInactive(
+                crate::domain::seal_session::SessionStatus::Revoked {
+                    reason: crate::application::workload_session::BINDING_WITHDRAWN.to_string(),
+                },
+            )),
+            WorkloadStanding::Unavailable(e) => Err(SealSessionError::InternalError(format!(
+                "the workload's binding could not be read: {e}"
+            ))),
+        }
+    }
+
     /// Audit a call made under an operator escalation (AEGIS ADR-129 D18):
     /// the tool and the tenant it acts on, `*` when an escalated read can
     /// reach every tenant (D17). A call naming another tenant also emits
@@ -1635,19 +1710,30 @@ impl ToolInvocationService {
         // none (AEGIS ADR-132's Update, G2; `execution::person_sub`). A row
         // written before that rule may still hold the worker's subject.
         // Its tier is set below, once the security context is loaded.
-        let mut caller_identity: Option<crate::domain::iam::UserIdentity> = execution
-            .initiating_user_sub
-            .as_ref()
-            .map(|sub| crate::domain::iam::UserIdentity {
-                sub: sub.clone(),
-                realm_slug: "zaru-consumer".to_string(),
-                email: None,
-                email_verified: false,
-                name: None,
-                identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
-                    zaru_tier: crate::domain::iam::ZaruTier::Free,
-                    tenant_id: execution.tenant_id.clone(),
-                },
+        // An operator recorded with the person at start is rebuilt an
+        // operator (AEGIS security-audits/014 §5, B's caveat); every other
+        // person is rebuilt a consumer, as before.
+        let mut caller_identity: Option<crate::domain::iam::UserIdentity> =
+            execution.initiating_user_sub.as_ref().map(|sub| {
+                match recorded_caller(
+                    sub,
+                    execution.initiating_user_kind.as_ref(),
+                    execution.workload_initiator.as_ref(),
+                    &execution.tenant_id,
+                ) {
+                    Some(recorded) => recorded,
+                    None => crate::domain::iam::UserIdentity {
+                        sub: sub.clone(),
+                        realm_slug: "zaru-consumer".to_string(),
+                        email: None,
+                        email_verified: false,
+                        name: None,
+                        identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
+                            zaru_tier: crate::domain::iam::ZaruTier::Free,
+                            tenant_id: execution.tenant_id.clone(),
+                        },
+                    },
+                }
             });
 
         let security_context = self
@@ -1673,8 +1759,12 @@ impl ToolInvocationService {
                 ))
             })?;
 
-        // The person's tier (AEGIS ADR-081, Update of 2026-12-12).
-        if let Some(identity) = caller_identity.as_mut() {
+        // The person's tier (AEGIS ADR-081, Update of 2026-12-12); an
+        // operator has none.
+        if let Some(identity) = caller_identity
+            .as_mut()
+            .filter(|identity| takes_person_tier(&identity.identity_kind))
+        {
             let tier = self
                 .person_tier(&identity.sub, &security_context)
                 .await
@@ -1699,7 +1789,8 @@ impl ToolInvocationService {
                 zaru_tier: crate::domain::iam::ZaruTier::Free,
                 tenant_id: tenant_id.clone(),
             });
-        let tenant_scope = TenantScope::new(tenant_id.clone(), scope_identity_kind);
+        let tenant_scope = TenantScope::new(tenant_id.clone(), scope_identity_kind)
+            .with_workload(execution.workload_initiator.clone());
 
         // 2. Delegate to unified dispatch core.
         self.dispatch_tool_core(
@@ -1903,6 +1994,16 @@ impl ToolInvocationService {
             .chain_of_call(execution_id, call_profile, caller_identity)
             .await;
         let caller_person = crate::application::execution::person_sub(caller_identity);
+        // A workload's binding's profile is read as its owner reads it, as
+        // the owner's key would be (AEGIS ADR-164 W6): the workload is no
+        // person of its own.
+        let key_person = match (key_profile, &tenant_scope.workload) {
+            (Some(key), Some(_)) => match self.run_profiles.as_ref() {
+                Some(profiles) => profiles.owner_of(tenant_id, key).await,
+                None => None,
+            },
+            _ => caller_person.clone(),
+        };
         let checks: Vec<(uuid::Uuid, Option<String>, bool)> = run_chain
             .all()
             .into_iter()
@@ -1910,7 +2011,7 @@ impl ToolInvocationService {
             .chain(
                 key_profile
                     .filter(|key| !run_chain.all().contains(key))
-                    .map(|key| (key, caller_person.clone(), false)),
+                    .map(|key| (key, key_person, false)),
             )
             .collect();
         for (profile, person, in_run) in &checks {
@@ -2208,6 +2309,7 @@ impl ToolInvocationService {
                 };
                 let gated = approvals
                     .gate(GatedCall {
+                        workload: tenant_scope.workload.as_ref(),
                         tenant_id,
                         user_sub: caller_identity.map(|id| id.sub.as_str()),
                         execution_id,
@@ -5036,6 +5138,76 @@ pub enum ImageGenerateError {
     /// The provider, the volume or the record failed.
     #[error("{0}")]
     Failed(String),
+}
+
+/// The operator kind a session or run recorded for its caller, if it
+/// recorded one (AEGIS security-audits/014 §5, B's caveat). The kind is
+/// recorded only from the authenticated identity: at attestation by
+/// `/v1/seal/attest`, at start from the starting caller. Any other recorded
+/// kind, and none, rebuilds the caller as a consumer, as before (fail
+/// closed): only the operator gate needed the real kind, and widening what a
+/// service account or a tenant user may do on the SEAL path is not this
+/// change's to decide.
+fn recorded_operator(
+    recorded: Option<&crate::domain::iam::IdentityKind>,
+) -> Option<crate::domain::iam::IdentityKind> {
+    recorded.filter(|kind| is_operator(kind)).cloned()
+}
+
+fn is_operator(kind: &crate::domain::iam::IdentityKind) -> bool {
+    matches!(kind, crate::domain::iam::IdentityKind::Operator { .. })
+}
+
+/// The one place a session's or a run's caller is rebuilt from what it
+/// recorded beside its `sub`: the workload it acts for (AEGIS ADR-164 W6,
+/// W9; a session's `workload`, a run's `workload_initiator`), rebuilt that
+/// workload in `tenant`; else a recorded workload kind with no initiator (an
+/// agent a workload's session started directly), rebuilt that kind; else the
+/// operator kind it recorded (AEGIS security-audits/014 §5, B's caveat).
+/// `None` for every other caller, which is rebuilt a consumer, as before. A
+/// workload is never rebuilt a consumer: it has no person, no tier and no
+/// connections.
+pub(super) fn recorded_caller(
+    sub: &str,
+    kind: Option<&crate::domain::iam::IdentityKind>,
+    workload: Option<&crate::domain::workload_identity_exchange::WorkloadInitiator>,
+    tenant: &TenantId,
+) -> Option<crate::domain::iam::UserIdentity> {
+    if let Some(workload) = workload {
+        return Some(workload.identity(sub, tenant));
+    }
+    if let Some(kind @ crate::domain::iam::IdentityKind::Workload { .. }) = kind {
+        return Some(crate::domain::iam::UserIdentity {
+            sub: sub.to_string(),
+            realm_slug: crate::domain::workload_identity_exchange::WORKLOAD_REALM.to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: kind.clone(),
+        });
+    }
+    recorded_operator(kind).map(|operator| operator_caller(sub, operator))
+}
+
+/// Whether a rebuilt caller takes a person's tier: a consumer does, an
+/// operator and a workload never.
+fn takes_person_tier(kind: &crate::domain::iam::IdentityKind) -> bool {
+    matches!(kind, crate::domain::iam::IdentityKind::ConsumerUser { .. })
+}
+
+/// The caller `sub` rebuilt as the operator its session or run recorded.
+fn operator_caller(
+    sub: &str,
+    operator: crate::domain::iam::IdentityKind,
+) -> crate::domain::iam::UserIdentity {
+    crate::domain::iam::UserIdentity {
+        sub: sub.to_string(),
+        realm_slug: "aegis-system".to_string(),
+        email: None,
+        email_verified: false,
+        name: None,
+        identity_kind: operator,
+    }
 }
 
 #[cfg(test)]

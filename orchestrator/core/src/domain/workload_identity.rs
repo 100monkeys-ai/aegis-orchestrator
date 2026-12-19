@@ -460,6 +460,28 @@ pub fn validate_binding(spec: &BindingSpec, kind: IssuerKind) -> Result<(), Stri
     Ok(())
 }
 
+/// AEGIS ADR-164 W1, Update of 2026-12-17: a binding's `security_context`
+/// may carry no Zaru tier above `owner`'s, the tier of the person whose
+/// binding it is. A workload's session is held to its context's tier (its
+/// tools, its rate limits), so a context above the owner's would run their
+/// CI at a tier they do not hold. A context that names no Zaru tier is not
+/// capped here: the attestation refuses an `aegis-system-*` one for a
+/// workload, whose realm is the workspace's people's.
+pub fn context_within_tier(
+    context: &str,
+    owner: &crate::domain::iam::ZaruTier,
+) -> Result<(), String> {
+    match crate::domain::iam::ZaruTier::from_security_context_name(context) {
+        Some(tier) if tier.rank() > owner.rank() => Err(format!(
+            "The binding's security context {context} is above its owner's tier ({}); \
+             a binding may use a context up to {}.",
+            owner.to_security_context_name(),
+            owner.to_security_context_name()
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The `admin_audit_log.action` of each registry change (W2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IdentityAuditAction {

@@ -193,6 +193,14 @@ pub trait RunProfiles: Send + Sync {
         id: Uuid,
     ) -> Result<ProfileAdmission, ProfileError>;
 
+    /// The owner of the workspace's profile `id`, whoever reads it: the
+    /// person a workload's binding's profile is read as (AEGIS ADR-164 W6),
+    /// as its owner's key would read it. `None` when there is no such
+    /// profile in `tenant`, or it cannot be read.
+    async fn owner_of(&self, _tenant: &TenantId, _id: Uuid) -> Option<String> {
+        None
+    }
+
     /// The profile's name, for a refusal that names it; `None` when it
     /// cannot be read.
     async fn name_of(
@@ -1306,6 +1314,13 @@ impl RunProfiles for ProfileService {
             .await
             .ok()
             .map(|p| p.name)
+    }
+
+    async fn owner_of(&self, tenant: &TenantId, id: Uuid) -> Option<String> {
+        match self.repo.find(&ProfileId(id)).await {
+            Ok(Some(p)) if &p.tenant_id == tenant && p.deleted_at.is_none() => Some(p.user_sub),
+            _ => None,
+        }
     }
 }
 

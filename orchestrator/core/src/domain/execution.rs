@@ -182,6 +182,24 @@ pub struct Execution {
     #[serde(default)]
     pub initiating_user_sub: Option<String>,
 
+    /// The identity kind of the person in `initiating_user_sub`, recorded
+    /// with it at start from the authenticated caller, never from the input
+    /// or a manifest (AEGIS security-audits/014 §5, B's caveat). `None` when
+    /// no kind was recorded (no person, a workflow's agent state, or a row
+    /// written before migration 094): the run's caller rebuilds as it
+    /// always did.
+    #[serde(default)]
+    pub initiating_user_kind: Option<crate::domain::iam::IdentityKind>,
+
+    /// The workload that started the execution, or the run it belongs to
+    /// (AEGIS ADR-164 W9; migration 095): set only from the attested SEAL
+    /// session or the run's own record, never from the input or a manifest,
+    /// and inherited by every child. Its gated calls wait for a person of
+    /// the workspace and pass on no standing allow. `None` for every run a
+    /// workload did not start.
+    #[serde(default)]
+    pub workload_initiator: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+
     /// The supervisor's bound on the whole execution, in seconds: the agent's
     /// `spec.security.resources.timeout`, or the supervisor's default when the
     /// manifest gives none. Recorded when the execution starts, so the
@@ -1185,6 +1203,7 @@ impl Execution {
         security_context_name: String,
     ) -> Self {
         Self {
+            workload_initiator: None,
             id,
             agent_id,
             tenant_id: TenantId::default(),
@@ -1200,6 +1219,7 @@ impl Execution {
             hierarchy: ExecutionHierarchy::root(id),
             security_context_name,
             initiating_user_sub: None,
+            initiating_user_kind: None,
             timeout_seconds: None,
         }
     }
@@ -1231,6 +1251,8 @@ impl Execution {
             hierarchy,
             security_context_name: parent.security_context_name.clone(),
             initiating_user_sub: parent.initiating_user_sub.clone(),
+            initiating_user_kind: parent.initiating_user_kind.clone(),
+            workload_initiator: parent.workload_initiator.clone(),
             timeout_seconds: None,
         })
     }

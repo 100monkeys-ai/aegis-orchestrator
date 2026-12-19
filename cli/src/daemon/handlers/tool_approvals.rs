@@ -102,7 +102,7 @@ fn caller(identity: Option<&UserIdentity>, tenant: Option<&TenantId>) -> Result<
             sub: identity.sub.clone(),
         }),
         IdentityKind::Operator { .. } => Ok(Caller::Operator),
-        IdentityKind::ServiceAccount { .. } => Err(refusal(
+        IdentityKind::ServiceAccount { .. } | IdentityKind::Workload { .. } => Err(refusal(
             StatusCode::FORBIDDEN,
             "Consumer or tenant user identity required",
         )),
@@ -145,7 +145,9 @@ fn from_service_error(e: ToolApprovalError) -> Refusal {
             StatusCode::CONFLICT,
             Json(json!({ "error": "standing_allow_warning", "message": e.to_string() })),
         ),
-        ToolApprovalError::EachCall(_) => (
+        // A registration's consent card, and a workload's call, are answered
+        // each time (AEGIS ADR-164, Update of 2026-12-16, items 3 and 4).
+        ToolApprovalError::EachCall(_) | ToolApprovalError::WorkloadStandingChoice => (
             StatusCode::CONFLICT,
             Json(json!({ "error": "each_call", "message": e.to_string() })),
         ),
@@ -183,6 +185,9 @@ fn request_view(request: &ToolApprovalRequest) -> Value {
         // The workflow version whose manifest declared the call unattended
         // (AEGIS ADR-164, Update of 2026-12-16, item 3).
         "admitted_by": request.admitted_by,
+        // AEGIS ADR-164 P4: a workload's call shows its binding, its commit
+        // and its run's URL; null for a person's call.
+        "workload": request.workload_initiator.as_ref().map(|w| w.card()),
         "standing_allow_warning": aegis_orchestrator_core::domain::tool_approval::standing_allow_warning(
             &request.tool_name,
             request.profile_id.is_some(),
@@ -517,6 +522,7 @@ mod tests {
         let tenant = TenantId::for_consumer_user("owner-sub").unwrap();
         let outcome = service
             .gate(GatedCall {
+                workload: None,
                 tenant_id: &tenant,
                 user_sub: Some("owner-sub"),
                 execution_id,
@@ -571,6 +577,7 @@ mod tests {
                 },
                 profile_bounds: &[],
                 run_approval: None,
+                workload: None,
             })
             .await
             .expect("gate");
@@ -696,6 +703,7 @@ mod tests {
                 },
                 profile_bounds: &[],
                 run_approval: None,
+                workload: None,
             })
             .await
             .expect("gate");
@@ -1018,6 +1026,136 @@ mod tests {
         );
     }
 
+    struct NoTeams;
+
+    #[async_trait::async_trait]
+    impl aegis_orchestrator_core::application::workload_identity_service::TeamManagers for NoTeams {
+        async fn manages(&self, _: &TenantId, _: &str) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    /// AEGIS ADR-164, Update of 2026-12-16, items 3 and 4: a workload's held
+    /// call is listed to the workspace's person with its card (the binding,
+    /// the commit, the run's URL), takes no "always" answer (409 `each_call`,
+    /// with its sentence), is not found by anyone else, and is answered once.
+    #[tokio::test]
+    async fn a_workloads_call_shows_its_card_and_takes_no_always() {
+        use aegis_orchestrator_core::domain::workload_identity_exchange::{
+            MachineTokenBinding, WorkloadInitiator,
+        };
+        let repo = Arc::new(InMemoryToolApprovalRepository::new());
+        let service = Arc::new(
+            ToolApprovalService::new(repo.clone(), Arc::new(EventBus::new(64)))
+                .with_workload_approvers(Arc::new(
+                    aegis_orchestrator_core::application::workload_identity_service::RegistryApprovers {
+                        managers: Arc::new(NoTeams),
+                    },
+                )),
+        );
+        let runner = Arc::new(RecordingRunner::default());
+        let base = serve(
+            tool_approvals_router(ToolApprovalsState {
+                service: Some(service.clone()),
+                runner: runner.clone(),
+            }),
+            Some(identity_provider(&[
+                ("owner", owner(), SCOPES),
+                ("stranger", consumer("stranger-sub"), SCOPES),
+            ])),
+            None,
+        )
+        .await;
+        let tenant = TenantId::for_consumer_user("owner-sub").unwrap();
+        let workload = WorkloadInitiator {
+            binding: MachineTokenBinding {
+                id: uuid::Uuid::new_v4(),
+                revision: 2,
+            },
+            issuer: uuid::Uuid::new_v4(),
+            src: json!({ "repository": "acme/app", "ref": "refs/heads/main",
+                         "sha": "0123abcd", "run_url": "https://github.com/acme/app/actions/runs/42" }),
+        };
+        let sub = workload.subject(&tenant);
+        let args = json!({"mailbox": "b-1"});
+        let outcome = service
+            .gate(GatedCall {
+                workload: Some(&workload),
+                tenant_id: &tenant,
+                user_sub: Some(&sub),
+                execution_id: ExecutionId::new(),
+                agent_id: AgentId::new(),
+                tool_name: "mail.send",
+                arguments: &args,
+                security_context_name: "zaru-pro",
+                conversation_id: None,
+                profile_id: None,
+                contexts: None,
+                contract: ApprovalContract {
+                    binding_argument: Some("mailbox".into()),
+                    approval_summary: None,
+                },
+                profile_bounds: &[],
+                run_approval: None,
+            })
+            .await
+            .expect("gate");
+        let GateOutcome::Pending { result } = outcome else {
+            panic!("expected pending, got {outcome:?}");
+        };
+        let id = result["approval_id"].as_str().unwrap().to_string();
+
+        let (status, body) = send(
+            &base,
+            &Method::GET,
+            "/v1/tool-approvals",
+            &None,
+            Some("owner"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["requests"][0]["id"], id, "{body}");
+        let card = &body["requests"][0]["workload"];
+        assert_eq!(card["binding"]["id"], json!(workload.binding.id), "{body}");
+        assert_eq!(card["binding"]["revision"], 2, "{body}");
+        assert_eq!(card["sha"], "0123abcd", "{body}");
+        assert_eq!(
+            card["run_url"], "https://github.com/acme/app/actions/runs/42",
+            "{body}"
+        );
+
+        let decision = |who: &'static str, decision: &'static str| {
+            let base = base.clone();
+            let id = id.clone();
+            async move {
+                send(
+                    &base,
+                    &Method::POST,
+                    &format!("/v1/tool-approvals/{id}/decision"),
+                    &Some(json!({ "decision": decision })),
+                    Some(who),
+                )
+                .await
+            }
+        };
+        for always in ["always", "always_deny"] {
+            let (status, body) = decision("owner", always).await;
+            assert_eq!(status, 409, "{always}: {body}");
+            assert_eq!(body["error"], "each_call", "{body}");
+            assert_eq!(
+                body["message"],
+                aegis_orchestrator_core::application::tool_approval_service::WORKLOAD_ANSWERS,
+                "{body}"
+            );
+        }
+        let (status, body) = decision("stranger", "once").await;
+        assert_eq!(status, 404, "{body}");
+        assert!(runner.ran.lock().unwrap().is_empty());
+        let (status, body) = decision("owner", "once").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(runner.ran.lock().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn the_user_lists_and_answers_once_and_a_second_decision_is_409() {
         let f = fixture(&[("owner", owner(), SCOPES)]).await;
@@ -1261,6 +1399,7 @@ mod tests {
     ) -> ToolApprovalId {
         let outcome = service
             .gate(GatedCall {
+                workload: None,
                 tenant_id: tenant,
                 user_sub: Some(sub),
                 execution_id: ExecutionId::new(),

@@ -478,6 +478,78 @@ pub fn machine_subject(tenant: &TenantId, issuer_id: Uuid) -> String {
     format!("wi:{}:{issuer_id}", tenant.as_str())
 }
 
+/// The realm a workload's identity names: none of Keycloak's.
+pub const WORKLOAD_REALM: &str = "workload";
+
+/// The workload behind a SEAL session its machine token attested, and behind
+/// every run that session starts (W6, W9, W12): the binding at the revision
+/// the token named, the issuer, and the source claims (`src`: for GitHub the
+/// repository, commit, ref, workflow and run, and the run's URL when the
+/// issuer has a template). Recorded on the session, on each run it starts
+/// and on each call of theirs waiting for a person; never a token and never
+/// a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkloadInitiator {
+    pub binding: MachineTokenBinding,
+    pub issuer: Uuid,
+    pub src: Value,
+}
+
+impl WorkloadInitiator {
+    /// The initiator of a verified machine token's claims, for the binding
+    /// and issuer it was verified against.
+    pub fn of_token(claims: &MachineTokenClaims, issuer: Uuid) -> Self {
+        Self {
+            binding: claims.binding.clone(),
+            issuer,
+            src: claims.src.clone(),
+        }
+    }
+
+    /// The workload's subject in `tenant`, `wi:<tenant>:<issuer id>`: the
+    /// sub its session and its runs are recorded under.
+    pub fn subject(&self, tenant: &TenantId) -> String {
+        machine_subject(tenant, self.issuer)
+    }
+
+    /// The workload as a caller under `sub` in `tenant`: no person, no
+    /// email, never an operator, in a realm that is none of Keycloak's.
+    pub fn identity(&self, sub: &str, tenant: &TenantId) -> crate::domain::iam::UserIdentity {
+        crate::domain::iam::UserIdentity {
+            sub: sub.to_string(),
+            realm_slug: WORKLOAD_REALM.to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: crate::domain::iam::IdentityKind::Workload {
+                tenant_id: tenant.clone(),
+                binding: self.binding.id,
+                issuer: self.issuer,
+            },
+        }
+    }
+
+    /// A source claim as a string, when the token carried one.
+    fn src_str(&self, name: &str) -> Option<&str> {
+        self.src.get(name).and_then(Value::as_str)
+    }
+
+    /// What a person answering the workload's call is shown beside the
+    /// call (W9): the binding, the commit and the run's URL, with the
+    /// repository and ref they belong to. A claim the token did not carry is
+    /// null.
+    pub fn card(&self) -> Value {
+        json!({
+            "binding": {"id": self.binding.id, "revision": self.binding.revision},
+            "issuer": self.issuer,
+            "repository": self.src_str("repository"),
+            "ref": self.src_str("ref"),
+            "sha": self.src_str("sha"),
+            "run_url": self.src_str("run_url"),
+        })
+    }
+}
+
 /// The shared replay guard: `(issuer, jti)` pairs already exchanged.
 #[async_trait]
 pub trait SubjectJtiStore: Send + Sync {
@@ -531,29 +603,35 @@ impl SubjectJtiStore for InMemorySubjectJtiStore {
     }
 }
 
-/// The `admin_audit_log.action` of an exchange (W8).
+/// The `admin_audit_log.action` of a workload identity's act (W8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExchangeAuditAction {
-    Exchanged,
-    Refused,
+pub enum WorkloadAuditAction {
+    TokenExchanged,
+    ExchangeRefused,
+    MachineValueRead,
+    MachineValueRefused,
+    SessionAttested,
 }
 
-impl ExchangeAuditAction {
+impl WorkloadAuditAction {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Exchanged => "identity.token_exchanged",
-            Self::Refused => "identity.exchange_refused",
+            Self::TokenExchanged => "identity.token_exchanged",
+            Self::ExchangeRefused => "identity.exchange_refused",
+            Self::MachineValueRead => "vault.machine_value_read",
+            Self::MachineValueRefused => "vault.machine_value_refused",
+            Self::SessionAttested => "identity.session_attested",
         }
     }
 }
 
-/// One `admin_audit_log` row of an exchange. It never carries the subject
-/// token, only its fingerprint.
+/// One `admin_audit_log` row of a workload identity's act. It never
+/// carries a token or a value: only the subject token's fingerprint.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ExchangeAuditRow {
+pub struct WorkloadAuditRow {
     /// The workload's subject, `wi:<tenant>:<issuer id>`.
     pub actor_id: String,
-    pub action: ExchangeAuditAction,
+    pub action: WorkloadAuditAction,
     /// The binding's target when one was chosen, else the issuer's.
     pub target_resource: String,
     pub after_state: Value,
@@ -561,23 +639,23 @@ pub struct ExchangeAuditRow {
 
 /// Where exchange audit rows are written.
 #[async_trait]
-pub trait ExchangeAuditLog: Send + Sync {
-    async fn append(&self, row: &ExchangeAuditRow) -> Result<(), RepositoryError>;
+pub trait WorkloadAuditLog: Send + Sync {
+    async fn append(&self, row: &WorkloadAuditRow) -> Result<(), RepositoryError>;
 }
 
 /// The audit log in process: for tests. `fail` makes every write fail.
 #[derive(Default)]
-pub struct InMemoryExchangeAuditLog {
-    rows: parking_lot::Mutex<Vec<ExchangeAuditRow>>,
+pub struct InMemoryWorkloadAuditLog {
+    rows: parking_lot::Mutex<Vec<WorkloadAuditRow>>,
     fail: std::sync::atomic::AtomicBool,
 }
 
-impl InMemoryExchangeAuditLog {
+impl InMemoryWorkloadAuditLog {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn rows(&self) -> Vec<ExchangeAuditRow> {
+    pub fn rows(&self) -> Vec<WorkloadAuditRow> {
         self.rows.lock().clone()
     }
 
@@ -587,8 +665,8 @@ impl InMemoryExchangeAuditLog {
 }
 
 #[async_trait]
-impl ExchangeAuditLog for InMemoryExchangeAuditLog {
-    async fn append(&self, row: &ExchangeAuditRow) -> Result<(), RepositoryError> {
+impl WorkloadAuditLog for InMemoryWorkloadAuditLog {
+    async fn append(&self, row: &WorkloadAuditRow) -> Result<(), RepositoryError> {
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(RepositoryError::Database(
                 "the audit log refused the write".to_string(),

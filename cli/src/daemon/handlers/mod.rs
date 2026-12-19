@@ -26,6 +26,7 @@ pub(crate) mod git_repo;
 pub(crate) mod health;
 pub(crate) mod identity;
 pub(crate) mod llm;
+pub(crate) mod machine_read;
 pub(crate) mod mcp_connections;
 pub(crate) mod observability;
 pub(crate) mod operator_escalations;
@@ -161,6 +162,7 @@ pub(crate) fn tenant_id_from_identity(identity: Option<&UserIdentity>) -> Tenant
             }
             IdentityKind::Operator { .. } => TenantId::system(),
             IdentityKind::ServiceAccount { .. } => TenantId::system(),
+            IdentityKind::Workload { tenant_id, .. } => tenant_id.clone(),
             IdentityKind::ConsumerUser { .. } => unreachable!("handled above"),
         },
         None => TenantId::default(),

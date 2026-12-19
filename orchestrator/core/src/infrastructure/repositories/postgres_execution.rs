@@ -81,14 +81,15 @@ impl PostgresExecutionRepository {
 }
 
 /// The columns and values every save writes; the owner columns follow as
-/// $19 and $20 when this process claims its executions.
+/// $21 and $22 when this process claims its executions.
 const SAVE_INSERT: &str = r#"
             INSERT INTO executions (
                 id, tenant_id, agent_id, input, status, iterations,
                 current_iteration, max_iterations, final_output, error_message,
                 container_uid, container_gid,
                 started_at, completed_at, parent_execution_id,
-                security_context_name, initiating_user_sub, timeout_seconds"#;
+                security_context_name, initiating_user_sub, timeout_seconds,
+                initiating_user_kind, workload_initiator"#;
 
 const SAVE_UPDATE: &str = r#"
             ON CONFLICT (id) DO UPDATE SET
@@ -104,24 +105,26 @@ const SAVE_UPDATE: &str = r#"
                 parent_execution_id = EXCLUDED.parent_execution_id,
                 security_context_name = EXCLUDED.security_context_name,
                 initiating_user_sub = EXCLUDED.initiating_user_sub,
-                timeout_seconds = EXCLUDED.timeout_seconds"#;
+                timeout_seconds = EXCLUDED.timeout_seconds,
+                initiating_user_kind = EXCLUDED.initiating_user_kind,
+                workload_initiator = EXCLUDED.workload_initiator"#;
 
 /// A save by a process outside a cluster: unconditional, no owner.
 pub fn unowned_save_sql() -> String {
     format!(
-        "{SAVE_INSERT}\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18){SAVE_UPDATE}"
+        "{SAVE_INSERT}\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20){SAVE_UPDATE}"
     )
 }
 
 /// A save by a cluster node (ADR-152 D5.1, D5.2): the INSERT claims the
-/// execution for the process ($19, $20); the update applies only while that
+/// execution for the process ($21, $22); the update applies only while that
 /// process still owns it at epoch 0. Claims happen only here, when a process
 /// creates an execution, so an owner's epoch is always 0; adoption
 /// increments it and names the adopter, after which this statement affects
 /// zero rows.
 pub fn owned_save_sql() -> String {
     format!(
-        "{SAVE_INSERT},\n                owner_node_id, owner_incarnation\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20){SAVE_UPDATE}\n            WHERE executions.owner_node_id = $19\n              AND executions.owner_incarnation = $20\n              AND executions.owner_epoch = 0"
+        "{SAVE_INSERT},\n                owner_node_id, owner_incarnation\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22){SAVE_UPDATE}\n            WHERE executions.owner_node_id = $21\n              AND executions.owner_incarnation = $22\n              AND executions.owner_epoch = 0"
     )
 }
 
@@ -162,6 +165,22 @@ pub const OWN_UNFINISHED_SQL: &str = r#"
               AND status IN ('running', 'pending')
             ORDER BY started_at DESC
             "#;
+
+/// The identity kind recorded with an execution's person (AEGIS
+/// security-audits/014 §5, B's caveat; migration 094). A row written before
+/// it holds none; a value that does not read as a kind is treated as none,
+/// so its caller rebuilds as before (fail closed).
+fn recorded_kind(value: Option<serde_json::Value>) -> Option<crate::domain::iam::IdentityKind> {
+    value.and_then(|v| serde_json::from_value(v).ok())
+}
+
+/// The workload recorded as an execution's starter (AEGIS ADR-164 W9;
+/// migration 095). A value that does not read as one is none.
+fn recorded_workload(
+    value: Option<serde_json::Value>,
+) -> Option<crate::domain::workload_identity_exchange::WorkloadInitiator> {
+    value.and_then(|v| serde_json::from_value(v).ok())
+}
 
 #[async_trait]
 impl ExecutionRepository for PostgresExecutionRepository {
@@ -220,7 +239,23 @@ impl ExecutionRepository for PostgresExecutionRepository {
             .bind(parent_execution_id)
             .bind(&execution.security_context_name)
             .bind(&execution.initiating_user_sub)
-            .bind(execution.timeout_seconds.map(|s| s as i64));
+            .bind(execution.timeout_seconds.map(|s| s as i64))
+            .bind(
+                execution
+                    .initiating_user_kind
+                    .as_ref()
+                    .map(serde_json::to_value)
+                    .transpose()
+                    .map_err(|e| RepositoryError::Serialization(e.to_string()))?,
+            )
+            .bind(
+                execution
+                    .workload_initiator
+                    .as_ref()
+                    .map(serde_json::to_value)
+                    .transpose()
+                    .map_err(|e| RepositoryError::Serialization(e.to_string()))?,
+            );
         if let Some(owner) = owner {
             query = query.bind(owner.node_id.0).bind(owner.incarnation.0);
         }
@@ -256,7 +291,8 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 id, agent_id, input, status, iterations, max_iterations,
                 container_uid, container_gid,
                 started_at, completed_at, error_message,
-                parent_execution_id, security_context_name, initiating_user_sub, timeout_seconds
+                parent_execution_id, security_context_name, initiating_user_sub, timeout_seconds,
+                initiating_user_kind, workload_initiator
             FROM executions
             WHERE tenant_id = $1 AND id = $2
             "#,
@@ -300,6 +336,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             let parent_execution_id: Option<uuid::Uuid> = row.get("parent_execution_id");
             let security_context_name: String = row.get("security_context_name");
             let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let initiating_user_kind = recorded_kind(row.get("initiating_user_kind"));
             let timeout_seconds: Option<i64> = row.get("timeout_seconds");
 
             let status = match status_str.as_str() {
@@ -363,6 +400,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             })?;
 
             Ok(Some(Execution {
+                workload_initiator: recorded_workload(row.get("workload_initiator")),
                 id: ExecutionId(id),
                 agent_id: AgentId(agent_id),
                 tenant_id: tenant_id.clone(),
@@ -378,6 +416,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 hierarchy,
                 security_context_name,
                 initiating_user_sub,
+                initiating_user_kind,
                 timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
             }))
         } else {
@@ -398,7 +437,8 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 id, agent_id, input, status, iterations, max_iterations,
                 container_uid, container_gid,
                 started_at, completed_at, error_message, parent_execution_id,
-                security_context_name, initiating_user_sub, timeout_seconds
+                security_context_name, initiating_user_sub, timeout_seconds,
+                initiating_user_kind, workload_initiator
             FROM executions
             WHERE tenant_id = $1 AND agent_id = $2
             ORDER BY started_at DESC
@@ -430,6 +470,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             let parent_execution_id: Option<uuid::Uuid> = row.get("parent_execution_id");
             let security_context_name: String = row.get("security_context_name");
             let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let initiating_user_kind = recorded_kind(row.get("initiating_user_kind"));
             let timeout_seconds: Option<i64> = row.get("timeout_seconds");
 
             let status = match status_str.as_str() {
@@ -482,6 +523,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             })?;
 
             executions.push(Execution {
+                workload_initiator: recorded_workload(row.get("workload_initiator")),
                 id: ExecutionId(id),
                 agent_id: AgentId(agent_id),
                 tenant_id: tenant_id.clone(),
@@ -497,6 +539,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 hierarchy,
                 security_context_name,
                 initiating_user_sub,
+                initiating_user_kind,
                 timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
             });
         }
@@ -517,7 +560,8 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 e.id, e.agent_id, e.input, e.status, e.iterations, e.max_iterations,
                 e.container_uid, e.container_gid,
                 e.started_at, e.completed_at, e.error_message, e.parent_execution_id,
-                e.security_context_name, e.initiating_user_sub, e.timeout_seconds
+                e.security_context_name, e.initiating_user_sub, e.timeout_seconds,
+                e.initiating_user_kind, e.workload_initiator
             FROM executions e
             INNER JOIN workflow_executions we ON e.workflow_execution_id = we.id
             WHERE e.tenant_id = $1 AND we.workflow_id = $2
@@ -549,6 +593,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             let parent_execution_id: Option<uuid::Uuid> = row.get("parent_execution_id");
             let security_context_name: String = row.get("security_context_name");
             let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let initiating_user_kind = recorded_kind(row.get("initiating_user_kind"));
             let timeout_seconds: Option<i64> = row.get("timeout_seconds");
 
             let status = match status_str.as_str() {
@@ -601,6 +646,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             })?;
 
             executions.push(Execution {
+                workload_initiator: recorded_workload(row.get("workload_initiator")),
                 id: ExecutionId(id),
                 agent_id: AgentId(agent_id),
                 tenant_id: tenant_id.clone(),
@@ -616,6 +662,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 hierarchy,
                 security_context_name,
                 initiating_user_sub,
+                initiating_user_kind,
                 timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
             });
         }
@@ -701,7 +748,8 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 id, agent_id, input, status, iterations, max_iterations,
                 container_uid, container_gid,
                 started_at, completed_at, error_message, parent_execution_id,
-                security_context_name, initiating_user_sub, timeout_seconds
+                security_context_name, initiating_user_sub, timeout_seconds,
+                initiating_user_kind, workload_initiator
             FROM executions
             WHERE tenant_id = $1
             ORDER BY started_at DESC
@@ -731,6 +779,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             let parent_execution_id: Option<uuid::Uuid> = row.get("parent_execution_id");
             let security_context_name: String = row.get("security_context_name");
             let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let initiating_user_kind = recorded_kind(row.get("initiating_user_kind"));
             let timeout_seconds: Option<i64> = row.get("timeout_seconds");
 
             let status = match status_str.as_str() {
@@ -783,6 +832,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             })?;
 
             executions.push(Execution {
+                workload_initiator: recorded_workload(row.get("workload_initiator")),
                 id: ExecutionId(id),
                 agent_id: AgentId(agent_id),
                 tenant_id: tenant_id.clone(),
@@ -798,6 +848,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 hierarchy,
                 security_context_name,
                 initiating_user_sub,
+                initiating_user_kind,
                 timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
             });
         }
@@ -815,7 +866,8 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 id, tenant_id, agent_id, input, status, iterations, max_iterations,
                 container_uid, container_gid,
                 started_at, completed_at, error_message, parent_execution_id,
-                security_context_name, initiating_user_sub, timeout_seconds
+                security_context_name, initiating_user_sub, timeout_seconds,
+                initiating_user_kind, workload_initiator
             FROM executions
             ORDER BY started_at DESC
             LIMIT $1 OFFSET $2
@@ -844,6 +896,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             let parent_execution_id: Option<uuid::Uuid> = row.get("parent_execution_id");
             let security_context_name: String = row.get("security_context_name");
             let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let initiating_user_kind = recorded_kind(row.get("initiating_user_kind"));
             let timeout_seconds: Option<i64> = row.get("timeout_seconds");
 
             let tenant_id = TenantId::from_string(&tenant_id_str).map_err(|e| {
@@ -900,6 +953,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             })?;
 
             executions.push(Execution {
+                workload_initiator: recorded_workload(row.get("workload_initiator")),
                 id: ExecutionId(id),
                 agent_id: AgentId(agent_id),
                 tenant_id,
@@ -915,6 +969,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 hierarchy,
                 security_context_name,
                 initiating_user_sub,
+                initiating_user_kind,
                 timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
             });
         }
@@ -966,7 +1021,8 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 id, tenant_id, agent_id, input, status, iterations, max_iterations,
                 container_uid, container_gid,
                 started_at, completed_at, error_message,
-                parent_execution_id, security_context_name, initiating_user_sub, timeout_seconds
+                parent_execution_id, security_context_name, initiating_user_sub, timeout_seconds,
+                initiating_user_kind, workload_initiator
             FROM executions
             WHERE id = $1
             "#,
@@ -992,6 +1048,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             let parent_execution_id: Option<uuid::Uuid> = row.get("parent_execution_id");
             let security_context_name: String = row.get("security_context_name");
             let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let initiating_user_kind = recorded_kind(row.get("initiating_user_kind"));
             let timeout_seconds: Option<i64> = row.get("timeout_seconds");
 
             let tenant_id = TenantId::from_string(&tenant_id_str).map_err(|e| {
@@ -1047,6 +1104,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             })?;
 
             Ok(Some(Execution {
+                workload_initiator: recorded_workload(row.get("workload_initiator")),
                 id: ExecutionId(id),
                 agent_id: AgentId(agent_id),
                 tenant_id,
@@ -1062,6 +1120,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 hierarchy,
                 security_context_name,
                 initiating_user_sub,
+                initiating_user_kind,
                 timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
             }))
         } else {

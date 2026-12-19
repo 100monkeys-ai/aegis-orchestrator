@@ -1094,6 +1094,12 @@ impl crate::domain::repository::WorkflowExecutionRepository
             if stored.initiating_user_sub.is_none() {
                 stored.initiating_user_sub = previous.initiating_user_sub.clone();
             }
+            if stored.initiating_identity_kind.is_none() {
+                stored.initiating_identity_kind = previous.initiating_identity_kind.clone();
+            }
+            if stored.workload_initiator.is_none() {
+                stored.workload_initiator = previous.workload_initiator.clone();
+            }
         }
         tenant_executions.insert(execution.id, stored);
         Ok(())
@@ -1746,6 +1752,7 @@ mod tests {
     ) -> crate::domain::workflow::WorkflowExecution {
         use crate::domain::workflow::{Blackboard, WorkflowExecution, WorkflowId};
         WorkflowExecution {
+            workload_initiator: None,
             id: ExecutionId::new(),
             workflow_id: WorkflowId::new(),
             tenant_id: tenant.clone(),

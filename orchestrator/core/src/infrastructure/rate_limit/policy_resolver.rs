@@ -171,7 +171,8 @@ impl HierarchicalPolicyResolver {
             IdentityKind::ConsumerUser { zaru_tier, .. } => zaru_tier.clone(),
             IdentityKind::TenantUser { .. }
             | IdentityKind::Operator { .. }
-            | IdentityKind::ServiceAccount { .. } => ZaruTier::Enterprise,
+            | IdentityKind::ServiceAccount { .. }
+            | IdentityKind::Workload { .. } => ZaruTier::Enterprise,
         }
     }
 

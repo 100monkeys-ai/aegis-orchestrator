@@ -54,6 +54,7 @@ pub mod goal_service;
 pub mod host_apply_handoff;
 pub mod host_state_service;
 pub mod lifecycle;
+pub mod machine_read_service;
 pub mod operator_escalation_service;
 pub mod person_tier;
 pub mod profile_chain;
@@ -106,8 +107,10 @@ pub mod user_volume_service;
 pub mod volume_leases;
 pub mod volume_manager;
 pub mod workflow_scope;
+pub mod workload_attest;
 pub mod workload_identity_exchange;
 pub mod workload_identity_service;
+pub mod workload_session;
 
 // Re-export use cases for convenience
 pub use complete_workflow_execution::{

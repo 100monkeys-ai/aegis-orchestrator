@@ -56,6 +56,10 @@ pub struct AttestationRequest {
     pub principal_subject: Option<String>,
     /// Optional upstream end-user identifier for consumer-facing Zaru sessions.
     pub user_id: Option<String>,
+    /// The identity kind of the authenticated caller (AEGIS security-audits/014
+    /// §5, B's caveat), recorded on the session. Set by the route from the
+    /// verified identity, never from the body; `None` when the route has none.
+    pub caller_identity_kind: Option<crate::domain::iam::IdentityKind>,
     /// Optional upstream workload identifier for audit correlation.
     pub workload_id: Option<String>,
     /// Optional upstream Zaru tier string used to derive the security context.
@@ -84,6 +88,19 @@ pub struct AttestationRequest {
     /// key. A caller that cannot say is an API key with no profile, which
     /// reaches no connection.
     pub attested_by: crate::domain::seal_session::AttestingCredential,
+    /// The workload a machine token attests for (AEGIS ADR-164 W6), set by
+    /// the route from the verified token, never from the body; `None` for
+    /// every other credential.
+    pub workload: Option<AttestedWorkload>,
+}
+
+/// What a verified machine token attests: the workload, recorded on the
+/// session, and the token's `exp`, past which the session never lasts
+/// (AEGIS ADR-164 W6).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttestedWorkload {
+    pub initiator: crate::domain::workload_identity_exchange::WorkloadInitiator,
+    pub not_after: chrono::DateTime<chrono::Utc>,
 }
 
 /// The orchestrator's response to a successful attestation handshake.

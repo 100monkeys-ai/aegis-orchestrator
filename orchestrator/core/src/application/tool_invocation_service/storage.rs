@@ -1706,6 +1706,28 @@ impl ToolInvocationService {
             .and_then(|execution| execution.input.profile())
     }
 
+    /// The workload that started a run (AEGIS ADR-164 W9): a workflow run's
+    /// record's, else an agent execution's; none for a run no workload
+    /// started, or whose record cannot be read. Its gated steps follow its
+    /// manifest version; under `ask` the workspace's approvers answer them
+    /// (AEGIS ADR-164, Update of 2026-12-16, item 3).
+    pub(super) async fn workload_of_run(
+        &self,
+        tenant_id: &crate::domain::tenant::TenantId,
+        execution_id: crate::domain::execution::ExecutionId,
+    ) -> Option<crate::domain::workload_identity_exchange::WorkloadInitiator> {
+        if let Some(runs) = self.workflow_execution_repo.as_ref() {
+            if let Ok(Some(run)) = runs.find_by_id_for_tenant(tenant_id, execution_id).await {
+                return run.workload_initiator;
+            }
+        }
+        self.execution_service
+            .get_execution_unscoped(execution_id)
+            .await
+            .ok()
+            .and_then(|execution| execution.workload_initiator)
+    }
+
     pub(super) async fn land_at_gate<F, Fut>(
         &self,
         tenant_id: &crate::domain::tenant::TenantId,
@@ -1722,11 +1744,13 @@ impl ToolInvocationService {
         use crate::application::tool_approval_service::{GateOutcome, GatedCall};
         use crate::domain::tool_approval::ToolApprovalStatus;
 
+        let workload = self.workload_of_run(tenant_id, execution_id).await;
         let outcome = match &self.tool_approval_service {
             None => None,
             Some(approvals) if self.tool_router.requires_approval(tool) => Some(
                 approvals
                     .gate(GatedCall {
+                        workload: workload.as_ref(),
                         tenant_id,
                         user_sub: Some(person).filter(|p| !p.is_empty()),
                         execution_id,

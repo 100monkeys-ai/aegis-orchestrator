@@ -99,6 +99,7 @@ async fn start(input: Value) -> (anyhow::Result<String>, Vec<HashMap<String, Val
     );
     let started = use_case
         .start_execution(StartWorkflowExecutionRequest {
+            workload_initiator: None,
             workflow_id: workflow.metadata.name.clone(),
             input,
             blackboard: None,

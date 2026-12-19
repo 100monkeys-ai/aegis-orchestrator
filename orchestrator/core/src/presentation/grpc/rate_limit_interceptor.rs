@@ -181,7 +181,9 @@ fn tenant_id_from_identity(
 ) -> Result<TenantId, crate::domain::shared_kernel::TenantIdError> {
     match &identity.identity_kind {
         IdentityKind::TenantUser { tenant_slug } => TenantId::new(format!("tenant-{tenant_slug}")),
-        IdentityKind::ConsumerUser { tenant_id, .. } => Ok(tenant_id.clone()),
+        IdentityKind::ConsumerUser { tenant_id, .. } | IdentityKind::Workload { tenant_id, .. } => {
+            Ok(tenant_id.clone())
+        }
         IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. } => {
             Ok(TenantId::system())
         }

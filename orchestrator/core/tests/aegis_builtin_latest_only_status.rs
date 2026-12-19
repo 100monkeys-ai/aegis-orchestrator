@@ -183,6 +183,7 @@ fn start_request(
     version: Option<&str>,
 ) -> StartWorkflowExecutionRequest {
     StartWorkflowExecutionRequest {
+        workload_initiator: None,
         workflow_id: workflow_id.to_string(),
         input: json!({}),
         blackboard: None,

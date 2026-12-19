@@ -682,6 +682,10 @@ pub async fn tenant_context_middleware(
                 // Operators use `X-Aegis-Tenant`, not `X-Tenant-Id`. Ignore
                 // the header and fall through to the base tenant.
             }
+            IdentityKind::Workload { .. } => {
+                // A workload acts in its binding's workspace alone (AEGIS
+                // ADR-164 W6); a realm token is never one.
+            }
         }
     }
 

@@ -298,7 +298,7 @@ fn security_context(tool_pattern: &str) -> SecurityContext {
 
 /// The contract the gated tool's capability entry declares in most tests:
 /// a binding argument no gate knows by name, and two arguments to show.
-fn declared_contract() -> ApprovalContract {
+pub(super) fn declared_contract() -> ApprovalContract {
     ApprovalContract {
         binding_argument: Some("account".to_string()),
         approval_summary: Some(vec!["agent_id".to_string(), "input".to_string()]),
@@ -329,13 +329,13 @@ fn dispatchers_gating(
 
 pub(super) struct Harness {
     pub(super) service: ToolInvocationService,
-    sessions: Arc<InMemorySealSessionRepository>,
-    approvals: Arc<ToolApprovalService>,
+    pub(super) sessions: Arc<InMemorySealSessionRepository>,
+    pub(super) approvals: Arc<ToolApprovalService>,
     pub(super) repo: Arc<InMemoryToolApprovalRepository>,
     event_bus: Arc<EventBus>,
     started: Arc<StdMutex<Vec<Started>>>,
-    tenant: TenantId,
-    agent_id: AgentId,
+    pub(super) tenant: TenantId,
+    pub(super) agent_id: AgentId,
     /// The execution whose initiating user is `USER`.
     pub(super) execution: ExecutionId,
     /// An execution of the same tenant whose initiating user is `user-2`.
@@ -355,16 +355,20 @@ pub(super) struct Harness {
     /// An execution of `USER`'s whose record carries `RUN_PROFILE` bounded
     /// by `BOUND_PROFILE`.
     pub(super) chained_execution: ExecutionId,
+    /// An execution a workload's run started (AEGIS ADR-164 W9): its
+    /// subject, its kind and [`harness_workload`]'s initiator recorded.
+    pub(super) workload_execution: ExecutionId,
     target_agent: String,
     /// The secret tools' store and held values, over `secret_store`.
     secret_writes: Arc<crate::application::secret_write_service::SecretWriteService>,
     secret_store: Arc<crate::infrastructure::secrets_manager::TestSecretStore>,
     /// The workload identity registry (AEGIS ADR-164 W1), its profiles, and
     /// who manages which team.
-    identity_repo: Arc<crate::domain::workload_identity::InMemoryWorkloadIdentityRepository>,
-    identity_profiles:
+    pub(super) identity_repo:
+        Arc<crate::domain::workload_identity::InMemoryWorkloadIdentityRepository>,
+    pub(super) identity_profiles:
         Arc<crate::infrastructure::repositories::postgres_profile::InMemoryProfileRepository>,
-    team_managers: Arc<FakeTeamManagers>,
+    pub(super) team_managers: Arc<FakeTeamManagers>,
 }
 
 /// Who manages which team, as a test sets it.
@@ -372,7 +376,7 @@ pub(super) struct Harness {
 pub(super) struct FakeTeamManagers(StdMutex<Vec<(String, String)>>);
 
 impl FakeTeamManagers {
-    fn set(&self, tenant: &TenantId, user: &str) {
+    pub(super) fn set(&self, tenant: &TenantId, user: &str) {
         self.0
             .lock()
             .unwrap()
@@ -404,7 +408,7 @@ async fn harness_declaring(
     harness_gating(tool_pattern, repo, contract, GATED_TOOL).await
 }
 
-async fn harness_gating(
+pub(super) async fn harness_gating(
     tool_pattern: &str,
     repo: Arc<InMemoryToolApprovalRepository>,
     contract: ApprovalContract,
@@ -505,6 +509,17 @@ async fn harness_of_agent(
             Some(USER),
             json!({ "profile": RUN_PROFILE, "profile_bounds": [BOUND_PROFILE] }),
         ),
+        {
+            let workload = harness_workload();
+            let mut e = execution_with(Some(&workload.subject(&tenant)), json!({}));
+            e.initiating_user_kind = Some(
+                workload
+                    .identity(&workload.subject(&tenant), &tenant)
+                    .identity_kind,
+            );
+            e.workload_initiator = Some(workload);
+            e
+        },
     ];
     let (execution, other_users_execution, userless_execution) =
         (executions[0].id, executions[1].id, executions[2].id);
@@ -512,6 +527,7 @@ async fn harness_of_agent(
         (executions[3].id, executions[4].id);
     let profiled_execution = executions[5].id;
     let chained_execution = executions[6].id;
+    let workload_execution = executions[7].id;
     let started = Arc::new(StdMutex::new(Vec::new()));
     let exec_service = Arc::new(RecordingExecutionService {
         executions: executions.into_iter().map(|e| (e.id, e)).collect(),
@@ -543,9 +559,17 @@ async fn harness_of_agent(
             ),
         )),
     );
+    // AEGIS ADR-164 W9: a workload's call is answered by whom `authorize`
+    // admits, over the harness's team managers.
+    let team_managers = Arc::new(FakeTeamManagers::default());
     let approvals = Arc::new(
         ToolApprovalService::new(repo.clone(), event_bus.clone())
-            .with_held_values(secret_writes.clone()),
+            .with_held_values(secret_writes.clone())
+            .with_workload_approvers(Arc::new(
+                crate::application::workload_identity_service::RegistryApprovers {
+                    managers: team_managers.clone(),
+                },
+            )),
     );
     let sessions = Arc::new(InMemorySealSessionRepository::new());
     let service = ToolInvocationService::new(
@@ -568,15 +592,21 @@ async fn harness_of_agent(
     let identity_profiles = Arc::new(
         crate::infrastructure::repositories::postgres_profile::InMemoryProfileRepository::new(),
     );
-    let team_managers = Arc::new(FakeTeamManagers::default());
-    let service = service.with_workload_identity(Arc::new(
-        crate::application::workload_identity_service::WorkloadIdentityService::new(
-            identity_repo.clone(),
-            identity_profiles.clone(),
-            team_managers.clone(),
-            Some(API_ORIGIN.to_string()),
-        ),
-    ));
+    let service = service
+        .with_workload_sessions(Arc::new(
+            crate::application::workload_session::RegistryWorkloadSessions::new(
+                identity_repo.clone(),
+                identity_profiles.clone(),
+            ),
+        ))
+        .with_workload_identity(Arc::new(
+            crate::application::workload_identity_service::WorkloadIdentityService::new(
+                identity_repo.clone(),
+                identity_profiles.clone(),
+                team_managers.clone(),
+                Some(API_ORIGIN.to_string()),
+            ),
+        ));
     Harness {
         service,
         sessions,
@@ -593,12 +623,31 @@ async fn harness_of_agent(
         garbled_conversation_execution,
         profiled_execution,
         chained_execution,
+        workload_execution,
         target_agent: agent.id.to_string(),
         secret_writes,
         secret_store,
         identity_repo,
         identity_profiles,
         team_managers,
+    }
+}
+
+/// The workload whose run [`Harness::workload_execution`] is: a binding at
+/// revision 3 of a GitHub issuer, its commit and run.
+pub(super) fn harness_workload() -> crate::domain::workload_identity_exchange::WorkloadInitiator {
+    crate::domain::workload_identity_exchange::WorkloadInitiator {
+        binding: crate::domain::workload_identity_exchange::MachineTokenBinding {
+            id: uuid::Uuid::from_u128(0x5eed_0001),
+            revision: 3,
+        },
+        issuer: uuid::Uuid::from_u128(0x5eed_0002),
+        src: json!({
+            "repository": "acme/app",
+            "ref": "refs/heads/main",
+            "sha": "0123abcd4567ef89",
+            "run_url": "https://github.com/acme/app/actions/runs/42",
+        }),
     }
 }
 

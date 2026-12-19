@@ -47,9 +47,9 @@ use crate::domain::workload_identity::{
 };
 use crate::domain::workload_identity_exchange::{
     choose_binding, is_pull_request_ref, machine_subject, parse_exchange_form, run_url,
-    source_snapshot, subject_fingerprint, BindingChoice, ExchangeAuditAction, ExchangeAuditLog,
-    ExchangeAuditRow, ExchangeRefusal, MachineTokenBinding, MachineTokenClaims, RefusalReason,
-    SubjectJtiStore, CLOCK_LEEWAY_SECONDS, MACHINE_TOKEN_AUDIENCE, MACHINE_TOKEN_TRANSIT_KEY,
+    source_snapshot, subject_fingerprint, BindingChoice, ExchangeRefusal, MachineTokenBinding,
+    MachineTokenClaims, RefusalReason, SubjectJtiStore, WorkloadAuditAction, WorkloadAuditLog,
+    WorkloadAuditRow, CLOCK_LEEWAY_SECONDS, MACHINE_TOKEN_AUDIENCE, MACHINE_TOKEN_TRANSIT_KEY,
     MACHINE_TOKEN_TYP, REPLAY_MARGIN_SECONDS, TOKEN_TYPE_ACCESS_TOKEN,
 };
 use crate::infrastructure::rate_limit::exchange_limits::ExchangeRateLimits;
@@ -97,7 +97,7 @@ pub struct TokenExchangeService {
     registry: Arc<dyn WorkloadIdentityRepository>,
     keys: Arc<IssuerKeyCache>,
     jtis: Arc<dyn SubjectJtiStore>,
-    audit: Arc<dyn ExchangeAuditLog>,
+    audit: Arc<dyn WorkloadAuditLog>,
     signer: NodeTokenIssuer,
     /// The machine token's `iss`: the deployment's API origin.
     token_issuer: String,
@@ -111,7 +111,7 @@ impl TokenExchangeService {
         registry: Arc<dyn WorkloadIdentityRepository>,
         keys: Arc<IssuerKeyCache>,
         jtis: Arc<dyn SubjectJtiStore>,
-        audit: Arc<dyn ExchangeAuditLog>,
+        audit: Arc<dyn WorkloadAuditLog>,
         transit: Arc<dyn SecretStore>,
         token_issuer: String,
         limits: Arc<ExchangeRateLimits>,
@@ -148,7 +148,12 @@ impl TokenExchangeService {
                 let Some(issuer) = trail.issuer.as_ref() else {
                     return Err(ExchangeRefusal::new(RefusalReason::ExchangeUnavailable));
                 };
-                let row = audit_row(ExchangeAuditAction::Exchanged, issuer, &trail, "issued");
+                let row = audit_row(
+                    WorkloadAuditAction::TokenExchanged,
+                    issuer,
+                    &trail,
+                    "issued",
+                );
                 if let Err(e) = self.audit.append(&row).await {
                     tracing::warn!(error = %e, "the exchange's audit row could not be written; no token is answered");
                     return Err(ExchangeRefusal::new(RefusalReason::ExchangeUnavailable));
@@ -162,7 +167,7 @@ impl TokenExchangeService {
                 match trail.issuer.as_ref() {
                     Some(issuer) => {
                         let row = audit_row(
-                            ExchangeAuditAction::Refused,
+                            WorkloadAuditAction::ExchangeRefused,
                             issuer,
                             &trail,
                             refusal.reason.code(),
@@ -402,12 +407,12 @@ fn int_claim(claims: &Map<String, Value>, name: &str) -> Option<i64> {
 /// The exchange's audit row (W8). It names the subject token only by its
 /// fingerprint.
 fn audit_row(
-    action: ExchangeAuditAction,
+    action: WorkloadAuditAction,
     issuer: &Issuer,
     trail: &Trail,
     outcome: &str,
-) -> ExchangeAuditRow {
-    ExchangeAuditRow {
+) -> WorkloadAuditRow {
+    WorkloadAuditRow {
         actor_id: machine_subject(&issuer.tenant_id, issuer.id),
         action,
         target_resource: trail
@@ -436,12 +441,13 @@ fn audit_row(
 }
 
 /// Why a machine token is not accepted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MachineTokenRefusal {
     /// Bad signature, expired, or the wrong `typ`, `aud` or `iss`.
     Invalid(&'static str),
-    /// Its binding is gone, inactive or revised (or its issuer is).
-    BindingWithdrawn,
+    /// Its binding is gone, inactive or revised (or its issuer is). The
+    /// token's signature verified, so its claims say whose it was.
+    BindingWithdrawn(Box<MachineTokenClaims>),
     /// Transit or the registry could not be asked.
     Unavailable(String),
 }
@@ -542,11 +548,11 @@ impl MachineTokenVerifier {
             .find_binding_by_id(&tenant, claims.binding.id)
             .await
             .map_err(|e| Unavailable(e.to_string()))?
-            .ok_or(BindingWithdrawn)?;
+            .ok_or_else(|| BindingWithdrawn(Box::new(claims.clone())))?;
         if binding.spec.status != RegistryStatus::Active
             || binding.revision != claims.binding.revision
         {
-            return Err(BindingWithdrawn);
+            return Err(BindingWithdrawn(Box::new(claims)));
         }
         let issuer_active = self
             .registry
@@ -556,7 +562,7 @@ impl MachineTokenVerifier {
             .iter()
             .any(|i| i.id == binding.issuer_id && i.spec.status == RegistryStatus::Active);
         if !issuer_active {
-            return Err(BindingWithdrawn);
+            return Err(BindingWithdrawn(Box::new(claims)));
         }
         if claims.sub != machine_subject(&tenant, binding.issuer_id) {
             return Err(Invalid("sub"));

@@ -37,6 +37,11 @@ pub struct TenantScope {
     /// session was attested by an escalated API key (AEGIS ADR-129 D14,
     /// D17). `authenticated_tenant` is then the key's home tenant.
     pub operator_escalation: Option<EscalationScope>,
+    /// The workload the dispatch acts for (AEGIS ADR-164 W6, W9): its SEAL
+    /// session's, or the run's it started. Its gated calls wait for a person
+    /// of the workspace and pass on no standing allow, and a run it starts
+    /// records it.
+    pub workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
 }
 
 /// What an active operator escalation adds to a dispatch (AEGIS ADR-129
@@ -55,7 +60,17 @@ impl TenantScope {
             authenticated_tenant,
             identity_kind,
             operator_escalation: None,
+            workload: None,
         }
+    }
+
+    /// The same scope, acting for a workload (AEGIS ADR-164 W6, W9).
+    pub fn with_workload(
+        mut self,
+        workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+    ) -> Self {
+        self.workload = workload;
+        self
     }
 
     /// The same scope, running under an active operator escalation.

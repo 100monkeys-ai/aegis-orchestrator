@@ -47,6 +47,22 @@ pub const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(600);
 /// (ADR-126 D1).
 pub const APPROVAL_REQUIRES_USER: &str = "approval_requires_user";
 
+/// Why an "always" answer to a workload's call is refused (AEGIS ADR-164,
+/// Update of 2026-12-16, items 3 and 4): such a choice would be stored and
+/// never consulted, since no person's standing choice admits a workload's
+/// call.
+pub const WORKLOAD_ANSWERS: &str =
+    "A workload's call is approved each time; standing consent for a workflow is given by registering its manifest.";
+
+/// Who may answer a workload's call in a tenant (AEGIS ADR-164, Update of
+/// 2026-12-16, items 3 and 4): the people who may change the tenant's
+/// workload identities, a personal workspace's person or a team's managers.
+/// A workload never answers.
+#[async_trait]
+pub trait WorkloadApprovers: Send + Sync {
+    async fn may_answer(&self, tenant: &TenantId, user_sub: &str) -> bool;
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ToolApprovalError {
     /// The call's execution has no initiating user to ask.
@@ -62,6 +78,10 @@ pub enum ToolApprovalError {
     /// The request waited 72 hours with no answer; it is never run.
     #[error("approval request expired")]
     Expired,
+    /// A workload's call is answered each time, never with a standing
+    /// choice (AEGIS ADR-164, Update of 2026-12-16, items 3 and 4).
+    #[error("{WORKLOAD_ANSWERS}")]
+    WorkloadStandingChoice,
     /// "Always allow" on a tool whose standing allow warns, asked without
     /// the person's acknowledgement of the warning, which this carries;
     /// nothing was decided.
@@ -116,6 +136,12 @@ pub struct GatedCall<'a> {
     /// call no workflow run made. A run's call is decided by it alone: a
     /// person's standing choice is never consulted for it.
     pub run_approval: Option<RunApproval>,
+    /// The workload the call acts for, its session's or its run's (AEGIS
+    /// ADR-164 P4): recorded on the request, whose card the tenant's
+    /// approvers answer. No person's standing choice is consulted for it; a
+    /// run's call still follows its manifest version. `None` for a person's
+    /// call.
+    pub workload: Option<&'a crate::domain::workload_identity_exchange::WorkloadInitiator>,
 }
 
 /// How a workflow run's registered manifest version decides its call.
@@ -199,6 +225,8 @@ pub struct ToolApprovalService {
     former_names: crate::domain::node_config::FormerNames,
     /// What gated calls hold outside their stored requests.
     held: Option<Arc<dyn HeldValues>>,
+    /// Who answers a workload's call (AEGIS ADR-164, Update of 2026-12-16, item 4); unset, no one does.
+    workload_approvers: Option<Arc<dyn WorkloadApprovers>>,
 }
 
 impl ToolApprovalService {
@@ -208,6 +236,21 @@ impl ToolApprovalService {
             event_bus,
             former_names: Default::default(),
             held: None,
+            workload_approvers: None,
+        }
+    }
+
+    /// Who answers a workload's call (AEGIS ADR-164, Update of 2026-12-16, item 4).
+    pub fn with_workload_approvers(mut self, approvers: Arc<dyn WorkloadApprovers>) -> Self {
+        self.workload_approvers = Some(approvers);
+        self
+    }
+
+    /// Whether `user_sub` answers `tenant`'s workloads' calls.
+    async fn answers_workloads(&self, tenant: &TenantId, user_sub: &str) -> bool {
+        match &self.workload_approvers {
+            Some(approvers) => approvers.may_answer(tenant, user_sub).await,
+            None => false,
         }
     }
 
@@ -247,8 +290,11 @@ impl ToolApprovalService {
         // workflow run's call is decided by its manifest, never by a
         // person's standing choice (AEGIS ADR-164, Update of 2026-12-16).
         let mut policy = None;
+        // A workload's own call has no manifest and no person, so no
+        // person's standing choice admits it either (AEGIS ADR-164 P4).
         let spellings = if call.run_approval.is_some()
             || !crate::domain::tool_approval::takes_standing_choice(call.tool_name)
+            || call.workload.is_some()
         {
             Vec::new()
         } else {
@@ -288,6 +334,7 @@ impl ToolApprovalService {
             schedule_name: None,
             profile_id: call.profile_id,
             contexts: call.contexts,
+            workload_initiator: call.workload.cloned(),
             policy_id: None,
             status: ToolApprovalStatus::Pending,
             created_at: now,
@@ -409,10 +456,23 @@ impl ToolApprovalService {
         tenant_id: &TenantId,
         user_sub: &str,
     ) -> Result<ToolApprovalRequest, ToolApprovalError> {
-        self.repo
+        if let Some(request) = self
+            .repo
             .find_request_for_user(id, tenant_id, user_sub)
             .await?
-            .ok_or(ToolApprovalError::NotFound)
+        {
+            return Ok(request);
+        }
+        // AEGIS ADR-164, Update of 2026-12-16, item 4: a workload's call is read by the tenant's
+        // approvers. The owner's read above opens nothing for them.
+        if self.answers_workloads(tenant_id, user_sub).await {
+            if let Some(request) = self.repo.find_request(id).await? {
+                if request.is_workloads() && &request.tenant_id == tenant_id {
+                    return Ok(request);
+                }
+            }
+        }
+        Err(ToolApprovalError::NotFound)
     }
 
     /// All of one user's requests, newest first.
@@ -435,9 +495,19 @@ impl ToolApprovalService {
         status: Option<ToolApprovalStatus>,
         page: RequestPage,
     ) -> Result<Vec<ToolApprovalRequest>, ToolApprovalError> {
+        // AEGIS ADR-164, Update of 2026-12-16, item 4: an approver of the tenant also sees its
+        // workloads' calls.
+        let workloads = self.answers_workloads(tenant_id, user_sub).await;
         Ok(self
             .repo
-            .list_requests_for_user(tenant_id, user_sub, status, page, RequestFields::Whole)
+            .list_requests_for_user(
+                tenant_id,
+                user_sub,
+                workloads,
+                status,
+                page,
+                RequestFields::Whole,
+            )
             .await?)
     }
 
@@ -452,9 +522,17 @@ impl ToolApprovalService {
         status: Option<ToolApprovalStatus>,
         page: RequestPage,
     ) -> Result<Vec<ToolApprovalRequest>, ToolApprovalError> {
+        let workloads = self.answers_workloads(tenant_id, user_sub).await;
         Ok(self
             .repo
-            .list_requests_for_user(tenant_id, user_sub, status, page, RequestFields::Listed)
+            .list_requests_for_user(
+                tenant_id,
+                user_sub,
+                workloads,
+                status,
+                page,
+                RequestFields::Listed,
+            )
             .await?)
     }
 
@@ -505,6 +583,18 @@ impl ToolApprovalService {
             return Err(ToolApprovalError::EachCall(
                 crate::domain::tool_approval::CONSENT_IS_EACH_CALL.to_string(),
             ));
+        }
+        // AEGIS ADR-164, Update of 2026-12-16, items 3 and 4: a workload's
+        // call is answered by the tenant's approvers alone, never by the
+        // workload, and each time: no person's standing choice admits it, so
+        // an "always" would be stored and never read.
+        if request.is_workloads() {
+            if !self.answers_workloads(tenant_id, user_sub).await {
+                return Err(ToolApprovalError::NotFound);
+            }
+            if decision.policy_effect().is_some() {
+                return Err(ToolApprovalError::WorkloadStandingChoice);
+            }
         }
         if decision.policy_effect() == Some(ToolApprovalPolicyEffect::Allow)
             && !acknowledged_warning

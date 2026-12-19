@@ -82,6 +82,7 @@ async fn attested(attested_by: AttestingCredential) -> SealSession {
     let key = SigningKey::from_bytes(&[7u8; 32]);
     let response = service
         .attest(AttestationRequest {
+            workload: None,
             agent_id: None,
             execution_id: None,
             container_id: None,
@@ -89,6 +90,7 @@ async fn attested(attested_by: AttestingCredential) -> SealSession {
             security_context: Some("zaru-pro".to_string()),
             principal_subject: Some("person-sub".to_string()),
             user_id: Some("person-sub".to_string()),
+            caller_identity_kind: None,
             workload_id: None,
             zaru_tier: Some("pro".to_string()),
             tenant_id: TenantId::consumer(),

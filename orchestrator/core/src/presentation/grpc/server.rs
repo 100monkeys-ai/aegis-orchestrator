@@ -144,7 +144,9 @@ impl AegisRuntimeService {
             Some(IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. }) => {
                 ZaruTier::Enterprise
             }
-            Some(IdentityKind::TenantUser { .. }) | None => ZaruTier::Free,
+            Some(IdentityKind::TenantUser { .. } | IdentityKind::Workload { .. }) | None => {
+                ZaruTier::Free
+            }
         }
     }
 
@@ -835,6 +837,7 @@ impl AegisRuntime for AegisRuntimeService {
         })?;
 
         let attestation_req = crate::infrastructure::seal::attestation::AttestationRequest {
+            workload: None,
             agent_id: Some(req.agent_id),
             execution_id: Some(req.execution_id),
             container_id: Some(req.container_id),
@@ -842,6 +845,7 @@ impl AegisRuntime for AegisRuntimeService {
             security_context: None,
             principal_subject: None,
             user_id: None,
+            caller_identity_kind: None,
             workload_id: None,
             zaru_tier: None,
             // gRPC attestation is used by agent containers which run under the
@@ -3009,6 +3013,7 @@ mod tests {
         let execution_id = ExecutionId::new();
         let agent_id = AgentId::new();
         let persisted_execution = Execution {
+            workload_initiator: None,
             id: execution_id,
             agent_id,
             tenant_id: crate::domain::tenant::TenantId::default(),
@@ -3032,6 +3037,7 @@ mod tests {
             container_gid: 1000,
             security_context_name: "aegis-system-operator".to_string(),
             initiating_user_sub: None,
+            initiating_user_kind: None,
             timeout_seconds: None,
         };
         let execution_service = Arc::new(TestExecutionService {

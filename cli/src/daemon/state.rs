@@ -38,6 +38,14 @@ pub(crate) struct AppState {
     pub(crate) token_exchange: Option<
         Arc<aegis_orchestrator_core::application::workload_identity_exchange::TokenExchangeService>,
     >,
+    /// The machine read (AEGIS ADR-164 W7); `None` where the exchange is.
+    pub(crate) machine_read: Option<
+        Arc<aegis_orchestrator_core::application::machine_read_service::MachineReadService>,
+    >,
+    /// A machine token at `/v1/seal/attest` (AEGIS ADR-164 W6); `None`
+    /// where the exchange is.
+    pub(crate) workload_attestor:
+        Option<Arc<aegis_orchestrator_core::application::workload_attest::WorkloadAttestor>>,
     /// `spec.workload_identity.trusted_proxies`.
     pub(crate) trusted_proxies: Arc<Vec<aegis_orchestrator_core::domain::client_address::Cidr>>,
     pub(crate) agent_service: Arc<StandardAgentLifecycleService>,

@@ -53,6 +53,7 @@ async fn the_mail_send_contract_keys_the_request_and_the_policy_on_mailbox_and_l
         let router = &router;
         async move {
             gate.gate(GatedCall {
+                workload: None,
                 tenant_id: tenant,
                 user_sub: Some(USER),
                 execution_id: ExecutionId::new(),
@@ -86,6 +87,7 @@ async fn the_mail_send_contract_keys_the_request_and_the_policy_on_mailbox_and_l
         .list_requests_for_user(
             &tenant,
             USER,
+            false,
             None,
             aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
             aegis_orchestrator_core::domain::tool_approval::RequestFields::Whole,
@@ -138,7 +140,7 @@ mod postgres {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    const MIGRATIONS: [(&str, &str); 9] = [
+    const MIGRATIONS: [(&str, &str); 10] = [
         (
             "036",
             include_str!("../../../cli/migrations/036_tool_approvals.sql"),
@@ -170,6 +172,10 @@ mod postgres {
         (
             "089",
             include_str!("../../../cli/migrations/089_profile_bounds.sql"),
+        ),
+        (
+            "095",
+            include_str!("../../../cli/migrations/095_workload_approvals.sql"),
         ),
         (
             "100",
@@ -315,6 +321,7 @@ mod postgres {
 
     fn request(contexts: Option<Value>) -> ToolApprovalRequest {
         ToolApprovalRequest {
+            workload_initiator: None,
             id: ToolApprovalId::new(),
             tenant_id: TenantId::for_consumer_user(USER).unwrap(),
             user_sub: USER.to_string(),

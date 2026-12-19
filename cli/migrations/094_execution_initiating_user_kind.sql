@@ -1,0 +1,22 @@
+-- Migration 094: the identity kind of the person an execution acts for
+-- (AEGIS security-audits/014 §5, B's caveat).
+--
+-- Dispatch rebuilt a run's caller from initiating_user_sub alone, always as
+-- a consumer, so the per-tool operator gate never saw an operator: a run an
+-- operator started in the operator context was refused the operator-only
+-- tools. The kind of the authenticated caller is now recorded with the
+-- person at start (JSON, the serde form of IdentityKind), and a child run
+-- inherits it with the person. It is set only from the authenticated
+-- identity, never from the input or a manifest.
+--
+-- A SEAL session records the same kind in its body (seal_sessions.body,
+-- migration 062), which needs no column.
+--
+-- No backfill: a row written before this migration holds NULL and its
+-- caller rebuilds exactly as before (fail closed); no kind is guessed.
+--
+-- Forward-only, additive and idempotent: running this again changes
+-- nothing. No UPDATE or DELETE (pg_strict); nothing needs a session
+-- (PgBouncer, transaction mode).
+
+ALTER TABLE executions ADD COLUMN IF NOT EXISTS initiating_user_kind JSONB;

@@ -1,9 +1,9 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! # The token exchange's rate limits (AEGIS ADR-164 W10)
+//! # The workload identity's rate limits (AEGIS ADR-164 W10)
 //!
-//! Three `governor` token buckets, in memory on each node, so across a
-//! cluster of N members the effective ceilings are up to N times these:
+//! `governor` token buckets, in memory on each node, so across a cluster of
+//! N members the effective ceilings are up to N times these:
 //!
 //! - exchanges per tenant: 60 a minute, a burst of 10;
 //! - exchanges per issuer (`iss`, across every tenant trusting it): 600 a
@@ -11,7 +11,9 @@
 //! - refusals per client address: 20 a minute. The address is the one core
 //!   can trust ([`crate::domain::client_address`]); an address over its
 //!   budget is answered `rate_limited` without its request being read, for
-//!   the time one refusal takes to come back (3 s).
+//!   the time one refusal takes to come back (3 s);
+//! - calls per issued machine token (reads, and later attests): 30 a
+//!   minute, keyed on the token's `jti`.
 //!
 //! These are fixed keys a request carries, not the tenant policies the
 //! `RateLimitResourceType`s resolve through the policy hierarchy, so they
@@ -28,6 +30,7 @@ pub const EXCHANGES_PER_TENANT_PER_MINUTE: u32 = 60;
 pub const EXCHANGE_BURST_PER_TENANT: u32 = 10;
 pub const EXCHANGES_PER_ISSUER_PER_MINUTE: u32 = 600;
 pub const REFUSALS_PER_CLIENT_PER_MINUTE: u32 = 20;
+pub const CALLS_PER_MACHINE_TOKEN_PER_MINUTE: u32 = 30;
 /// How long an address over its refusal budget is answered up front.
 pub const REFUSAL_HOLD: Duration = Duration::from_secs(60 / REFUSALS_PER_CLIENT_PER_MINUTE as u64);
 
@@ -109,6 +112,32 @@ impl ExchangeRateLimits {
     }
 }
 
+/// The calls an issued machine token may make: 30 a minute per token.
+pub struct MachineCallLimits {
+    tokens: DefaultKeyedRateLimiter<String>,
+}
+
+impl Default for MachineCallLimits {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MachineCallLimits {
+    pub fn new() -> Self {
+        Self {
+            tokens: RateLimiter::keyed(Quota::per_minute(nz(CALLS_PER_MACHINE_TOKEN_PER_MINUTE))),
+        }
+    }
+
+    /// Take one call from the token `jti`'s bucket. `false` when it is
+    /// empty.
+    pub fn admit(&self, jti: &str) -> bool {
+        trim(&self.tokens);
+        self.tokens.check_key(&jti.to_string()).is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,5 +178,15 @@ mod tests {
         assert!(!limits.record_refusal(client), "the 21st refusal");
         assert!(limits.client_held(client));
         assert!(!limits.client_held("203.0.113.10".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_machine_token_has_thirty_calls_a_minute() {
+        let limits = MachineCallLimits::new();
+        for i in 0..30 {
+            assert!(limits.admit("jti-a"), "call {i}");
+        }
+        assert!(!limits.admit("jti-a"), "the 31st call");
+        assert!(limits.admit("jti-b"), "another token");
     }
 }

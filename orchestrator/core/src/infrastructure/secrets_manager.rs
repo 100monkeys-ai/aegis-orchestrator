@@ -23,7 +23,7 @@ use crate::domain::mcp::{CredentialRef, CredentialStoreType};
 use crate::domain::node_config::{resolve_env_value, SecretBackendConfig};
 use crate::domain::secrets::{
     kv_list_folder, kv_list_level, AccessContext, DomainDynamicSecret, SecretStore, SecretsError,
-    SensitiveString,
+    SensitiveString, VersionedSecret,
 };
 use crate::infrastructure::event_bus::EventBus;
 use anyhow::Result;
@@ -304,6 +304,40 @@ impl SecretStore for OpenBaoSecretStore {
             .collect();
         vaultrs::kv2::set(&*client, engine, path, &raw).await?;
         Ok(())
+    }
+
+    /// KV v2 `GET <engine>/data/<path>`: the fields and the version they
+    /// belong to, from one answer. A field that is not a string is refused
+    /// with a sentence naming no value.
+    async fn read_versioned(
+        &self,
+        engine: &str,
+        path: &str,
+    ) -> Result<VersionedSecret, SecretsError> {
+        let endpoint = vaultrs::api::kv2::requests::ReadSecretRequest::builder()
+            .mount(engine)
+            .path(path)
+            .build()
+            .map_err(|e| SecretsError::ConfigError(e.to_string()))?;
+        let client = self.client.read().await;
+        let answer = vaultrs::api::exec_with_result(&*client, endpoint).await?;
+        if answer.data.is_null() || answer.metadata.destroyed {
+            return Err(SecretsError::SecretNotFound {
+                path: format!("{engine}/{path}"),
+            });
+        }
+        let raw: HashMap<String, String> = serde_json::from_value(answer.data).map_err(|_| {
+            SecretsError::ConnectionError(format!(
+                "the secret at {engine}/{path} holds a field that is not a string"
+            ))
+        })?;
+        Ok(VersionedSecret {
+            values: raw
+                .into_iter()
+                .map(|(k, v)| (k, SensitiveString::new(v)))
+                .collect(),
+            version: answer.metadata.version,
+        })
     }
 
     /// KV v2 metadata `DELETE` of `<engine>/metadata/<path>`: the secret
@@ -739,12 +773,15 @@ impl SecretStore for OpenBaoSecretStore {
 /// operations, and generates synthetic dynamic secrets.
 pub struct TestSecretStore {
     kv_store: RwLock<HashMap<String, HashMap<String, SensitiveString>>>,
+    /// Each path's KV version: 1 at its first write, one more each write.
+    versions: RwLock<HashMap<String, u64>>,
 }
 
 impl TestSecretStore {
     pub fn new() -> Self {
         Self {
             kv_store: RwLock::new(HashMap::new()),
+            versions: RwLock::new(HashMap::new()),
         }
     }
 
@@ -781,16 +818,35 @@ impl SecretStore for TestSecretStore {
         path: &str,
         secret: HashMap<String, SensitiveString>,
     ) -> Result<(), SecretsError> {
+        let key = Self::kv_key(engine, path);
         let mut store = self.kv_store.write().await;
-        store.insert(Self::kv_key(engine, path), secret);
+        *self.versions.write().await.entry(key.clone()).or_insert(0) += 1;
+        store.insert(key, secret);
         Ok(())
     }
 
+    async fn read_versioned(
+        &self,
+        engine: &str,
+        path: &str,
+    ) -> Result<VersionedSecret, SecretsError> {
+        let key = Self::kv_key(engine, path);
+        let store = self.kv_store.read().await;
+        let values = store
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| SecretsError::SecretNotFound {
+                path: format!("{engine}/{path}"),
+            })?;
+        let version = self.versions.read().await.get(&key).copied().unwrap_or(1);
+        Ok(VersionedSecret { values, version })
+    }
+
     async fn delete(&self, engine: &str, path: &str) -> Result<(), SecretsError> {
-        self.kv_store
-            .write()
-            .await
-            .remove(&Self::kv_key(engine, path));
+        let key = Self::kv_key(engine, path);
+        self.kv_store.write().await.remove(&key);
+        // KV v2's metadata delete takes every version with it.
+        self.versions.write().await.remove(&key);
         Ok(())
     }
 

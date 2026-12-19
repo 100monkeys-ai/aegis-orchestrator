@@ -1060,6 +1060,7 @@ mod step_facts_tests {
     fn workflow_execution() -> WorkflowExecution {
         let now = Utc::now();
         WorkflowExecution {
+            workload_initiator: None,
             id: ExecutionId::new(),
             workflow_id: WorkflowId::from_uuid(uuid::Uuid::new_v4()),
             tenant_id: tenant(),

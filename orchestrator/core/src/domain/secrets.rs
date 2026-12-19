@@ -751,6 +751,15 @@ pub enum SecretsError {
 /// default keeps in flight at once.
 pub const TRANSIT_DECRYPT_CONCURRENCY: usize = 8;
 
+/// A KV secret as one version of it stands: its fields and that version's
+/// number.
+#[derive(Debug, Clone)]
+pub struct VersionedSecret {
+    pub values: HashMap<String, SensitiveString>,
+    /// The KV v2 version the fields were read at.
+    pub version: u64,
+}
+
 /// Domain/application-owned secret storage abstraction (ADR-034).
 ///
 /// Implementations in infrastructure map these calls to concrete backends
@@ -857,6 +866,23 @@ pub trait SecretStore: Send + Sync {
         let _ = (engine, path);
         Err(SecretsError::ConfigError(
             "this secret store does not delete secrets".to_string(),
+        ))
+    }
+
+    /// The current version of the secret at `engine/path`, with its KV v2
+    /// version number, read in one request so the two always agree.
+    ///
+    /// The default refuses, so a store that keeps no versions never answers
+    /// one it made up. The production `OpenBaoSecretStore` and the
+    /// in-memory `TestSecretStore` override it.
+    async fn read_versioned(
+        &self,
+        engine: &str,
+        path: &str,
+    ) -> Result<VersionedSecret, SecretsError> {
+        let _ = (engine, path);
+        Err(SecretsError::ConfigError(
+            "this secret store does not read versions".to_string(),
         ))
     }
 

@@ -657,6 +657,7 @@ impl StimulusService for StandardStimulusService {
 
         // ── 4. Start workflow execution ───────────────────────────────────────
         let workflow_request = StartWorkflowExecutionRequest {
+            workload_initiator: None,
             workflow_id: decision.workflow_id.0.to_string(),
             input: json!({
                 "stimulus_content": stimulus.content,

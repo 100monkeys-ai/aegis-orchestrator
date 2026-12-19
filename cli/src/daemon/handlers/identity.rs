@@ -145,7 +145,9 @@ fn member_tenant(
         IdentityKind::ConsumerUser { .. } | IdentityKind::TenantUser { .. } => Ok(tenant
             .cloned()
             .unwrap_or_else(|| tenant_id_from_identity(Some(identity)))),
-        IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. } => Err(refusal(
+        IdentityKind::Operator { .. }
+        | IdentityKind::ServiceAccount { .. }
+        | IdentityKind::Workload { .. } => Err(refusal(
             StatusCode::FORBIDDEN,
             "A workspace's workload identities are read by its members.",
         )),
@@ -328,7 +330,7 @@ mod exchange_tests {
         RegistryStatus, WorkloadIdentityRepository, GITHUB_ACTIONS_ISSUER,
     };
     use aegis_orchestrator_core::domain::workload_identity_exchange::{
-        InMemoryExchangeAuditLog, InMemorySubjectJtiStore, GRANT_TYPE_TOKEN_EXCHANGE,
+        InMemorySubjectJtiStore, InMemoryWorkloadAuditLog, GRANT_TYPE_TOKEN_EXCHANGE,
         TOKEN_TYPE_JWT,
     };
     use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
@@ -478,7 +480,7 @@ mod exchange_tests {
             registry.clone(),
             Arc::new(IssuerKeyCache::new(Arc::new(OneIssuer))),
             Arc::new(InMemorySubjectJtiStore::new()),
-            Arc::new(InMemoryExchangeAuditLog::new()),
+            Arc::new(InMemoryWorkloadAuditLog::new()),
             transit.clone(),
             ORIGIN.to_string(),
             Arc::new(ExchangeRateLimits::new()),

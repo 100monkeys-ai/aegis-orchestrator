@@ -343,6 +343,7 @@ async fn gate_declaring(
     contract: ApprovalContract,
 ) -> GateOutcome {
     svc.gate(GatedCall {
+        workload: None,
         tenant_id: &tenant(),
         user_sub: Some(user),
         execution_id: ExecutionId::new(),
@@ -653,6 +654,7 @@ async fn a_policy_keyed_on_a_contract_declared_argument_matches_only_its_own_too
         .list_requests_for_user(
             &tenant(),
             USER,
+            false,
             Some(ToolApprovalStatus::Pending),
             aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
             aegis_orchestrator_core::domain::tool_approval::RequestFields::Whole,
@@ -673,6 +675,7 @@ const CONVERSATION: &str = "6c1f0b52-8a3e-4d7b-9f21-0e5d4c3b2a19";
 /// gate builds one.
 fn request_in(conversation: Option<&str>) -> ToolApprovalRequest {
     ToolApprovalRequest {
+        workload_initiator: None,
         id: ToolApprovalId::new(),
         tenant_id: tenant(),
         user_sub: USER.to_string(),
@@ -778,6 +781,7 @@ async fn a_conversation_id_round_trips_through_the_store_a_value_and_null() {
         .list_requests_for_user(
             &tenant(),
             USER,
+            false,
             None,
             aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
             aegis_orchestrator_core::domain::tool_approval::RequestFields::Whole,
@@ -899,6 +903,7 @@ async fn a_gated_call_of_a_scheduled_run_stores_its_schedule_and_reads_its_name(
     for execution_id in [agent_run, state_run, unscheduled] {
         let outcome = svc
             .gate(GatedCall {
+                workload: None,
                 tenant_id: &tenant(),
                 user_sub: Some(USER),
                 execution_id,
@@ -931,6 +936,7 @@ async fn a_gated_call_of_a_scheduled_run_stores_its_schedule_and_reads_its_name(
         .list_requests_for_user(
             &tenant(),
             USER,
+            false,
             Some(ToolApprovalStatus::Pending),
             aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
             aegis_orchestrator_core::domain::tool_approval::RequestFields::Whole,
@@ -1000,6 +1006,7 @@ impl ApprovedCallRunner for RefusingRunner {
 
 async fn gate_for(svc: &ToolApprovalService, sub: &str, args: &Value) -> GateOutcome {
     svc.gate(GatedCall {
+        workload: None,
         tenant_id: &TenantId::for_consumer_user(sub).unwrap(),
         user_sub: Some(sub),
         execution_id: ExecutionId::new(),
@@ -1311,6 +1318,7 @@ async fn a_page_of_a_persons_list_is_read_and_opened_alone() {
         .list_requests_for_user(
             &tenant(),
             USER,
+            false,
             None,
             RequestPage::ALL,
             RequestFields::Whole,
@@ -1336,6 +1344,7 @@ async fn a_page_of_a_persons_list_is_read_and_opened_alone() {
             .list_requests_for_user(
                 &tenant(),
                 USER,
+                false,
                 None,
                 RequestPage {
                     limit: Some(4),
@@ -1438,6 +1447,7 @@ async fn a_refused_seal_stores_nothing() {
     let svc = service_with(&db.pool, &transit);
     let outcome = svc
         .gate(GatedCall {
+            workload: None,
             tenant_id: &tenant(),
             user_sub: Some(USER),
             execution_id: ExecutionId::new(),
@@ -1596,6 +1606,7 @@ async fn a_call_matching_a_deny_policy_is_stored_auto_denied() {
     let mut wrong = Vec::new();
     match svc
         .gate(GatedCall {
+            workload: None,
             tenant_id: &tenant(),
             user_sub: Some(USER),
             execution_id: ExecutionId::new(),
@@ -1958,5 +1969,89 @@ async fn a_persons_listing_decrypts_only_what_it_shows() {
         failures.push(format!("the listing decrypted {decrypts} values, not 7"));
     }
     assert!(failures.is_empty(), "{failures:#?}");
+    db.remove().await;
+}
+
+/// AEGIS ADR-164 W9 (migration 095): a workload's request keeps the
+/// workload that made it, read back by id; the tenant's approvers' list
+/// holds it beside their own requests, and no other list does; a person's
+/// request holds none. Migration 095 run again changes nothing.
+#[tokio::test]
+async fn a_workloads_request_keeps_its_initiator_and_reaches_the_approvers_list() {
+    use aegis_orchestrator_core::domain::workload_identity_exchange::{
+        MachineTokenBinding, WorkloadInitiator,
+    };
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = repo(&db.pool);
+    let initiator = WorkloadInitiator {
+        binding: MachineTokenBinding {
+            id: uuid::Uuid::new_v4(),
+            revision: 2,
+        },
+        issuer: uuid::Uuid::new_v4(),
+        src: json!({ "repository": "acme/app", "sha": "0123abcd",
+                     "run_url": "https://github.com/acme/app/actions/runs/42" }),
+    };
+    let mut workloads = request_in(None);
+    workloads.user_sub = initiator.subject(&tenant());
+    workloads.workload_initiator = Some(initiator.clone());
+    repo.insert_request(&workloads).await.unwrap();
+    let persons = request_in(None);
+    repo.insert_request(&persons).await.unwrap();
+
+    let found = repo.find_request(workloads.id).await.unwrap().unwrap();
+    assert_eq!(found.workload_initiator.as_ref(), Some(&initiator));
+    let found = repo.find_request(persons.id).await.unwrap().unwrap();
+    assert_eq!(found.workload_initiator, None);
+
+    let listed = |workloads: bool| {
+        let repo = &repo;
+        async move {
+            repo.list_requests_for_user(
+                &tenant(),
+                USER,
+                workloads,
+                None,
+                aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+                aegis_orchestrator_core::domain::tool_approval::RequestFields::Whole,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>()
+        }
+    };
+    let approvers = listed(true).await;
+    assert!(approvers.contains(&workloads.id) && approvers.contains(&persons.id));
+    assert_eq!(listed(false).await, vec![persons.id]);
+    let stranger = repo
+        .list_requests_for_user(
+            &TenantId::for_consumer_user("someone-else").unwrap(),
+            "someone-else",
+            true,
+            None,
+            aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+            aegis_orchestrator_core::domain::tool_approval::RequestFields::Whole,
+        )
+        .await
+        .unwrap();
+    assert!(
+        stranger.is_empty(),
+        "another tenant's list read a workload's request"
+    );
+
+    let migration = MIGRATOR
+        .iter()
+        .find(|m| m.version == 95)
+        .expect("migration 095 ships");
+    sqlx::raw_sql(&migration.sql)
+        .execute(&db.pool)
+        .await
+        .expect("migration 095 run again");
+    let found = repo.find_request(workloads.id).await.unwrap().unwrap();
+    assert_eq!(found.workload_initiator, Some(initiator));
     db.remove().await;
 }

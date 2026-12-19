@@ -49,6 +49,13 @@ impl Subscriber for Capture {
 /// Run `future` to completion on a current-thread runtime with every event
 /// and span field captured, and return what was captured with the output.
 pub(crate) fn capture_logs<F: std::future::Future>(future: F) -> (F::Output, String) {
+    // With a single dispatcher registered, tracing computes a callsite's
+    // interest from the default of whichever thread reaches it first: a test
+    // on another thread, with no subscriber, caches "never" for a callsite
+    // this capture needs, and its events are lost. A second dispatcher kept
+    // for the process makes every callsite's interest come from all of them.
+    static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
     let captured = Arc::new(Mutex::new(String::new()));
     let _guard = tracing::subscriber::set_default(Capture(captured.clone()));
     let output = tokio::runtime::Builder::new_current_thread()

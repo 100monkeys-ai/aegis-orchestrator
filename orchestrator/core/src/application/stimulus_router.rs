@@ -375,6 +375,7 @@ fn start_request(
         tenant_id: Some(tenant.clone()),
         security_context_name: None,
         intent: None,
+        workload_initiator: None,
     }
 }
 

@@ -73,6 +73,7 @@ fn the_attestation_request_carries_the_credential_the_route_resolved() {
         user_id: Some(SUB.to_string()),
         zaru_tier: Some(ZaruTier::Pro),
         escalation: None,
+        caller_identity_kind: None,
     };
     let profile = Uuid::new_v4();
     for credential in [

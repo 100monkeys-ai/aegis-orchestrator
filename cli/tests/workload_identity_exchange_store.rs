@@ -32,7 +32,7 @@ use aegis_orchestrator_core::domain::workload_identity_exchange::{
 use aegis_orchestrator_core::infrastructure::rate_limit::exchange_limits::ExchangeRateLimits;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_workload_identity::PostgresWorkloadIdentityRepository;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_workload_identity_exchange::{
-    PostgresExchangeAuditLog, PostgresSubjectJtiStore,
+    PostgresSubjectJtiStore, PostgresWorkloadAuditLog,
 };
 use aegis_orchestrator_core::infrastructure::workload_identity_jwks::{
     IssuerKeyCache, JwksFetchError, JwksSource,
@@ -200,7 +200,7 @@ async fn member(db: &TestDb) -> TokenExchangeService {
         Arc::new(PostgresWorkloadIdentityRepository::new(pool.clone())),
         Arc::new(IssuerKeyCache::new(Arc::new(OneIssuer))),
         Arc::new(PostgresSubjectJtiStore::new(pool.clone())),
-        Arc::new(PostgresExchangeAuditLog::new(pool)),
+        Arc::new(PostgresWorkloadAuditLog::new(pool)),
         Arc::new(FakeTransit),
         ORIGIN.to_string(),
         Arc::new(ExchangeRateLimits::new()),

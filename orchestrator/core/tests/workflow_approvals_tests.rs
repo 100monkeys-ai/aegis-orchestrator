@@ -11,17 +11,22 @@
 use std::sync::Arc;
 
 use aegis_orchestrator_core::application::tool_approval_service::{
-    GateOutcome, GatedCall, RunApproval, ToolApprovalService,
+    ApprovedCallRunner, GateOutcome, GatedCall, RunApproval, ToolApprovalError,
+    ToolApprovalService, WorkloadApprovers, WORKLOAD_ANSWERS,
 };
 use aegis_orchestrator_core::domain::agent::AgentId;
 use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::shared_kernel::TenantId;
 use aegis_orchestrator_core::domain::tool_approval::{
-    standing_allow_warning, ApprovalContract, ToolApprovalPolicy, ToolApprovalPolicyEffect,
-    ToolApprovalPolicyId, ToolApprovalRepository, ToolApprovalStatus,
+    standing_allow_warning, ApprovalContract, ToolApprovalDecision, ToolApprovalPolicy,
+    ToolApprovalPolicyEffect, ToolApprovalPolicyId, ToolApprovalRepository, ToolApprovalRequest,
+    ToolApprovalStatus,
 };
 use aegis_orchestrator_core::domain::workflow::{
     check_registration_consent, RegistrationConsent, RegistrationRefusal, StepApproval, Workflow,
+};
+use aegis_orchestrator_core::domain::workload_identity_exchange::{
+    MachineTokenBinding, WorkloadInitiator,
 };
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository;
@@ -303,6 +308,7 @@ async fn gate(service: &ToolApprovalService, run_approval: Option<RunApproval>) 
             contract: ApprovalContract::default(),
             profile_bounds: &[],
             run_approval,
+            workload: None,
         })
         .await
         .expect("gate")
@@ -362,6 +368,180 @@ async fn a_call_outside_a_run_still_follows_the_standing_allow() {
         matches!(outcome, GateOutcome::Proceed { .. }),
         "{outcome:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// A run a workload started follows its manifest version too (AEGIS ADR-164,
+// Update of 2026-12-16, items 3 and 4)
+// ---------------------------------------------------------------------------
+
+/// The tenant's approvers of a workload's card: `owner-sub` alone.
+struct OwnerApproves;
+
+#[async_trait::async_trait]
+impl WorkloadApprovers for OwnerApproves {
+    async fn may_answer(&self, _tenant: &TenantId, user_sub: &str) -> bool {
+        user_sub == "owner-sub"
+    }
+}
+
+#[derive(Default)]
+struct CountingRunner(std::sync::Mutex<usize>);
+
+#[async_trait::async_trait]
+impl ApprovedCallRunner for CountingRunner {
+    async fn run_approved_call(
+        &self,
+        _request: &ToolApprovalRequest,
+    ) -> Result<serde_json::Value, String> {
+        *self.0.lock().unwrap() += 1;
+        Ok(json!({"applied": true}))
+    }
+}
+
+fn a_workload() -> WorkloadInitiator {
+    WorkloadInitiator {
+        binding: MachineTokenBinding {
+            id: uuid::Uuid::new_v4(),
+            revision: 3,
+        },
+        issuer: uuid::Uuid::new_v4(),
+        src: json!({ "repository": "acme/app", "ref": "refs/heads/main",
+                     "sha": "0123abcd", "run_url": "https://github.com/acme/app/actions/runs/9" }),
+    }
+}
+
+/// A gated call of a run `workload` started, made under its subject.
+async fn workload_run_gate(
+    service: &ToolApprovalService,
+    workload: &WorkloadInitiator,
+    run_approval: Option<RunApproval>,
+) -> GateOutcome {
+    let subject = workload.subject(&tenant());
+    service
+        .gate(GatedCall {
+            tenant_id: &tenant(),
+            user_sub: Some(&subject),
+            execution_id: ExecutionId::new(),
+            agent_id: AgentId(uuid::Uuid::nil()),
+            tool_name: "aegis.host_state.apply",
+            arguments: &json!({"name": "web"}),
+            security_context_name: "aegis-system-landing",
+            conversation_id: None,
+            profile_id: None,
+            contexts: None,
+            contract: ApprovalContract::default(),
+            profile_bounds: &[],
+            run_approval,
+            workload: Some(workload),
+        })
+        .await
+        .expect("gate")
+}
+
+/// A run a workload started, of a version declaring the step unattended,
+/// proceeds: the request names the manifest version that admitted it and
+/// keeps the workload, and the owner's standing deny is not consulted.
+#[tokio::test]
+async fn a_workload_started_runs_unattended_step_proceeds_admitted_by_its_manifest_version() {
+    let (repo, service) = service();
+    let service = service.with_workload_approvers(Arc::new(OwnerApproves));
+    standing(&repo, ToolApprovalPolicyEffect::Deny).await;
+    let workload = a_workload();
+    let GateOutcome::Proceed { approval_id } =
+        workload_run_gate(&service, &workload, declared(StepApproval::Unattended)).await
+    else {
+        panic!("a workload's unattended step did not proceed");
+    };
+    let request = repo.find_request(approval_id).await.unwrap().unwrap();
+    assert_eq!(request.status, ToolApprovalStatus::AutoAllowed);
+    assert_eq!(request.policy_id, None);
+    let admitted = request
+        .admitted_by
+        .as_ref()
+        .expect("admitted by its version");
+    assert_eq!(admitted.workflow_id, "7a1c0de0-0000-4000-8000-000000000001");
+    assert_eq!(admitted.version, "1.2.0");
+    assert_eq!(request.workload_initiator.as_ref(), Some(&workload));
+}
+
+/// The same step under `ask` waits on a card, whatever standing allow the
+/// owner holds. The tenant's approver sees it and answers it once; a plain
+/// member neither sees nor answers it; and "always" is refused with its
+/// sentence, since no standing choice admits a workload's call.
+#[tokio::test]
+async fn a_workload_started_runs_asking_step_waits_for_the_tenants_approver() {
+    let (repo, service) = service();
+    let service = service.with_workload_approvers(Arc::new(OwnerApproves));
+    standing(&repo, ToolApprovalPolicyEffect::Allow).await;
+    let workload = a_workload();
+    let outcome = workload_run_gate(&service, &workload, declared(StepApproval::Ask)).await;
+    let GateOutcome::Pending { result } = outcome else {
+        panic!("a workload's asking step did not wait: {outcome:?}");
+    };
+    let id = aegis_orchestrator_core::domain::tool_approval::ToolApprovalId::from_string(
+        result["approval_id"].as_str().unwrap(),
+    )
+    .unwrap();
+    let request = repo.find_request(id).await.unwrap().unwrap();
+    assert_eq!(request.status, ToolApprovalStatus::Pending);
+    assert_eq!(request.admitted_by, None);
+    assert_eq!(request.workload_initiator.as_ref(), Some(&workload));
+
+    let listed = service
+        .list_for_user(&tenant(), "member-sub", None)
+        .await
+        .unwrap();
+    assert!(listed.iter().all(|r| r.id != id), "{listed:?}");
+    assert!(matches!(
+        service.get_for_user(id, &tenant(), "member-sub").await,
+        Err(ToolApprovalError::NotFound)
+    ));
+    let listed = service
+        .list_for_user(&tenant(), "owner-sub", None)
+        .await
+        .unwrap();
+    assert!(listed.iter().any(|r| r.id == id), "{listed:?}");
+
+    let runner = CountingRunner::default();
+    assert!(matches!(
+        service
+            .decide(
+                id,
+                &tenant(),
+                "member-sub",
+                ToolApprovalDecision::Once,
+                &runner
+            )
+            .await,
+        Err(ToolApprovalError::NotFound)
+    ));
+    for always in [
+        ToolApprovalDecision::Always,
+        ToolApprovalDecision::AlwaysDeny,
+    ] {
+        let refused = service
+            .decide(id, &tenant(), "owner-sub", always, &runner)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, ToolApprovalError::WorkloadStandingChoice),
+            "{refused:?}"
+        );
+        assert_eq!(refused.to_string(), WORKLOAD_ANSWERS);
+    }
+    assert_eq!(*runner.0.lock().unwrap(), 0);
+    service
+        .decide(
+            id,
+            &tenant(),
+            "owner-sub",
+            ToolApprovalDecision::Once,
+            &runner,
+        )
+        .await
+        .expect("the approver answers it once");
+    assert_eq!(*runner.0.lock().unwrap(), 1);
 }
 
 // ---------------------------------------------------------------------------

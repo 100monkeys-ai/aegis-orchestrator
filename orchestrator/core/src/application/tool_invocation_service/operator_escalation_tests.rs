@@ -390,6 +390,58 @@ struct Harness {
     /// A run in the operator's context with no escalation behind it, as a
     /// tenant user's run is today (AEGIS security-audits/014 §4).
     operator_context_execution: ExecutionId,
+    /// A run an operator started in the operator's context: its person the
+    /// operator, its recorded kind `Operator` (security-audits/014 §5, B's
+    /// caveat).
+    operator_run_execution: ExecutionId,
+    /// The same operator's run with no kind recorded, as a row written
+    /// before the kind was recorded reads.
+    unrecorded_operator_run_execution: ExecutionId,
+    /// Runs in the operator's context recorded as a consumer, a tenant user
+    /// and a service account.
+    recorded_non_operator_runs: Vec<(&'static str, ExecutionId)>,
+}
+
+fn operator_kind() -> crate::domain::iam::IdentityKind {
+    crate::domain::iam::IdentityKind::Operator {
+        aegis_role: AegisRole::Operator,
+    }
+}
+
+/// The recorded kinds that are not an operator's: a consumer, a tenant user
+/// and a service account.
+fn non_operator_kinds() -> Vec<(&'static str, crate::domain::iam::IdentityKind)> {
+    vec![
+        (
+            "consumer",
+            crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::Enterprise,
+                tenant_id: home(),
+            },
+        ),
+        (
+            "tenant user",
+            crate::domain::iam::IdentityKind::TenantUser {
+                tenant_slug: "acme".to_string(),
+            },
+        ),
+        (
+            "service account",
+            crate::domain::iam::IdentityKind::ServiceAccount {
+                client_id: "aegis-sdk".to_string(),
+            },
+        ),
+    ]
+}
+
+/// A run in the operator's context, its person `sub`, its recorded kind
+/// `kind`.
+fn operator_context_run(sub: &str, kind: Option<crate::domain::iam::IdentityKind>) -> Execution {
+    let mut e = execution_in(&home());
+    e.security_context_name = OPERATOR_CONTEXT.to_string();
+    e.initiating_user_sub = Some(sub.to_string());
+    e.initiating_user_kind = kind;
+    e
 }
 
 async fn harness() -> Harness {
@@ -405,6 +457,18 @@ async fn harness_with(role_lookup: Option<Arc<StubRoleLookup>>) -> Harness {
     operator_context_exec.security_context_name = OPERATOR_CONTEXT.to_string();
     operator_context_exec.initiating_user_sub = Some(OTHER_SUB.to_string());
     let operator_context_execution = operator_context_exec.id;
+    let operator_run = operator_context_run(SYSTEM_SUB, Some(operator_kind()));
+    let operator_run_execution = operator_run.id;
+    let unrecorded_operator_run = operator_context_run(SYSTEM_SUB, None);
+    let unrecorded_operator_run_execution = unrecorded_operator_run.id;
+    let non_operator_runs: Vec<(&'static str, Execution)> = non_operator_kinds()
+        .into_iter()
+        .map(|(label, kind)| (label, operator_context_run(OTHER_SUB, Some(kind))))
+        .collect();
+    let recorded_non_operator_runs = non_operator_runs
+        .iter()
+        .map(|(label, e)| (*label, e.id))
+        .collect();
 
     let store = Arc::new(InMemoryExecutionRepository::new());
     store.save_for_tenant(&home(), &home_exec).await.unwrap();
@@ -416,6 +480,7 @@ async fn harness_with(role_lookup: Option<Arc<StubRoleLookup>>) -> Harness {
         .save_for_tenant(
             &other(),
             &crate::domain::workflow::WorkflowExecution {
+                workload_initiator: None,
                 id: other_workflow_execution,
                 workflow_id: crate::domain::workflow::WorkflowId::new(),
                 tenant_id: other(),
@@ -481,10 +546,17 @@ async fn harness_with(role_lookup: Option<Arc<StubRoleLookup>>) -> Harness {
         NfsVolumeRegistry::new(),
         Arc::new(NoAgents),
         Arc::new(TwoTenantExecutions {
-            executions: [home_exec, other_exec, operator_context_exec]
-                .into_iter()
-                .map(|e| (e.id, e))
-                .collect(),
+            executions: [
+                home_exec,
+                other_exec,
+                operator_context_exec,
+                operator_run,
+                unrecorded_operator_run,
+            ]
+            .into_iter()
+            .chain(non_operator_runs.into_iter().map(|(_, e)| e))
+            .map(|e| (e.id, e))
+            .collect(),
         }),
         Arc::new(crate::infrastructure::web_tools::ReqwestWebToolAdapter::unconfigured()),
         event_bus.clone(),
@@ -509,6 +581,9 @@ async fn harness_with(role_lookup: Option<Arc<StubRoleLookup>>) -> Harness {
         other_execution,
         other_workflow_execution,
         operator_context_execution,
+        operator_run_execution,
+        unrecorded_operator_run_execution,
+        recorded_non_operator_runs,
     }
 }
 
@@ -574,6 +649,54 @@ impl Harness {
         .with_principal_metadata(None, Some(CONSUMER_SUB.to_string()), None, None);
         self.sessions.save(session).await.unwrap();
         token
+    }
+
+    /// A session in the operator's context, attested by `sub` with no
+    /// escalation, the caller's identity kind recorded as `kind` (as
+    /// `/v1/seal/attest` records the verified identity's; security-audits/014
+    /// §5, B's caveat). Returns its token.
+    async fn session_recorded_as(
+        &self,
+        sub: &str,
+        kind: Option<crate::domain::iam::IdentityKind>,
+    ) -> String {
+        let token = format!("token-{}", uuid::Uuid::new_v4());
+        let session = SealSession::new(
+            AgentId::new(),
+            ExecutionId::new(),
+            vec![],
+            token.clone(),
+            operator_context(),
+            home(),
+        )
+        .with_principal_metadata(None, Some(sub.to_string()), None, None)
+        .with_caller_identity_kind(kind);
+        self.sessions.save(session).await.unwrap();
+        token
+    }
+
+    /// `tool` called on the inner loop's path by the run `execution`.
+    async fn run_calls(
+        &self,
+        execution: ExecutionId,
+        tool: &str,
+        args: Value,
+    ) -> Result<Value, SealSessionError> {
+        self.service
+            .invoke_tool_internal(
+                &AgentId::new(),
+                execution,
+                home(),
+                0,
+                Vec::new(),
+                tool.to_string(),
+                args,
+            )
+            .await
+            .map(|result| match result {
+                ToolInvocationResult::Direct(value) => value,
+                other => json!({ "other": format!("{other:?}") }),
+            })
     }
 
     async fn call(&self, token: &str, tool: &str, args: Value) -> Result<Value, SealSessionError> {
@@ -1232,4 +1355,143 @@ async fn a_run_in_the_operator_context_is_refused_operator_only_tools_before_the
         ));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// ── AEGIS security-audits/014 §5, B's caveat: the caller's recorded kind ──
+
+/// An operator's own session, attested with no escalation in the operator's
+/// context, its caller's kind recorded `Operator`: dispatch sees a real
+/// operator, so `aegis.system.info` passes the operator gate (and reaches
+/// the approval gate, which holds it for the operator) and
+/// `aegis.system.config` is not refused as operator-only.
+#[tokio::test]
+async fn an_operators_own_unescalated_session_in_the_operator_context_is_admitted_to_system_info() {
+    let h = harness().await;
+    let token = h
+        .session_recorded_as(SYSTEM_SUB, Some(operator_kind()))
+        .await;
+    let mut wrong = Vec::new();
+    match h.call(&token, "aegis.system.info", json!({})).await {
+        Ok(value) if value["status"] == json!("approval_pending") => {}
+        other => wrong.push(format!("aegis.system.info answered {other:?}")),
+    }
+    let held = h
+        .approvals_repo
+        .list_requests(None, crate::domain::tool_approval::RequestPage::ALL)
+        .await
+        .unwrap();
+    if held.len() != 1 || held[0].user_sub != SYSTEM_SUB {
+        wrong.push(format!("the held request is not the operator's: {held:?}"));
+    }
+    let config = h.call(&token, "aegis.system.config", json!({})).await;
+    if refused_operator_only(&config, "aegis.system.config") {
+        wrong.push(format!("aegis.system.config answered {config:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A run an operator started in the operator's context, its person's kind
+/// recorded `Operator` at start (`execution::recorded_kind`; the start path
+/// is pinned in `application::execution`): its inner loop's
+/// `aegis.system.info` and `aegis.system.config` pass the operator gate.
+#[tokio::test]
+async fn a_run_an_operator_starts_in_the_operator_context_is_admitted_to_system_info() {
+    let h = harness().await;
+    let mut wrong = Vec::new();
+    for tool in ["aegis.system.info", "aegis.system.config"] {
+        let answer = h.run_calls(h.operator_run_execution, tool, json!({})).await;
+        if refused_operator_only(&answer, tool) {
+            wrong.push(format!("{tool} answered {answer:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A consumer, a tenant user and a service account, their kind recorded,
+/// stay refused the operator-only tools in the operator's context, on a
+/// session and on a run alike.
+#[tokio::test]
+async fn consumer_tenant_user_and_service_account_callers_stay_refused_with_the_kind_recorded() {
+    let h = harness().await;
+    let mut wrong = Vec::new();
+    for (label, kind) in non_operator_kinds() {
+        let token = h.session_recorded_as(OTHER_SUB, Some(kind)).await;
+        for tool in ["aegis.system.info", "aegis.system.config"] {
+            let answer = h.call(&token, tool, json!({})).await;
+            if !refused_operator_only(&answer, tool) {
+                wrong.push(format!("{label}'s session: {tool} answered {answer:?}"));
+            }
+        }
+    }
+    for (label, execution) in &h.recorded_non_operator_runs {
+        for tool in ["aegis.system.info", "aegis.system.config"] {
+            let answer = h.run_calls(*execution, tool, json!({})).await;
+            if !refused_operator_only(&answer, tool) {
+                wrong.push(format!("{label}'s run: {tool} answered {answer:?}"));
+            }
+        }
+    }
+    let held = h
+        .approvals_repo
+        .list_requests(None, crate::domain::tool_approval::RequestPage::ALL)
+        .await
+        .unwrap();
+    if !held.is_empty() {
+        wrong.push(format!(
+            "a refused call reached the approval gate: {held:?}"
+        ));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A session or a run with no kind recorded (attested or started before the
+/// kind was recorded) rebuilds its caller as it always did, a consumer, and
+/// is refused: the operator's own subject is not enough.
+#[tokio::test]
+async fn a_session_or_execution_without_a_recorded_kind_rebuilds_as_today_and_is_refused() {
+    let h = harness().await;
+    let token = h.session_recorded_as(SYSTEM_SUB, None).await;
+    let mut wrong = Vec::new();
+    for tool in ["aegis.system.info", "aegis.system.config"] {
+        let answer = h.call(&token, tool, json!({})).await;
+        if !refused_operator_only(&answer, tool) {
+            wrong.push(format!("session: {tool} answered {answer:?}"));
+        }
+        let answer = h
+            .run_calls(h.unrecorded_operator_run_execution, tool, json!({}))
+            .await;
+        if !refused_operator_only(&answer, tool) {
+            wrong.push(format!("run: {tool} answered {answer:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A call never names its caller's kind: a consumer's session (its kind
+/// recorded) whose arguments claim an operator is refused.
+#[tokio::test]
+async fn a_call_claiming_an_operator_kind_in_its_arguments_is_still_refused() {
+    let h = harness().await;
+    let (_, consumer) = non_operator_kinds().remove(0);
+    let token = h.session_recorded_as(OTHER_SUB, Some(consumer)).await;
+    let claim = json!({
+        "identity_kind": { "Operator": { "aegis_role": "Admin" } },
+        "caller_identity_kind": { "Operator": { "aegis_role": "Admin" } },
+    });
+    let answer = h.call(&token, "aegis.system.info", claim.clone()).await;
+    assert!(
+        refused_operator_only(&answer, "aegis.system.info"),
+        "{answer:?}"
+    );
+    let answer = h
+        .run_calls(
+            h.recorded_non_operator_runs[0].1,
+            "aegis.system.info",
+            claim,
+        )
+        .await;
+    assert!(
+        refused_operator_only(&answer, "aegis.system.info"),
+        "{answer:?}"
+    );
 }
