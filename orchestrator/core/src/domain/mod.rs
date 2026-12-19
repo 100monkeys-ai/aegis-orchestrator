@@ -77,6 +77,7 @@ pub mod iam;
 pub mod llm;
 pub mod machine_read;
 pub mod mcp;
+pub mod network_decision;
 pub mod network_layer;
 pub mod network_policy;
 pub mod node_config;
