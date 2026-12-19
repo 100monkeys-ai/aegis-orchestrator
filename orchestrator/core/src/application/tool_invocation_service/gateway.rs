@@ -324,6 +324,23 @@ impl ToolInvocationService {
             .and_then(|execution| execution.done_when.clone()))
     }
 
+    /// The verdict schema a judge declares: the schema of the first
+    /// `json_schema` step of `spec.execution.validation`, for an agent
+    /// labelled `role: judge`. Any other agent, and a judge declaring no such
+    /// step, has none. A judge's model call asks its provider for this
+    /// schema as structured output (zaru ITEM-666).
+    pub(crate) async fn agent_answer_schema(
+        &self,
+        tenant_id: &TenantId,
+        agent_id: AgentId,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        let agent = self
+            .agent_lifecycle
+            .get_agent_visible(tenant_id, agent_id)
+            .await?;
+        Ok(crate::domain::agent::judge_verdict_schema(&agent.manifest).cloned())
+    }
+
     pub async fn get_available_tools_for_agent_in_context(
         &self,
         tenant_id: &TenantId,

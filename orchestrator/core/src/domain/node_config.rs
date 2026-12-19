@@ -522,9 +522,13 @@ pub struct ModelConfig {
     pub model: String,
 
     /// Model capabilities: `chat`, `embedding`, `reasoning`, `vision`,
-    /// `code`, or `image_generation`. An alias with `image_generation` is an
-    /// image generation model, bound to an image provider and never to a
-    /// language model (AEGIS ADR-143 I1).
+    /// `code`, `structured_output`, or `image_generation`. An alias with
+    /// `image_generation` is an image generation model, bound to an image
+    /// provider and never to a language model (AEGIS ADR-143 I1). An alias
+    /// with `structured_output` is sent a judge's verdict schema as
+    /// `response_format` `json_schema` on an `openai` or `openai-compatible`
+    /// provider; declare it only for a model measured to honour it (zaru
+    /// ITEM-666).
     pub capabilities: Vec<String>,
 
     /// Maximum context window size in tokens

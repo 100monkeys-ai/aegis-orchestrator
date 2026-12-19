@@ -305,6 +305,17 @@ pub struct GenerationOptions {
 
     /// Sequences that stop generation
     pub stop_sequences: Option<Vec<String>>,
+
+    /// The JSON Schema the answer's text must match, asked of the provider
+    /// as structured output (`response_format` `json_schema` on an
+    /// OpenAI-compatible endpoint). The registry keeps it only for an alias
+    /// whose model entry declares the capability `structured_output`, and
+    /// drops it for any other model a call reaches. The answer is still
+    /// parsed and validated by its caller: the provider's constraint is a
+    /// request, not a guarantee. A judge's call carries its declared verdict
+    /// schema here (zaru ITEM-666).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<serde_json::Value>,
 }
 
 impl Default for GenerationOptions {
@@ -313,6 +324,7 @@ impl Default for GenerationOptions {
             max_tokens: Some(8192),
             temperature: Some(0.4),
             stop_sequences: None,
+            structured_output: None,
         }
     }
 }

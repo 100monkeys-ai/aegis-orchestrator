@@ -878,6 +878,26 @@ pub enum ValidatorSpec {
 /// steps from running and marks the iteration for refinement.
 pub type ValidationConfig = Vec<ValidatorSpec>;
 
+/// The verdict schema of a judge: an agent labelled `role: judge` whose
+/// `spec.execution.validation` holds a `json_schema` step answers that step's
+/// schema (the first such step). Any other agent answers none.
+pub fn judge_verdict_schema(manifest: &AgentManifest) -> Option<&serde_json::Value> {
+    if manifest.metadata.labels.get("role").map(String::as_str) != Some("judge") {
+        return None;
+    }
+    manifest
+        .spec
+        .execution
+        .as_ref()?
+        .validation
+        .as_ref()?
+        .iter()
+        .find_map(|step| match step {
+            ValidatorSpec::JsonSchema { schema, .. } => Some(schema),
+            _ => None,
+        })
+}
+
 fn default_min_score_full() -> f64 {
     1.0
 }

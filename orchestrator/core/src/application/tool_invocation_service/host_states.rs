@@ -1202,7 +1202,17 @@ fn workflow_create_answer(answer: Value) -> HostActionAnswer {
     let semantic = &answer["semantic_validation"];
     let sentence = text(&answer["error"])
         .or_else(|| text(&answer["deterministic_validation"]["error"]))
-        .or_else(|| text(&semantic["error"]))
+        .or_else(|| {
+            // Judges that could not produce a verdict are not a verdict
+            // (zaru ITEM-757): the reason says so, with their error.
+            text(&semantic["error"]).map(|error| {
+                if semantic["judged"] == Value::Bool(false) {
+                    format!("its judges could not produce a verdict: {error}")
+                } else {
+                    error
+                }
+            })
+        })
         .or_else(|| {
             semantic.get("score").map(|score| {
                 format!(
@@ -1324,5 +1334,59 @@ mod host_action_tests {
         let answer = http_check(&args).await;
         assert!(!answer.ok);
         assert!(answer.sentence.unwrap().contains("https"));
+    }
+
+    /// zaru ITEM-757, within AEGIS ADR-054's Update of 2026-12-17, C3: a
+    /// create whose judges could not produce a verdict ends `not_created`,
+    /// and its reason says so, with the judges' error: not a score.
+    #[test]
+    fn judges_that_could_not_produce_a_verdict_are_answered_as_such() {
+        let answer = workflow_create_answer(serde_json::json!({
+            "tool": "aegis.workflow.create",
+            "deterministic_validation": {"passed": true},
+            "semantic_validation": {
+                "passed": false,
+                "judged": false,
+                "error": "Insufficient judges succeeded: 0 of 1 required (total: 1): judge \
+                          code-quality-judge failed: upstream timeout after 30s",
+            },
+            "deployed": false
+        }));
+        assert!(!answer.ok);
+        assert_eq!(
+            answer.sentence.as_deref(),
+            Some(
+                "not created: its judges could not produce a verdict: Insufficient judges \
+                 succeeded: 0 of 1 required (total: 1): judge code-quality-judge failed: \
+                 upstream timeout after 30s"
+            )
+        );
+    }
+
+    /// The same create whose judges gave a verdict below the thresholds is
+    /// answered with the verdict: the score, the confidence and the bounds.
+    #[test]
+    fn judges_that_scored_it_below_the_thresholds_are_answered_with_their_verdict() {
+        let answer = workflow_create_answer(serde_json::json!({
+            "tool": "aegis.workflow.create",
+            "deterministic_validation": {"passed": true},
+            "semantic_validation": {
+                "passed": false,
+                "judged": true,
+                "score": 0.5,
+                "confidence": 0.75,
+                "thresholds": {"min_score": 0.8, "min_confidence": 0.7},
+                "strategy": "weighted_average",
+            },
+            "deployed": false
+        }));
+        assert!(!answer.ok);
+        assert_eq!(
+            answer.sentence.as_deref(),
+            Some(
+                "not created: its judges scored it 0.5 with confidence 0.75, below min_score \
+                 0.8 or min_confidence 0.7"
+            )
+        );
     }
 }

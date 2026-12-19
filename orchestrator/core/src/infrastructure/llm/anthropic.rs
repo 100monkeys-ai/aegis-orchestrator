@@ -501,6 +501,7 @@ mod tests {
             max_tokens: None,
             temperature: None,
             stop_sequences: None,
+            structured_output: None,
         };
         assert_eq!(opts.max_tokens.unwrap_or(4096), 4096);
     }

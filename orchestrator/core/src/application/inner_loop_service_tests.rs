@@ -555,6 +555,9 @@ type Turn = Box<dyn Fn(&[ChatMessage]) -> Result<ChatResponse, LLMError> + Send 
 struct ScriptedModel {
     turns: Vec<Turn>,
     calls: StdMutex<Vec<Vec<ChatMessage>>>,
+    /// Each call's structured output schema and the number of tools it
+    /// offered, in call order.
+    asked: StdMutex<Vec<(Option<Value>, usize)>>,
     /// The calls (by index) that never answer, as a silent model does.
     silent: Vec<usize>,
 }
@@ -577,9 +580,13 @@ impl LLMProvider for ScriptedModel {
     async fn generate_chat(
         &self,
         messages: &[ChatMessage],
-        _tools: &[ToolSchema],
-        _options: &GenerationOptions,
+        tools: &[ToolSchema],
+        options: &GenerationOptions,
     ) -> Result<ChatResponse, LLMError> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((options.structured_output.clone(), tools.len()));
         let n = {
             let mut calls = self.calls.lock().unwrap();
             calls.push(messages.to_vec());
@@ -938,9 +945,13 @@ async fn world_full(
     let model = Arc::new(ScriptedModel {
         turns,
         calls: StdMutex::new(Vec::new()),
+        asked: StdMutex::new(Vec::new()),
         silent,
     });
-    let registry = ProviderRegistry::new_for_test(model.clone(), None, 1, 0);
+    // The test alias declares `structured_output`, as production's `judge`
+    // does, so the schema a call asks for reaches the model.
+    let registry = ProviderRegistry::new_for_test(model.clone(), None, 1, 0)
+        .with_structured_output_alias(ALIAS);
     let inner_loop = Arc::new(
         InnerLoopService::new(Arc::new(tools), records.clone(), Arc::new(registry))
             .with_context_source(alias_table()),
@@ -3169,5 +3180,125 @@ async fn an_upstream_ended_try_is_on_the_task_log() {
         sentence.starts_with(&opening)
             && sentence.ends_with(" s of retries; this try ended there and is not counted."),
         "the try's failure names it ended upstream and not counted, got {sentence:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A judge's call asks for its verdict schema (zaru ITEM-666)
+// ---------------------------------------------------------------------------
+
+/// The verdict schema the judges here declare in their `json_schema` step.
+fn verdict_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["score", "confidence", "reasoning"],
+        "properties": {
+            "score": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+            "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+            "reasoning": {"type": "string", "minLength": 1}
+        }
+    })
+}
+
+/// An agent with `role` as its label (none when `None`), `tools` as its
+/// declared tools, and a `json_schema` validation step holding
+/// [`verdict_schema`].
+fn validated_agent(role: Option<&str>, tools: &[&str]) -> Agent {
+    let labels = role
+        .map(|role| format!("  labels:\n    role: \"{role}\"\n"))
+        .unwrap_or_default();
+    let tools = if tools.is_empty() {
+        "  tools: []\n".to_string()
+    } else {
+        format!(
+            "  tools:\n{}",
+            tools
+                .iter()
+                .map(|t| format!("    - {t}\n"))
+                .collect::<String>()
+        )
+    };
+    let schema = serde_yaml::to_string(&verdict_schema()).unwrap();
+    let schema: String = schema
+        .lines()
+        .map(|line| format!("          {line}\n"))
+        .collect();
+    let manifest: AgentManifest = serde_yaml::from_str(&format!(
+        r#"
+apiVersion: 100monkeys.ai/v1
+kind: Agent
+metadata:
+  name: validated-agent
+  version: "1.0.0"
+{labels}spec:
+  runtime:
+    language: python
+    version: "3.11"
+    isolation: inherit
+    model: {ALIAS}
+{tools}  execution:
+    mode: iterative
+    max_retries: 1
+    iteration_timeout: "60s"
+    llm_timeout_seconds: 30
+    validation:
+      - type: json_schema
+        schema:
+{schema}"#
+    ))
+    .unwrap_or_else(|e| panic!("the test agent parses: {e}"));
+    Agent {
+        id: AgentId::new(),
+        tenant_id: TenantId::default(),
+        scope: crate::domain::agent::AgentScope::default(),
+        name: manifest.metadata.name.clone(),
+        manifest,
+        status: AgentStatus::Active,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    }
+}
+
+const A_VERDICT: &str = r#"{"score": 0.9, "confidence": 0.9, "reasoning": "It holds."}"#;
+
+/// Execution 718df32b (2026-12-18): `code-quality-judge` on gemma-4-26b
+/// answered `<|tool_call>call:shell {...}` three tries running, and each was
+/// refused as "not valid JSON ... line 1 column 1". A judge declares no
+/// tools, so its call offers none, and it asks the provider for its declared
+/// verdict schema as structured output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_judges_call_asks_for_its_verdict_schema() {
+    let w = world(validated_agent(Some("judge"), &[]), vec![answer(A_VERDICT)]).await;
+    let _ = w.run(None).await;
+    let asked = w.model.asked.lock().unwrap().clone();
+    assert_eq!(asked, vec![(Some(verdict_schema()), 0)], "{asked:?}");
+}
+
+/// An agent that is not a judge keeps its answer free, whatever its
+/// validation steps: only a judge's verdict is asked for by schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_that_is_not_a_judge_asks_for_no_schema() {
+    let w = world(validated_agent(None, &[]), vec![answer(A_VERDICT)]).await;
+    let _ = w.run(None).await;
+    let asked = w.model.asked.lock().unwrap().clone();
+    assert_eq!(asked, vec![(None, 0)], "{asked:?}");
+}
+
+/// A judge that declares tools is offered them, and its calls ask for no
+/// schema: measured 2026-12-19 on `@cf/google/gemma-4-26b-a4b-it`, a call
+/// with tools and a `json_schema` response format answered the schema and
+/// never called the tool it had to read the work with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_judge_offered_tools_asks_for_no_schema() {
+    let w = world(
+        validated_agent(Some("judge"), &["cmd.run"]),
+        vec![answer(A_VERDICT)],
+    )
+    .await;
+    let _ = w.run(None).await;
+    let asked = w.model.asked.lock().unwrap().clone();
+    assert!(
+        matches!(asked.as_slice(), [(None, tools)] if *tools > 0),
+        "{asked:?}"
     );
 }

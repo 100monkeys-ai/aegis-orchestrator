@@ -116,6 +116,11 @@ pub struct ProviderRegistry {
     /// Aliases whose winning model entry carries the capability `vision`:
     /// the aliases an image is shown to (AEGIS ADR-046 D2).
     vision_aliases: std::collections::HashSet<String>,
+    /// Aliases whose winning model entry carries the capability
+    /// `structured_output`: the aliases a call's
+    /// `GenerationOptions::structured_output` is sent on to (zaru ITEM-666).
+    /// Every other model a call reaches is sent none.
+    structured_output_aliases: std::collections::HashSet<String>,
     max_retries: u32,
     retry_delay_ms: u64,
     /// alias → its winning entry's `attempt_timeout_secs`: the bound on one
@@ -200,6 +205,12 @@ fn with_fallback_note(primary: LLMError, note: &str) -> LLMError {
 /// The capability an alias's model entry declares when its model reads
 /// images (`ModelConfig.capabilities`).
 const VISION: &str = "vision";
+
+/// The capability an alias's model entry declares when its model answers to
+/// a JSON Schema asked as structured output (`response_format` `json_schema`
+/// on an OpenAI-compatible endpoint), measured before it is declared (zaru
+/// ITEM-666: `@cf/google/gemma-4-26b-a4b-it`, 2026-12-19).
+pub const STRUCTURED_OUTPUT: &str = "structured_output";
 
 /// An adapter's refusal of an image part with the alias put in, when `e` is
 /// one (`llm::images_refused`); the adapter knows its provider, only the
@@ -761,6 +772,7 @@ impl ProviderRegistry {
         let mut alias_temperatures: HashMap<String, f32> = HashMap::new();
         let mut alias_attempt_timeouts: HashMap<String, u64> = HashMap::new();
         let mut vision_aliases = std::collections::HashSet::new();
+        let mut structured_output_aliases = std::collections::HashSet::new();
         // alias → its winning entry's `fallback_alias`, for aliases whose adapter built.
         let mut fallback_alias_names: Vec<(String, String)> = Vec::new();
         // alias → its winning entry's window for a request in bytes (ADR-131 U16a).
@@ -807,6 +819,13 @@ impl ProviderRegistry {
                                 raw_api_keys.insert(alias.clone(), provider_config.api_key.clone());
                                 if model_config.capabilities.iter().any(|c| c == VISION) {
                                     vision_aliases.insert(alias.clone());
+                                }
+                                if model_config
+                                    .capabilities
+                                    .iter()
+                                    .any(|c| c == STRUCTURED_OUTPUT)
+                                {
+                                    structured_output_aliases.insert(alias.clone());
                                 }
                                 if let Some(max_tokens) = model_config.max_output_tokens {
                                     info!(
@@ -889,6 +908,7 @@ impl ProviderRegistry {
             alias_max_output_tokens,
             alias_temperatures,
             vision_aliases,
+            structured_output_aliases,
             max_retries: config.spec.llm_selection.max_retries,
             retry_delay_ms: config.spec.llm_selection.retry_delay_ms,
             alias_attempt_timeouts,
@@ -1028,7 +1048,20 @@ impl ProviderRegistry {
         if let Some(&temp) = self.alias_temperatures.get(alias) {
             opts.temperature = Some(temp);
         }
+        if !self.structured_output_aliases.contains(alias) {
+            opts.structured_output = None;
+        }
         opts
+    }
+
+    /// The caller's options as the node-wide `fallback_provider` is sent
+    /// them: its model declares nothing for the alias it stands in for, so
+    /// no structured output schema reaches it (zaru ITEM-666).
+    fn node_fallback_options(options: &GenerationOptions) -> GenerationOptions {
+        GenerationOptions {
+            structured_output: None,
+            ..options.clone()
+        }
     }
 
     /// Run one attempt of a model call, bounded by `alias`'s
@@ -1458,12 +1491,13 @@ impl ProviderRegistry {
                     "Trying fallback provider: alias='{}', model='{}', reason='{}'",
                     alias, fallback_model, reason
                 );
+                let fallback_options = Self::node_fallback_options(options);
                 let attempt_call = self.bounded_attempt(
                     alias,
                     fallback_model,
                     1,
                     1,
-                    fallback.generate_chat(messages, tools, options),
+                    fallback.generate_chat(messages, tools, &fallback_options),
                 );
                 let outcome = match &bound {
                     Some(b) => {
@@ -1880,7 +1914,8 @@ impl ProviderRegistry {
                                     fallback_model,
                                     1,
                                     1,
-                                    fallback.generate(prompt, options),
+                                    fallback
+                                        .generate(prompt, &Self::node_fallback_options(options)),
                                 )
                                 .await;
                             return match (outcome, time_limit) {
@@ -2038,6 +2073,14 @@ impl LLMProvider for ProviderRegistry {
 }
 
 impl ProviderRegistry {
+    /// This registry with `alias` declaring `structured_output`, as a model
+    /// entry's capability declares it.
+    #[cfg(test)]
+    pub(crate) fn with_structured_output_alias(mut self, alias: &str) -> Self {
+        self.structured_output_aliases.insert(alias.to_string());
+        self
+    }
+
     /// Test-only constructor that wires concrete primary + optional fallback
     /// adapters without going through `from_config`. Used to inject mock
     /// providers in retry-policy regression tests.
@@ -2067,6 +2110,7 @@ impl ProviderRegistry {
             alias_max_output_tokens: HashMap::new(),
             alias_temperatures: HashMap::new(),
             vision_aliases: std::collections::HashSet::new(),
+            structured_output_aliases: std::collections::HashSet::new(),
             max_retries,
             retry_delay_ms,
             alias_attempt_timeouts: HashMap::new(),
@@ -4243,5 +4287,163 @@ mod tests {
             "Network error: model call on alias 'default' was not sent: its try had 10 s left, \
              and the last 10 s of a try are kept for the answer's way back"
         );
+    }
+
+    // ── Structured output (zaru ITEM-666) ──────────────────────────────────
+    //
+    // A judge's call carries its verdict schema in
+    // `GenerationOptions::structured_output`. The registry sends it on only
+    // to a model whose alias entry declares the capability
+    // `structured_output`; every other model a call reaches gets none.
+
+    /// `judge` (capability `structured_output`) and `coder` (none), each on
+    /// its own stand-in; `node_url` is the node-wide `fallback_provider`.
+    fn structured_output_providers(judge_url: &str, coder_url: &str, node_url: &str) -> String {
+        format!(
+            r#"- name: p-judge
+  type: openai-compatible
+  endpoint: "{judge_url}"
+  api_key: "test-key"
+  models:
+    - alias: "judge"
+      model: "m-judge"
+      capabilities: ["chat", "structured_output"]
+      context_window: 8192
+      attempt_timeout_secs: 600
+- name: p-coder
+  type: openai-compatible
+  endpoint: "{coder_url}"
+  api_key: "test-key"
+  models:
+    - alias: "coder"
+      model: "m-coder"
+      capabilities: ["chat"]
+      context_window: 8192
+      attempt_timeout_secs: 600
+- name: node-fallback
+  type: openai-compatible
+  endpoint: "{node_url}"
+  api_key: "test-key"
+  models:
+    - alias: "spare"
+      model: "m-node"
+      capabilities: ["chat"]
+      context_window: 8192
+      attempt_timeout_secs: 600
+"#
+        )
+    }
+
+    fn verdict_schema() -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "required": ["score"],
+            "properties": {"score": {"type": "number"}}
+        })
+    }
+
+    fn with_verdict_schema() -> GenerationOptions {
+        GenerationOptions {
+            structured_output: Some(verdict_schema()),
+            ..GenerationOptions::default()
+        }
+    }
+
+    /// A request whose body has no `response_format` key.
+    fn without_response_format() -> impl Fn(&mockito::Request) -> bool + Send + Sync + 'static {
+        |request: &mockito::Request| {
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body().expect("a request body"))
+                    .expect("a JSON request body");
+            body.get("response_format").is_none()
+        }
+    }
+
+    /// A call on an alias that declares `structured_output` asks its model
+    /// for the schema; the same call on an alias that does not sends none.
+    #[tokio::test]
+    async fn the_schema_reaches_only_a_model_whose_alias_declares_structured_output() {
+        let mut judge = mockito::Server::new_async().await;
+        let mut coder = mockito::Server::new_async().await;
+        let node = mockito::Server::new_async().await;
+        let judge_mock = judge
+            .mock("POST", "/chat/completions")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "model": "m-judge",
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "answer", "schema": verdict_schema()}
+                }
+            })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(FALLBACK_ANSWER_BODY)
+            .expect(1)
+            .create_async()
+            .await;
+        let coder_mock = coder
+            .mock("POST", "/chat/completions")
+            .match_request(without_response_format())
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(FALLBACK_ANSWER_BODY)
+            .expect(1)
+            .create_async()
+            .await;
+        let manifest = alias_fallback_manifest(
+            &structured_output_providers(&judge.url(), &coder.url(), &node.url()),
+            ALIAS_FALLBACK_SELECTION,
+        );
+        let registry = alias_fallback_registry(&manifest);
+
+        let judged = registry
+            .generate_chat("judge", &[], &[], &with_verdict_schema())
+            .await;
+        let coded = registry
+            .generate_chat("coder", &[], &[], &with_verdict_schema())
+            .await;
+
+        judge_mock.assert_async().await;
+        coder_mock.assert_async().await;
+        assert!(judged.is_ok(), "got {judged:?}");
+        assert!(coded.is_ok(), "got {coded:?}");
+    }
+
+    /// The node-wide `fallback_provider` declares nothing for the alias it
+    /// stands in for, so a call that reaches it carries no schema.
+    #[tokio::test]
+    async fn the_node_wide_fallback_is_sent_no_schema() {
+        let mut judge = mockito::Server::new_async().await;
+        let coder = mockito::Server::new_async().await;
+        let mut node = mockito::Server::new_async().await;
+        let judge_mock = judge
+            .mock("POST", "/chat/completions")
+            .with_status(503)
+            .with_body("unavailable")
+            .expect(3)
+            .create_async()
+            .await;
+        let node_mock = node
+            .mock("POST", "/chat/completions")
+            .match_request(without_response_format())
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(FALLBACK_ANSWER_BODY)
+            .expect(1)
+            .create_async()
+            .await;
+        let manifest = alias_fallback_manifest(
+            &structured_output_providers(&judge.url(), &coder.url(), &node.url()),
+            &format!("{ALIAS_FALLBACK_SELECTION}fallback_provider: node-fallback\n"),
+        );
+        let registry = alias_fallback_registry(&manifest);
+
+        let res = registry
+            .generate_chat("judge", &[], &[], &with_verdict_schema())
+            .await;
+
+        judge_mock.assert_async().await;
+        node_mock.assert_async().await;
+        assert!(res.is_ok(), "got {res:?}");
     }
 }

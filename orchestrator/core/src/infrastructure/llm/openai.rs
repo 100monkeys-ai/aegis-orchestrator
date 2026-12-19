@@ -210,6 +210,12 @@ struct OpenAIRequest {
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stop: Option<Vec<String>>,
+    /// Structured output: `{"type": "json_schema", "json_schema": {"name",
+    /// "schema"}}`, sent when the call carries a schema (zaru ITEM-666). No
+    /// `strict`: OpenAI's strict mode requires every property required and
+    /// `additionalProperties: false`, which a declared schema need not hold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -451,6 +457,12 @@ impl LLMProvider for OpenAIAdapter {
             max_tokens: options.max_tokens,
             temperature: options.temperature,
             stop: options.stop_sequences.clone(),
+            response_format: options.structured_output.as_ref().map(|schema| {
+                serde_json::json!({
+                    "type": "json_schema",
+                    "json_schema": {"name": "answer", "schema": schema}
+                })
+            }),
         };
 
         let url = format!("{}/chat/completions", self.endpoint.trim_end_matches('/'));
@@ -820,6 +832,7 @@ mod tests {
             max_tokens: Some(100),
             temperature: Some(0.7),
             stop: Some(vec!["STOP".to_string()]),
+            response_format: None,
         };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["model"], "gpt-4o");
@@ -971,6 +984,7 @@ mod tests {
             max_tokens: None,
             temperature: None,
             stop_sequences: None,
+            structured_output: None,
         }
     }
 
@@ -1083,6 +1097,52 @@ mod tests {
         assert_eq!(text, "four");
     }
 
+    /// A call that carries a structured output schema asks for it as
+    /// `response_format` `json_schema`, the schema under `json_schema.schema`
+    /// with a `name`: the OpenAI shape, and the one Workers AI's model schema
+    /// for `@cf/google/gemma-4-26b-a4b-it` declares (zaru ITEM-666; measured
+    /// 2026-12-19, the answer constrained to the schema). The answer is
+    /// returned as the model wrote it.
+    #[tokio::test]
+    async fn a_structured_output_schema_is_sent_as_a_json_schema_response_format() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["score"],
+            "properties": {"score": {"type": "number"}}
+        });
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .match_body(mockito::Matcher::Json(serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "judge it"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "answer", "schema": schema}
+                }
+            })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(answer_body("{\"score\": 1.0}"))
+            .expect(1)
+            .create_async()
+            .await;
+        let options = GenerationOptions {
+            structured_output: Some(schema.clone()),
+            ..no_options()
+        };
+
+        let text = final_text(
+            adapter_at(server.url())
+                .generate_chat(&[message("user", "judge it")], &[], &options)
+                .await,
+        )
+        .await;
+
+        mock.assert_async().await;
+        assert_eq!(text, "{\"score\": 1.0}");
+    }
+
     /// A provider's 429 with `Retry-After: 7` is a rate limit carrying the
     /// 7 s, which the registry's backoff honours.
     #[tokio::test]
@@ -1152,6 +1212,7 @@ mod tests {
             max_tokens: Some(500),
             temperature: Some(0.8),
             stop_sequences: Some(vec!["END".to_string()]),
+            structured_output: None,
         };
         assert_eq!(options.max_tokens, Some(500));
         assert_eq!(options.temperature, Some(0.8));

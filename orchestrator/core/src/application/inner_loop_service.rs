@@ -124,6 +124,9 @@ struct ExecutionContext {
     /// When this try is done, rendered from the agent's
     /// `spec.execution.done_when` (AEGIS ADR-141, Update of 2026-10-14, R3).
     done_when: Option<DoneCheck>,
+    /// A judge's declared verdict schema, asked of the provider as
+    /// structured output on a call that offers no tools (zaru ITEM-666).
+    answer_schema: Option<Value>,
     pending_dispatch_id: Option<DispatchId>,
     pending_tool_call_id: Option<String>,
     trajectory: Vec<TrajectoryStep>,
@@ -963,6 +966,16 @@ impl InnerLoopService {
                         };
                         render_done_when(&done_when, &input)
                     });
+                let answer_schema = self
+                    .tool_invocation_service
+                    .agent_answer_schema(&tenant_id, parsed_agent_id)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "loading agent {} for its verdict schema: {e}",
+                            parsed_agent_id.0
+                        )
+                    })?;
                 let now = chrono::Utc::now();
                 let iteration_bound_delta =
                     chrono::Duration::seconds(iteration_bound.as_secs() as i64);
@@ -1102,6 +1115,7 @@ impl InnerLoopService {
                         tool_calls: 0,
                         max_tool_calls,
                         done_when,
+                        answer_schema,
                         pending_dispatch_id: None,
                         pending_tool_call_id: None,
                         trajectory: Vec::new(),
@@ -1301,6 +1315,7 @@ impl InnerLoopService {
                     &ctx.conversation,
                     &ctx.attachment_parts,
                     &tool_schemas,
+                    ctx.answer_schema.as_ref(),
                     ctx.user_identity.as_ref(),
                     &ctx.tenant_id,
                     ctx.llm_timeout_seconds,
@@ -2402,6 +2417,10 @@ impl InnerLoopService {
         conversation: &[ConversationMessage],
         attachment_parts: &[ContentPart],
         tool_schemas: &[Value],
+        // A judge's verdict schema, sent as structured output only on a call
+        // that offers no tools: measured 2026-12-19 on gemma-4-26b-a4b-it, a
+        // call with tools and a schema answered the schema and called no tool.
+        answer_schema: Option<&Value>,
         user_identity: Option<&UserIdentity>,
         // ADR-097 footgun #8: the parent execution's tenant is REQUIRED
         // here. Previously this was `Option<&TenantId>` and the body
@@ -2471,7 +2490,10 @@ impl InnerLoopService {
             })
             .collect();
 
-        let options = GenerationOptions::default();
+        let options = GenerationOptions {
+            structured_output: answer_schema.filter(|_| schemas.is_empty()).cloned(),
+            ..GenerationOptions::default()
+        };
 
         // BYOK exemption (ADR-072): users who bring their own API key consume their
         // own provider quota, so platform LlmCall/LlmToken rate limits are skipped.
