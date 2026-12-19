@@ -282,10 +282,13 @@ async fn a_step_naming_a_label_the_run_does_not_hold_is_refused_before_any_conta
     assert_eq!(runner.runs(), 0, "a container was started");
 }
 
+/// The arguments of one mount request.
+type MountRequest = (Option<String>, uuid::Uuid, Vec<RunRepository>);
+
 /// Records the arguments of each mount request.
 #[derive(Default)]
 struct RecordingRunRepositories {
-    asked: Mutex<Vec<(Option<String>, uuid::Uuid, Vec<RunRepository>)>>,
+    asked: Mutex<Vec<MountRequest>>,
 }
 
 #[async_trait]

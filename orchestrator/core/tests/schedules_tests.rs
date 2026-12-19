@@ -836,9 +836,12 @@ async fn a_started_run_is_bound_to_its_schedule() {
 
 // ── N7, N8: the run starter, through the start services ─────────────────────
 
+/// One recorded start: the agent, its input, the security context and the caller.
+type StartedRun = (AgentId, ExecutionInput, String, Option<UserIdentity>);
+
 #[derive(Default)]
 struct RecordingExecutions {
-    started: Mutex<Vec<(AgentId, ExecutionInput, String, Option<UserIdentity>)>>,
+    started: Mutex<Vec<StartedRun>>,
 }
 
 #[async_trait]

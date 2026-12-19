@@ -166,7 +166,7 @@ Every `git push` will then run:
 
 ```bash
 cargo fmt --all && \
-  cargo clippy --workspace --locked -- -D warnings && \
+  cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings && \
   cargo build --release && \
   cargo test --workspace --locked && \
   cargo doc --no-deps

@@ -1485,7 +1485,7 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::OK, "POST {uri} did not run {tool}");
-            let calls = pipeline.calls.lock().unwrap();
+            let calls = pipeline.calls.lock().unwrap().clone();
             assert_eq!(
                 calls.len(),
                 1,

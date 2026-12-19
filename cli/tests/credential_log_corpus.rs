@@ -855,9 +855,9 @@ fn is_raw_secret_type(ty: &str) -> bool {
         .and_then(|t| t.strip_suffix('>'))
         .map(str::trim)
         .unwrap_or(ty);
-    let inner = if inner.starts_with('&') {
+    let inner = if let Some(rest) = inner.strip_prefix('&') {
         // `&'a str` and `&str` read the same.
-        let rest = inner[1..].trim_start();
+        let rest = rest.trim_start();
         let rest = if rest.starts_with('\'') {
             rest.split_once(' ').map(|(_, r)| r).unwrap_or(rest)
         } else {

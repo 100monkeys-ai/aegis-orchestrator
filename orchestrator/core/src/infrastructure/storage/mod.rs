@@ -342,10 +342,6 @@ mod tests {
         );
     }
 
-    /// The scheme comparison is case-insensitive because OpenDAL's registry and
-    /// its URI parser both lower-case. This is the positive control for the two
-    /// rejection tests above: without it they would pass against a guard that
-    /// rejects everything.
     // ------------------------------------------------------------------
     // The three StorageProvider implementations disagree about deleting a
     // path that is not there, and nothing said so until now. Each test below
@@ -391,6 +387,10 @@ mod tests {
         );
     }
 
+    /// The scheme comparison is case-insensitive because OpenDAL's registry and
+    /// its URI parser both lower-case. This is the positive control for the two
+    /// rejection tests above: without it they would pass against a guard that
+    /// rejects everything.
     #[test]
     fn test_factory_accepts_the_registered_scheme_case_insensitively() {
         for provider in ["memory", "MEMORY", "Memory"] {

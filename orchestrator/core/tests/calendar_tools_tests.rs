@@ -435,8 +435,7 @@ async fn a_principal_refusing_the_token_answers_calendar_unreachable_and_stores_
     let err = c
         .outcome
         .as_ref()
-        .err()
-        .expect("a refused PROPFIND completed the connect");
+        .expect_err("a refused PROPFIND completed the connect");
     match err.downcast_ref::<CredentialError>() {
         Some(CredentialError::CalendarUnreachable { status, reply }) => {
             assert_eq!(*status, Some(401), "the refusal does not carry the status");

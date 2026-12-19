@@ -1057,7 +1057,7 @@ mod global_scope_tests {
 #[cfg(test)]
 mod versions_listed_once {
     use super::workflow_versions_for_tenant;
-    use aegis_orchestrator_core::domain::repository::WorkflowRepository;
+
     use aegis_orchestrator_core::domain::tenant::TenantId;
     use aegis_orchestrator_core::domain::workflow::WorkflowScope;
     use aegis_orchestrator_core::infrastructure::repositories::postgres_workflow::PostgresWorkflowRepository;

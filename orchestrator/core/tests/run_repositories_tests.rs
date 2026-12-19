@@ -1210,7 +1210,7 @@ async fn an_author_an_entry_carried_is_replaced_by_the_persons_own() {
             &fx.tenant,
             Some(OWNER),
             uuid::Uuid::new_v4(),
-            &[given.clone()],
+            std::slice::from_ref(&given),
         )
         .await
         .unwrap_or_else(|e| panic!("the run was not prepared: {e}"));

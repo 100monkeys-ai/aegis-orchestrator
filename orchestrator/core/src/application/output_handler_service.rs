@@ -671,7 +671,7 @@ mod tests {
             _tenant_id: &TenantId,
             id: ExecutionId,
         ) -> Result<Execution> {
-            let agent_id = self.agent_id.lock().unwrap().unwrap_or(AgentId::new());
+            let agent_id = self.agent_id.lock().unwrap().unwrap_or_default();
             let mut exec = Execution::new_with_id(
                 id,
                 agent_id,

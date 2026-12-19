@@ -241,19 +241,17 @@ mod tests {
         let published = DecodingKey::from_rsa_components(n, e).expect("the published key");
         decode::<ContextClaims>(&token, &published, &validation)
             .expect("the token does not verify with the key the JWKS publishes");
-        assert_eq!(
-            DecodingKey::from_rsa_pem(TEST_RSA_PUBLIC_PEM.as_bytes()).is_ok(),
-            true
-        );
+        assert!(DecodingKey::from_rsa_pem(TEST_RSA_PUBLIC_PEM.as_bytes()).is_ok());
     }
 
     /// `spec.seal` is live: every token names the configured audiences and
     /// lives the configured time from its issue, whatever the caller set.
     #[test]
     fn an_issued_token_names_the_configured_audiences_and_lives_the_configured_time() {
-        let mut seal = SealConfig::default();
-        seal.audiences = vec!["aegis-agents".to_string(), "carbon-forge".to_string()];
-        seal.token_ttl_seconds = 120;
+        let seal = SealConfig {
+            audiences: vec!["aegis-agents".to_string(), "carbon-forge".to_string()],
+            token_ttl_seconds: 120,
+        };
         let issuer =
             SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "https://api.example.test", &seal)
                 .expect("issuer");

@@ -5218,6 +5218,29 @@ fn operator_caller(
     }
 }
 
+/// The inner envelope an edge is sent for a tool call: the orchestrator's
+/// attestation of its caller (ADR-157 D12), as the host-state tools send it,
+/// never an empty token, which an edge refuses.
+fn caller_envelope(
+    execution_id: crate::domain::execution::ExecutionId,
+    caller_identity: Option<&crate::domain::iam::UserIdentity>,
+    tenant: &crate::domain::shared_kernel::TenantId,
+    context: &str,
+) -> crate::infrastructure::aegis_cluster_proto::SealEnvelope {
+    let principal = caller_identity
+        .map(|identity| identity.sub.clone())
+        .unwrap_or_else(|| format!("execution:{execution_id}"));
+    crate::application::host_state_service::principal_envelope(
+        &crate::application::host_state_service::HostStatePrincipal::Attested {
+            principal,
+            via: "seal_session",
+            reference: execution_id.to_string(),
+        },
+        tenant,
+        context.to_string(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{generated_fetch_sentence, generated_image_extension};
@@ -5261,27 +5284,4 @@ mod tests {
             );
         }
     }
-}
-
-/// The inner envelope an edge is sent for a tool call: the orchestrator's
-/// attestation of its caller (ADR-157 D12), as the host-state tools send it,
-/// never an empty token, which an edge refuses.
-fn caller_envelope(
-    execution_id: crate::domain::execution::ExecutionId,
-    caller_identity: Option<&crate::domain::iam::UserIdentity>,
-    tenant: &crate::domain::shared_kernel::TenantId,
-    context: &str,
-) -> crate::infrastructure::aegis_cluster_proto::SealEnvelope {
-    let principal = caller_identity
-        .map(|identity| identity.sub.clone())
-        .unwrap_or_else(|| format!("execution:{execution_id}"));
-    crate::application::host_state_service::principal_envelope(
-        &crate::application::host_state_service::HostStatePrincipal::Attested {
-            principal,
-            via: "seal_session",
-            reference: execution_id.to_string(),
-        },
-        tenant,
-        context.to_string(),
-    )
 }

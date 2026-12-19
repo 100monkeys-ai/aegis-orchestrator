@@ -209,7 +209,7 @@ fn binding(tenant: &TenantId, label: &str) -> UserCredentialBinding {
         tenant_id: tenant.clone(),
         credential_type: CredentialType::Secret,
         provider: CredentialProvider::new("github"),
-        secret_path: SecretPath::new("aegis-system", "kv", &format!("test/{label}")),
+        secret_path: SecretPath::new("aegis-system", "kv", format!("test/{label}")),
         scope: CredentialScope::Personal,
         status: CredentialStatus::Active,
         metadata: CredentialMetadata {

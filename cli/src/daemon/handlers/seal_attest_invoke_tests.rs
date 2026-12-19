@@ -827,7 +827,7 @@ async fn a_signature_by_another_key_is_401_signature_invalid() {
 
 #[tokio::test]
 async fn an_envelope_outside_the_freshness_window_is_401_envelope_replayed() {
-    let mut mcp = attest_as_the_mcp_server().await;
+    let mcp = attest_as_the_mcp_server().await;
     let (key, token) = (mcp.key.clone(), mcp.token.clone());
     let envelope = mcp.sign_at(
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -848,7 +848,7 @@ async fn an_envelope_outside_the_freshness_window_is_401_envelope_replayed() {
 
 #[tokio::test]
 async fn a_call_with_no_tool_name_is_400_malformed_envelope() {
-    let mut mcp = attest_as_the_mcp_server().await;
+    let mcp = attest_as_the_mcp_server().await;
     let (key, token) = (mcp.key.clone(), mcp.token.clone());
     let envelope = mcp.sign(
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}}),
@@ -1974,7 +1974,8 @@ async fn the_body_tier_is_not_trusted() {
 #[tokio::test]
 async fn every_deployed_caller_is_granted_exactly_its_identitys_context_and_tier() {
     let pro = || Some("pro".to_string());
-    let cases: Vec<(&str, AttestCaller, Value, (String, Option<String>))> = vec![
+    type Case = (&'static str, AttestCaller, Value, (String, Option<String>));
+    let cases: Vec<Case> = vec![
         (
             "Zaru MCP server, an API key whose person is on Pro",
             key_with_tier(ZaruTier::Pro).await,

@@ -2700,7 +2700,7 @@ mod credential_tests {
         match registry.lookup(volume.id) {
             Some(context)
                 if context.execution_id == run
-                    && context.mount_point == PathBuf::from("/workspace/app")
+                    && context.mount_point == *"/workspace/app"
                     && context.remote_path == "/aegis/seaweedfs/app/repo"
                     && context.container_uid == 1000 => {}
             other => panic!("the run's registration was not put back after the step: {other:?}"),

@@ -37,11 +37,14 @@ use crate::daemon::handlers::test_support::{consumer, tenant_user};
 
 const CLIENT: &str = "6a1f2c3d-0000-4000-8000-00000000c11e";
 
+/// One realm client: (internal id, clientId, name, has sessions).
+type RealmClient = (String, String, Option<String>, bool);
+
 /// Keycloak's admin API: clients by realm, (internal id, clientId, name,
 /// has sessions); and what was deleted.
 #[derive(Default)]
 struct Keycloak {
-    clients: HashMap<String, Vec<(String, String, Option<String>, bool)>>,
+    clients: HashMap<String, Vec<RealmClient>>,
     consents_deleted: Mutex<Vec<(String, String, String)>>,
     clients_deleted: Mutex<Vec<(String, String)>>,
     /// (realm, user id) of every user the realms hold, enabled or not.

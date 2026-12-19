@@ -1772,7 +1772,7 @@ pub(crate) mod tests {
             let kc = serve_keycloak_double(double.clone()).await;
 
             let user_id = kc
-                .invite_team_user(tier.clone(), "acme", "invitee@example.com")
+                .invite_team_user(tier, "acme", "invitee@example.com")
                 .await
                 .expect("the invitation reaches Keycloak");
             assert_eq!(user_id, "user-9", "the existing user was not reused");
@@ -1815,7 +1815,7 @@ pub(crate) mod tests {
                 }
                 let kc = serve_keycloak_double(double.clone()).await;
                 let user_id = kc
-                    .invite_team_user(tier.clone(), "acme", "invitee@example.com")
+                    .invite_team_user(tier, "acme", "invitee@example.com")
                     .await
                     .expect("the invitation reaches Keycloak");
 

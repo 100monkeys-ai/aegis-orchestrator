@@ -1356,14 +1356,14 @@ mod tests {
         }
     }
 
+    /// Every call the Keycloak stand-in has seen.
+    type SeenCalls = std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
     /// A loopback stand-in for the Keycloak admin API: grants an admin token,
     /// answers the user search with one existing user or none, and records
     /// every call.
     async fn fake_keycloak(
-        axum::extract::State((seen, existing_user)): axum::extract::State<(
-            std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
-            bool,
-        )>,
+        axum::extract::State((seen, existing_user)): axum::extract::State<(SeenCalls, bool)>,
         method: axum::http::Method,
         uri: axum::http::Uri,
         body: axum::body::Bytes,

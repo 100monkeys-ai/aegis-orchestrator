@@ -380,7 +380,6 @@ async fn the_credential_service_answers_only_the_persons_own_active_mailbox() {
     };
     let answer = |id| {
         let service = vault.service.clone();
-        let actor = actor;
         async move { service.tool_mailbox(&actor, &id).await.unwrap() }
     };
     let mailbox = answer(own)

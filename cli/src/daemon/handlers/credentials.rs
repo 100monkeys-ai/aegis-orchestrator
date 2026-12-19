@@ -4495,7 +4495,7 @@ mod vault_value_route_tests {
     const OWNER: &str = "vault-owner-sub";
     const OTHER: &str = "vault-other-sub";
     const MEMBER: &str = "vault-team-member-sub";
-    const TEAM: uuid::Uuid = uuid::Uuid::from_u128(0x5eed_0000_0000_4000_8000_000000000150);
+    const TEAM: uuid::Uuid = uuid::Uuid::from_u128(0x5eed_0000_0000_4000_8000_0000_0000_0150);
     /// The fixture key's value. Its appearance in any row or log line is the
     /// leak.
     const VALUE: &str = "sk-vault-fixture-7Qx2-value";

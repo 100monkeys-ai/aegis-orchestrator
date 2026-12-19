@@ -66,6 +66,10 @@ enum Answer {
     Refuse(tonic::Code, Option<&'static str>, String),
 }
 
+/// A refusal of one person's own server: its `seal-refusal-code`, sentence
+/// and, when given, `seal-retry-after` seconds.
+type OwnRefusal = (&'static str, String, Option<u64>);
+
 #[derive(Clone)]
 struct StubGateway {
     /// The node-wide tools it lists.
@@ -95,7 +99,7 @@ struct StubGateway {
     /// Set at any time, shared by every clone: a listing of one person's own
     /// server is refused with this `seal-refusal-code`, sentence and, when
     /// given, `seal-retry-after` seconds; cleared, it is answered again.
-    own_refusal_now: Arc<StdMutex<Option<(&'static str, String, Option<u64>)>>>,
+    own_refusal_now: Arc<StdMutex<Option<OwnRefusal>>>,
     /// Set at any time, shared by every clone: a listing of one server the
     /// platform registers is refused with this `seal-refusal-code` and
     /// sentence; cleared, it is answered again.
@@ -429,10 +433,6 @@ async fn serve_tls(stub: StubGateway) -> (String, Tls, oneshot::Sender<()>) {
 // ---------------------------------------------------------------------------
 // The orchestrator under test
 // ---------------------------------------------------------------------------
-
-fn agent(tools: &[&str]) -> Agent {
-    agent_with_contexts(tools, &[])
-}
 
 /// An agent declaring `tools` and the contexts `(service, required)` (Zaru
 /// ADR-0055 D16).
@@ -1525,7 +1525,7 @@ async fn a_grant_to_all_agents_or_to_the_runs_workflow_opens_nothing() {
                 SERVER,
                 CredentialType::Secret,
                 &[("token", MARKER)],
-                &[grant.clone()],
+                std::slice::from_ref(&grant),
             )
             .await;
 
@@ -1694,12 +1694,13 @@ async fn an_oauth_binding_near_expiry_is_refreshed_before_the_call() {
         .await
         .expect("the call is made");
     refresh.assert_async().await;
-    let received = stub.received.lock().unwrap();
-    assert_eq!(
-        received.tools[0].credential.as_ref().unwrap().value,
-        format!("{MARKER}-fresh")
-    );
-    drop(received);
+    {
+        let received = stub.received.lock().unwrap();
+        assert_eq!(
+            received.tools[0].credential.as_ref().unwrap().value,
+            format!("{MARKER}-fresh")
+        );
+    }
     assert_eq!(
         vault.stored(id).await["access_token"].expose(),
         format!("{MARKER}-fresh")

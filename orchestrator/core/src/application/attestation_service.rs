@@ -620,8 +620,10 @@ mod tests {
     /// `spec.seal.token_ttl_seconds`.
     #[test]
     fn the_issuer_hands_back_the_claims_the_token_carries() {
-        let mut seal = crate::domain::node_config::SealConfig::default();
-        seal.token_ttl_seconds = 90;
+        let seal = crate::domain::node_config::SealConfig {
+            token_ttl_seconds: 90,
+            ..Default::default()
+        };
         let issuer =
             SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "https://api.example.test", &seal)
                 .unwrap();
@@ -666,8 +668,10 @@ mod tests {
     #[test]
     fn a_mint_attestation_is_signed_with_the_seal_key_as_seal_mint_jwt_for_the_named_audience() {
         use crate::application::ports::{MintAttestationClaims, MINT_ATTESTATION_TYP};
-        let mut seal = crate::domain::node_config::SealConfig::default();
-        seal.token_ttl_seconds = 86_400;
+        let seal = crate::domain::node_config::SealConfig {
+            token_ttl_seconds: 86_400,
+            ..Default::default()
+        };
         let issuer =
             SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "https://api.example.test", &seal)
                 .unwrap();

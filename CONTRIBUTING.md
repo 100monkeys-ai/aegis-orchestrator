@@ -75,7 +75,7 @@ We are committed to providing a welcoming and inclusive environment. By particip
 
    ```bash
    cargo fmt --check      # Format check
-   cargo clippy           # Linting
+   cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings  # Linting, test code included
    cargo test             # Run tests
    ```
 
@@ -176,7 +176,7 @@ Closes #123
 
 - **Edition**: 2021
 - **Formatting**: Use `cargo fmt` (rustfmt)
-- **Linting**: Use `cargo clippy` with strict settings
+- **Linting**: `cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings`, as CI runs it; `--all-targets` lints tests, examples and benches too, and `--keep-going` reports every failing crate rather than stopping at the first
 - **Error Handling**: Use `Result` and `?` operator, avoid `panic!`
 - **Documentation**: All public APIs must have doc comments
 - **Async**: Use `async-trait` for traits, prefer `tokio` runtime

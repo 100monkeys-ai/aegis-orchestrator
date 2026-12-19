@@ -55,9 +55,13 @@ fn step_kind(workflow: &Workflow) -> serde_json::Value {
     serde_json::to_value(&state.kind).expect("the state kind serialises")
 }
 
+/// One action: its name, the arguments a valid manifest gives it, and
+/// whether it needs the run's repository.
+type Action = (&'static str, Vec<(&'static str, &'static str)>, Option<u32>);
+
 /// Each of the four actions, with the arguments a valid manifest gives it and
 /// whether it needs the run's repository.
-fn the_four() -> Vec<(&'static str, Vec<(&'static str, &'static str)>, Option<u32>)> {
+fn the_four() -> Vec<Action> {
     vec![
         (
             "update_blackboard",

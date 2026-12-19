@@ -24,7 +24,6 @@
 #[path = "support/mcp_connections_orchestrator_fixture.rs"]
 mod fixture;
 #[path = "support/mail_standins.rs"]
-#[allow(dead_code)]
 mod mail_standins;
 
 use std::sync::Arc;

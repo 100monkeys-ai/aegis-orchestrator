@@ -13,7 +13,7 @@
 # fail to find their components under the pin.
 #
 # Raising this version is a deliberate act: bump it, run
-# `cargo clippy --workspace --locked -- -D warnings`, and fix what the new
+# `cargo clippy --workspace --all-targets --locked -- -D warnings`, and fix what the new
 # toolchain reports in the same change.
 
 [toolchain]

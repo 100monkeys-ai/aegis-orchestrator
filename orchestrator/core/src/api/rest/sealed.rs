@@ -430,7 +430,7 @@ mod tests {
     fn an_envelope_calling_the_routes_tool_with_its_path_is_sealed() {
         let body = envelope(APPLY, json!({ "name": "web" }));
         let call = rest_call(APPLY, &[("name", "web")], body);
-        assert!(matches!(call, Ok(_)));
+        assert!(call.is_ok());
     }
 
     #[test]
@@ -476,7 +476,7 @@ mod tests {
         const PUT: &str = "aegis.provider_state.provider.put";
         let bound = [("registration.name", "ovh")];
         let body = envelope(PUT, json!({ "registration": { "name": "ovh" } }));
-        assert!(matches!(rest_call(PUT, &bound, body), Ok(_)));
+        assert!(rest_call(PUT, &bound, body).is_ok());
         let body = envelope(PUT, json!({ "registration": { "name": "gcp" } }));
         assert_eq!(
             refusal_of(rest_call(PUT, &bound, body)),

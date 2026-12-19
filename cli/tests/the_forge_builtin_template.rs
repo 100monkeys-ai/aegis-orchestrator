@@ -702,7 +702,7 @@ async fn the_cli_deploy_path_deploys_the_forge() {
         )
         .with_status(200)
         .with_body_from_request(move |request| {
-            let body = request.body().map(|b| b.clone()).unwrap_or_default();
+            let body = request.body().cloned().unwrap_or_default();
             seen.lock()
                 .unwrap()
                 .push(String::from_utf8_lossy(&body).into_owned());

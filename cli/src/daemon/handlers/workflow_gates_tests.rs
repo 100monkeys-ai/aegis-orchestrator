@@ -698,7 +698,7 @@ fn ids(listed: &[Value]) -> Vec<String> {
         .collect()
 }
 
-fn gate_of<'a>(listed: &'a [Value], id: ExecutionId) -> Option<&'a Value> {
+fn gate_of(listed: &[Value], id: ExecutionId) -> Option<&Value> {
     listed
         .iter()
         .find(|gate| gate["execution_id"] == json!(id.to_string()))

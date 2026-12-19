@@ -1443,7 +1443,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{data}\r\n--B--\r\n",
         wrong.extend(not_read_only(&commands, "INBOX"));
         if !commands
             .iter()
-            .any(|c| c.to_ascii_uppercase() == "UID FETCH 1 (UID BODY.PEEK[])")
+            .any(|c| c.eq_ignore_ascii_case("UID FETCH 1 (UID BODY.PEEK[])"))
         {
             wrong.push(format!(
                 "the message was not fetched whole by uid: {commands:?}"

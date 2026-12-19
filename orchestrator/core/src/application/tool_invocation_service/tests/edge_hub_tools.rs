@@ -400,16 +400,16 @@ fn edge(tenant: &TenantId, tools: &[&str]) -> EdgeDaemon {
     }
 }
 
+/// The calls a hub was sent, each as its three recorded parts.
+type HubCalls = tokio::task::JoinHandle<Vec<(String, String, Value)>>;
+
 /// A hub on the registry answering every call with `reply`; the calls it
 /// was sent come back from the task once the guard is dropped.
 fn hub(
     w: &World,
     node: NodeId,
     reply: fn(&str, &Value) -> Value,
-) -> (
-    crate::infrastructure::edge::EdgeConnectionGuard,
-    tokio::task::JoinHandle<Vec<(String, String, Value)>>,
-) {
+) -> (crate::infrastructure::edge::EdgeConnectionGuard, HubCalls) {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<EdgeCommand>(8);
     let guard = w.registry.register(node, tx);
     let pending = w.registry.pending().clone();

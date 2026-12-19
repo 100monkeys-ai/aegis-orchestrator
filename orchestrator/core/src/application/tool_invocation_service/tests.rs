@@ -6008,7 +6008,10 @@ async fn aegis_workflow_signal_rejects_cross_tenant_args() {
 /// Records each signal's `(response, feedback, answered_by)`, as the
 /// daemon's port would forward it.
 #[derive(Default)]
-struct RecordedSignals(std::sync::Mutex<Vec<(String, Option<String>, Option<String>)>>);
+struct RecordedSignals(std::sync::Mutex<Vec<RecordedSignal>>);
+
+/// One signal's `(response, feedback, answered_by)`.
+type RecordedSignal = (String, Option<String>, Option<String>);
 
 #[async_trait]
 impl crate::application::ports::WorkflowExecutionControlPort for RecordedSignals {
