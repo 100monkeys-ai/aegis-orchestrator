@@ -261,6 +261,8 @@ npm test
 ./scripts/test-all.sh
 ```
 
+CI runs `cargo test --workspace --locked --no-fail-fast`: every test binary runs even after one fails, so a red run lists every failing test, not only those in the first binary that fails. Pass `--no-fail-fast` locally to see the same list.
+
 ### Writing Tests
 
 - **Coverage**: Aim for >80% code coverage
