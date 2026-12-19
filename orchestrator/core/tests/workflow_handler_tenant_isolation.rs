@@ -94,6 +94,7 @@ fn build_minimal_workflow(name: &str) -> Workflow {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         },
     )
     .expect("workflow")

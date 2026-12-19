@@ -56,6 +56,11 @@ pub enum WorkflowCommand {
         /// Workflow visibility scope (tenant, global). Default: tenant.
         #[arg(long, value_name = "SCOPE")]
         scope: Option<String>,
+
+        /// Acknowledge, without a prompt, the warning of every infrastructure
+        /// tool this version runs with `approval: unattended`
+        #[arg(long)]
+        acknowledge_warnings: bool,
     },
 
     /// Execute a registered workflow
@@ -279,8 +284,22 @@ pub async fn handle_command(
 ) -> Result<()> {
     match command {
         WorkflowCommand::Validate { file } => validate_workflow(file, output_format).await,
-        WorkflowCommand::Deploy { file, force, scope } => {
-            deploy_workflow(file, force, scope, host, port, output_format).await
+        WorkflowCommand::Deploy {
+            file,
+            force,
+            scope,
+            acknowledge_warnings,
+        } => {
+            deploy_workflow(
+                file,
+                force,
+                scope,
+                acknowledge_warnings,
+                host,
+                port,
+                output_format,
+            )
+            .await
         }
         WorkflowCommand::Run {
             name,
@@ -534,11 +553,67 @@ async fn validate_workflow(file: PathBuf, output_format: OutputFormat) -> Result
     Ok(())
 }
 
+/// The warned tools this version runs `unattended` whose warning the person
+/// acknowledged: all of them with `--acknowledge-warnings`, else each
+/// warning shown and confirmed at a terminal. Refused when one is not
+/// acknowledged, or when there is no terminal to ask at.
+fn acknowledge_unattended_warnings(
+    workflow: &aegis_orchestrator_core::domain::workflow::Workflow,
+    acknowledge_all: bool,
+    structured: bool,
+) -> Result<Vec<String>> {
+    use aegis_orchestrator_core::domain::workflow::{
+        check_registration_consent, RegistrationConsent, RegistrationRefusal,
+    };
+    use std::io::IsTerminal;
+
+    let warnings = match check_registration_consent(
+        workflow,
+        &RegistrationConsent {
+            authority: true,
+            acknowledged_warnings: Vec::new(),
+        },
+    ) {
+        Err(RegistrationRefusal::Unacknowledged(warnings)) => warnings,
+        _ => return Ok(Vec::new()),
+    };
+    if acknowledge_all {
+        return Ok(warnings.into_iter().map(|w| w.tool).collect());
+    }
+    if structured || !std::io::stdin().is_terminal() {
+        anyhow::bail!(
+            "{} Deploy again with --acknowledge-warnings to register it anyway.",
+            warnings
+                .iter()
+                .map(|w| w.sentence.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+    let mut acknowledged = Vec::new();
+    for warning in warnings {
+        println!("{}", warning.sentence.yellow());
+        let confirmed = dialoguer::Confirm::new()
+            .with_prompt(format!("Register {} unattended anyway?", warning.tool))
+            .default(false)
+            .interact()?;
+        if !confirmed {
+            anyhow::bail!(
+                "Not registered: declare approval: ask for {}, or acknowledge its warning.",
+                warning.tool
+            );
+        }
+        acknowledged.push(warning.tool);
+    }
+    Ok(acknowledged)
+}
+
 /// Deploy a workflow to the registry
 async fn deploy_workflow(
     file: PathBuf,
     force: bool,
     scope: Option<String>,
+    acknowledge_warnings: bool,
     host: &str,
     port: u16,
     output_format: OutputFormat,
@@ -562,10 +637,19 @@ async fn deploy_workflow(
 
     let workflow_name = workflow.metadata.name.clone();
 
+    // A version that runs an infrastructure tool unattended is registered
+    // with its warning acknowledged: shown here once, never per run (AEGIS
+    // ADR-164, Update of 2026-12-16, item 3).
+    let acknowledged = acknowledge_unattended_warnings(
+        &workflow,
+        acknowledge_warnings,
+        output_format.is_structured(),
+    )?;
+
     // Deploy via daemon API
     let client = crate::auth::api_client(host, port).await?;
     client
-        .deploy_workflow_with_force_and_scope(&file, force, scope.as_deref())
+        .deploy_workflow_with_force_and_scope(&file, force, scope.as_deref(), &acknowledged)
         .await
         .context("Failed to deploy workflow")?;
 

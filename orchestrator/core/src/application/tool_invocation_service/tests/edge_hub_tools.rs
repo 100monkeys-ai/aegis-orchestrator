@@ -830,13 +830,13 @@ async fn the_release_action_releases_through_a_hub_as_the_run() {
     // The run belongs to Alice: in Bob's tenant there is no such run.
     let other = w
         .service
-        .run_host_action(&tenant(BOB), run, "edge_daemon_release", &args)
+        .run_host_action(&tenant(BOB), run, None, "edge_daemon_release", &args)
         .await;
     assert!(!other.ok);
 
     let answer = w
         .service
-        .run_host_action(&a, run, "edge_daemon_release", &args)
+        .run_host_action(&a, run, None, "edge_daemon_release", &args)
         .await;
     assert!(answer.ok, "{:?}", answer.sentence);
     assert_eq!(answer.result["failed_hosts"], 0, "{}", answer.result);
@@ -920,7 +920,7 @@ async fn a_workflow_step_on_this_nodes_own_host_is_refused_for_placement_before_
 
     let answer = w
         .service
-        .run_host_action(&a, run, "edge_fleet_invoke", &args)
+        .run_host_action(&a, run, None, "edge_fleet_invoke", &args)
         .await;
     assert!(!answer.ok);
     let sentence = answer.sentence.clone().unwrap_or_default();
@@ -974,7 +974,7 @@ async fn a_gated_host_action_answers_pending_at_once_and_runs_as_the_run_once_ap
     let answer = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         w.service
-            .run_host_action(&a, run, "edge_daemon_release", &args),
+            .run_host_action(&a, run, None, "edge_daemon_release", &args),
     )
     .await
     .expect("a gated host action answers at once, not when its person answers");
@@ -987,7 +987,7 @@ async fn a_gated_host_action_answers_pending_at_once_and_runs_as_the_run_once_ap
 
     let waiting = w
         .service
-        .run_host_action(&a, run, "host_action_outcome", &outcome_args)
+        .run_host_action(&a, run, None, "host_action_outcome", &outcome_args)
         .await;
     assert_eq!(
         waiting.result["approval_pending"]["approval_id"], approval_id,
@@ -996,7 +996,13 @@ async fn a_gated_host_action_answers_pending_at_once_and_runs_as_the_run_once_ap
     );
     let foreign = w
         .service
-        .run_host_action(&tenant(BOB), run, "host_action_outcome", &outcome_args)
+        .run_host_action(
+            &tenant(BOB),
+            run,
+            None,
+            "host_action_outcome",
+            &outcome_args,
+        )
         .await;
     assert!(!foreign.ok);
     assert!(foreign.result.get("approval_pending").is_none());
@@ -1013,7 +1019,7 @@ async fn a_gated_host_action_answers_pending_at_once_and_runs_as_the_run_once_ap
 
     let outcome = w
         .service
-        .run_host_action(&a, run, "host_action_outcome", &outcome_args)
+        .run_host_action(&a, run, None, "host_action_outcome", &outcome_args)
         .await;
     assert!(outcome.ok, "{:?} {}", outcome.sentence, outcome.result);
     assert_eq!(outcome.result["failed_hosts"], 0, "{}", outcome.result);
@@ -1524,7 +1530,7 @@ async fn a_gated_host_action_of_a_profiled_run_carries_the_runs_profile() {
 
     let answer = w
         .service
-        .run_host_action(&a, run, "edge_daemon_release", &args)
+        .run_host_action(&a, run, None, "edge_daemon_release", &args)
         .await;
     assert!(
         answer.result.get("approval_pending").is_some(),

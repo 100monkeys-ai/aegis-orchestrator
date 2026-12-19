@@ -189,10 +189,20 @@ impl SchemaRegistry {
             }
         };
 
-        let errors: Vec<String> = compiled
+        let mut errors: Vec<String> = compiled
             .iter_errors(&instance)
             .map(|e| e.to_string())
             .collect();
+        // A workflow the schema admits is also held to what its parse
+        // refuses, so validating says what registering would: an `approval`
+        // on an action that touches nothing, a pattern that names no tool.
+        if errors.is_empty() && kind == "workflow" {
+            if let Err(refusal) =
+                crate::infrastructure::workflow_parser::WorkflowParser::parse_yaml(manifest_yaml)
+            {
+                errors.push(refusal.to_string());
+            }
+        }
 
         ValidationResult {
             valid: errors.is_empty(),

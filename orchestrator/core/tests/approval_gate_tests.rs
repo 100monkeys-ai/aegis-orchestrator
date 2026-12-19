@@ -65,6 +65,7 @@ async fn the_mail_send_contract_keys_the_request_and_the_policy_on_mailbox_and_l
                 contexts: None,
                 contract: router.approval_contract("mail.send"),
                 profile_bounds: &[],
+                run_approval: None,
             })
             .await
             .unwrap()
@@ -137,7 +138,7 @@ mod postgres {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    const MIGRATIONS: [(&str, &str); 8] = [
+    const MIGRATIONS: [(&str, &str); 9] = [
         (
             "036",
             include_str!("../../../cli/migrations/036_tool_approvals.sql"),
@@ -169,6 +170,10 @@ mod postgres {
         (
             "089",
             include_str!("../../../cli/migrations/089_profile_bounds.sql"),
+        ),
+        (
+            "100",
+            include_str!("../../../cli/migrations/100_tool_approval_admitted_by.sql"),
         ),
     ];
     const MIGRATION_053: &str = MIGRATIONS[6].1;
@@ -333,6 +338,7 @@ mod postgres {
             result: None,
             error: None,
             profile_bounds: Vec::new(),
+            admitted_by: None,
         }
     }
 

@@ -242,7 +242,7 @@ impl Fixture {
     /// The drift step, run as the interpreter runs it.
     async fn drift(&self) -> RepositoryActionAnswer {
         self.service
-            .run_repository_action(&self.tenant, self.run, "drift_report", None)
+            .run_repository_action(&self.tenant, self.run, None, "drift_report", None)
             .await
             .unwrap_or_else(|e| panic!("{UPDATE}: drift_report was not answered: {e}"))
     }
@@ -254,7 +254,13 @@ impl Fixture {
         let run = self.run;
         tokio::spawn(async move {
             service
-                .run_repository_action(&tenant, run, "tree_land", Some("carbon-forge: the task"))
+                .run_repository_action(
+                    &tenant,
+                    run,
+                    None,
+                    "tree_land",
+                    Some("carbon-forge: the task"),
+                )
                 .await
                 .unwrap_or_else(|e| panic!("AEGIS ADR-147 C5: tree_land was not answered: {e}"))
         })

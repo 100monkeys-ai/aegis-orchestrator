@@ -3485,6 +3485,23 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     tool_invocation_service_builder =
         daemon_git_repo_wiring(tool_invocation_service_builder, git_repo_service.as_ref());
 
+    // Who holds a team workspace's authority to consent, on a card, to a
+    // workflow that runs calls unattended (AEGIS ADR-164, Update of
+    // 2026-12-16, item 3).
+    if let Some(pool) = db_pool.as_ref() {
+        tool_invocation_service_builder = tool_invocation_service_builder.with_teams(
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
+                    pool.clone(),
+                ),
+            ),
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::PgMembershipRepository::new(
+                    pool.clone(),
+                ),
+            ),
+        );
+    }
     let tool_invocation_service = Arc::new(tool_invocation_service_builder);
     // A profile offers and keeps an own server's tools one by one, as a
     // call reads them (AEGIS ADR-158 Update of 2026-12-11).
@@ -5311,6 +5328,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         wf_template,
                         true,
                         aegis_orchestrator_core::domain::workflow::WorkflowScope::Global,
+                        &aegis_orchestrator_core::domain::workflow::RegistrationConsent::platform(),
                     )
                     .await
                 {

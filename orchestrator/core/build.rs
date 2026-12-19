@@ -140,7 +140,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Enforce that the aegis_cortex.proto consumed by the aegis-orchestrator-proto
     // dependency matches the version this crate was written against.
     const EXPECTED_PROTO_VERSION: u32 = 1;
-    let cortex_proto_path = crate_dir.join("../../../aegis-proto/proto/aegis_cortex.proto");
+    let cortex_proto_path = crate_dir.join("../../vendor/aegis-proto/proto/aegis_cortex.proto");
     if cortex_proto_path.exists() {
         let proto_src = std::fs::read_to_string(&cortex_proto_path)
             .map_err(|e| format!("Failed to read aegis_cortex.proto: {e}"))?;

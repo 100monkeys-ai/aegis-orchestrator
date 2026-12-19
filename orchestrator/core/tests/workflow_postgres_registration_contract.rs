@@ -81,6 +81,7 @@ fn build_workflow_with_description(name: &str, description: Option<&str>) -> Wor
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         },
     )
     .unwrap()

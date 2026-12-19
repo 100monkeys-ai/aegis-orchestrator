@@ -2855,6 +2855,7 @@ spec:
                     None,
                     None,
                     &crate::domain::execution::ProfileChain::default(),
+                    None,
                 )
                 .await
                 .map(|answer| direct(answer.expect("the tool answers")))

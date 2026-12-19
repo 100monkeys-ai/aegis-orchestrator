@@ -67,7 +67,7 @@ use crate::infrastructure::secrets_manager::SecretsManager;
 const REQUEST_COLUMNS: &str = "id, tenant_id, user_sub, execution_id, agent_id, tool_name, \
      arguments, summary, binding_id, security_context_name, policy_id, status, created_at, \
      decided_at, decided_by, result, error, conversation_id, schedule_id, profile_id, contexts, \
-     sealed, profile_bounds";
+     sealed, profile_bounds, admitted_by";
 
 /// Whose a request is: `$1` the tenant, `$2` the person
 /// ([`ToolApprovalRequest::belongs_to`]). The person's list and their read
@@ -80,7 +80,7 @@ const OWNED_BY_USER: &str = "tenant_id = $1 AND user_sub = $2";
 const READ_COLUMNS: &str = "id, tenant_id, user_sub, execution_id, agent_id, tool_name, \
      arguments, summary, binding_id, security_context_name, policy_id, status, created_at, \
      decided_at, decided_by, result, error, conversation_id, schedule_id, profile_id, contexts, \
-     sealed, profile_bounds, \
+     sealed, profile_bounds, admitted_by, \
      (SELECT s.name FROM schedules s WHERE s.id = tool_approval_requests.schedule_id) \
      AS schedule_name";
 
@@ -493,6 +493,8 @@ fn hydrate_request(row: &PgRow) -> Result<StoredRequest, RepositoryError> {
         result: column(row, "result")?,
         error: column(row, "error")?,
         profile_bounds: column::<Option<Vec<Uuid>>>(row, "profile_bounds")?.unwrap_or_default(),
+        admitted_by: column::<Option<serde_json::Value>>(row, "admitted_by")?
+            .and_then(|value| serde_json::from_value(value).ok()),
     };
     Ok(StoredRequest {
         request,
@@ -539,7 +541,7 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         };
         sqlx::query(&format!(
             "INSERT INTO tool_approval_requests ({REQUEST_COLUMNS}) VALUES \
-             ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, TRUE, $22)"
+             ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, TRUE, $22, $23)"
         ))
         .bind(request.id.0)
         .bind(request.tenant_id.as_str())
@@ -563,6 +565,12 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         .bind(request.profile_id)
         .bind(&contexts)
         .bind(&request.profile_bounds)
+        .bind(
+            request
+                .admitted_by
+                .as_ref()
+                .map(|admitted| serde_json::json!(admitted)),
+        )
         .execute(&self.pool)
         .await?;
         Ok(())

@@ -227,6 +227,7 @@ fn forge() -> Workflow {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         },
     )
     .unwrap()

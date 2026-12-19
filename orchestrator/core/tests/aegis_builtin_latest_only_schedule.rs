@@ -157,6 +157,7 @@ async fn register_global(repo: &Arc<InMemoryWorkflowRepository>, version: &str) 
             &workflow_yaml("builtin-flow", version),
             true,
             WorkflowScope::Global,
+            &aegis_orchestrator_core::domain::workflow::RegistrationConsent::default(),
         )
         .await
         .expect("the workflow registers");

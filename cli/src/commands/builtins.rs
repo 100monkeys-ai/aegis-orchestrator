@@ -545,6 +545,7 @@ async fn deploy_builtin_workflow(
                         template_yaml,
                         true,
                         Some("global"),
+                        &[],
                     )
                     .await
                     .context("Failed to deploy built-in workflow template (drift overwrite)");
@@ -559,7 +560,7 @@ async fn deploy_builtin_workflow(
     );
 
     client
-        .deploy_workflow_manifest_with_force_and_scope(template_yaml, force, Some("global"))
+        .deploy_workflow_manifest_with_force_and_scope(template_yaml, force, Some("global"), &[])
         .await
         .context("Failed to deploy built-in workflow template")
 }

@@ -116,6 +116,7 @@ fn workflow_with_schema(name: &str, schema: serde_json::Value) -> Workflow {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         },
     )
     .unwrap()

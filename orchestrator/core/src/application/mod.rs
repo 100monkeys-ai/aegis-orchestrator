@@ -88,6 +88,7 @@ pub(crate) mod git_test_server;
 pub mod inner_loop_service;
 pub mod nfs_gateway;
 pub mod register_workflow;
+pub mod registration_authority;
 pub mod repository_factory;
 pub mod run_container_step;
 pub mod script_service;

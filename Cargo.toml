@@ -6,6 +6,10 @@ members = [
     "sdks",
     "cli",
 ]
+# Vendored libraries are path dependencies, not members: without this, Cargo
+# makes any path dependency under the workspace root a member, and
+# `--workspace` commands (doc, clippy, test) would sweep the vendored crate.
+exclude = ["vendor/aegis-proto"]
 
 [workspace.package]
 version = "1.2.0-beta"

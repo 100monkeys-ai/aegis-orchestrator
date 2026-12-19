@@ -1068,11 +1068,17 @@ impl DaemonClient {
         file: &std::path::Path,
         force: bool,
         scope: Option<&str>,
+        acknowledged_warnings: &[String],
     ) -> Result<()> {
         let workflow_yaml =
             std::fs::read_to_string(file).context("Failed to read workflow file")?;
-        self.deploy_workflow_manifest_with_force_and_scope(&workflow_yaml, force, scope)
-            .await
+        self.deploy_workflow_manifest_with_force_and_scope(
+            &workflow_yaml,
+            force,
+            scope,
+            acknowledged_warnings,
+        )
+        .await
     }
 
     /// Deploy a workflow from YAML content with optional force overwrite and scope.
@@ -1081,6 +1087,7 @@ impl DaemonClient {
         workflow_yaml: &str,
         force: bool,
         scope: Option<&str>,
+        acknowledged_warnings: &[String],
     ) -> Result<()> {
         let mut params = Vec::new();
         if force {
@@ -1088,6 +1095,12 @@ impl DaemonClient {
         }
         if let Some(s) = scope {
             params.push(format!("scope={s}"));
+        }
+        if !acknowledged_warnings.is_empty() {
+            params.push(format!(
+                "acknowledged_warnings={}",
+                acknowledged_warnings.join(",")
+            ));
         }
         let query = if params.is_empty() {
             String::new()

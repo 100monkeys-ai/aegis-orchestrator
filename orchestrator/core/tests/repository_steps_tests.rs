@@ -748,7 +748,7 @@ spec:
         message: Option<&str>,
     ) -> RepositoryActionAnswer {
         self.service
-            .run_repository_action(&self.tenant, run, action, message)
+            .run_repository_action(&self.tenant, run, None, action, message)
             .await
             .unwrap_or_else(|e| panic!("the step `{action}` failed: {e}"))
     }
@@ -971,7 +971,7 @@ async fn a_landing_waits_for_the_persons_approval_then_lands_and_publishes_its_r
     let id = run.id;
     let landing = tokio::spawn(async move {
         service
-            .run_repository_action(&tenant, id, "land", None)
+            .run_repository_action(&tenant, id, None, "land", None)
             .await
     });
     let request = fx.pending_landing().await;
@@ -1052,7 +1052,7 @@ async fn a_declined_landing_pushes_nothing() {
     let id = run.id;
     let landing = tokio::spawn(async move {
         service
-            .run_repository_action(&tenant, id, "land", None)
+            .run_repository_action(&tenant, id, None, "land", None)
             .await
     });
     let request = fx.pending_landing().await;
@@ -1134,7 +1134,7 @@ async fn an_unknown_action_is_refused() {
     let run = fx.run(GitRef::Branch("main".to_string())).await;
     match fx
         .service
-        .run_repository_action(&fx.tenant, run.id, "push", None)
+        .run_repository_action(&fx.tenant, run.id, None, "push", None)
         .await
     {
         Err(RepositoryActionError::UnknownAction(action)) => assert_eq!(action, "push"),

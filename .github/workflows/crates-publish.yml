@@ -42,15 +42,12 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     steps:
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3),
+      # rendered on the mirror as a gitlink: checking out the submodule brings the cut.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: aegis-orchestrator
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
-          path: aegis-proto
+          submodules: true
 
       - name: Install dependencies
         run: |
@@ -83,15 +80,12 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     steps:
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3),
+      # rendered on the mirror as a gitlink: checking out the submodule brings the cut.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: aegis-orchestrator
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
-          path: aegis-proto
+          submodules: true
 
       - name: Install dependencies
         run: |
@@ -146,15 +140,12 @@ jobs:
     needs: publish-core
     runs-on: ubuntu-latest
     steps:
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3),
+      # rendered on the mirror as a gitlink: checking out the submodule brings the cut.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: aegis-orchestrator
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
-          path: aegis-proto
+          submodules: true
 
       - name: Install dependencies
         run: |
@@ -190,15 +181,12 @@ jobs:
     needs: publish-core
     runs-on: ubuntu-latest
     steps:
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3),
+      # rendered on the mirror as a gitlink: checking out the submodule brings the cut.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: aegis-orchestrator
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
-          path: aegis-proto
+          submodules: true
 
       - name: Install dependencies
         run: |
@@ -234,15 +222,12 @@ jobs:
     needs: [publish-sdk, publish-swarm]
     runs-on: ubuntu-latest
     steps:
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3),
+      # rendered on the mirror as a gitlink: checking out the submodule brings the cut.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: aegis-orchestrator
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
-          path: aegis-proto
+          submodules: true
 
       - name: Install dependencies
         run: |
@@ -277,15 +262,12 @@ jobs:
     runs-on: ubuntu-latest
     # This job documents the docs.rs publishing (happens automatically after crates.io publish)
     steps:
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3),
+      # rendered on the mirror as a gitlink: checking out the submodule brings the cut.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: aegis-orchestrator
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
-          path: aegis-proto
+          submodules: true
 
       - name: Install dependencies
         run: |

@@ -25,6 +25,12 @@ impl ApprovedCallRunner for ToolInvocationService {
         if let Some(outcome) = self.workflow_host_action_on_approval(request).await {
             return outcome;
         }
+        // An agent's registration of a manifest declaring `unattended`: the
+        // person's approval of its card registers that manifest (AEGIS
+        // ADR-164, Update of 2026-12-16, item 3).
+        if request.tool_name == crate::domain::tool_approval::REGISTRATION_CONSENT_TOOL {
+            return self.register_on_consent(request).await;
+        }
         let security_context = self
             .security_context_repo
             .find_by_name(&request.security_context_name)

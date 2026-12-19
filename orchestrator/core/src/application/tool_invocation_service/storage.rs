@@ -1222,6 +1222,22 @@ fn base64_encode(data: &[u8]) -> String {
 /// The security context a workflow's landing is stored at the approval gate
 /// under: the interpreter's call carries none of an agent's, and the
 /// context an identity-less interpreter call runs under elsewhere is this.
+/// The workflow step a run's gated call is, as the worker named it: the
+/// state it claims, the step's action and its arguments' names (`None`
+/// for a repository action, whose call carries no arguments). Set for the
+/// whole of one RunRepositoryAction or RunHostAction call; a call made
+/// outside one has none, and asks.
+#[derive(Debug, Clone)]
+pub struct RunStep {
+    pub state: Option<String>,
+    pub action: String,
+    pub arg_keys: Option<Vec<String>>,
+}
+
+tokio::task_local! {
+    pub static RUN_STEP: RunStep;
+}
+
 pub(super) const LANDING_SECURITY_CONTEXT: &str = "aegis-system-operator";
 
 /// How often a landing waiting at the gate reads its request's answer.
@@ -1342,7 +1358,37 @@ impl ToolInvocationService {
     /// change on the work branch, as the run's person) or `land` (through
     /// the person's approval, F8). A refusal answers its sentence; a run
     /// holding no repository answers "this run holds no repository".
+    /// Run one of a workflow's repository actions, as the step of the run's
+    /// state `state` (the worker's claim, checked at the approval gate).
     pub async fn run_repository_action(
+        &self,
+        tenant_id: &crate::domain::tenant::TenantId,
+        run: uuid::Uuid,
+        state: Option<&str>,
+        action: &str,
+        message: Option<&str>,
+    ) -> Result<RepositoryActionAnswer, RepositoryActionError> {
+        // The wire names three repository actions shorter than the
+        // manifest does.
+        let manifest_action = match action {
+            "diff" => "repository_diff",
+            "commit" => "repository_commit",
+            "land" => "repository_land",
+            other => other,
+        };
+        RUN_STEP
+            .scope(
+                RunStep {
+                    state: state.map(str::to_string),
+                    action: manifest_action.to_string(),
+                    arg_keys: None,
+                },
+                self.repository_action_of_step(tenant_id, run, action, message),
+            )
+            .await
+    }
+
+    async fn repository_action_of_step(
         &self,
         tenant_id: &crate::domain::tenant::TenantId,
         run: uuid::Uuid,
@@ -1501,6 +1547,145 @@ impl ToolInvocationService {
     /// The profile a run carries (AEGIS ADR-140 D6): a workflow run's
     /// stored input's, else an agent execution's record's; none when its
     /// record names none or cannot be read.
+    /// How the run's registered manifest version decides this step's call
+    /// of `tool` (AEGIS ADR-164, Update of 2026-12-16, item 3). The step's
+    /// state name is the worker's claim, so it decides `unattended` only
+    /// when the run's own tenant registered the version and the named state
+    /// is an Action of the step's action with the step's arguments; anything
+    /// else is `ask`, logged when the state does not match. Never none: a
+    /// run's call never rides a person's standing choice.
+    pub(super) async fn run_approval_of_step(
+        &self,
+        tenant_id: &crate::domain::tenant::TenantId,
+        execution_id: crate::domain::execution::ExecutionId,
+        tool: &str,
+    ) -> crate::application::tool_approval_service::RunApproval {
+        use crate::application::tool_approval_service::RunApproval;
+        use crate::domain::workflow::StepApproval;
+
+        let step = RUN_STEP.try_with(Clone::clone).ok();
+        let run = match self.workflow_execution_repo.as_ref() {
+            Some(runs) => runs
+                .find_by_id_for_tenant(tenant_id, execution_id)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        let workflow = match (run.as_ref(), self.workflow_repository.as_ref()) {
+            (Some(run), Some(workflows)) => workflows
+                .find_by_id_for_tenant(tenant_id, run.workflow_id)
+                .await
+                .ok()
+                .flatten(),
+            _ => None,
+        };
+        let Some(workflow) = workflow else {
+            return RunApproval {
+                approval: StepApproval::Ask,
+                workflow_id: run
+                    .map(|run| run.workflow_id.to_string())
+                    .unwrap_or_default(),
+                version: String::new(),
+            };
+        };
+        let mut approval = RunApproval {
+            approval: StepApproval::Ask,
+            workflow_id: workflow.id.to_string(),
+            version: workflow.metadata.version.clone().unwrap_or_default(),
+        };
+        // A global workflow's version was registered by the platform, not by
+        // this tenant: no one here consented to it running unattended.
+        if &workflow.tenant_id != tenant_id {
+            return approval;
+        }
+        let Some(step) = step else {
+            return approval;
+        };
+        let Some(state) = step.state.as_deref() else {
+            tracing::warn!(
+                execution_id = %execution_id,
+                tool_name = %tool,
+                action = %step.action,
+                "A workflow step named no state: its call asks"
+            );
+            return approval;
+        };
+        let keys: Option<Vec<&str>> = step
+            .arg_keys
+            .as_ref()
+            .map(|keys| keys.iter().map(String::as_str).collect());
+        if !workflow.step_matches(state, &step.action, keys.as_deref()) {
+            tracing::warn!(
+                execution_id = %execution_id,
+                state = %state,
+                tool_name = %tool,
+                action = %step.action,
+                "A workflow step named a state that is not this call's Action in its run's manifest: its call asks"
+            );
+            return approval;
+        }
+        approval.approval = workflow.approval_of_matched_step(state);
+        approval
+    }
+
+    /// How an agent's call of `tool` is decided when the agent runs as an
+    /// Agent state of a workflow run: by the run's registered manifest
+    /// version's `spec.approvals` (AEGIS ADR-164, Update of 2026-12-16, item
+    /// 3). `None` for an execution no workflow run started, which a person's
+    /// standing choice still decides.
+    pub(super) async fn run_approval_of_agent_call(
+        &self,
+        tenant_id: &crate::domain::tenant::TenantId,
+        execution_id: crate::domain::execution::ExecutionId,
+        tool: &str,
+    ) -> Option<crate::application::tool_approval_service::RunApproval> {
+        use crate::application::tool_approval_service::RunApproval;
+        use crate::domain::workflow::StepApproval;
+
+        let execution = self
+            .execution_service
+            .get_execution_unscoped(execution_id)
+            .await
+            .ok()?;
+        let run = crate::domain::execution::ExecutionId(execution.input.workflow_execution_id?);
+        let mut approval = RunApproval {
+            approval: StepApproval::Ask,
+            workflow_id: String::new(),
+            version: String::new(),
+        };
+        let found = match self.workflow_execution_repo.as_ref() {
+            Some(runs) => runs
+                .find_by_id_for_tenant(tenant_id, run)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        let Some(found) = found else {
+            return Some(approval);
+        };
+        approval.workflow_id = found.workflow_id.to_string();
+        let workflow = match self.workflow_repository.as_ref() {
+            Some(workflows) => workflows
+                .find_by_id_for_tenant(tenant_id, found.workflow_id)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        let Some(workflow) = workflow else {
+            return Some(approval);
+        };
+        approval.version = workflow.metadata.version.clone().unwrap_or_default();
+        // A global workflow's version was registered by the platform, not by
+        // this tenant: no one here consented to it running unattended.
+        if &workflow.tenant_id == tenant_id {
+            approval.approval = workflow.approval_of_tool(tool);
+        }
+        Some(approval)
+    }
+
     pub(super) async fn profile_of_run(
         &self,
         tenant_id: &crate::domain::tenant::TenantId,
@@ -1556,6 +1741,10 @@ impl ToolInvocationService {
                         contexts: None,
                         contract: self.tool_router.approval_contract(tool),
                         profile_bounds: &[],
+                        run_approval: Some(
+                            self.run_approval_of_step(tenant_id, execution_id, tool)
+                                .await,
+                        ),
                     })
                     .await
                     .map_err(|e| RepositoryActionError::Failed(e.to_string()))?,

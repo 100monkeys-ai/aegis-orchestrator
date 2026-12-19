@@ -44,6 +44,7 @@ use crate::domain::repository::WorkflowRepository;
 use crate::domain::runtime_registry::StandardRuntimeRegistry;
 use crate::domain::tenant::TenantId;
 use crate::domain::vision::{ImageGenerationModels, NO_IMAGE_GENERATION_MODEL};
+use crate::domain::workflow::{check_registration_consent, RegistrationConsent};
 use crate::domain::workflow::{ActionNeed, StateKind, WorkflowScope};
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::workflow_parser::WorkflowParser;
@@ -72,6 +73,7 @@ pub trait RegisterWorkflowUseCase: Send + Sync {
         yaml_manifest: &str,
         force: bool,
         scope: WorkflowScope,
+        consent: &RegistrationConsent,
     ) -> Result<RegisteredWorkflow>;
 
     /// Register a new workflow from YAML manifest
@@ -101,6 +103,7 @@ pub trait RegisterWorkflowUseCase: Send + Sync {
             yaml_manifest,
             force,
             WorkflowScope::Tenant,
+            &RegistrationConsent::default(),
         )
         .await
     }
@@ -184,12 +187,18 @@ impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
         yaml_manifest: &str,
         force: bool,
         scope: WorkflowScope,
+        consent: &RegistrationConsent,
     ) -> Result<RegisteredWorkflow> {
         info!("Registering workflow from manifest (force={force})");
 
         // Step 1: Parse YAML → Workflow domain aggregate
         let mut workflow = WorkflowParser::parse_yaml(yaml_manifest)
             .map_err(|e| anyhow::anyhow!("Failed to parse workflow YAML manifest: {e}"))?;
+
+        // Step 1a: registering a version that runs calls `unattended` is the
+        // consent to them, by the tenant's authority and with each warning
+        // acknowledged (AEGIS ADR-164, Update of 2026-12-16, item 3).
+        check_registration_consent(&workflow, consent)?;
 
         // Step 1b: a model step's `model:<class>/<name>` image becomes the
         // registry's pinned image before anything is stored or sent to the
@@ -826,6 +835,7 @@ spec:
                 VALID_WORKFLOW_YAML,
                 false,
                 crate::domain::workflow::WorkflowScope::Tenant,
+                &RegistrationConsent::default(),
             )
             .await
             .unwrap();

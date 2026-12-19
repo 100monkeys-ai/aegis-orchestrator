@@ -123,6 +123,11 @@ pub struct WorkflowSpecYaml {
     /// someone who does not own this profile is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<uuid::Uuid>,
+    /// How each gated tool an Agent state's agent calls is approved in a
+    /// run: `[{tool_pattern, approval}]`, the first match deciding; a tool
+    /// no rule names asks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<crate::domain::workflow::ApprovalRule>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -187,6 +192,10 @@ pub enum StateKindYaml {
         /// blackboard when the state runs.
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         args: HashMap<String, String>,
+        /// How this state's call is approved, `unattended` or `ask` (the
+        /// default), on an action that touches the world only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<crate::domain::workflow::StepApproval>,
     },
     Human {
         prompt: String,
@@ -399,6 +408,28 @@ impl WorkflowParser {
         Self::validate_and_convert(manifest)
     }
 
+    /// `spec.approvals`, each pattern an exact tool name, `<prefix>.*` or
+    /// `*`.
+    fn checked_approvals(
+        rules: Vec<crate::domain::workflow::ApprovalRule>,
+    ) -> Result<Vec<crate::domain::workflow::ApprovalRule>, WorkflowParseError> {
+        for rule in &rules {
+            let pattern = rule.tool_pattern.as_str();
+            let name = pattern.strip_suffix(".*").unwrap_or(pattern);
+            let valid = pattern == "*"
+                || (!name.is_empty()
+                    && !name.contains('*')
+                    && !name.starts_with('.')
+                    && !name.ends_with('.'));
+            if !valid {
+                return Err(WorkflowParseError::ValidationError(format!(
+                    "spec.approvals: '{pattern}' is not a tool pattern: name one tool, every tool under a prefix as <prefix>.*, or every tool as *"
+                )));
+            }
+        }
+        Ok(rules)
+    }
+
     /// Validate manifest and convert to domain object
     fn validate_and_convert(manifest: WorkflowManifest) -> Result<Workflow, WorkflowParseError> {
         // Validate apiVersion
@@ -478,6 +509,7 @@ impl WorkflowParser {
             default_schedule: manifest.spec.default_schedule,
             repositories: manifest.spec.repositories,
             profile: manifest.spec.profile,
+            approvals: Self::checked_approvals(manifest.spec.approvals)?,
         };
 
         // Create and validate workflow
@@ -522,13 +554,27 @@ impl WorkflowParser {
             }
             // The action is a literal and its arguments are declared
             // (AEGIS ADR-142 A1, A2).
-            StateKindYaml::Action { action, args } => {
+            StateKindYaml::Action {
+                action,
+                args,
+                approval,
+            } => {
                 let action = ActionName::from_literal(&action)
                     .map_err(WorkflowParseError::ValidationError)?;
                 action
                     .check_args(&args)
                     .map_err(WorkflowParseError::ValidationError)?;
-                StateKind::Action { action, args }
+                if approval.is_some() && !action.touches_the_world() {
+                    return Err(WorkflowParseError::ValidationError(format!(
+                        "approval is declared only on an action that touches the world; {} does not",
+                        action.as_str()
+                    )));
+                }
+                StateKind::Action {
+                    action,
+                    args,
+                    approval,
+                }
             }
             StateKindYaml::Human {
                 prompt,
@@ -753,6 +799,7 @@ impl WorkflowParser {
             default_schedule: workflow.spec.default_schedule.clone(),
             repositories: workflow.spec.repositories,
             profile: workflow.spec.profile,
+            approvals: workflow.spec.approvals.clone(),
         };
 
         WorkflowManifest {
@@ -800,7 +847,12 @@ impl WorkflowParser {
                 env: env.clone(),
                 workdir: workdir.clone(),
             },
-            StateKind::Action { action, args } => StateKindYaml::Action {
+            StateKind::Action {
+                action,
+                args,
+                approval,
+            } => StateKindYaml::Action {
+                approval: *approval,
                 action: action.as_str().to_string(),
                 args: args.clone(),
             },

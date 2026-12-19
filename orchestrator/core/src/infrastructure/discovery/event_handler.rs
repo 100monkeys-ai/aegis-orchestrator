@@ -985,6 +985,7 @@ mod tests {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         };
 
         let mut wf = Workflow::new(metadata, spec).expect("valid workflow");

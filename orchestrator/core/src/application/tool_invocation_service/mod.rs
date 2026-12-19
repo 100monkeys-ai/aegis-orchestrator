@@ -146,6 +146,10 @@ pub struct ToolInvocationService {
     /// Where `aegis.workflow.promote` and `demote` record a change to or
     /// from global (AEGIS security-audits/020); `None` records nothing.
     global_scope_audit: Option<Arc<dyn crate::domain::global_scope::GlobalScopeAuditSink>>,
+    /// The team and membership stores that say who holds a team
+    /// workspace's authority to consent to its runs' unattended calls.
+    team_repo: Option<Arc<dyn crate::domain::team::TeamRepository>>,
+    membership_repo: Option<Arc<dyn crate::domain::team::MembershipRepository>>,
     /// Optional workflow execution repository for `aegis.workflow.logs` and `aegis.task.logs`.
     workflow_execution_repo: Option<Arc<dyn repository::WorkflowExecutionRepository>>,
     /// Optional workflow execution use case.

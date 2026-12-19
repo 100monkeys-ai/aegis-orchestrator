@@ -48,6 +48,23 @@ pub const IDENTITY_WARNED_TOOLS: [&str; 4] = [
     "aegis.identity.binding.delete",
 ];
 
+/// The card an agent's registration of a manifest declaring `approval:
+/// unattended` raises to its person: approving it is the consent to that one
+/// manifest, and registers it (AEGIS ADR-164, Update of 2026-12-16, item 3).
+pub const REGISTRATION_CONSENT_TOOL: &str = "aegis.workflow.register_unattended";
+
+/// Whether a person's standing choice may decide calls of `tool_name`. A
+/// registration's consent card is consent to one manifest, so no standing
+/// choice answers it and "always" is no answer to it.
+pub fn takes_standing_choice(tool_name: &str) -> bool {
+    tool_name != REGISTRATION_CONSENT_TOOL
+}
+
+/// The refusal of "always allow" or "always deny" on a registration's
+/// consent card.
+pub const CONSENT_IS_EACH_CALL: &str =
+    "this card is consent to one manifest: approve it or decline it; no standing choice answers it";
+
 /// The tools whose standing allow lets secrets change with no one asked:
 /// what every later run reads.
 pub const SECRET_WARNED_TOOLS: [&str; 2] = ["aegis.secret.write", "aegis.secret.delete"];
@@ -66,7 +83,7 @@ pub fn standing_allow_warning(tool_name: &str, in_profile: bool) -> Option<Strin
     let scope = if in_profile { " in this profile" } else { "" };
     if INFRASTRUCTURE_WARNED_TOOLS.contains(&tool_name) {
         Some(format!(
-            "This lets every future {tool_name} call{scope} run without asking you, including scheduled and workflow runs. It changes real infrastructure. We strongly advise approving each call."
+            "This lets every future {tool_name} call{scope} run without asking you, from your conversations, connected clients and agent sessions. Workflow runs follow their manifest, not this choice. It changes real infrastructure. We strongly advise approving each call."
         ))
     } else if SECRET_WARNED_TOOLS.contains(&tool_name) {
         // A secret's write or delete is a session's call only: no workflow
@@ -264,6 +281,14 @@ impl ToolApprovalPolicyEffect {
 }
 
 /// One gated tool call and what became of it (`tool_approval_requests`).
+/// The workflow version that admitted a run's call: its manifest, as
+/// registered, declared the call `unattended`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmittedBy {
+    pub workflow_id: String,
+    pub version: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolApprovalRequest {
     pub id: ToolApprovalId,
@@ -317,6 +342,11 @@ pub struct ToolApprovalRequest {
     pub contexts: Option<Value>,
     /// The policy an `auto_allowed` call matched.
     pub policy_id: Option<ToolApprovalPolicyId>,
+    /// The registered workflow version whose manifest declared an
+    /// `auto_allowed` run's call `unattended` (AEGIS ADR-164, Update of
+    /// 2026-12-16, item 3); absent for a call a person's choice decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admitted_by: Option<AdmittedBy>,
     pub status: ToolApprovalStatus,
     pub created_at: DateTime<Utc>,
     pub decided_at: Option<DateTime<Utc>>,

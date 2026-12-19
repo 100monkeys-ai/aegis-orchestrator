@@ -103,6 +103,7 @@ fn test_map_100monkeys_workflow() {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         },
     )
     .unwrap();
@@ -173,6 +174,7 @@ fn test_map_workflow_defaults_missing_version_to_one_zero_zero() {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         },
     )
     .unwrap();
@@ -230,6 +232,7 @@ fn test_spec_storage_is_mapped_to_temporal_definition() {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         },
     )
     .unwrap();
@@ -315,6 +318,7 @@ fn test_scope_mapped_to_temporal_definition() {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         },
     )
     .unwrap();
@@ -347,6 +351,7 @@ fn test_scope_mapped_to_temporal_definition() {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         },
     )
     .unwrap();

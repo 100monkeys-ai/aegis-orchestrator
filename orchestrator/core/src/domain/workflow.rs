@@ -200,6 +200,149 @@ pub struct Workflow {
 }
 
 impl Workflow {
+    /// How the call of the run's state `state` is approved (AEGIS ADR-164,
+    /// Update of 2026-12-16, item 3): that state's declared `approval`, when
+    /// it is an Action of `action` whose arguments are exactly `arg_keys`;
+    /// `ask` for anything else. A state's name is a claim the caller makes,
+    /// so a state that does not match the call never decides `unattended`.
+    pub fn approval_of_step(&self, state: &str, action: &str, arg_keys: &[&str]) -> StepApproval {
+        if self.step_matches(state, action, Some(arg_keys)) {
+            self.approval_of_matched_step(state)
+        } else {
+            StepApproval::Ask
+        }
+    }
+
+    /// Whether `state` is an Action state of this version whose action is
+    /// `action` and, when `arg_keys` is given, whose arguments are exactly
+    /// those names. A repository action's call carries no arguments, so
+    /// only its action is compared.
+    pub fn step_matches(&self, state: &str, action: &str, arg_keys: Option<&[&str]>) -> bool {
+        let Some(found) = StateName::new(state)
+            .ok()
+            .and_then(|name| self.spec.states.get(&name))
+        else {
+            return false;
+        };
+        let StateKind::Action {
+            action: declared,
+            args,
+            ..
+        } = &found.kind
+        else {
+            return false;
+        };
+        if declared.as_str() != action {
+            return false;
+        }
+        let Some(arg_keys) = arg_keys else {
+            return true;
+        };
+        let mut sent: Vec<&str> = arg_keys.to_vec();
+        sent.sort_unstable();
+        sent.dedup();
+        let mut keys: Vec<&str> = args.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        sent == keys
+    }
+
+    /// The declared approval of the Action state `state`, `ask` when it
+    /// declares none; for a state [`Self::step_matches`] has matched.
+    pub fn approval_of_matched_step(&self, state: &str) -> StepApproval {
+        StateName::new(state)
+            .ok()
+            .and_then(|name| self.spec.states.get(&name))
+            .and_then(|found| match &found.kind {
+                StateKind::Action { approval, .. } => *approval,
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// How the run's call of `tool` from an Agent state's agent is approved:
+    /// the first `spec.approvals` rule naming it, else `ask`.
+    pub fn approval_of_tool(&self, tool: &str) -> StepApproval {
+        self.spec
+            .approvals
+            .iter()
+            .find(|rule| rule.matches(tool))
+            .map(|rule| rule.approval)
+            .unwrap_or_default()
+    }
+
+    /// What this version runs unattended, as a person reads it before
+    /// consenting: each Action state declaring it, as `<state>: <action>`,
+    /// in name order, then each `spec.approvals` rule, as `agents' calls of
+    /// <pattern>`.
+    pub fn unattended_declarations(&self) -> Vec<String> {
+        let mut states: Vec<String> = self
+            .spec
+            .states
+            .iter()
+            .filter_map(|(name, state)| match &state.kind {
+                StateKind::Action {
+                    action,
+                    approval: Some(StepApproval::Unattended),
+                    ..
+                } => Some(format!("{}: {}", name.as_str(), action.as_str())),
+                _ => None,
+            })
+            .collect();
+        states.sort();
+        states.extend(
+            self.spec
+                .approvals
+                .iter()
+                .filter(|rule| rule.approval == StepApproval::Unattended)
+                .map(|rule| format!("agents' calls of {}", rule.tool_pattern)),
+        );
+        states
+    }
+
+    /// Whether any step or rule of this version declares `unattended`.
+    pub fn declares_unattended(&self) -> bool {
+        self.spec
+            .approvals
+            .iter()
+            .any(|rule| rule.approval == StepApproval::Unattended)
+            || self.spec.states.values().any(|state| {
+                matches!(
+                    state.kind,
+                    StateKind::Action {
+                        approval: Some(StepApproval::Unattended),
+                        ..
+                    }
+                )
+            })
+    }
+
+    /// The warned tools (those whose standing allow changes infrastructure)
+    /// that a run of this version calls unattended: by an unattended Action,
+    /// or an agent's call an unattended rule decides. In the warned tools'
+    /// order.
+    pub fn unattended_warned_tools(&self) -> Vec<&'static str> {
+        crate::domain::tool_approval::INFRASTRUCTURE_WARNED_TOOLS
+            .into_iter()
+            .filter(|tool| {
+                self.approval_of_tool(tool) == StepApproval::Unattended
+                    || self.spec.states.values().any(|state| match &state.kind {
+                        StateKind::Action {
+                            action,
+                            args,
+                            approval: Some(StepApproval::Unattended),
+                        } => {
+                            action.gate_tool() == Some(*tool)
+                                || (*action == ActionName::ToolCall
+                                    && args
+                                        .get("tool")
+                                        .is_none_or(|named| named == tool || named.contains("{{")))
+                        }
+                        _ => false,
+                    })
+            })
+            .collect()
+    }
+
     /// Create a new Workflow with validation
     pub fn new(metadata: WorkflowMetadata, spec: WorkflowSpec) -> Result<Self, WorkflowError> {
         // Validate: At least one state
@@ -884,6 +1027,162 @@ pub struct WorkflowSpec {
     /// refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<uuid::Uuid>,
+
+    /// How each gated tool an Agent state's agent calls is approved in a
+    /// run of this workflow, by tool pattern, the first match deciding
+    /// (AEGIS ADR-164, Update of 2026-12-16, item 3). A tool no rule
+    /// matches asks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<ApprovalRule>,
+}
+
+// AEGIS ADR-164, Update of 2026-12-16, item 3.
+/// How a workflow run's gated call is approved, as its manifest declares
+/// it: `unattended`, consented to when the manifest version was registered,
+/// or `ask`, the default, a card to the run's person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StepApproval {
+    Unattended,
+    #[default]
+    Ask,
+}
+
+impl StepApproval {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StepApproval::Unattended => "unattended",
+            StepApproval::Ask => "ask",
+        }
+    }
+}
+
+/// One entry of `spec.approvals`: the gated tools `tool_pattern` names (an
+/// exact name, `<prefix>.*` or `*`, as a node configuration's
+/// `spec.tool_capabilities` names them) and how their calls are approved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalRule {
+    pub tool_pattern: String,
+    pub approval: StepApproval,
+}
+
+impl ApprovalRule {
+    /// Whether `tool` is one of the tools this rule names.
+    pub fn matches(&self, tool: &str) -> bool {
+        match self.tool_pattern.as_str() {
+            "*" => true,
+            pattern => match pattern.strip_suffix(".*") {
+                Some(prefix) => tool
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('.')),
+                None => tool == pattern,
+            },
+        }
+    }
+}
+
+/// What a person registering a workflow version brings to its `unattended`
+/// declarations: whether they hold the tenant's authority to consent for its
+/// runs (the person in a personal tenant, an owner or admin in a team's),
+/// and the warned tools whose warning they were shown and acknowledged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegistrationConsent {
+    pub authority: bool,
+    pub acknowledged_warnings: Vec<String>,
+}
+
+impl RegistrationConsent {
+    /// The platform's own registration of its built-in workflows. A global
+    /// workflow's `unattended` never decides a tenant's run, so this
+    /// consents to nothing any tenant's run relies on.
+    pub fn platform() -> Self {
+        Self {
+            authority: true,
+            acknowledged_warnings: crate::domain::tool_approval::INFRASTRUCTURE_WARNED_TOOLS
+                .iter()
+                .map(|tool| tool.to_string())
+                .collect(),
+        }
+    }
+}
+
+impl std::error::Error for RegistrationRefusal {}
+
+/// One warning a registration must have acknowledged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegistrationWarning {
+    pub tool: String,
+    pub sentence: String,
+}
+
+/// Why a workflow version declaring `unattended` was not registered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistrationRefusal {
+    /// The registering person does not hold the tenant's authority.
+    NoAuthority(String),
+    /// The warnings not acknowledged, one per warned tool.
+    Unacknowledged(Vec<RegistrationWarning>),
+}
+
+impl std::fmt::Display for RegistrationRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RegistrationRefusal::NoAuthority(sentence) => f.write_str(sentence),
+            RegistrationRefusal::Unacknowledged(warnings) => f.write_str(
+                &warnings
+                    .iter()
+                    .map(|w| w.sentence.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+        }
+    }
+}
+
+/// The refusal of a registration declaring `unattended` by someone without
+/// the tenant's authority.
+pub const UNATTENDED_NEEDS_AUTHORITY: &str = "this workflow declares approval: unattended, which only the workspace's own person, or an owner or admin of its team, consents to: declare every step ask, or have one of them register it";
+
+/// The warning shown, at registration, before `workflow` `version` is
+/// registered with `tool` unattended.
+pub fn unattended_warning(workflow: &str, version: &str, tool: &str) -> String {
+    format!(
+        "Registering {workflow} {version} lets every run of it call {tool} without asking anyone, including scheduled and CI-started runs. It changes real infrastructure. We strongly advise declaring ask."
+    )
+}
+
+/// Whether `workflow` may be registered with the consent it brings: a
+/// version declaring no `unattended` always may; one that does needs the
+/// tenant's authority, and each warned tool it runs unattended needs its
+/// warning acknowledged.
+pub fn check_registration_consent(
+    workflow: &Workflow,
+    consent: &RegistrationConsent,
+) -> Result<(), RegistrationRefusal> {
+    if !workflow.declares_unattended() {
+        return Ok(());
+    }
+    if !consent.authority {
+        return Err(RegistrationRefusal::NoAuthority(
+            UNATTENDED_NEEDS_AUTHORITY.to_string(),
+        ));
+    }
+    let version = workflow.metadata.version.clone().unwrap_or_default();
+    let unacknowledged: Vec<RegistrationWarning> = workflow
+        .unattended_warned_tools()
+        .into_iter()
+        .filter(|tool| !consent.acknowledged_warnings.iter().any(|a| a == tool))
+        .map(|tool| RegistrationWarning {
+            sentence: unattended_warning(&workflow.metadata.name, &version, tool),
+            tool: tool.to_string(),
+        })
+        .collect();
+    if unacknowledged.is_empty() {
+        Ok(())
+    } else {
+        Err(RegistrationRefusal::Unacknowledged(unacknowledged))
+    }
 }
 
 /// The volume name by which a ContainerRun step mounts its run's repository
@@ -1119,6 +1418,11 @@ pub enum StateKind {
         /// the action's declared arguments at parse.
         #[serde(default)]
         args: HashMap<String, String>,
+
+        /// How this state's call is approved, on an action that touches the
+        /// world (AEGIS ADR-164, Update of 2026-12-16, item 3); `None` asks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<StepApproval>,
     },
 
     /// Pause for human input
@@ -1533,6 +1837,22 @@ impl ActionName {
             | ActionName::ProviderStatePlan
             | ActionName::ProviderStateApply
             | ActionName::WorkflowCreate => ActionNeed::Nothing,
+        }
+    }
+
+    /// The tool this action waits at the approval gate as, when it is one
+    /// fixed tool; `None` for an action that touches nothing, and for
+    /// `tool_call`, whose tool its `tool` argument names.
+    pub fn gate_tool(&self) -> Option<&'static str> {
+        match self {
+            ActionName::RepositoryLand => Some("aegis.git.land"),
+            ActionName::TreeLand => Some("aegis.tree.land"),
+            ActionName::ArchivePush => Some("aegis.archive.push"),
+            ActionName::HostStateApply => Some("aegis.host_state.apply"),
+            ActionName::EdgeFleetInvoke => Some("aegis.edge.fleet.invoke"),
+            ActionName::EdgeDaemonRelease => Some("aegis.edge.daemon.release"),
+            ActionName::ProviderStateApply => Some("aegis.provider_state.apply"),
+            _ => None,
         }
     }
 
@@ -2402,6 +2722,7 @@ mod tests {
                 default_schedule: None,
                 repositories: None,
                 profile: None,
+                approvals: Vec::new(),
             },
             created_at: Utc::now(),
             updated_at: None,
@@ -2440,6 +2761,7 @@ mod tests {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         };
 
         let result = Workflow::new(metadata, spec);
@@ -2484,6 +2806,7 @@ mod tests {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         };
 
         let result = Workflow::new(metadata, spec);
@@ -2541,6 +2864,7 @@ mod tests {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         };
 
         let result = Workflow::new(metadata, spec);
@@ -2608,6 +2932,7 @@ mod tests {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         };
 
         let result = Workflow::new(metadata, spec);
@@ -2669,6 +2994,7 @@ mod tests {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         };
 
         let result = Workflow::new(metadata, spec);
@@ -2715,6 +3041,7 @@ mod tests {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_err());
@@ -2762,6 +3089,7 @@ mod tests {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_err());
@@ -2809,6 +3137,7 @@ mod tests {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_ok());
@@ -2851,6 +3180,7 @@ mod tests {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_ok());
@@ -2898,6 +3228,7 @@ mod tests {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         };
 
         let workflow = Workflow::new(metadata, spec).expect("valid workflow");
@@ -2951,6 +3282,7 @@ mod tests {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         };
 
         let workflow = Workflow::new(metadata, spec).expect("valid workflow");

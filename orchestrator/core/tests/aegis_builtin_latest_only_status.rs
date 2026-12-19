@@ -103,7 +103,13 @@ async fn register(
         Arc::new(InMemoryAgentRepository::new()),
     );
     let registered = use_case
-        .register_workflow_for_tenant(tenant, &workflow_yaml(name, version), true, scope)
+        .register_workflow_for_tenant(
+            tenant,
+            &workflow_yaml(name, version),
+            true,
+            scope,
+            &aegis_orchestrator_core::domain::workflow::RegistrationConsent::default(),
+        )
         .await
         .expect("the workflow registers");
     WorkflowId(uuid::Uuid::parse_str(&registered.workflow_id).unwrap())

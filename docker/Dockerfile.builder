@@ -27,14 +27,13 @@ COPY aegis-orchestrator/cli/Cargo.toml ./aegis-orchestrator/cli/
 COPY aegis-orchestrator/orchestrator/core/Cargo.toml ./aegis-orchestrator/orchestrator/core/
 COPY aegis-orchestrator/orchestrator/swarm/Cargo.toml ./aegis-orchestrator/orchestrator/swarm/
 COPY aegis-orchestrator/sdks/Cargo.toml ./aegis-orchestrator/sdks/
-COPY aegis-proto ./aegis-proto
+COPY aegis-orchestrator/vendor/aegis-proto ./aegis-orchestrator/vendor/aegis-proto
 
 # Download all crates (cached if Cargo.lock is unchanged)
 RUN cd aegis-orchestrator && cargo fetch --locked
 
 # Now copy the full source tree
 COPY aegis-orchestrator ./aegis-orchestrator
-COPY aegis-proto ./aegis-proto
 
 # Build for real
 RUN cd aegis-orchestrator && cargo build --release --bin aegis --locked

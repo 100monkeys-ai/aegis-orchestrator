@@ -355,6 +355,7 @@ async fn gate_declaring(
         contexts: None,
         contract,
         profile_bounds: &[],
+        run_approval: None,
     })
     .await
     .expect("gate")
@@ -695,6 +696,7 @@ fn request_in(conversation: Option<&str>) -> ToolApprovalRequest {
         result: None,
         error: None,
         profile_bounds: Vec::new(),
+        admitted_by: None,
     }
 }
 
@@ -909,6 +911,7 @@ async fn a_gated_call_of_a_scheduled_run_stores_its_schedule_and_reads_its_name(
                 contexts: None,
                 contract: contract(),
                 profile_bounds: &[],
+                run_approval: None,
             })
             .await
             .expect("gate");
@@ -1009,6 +1012,7 @@ async fn gate_for(svc: &ToolApprovalService, sub: &str, args: &Value) -> GateOut
         contexts: None,
         contract: contract(),
         profile_bounds: &[],
+        run_approval: None,
     })
     .await
     .expect("gate")
@@ -1446,6 +1450,7 @@ async fn a_refused_seal_stores_nothing() {
             contexts: None,
             contract: contract(),
             profile_bounds: &[],
+            run_approval: None,
         })
         .await;
     let rows: i64 = sqlx::query("SELECT count(*) AS n FROM tool_approval_requests")
@@ -1603,6 +1608,7 @@ async fn a_call_matching_a_deny_policy_is_stored_auto_denied() {
             contexts: None,
             contract: contract(),
             profile_bounds: &[],
+            run_approval: None,
         })
         .await
     {

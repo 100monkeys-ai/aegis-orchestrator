@@ -444,7 +444,7 @@ impl TemporalWorkflowMapper {
 
             // The worker dispatches on `action` and renders `args`
             // (AEGIS ADR-142 A7).
-            StateKind::Action { action, args } => Ok(TemporalWorkflowState {
+            StateKind::Action { action, args, .. } => Ok(TemporalWorkflowState {
                 kind: "Action".to_string(),
                 agent: None,
                 input: None,
@@ -1177,6 +1177,7 @@ mod tests {
                 default_schedule: None,
                 repositories: None,
                 profile: None,
+                approvals: Vec::new(),
             },
         )
         .unwrap();
@@ -1243,6 +1244,7 @@ mod tests {
                 default_schedule: None,
                 repositories: None,
                 profile: None,
+                approvals: Vec::new(),
             },
         )
         .unwrap();
@@ -1314,6 +1316,7 @@ mod tests {
                 default_schedule: None,
                 repositories: None,
                 profile: None,
+                approvals: Vec::new(),
             },
         )
         .unwrap();
@@ -1369,6 +1372,7 @@ mod tests {
                 default_schedule: None,
                 repositories: None,
                 profile: None,
+                approvals: Vec::new(),
             },
         )
         .unwrap();

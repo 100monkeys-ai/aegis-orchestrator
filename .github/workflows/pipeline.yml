@@ -29,15 +29,12 @@ jobs:
     name: Format
     runs-on: ubuntu-22.04
     steps:
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3),
+      # rendered on the mirror as a gitlink: checking out the submodule brings the cut.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: aegis-orchestrator
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
-          path: aegis-proto
+          submodules: true
 
       - name: Install dependencies
         run: |
@@ -64,15 +61,12 @@ jobs:
     name: Clippy
     runs-on: ubuntu-22.04
     steps:
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3),
+      # rendered on the mirror as a gitlink: checking out the submodule brings the cut.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: aegis-orchestrator
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
-          path: aegis-proto
+          submodules: true
 
       - name: Install dependencies
         run: |
@@ -120,15 +114,12 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     steps:
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3),
+      # rendered on the mirror as a gitlink: checking out the submodule brings the cut.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: aegis-orchestrator
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
-          path: aegis-proto
+          submodules: true
 
       - name: "Disk: at the start"
         if: always()
@@ -268,15 +259,12 @@ jobs:
     env:
       RUSTDOCFLAGS: "--cfg docsrs -D warnings"
     steps:
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3),
+      # rendered on the mirror as a gitlink: checking out the submodule brings the cut.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: aegis-orchestrator
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
-          path: aegis-proto
+          submodules: true
 
       - name: Install dependencies
         run: |
@@ -357,17 +345,12 @@ jobs:
       - name: Ensure TMPDIR
         run: mkdir -p /home/runner/_work/_tmp
 
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: aegis-orchestrator
           clean: false
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
-          path: aegis-proto
-          clean: false
+          submodules: true
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -411,17 +394,12 @@ jobs:
       - name: Ensure TMPDIR
         run: mkdir -p /home/runner/_work/_tmp
 
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: aegis-orchestrator
           clean: false
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
-          path: aegis-proto
-          clean: false
+          submodules: true
 
       - name: Download release binary
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

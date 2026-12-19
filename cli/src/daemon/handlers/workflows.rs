@@ -34,6 +34,35 @@ pub(crate) struct RegisterWorkflowQuery {
     force: bool,
     /// Optional workflow scope override (user, tenant, global). Default: tenant.
     scope: Option<String>,
+    /// The warned tools whose warning the registering person was shown and
+    /// acknowledged, comma-separated, for a version that runs them
+    /// `unattended` (AEGIS ADR-164, Update of 2026-12-16, item 3).
+    #[serde(default)]
+    acknowledged_warnings: Option<String>,
+}
+
+/// Whether the registering person holds the authority of `tenant` to
+/// consent to its runs' unattended calls: the person of their own personal
+/// tenant, an owner or admin of a team's, an operator. Anyone else, and any
+/// caller this cannot tell, does not.
+async fn registration_authority(
+    state: &AppState,
+    identity: Option<&UserIdentity>,
+    tenant: &TenantId,
+) -> bool {
+    let Some(identity) = identity else {
+        return false;
+    };
+    if is_operator(Some(identity)) {
+        return true;
+    }
+    aegis_orchestrator_core::application::registration_authority::holds_registration_authority(
+        state.team_repo.as_deref(),
+        state.membership_repo.as_deref(),
+        &identity.sub,
+        tenant,
+    )
+    .await
 }
 
 /// POST /v1/workflows/temporal/register - Register a workflow with Temporal
@@ -124,9 +153,26 @@ pub(crate) async fn register_temporal_workflow_handler(
     )
     .await?;
 
+    let consent = aegis_orchestrator_core::domain::workflow::RegistrationConsent {
+        authority: registration_authority(
+            &state,
+            identity.as_ref().map(|identity| &identity.0),
+            &tenant_id,
+        )
+        .await,
+        acknowledged_warnings: query
+            .acknowledged_warnings
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|tool| !tool.is_empty())
+            .map(str::to_string)
+            .collect(),
+    };
     match state
         .register_workflow_use_case
-        .register_workflow_for_tenant(&tenant_id, &body, query.force, scope.clone())
+        .register_workflow_for_tenant(&tenant_id, &body, query.force, scope.clone(), &consent)
         .await
     {
         Ok(res) => {
@@ -141,13 +187,40 @@ pub(crate) async fn register_temporal_workflow_handler(
             }
             Ok((StatusCode::OK, Json(res)).into_response())
         }
-        Err(e) => Ok((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": format!("Failed to register workflow: {}", e)
-            })),
-        )
-            .into_response()),
+        Err(e) => {
+            use aegis_orchestrator_core::domain::workflow::RegistrationRefusal;
+            match e.downcast_ref::<RegistrationRefusal>() {
+                Some(RegistrationRefusal::NoAuthority(sentence)) => {
+                    return Ok((
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "error": "unattended_needs_authority",
+                            "message": sentence,
+                        })),
+                    )
+                        .into_response())
+                }
+                Some(RegistrationRefusal::Unacknowledged(warnings)) => {
+                    return Ok((
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "error": "standing_allow_warning",
+                            "message": e.to_string(),
+                            "warnings": warnings,
+                        })),
+                    )
+                        .into_response())
+                }
+                None => {}
+            }
+            Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Failed to register workflow: {}", e)
+                })),
+            )
+                .into_response())
+        }
     }
 }
 

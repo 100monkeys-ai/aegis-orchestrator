@@ -896,7 +896,7 @@ spec:
         let id = run.id;
         tokio::spawn(async move {
             service
-                .run_repository_action(&tenant, id, "land", None)
+                .run_repository_action(&tenant, id, None, "land", None)
                 .await
         })
     }
@@ -1117,7 +1117,7 @@ async fn a_landing_from_a_seaweedfs_volume_on_a_tag_is_refused_before_any_push()
     }
     let answer = fx
         .service
-        .run_repository_action(&fx.tenant, run.id, "land", None)
+        .run_repository_action(&fx.tenant, run.id, None, "land", None)
         .await
         .unwrap_or_else(|e| panic!("the landing step failed: {e}"));
     assert_eq!(answer.sentence.as_deref(), Some(NOT_A_BRANCH));
