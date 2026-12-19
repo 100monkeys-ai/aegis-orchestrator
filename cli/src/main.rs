@@ -230,6 +230,14 @@ enum Commands {
         command: FuseDaemonCommand,
     },
 
+    /// The network layer's sidecar on a host-process node: forwards a
+    /// run's connections to the orchestrator (started by the orchestrator)
+    #[command(name = "nal-forward", hide = true)]
+    NalForward {
+        #[command(flatten)]
+        args: commands::nal_forward::NalForwardArgs,
+    },
+
     /// Update AEGIS database
     #[command(name = "update")]
     Update {
@@ -410,6 +418,7 @@ async fn main() -> Result<()> {
         Some(Commands::FuseDaemon { command }) => {
             commands::fuse_daemon::handle_command(command, cli.output).await
         }
+        Some(Commands::NalForward { args }) => commands::nal_forward::run(args).await,
         Some(Commands::Update { command }) => {
             commands::update::execute(command, cli.config, cli.output).await
         }

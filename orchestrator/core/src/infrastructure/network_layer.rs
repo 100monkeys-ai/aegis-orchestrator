@@ -1,5 +1,11 @@
 //! Run networks on a Docker-API engine, Docker or Podman (AEGIS ADR-169 D8).
 
+pub mod dns;
+pub mod forwarder;
+pub mod nal;
+pub mod proxy_protocol;
+pub mod tls;
+
 use crate::domain::network_layer::{RunNetwork, RunNetworkError, RunNetworkProvider};
 use bollard::models::{HostConfig, NetworkCreateRequest};
 use bollard::Docker;
