@@ -99,6 +99,11 @@ const REGISTRY_REFERENCE: &str = "a reference (`env:NAME` or `secret:engine/path
 /// `(type, field, reason)`. The type is the struct, or `Enum::Variant`.
 const SECRET_FIELD_EXEMPTIONS: &[(&str, &str, &str)] = &[
     (
+        "SecretInjection",
+        "secret",
+        "a ((secret.PATH#FIELD)) reference the network layer reads from the vault (AEGIS ADR-169 D3), not the secret's value",
+    ),
+    (
         "OAuthTokenResponse",
         "token_type",
         "the token's type name (\"bearer\"), not a token",

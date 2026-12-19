@@ -1,0 +1,781 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! # The network policy (AEGIS ADR-169 D1, D4, D5)
+//!
+//! What a workload may reach through the network layer: a list of egress
+//! rules and a list of peer rules. One type serves an agent's
+//! `spec.security.network`, a ContainerRun or ParallelContainerRun state's
+//! `network` and a workflow's `spec.network`.
+//!
+//! A policy only admits. No policy, or `egress: []`, admits nothing. A
+//! policy is validated when it is read: every refusal of D1 is its own
+//! sentence, so a manifest that cannot be honoured is refused at
+//! registration and never at run time.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::net::IpAddr;
+
+/// A workload's network policy (ADR-169 D1).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(try_from = "NetworkPolicySpec", into = "NetworkPolicySpec")]
+pub struct NetworkPolicy {
+    pub egress: Vec<EgressRule>,
+    pub peers: Vec<PeerRule>,
+}
+
+/// One rule that admits connections out of the run (ADR-169 D1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "EgressRuleSpec", into = "EgressRuleSpec")]
+pub struct EgressRule {
+    pub target: EgressTarget,
+    /// The ports admitted. Empty only for a preset, whose hosts are on 443.
+    pub ports: Vec<u16>,
+    /// The frontend that serves the rule. `None` only for a preset and for
+    /// `any_public_host`.
+    pub protocol: Option<Protocol>,
+    pub tls: TlsMode,
+    /// Method and path prefixes, only with `tls: terminate` (D3).
+    pub paths: Vec<PathRule>,
+    /// A vault secret the network layer adds as a header, only with
+    /// `tls: terminate` (D3).
+    pub inject: Option<SecretInjection>,
+}
+
+/// What an egress rule admits.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum EgressTarget {
+    Host(HostPattern),
+    /// A named, operator-maintained list of hosts (D5).
+    Preset(String),
+    /// Any public host on the rule's ports, where the run's security context
+    /// allows it (D1 rule 3, D2, D10).
+    AnyPublicHost,
+}
+
+/// A host an egress rule names.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HostPattern {
+    /// An exact name, lower case.
+    Exact(String),
+    /// `*.<suffix>`: exactly one label before `suffix`.
+    Wildcard(String),
+    /// An address, which only an operator's preset may name (D1 rule 2).
+    Address(IpAddr),
+}
+
+/// Which frontend serves a rule (ADR-169 D1 rule 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    /// A TLS stream, routed by SNI and passed through.
+    Tls,
+    /// Plain or terminated HTTP.
+    Http,
+    /// An opaque stream to one declared host per port.
+    Tcp,
+    /// A stream to one declared host, for SSH.
+    Ssh,
+}
+
+/// Whether the network layer reads a TLS stream's plaintext (ADR-169 D3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TlsMode {
+    #[default]
+    Passthrough,
+    Terminate,
+}
+
+/// A method and path prefix a terminated HTTP rule admits (ADR-169 D3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PathRule {
+    /// `None` admits every method.
+    pub method: Option<String>,
+    pub prefix: String,
+}
+
+/// A vault secret added to each request as a header (ADR-169 D3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretInjection {
+    pub header: String,
+    /// A `((secret.PATH#FIELD))` reference.
+    pub secret: String,
+}
+
+/// Another container of the same run a workload may reach (ADR-169 D6).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerRule {
+    pub service: String,
+    pub ports: Vec<u16>,
+}
+
+// ─── Reading and validation (D1 rule 5) ─────────────────────────────────────
+
+/// A policy as a manifest writes it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkPolicySpec {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress: Vec<EgressRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<PeerRule>,
+}
+
+/// An egress rule as a manifest writes it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressRuleSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub any_public_host: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<Protocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TlsMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inject: Option<SecretInjection>,
+}
+
+impl TryFrom<NetworkPolicySpec> for NetworkPolicy {
+    type Error = String;
+
+    fn try_from(spec: NetworkPolicySpec) -> Result<Self, String> {
+        let policy = NetworkPolicy {
+            egress: spec.egress,
+            peers: spec.peers,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+}
+
+impl From<NetworkPolicy> for NetworkPolicySpec {
+    fn from(policy: NetworkPolicy) -> Self {
+        NetworkPolicySpec {
+            egress: policy.egress,
+            peers: policy.peers,
+        }
+    }
+}
+
+impl TryFrom<EgressRuleSpec> for EgressRule {
+    type Error = String;
+
+    fn try_from(spec: EgressRuleSpec) -> Result<Self, String> {
+        let targets = [
+            spec.host.is_some(),
+            spec.preset.is_some(),
+            spec.any_public_host.is_some(),
+        ]
+        .iter()
+        .filter(|named| **named)
+        .count();
+        if targets != 1 {
+            return Err(
+                "an egress rule names exactly one of host, preset or any_public_host".to_string(),
+            );
+        }
+        if let Some(name) = spec.preset {
+            if !spec.ports.is_empty()
+                || spec.protocol.is_some()
+                || spec.tls.is_some()
+                || !spec.paths.is_empty()
+                || spec.inject.is_some()
+            {
+                return Err(format!(
+                    "preset {name}: a preset names its own hosts, on 443 tls; give it nothing else"
+                ));
+            }
+            if !is_label(&name) {
+                return Err(format!("preset {name:?} is not a preset name"));
+            }
+            return Ok(EgressRule {
+                target: EgressTarget::Preset(name),
+                ports: Vec::new(),
+                protocol: None,
+                tls: TlsMode::Passthrough,
+                paths: Vec::new(),
+                inject: None,
+            });
+        }
+        if let Some(any) = spec.any_public_host {
+            if !any {
+                return Err(
+                    "any_public_host: false admits nothing; remove the rule instead".to_string(),
+                );
+            }
+            if spec.protocol.is_some()
+                || spec.tls.is_some()
+                || !spec.paths.is_empty()
+                || spec.inject.is_some()
+            {
+                return Err(
+                    "any_public_host takes ports and nothing else; every connection under it is passed through"
+                        .to_string(),
+                );
+            }
+            let ports = checked_ports(&spec.ports, "any_public_host")?;
+            return Ok(EgressRule {
+                target: EgressTarget::AnyPublicHost,
+                ports,
+                protocol: None,
+                tls: TlsMode::Passthrough,
+                paths: Vec::new(),
+                inject: None,
+            });
+        }
+        let raw = spec.host.unwrap_or_default();
+        let host = parse_host(&raw)?;
+        let Some(protocol) = spec.protocol else {
+            return Err(format!(
+                "egress rule for {raw}: name its protocol: tls, http, tcp or ssh"
+            ));
+        };
+        let ports = checked_ports(&spec.ports, &raw)?;
+        let tls = spec.tls.unwrap_or_default();
+        if tls == TlsMode::Terminate && protocol != Protocol::Http {
+            return Err(format!(
+                "egress rule for {raw}: tls: terminate serves protocol http only"
+            ));
+        }
+        if !spec.paths.is_empty() && tls != TlsMode::Terminate {
+            return Err(format!(
+                "egress rule for {raw}: paths need tls: terminate; the network layer cannot read a path it passes through"
+            ));
+        }
+        if spec.inject.is_some() && tls != TlsMode::Terminate {
+            return Err(format!(
+                "egress rule for {raw}: inject needs tls: terminate; the network layer cannot add a header it passes through"
+            ));
+        }
+        if matches!(protocol, Protocol::Tcp | Protocol::Ssh)
+            && matches!(host, HostPattern::Wildcard(_))
+        {
+            return Err(format!(
+                "egress rule for {raw}: a {} rule names one host; a wildcard has no single host to splice to",
+                protocol.as_str()
+            ));
+        }
+        let paths = spec
+            .paths
+            .iter()
+            .map(|p| parse_path_rule(&raw, p))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(inject) = &spec.inject {
+            if inject.header.trim().is_empty() || inject.secret.trim().is_empty() {
+                return Err(format!(
+                    "egress rule for {raw}: inject names a header and a ((secret.PATH#FIELD))"
+                ));
+            }
+        }
+        Ok(EgressRule {
+            target: EgressTarget::Host(host),
+            ports,
+            protocol: Some(protocol),
+            tls,
+            paths,
+            inject: spec.inject,
+        })
+    }
+}
+
+impl From<EgressRule> for EgressRuleSpec {
+    fn from(rule: EgressRule) -> Self {
+        let mut spec = EgressRuleSpec {
+            ports: rule.ports,
+            protocol: rule.protocol,
+            tls: (rule.tls == TlsMode::Terminate).then_some(TlsMode::Terminate),
+            paths: rule.paths.iter().map(PathRule::to_string).collect(),
+            inject: rule.inject,
+            ..Default::default()
+        };
+        match rule.target {
+            EgressTarget::Host(host) => spec.host = Some(host.to_string()),
+            EgressTarget::Preset(name) => spec.preset = Some(name),
+            EgressTarget::AnyPublicHost => spec.any_public_host = Some(true),
+        }
+        spec
+    }
+}
+
+impl NetworkPolicy {
+    /// The policy that admits nothing (R2).
+    pub fn deny_all() -> Self {
+        Self::default()
+    }
+
+    /// Read a policy from its manifest form, with D1's refusals.
+    pub fn from_spec(spec: NetworkPolicySpec) -> Result<Self, String> {
+        Self::try_from(spec)
+    }
+
+    /// True when the policy admits no egress and no peer.
+    pub fn is_empty(&self) -> bool {
+        self.egress.is_empty() && self.peers.is_empty()
+    }
+
+    /// The refusals that span rules: one host per raw TCP port (D4) and
+    /// peer rules that name a service and its ports (D6).
+    fn validate(&self) -> Result<(), String> {
+        let mut raw_ports: BTreeMap<u16, &HostPattern> = BTreeMap::new();
+        for rule in &self.egress {
+            let (EgressTarget::Host(host), Some(Protocol::Tcp | Protocol::Ssh)) =
+                (&rule.target, rule.protocol)
+            else {
+                continue;
+            };
+            for port in &rule.ports {
+                match raw_ports.get(port) {
+                    Some(other) if *other != host => {
+                        return Err(format!(
+                            "ports {port} of {other} and {host}: a run reaches one host per raw TCP port; use tls where the client supports it"
+                        ));
+                    }
+                    _ => {
+                        raw_ports.insert(*port, host);
+                    }
+                }
+            }
+        }
+        for peer in &self.peers {
+            if !is_label(&peer.service) {
+                return Err(format!(
+                    "peer {:?}: name the run's service by its name",
+                    peer.service
+                ));
+            }
+            checked_ports(&peer.ports, &format!("peer {}", peer.service))?;
+        }
+        Ok(())
+    }
+
+    /// The policy a state runs under: the workflow's `spec.network` when the
+    /// state declares none, the state's own when the workflow declares none,
+    /// and otherwise the state's, refused when any of its rules is wider
+    /// than the workflow's (D1: a state may narrow, never widen).
+    pub fn for_state(
+        workflow: Option<&NetworkPolicy>,
+        state_name: &str,
+        state: Option<&NetworkPolicy>,
+    ) -> Result<NetworkPolicy, String> {
+        match (workflow, state) {
+            (None, None) => Ok(NetworkPolicy::deny_all()),
+            (Some(workflow), None) => Ok(workflow.clone()),
+            (None, Some(state)) => Ok(state.clone()),
+            (Some(workflow), Some(state)) => {
+                if let Some(rule) = state.egress.iter().find(|r| !workflow.admits_rule(r)) {
+                    return Err(format!(
+                        "state {state_name}'s egress rule {rule} is wider than the workflow's spec.network; a state may narrow it, never widen it"
+                    ));
+                }
+                if let Some(peer) = state.peers.iter().find(|p| !workflow.admits_peer(p)) {
+                    return Err(format!(
+                        "state {state_name}'s peer rule {peer} is wider than the workflow's spec.network; a state may narrow it, never widen it"
+                    ));
+                }
+                Ok(state.clone())
+            }
+        }
+    }
+
+    /// True when some rule of this policy admits everything `rule` admits.
+    pub fn admits_rule(&self, rule: &EgressRule) -> bool {
+        self.egress.iter().any(|wider| wider.covers(rule))
+    }
+
+    /// True when some peer rule of this policy admits everything `peer` does.
+    pub fn admits_peer(&self, peer: &PeerRule) -> bool {
+        self.peers.iter().any(|wider| {
+            wider.service == peer.service && peer.ports.iter().all(|p| wider.ports.contains(p))
+        })
+    }
+
+    /// The policy with each preset replaced by its hosts on 443 `tls` (D5),
+    /// and the expansion, for the run's start event. A preset the catalogue
+    /// does not hold is refused, naming it.
+    pub fn expand_presets(
+        &self,
+        catalog: &PresetCatalog,
+    ) -> Result<(NetworkPolicy, Vec<PresetExpansion>), String> {
+        let mut egress = Vec::with_capacity(self.egress.len());
+        let mut expansions = Vec::new();
+        for rule in &self.egress {
+            let EgressTarget::Preset(name) = &rule.target else {
+                egress.push(rule.clone());
+                continue;
+            };
+            let hosts = catalog.hosts(name).ok_or_else(|| {
+                format!(
+                    "preset {name} is not one of this node's presets: {}",
+                    catalog.names().join(", ")
+                )
+            })?;
+            for host in hosts {
+                egress.push(EgressRule {
+                    target: EgressTarget::Host(host.clone()),
+                    ports: vec![443],
+                    protocol: Some(Protocol::Tls),
+                    tls: TlsMode::Passthrough,
+                    paths: Vec::new(),
+                    inject: None,
+                });
+            }
+            expansions.push(PresetExpansion {
+                preset: name.clone(),
+                hosts: hosts.iter().map(HostPattern::to_string).collect(),
+            });
+        }
+        Ok((
+            NetworkPolicy {
+                egress,
+                peers: self.peers.clone(),
+            },
+            expansions,
+        ))
+    }
+}
+
+impl EgressRule {
+    /// True when this rule admits every connection `narrower` admits.
+    pub fn covers(&self, narrower: &EgressRule) -> bool {
+        let ports = narrower.ports.iter().all(|p| self.ports.contains(p));
+        match (&self.target, &narrower.target) {
+            (EgressTarget::AnyPublicHost, EgressTarget::Preset(_)) => self.ports.contains(&443),
+            (EgressTarget::AnyPublicHost, EgressTarget::Host(HostPattern::Address(_))) => false,
+            (EgressTarget::AnyPublicHost, _) => ports && narrower.tls == TlsMode::Passthrough,
+            (EgressTarget::Preset(a), EgressTarget::Preset(b)) => a == b,
+            (EgressTarget::Host(wide), EgressTarget::Host(narrow)) => {
+                ports
+                    && self.protocol == narrower.protocol
+                    && self.tls == narrower.tls
+                    && (narrower.inject.is_none() || narrower.inject == self.inject)
+                    // No paths admits every path; a narrower rule with
+                    // none is then wider than one that names some.
+                    && (self.paths.is_empty()
+                        || (!narrower.paths.is_empty()
+                            && narrower
+                                .paths
+                                .iter()
+                                .all(|p| self.paths.iter().any(|w| w.covers(p)))))
+                    && wide.covers(narrow)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl HostPattern {
+    /// True when this pattern matches every name `narrower` matches.
+    pub fn covers(&self, narrower: &HostPattern) -> bool {
+        match (self, narrower) {
+            (a, b) if a == b => true,
+            (HostPattern::Wildcard(_), HostPattern::Exact(name)) => self.matches(name),
+            _ => false,
+        }
+    }
+
+    /// True when `name` is this pattern's host: case-insensitive, and a
+    /// wildcard matches exactly one label before its suffix.
+    pub fn matches(&self, name: &str) -> bool {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        match self {
+            HostPattern::Exact(host) => *host == name,
+            HostPattern::Wildcard(suffix) => name
+                .strip_suffix(suffix.as_str())
+                .and_then(|head| head.strip_suffix('.'))
+                .is_some_and(|label| !label.is_empty() && !label.contains('.')),
+            HostPattern::Address(_) => false,
+        }
+    }
+}
+
+impl PathRule {
+    /// True when this rule admits every request `narrower` admits.
+    pub fn covers(&self, narrower: &PathRule) -> bool {
+        (self.method.is_none() || self.method == narrower.method)
+            && narrower.prefix.starts_with(&self.prefix)
+    }
+
+    /// True when a request of `method` to `path` is admitted.
+    pub fn admits(&self, method: &str, path: &str) -> bool {
+        self.method
+            .as_deref()
+            .is_none_or(|m| m.eq_ignore_ascii_case(method))
+            && path.starts_with(&self.prefix)
+    }
+}
+
+impl Protocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Protocol::Tls => "tls",
+            Protocol::Http => "http",
+            Protocol::Tcp => "tcp",
+            Protocol::Ssh => "ssh",
+        }
+    }
+}
+
+impl fmt::Display for HostPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HostPattern::Exact(host) => f.write_str(host),
+            HostPattern::Wildcard(suffix) => write!(f, "*.{suffix}"),
+            HostPattern::Address(address) => write!(f, "{address}"),
+        }
+    }
+}
+
+impl fmt::Display for PathRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.method {
+            Some(method) => write!(f, "{method} {}", self.prefix),
+            None => f.write_str(&self.prefix),
+        }
+    }
+}
+
+impl fmt::Display for EgressRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ports = self
+            .ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        match &self.target {
+            EgressTarget::Preset(name) => write!(f, "preset {name}"),
+            EgressTarget::AnyPublicHost => write!(f, "any public host on {ports}"),
+            EgressTarget::Host(host) => {
+                write!(f, "{host}:{ports}")?;
+                if let Some(protocol) = self.protocol {
+                    write!(f, " {}", protocol.as_str())?;
+                }
+                if self.tls == TlsMode::Terminate {
+                    f.write_str(" terminated")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl fmt::Display for PeerRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ports = self
+            .ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        write!(f, "{}:{ports}", self.service)
+    }
+}
+
+fn checked_ports(ports: &[u16], what: &str) -> Result<Vec<u16>, String> {
+    if ports.is_empty() {
+        return Err(format!("egress rule for {what}: name its ports"));
+    }
+    if ports.contains(&0) {
+        return Err(format!("egress rule for {what}: port 0 is not a port"));
+    }
+    let mut ports = ports.to_vec();
+    ports.sort_unstable();
+    ports.dedup();
+    Ok(ports)
+}
+
+/// A DNS label: 1 to 63 of `a-z`, `0-9` and `-`, not starting or ending
+/// with `-`.
+fn is_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+}
+
+fn is_host_name(name: &str) -> bool {
+    name.len() <= 253 && name.split('.').all(is_label)
+}
+
+/// A host as a manifest names it (D1 rules 2 and 3).
+pub fn parse_host(raw: &str) -> Result<HostPattern, String> {
+    let host = raw.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return Err("an egress rule's host is empty".to_string());
+    }
+    if host == "*" {
+        return Err(
+            "egress host \"*\" admits every host: write any_public_host: true with explicit ports"
+                .to_string(),
+        );
+    }
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if unbracketed.parse::<IpAddr>().is_ok() {
+        return Err(format!(
+            "egress host {raw} is an address: declare the host's name; the NAL resolves it"
+        ));
+    }
+    if let Some(suffix) = host.strip_prefix("*.") {
+        if suffix.contains('*') || !is_host_name(suffix) {
+            return Err(format!(
+                "egress host {raw}: a wildcard covers exactly one leading label, as *.example.com"
+            ));
+        }
+        return Ok(HostPattern::Wildcard(suffix.to_string()));
+    }
+    if host.contains('*') {
+        return Err(format!(
+            "egress host {raw}: a wildcard covers exactly one leading label, as *.example.com"
+        ));
+    }
+    if !is_host_name(&host) {
+        return Err(format!("egress host {raw} is not a host name"));
+    }
+    Ok(HostPattern::Exact(host))
+}
+
+fn parse_path_rule(host: &str, raw: &str) -> Result<PathRule, String> {
+    let (method, prefix) = match raw.split_once(' ') {
+        Some((method, prefix)) => (Some(method.trim().to_ascii_uppercase()), prefix.trim()),
+        None => (None, raw.trim()),
+    };
+    if !prefix.starts_with('/') {
+        return Err(format!(
+            "egress rule for {host}: path {raw:?} is a path prefix starting with /, optionally after a method"
+        ));
+    }
+    if method
+        .as_deref()
+        .is_some_and(|m| m.is_empty() || !m.bytes().all(|b| b.is_ascii_uppercase()))
+    {
+        return Err(format!(
+            "egress rule for {host}: path {raw:?} names a method that is not one"
+        ));
+    }
+    Ok(PathRule {
+        method,
+        prefix: prefix.to_string(),
+    })
+}
+
+// ─── Presets (D5) ───────────────────────────────────────────────────────────
+
+/// The built-in presets: each a registry's exact hosts, on 443 `tls`.
+pub const BUILT_IN_PRESETS: &[(&str, &[&str])] = &[
+    ("npm", &["registry.npmjs.org"]),
+    (
+        "crates",
+        &["index.crates.io", "static.crates.io", "crates.io"],
+    ),
+    ("pypi", &["pypi.org", "files.pythonhosted.org"]),
+    ("go", &["proxy.golang.org", "sum.golang.org"]),
+    ("rubygems", &["rubygems.org", "index.rubygems.org"]),
+    ("maven", &["repo.maven.apache.org", "repo1.maven.org"]),
+    ("ghcr", &["ghcr.io", "pkg-containers.githubusercontent.com"]),
+    (
+        "docker-hub",
+        &[
+            "registry-1.docker.io",
+            "auth.docker.io",
+            "production.cloudflare.docker.com",
+        ],
+    ),
+    ("apt-debian", &["deb.debian.org", "security.debian.org"]),
+    ("apk-alpine", &["dl-cdn.alpinelinux.org"]),
+];
+
+/// One preset's expansion, recorded in the run's start event (D5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetExpansion {
+    pub preset: String,
+    pub hosts: Vec<String>,
+}
+
+/// A node's presets: the built-ins, with the operator's
+/// `spec.network_layer.presets` added or replacing them by name.
+#[derive(Debug, Clone)]
+pub struct PresetCatalog {
+    presets: BTreeMap<String, Vec<HostPattern>>,
+}
+
+impl Default for PresetCatalog {
+    fn default() -> Self {
+        Self::built_in()
+    }
+}
+
+impl PresetCatalog {
+    /// The built-in presets alone.
+    pub fn built_in() -> Self {
+        let presets = BUILT_IN_PRESETS
+            .iter()
+            .map(|(name, hosts)| {
+                (
+                    name.to_string(),
+                    hosts
+                        .iter()
+                        .map(|h| HostPattern::Exact(h.to_string()))
+                        .collect(),
+                )
+            })
+            .collect();
+        Self { presets }
+    }
+
+    /// The built-ins with the operator's presets. An operator's host may be
+    /// a name, a one-label wildcard or, unlike a manifest's, an address.
+    pub fn with_operator(operator: &HashMap<String, Vec<String>>) -> Result<Self, String> {
+        let mut catalog = Self::built_in();
+        for (name, hosts) in operator {
+            if !is_label(name) {
+                return Err(format!(
+                    "spec.network_layer.presets: {name:?} is not a preset name"
+                ));
+            }
+            if hosts.is_empty() {
+                return Err(format!(
+                    "spec.network_layer.presets.{name}: name the preset's hosts"
+                ));
+            }
+            let mut parsed = Vec::with_capacity(hosts.len());
+            for host in hosts {
+                let unbracketed = host.trim().trim_start_matches('[').trim_end_matches(']');
+                if let Ok(address) = unbracketed.parse::<IpAddr>() {
+                    parsed.push(HostPattern::Address(address));
+                    continue;
+                }
+                parsed.push(
+                    parse_host(host)
+                        .map_err(|e| format!("spec.network_layer.presets.{name}: {e}"))?,
+                );
+            }
+            catalog.presets.insert(name.clone(), parsed);
+        }
+        Ok(catalog)
+    }
+
+    /// The hosts of the preset `name`.
+    pub fn hosts(&self, name: &str) -> Option<&[HostPattern]> {
+        self.presets.get(name).map(Vec::as_slice)
+    }
+
+    /// The names of the presets, in order.
+    pub fn names(&self) -> Vec<&str> {
+        self.presets.keys().map(String::as_str).collect()
+    }
+}
