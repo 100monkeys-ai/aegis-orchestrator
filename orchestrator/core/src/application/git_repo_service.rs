@@ -975,8 +975,10 @@ impl GitRepoService {
     /// person's own binding of that URL and ref when they have one made with
     /// that credential or with none; else one made from the named
     /// credential, labelled with the repository's name, its clone awaited. A
-    /// clone that fails is refused with the clone's own sentence and its
-    /// binding removed.
+    /// clone that fails is refused with the clone's own sentence, and its
+    /// binding is kept `Failed` with that sentence, where a caller that gave
+    /// up can still read why (ITEM-758). The next run naming the URL clones
+    /// it again on that binding.
     async fn binding_for_url(
         &self,
         tenant_id: &TenantId,
@@ -1026,6 +1028,11 @@ impl GitRepoService {
                     LINKED_WITH_ANOTHER_GITHUB_CREDENTIAL.to_string(),
                 ));
             }
+            // A binding whose clone failed is cloned again on it: the
+            // run names the URL, not the failure.
+            if clone_failed(&binding) {
+                self.clone_in_own_task(binding.id).await?;
+            }
             return Ok(entry(binding.id));
         }
         let label = repository_name(&by_url.url).ok_or_else(|| {
@@ -1037,34 +1044,30 @@ impl GitRepoService {
         cmd.git_ref = wanted_ref;
         cmd.shallow = !by_url.full_history;
         let binding = self.create_binding(cmd).await.map_err(refusal_of)?;
-        // The clone, and the removal of its binding when it fails, run in
-        // their own task: a caller that gives up never leaves the binding
-        // `Cloning`.
+        self.clone_in_own_task(binding.id).await?;
+        info!(binding_id = %binding.id, "a binding was made for a repository a run named by its URL");
+        Ok(entry(binding.id))
+    }
+
+    /// Clone the binding `id` in a task of its own, awaited: a caller that
+    /// gives up never leaves the binding `Cloning`, and a clone that fails
+    /// leaves it `Failed` with the clone's own sentence (`clone_repo`
+    /// records it), which is also the refusal.
+    async fn clone_in_own_task(&self, id: GitRepoBindingId) -> Result<(), RunRepositoryError> {
         let Some(this) = self.this.upgrade() else {
             return Err(refusal_of(GitRepoError::Internal(
                 "the git repository service was not shared".to_string(),
             )));
         };
-        let (id, tenant, person) = (binding.id, tenant_id.clone(), owner.to_string());
-        let cloned = tokio::spawn(async move {
-            let result = this.clone_repo(&id).await;
-            if result.is_err() {
-                if let Err(error) = this.delete_binding(&id, &tenant, &person).await {
-                    warn!(binding_id = %id, %error, "the binding of a clone that failed could not be removed");
-                }
-            }
-            result
+        let cloned = tokio::spawn(async move { this.clone_repo(&id).await })
+            .await
+            .map_err(|e| {
+                refusal_of(GitRepoError::Internal(format!("the clone task ended: {e}")))
+            })?;
+        cloned.map_err(|e| match e {
+            GitRepoError::CloneFailed(sentence) => RunRepositoryError::Refused(sentence),
+            other => refusal_of(other),
         })
-        .await
-        .map_err(|e| refusal_of(GitRepoError::Internal(format!("the clone task ended: {e}"))))?;
-        if let Err(e) = cloned {
-            return Err(match e {
-                GitRepoError::CloneFailed(sentence) => RunRepositoryError::Refused(sentence),
-                other => refusal_of(other),
-            });
-        }
-        info!(binding_id = %binding.id, "a binding was made for a repository a run named by its URL");
-        Ok(entry(binding.id))
     }
 
     /// The GitHub credential binding the run named (Zaru ADR-0071 D1 (d)):
@@ -2029,6 +2032,20 @@ impl GitRepoService {
                 binding.label
             )));
         }
+        if let GitRepoStatus::Failed { error } = &binding.status {
+            let (what, again) = if clone_failed(&binding) {
+                (
+                    "clone",
+                    "name the repository by its URL in a run to clone it again",
+                )
+            } else {
+                ("refresh", "refresh the repository to try again")
+            };
+            return Err(RunRepositoryError::Refused(format!(
+                "repository '{}' is not ready: its {what} failed: {error}; {again}",
+                binding.label
+            )));
+        }
         if binding.status != GitRepoStatus::Ready {
             return Err(RunRepositoryError::Refused(format!(
                 "repository '{}' is not ready (it is {}); start the run when its clone has finished",
@@ -2730,6 +2747,12 @@ fn refusal_of(e: GitRepoError) -> RunRepositoryError {
         | GitRepoError::Internal(_) => RunRepositoryError::Failed(e),
         other => RunRepositoryError::Refused(other.to_string()),
     }
+}
+
+/// Whether `binding` is `Failed` from a clone: it never cloned, so the
+/// failure is its clone's, not a refresh's.
+fn clone_failed(binding: &GitRepoBinding) -> bool {
+    matches!(binding.status, GitRepoStatus::Failed { .. }) && binding.last_cloned_at.is_none()
 }
 
 fn status_word(status: &GitRepoStatus) -> &'static str {
