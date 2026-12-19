@@ -77,6 +77,7 @@ pub mod iam;
 pub mod llm;
 pub mod machine_read;
 pub mod mcp;
+pub mod network_layer;
 pub mod node_config;
 pub mod operator_escalation;
 pub mod output_handler;

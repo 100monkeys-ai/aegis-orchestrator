@@ -1,8 +1,9 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! A fake orchestrator for the edge commands' tests: SEAL attest and invoke
-//! only. Every other request is recorded as a REST call and refused, so a
-//! test can show a command never reached a REST action route.
+//! A fake orchestrator for the edge commands' tests: SEAL attest and invoke,
+//! and the person's approvals. Every other request is recorded as a REST
+//! call and refused, so a test can show a command never reached a REST
+//! action route.
 
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -19,10 +20,12 @@ pub(super) struct Seen {
 pub(super) type Answer = fn(&str, &Value) -> Value;
 
 /// Serve the fake, answering each tool call with `answer(name, arguments)`,
-/// and attest a session over it.
+/// and attest a session over it. A call `answer` leaves pending is approved:
+/// the request, read by its id, answers `approved_once`, with the result
+/// `answer("<name>#approved", arguments)`.
 pub(super) async fn session(answer: Answer) -> (Arc<Mutex<Seen>>, SealSession) {
     use axum::extract::{Request, State};
-    use axum::routing::post;
+    use axum::routing::{get, post};
     let seen: Arc<Mutex<Seen>> = Default::default();
     let app =
         axum::Router::new()
@@ -41,6 +44,29 @@ pub(super) async fn session(answer: Answer) -> (Arc<Mutex<Seen>>, SealSession) {
                         axum::Json(answer(&name, &params["arguments"]))
                     },
                 ),
+            )
+            .route(
+                "/v1/tool-approvals/{id}",
+                get(move |State(seen): State<Arc<Mutex<Seen>>>| async move {
+                    let last = seen
+                        .lock()
+                        .unwrap()
+                        .calls
+                        .last()
+                        .cloned()
+                        .unwrap_or_default();
+                    let name = last["name"].as_str().unwrap_or_default().to_string();
+                    let first = answer(&name, &last["arguments"]);
+                    let id = first["approval_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    axum::Json(json!({"request": {
+                        "id": id,
+                        "status": "approved_once",
+                        "result": answer(&format!("{name}#approved"), &last["arguments"]),
+                    }}))
+                }),
             )
             .fallback(
                 |State(seen): State<Arc<Mutex<Seen>>>, request: Request| async move {

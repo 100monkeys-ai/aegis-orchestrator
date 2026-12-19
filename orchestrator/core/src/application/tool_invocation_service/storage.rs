@@ -1749,6 +1749,13 @@ impl ToolInvocationService {
 
         let workload = self.workload_of_run(tenant_id, execution_id).await;
         let outcome = match &self.tool_approval_service {
+            // A gated landing with no approval store has no one to ask: it
+            // is refused, never run (security-audits/017).
+            None if self.tool_router.requires_approval(tool) => {
+                return Err(RepositoryActionError::Failed(
+                    crate::application::tool_approval_service::no_approval_store(tool),
+                ))
+            }
             None => None,
             Some(approvals) if self.tool_router.requires_approval(tool) => Some(
                 approvals
@@ -1779,8 +1786,8 @@ impl ToolInvocationService {
             Some(_) => None,
         };
         let landed = match outcome {
-            // No gate on this node, or the tool is not gated: the landing
-            // runs at once, as an ungated push does.
+            // The tool is not gated: the landing runs at once, as an
+            // ungated push does.
             None => land().await,
             Some(GateOutcome::Proceed { approval_id }) => {
                 let landed = land().await;

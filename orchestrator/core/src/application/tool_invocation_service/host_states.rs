@@ -387,8 +387,8 @@ impl ToolInvocationService {
     }
 
     /// A changing host action at the approval gate (ADR-126 D2): run at once
-    /// when the node has no gate, the tool is not gated, or the person's
-    /// standing choice allows it; refused on their standing denial; else
+    /// when the tool is not gated or the person's standing choice allows it;
+    /// refused when the tool is gated and the node has no approval store; refused on their standing denial; else
     /// stored as pending and answered at once with its approval id, which
     /// the run waits on by [`HOST_ACTION_OUTCOME`]. The run's wait for its
     /// person is the workflow's, never this call's.
@@ -440,6 +440,11 @@ impl ToolInvocationService {
                     Ok(outcome) => Some(outcome),
                     Err(e) => return HostActionAnswer::refused(e.to_string()),
                 }
+            }
+            None if self.tool_router.requires_approval(tool) => {
+                return HostActionAnswer::refused(
+                    crate::application::tool_approval_service::no_approval_store(tool),
+                )
             }
             _ => None,
         };

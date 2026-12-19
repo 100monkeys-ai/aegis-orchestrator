@@ -2284,6 +2284,20 @@ impl ToolInvocationService {
         }
 
         let mut auto_allowed = None;
+        // A gated call with no approval store has no one to ask: it is
+        // refused, never run (security-audits/017).
+        if self.tool_approval_service.is_none()
+            && (self.tool_router.requires_approval(&tool_name) || own_handover.is_some())
+        {
+            let sentence = crate::application::tool_approval_service::no_approval_store(&tool_name);
+            self.publish_invocation_failed(
+                invocation_id,
+                execution_id,
+                *agent_id,
+                sentence.clone(),
+            );
+            return Err(SealSessionError::ConfigurationError(sentence));
+        }
         if let Some(approvals) = &self.tool_approval_service {
             if self.tool_router.requires_approval(&tool_name) || own_handover.is_some() {
                 use crate::application::tool_approval_service::{

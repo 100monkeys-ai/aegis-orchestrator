@@ -72,6 +72,47 @@ impl SentToolNames {
     }
 }
 
+/// Where Gemma's native tool call opens, followed by the tool's name.
+const GEMMA_CALL_OPEN: &str = "<|tool_call>call:";
+/// Where Gemma's native tool call closes.
+const GEMMA_CALL_CLOSE: &str = "<tool_call|>";
+
+/// The tool calls Gemma wrote in its own syntax in `text`, in order:
+/// `<|tool_call>call:NAME {json}<tool_call|>`, each read as a call of NAME
+/// with the JSON object as its arguments. Workers AI returns them as the
+/// message's text, with no `tool_calls` (judge execution 718df32b,
+/// 2026-12-18). A call is read only when it is whole: its name, one JSON
+/// object, then the close. Anything else in the text is no part of a call,
+/// and a text with no whole call answers none.
+fn gemma_native_tool_calls(text: &str, sent_names: &SentToolNames) -> Vec<ChatToolCall> {
+    let mut calls = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find(GEMMA_CALL_OPEN) {
+        rest = &rest[open + GEMMA_CALL_OPEN.len()..];
+        let Some(brace) = rest.find('{') else { break };
+        let name = rest[..brace].trim();
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            continue;
+        }
+        let mut values =
+            serde_json::Deserializer::from_str(&rest[brace..]).into_iter::<serde_json::Value>();
+        let Some(Ok(arguments @ serde_json::Value::Object(_))) = values.next() else {
+            continue;
+        };
+        let after = &rest[brace + values.byte_offset()..];
+        let Some(after_close) = after.trim_start().strip_prefix(GEMMA_CALL_CLOSE) else {
+            continue;
+        };
+        calls.push(ChatToolCall {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: sent_names.original("openai", name),
+            arguments,
+        });
+        rest = after_close;
+    }
+    calls
+}
+
 /// Workers AI's error code for a generation it ended at its time limit
 /// (`"AiError: AiError: Request timeout"`, HTTP 408).
 const WORKERS_AI_TIME_LIMIT_CODE: i64 = 3046;
@@ -615,6 +656,12 @@ impl LLMProvider for OpenAIAdapter {
             }
         }
 
+        // Gemma's own tool-call syntax, written as the message's text.
+        let calls = gemma_native_tool_calls(&text, &sent_names);
+        if !calls.is_empty() {
+            return Ok(ChatResponse::ToolCalls(calls));
+        }
+
         Ok(ChatResponse::FinalText(GenerationResponse {
             text: after_prefill(prefill.as_deref(), text),
             usage: Self::build_token_usage(&oai_response.usage),
@@ -1056,6 +1103,122 @@ mod tests {
         .await;
 
         assert_eq!(text, "Files written:\nt/a.py (12 bytes)");
+    }
+
+    // ── Gemma's native tool-call syntax in the message text ──
+
+    /// The whole answer of judge execution 718df32b (Gemma on Workers AI,
+    /// 2026-12-18), returned as the message's text with no `tool_calls`.
+    const GEMMA_NATIVE_TOOL_CALL: &str =
+        include_str!("testdata/gemma_native_tool_call_718df32b.txt");
+
+    /// Gemma writes a tool call in its own syntax,
+    /// `<|tool_call>call:NAME {json}<tool_call|>`, as the message's text.
+    /// It is a tool call, read as one, not the answer: judge 718df32b's
+    /// every attempt was taken for its final text and refused as not JSON.
+    #[tokio::test]
+    async fn gemmas_native_tool_call_in_the_text_is_read_as_a_tool_call() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(answer_body(GEMMA_NATIVE_TOOL_CALL))
+            .create_async()
+            .await;
+        let tools = [ToolSchema {
+            name: "shell".to_string(),
+            description: "Run a command".to_string(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        }];
+
+        let response = adapter_at(server.url())
+            .generate_chat(
+                &[message("user", "judge this manifest")],
+                &tools,
+                &no_options(),
+            )
+            .await;
+
+        let calls = match response {
+            Ok(ChatResponse::ToolCalls(calls)) => calls,
+            other => panic!("expected a tool call, got {other:?}"),
+        };
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].name, "shell");
+        let command = calls[0].arguments["command"]
+            .as_str()
+            .expect("the call's arguments carry its command");
+        assert!(
+            command.starts_with("python3 -c 'import json; signals = ["),
+            "{command}"
+        );
+        assert!(!calls[0].id.is_empty(), "the call has an id");
+    }
+
+    /// Two calls in one answer are two tool calls, in order, each with its
+    /// own id; text around them is no part of either.
+    #[tokio::test]
+    async fn two_gemma_native_tool_calls_are_two_tool_calls_in_order() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(answer_body(
+                "I'll read both.\n<|tool_call>call:fs_read {\"path\": \"a.txt\"}<tool_call|>\n<|tool_call>call:fs_read {\"path\": \"b.txt\"}<tool_call|>",
+            ))
+            .create_async()
+            .await;
+        let tools = [ToolSchema {
+            name: "fs.read".to_string(),
+            description: "Read a file".to_string(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        }];
+
+        let response = adapter_at(server.url())
+            .generate_chat(&[message("user", "read a and b")], &tools, &no_options())
+            .await;
+
+        let calls = match response {
+            Ok(ChatResponse::ToolCalls(calls)) => calls,
+            other => panic!("expected tool calls, got {other:?}"),
+        };
+        let read: Vec<(&str, &str)> = calls
+            .iter()
+            .map(|c| {
+                (
+                    c.name.as_str(),
+                    c.arguments["path"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(read, [("fs.read", "a.txt"), ("fs.read", "b.txt")]);
+        assert_ne!(calls[0].id, calls[1].id);
+    }
+
+    /// A guard: a final answer that only mentions the syntax, with no whole
+    /// call in it, stays the answer.
+    #[tokio::test]
+    async fn an_answer_without_a_whole_native_tool_call_stays_text() {
+        let mut server = mockito::Server::new_async().await;
+        let text = "{\"score\": 0.9, \"reasoning\": \"no <|tool_call> was needed\"}";
+        let _mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(answer_body(text))
+            .create_async()
+            .await;
+
+        let answer = final_text(
+            adapter_at(server.url())
+                .generate_chat(&[message("user", "judge this")], &[], &no_options())
+                .await,
+        )
+        .await;
+
+        assert_eq!(answer, text);
     }
 
     /// A guard: a conversation that ends with the user's message is sent

@@ -5323,6 +5323,54 @@ async fn store_acme(
     kept_at_acme(vault, stored, owner).await
 }
 
+/// An approval store, and a function that writes `USER`'s standing "Always
+/// allow" for an own server's tool on its binding into it: an own server's
+/// call waits for its person (ADR-137 R10), and a gated call on a node with
+/// no approval store is refused (security-audits/017), so a test whose call
+/// must reach the server gives its person's standing allow.
+fn approval_store() -> (
+    Arc<crate::application::tool_approval_service::ToolApprovalService>,
+    Arc<
+        crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository,
+    >,
+) {
+    let repo = Arc::new(
+        crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository::new(),
+    );
+    let service = Arc::new(
+        crate::application::tool_approval_service::ToolApprovalService::new(
+            repo.clone(),
+            Arc::new(EventBus::new(16)),
+        ),
+    );
+    (service, repo)
+}
+
+async fn always_allow(
+    repo: &crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository,
+    tenant: &TenantId,
+    tool: &str,
+    binding: &CredentialBindingId,
+) {
+    use crate::domain::tool_approval::{
+        ToolApprovalPolicy, ToolApprovalPolicyEffect, ToolApprovalPolicyId, ToolApprovalRepository,
+    };
+    repo.insert_policy(&ToolApprovalPolicy {
+        id: ToolApprovalPolicyId::new(),
+        tenant_id: tenant.clone(),
+        user_sub: USER.to_string(),
+        tool_name: tool.to_string(),
+        binding_id: Some(binding.0.to_string()),
+        profile_id: None,
+        effect: ToolApprovalPolicyEffect::Allow,
+        created_at: chrono::Utc::now(),
+        created_by: USER.to_string(),
+        revoked_at: None,
+    })
+    .await
+    .expect("the standing allow is stored");
+}
+
 /// `stored`, the server named `acme` that `owner` stored, kept at the family
 /// `acme` (see [`store_acme`]), after checking the store gave it its scope's.
 async fn kept_at_acme(
@@ -5390,9 +5438,11 @@ async fn a_templated_own_server_hands_headers_and_not_the_secret_json() {
     let vault = Vault::new("https://token.example.test/token");
     let listing: Arc<dyn OwnMcpListing> = Arc::new(OneToolListing);
     assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let (approvals, policies) = approval_store();
     let h = harness(Setup {
         ca: Some(tls.ca_path.clone()),
         credentials: Some(vault.service.clone()),
+        approvals: Some(approvals),
         ..Setup::gateway(&url)
     })
     .await;
@@ -5418,7 +5468,8 @@ async fn a_templated_own_server_hands_headers_and_not_the_secret_json() {
         })
         .await
         .expect("stored");
-    kept_at_acme(&vault, stored, USER).await;
+    let stored = kept_at_acme(&vault, stored, USER).await;
+    always_allow(&policies, &h.tenant, "acme.search", &stored.id).await;
     let token = h
         .session_for(AgentId::new(), ExecutionId::new(), PLAN_PATTERNS)
         .await;
@@ -5456,13 +5507,16 @@ async fn an_own_server_tool_the_conversation_lists_is_called_through_the_invoke_
     let vault = Vault::new("https://token.example.test/token");
     let listing: Arc<dyn OwnMcpListing> = Arc::new(OneToolListing);
     assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let (approvals, policies) = approval_store();
     let h = harness(Setup {
         ca: Some(tls.ca_path.clone()),
         credentials: Some(vault.service.clone()),
+        approvals: Some(approvals),
         ..Setup::gateway(&url)
     })
     .await;
     let owner = store_acme(&vault, &h.tenant, USER, "whoami").await;
+    always_allow(&policies, &h.tenant, "acme.whoami", &owner.id).await;
     let token = h
         .session_for(AgentId::new(), ExecutionId::new(), PLAN_PATTERNS)
         .await;
@@ -5592,16 +5646,19 @@ async fn a_team_conversation_lists_and_calls_the_persons_own_personal_server_and
     let vault = Vault::new("https://token.example.test/token");
     let listing: Arc<dyn OwnMcpListing> = Arc::new(OneToolListing);
     assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let (approvals, policies) = approval_store();
     let h = harness(Setup {
         ca: Some(tls.ca_path.clone()),
         credentials: Some(vault.service.clone()),
         tenant: Some(team_tenant.clone()),
+        approvals: Some(approvals),
         ..Setup::gateway(&url)
     })
     .await;
     h.service.admit_own_servers(CONTEXT);
     let personal = TenantId::for_consumer_user(USER).unwrap();
     let own = store_acme(&vault, &personal, USER, "whoami").await;
+    always_allow(&policies, &team_tenant, "acme.whoami", &own.id).await;
     let others = store_acme(
         &vault,
         &TenantId::for_consumer_user("user-2").unwrap(),

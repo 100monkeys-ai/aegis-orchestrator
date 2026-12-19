@@ -807,9 +807,13 @@ async fn run_with_input(w: &World, sub: &str, input: Value) -> uuid::Uuid {
     id.0
 }
 
+/// A release from a workflow's step waits for the run's person: nothing
+/// reaches the host until they answer (the release on approval is
+/// `a_gated_host_action_answers_pending_at_once_and_runs_as_the_run_once_approved`).
+/// In another tenant there is no such run.
 #[tokio::test]
-async fn the_release_action_releases_through_a_hub_as_the_run() {
-    let w = world();
+async fn the_release_action_waits_for_the_runs_person_and_another_tenant_has_no_such_run() {
+    let w = world_with(None, Some(approvals()));
     let a = tenant(ALICE);
     let hub_a = edge(&a, &[SSH_HUB_CAPABILITY]);
     let member = edge(&a, &[]);
@@ -835,18 +839,23 @@ async fn the_release_action_releases_through_a_hub_as_the_run() {
         .run_host_action(&tenant(BOB), run, None, "edge_daemon_release", &args)
         .await;
     assert!(!other.ok);
+    assert!(other.result.get("approval_pending").is_none());
 
     let answer = w
         .service
         .run_host_action(&a, run, None, "edge_daemon_release", &args)
         .await;
-    assert!(answer.ok, "{:?}", answer.sentence);
-    assert_eq!(answer.result["failed_hosts"], 0, "{}", answer.result);
+    assert!(!answer.ok);
+    assert!(
+        answer.result["approval_pending"]["approval_id"].is_string(),
+        "the release did not wait for the run's person: {}",
+        answer.result
+    );
     drop(guard);
-    let sent = seen.await.unwrap();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].0, "ssh.edge.install");
-    assert_eq!(sent[0].2["spoke"]["daemon"], member.node_id.to_string());
+    assert!(
+        seen.await.unwrap().is_empty(),
+        "the release reached the host unanswered"
+    );
 }
 
 #[tokio::test]
@@ -1030,6 +1039,43 @@ async fn a_gated_host_action_answers_pending_at_once_and_runs_as_the_run_once_ap
     assert_eq!(sent.len(), 1, "released once, on approval");
     assert_eq!(sent[0].0, "ssh.edge.install");
     assert_eq!(sent[0].2["spoke"]["daemon"], member.node_id.to_string());
+}
+
+/// A workflow's gated host action on a node with no approval store has no
+/// person to ask, so it is refused and nothing reaches the host.
+#[tokio::test]
+async fn a_gated_host_action_on_a_node_with_no_approval_store_is_refused() {
+    let a = tenant(ALICE);
+    let w = world_with(None, None);
+    let hub_a = edge(&a, &[SSH_HUB_CAPABILITY]);
+    let member = edge(&a, &[]);
+    w.edges.upsert(&hub_a).await.unwrap();
+    w.edges.upsert(&member).await.unwrap();
+    let mut entry = registration("member-1", hub_a.node_id);
+    entry["daemon"] = json!(member.node_id.to_string());
+    call(&w, ALICE, "aegis.edge.spoke.register", entry).await;
+    store_key(&w, ALICE, "member-1").await;
+    let (guard, seen) = hub(&w, hub_a.node_id, installed);
+    let run = run_of(&w, ALICE).await;
+    let args = json!({
+        "target": format!("{{\"Node\":\"{}\"}}", member.node_id),
+        "url": "https://releases.example/aegis-x86_64",
+        "sha256": SHA,
+    })
+    .to_string();
+
+    let answer = w
+        .service
+        .run_host_action(&a, run, None, "edge_daemon_release", &args)
+        .await;
+    assert!(!answer.ok, "a gated host action ran with no approval store");
+    let sentence = answer.sentence.clone().unwrap_or_default();
+    assert!(
+        sentence.contains("no approval store"),
+        "the refusal says why: {sentence}"
+    );
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty(), "nothing reached the host");
 }
 
 /// Each member a spoke of the other's hub, with its pinned host key.

@@ -475,6 +475,42 @@ async fn harness_of_agent(
     secret_store: Arc<crate::infrastructure::secrets_manager::TestSecretStore>,
     agent: Agent,
 ) -> Harness {
+    harness_built(
+        tool_pattern,
+        repo,
+        contract,
+        gated_tool,
+        secret_store,
+        agent,
+        true,
+    )
+    .await
+}
+
+/// The harness of a node with no approval store: the service is built
+/// without one.
+async fn harness_without_an_approval_store() -> Harness {
+    harness_built(
+        "aegis.*",
+        Arc::new(InMemoryToolApprovalRepository::new()),
+        declared_contract(),
+        GATED_TOOL,
+        Arc::new(crate::infrastructure::secrets_manager::TestSecretStore::new()),
+        agent(),
+        false,
+    )
+    .await
+}
+
+async fn harness_built(
+    tool_pattern: &str,
+    repo: Arc<InMemoryToolApprovalRepository>,
+    contract: ApprovalContract,
+    gated_tool: &str,
+    secret_store: Arc<crate::infrastructure::secrets_manager::TestSecretStore>,
+    agent: Agent,
+    with_store: bool,
+) -> Harness {
     let tenant = TenantId::for_consumer_user(USER).unwrap();
     let agent_id = agent.id;
     let execution_with = |user: Option<&str>, input: Value| {
@@ -584,8 +620,12 @@ async fn harness_of_agent(
         Arc::new(crate::infrastructure::web_tools::ReqwestWebToolAdapter::unconfigured()),
         event_bus.clone(),
         None,
-    )
-    .with_tool_approvals(approvals.clone())
+    );
+    let service = if with_store {
+        service.with_tool_approvals(approvals.clone())
+    } else {
+        service
+    }
     .with_secret_writes(secret_writes.clone());
     let identity_repo =
         Arc::new(crate::domain::workload_identity::InMemoryWorkloadIdentityRepository::new());
@@ -758,6 +798,24 @@ async fn a_gated_call_returns_approval_pending_writes_one_row_publishes_and_does
         }
     }
     assert!(published, "no ApprovalRequested event for {id}");
+}
+
+/// A gated call on a node with no approval store has no one to ask, so it
+/// is refused and nothing runs: the gate never opens for want of a store.
+#[tokio::test]
+async fn a_gated_call_on_a_node_with_no_approval_store_is_refused_and_does_not_run() {
+    let h = harness_without_an_approval_store().await;
+
+    let refused = h.call(h.args("acct-1")).await;
+
+    match refused {
+        Err(SealSessionError::ConfigurationError(sentence)) => assert!(
+            sentence.contains(GATED_TOOL) && sentence.contains("no approval store"),
+            "the refusal names the tool and the reason: {sentence}"
+        ),
+        other => panic!("a gated call ran with no approval store: {other:?}"),
+    }
+    assert!(h.started().is_empty(), "the gated call ran");
 }
 
 #[tokio::test]

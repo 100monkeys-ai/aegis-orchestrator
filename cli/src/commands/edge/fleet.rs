@@ -9,12 +9,17 @@ use anyhow::{anyhow, bail, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::time::Duration;
 
 use super::client::EdgeApiClient;
 use super::selector;
 use super::spoke::{refused, session};
+use crate::commands::secret::{call_and_wait, Outcome};
 use crate::daemon::seal_client::SealSession;
 use crate::output::{render_serialized, OutputFormat};
+
+/// How often a fleet run waiting for its person's answer reads it.
+const POLL_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Subcommand)]
 pub enum FleetCommand {
@@ -42,6 +47,10 @@ pub enum FleetCommand {
         require_min: Option<usize>,
         #[arg(long, default_value_t = 60)]
         deadline_secs: u64,
+        /// How long to wait for your answer and the run, in seconds: a fleet
+        /// run waits for your approval in Zaru before it starts.
+        #[arg(long, default_value_t = 3600)]
+        wait_seconds: u64,
     },
     Cancel {
         fleet_command_id: String,
@@ -150,6 +159,7 @@ pub(crate) async fn act(
             on_error,
             require_min,
             deadline_secs,
+            wait_seconds,
         } => {
             const TOOL: &str = "aegis.edge.fleet.invoke";
             let mut arguments = policy_arguments(&mode, &on_error)?;
@@ -165,9 +175,25 @@ pub(crate) async fn act(
             }
             arguments["deadline_secs"] = json!(deadline_secs);
             arguments["fleet_command_id"] = json!(run_id.to_string());
-            let answer = session.call_tool(TOOL, arguments).await?;
-            refused(TOOL, &answer)?;
-            Ok(answer)
+            // The fleet tool waits for the person's approval (ADR-126): the
+            // answer is the approved run, or why nothing ran.
+            match call_and_wait(
+                session,
+                TOOL,
+                arguments,
+                Duration::from_secs(wait_seconds),
+                POLL_EVERY,
+            )
+            .await?
+            {
+                Outcome::Done(answer) => {
+                    refused(TOOL, &answer)?;
+                    Ok(answer)
+                }
+                Outcome::Failed(error) => bail!("Approved, and it failed: {error}"),
+                Outcome::Declined => bail!("Declined in Zaru. Nothing was run."),
+                Outcome::Expired => bail!("The request expired unanswered. Nothing was run."),
+            }
         }
         FleetCommand::Cancel { fleet_command_id } => {
             const TOOL: &str = "aegis.edge.fleet.cancel";
@@ -253,6 +279,7 @@ mod tests {
             on_error: on_error.into(),
             require_min: Some(1),
             deadline_secs: 30,
+            wait_seconds: 5,
         }
     }
 
@@ -264,6 +291,39 @@ mod tests {
                 "hosts": [{ "node_id": "n-1", "ok": true, "exit_code": 0 }], "failed_hosts": 0,
             }),
         }
+    }
+
+    /// The fleet tool waits for its person (security-audits/017): pending,
+    /// then the approved run.
+    fn gated(tool: &str, args: &Value) -> Value {
+        match tool {
+            "aegis.edge.fleet.invoke" => {
+                json!({ "status": "approval_pending", "approval_id": "ap-1" })
+            }
+            "aegis.edge.fleet.invoke#approved" => answered("aegis.edge.fleet.invoke", args),
+            other => answered(other, args),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fleet_run_waits_for_its_persons_answer_and_reports_the_approved_run() {
+        let (seen, session) = super::super::seal_fake::session(gated).await;
+        let answer = act(
+            &session,
+            run("sequential", "fail-fast"),
+            uuid::Uuid::new_v4(),
+        )
+        .await
+        .expect("the approved run is reported");
+        assert_eq!(answer["fleet_command_id"], "f-1", "{answer}");
+        assert_eq!(answer["failed_hosts"], 0, "{answer}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.calls.len(), 1, "the run was sent once");
+        assert!(
+            seen.rest.is_empty(),
+            "a REST route was called: {:?}",
+            seen.rest
+        );
     }
 
     #[tokio::test]

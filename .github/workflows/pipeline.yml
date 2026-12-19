@@ -234,6 +234,15 @@ jobs:
         working-directory: aegis-orchestrator
         run: scripts/ci/start-seaweedfs.sh docker 127.0.0.1 5432
 
+      # Rootless Podman's Docker-compatible API, for the network layer's
+      # runtime isolation tests (AEGIS ADR-169 D8), which run on Docker and
+      # on Podman alike.
+      - name: Start rootless Podman's API socket
+        run: |
+          systemctl --user start podman.socket
+          echo "AEGIS_TEST_PODMAN_SOCKET=unix://${XDG_RUNTIME_DIR}/podman/podman.sock" >> "$GITHUB_ENV"
+          podman info --format 'rootless={{.Host.Security.Rootless}} version={{.Version.Version}}'
+
       - name: Run tests
         working-directory: aegis-orchestrator
         env:
@@ -246,6 +255,9 @@ jobs:
           # The runner has a container engine. With this set, a test that
           # needs one fails when it cannot reach it, instead of skipping.
           AEGIS_TEST_DOCKER: "1"
+          # Rootless Podman's socket is started above. With this set, a test
+          # that needs Podman fails when it cannot reach it, instead of skipping.
+          AEGIS_TEST_PODMAN: "1"
           # openssh-server is installed above. With this set, a test that
           # needs sshd fails when it cannot start one, instead of skipping.
           AEGIS_TEST_SSHD: "1"
