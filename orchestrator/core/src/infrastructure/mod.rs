@@ -58,6 +58,7 @@ pub mod log_sanitizer;
 pub mod mail;
 pub mod network_layer;
 pub mod nfs;
+pub mod platform_tls;
 pub mod prompt_template_engine;
 pub mod rate_limit;
 pub mod repositories;

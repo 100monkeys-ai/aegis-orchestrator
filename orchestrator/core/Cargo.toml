@@ -120,6 +120,12 @@ scopeguard = "1.2"
 # written in infrastructure/mail/; these two give them TLS. rustls with the
 # ring provider and the Mozilla roots keeps the rustls-only posture above.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# The platform CA (AEGIS ADR-171): builds and signs certificates, reads CSRs
+# (x509-parser), and reads a certificate's SAN; also the throwaway
+# certificate the loopback SEAL gateway serves in the TLS tests.
+rcgen = { version = "0.14", features = ["x509-parser"] }
+x509-parser = "0.18"
+time = "0.3"
 webpki-roots = "1"
 
 [dev-dependencies]
@@ -134,9 +140,8 @@ tokio-test = "0.4"
 tempfile = "3.27"
 mockito = "1"
 tower = { version = "0.4", features = ["util"] }
-# Generates the throwaway certificate the loopback SEAL gateway serves in the
-# TLS tests (tool_invocation_service/gateway_wire_tests.rs).
-rcgen = "0.14"
+# The client side of the platform listener's tests (platform_tls/tests.rs).
+hyper-util = { version = "0.1", features = ["tokio"] }
 # Captures the log lines a test asserts a secret value never reaches.
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 

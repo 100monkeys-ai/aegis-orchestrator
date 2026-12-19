@@ -120,6 +120,7 @@ dependencies = [
  "hostname",
  "html2md",
  "humantime-serde",
+ "hyper-util",
  "infer",
  "jiff",
  "jsonschema",
@@ -153,6 +154,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -178,6 +180,7 @@ dependencies = [
  "vaultrs",
  "walkdir",
  "webpki-roots 1.0.10",
+ "x509-parser",
 ]
 
 [[package]]

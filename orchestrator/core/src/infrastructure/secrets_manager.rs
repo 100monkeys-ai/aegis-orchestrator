@@ -796,6 +796,44 @@ impl Default for TestSecretStore {
     }
 }
 
+/// The platform CA's Transit key (AEGIS ADR-171 Update U1): its public key
+/// and versioned signatures, through this store's OpenBao client.
+#[async_trait]
+impl crate::infrastructure::platform_tls::ca::TransitSigning for OpenBaoSecretStore {
+    async fn transit_public_key(&self, key: &str) -> Result<(u64, String), String> {
+        use vaultrs::api::transit::responses::ReadKeyData;
+        let client = self.client.read().await;
+        let read = vaultrs::transit::key::read(&*client, "transit", key)
+            .await
+            .map_err(|e| e.to_string())?;
+        let ReadKeyData::Asymmetric(versions) = read.keys else {
+            return Err(format!("{key} is not an asymmetric key"));
+        };
+        versions
+            .into_iter()
+            .filter_map(|(version, entry)| Some((version.parse::<u64>().ok()?, entry.public_key)))
+            .max_by_key(|(version, _)| *version)
+            .ok_or_else(|| format!("{key} has no version"))
+    }
+
+    async fn transit_sign_version(
+        &self,
+        key: &str,
+        version: u64,
+        data: &[u8],
+    ) -> Result<String, String> {
+        use vaultrs::api::transit::requests::SignDataRequestBuilder;
+        let client = self.client.read().await;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+        let mut options = SignDataRequestBuilder::default();
+        options.key_version(version);
+        vaultrs::transit::data::sign(&*client, "transit", key, &encoded, Some(&mut options))
+            .await
+            .map(|signed| signed.signature)
+            .map_err(|e| e.to_string())
+    }
+}
+
 #[async_trait]
 impl SecretStore for TestSecretStore {
     async fn read(
