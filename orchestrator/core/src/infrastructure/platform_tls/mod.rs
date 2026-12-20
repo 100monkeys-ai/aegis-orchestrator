@@ -264,3 +264,43 @@ pub enum ServerIdentityError {
     #[error(transparent)]
     Listener(#[from] listener::ListenerError),
 }
+
+/// Why the platform listener does not start. Nothing falls back: a CA key
+/// configured in one place is read there or the listener stays down, saying
+/// why (ADR-171 Update U1).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PlatformStartError {
+    #[error(
+        "spec.platform is not configured: the platform listener, where the temporal worker \
+         publishes run events, needs it (port, and ca_key: {{ source: transit }} or \
+         {{ source: file, path: ... }})"
+    )]
+    NotConfigured,
+    #[error(
+        "spec.platform.ca_key is transit, but spec.secrets.backend names no OpenBao: \
+         the platform listener does not start"
+    )]
+    NoSecretsBackend,
+    #[error("the platform CA: {0}: the platform listener does not start")]
+    Ca(#[from] ca::CaError),
+}
+
+/// The platform CA over the key `spec.platform.ca_key` names: the Transit
+/// key through `transit`, the OpenBao of `spec.secrets.backend`, or the key
+/// file, made on the first start.
+pub async fn open_ca(
+    key: &crate::domain::node_config::PlatformCaKeyConfig,
+    transit: Option<std::sync::Arc<dyn ca::TransitSigning>>,
+) -> Result<ca::PlatformCa, PlatformStartError> {
+    use crate::domain::node_config::PlatformCaKeyConfig;
+    let key: std::sync::Arc<dyn ca::CaKey> = match key {
+        PlatformCaKeyConfig::Transit => {
+            let backend = transit.ok_or(PlatformStartError::NoSecretsBackend)?;
+            std::sync::Arc::new(ca::TransitCaKey::connect(backend).await?)
+        }
+        PlatformCaKeyConfig::File { path } => {
+            std::sync::Arc::new(ca::FileCaKey::open_or_create(path)?)
+        }
+    };
+    Ok(ca::PlatformCa::new(key).await?)
+}

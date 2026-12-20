@@ -1216,6 +1216,26 @@ pub enum ContainerRunEvent {
         failed_at: DateTime<Utc>,
     },
 
+    /// A chunk of a running step's output, as the temporal worker published
+    /// it (AEGIS ADR-050 Update E5), at most 64 KiB, once per
+    /// (state visit, step, attempt, sequence).
+    ContainerRunOutput {
+        execution_id: ExecutionId,
+        state_name: String,
+        /// The state's visit, from 1.
+        visit: u32,
+        step_name: String,
+        /// The step's attempt within the visit, from 1.
+        attempt: u32,
+        /// `stdout` or `stderr`.
+        stream: String,
+        /// Per (visit, step, attempt), from 1, across both streams.
+        sequence: u64,
+        /// Raw bytes: a chunk boundary may split a UTF-8 character.
+        data: Vec<u8>,
+        received_at: DateTime<Utc>,
+    },
+
     /// A ParallelContainerRun state finished aggregating all step results
     ParallelContainerRunAggregated {
         execution_id: ExecutionId,

@@ -65,6 +65,7 @@ pub mod edge_spoke;
 pub mod env_guard;
 pub mod events;
 pub mod execution;
+pub mod execution_event_receipt;
 pub mod execution_token;
 pub mod fsal;
 pub mod git_host_keys;

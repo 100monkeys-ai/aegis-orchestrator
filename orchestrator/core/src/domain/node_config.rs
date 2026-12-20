@@ -187,6 +187,11 @@ pub struct NodeConfigSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cluster: Option<ClusterConfig>,
 
+    /// The platform listener: mutual TLS between AEGIS's own services, under
+    /// the platform CA (AEGIS ADR-171). The daemon does not start without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<PlatformConfig>,
+
     /// Named security contexts for SEAL (ADR-035)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security_contexts: Option<Vec<SecurityContextDefinition>>,
@@ -1523,6 +1528,35 @@ impl SealConfig {
 
 fn default_node_role() -> NodeRole {
     NodeRole::default()
+}
+
+/// The platform listener (AEGIS ADR-171): the port platform services such as
+/// the temporal worker call with their platform certificates, and where the
+/// platform CA's key is. The key's place is named, never inferred: a
+/// configured Transit key that cannot be read stops the listener with the
+/// reason, and nothing falls back to a key file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformConfig {
+    /// The listener's port on `spec.network.bind_address`.
+    #[serde(default = "default_platform_port")]
+    pub port: u16,
+    pub ca_key: PlatformCaKeyConfig,
+}
+
+/// Where the platform CA's key is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PlatformCaKeyConfig {
+    /// The OpenBao Transit key `platform-ca` (ecdsa-p256), through
+    /// `spec.secrets.backend`.
+    Transit,
+    /// A P-256 key file of mode 0600 in the orchestrator's data volume,
+    /// created on the first start.
+    File { path: std::path::PathBuf },
+}
+
+fn default_platform_port() -> u16 {
+    50057
 }
 
 /// Cluster configuration (ADR-059).
@@ -2943,6 +2977,7 @@ impl Default for NodeConfigSpec {
             secrets: None,
             seal: None,
             cluster: None,
+            platform: None,
             security_contexts: None,
             network_layer: None,
             iam: None,
@@ -3715,6 +3750,7 @@ mod tests {
                 builtin_dispatchers: None,
                 seal: None,
                 cluster: None,
+                platform: None,
                 security_contexts: None,
                 network_layer: None,
                 registry_credentials: vec![],

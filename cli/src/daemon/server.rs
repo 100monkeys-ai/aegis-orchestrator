@@ -434,6 +434,64 @@ pub(crate) fn core_pool_options_checking_after(
         })
 }
 
+/// Open the platform CA, issue the orchestrator's platform certificate,
+/// renew it at half-life, and serve `ExecutionEvents` on
+/// `spec.network.bind_address`:`spec.platform.port`. When any of that
+/// fails, the listener stays down and the reason is logged.
+async fn start_platform_listener(
+    config: &NodeConfigManifest,
+    transit: Option<
+        Arc<dyn aegis_orchestrator_core::infrastructure::platform_tls::ca::TransitSigning>,
+    >,
+    intake: Arc<aegis_orchestrator_core::application::execution_events::ExecutionEventIntake>,
+) {
+    use aegis_orchestrator_core::infrastructure::platform_tls::{
+        open_ca, PlatformStartError, ServerIdentity,
+    };
+    use aegis_orchestrator_core::presentation::grpc::execution_events::{
+        serve_platform, ExecutionEventsService,
+    };
+    let Some(platform) = config.spec.platform.as_ref() else {
+        tracing::error!("{}", PlatformStartError::NotConfigured);
+        return;
+    };
+    let ca = match open_ca(&platform.ca_key, transit).await {
+        Ok(ca) => Arc::new(ca),
+        Err(e) => {
+            tracing::error!("{e}");
+            return;
+        }
+    };
+    let identity = match ServerIdentity::issue(ca, std::time::SystemTime::now()).await {
+        Ok(identity) => Arc::new(identity),
+        Err(e) => {
+            tracing::error!("the platform listener's certificate was not issued: {e}");
+            return;
+        }
+    };
+    let bind_address = config
+        .spec
+        .network
+        .as_ref()
+        .map(|network| network.bind_address.clone())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let address = format!("{bind_address}:{}", platform.port);
+    let tcp = match tokio::net::TcpListener::bind(&address).await {
+        Ok(tcp) => tcp,
+        Err(e) => {
+            tracing::error!("the platform listener could not bind {address}: {e}");
+            return;
+        }
+    };
+    identity.clone().spawn_renewal();
+    tracing::info!(%address, "platform listener serving ExecutionEvents over mutual TLS");
+    tokio::spawn(async move {
+        if let Err(e) = serve_platform(tcp, identity, ExecutionEventsService::new(intake)).await {
+            tracing::error!("{e}");
+        }
+    });
+}
+
 #[cfg(test)]
 #[path = "pool_round_trips_tests.rs"]
 mod pool_round_trips_tests;
@@ -2398,6 +2456,31 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 ))
             }
         };
+
+    // The platform listener (AEGIS ADR-171): mutual TLS under the platform
+    // CA, where the temporal worker publishes run events (ADR-170). Its CA
+    // key is where `spec.platform.ca_key` names it; a key that cannot be read
+    // keeps the listener down with the reason, and nothing falls back.
+    start_platform_listener(
+        &config,
+        secrets_manager.transit(),
+        Arc::new(
+            aegis_orchestrator_core::application::execution_events::ExecutionEventIntake::new(
+                temporal_event_listener.clone(),
+                workflow_execution_repo.clone(),
+                match db_pool.as_ref() {
+                    Some(pool) => Arc::new(
+                        aegis_orchestrator_core::infrastructure::repositories::postgres_execution_event_receipts::PostgresExecutionEventReceipts::new(pool.clone()),
+                    ),
+                    None => Arc::new(
+                        aegis_orchestrator_core::infrastructure::repositories::InMemoryExecutionEventReceipts::default(),
+                    ),
+                },
+                event_bus.clone(),
+            ),
+        ),
+    )
+    .await;
 
     // Carbon Forge ADR-0198, Update of 2026-10-21, R3 step 6: with the schema
     // migrations applied (`connect_postgres`) and the secrets manager that

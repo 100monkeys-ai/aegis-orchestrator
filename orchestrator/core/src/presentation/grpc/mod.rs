@@ -15,6 +15,7 @@
 //! real-time execution event streaming (ADR-026 gRPC server-stream).
 
 pub mod auth_interceptor;
+pub mod execution_events;
 pub mod health;
 pub mod rate_limit_interceptor;
 pub mod server;

@@ -58,6 +58,8 @@ pub use postgres_billing::{BillingRepository, PostgresBillingRepository};
 pub mod postgres_canvas;
 pub mod postgres_credential;
 pub mod postgres_execution;
+pub mod postgres_execution_event_receipts;
+pub use postgres_execution_event_receipts::InMemoryExecutionEventReceipts;
 pub mod postgres_git_repo;
 pub mod postgres_global_scope_audit;
 pub mod postgres_goal;

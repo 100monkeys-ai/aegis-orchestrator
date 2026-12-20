@@ -1301,6 +1301,16 @@ spec:
     bind_address: "{bind_address}"
     port: {api_port}
 
+  # Mutual TLS between AEGIS's own services: the temporal worker publishes
+  # run events here with its platform certificate. Without OpenBao, the
+  # platform CA's key is a 0600 file in the runtime's data volume, made on
+  # the first start.
+  platform:
+    port: 50057
+    ca_key:
+      source: file
+      path: /app/data/platform-ca.key
+
   observability:
     logging:
       level: "{log_level}"{otlp_section}{metrics_section}
@@ -1889,6 +1899,50 @@ mod tests {
     /// every chat model entry must carry or the node refuses to start: every
     /// model entry `aegis init` renders carries a positive bound, and every
     /// rendered `llm_providers` block validates.
+    /// The stack `aegis init` renders runs the platform listener (AEGIS
+    /// ADR-171) with its CA key in the runtime's data volume, which the
+    /// compose template mounts there and keeps across restarts.
+    #[test]
+    fn the_rendered_stack_keeps_the_platform_ca_key_in_the_runtimes_data_volume() {
+        let wizard = ConfigWizard::new(true, PathBuf::from("/tmp"), None);
+        let components = SelectedComponents {
+            temporal: true,
+            storage: false,
+            seal_gateway: false,
+            ollama_llm: false,
+            observability: false,
+            llm: LlmChoice::Anthropic,
+        };
+        let rendered =
+            wizard.render_aegis_config(&alias_test_config(false), &components, "test-tag");
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&rendered).expect("rendered configuration parses");
+        let platform: aegis_orchestrator_core::domain::node_config::PlatformConfig =
+            serde_yaml::from_value(doc["spec"]["platform"].clone())
+                .expect("the rendered spec.platform parses");
+        assert_eq!(platform.port, 50057);
+        assert_eq!(
+            platform.ca_key,
+            aegis_orchestrator_core::domain::node_config::PlatformCaKeyConfig::File {
+                path: PathBuf::from("/app/data/platform-ca.key")
+            }
+        );
+
+        let compose: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../../../templates/stack/docker-compose.yml"))
+                .expect("the compose template parses");
+        let runtime_volumes = compose["services"]["aegis-runtime"]["volumes"]
+            .as_sequence()
+            .expect("the runtime mounts volumes");
+        assert!(
+            runtime_volumes
+                .iter()
+                .any(|volume| volume.as_str() == Some("aegis-runtime-data:/app/data")),
+            "the runtime's data volume holds /app/data"
+        );
+        assert!(compose["volumes"]["aegis-runtime-data"].is_mapping());
+    }
+
     #[test]
     fn every_rendered_model_entry_carries_its_attempt_bound() {
         let wizard = ConfigWizard::new(true, PathBuf::from("/tmp"), None);

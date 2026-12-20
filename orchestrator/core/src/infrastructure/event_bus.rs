@@ -302,6 +302,7 @@ impl DomainEvent {
                 ContainerRunEvent::ContainerRunStarted { execution_id, .. }
                 | ContainerRunEvent::ContainerRunCompleted { execution_id, .. }
                 | ContainerRunEvent::ContainerRunFailed { execution_id, .. }
+                | ContainerRunEvent::ContainerRunOutput { execution_id, .. }
                 | ContainerRunEvent::ParallelContainerRunAggregated { execution_id, .. } => {
                     *execution_id
                 }
@@ -584,6 +585,7 @@ impl DomainEvent {
                 ContainerRunEvent::ContainerRunStarted { started_at, .. } => *started_at,
                 ContainerRunEvent::ContainerRunCompleted { completed_at, .. } => *completed_at,
                 ContainerRunEvent::ContainerRunFailed { failed_at, .. } => *failed_at,
+                ContainerRunEvent::ContainerRunOutput { received_at, .. } => *received_at,
                 ContainerRunEvent::ParallelContainerRunAggregated { aggregated_at, .. } => {
                     *aggregated_at
                 }
@@ -848,6 +850,7 @@ impl DomainEvent {
                 ContainerRunEvent::ContainerRunStarted { .. } => "container_run_started",
                 ContainerRunEvent::ContainerRunCompleted { .. } => "container_run_completed",
                 ContainerRunEvent::ContainerRunFailed { .. } => "container_run_failed",
+                ContainerRunEvent::ContainerRunOutput { .. } => "container_run_output",
                 ContainerRunEvent::ParallelContainerRunAggregated { .. } => {
                     "parallel_container_run_aggregated"
                 }

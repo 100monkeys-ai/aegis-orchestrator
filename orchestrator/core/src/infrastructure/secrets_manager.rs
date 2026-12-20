@@ -1016,6 +1016,9 @@ type SecretsCache = LruCache<String, (HashMap<String, SensitiveString>, Instant)
 /// - `SecretEvent` publishing to the `EventBus` after each operation
 pub struct SecretsManager {
     store: Arc<dyn SecretStore>,
+    /// The same OpenBao, for the platform CA's Transit key (AEGIS ADR-171
+    /// Update U1); none without OpenBao.
+    transit: Option<Arc<OpenBaoSecretStore>>,
     event_bus: Arc<EventBus>,
     cache: Arc<Mutex<SecretsCache>>,
 }
@@ -1026,9 +1029,10 @@ impl SecretsManager {
         config: &SecretBackendConfig,
         event_bus: Arc<EventBus>,
     ) -> Result<Self, SecretsError> {
-        let store = OpenBaoSecretStore::new(config.clone()).await?;
+        let store = Arc::new(OpenBaoSecretStore::new(config.clone()).await?);
         Ok(Self {
-            store: Arc::new(store),
+            store: store.clone(),
+            transit: Some(store),
             event_bus,
             cache: Arc::new(Mutex::new(LruCache::new(
                 NonZeroUsize::new(CACHE_CAPACITY).unwrap(),
@@ -1041,11 +1045,22 @@ impl SecretsManager {
     pub fn from_store(store: Arc<dyn SecretStore>, event_bus: Arc<EventBus>) -> Self {
         Self {
             store,
+            transit: None,
             event_bus,
             cache: Arc::new(Mutex::new(LruCache::new(
                 NonZeroUsize::new(CACHE_CAPACITY).unwrap(),
             ))),
         }
+    }
+
+    /// The OpenBao behind this manager, as the platform CA's Transit
+    /// signer; none when the store is not OpenBao.
+    pub fn transit(
+        &self,
+    ) -> Option<Arc<dyn crate::infrastructure::platform_tls::ca::TransitSigning>> {
+        self.transit
+            .clone()
+            .map(|store| store as Arc<dyn crate::infrastructure::platform_tls::ca::TransitSigning>)
     }
 
     /// Returns a reference-counted handle to the underlying `SecretStore`.

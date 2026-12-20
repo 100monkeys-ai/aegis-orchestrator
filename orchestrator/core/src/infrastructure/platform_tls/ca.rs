@@ -22,7 +22,7 @@
 //! key, and ECDSA's random signature bytes never change which certificates
 //! verify.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -232,15 +232,6 @@ impl CaKey for FileCaKey {
     async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, CaError> {
         SigningKey::sign(&self.pair, message).map_err(|e| CaError::Key(e.to_string()))
     }
-}
-
-/// Where the CA's key is, as configured (U1).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CaKeySource {
-    /// The Transit key [`TRANSIT_KEY`].
-    Transit,
-    /// A key file, in the orchestrator's data volume.
-    File(PathBuf),
 }
 
 /// The uncompressed point of a PEM P-256 SubjectPublicKeyInfo.
