@@ -438,6 +438,16 @@ pub(crate) fn create_router(
         )
         .with_state(app_state.clone());
 
+    // AEGIS ADR-169 D2: an operator narrows an any_public_host grant by
+    // deleting its row; the deletion names the operator.
+    let router = router.merge(
+        crate::daemon::handlers::network_grants::admin_network_grants_router(
+            crate::daemon::handlers::network_grants::AdminNetworkGrantsState {
+                store: app_state.network_grants_store.clone(),
+            },
+        ),
+    );
+
     // Admin rate-limit override management (ADR-072, ADR-073 §9). Mounted as
     // its own sub-router over the narrow `RateLimitOverrideStore` port so the
     // operator-only gate in `handlers::admin` is exercised through the real
@@ -799,6 +809,19 @@ mod tests {
         assert!(
             call.contains(".post(ingest_stimulus_handler)"),
             "POST /v1/stimuli is not routed to the stimulus router: {call}"
+        );
+    }
+
+    /// AEGIS ADR-169 D2, Update of 2026-12-19 on where the grants live,
+    /// item 5: an operator narrows an any_public_host grant by deleting its
+    /// row, and lists them. The grants' routes are mounted on the daemon.
+    #[test]
+    fn operators_list_and_delete_any_public_host_grants() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(
+            src.contains("network_grants::admin_network_grants_router("),
+            "the any-public-host grants are not routed"
         );
     }
 

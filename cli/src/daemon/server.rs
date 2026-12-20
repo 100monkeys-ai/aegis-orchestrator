@@ -4315,6 +4315,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         swarm_service: swarm_service.clone(),
         operator_read_model: operator_read_model.clone(),
         cortex_client: cortex_client.clone(),
+        network_grants_store: db_pool.as_ref().map(|pool| {
+            Arc::new(crate::daemon::handlers::network_grants::PostgresAnyPublicHostGrants::new(
+                pool.clone(),
+            )) as Arc<dyn crate::daemon::handlers::network_grants::AnyPublicHostGrantStore>
+        }),
         rate_limit_override_repo: db_pool.as_ref().map(|pool| {
             Arc::new(aegis_orchestrator_core::infrastructure::rate_limit::RateLimitOverrideRepository::new(pool.clone()))
         }),

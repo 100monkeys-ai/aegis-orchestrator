@@ -92,6 +92,11 @@ pub(crate) struct AppState {
     pub(crate) operator_read_model: Arc<OperatorReadModelStore>,
     pub(crate) cortex_client:
         Option<Arc<aegis_orchestrator_core::infrastructure::CortexGrpcClient>>,
+    /// The per-workflow any_public_host grants (AEGIS ADR-169 D2); `None`
+    /// on a node with no database.
+    pub(crate) network_grants_store: Option<
+        Arc<dyn crate::daemon::handlers::network_grants::AnyPublicHostGrantStore>,
+    >,
     pub(crate) rate_limit_override_repo: Option<
         Arc<aegis_orchestrator_core::infrastructure::rate_limit::RateLimitOverrideRepository>,
     >,

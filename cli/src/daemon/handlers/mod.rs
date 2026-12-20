@@ -28,6 +28,7 @@ pub(crate) mod identity;
 pub(crate) mod llm;
 pub(crate) mod machine_read;
 pub(crate) mod mcp_connections;
+pub(crate) mod network_grants;
 pub(crate) mod observability;
 pub(crate) mod operator_escalations;
 pub(crate) mod profiles;
