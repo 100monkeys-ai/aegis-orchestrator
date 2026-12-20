@@ -189,6 +189,11 @@ pub struct TemporalWorkflowState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subworkflow_input: Option<String>,
 
+    /// An `image.build` state's build, as its manifest writes it (AEGIS
+    /// ADR-162 D1, Update of 2026-12-19), its network as it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_build: Option<serde_json::Value>,
+
     // Output handler (ADR-103)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_handler: Option<serde_json::Value>,
@@ -337,6 +342,11 @@ impl TemporalWorkflowMapper {
                     .map_err(anyhow::Error::msg)?;
                 *network = (effective != NetworkPolicy::deny_all()).then(|| Box::new(effective));
             }
+            StateKind::ImageBuild { network, .. } => {
+                let effective = NetworkPolicy::for_state(declared, state_name, network.as_deref())
+                    .map_err(anyhow::Error::msg)?;
+                *network = (effective != NetworkPolicy::deny_all()).then(|| Box::new(effective));
+            }
             StateKind::ParallelContainerRun { steps, .. } => {
                 for step in steps {
                     let effective = NetworkPolicy::for_state(
@@ -430,6 +440,7 @@ impl TemporalWorkflowMapper {
                     subworkflow_mode: None,
                     subworkflow_result_key: None,
                     subworkflow_input: None,
+                    image_build: None,
                     output_handler: output_handler
                         .as_ref()
                         .map(|h| serde_json::to_value(h).unwrap_or(serde_json::Value::Null)),
@@ -484,6 +495,7 @@ impl TemporalWorkflowMapper {
                 subworkflow_mode: None,
                 subworkflow_result_key: None,
                 subworkflow_input: None,
+                image_build: None,
                 output_handler: None,
                 max_state_visits: state.max_state_visits,
                 outcome: state.outcome,
@@ -533,6 +545,7 @@ impl TemporalWorkflowMapper {
                 subworkflow_mode: None,
                 subworkflow_result_key: None,
                 subworkflow_input: None,
+                image_build: None,
                 output_handler: None,
                 max_state_visits: state.max_state_visits,
                 outcome: state.outcome,
@@ -583,6 +596,7 @@ impl TemporalWorkflowMapper {
                 subworkflow_mode: None,
                 subworkflow_result_key: None,
                 subworkflow_input: None,
+                image_build: None,
                 output_handler: None,
                 max_state_visits: state.max_state_visits,
                 outcome: state.outcome,
@@ -667,6 +681,7 @@ impl TemporalWorkflowMapper {
                     subworkflow_mode: None,
                     subworkflow_result_key: None,
                     subworkflow_input: None,
+                    image_build: None,
                     output_handler: output_handler
                         .as_ref()
                         .map(|h| serde_json::to_value(h).unwrap_or(serde_json::Value::Null)),
@@ -750,6 +765,7 @@ impl TemporalWorkflowMapper {
                     subworkflow_mode: None,
                     subworkflow_result_key: None,
                     subworkflow_input: None,
+                    image_build: None,
                     output_handler: output_handler
                         .as_ref()
                         .map(|h| serde_json::to_value(h).unwrap_or(serde_json::Value::Null)),
@@ -826,6 +842,87 @@ impl TemporalWorkflowMapper {
                     subworkflow_mode: None,
                     subworkflow_result_key: None,
                     subworkflow_input: None,
+                    image_build: None,
+                    output_handler: None,
+                    max_state_visits: state.max_state_visits,
+                    outcome: state.outcome,
+                    needs: Vec::new(),
+                    transitions,
+                })
+            }
+
+            StateKind::ImageBuild {
+                name,
+                source,
+                context,
+                file,
+                target,
+                platforms,
+                build_args,
+                destination,
+                network,
+            } => {
+                let mut build = serde_json::Map::new();
+                build.insert("name".into(), name.clone().into());
+                build.insert(
+                    "source".into(),
+                    serde_json::json!({ "tree": source.tree, "revision": source.revision }),
+                );
+                build.insert("context".into(), context.clone().into());
+                build.insert("file".into(), file.clone().into());
+                if let Some(target) = target {
+                    build.insert("target".into(), target.clone().into());
+                }
+                build.insert("platforms".into(), serde_json::json!(platforms));
+                build.insert("build_args".into(), serde_json::json!(build_args));
+                build.insert("destination".into(), destination.clone().into());
+                if let Some(network) = network.as_deref() {
+                    build.insert(
+                        "network".into(),
+                        crate::infrastructure::network_layer::wire::policy_wire_json(network),
+                    );
+                }
+                Ok(TemporalWorkflowState {
+                    kind: "ImageBuild".to_string(),
+                    agent: None,
+                    input: None,
+                    intent: None,
+                    isolation: None,
+                    timeout,
+                    judges: None,
+                    max_iterations: None,
+                    pre_execution_validator: None,
+                    command: None,
+                    env: None,
+                    workdir: None,
+                    action: None,
+                    args: None,
+                    prompt: None,
+                    default_response: None,
+                    agents: None,
+                    consensus: None,
+                    judges_for_parallel: None,
+                    container_run_name: None,
+                    container_run_image: None,
+                    container_run_image_pull_policy: None,
+                    container_run_command: None,
+                    container_run_env: None,
+                    container_run_workdir: None,
+                    container_run_volumes: None,
+                    container_run_resources: None,
+                    container_run_registry_credentials: None,
+                    container_run_retry: None,
+                    container_run_shell: None,
+                    container_run_read_only_root_filesystem: None,
+                    container_run_run_as_user: None,
+                    container_run_network: None,
+                    parallel_container_steps: None,
+                    parallel_container_completion: None,
+                    subworkflow_id: None,
+                    subworkflow_mode: None,
+                    subworkflow_result_key: None,
+                    subworkflow_input: None,
+                    image_build: Some(serde_json::Value::Object(build)),
                     output_handler: None,
                     max_state_visits: state.max_state_visits,
                     outcome: state.outcome,
@@ -891,6 +988,7 @@ impl TemporalWorkflowMapper {
                     subworkflow_mode: Some(mode_str.to_string()),
                     subworkflow_result_key: result_key.clone(),
                     subworkflow_input: input.clone(),
+                    image_build: None,
                     // Output handler (ADR-103): Subworkflow states do not carry an output_handler
                     output_handler: None,
                     // Transitions
@@ -1162,6 +1260,25 @@ impl TemporalWorkflowMapper {
                 }
                 StateKind::Human { .. } => {
                     // Human states have no Handlebars templates to validate.
+                }
+                StateKind::ImageBuild {
+                    source, build_args, ..
+                } => {
+                    let templates = [
+                        ("source.tree", &source.tree),
+                        ("source.revision", &source.revision),
+                    ]
+                    .into_iter()
+                    .chain(build_args.iter().map(|(key, value)| (key.as_str(), value)));
+                    for (key, value) in templates {
+                        handlebars
+                            .render_template(value, &serde_json::json!({}))
+                            .with_context(|| {
+                                format!(
+                                    "Invalid template in image.build state {state_name} {key}: {value}"
+                                )
+                            })?;
+                    }
                 }
                 StateKind::Subworkflow { input, .. } => {
                     if let Some(tmpl) = input {
@@ -1516,5 +1633,52 @@ spec:
         assert_eq!(json["states"]["FAILED"]["outcome"], "failed", "{json}");
         assert!(json["states"]["PASSED"].get("outcome").is_none(), "{json}");
         assert!(json["states"]["CHECK"].get("outcome").is_none(), "{json}");
+    }
+
+    #[test]
+    fn an_image_build_state_is_sent_to_the_worker_with_its_build() {
+        let workflow = crate::infrastructure::workflow_parser::WorkflowParser::parse_yaml(
+            r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: images
+  version: "1.0.0"
+spec:
+  initial_state: APP_IMAGE
+  states:
+    APP_IMAGE:
+      kind: image.build
+      name: Image — app
+      source: { tree: repos/nuclear-notes, revision: '8139' }
+      context: .
+      file: apps/web/Dockerfile
+      target: app
+      platforms: [linux/amd64]
+      build_args: { IMAGE_SHA: '8139' }
+      destination: nuclear-notes/app
+      transitions: []
+"#,
+        )
+        .expect("parses");
+        let definition =
+            TemporalWorkflowMapper::to_temporal_definition(&workflow, &TenantId::consumer())
+                .expect("maps");
+        let json = serde_json::to_value(&definition).expect("serialises");
+        let state = &json["states"]["APP_IMAGE"];
+        assert_eq!(state["kind"], "ImageBuild", "{json}");
+        let build = &state["image_build"];
+        assert_eq!(build["name"], "Image — app", "{json}");
+        assert_eq!(build["source"]["tree"], "repos/nuclear-notes", "{json}");
+        assert_eq!(build["source"]["revision"], "8139", "{json}");
+        assert_eq!(build["context"], ".", "{json}");
+        assert_eq!(build["file"], "apps/web/Dockerfile", "{json}");
+        assert_eq!(build["target"], "app", "{json}");
+        assert_eq!(build["platforms"][0], "linux/amd64", "{json}");
+        assert_eq!(build["build_args"]["IMAGE_SHA"], "8139", "{json}");
+        assert_eq!(build["destination"], "nuclear-notes/app", "{json}");
+        assert!(
+            build.get("network").is_none(),
+            "no network block is no egress: {json}"
+        );
     }
 }

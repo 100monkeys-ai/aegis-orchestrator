@@ -101,6 +101,7 @@ fn kind(state: &WorkflowState) -> String {
         StateKind::ParallelAgents { .. } => "ParallelAgents".to_string(),
         StateKind::ContainerRun { .. } => "ContainerRun".to_string(),
         StateKind::ParallelContainerRun { .. } => "ParallelContainerRun".to_string(),
+        StateKind::ImageBuild { name, .. } => format!("image.build {name}"),
         StateKind::Subworkflow { .. } => "Subworkflow".to_string(),
     }
 }

@@ -263,6 +263,32 @@ pub enum StateKindYaml {
         steps: Vec<crate::domain::workflow::ContainerRunConfig>,
         completion: crate::domain::workflow::ParallelCompletionStrategy,
     },
+    /// Build a container image from a source at a full revision.
+    #[serde(rename = "image.build")]
+    ImageBuild {
+        /// A label for the run's record.
+        name: String,
+        /// The source at a full revision: `{tree, revision}`.
+        source: crate::domain::workflow::ImageBuildSource,
+        /// The build context, a path inside the source.
+        context: String,
+        /// The build file, a path inside the source.
+        file: String,
+        /// The build file's stage.
+        #[serde(default)]
+        target: Option<String>,
+        /// The target platforms.
+        #[serde(default)]
+        platforms: Vec<String>,
+        /// Build arguments; none may name a vault path.
+        #[serde(default)]
+        build_args: std::collections::BTreeMap<String, String>,
+        /// The repository in the tenant's registry binding.
+        destination: String,
+        /// What the build may fetch through the network layer.
+        #[serde(default)]
+        network: Option<Box<crate::domain::network_policy::NetworkPolicy>>,
+    },
     /// Invoke a child workflow — blocking or fire-and-forget
     #[serde(rename = "Subworkflow")]
     Subworkflow {
@@ -683,6 +709,27 @@ impl WorkflowParser {
             StateKindYaml::ParallelContainerRun { steps, completion } => {
                 StateKind::ParallelContainerRun { steps, completion }
             }
+            StateKindYaml::ImageBuild {
+                name,
+                source,
+                context,
+                file,
+                target,
+                platforms,
+                build_args,
+                destination,
+                network,
+            } => StateKind::ImageBuild {
+                name,
+                source,
+                context,
+                file,
+                target,
+                platforms,
+                build_args,
+                destination,
+                network,
+            },
             StateKindYaml::Subworkflow {
                 workflow_id,
                 mode,
@@ -955,6 +1002,27 @@ impl WorkflowParser {
                     completion: *completion,
                 }
             }
+            StateKind::ImageBuild {
+                name,
+                source,
+                context,
+                file,
+                target,
+                platforms,
+                build_args,
+                destination,
+                network,
+            } => StateKindYaml::ImageBuild {
+                name: name.clone(),
+                source: source.clone(),
+                context: context.clone(),
+                file: file.clone(),
+                target: target.clone(),
+                platforms: platforms.clone(),
+                build_args: build_args.clone(),
+                destination: destination.clone(),
+                network: network.clone(),
+            },
             StateKind::Subworkflow {
                 workflow_id,
                 mode,
@@ -1807,6 +1875,176 @@ spec:
             ),
             "{}",
             needs_refusal(&yaml)
+        );
+    }
+
+    // ── image.build (AEGIS ADR-162 D1, Update of 2026-12-19) ────────────────
+
+    /// The state as nuclear-notes' `.carbon/pipelines/ci.yaml` writes it.
+    const AN_IMAGE_BUILD: &str = r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: ci-images
+  version: "1.0.0"
+spec:
+  initial_state: START
+  states:
+    START:
+      kind: ContainerRun
+      name: start
+      image: "alpine:3.20"
+      command: ["true"]
+      transitions: []
+    APP_IMAGE:
+      kind: image.build
+      name: Image — app
+      needs: [START]
+      source: { tree: '{{input.carbon_pipeline.tree}}', revision: '{{input.carbon_pipeline.revision_id}}' }
+      context: .
+      file: apps/web/Dockerfile
+      target: app
+      platforms: [linux/amd64]
+      build_args: { IMAGE_SHA: '{{input.carbon_pipeline.revision_id}}' }
+      destination: nuclear-notes/app
+      network:
+        egress:
+          - preset: npm
+      transitions: []
+"#;
+
+    fn image_build_refusal(yaml: &str) -> String {
+        WorkflowParser::parse_yaml(yaml)
+            .expect_err("the manifest is refused")
+            .to_string()
+    }
+
+    #[test]
+    fn an_image_build_state_parses_as_ci_yaml_writes_it() {
+        let workflow = WorkflowParser::parse_yaml(AN_IMAGE_BUILD).expect("an image.build parses");
+        let state = &workflow.spec.states[&StateName::new("APP_IMAGE").expect("state name")];
+        match &state.kind {
+            crate::domain::workflow::StateKind::ImageBuild {
+                name,
+                source,
+                context,
+                file,
+                target,
+                platforms,
+                build_args,
+                destination,
+                network,
+            } => {
+                assert_eq!(name, "Image — app");
+                assert_eq!(source.tree, "{{input.carbon_pipeline.tree}}");
+                assert_eq!(source.revision, "{{input.carbon_pipeline.revision_id}}");
+                assert_eq!(context, ".");
+                assert_eq!(file, "apps/web/Dockerfile");
+                assert_eq!(target.as_deref(), Some("app"));
+                assert_eq!(platforms, &vec!["linux/amd64".to_string()]);
+                assert_eq!(
+                    build_args.get("IMAGE_SHA").map(String::as_str),
+                    Some("{{input.carbon_pipeline.revision_id}}")
+                );
+                assert_eq!(destination, "nuclear-notes/app");
+                assert_eq!(network.as_ref().map(|n| n.egress.len()), Some(1));
+            }
+            other => panic!("expected ImageBuild, got {other:?}"),
+        }
+        assert_eq!(
+            state.needs,
+            vec![StateName::new("START").expect("state name")]
+        );
+    }
+
+    #[test]
+    fn an_image_build_state_survives_the_round_trip_as_image_build() {
+        let workflow = WorkflowParser::parse_yaml(AN_IMAGE_BUILD).expect("an image.build parses");
+        let yaml = WorkflowParser::to_yaml(&workflow).expect("serialises");
+        assert!(yaml.contains("kind: image.build"), "{yaml}");
+        let again = WorkflowParser::parse_yaml(&yaml).expect("the round trip parses");
+        let state = &again.spec.states[&StateName::new("APP_IMAGE").expect("state name")];
+        assert!(
+            matches!(
+                state.kind,
+                crate::domain::workflow::StateKind::ImageBuild { .. }
+            ),
+            "{:?}",
+            state.kind
+        );
+    }
+
+    #[test]
+    fn an_image_build_takes_a_full_revision_as_a_literal() {
+        for revision in ["8139", "0123456789abcdef0123456789abcdef01234567"] {
+            let yaml = AN_IMAGE_BUILD.replace(
+                "'{{input.carbon_pipeline.revision_id}}' }",
+                &format!("'{revision}' }}"),
+            );
+            WorkflowParser::parse_yaml(&yaml)
+                .unwrap_or_else(|e| panic!("revision {revision} is refused: {e}"));
+        }
+    }
+
+    #[test]
+    fn an_image_build_from_a_moving_reference_is_refused() {
+        for moving in ["main", "v1.2.0", "nuclear-notes/w-renew/lane", "0123abc"] {
+            let yaml = AN_IMAGE_BUILD.replace(
+                "'{{input.carbon_pipeline.revision_id}}' }",
+                &format!("'{moving}' }}"),
+            );
+            let refusal = image_build_refusal(&yaml);
+            assert!(
+                refusal.contains(&format!(
+                    "source.revision '{moving}' is not a full revision: name a tree revision or a full commit id, never a branch, tag or lane"
+                )),
+                "{refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_image_build_context_or_file_outside_the_source_is_refused() {
+        let absolute = AN_IMAGE_BUILD.replace("      context: .\n", "      context: /etc\n");
+        assert!(
+            image_build_refusal(&absolute)
+                .contains("context '/etc' must be a path inside the source"),
+            "{}",
+            image_build_refusal(&absolute)
+        );
+        let climbing =
+            AN_IMAGE_BUILD.replace("file: apps/web/Dockerfile", "file: apps/../../Dockerfile");
+        assert!(
+            image_build_refusal(&climbing)
+                .contains("file 'apps/../../Dockerfile' must be a path inside the source"),
+            "{}",
+            image_build_refusal(&climbing)
+        );
+    }
+
+    #[test]
+    fn an_image_build_arg_naming_a_vault_path_is_refused() {
+        let yaml = AN_IMAGE_BUILD.replace(
+            "build_args: { IMAGE_SHA: '{{input.carbon_pipeline.revision_id}}' }",
+            "build_args: { NPM_TOKEN: '((secret.ci/npm#token))' }",
+        );
+        assert!(
+            image_build_refusal(&yaml).contains(
+                "build arg NPM_TOKEN names a vault path; a secret never reaches a build arg"
+            ),
+            "{}",
+            image_build_refusal(&yaml)
+        );
+    }
+
+    #[test]
+    fn an_image_build_with_a_field_of_no_kind_is_refused() {
+        let yaml = AN_IMAGE_BUILD.replace(
+            "      destination: nuclear-notes/app\n",
+            "      destination: nuclear-notes/app\n      cache: { from: registry }\n",
+        );
+        assert!(
+            WorkflowParser::parse_yaml(&yaml).is_err(),
+            "an unknown field was accepted"
         );
     }
 }

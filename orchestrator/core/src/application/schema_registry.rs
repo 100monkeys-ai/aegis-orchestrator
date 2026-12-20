@@ -339,4 +339,17 @@ mod tests {
         let parsed: Result<WorkflowManifest, _> = serde_yaml::from_str(&unknown);
         assert!(parsed.is_err(), "parser accepted an unknown field");
     }
+
+    #[test]
+    fn the_workflow_schema_publishes_the_image_build_kind() {
+        let registry = SchemaRegistry::build();
+        let schema = registry
+            .get("workflow/manifest/v1")
+            .expect("schema registered");
+        let text = serde_json::to_string(schema).expect("serialises");
+        assert!(
+            text.contains("\"image.build\""),
+            "the workflow schema has no image.build kind"
+        );
+    }
 }

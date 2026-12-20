@@ -41,7 +41,7 @@ use crate::domain::tenant::TenantId;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 /// The refusal of a model step given a network (ADR-143 M5): its weights are in
@@ -654,6 +654,36 @@ impl Workflow {
                             }
                         }
                     }
+                }
+                StateKind::ImageBuild {
+                    name,
+                    source,
+                    context,
+                    file,
+                    build_args,
+                    destination,
+                    network,
+                    ..
+                } => {
+                    if let Some(detail) =
+                        image_build_refusal(name, source, context, file, build_args, destination)
+                    {
+                        return Err(WorkflowError::InvalidImageBuildState {
+                            state: state_name.clone(),
+                            detail,
+                        });
+                    }
+                    crate::domain::network_policy::NetworkPolicy::for_state(
+                        spec.network.as_ref(),
+                        state_name.as_str(),
+                        network.as_deref(),
+                    )
+                    .map_err(|detail| {
+                        WorkflowError::InvalidImageBuildState {
+                            state: state_name.clone(),
+                            detail,
+                        }
+                    })?;
                 }
                 StateKind::Subworkflow {
                     workflow_id,
@@ -1426,6 +1456,75 @@ pub struct RetryConfig {
     pub backoff: Option<String>,
 }
 
+/// What an `image.build` state builds: a code tree at a full revision,
+/// never a moving reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImageBuildSource {
+    /// The code tree, by path or id (a template rendered when the state runs).
+    pub tree: String,
+    /// The tree's revision, or a full commit id (a template rendered when
+    /// the state runs).
+    pub revision: String,
+}
+
+/// Whether `revision` names one revision for good: a tree revision number
+/// or a full commit id. A template is checked when the state runs.
+fn is_full_revision(revision: &str) -> bool {
+    let all = |pred: fn(char) -> bool| !revision.is_empty() && revision.chars().all(pred);
+    revision.contains("{{")
+        || all(|c| c.is_ascii_digit())
+        || (matches!(revision.len(), 40 | 64) && all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Whether `path` stays inside the source: relative, with no `..`.
+fn is_inside_source(path: &str) -> bool {
+    !path.trim().is_empty()
+        && !path.starts_with('/')
+        && !path.split(['/', '\\']).any(|component| component == "..")
+}
+
+/// Why an `image.build` state is refused at registration (AEGIS ADR-162 D1,
+/// D3, Update of 2026-12-19), in its own sentence, or `None`.
+pub fn image_build_refusal(
+    name: &str,
+    source: &ImageBuildSource,
+    context: &str,
+    file: &str,
+    build_args: &BTreeMap<String, String>,
+    destination: &str,
+) -> Option<String> {
+    if name.trim().is_empty() {
+        return Some("name cannot be empty".to_string());
+    }
+    if source.tree.trim().is_empty() {
+        return Some("source.tree cannot be empty".to_string());
+    }
+    if !is_full_revision(&source.revision) {
+        return Some(format!(
+            "source.revision '{}' is not a full revision: name a tree revision or a full commit id, never a branch, tag or lane",
+            source.revision
+        ));
+    }
+    for (field, path) in [("context", context), ("file", file)] {
+        if !is_inside_source(path) {
+            return Some(format!("{field} '{path}' must be a path inside the source"));
+        }
+    }
+    if let Some(key) = build_args
+        .iter()
+        .find_map(|(key, value)| value.contains("((secret.").then_some(key))
+    {
+        return Some(format!(
+            "build arg {key} names a vault path; a secret never reaches a build arg"
+        ));
+    }
+    if destination.trim().is_empty() {
+        return Some("destination cannot be empty".to_string());
+    }
+    None
+}
+
 /// Configuration for a single step in ParallelContainerRun
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ContainerRunConfig {
@@ -1676,6 +1775,36 @@ pub enum StateKind {
 
         /// How to aggregate the individual step results into a state outcome
         completion: ParallelCompletionStrategy,
+    },
+
+    /// Build a container image from a source at a full revision (AEGIS
+    /// ADR-162 D1, Update of 2026-12-19). The state writes the image's
+    /// reference by digest to `<STATE>.output.image`.
+    #[serde(rename = "image.build")]
+    ImageBuild {
+        /// A label for the run's record.
+        name: String,
+        /// The source, at a full revision.
+        source: ImageBuildSource,
+        /// The build context, a path inside the source.
+        context: String,
+        /// The build file, a path inside the source.
+        file: String,
+        /// The build file's stage, if not its last.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        /// The target platforms, e.g. `linux/amd64`.
+        #[serde(default)]
+        platforms: Vec<String>,
+        /// Build arguments (templates); none may name a vault path (D3).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        build_args: BTreeMap<String, String>,
+        /// The repository in the tenant's registry binding.
+        destination: String,
+        /// What the build may fetch through the network layer (AEGIS
+        /// ADR-169 D1): its whole egress. Absent: none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network: Option<Box<crate::domain::network_policy::NetworkPolicy>>,
     },
 
     /// Invoke another workflow as a child execution (ADR-065)
@@ -2668,6 +2797,9 @@ pub enum WorkflowError {
 
     #[error("Invalid subworkflow state configuration in state '{state}': {detail}")]
     InvalidSubworkflowState { state: StateName, detail: String },
+
+    #[error("Invalid image.build state '{state}': {detail}")]
+    InvalidImageBuildState { state: StateName, detail: String },
 
     #[error("Invalid workflow scope: {0}")]
     InvalidScope(String),
