@@ -2495,25 +2495,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .await;
     }
 
-    // AEGIS ADR-169 D2, Update of 2026-12-19 on the run's context: every run
-    // recorded before migration 104 is given the context it ran under, and
-    // the column is made NOT NULL, before anything is served. A run whose
-    // context cannot be determined stops the daemon, naming the run.
-    if let Some(pool) = db_pool.as_ref() {
-        let written =
-            aegis_orchestrator_core::infrastructure::repositories::run_context_backfill::run(
-                pool,
-                daemon_person_tiers(pool).as_ref(),
-                daemon_tenant_run_contexts(pool).as_ref(),
-            )
-            .await
-            .context("backfilling the workflow runs' security contexts (migration 104)")?;
-        info!(
-            written,
-            "Recorded the security context of {written} workflow runs recorded before migration 104"
-        );
-    }
-
     // AEGIS ADR-169 D10: every stored workflow still naming `network_mode`
     // is rewritten to network policies, its any_public_host grants written
     // and each logged; a use it cannot map is logged and left.

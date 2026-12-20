@@ -267,6 +267,68 @@ async fn a_row_from_before_migration_041_reads_as_it_did_with_no_starter() {
     assert_eq!(read.input, json!({"topic": "rc cars"}));
     assert_eq!(read.current_state.as_str(), "START");
     assert!(matches!(read.status, ExecutionStatus::Running));
+    // AEGIS ADR-169 D2: the migrations alone give an old row its context,
+    // the system tenant's being the system operator's.
+    assert_eq!(read.security_context_name, "aegis-system-operator");
+    db.remove().await;
+}
+
+/// AEGIS ADR-169 D2 under active-active (ADR-152): during a rolling deploy a
+/// member still on an image from before migration 104 inserts a run through
+/// the old column set, with no context. A new member reads that row under
+/// its tenant's own tier context and does not fail.
+#[tokio::test]
+async fn a_row_inserted_through_the_old_columns_after_104_reads_under_its_tenants_tier_context() {
+    let Some(db) = TestDb::create(None).await else {
+        return;
+    };
+    let team_tenant = "t-9b0c2a54-6a54-4d6e-8f0e-6e3c1f0c7a11";
+    sqlx::query(
+        "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
+         VALUES ($1, 'Team', 'zaru-consumer', 'tenant-zaru-consumer')",
+    )
+    .bind(team_tenant)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tenant_subscriptions (tenant_id, stripe_customer_id, tier, status) \
+         VALUES ($1, 'cus_net736', 'business', 'active')",
+    )
+    .bind(team_tenant)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let workflow = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workflows (id, tenant_id, name, version, yaml_source, domain_json, temporal_def_json) \
+         VALUES ($1, $2, 'outreach', '1.0.0', 'x', '{}', '{}')",
+    )
+    .bind(workflow)
+    .bind(team_tenant)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let row = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workflow_executions (id, tenant_id, workflow_id, temporal_workflow_id, temporal_run_id, \
+         input_params, status, current_state, started_at) \
+         VALUES ($1, $2, $3, 't', 'r', '{}', 'running', 'START', NOW())",
+    )
+    .bind(row)
+    .bind(team_tenant)
+    .bind(workflow)
+    .execute(&db.pool)
+    .await
+    .expect("an old member's insert, naming no context, is accepted");
+
+    let repo = PostgresWorkflowExecutionRepository::new(db.pool.clone());
+    let read = repo
+        .find_by_id_for_tenant(&TenantId::new(team_tenant).unwrap(), ExecutionId(row))
+        .await
+        .unwrap()
+        .expect("the row is stored");
+    assert_eq!(read.security_context_name, "zaru-business");
     db.remove().await;
 }
 
@@ -358,4 +420,113 @@ async fn a_gate_trail_keeps_who_answered_from_the_gate_exit() {
         ],
         "the gate exits' outputs as the gate trail reads them"
     );
+}
+
+/// AEGIS ADR-169 D2: `workflow_run_security_context` (migration 106) gives a
+/// row naming no context the one a start records by the same rule: the
+/// system operator's on the system tenant; a person's own by their recorded
+/// kind; an older row's starter's tier; else the tenant's own tier, a
+/// person's tenant its person's (raised by their teams), another tenant its
+/// subscription's, the consumer pool the narrowest.
+#[tokio::test]
+async fn the_database_determines_a_runs_context_by_the_starts_rule() {
+    let Some(db) = TestDb::create(None).await else {
+        return;
+    };
+    let person = "1f0e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b";
+    let personal_tenant = "u-1f0e2d3c4b5a69788a9b0c1d2e3f4a5b";
+    let team_tenant = "t-2a3b4c5d-6e7f-4081-9203-a4b5c6d7e8f9";
+    for slug in [personal_tenant, team_tenant] {
+        sqlx::query(
+            "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
+             VALUES ($1, 'T', 'zaru-consumer', 'tenant-zaru-consumer')",
+        )
+        .bind(slug)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO tenant_subscriptions (tenant_id, stripe_customer_id, tier, status) \
+         VALUES ($1, 'cus_net736_p', 'pro', 'active'), ($2, 'cus_net736_t', 'business', 'active')",
+    )
+    .bind(personal_tenant)
+    .bind(team_tenant)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let team = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO teams (id, slug, display_name, owner_user_id, tier, tenant_id) \
+         VALUES ($1, 'infra', 'Infra', $2, 'enterprise', $3)",
+    )
+    .bind(team)
+    .bind(person)
+    .bind(team_tenant)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let context =
+        |tenant: &'static str, starter: Option<&'static str>, kind: Option<serde_json::Value>| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query("SELECT workflow_run_security_context($1, $2, $3) AS c")
+                    .bind(tenant)
+                    .bind(starter)
+                    .bind(kind)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+                    .get::<String, _>("c")
+            }
+        };
+    let consumer = json!({"ConsumerUser": {"zaru_tier": "Pro", "tenant_id": personal_tenant}});
+    let operator = json!({"Operator": {"aegis_role": "Admin"}});
+    let tenant_user = json!({"TenantUser": {"tenant_slug": "acme"}});
+    let workload = json!({"Workload": {"binding": Uuid::nil(), "issuer": Uuid::nil(), "tenant_id": team_tenant}});
+
+    assert_eq!(
+        context("aegis-system", None, None).await,
+        "aegis-system-operator"
+    );
+    assert_eq!(
+        context(team_tenant, Some(person), Some(consumer)).await,
+        "zaru-pro"
+    );
+    assert_eq!(
+        context(team_tenant, Some("op"), Some(operator)).await,
+        "aegis-system-operator"
+    );
+    assert_eq!(
+        context(team_tenant, Some("tu"), Some(tenant_user)).await,
+        "aegis-tenant-user"
+    );
+    assert_eq!(
+        context(team_tenant, Some("wl"), Some(workload)).await,
+        "zaru-business"
+    );
+    assert_eq!(context(team_tenant, None, None).await, "zaru-business");
+    assert_eq!(context("t-unsubscribed", None, None).await, "zaru-free");
+    assert_eq!(context("zaru-consumer", None, None).await, "zaru-free");
+    // A person's tier is raised by an active team's only once they are an
+    // active member of it.
+    assert_eq!(context(personal_tenant, None, None).await, "zaru-pro");
+    sqlx::query(
+        "INSERT INTO team_memberships (team_id, user_id, role, status) VALUES ($1, $2, 'member', 'active')",
+    )
+    .bind(team)
+    .bind(person)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        context(personal_tenant, None, None).await,
+        "zaru-enterprise"
+    );
+    assert_eq!(
+        context(team_tenant, Some(person), None).await,
+        "zaru-enterprise"
+    );
+    db.remove().await;
 }

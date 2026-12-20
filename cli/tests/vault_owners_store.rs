@@ -91,6 +91,7 @@ async fn the_owners_of_vault_entries_are_read_as_they_are_stored() {
         .unwrap());
 
     // A run's own workflow is not what is asked here: insert the run alone.
+    // With triggers off (replica), the row names its security context itself.
     let mut tx = db.pool.begin().await.unwrap();
     sqlx::query("SET LOCAL session_replication_role = replica")
         .execute(&mut *tx)
@@ -110,7 +111,8 @@ async fn the_owners_of_vault_entries_are_read_as_they_are_stored() {
     ] {
         sqlx::query(
             "INSERT INTO workflow_executions (id, tenant_id, workflow_id, temporal_workflow_id, \
-             temporal_run_id, status) VALUES ($1, 'u-1', $2, 'w', 'r', $3)",
+             temporal_run_id, status, security_context_name) \
+             VALUES ($1, 'u-1', $2, 'w', 'r', $3, 'zaru-free')",
         )
         .bind(id)
         .bind(Uuid::new_v4())

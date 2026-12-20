@@ -95,7 +95,6 @@ pub mod postgres_workflow;
 pub mod postgres_workflow_execution;
 pub mod postgres_workload_identity;
 pub mod postgres_workload_identity_exchange;
-pub mod run_context_backfill;
 #[cfg(test)]
 pub(crate) mod test_db;
 
