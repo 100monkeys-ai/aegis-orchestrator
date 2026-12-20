@@ -146,6 +146,9 @@ impl ProviderStateManifest {
                 p.push("spec.account_id must be a 32-character Cloudflare account id".into());
             }
         }
+        p.extend(crate::domain::platform_values::problems(
+            &self.spec.resources,
+        ));
         if self.spec.resources.is_empty() {
             p.push("spec.resources must name at least one resource".into());
         }

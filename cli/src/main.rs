@@ -129,6 +129,13 @@ enum Commands {
         command: NodeCommand,
     },
 
+    /// The platform CA (mutual TLS between AEGIS's own services): print
+    /// its trust bundle, or check a deployed one
+    Platform {
+        #[command(subcommand)]
+        command: commands::platform::PlatformCommand,
+    },
+
     /// AEGIS Edge Mode: user-installed daemons enrolled to a tenant
     #[command(name = "edge")]
     Edge(commands::edge::EdgeArgs),
@@ -356,6 +363,9 @@ async fn main() -> Result<()> {
         Some(Commands::Node { command }) => {
             commands::node::handle_command(command, cli.config, &local_host, local_port, cli.output)
                 .await
+        }
+        Some(Commands::Platform { command }) => {
+            commands::platform::handle_command(command, cli.config).await
         }
         Some(Commands::Edge(args)) => {
             commands::edge::run(args, cli.output, &api_host, api_port).await

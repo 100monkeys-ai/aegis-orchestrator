@@ -164,6 +164,10 @@ pub struct HostStateService {
     /// with a hand-off store, applied by a peer.
     own_host: Option<NodeId>,
     handoff: Option<Handoff>,
+    /// The platform's public values a state names as `((platform.NAME))`
+    /// (AEGIS ADR-171): none without `spec.platform`, and a state that names
+    /// one is then refused.
+    platform: crate::domain::platform_values::PlatformValues,
 }
 
 /// The tenant's own store for host state secrets: `host-states/<path>` in
@@ -195,6 +199,31 @@ impl HostStateService {
             secrets,
             own_host: None,
             handoff: None,
+            platform: Default::default(),
+        }
+    }
+
+    /// The platform's public values, for `((platform.NAME))`.
+    pub fn with_platform_values(
+        mut self,
+        platform: crate::domain::platform_values::PlatformValues,
+    ) -> Self {
+        self.platform = platform;
+        self
+    }
+
+    /// The platform values `spec` names, or why this orchestrator cannot
+    /// resolve them.
+    fn check_platform_values(
+        &self,
+        spec: &crate::domain::host_state::HostStateSpec,
+    ) -> Result<(), HostStateError> {
+        match self
+            .platform
+            .unavailable(&crate::domain::platform_values::used(&spec.resources))
+        {
+            Some(reason) => Err(HostStateError::Unavailable(reason)),
+            None => Ok(()),
         }
     }
 
@@ -391,7 +420,8 @@ impl HostStateService {
         if !check {
             self.refuse_own_host(&format!("host state {name}"), &targets)?;
         }
-        let state_arg = spec.apply_state(&secrets);
+        self.check_platform_values(spec)?;
+        let state_arg = spec.apply_state(&secrets, &self.platform);
         let daemons: Vec<NodeId> = targets
             .iter()
             .filter_map(|t| match t {
@@ -535,7 +565,8 @@ impl HostStateService {
         let members = h.store.live_member_hosts().await.map_err(unavailable)?;
         let apply = apply_id(tenant, name, state.version, key);
         let who = principal_name(principal);
-        let state_arg = spec.apply_state(&secrets);
+        self.check_platform_values(spec)?;
+        let state_arg = spec.apply_state(&secrets, &self.platform);
 
         let mut fleet_command_id = None;
         let mut hosts: Vec<HostRun> = Vec::new();
@@ -723,7 +754,8 @@ impl HostStateService {
             via: "host_state_handoff",
             reference: row.apply_id.to_string(),
         };
-        let state_arg = spec.apply_state(&secrets);
+        self.check_platform_values(spec)?;
+        let state_arg = spec.apply_state(&secrets, &self.platform);
         let (_, run) = self
             .run_host(
                 &row.tenant_id,
@@ -2360,6 +2392,86 @@ mod tests {
         assert_eq!(run.failed_hosts, 0);
         drop(guard);
         assert_eq!(sent.await.unwrap(), vec!["host.apply".to_string()]);
+    }
+
+    // ── ADR-171: the platform's public values in a state ──
+
+    #[tokio::test]
+    async fn a_state_naming_the_trust_bundle_carries_the_platform_root_and_is_refused_without_one()
+    {
+        const ROOT: &str =
+            "-----BEGIN CERTIFICATE-----\nplatform-root\n-----END CERTIFICATE-----\n";
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let World {
+            service,
+            registry,
+            edges,
+            ..
+        } = world();
+        let host = hub_edge(&tenant, &[]);
+        let host_id = host.node_id;
+        edges.upsert(&host).await.unwrap();
+        let manifest = format!(
+            "apiVersion: 100monkeys.ai/v1\nkind: HostState\nmetadata: {{ name: trust }}\nspec:\n  target: {{ Node: {host_id} }}\n  resources:\n    - {{ id: bundle, kind: file, path: /etc/aegis-platform/ca.pem, content: \"((platform.trust_bundle))\" }}\n"
+        );
+        service
+            .register(&tenant, &manifest, "user-1")
+            .await
+            .unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<EdgeCommand>(4);
+        let guard = registry.register(host_id, tx);
+        let refused = service
+            .run(&tenant, "trust", false, &principal())
+            .await
+            .expect_err("no platform CA, no trust bundle");
+        assert!(
+            matches!(&refused, HostStateError::Unavailable(r) if r.contains("((platform.trust_bundle))") && r.contains("spec.platform")),
+            "{refused}"
+        );
+        assert!(rx.try_recv().is_err(), "a refused state sends nothing");
+        drop(guard);
+
+        let service = service.with_platform_values(
+            crate::domain::platform_values::PlatformValues::with_trust_bundle(ROOT.into()),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<EdgeCommand>(4);
+        let _guard = registry.register(host_id, tx);
+        let pending = registry.pending().clone();
+        let edge = tokio::spawn(async move {
+            let Some(EdgeCommand {
+                command: Some(edge_command::Command::InvokeTool(inv)),
+            }) = rx.recv().await
+            else {
+                panic!("the host was sent no InvokeTool");
+            };
+            let args = crate::application::edge::prost_struct_to_json(inv.args.as_ref().unwrap());
+            let report = serde_json::json!({
+                "changed": 1, "failed": 0,
+                "resources": [{ "id": "bundle", "status": "changed", "diff": "" }],
+            });
+            pending.complete(
+                &uuid::Uuid::parse_str(&inv.command_id).unwrap(),
+                EdgeResult {
+                    ok: true,
+                    exit_code: 0,
+                    stdout: vec![],
+                    stderr: vec![],
+                    structured_result: crate::application::edge::json_value_to_prost_struct(report)
+                        .ok(),
+                    error_kind: String::new(),
+                    error_message: String::new(),
+                },
+            );
+            args
+        });
+        let run = service
+            .run(&tenant, "trust", false, &principal())
+            .await
+            .expect("with the platform CA the state applies");
+        assert_eq!(run.failed_hosts, 0);
+        let args = edge.await.unwrap();
+        assert_eq!(args["state"]["resources"][0]["content"], ROOT, "{args}");
     }
 
     // ── ADR-157 D6, Update of 2026-12-11: an apply split by host ──

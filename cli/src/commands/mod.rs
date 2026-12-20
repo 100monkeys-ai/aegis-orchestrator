@@ -21,6 +21,7 @@ mod fuse_mount_cleanup;
 pub mod init;
 pub mod nal_forward;
 pub mod node;
+pub mod platform;
 pub mod profile;
 pub mod restart;
 pub mod seal;

@@ -29,7 +29,10 @@ use aegis_orchestrator_core::infrastructure::repositories::{
 };
 use aegis_orchestrator_core::infrastructure::TemporalEventListener;
 use aegis_orchestrator_core::presentation::grpc::execution_events::{
-    event_payload, serve_platform, ExecutionEventsService,
+    event_payload, ExecutionEventsService,
+};
+use aegis_orchestrator_core::presentation::grpc::platform_identity::{
+    serve_platform, PlatformIdentityService, PlatformServices,
 };
 use aegis_orchestrator_proto::aegis::execution_events::v1::execution_events_client::ExecutionEventsClient;
 use aegis_orchestrator_proto::aegis::execution_events::v1::publish_execution_event_request::Event;
@@ -389,7 +392,10 @@ async fn the_worker_publishes_over_the_platform_listener_and_no_one_else_does() 
     let server = tokio::spawn(serve_platform(
         listener,
         identity.clone(),
-        ExecutionEventsService::new(intake),
+        PlatformServices {
+            execution_events: Some(ExecutionEventsService::new(intake)),
+            platform_identity: PlatformIdentityService::new(ca.clone(), None),
+        },
     ));
 
     let worker = ca
@@ -466,12 +472,16 @@ async fn the_worker_publishes_over_the_platform_listener_and_no_one_else_does() 
 
 #[test]
 fn spec_platform_names_where_the_ca_key_is() {
-    let transit: PlatformConfig = serde_yaml::from_str("ca_key: { source: transit }").unwrap();
+    let transit: PlatformConfig = serde_yaml::from_str(
+        "ca_key: { source: transit }\nfirst_certificates: { source: token_review }",
+    )
+    .unwrap();
     assert_eq!(transit.port, 50057);
     assert_eq!(transit.ca_key, PlatformCaKeyConfig::Transit);
 
     let file: PlatformConfig = serde_yaml::from_str(
-        "port: 50100\nca_key: { source: file, path: /app/data/platform-ca.key }",
+        "port: 50100\nca_key: { source: file, path: /app/data/platform-ca.key }\n\
+         first_certificates: { source: token_review }",
     )
     .unwrap();
     assert_eq!(file.port, 50100);
@@ -482,8 +492,14 @@ fn spec_platform_names_where_the_ca_key_is() {
         }
     );
 
-    assert!(serde_yaml::from_str::<PlatformConfig>("port: 50057").is_err());
-    assert!(serde_yaml::from_str::<PlatformConfig>("ca_key: { source: vault }").is_err());
+    assert!(serde_yaml::from_str::<PlatformConfig>(
+        "port: 50057\nfirst_certificates: { source: token_review }"
+    )
+    .is_err());
+    assert!(serde_yaml::from_str::<PlatformConfig>(
+        "ca_key: { source: vault }\nfirst_certificates: { source: token_review }"
+    )
+    .is_err());
 }
 
 #[tokio::test]

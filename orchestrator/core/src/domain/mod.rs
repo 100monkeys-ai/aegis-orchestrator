@@ -87,6 +87,7 @@ pub mod operator_escalation;
 pub mod output_handler;
 pub mod own_mcp;
 pub mod path_sanitizer;
+pub mod platform_values;
 pub mod policy;
 pub mod profile;
 pub mod provider_registration;

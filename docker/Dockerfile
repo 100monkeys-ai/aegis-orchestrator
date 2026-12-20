@@ -94,12 +94,13 @@ EXPOSE 8088 50051
 # Default 989 matches the docker/podman group GID on many Linux distros; override at build time
 # (CONTAINER_RUNTIME_GID=<host-gid>) so the container's group aligns with the host's.
 ARG CONTAINER_RUNTIME_GID=989
-# /app/data is where the compose stack's named volume mounts; an empty
-# volume takes its owner from the image's directory, so the runtime
-# (uid 10000) can write the platform CA key there.
+# /app/data and /app/platform/temporal-worker are where the compose stack's
+# named volumes mount; an empty volume takes its owner from the image's
+# directory, so the runtime (uid 10000) can write the platform CA key and
+# each platform service's certificate there.
 RUN groupadd -g ${CONTAINER_RUNTIME_GID} container-runtime || true && \
     useradd -m -u 10000 -G container-runtime aegis && \
-    mkdir -p /app/data && \
+    mkdir -p /app/data /app/platform/temporal-worker && \
     chown -R aegis:aegis /app && \
     chmod +x /usr/local/bin/runtime-entrypoint.sh
 

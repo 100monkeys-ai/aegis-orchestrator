@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use crate::domain::platform_values::{self, PlatformValues};
 use crate::domain::provider_registration::{
     ProviderCall, ProviderRegistration, ProviderRegistrationRepository, ProviderRegistrationSpec,
 };
@@ -27,6 +28,10 @@ pub enum ProviderStateError {
     Conflict(String),
     #[error("{0}")]
     Forbidden(String),
+    /// This orchestrator lacks what the state needs, such as the platform
+    /// CA a `((platform.NAME))` is read from.
+    #[error("{0}")]
+    Unavailable(String),
     #[error("{0}")]
     Repository(#[from] RepositoryError),
 }
@@ -34,6 +39,10 @@ pub enum ProviderStateError {
 pub struct ProviderStateService {
     repo: Arc<dyn ProviderStateRepository>,
     registrations: Arc<dyn ProviderRegistrationRepository>,
+    /// The platform's public values a state names as `((platform.NAME))`
+    /// (AEGIS ADR-171): none without `spec.platform`, and a state that names
+    /// one is then refused.
+    platform: PlatformValues,
 }
 
 impl ProviderStateService {
@@ -44,7 +53,14 @@ impl ProviderStateService {
         Self {
             repo,
             registrations,
+            platform: PlatformValues::default(),
         }
+    }
+
+    /// The platform's public values, for `((platform.NAME))`.
+    pub fn with_platform_values(mut self, platform: PlatformValues) -> Self {
+        self.platform = platform;
+        self
     }
 
     /// Parse `yaml` and validate it against the registration its
@@ -117,8 +133,10 @@ impl ProviderStateService {
     }
 
     /// The server and the calls of a plan (`check`) or an apply of `state`,
-    /// each kind resolved through the registration as it stands now. A state
-    /// that no longer validates against it is refused.
+    /// each kind resolved through the registration as it stands now, with
+    /// every `((platform.NAME))` replaced by its value. A state that no
+    /// longer validates against it is refused, and so is one naming a
+    /// platform value this orchestrator does not have.
     pub async fn calls(
         &self,
         tenant: &TenantId,
@@ -128,13 +146,23 @@ impl ProviderStateService {
         let name = &state.manifest.spec.provider;
         let provider = self.registrations.get(tenant, name).await?;
         let problems = state.manifest.problems(provider.as_ref().map(|r| &r.spec));
-        match provider {
-            Some(provider) if problems.is_empty() => Ok((
-                provider.spec.server.clone(),
-                state.manifest.calls(&provider.spec, check),
-            )),
-            _ => Err(ProviderStateError::Invalid(problems)),
+        let provider = match provider {
+            Some(provider) if problems.is_empty() => provider,
+            _ => return Err(ProviderStateError::Invalid(problems)),
+        };
+        let resources = &state.manifest.spec.resources;
+        if let Some(reason) = self.platform.unavailable(&platform_values::used(resources)) {
+            return Err(ProviderStateError::Unavailable(reason));
         }
+        let mut manifest = state.manifest.clone();
+        manifest.spec.resources = resources
+            .iter()
+            .map(|r| platform_values::render(r, &self.platform))
+            .collect();
+        Ok((
+            provider.spec.server.clone(),
+            manifest.calls(&provider.spec, check),
+        ))
     }
 
     // ── Provider registrations ────────────────────────────────────────

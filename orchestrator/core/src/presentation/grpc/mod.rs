@@ -17,5 +17,6 @@
 pub mod auth_interceptor;
 pub mod execution_events;
 pub mod health;
+pub mod platform_identity;
 pub mod rate_limit_interceptor;
 pub mod server;

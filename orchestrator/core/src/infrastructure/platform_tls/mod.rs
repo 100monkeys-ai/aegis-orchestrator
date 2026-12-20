@@ -22,6 +22,8 @@ pub mod ca;
 pub mod listener;
 #[cfg(test)]
 mod tests;
+pub mod token_review;
+pub mod volumes;
 
 use std::time::Duration;
 
@@ -55,6 +57,32 @@ impl PlatformService {
     /// The service's URI SAN.
     pub fn san(self) -> String {
         format!("{SAN_PREFIX}{}", self.name())
+    }
+
+    /// The service a Kubernetes service account is, by a fixed table: the
+    /// account's name, in the orchestrator's own `namespace` (Update U3).
+    /// The orchestrator issues its own certificate in-process, so no account
+    /// maps to it.
+    pub fn for_service_account(
+        account: &token_review::ServiceAccount,
+        namespace: &str,
+    ) -> Option<Self> {
+        if account.namespace != namespace {
+            return None;
+        }
+        match account.name.as_str() {
+            "aegis-temporal-worker" => Some(PlatformService::TemporalWorker),
+            _ => None,
+        }
+    }
+
+    /// A platform client named by its service name, as in
+    /// `spec.platform.first_certificates.services`.
+    pub fn client_named(name: &str) -> Option<Self> {
+        Self::CLIENTS
+            .iter()
+            .copied()
+            .find(|service| service.name() == name)
     }
 
     /// The service a SAN names, if it names one.

@@ -435,33 +435,94 @@ pub(crate) fn core_pool_options_checking_after(
 }
 
 /// Open the platform CA, issue the orchestrator's platform certificate,
-/// renew it at half-life, and serve `ExecutionEvents` on
+/// renew it at half-life, provide first certificates as
+/// `spec.platform.first_certificates` says, and serve `ExecutionEvents` and
+/// `PlatformIdentity` on
 /// `spec.network.bind_address`:`spec.platform.port`. When any of that
 /// fails, the listener stays down and the reason is logged.
-async fn start_platform_listener(
+async fn open_platform_ca(
     config: &NodeConfigManifest,
     transit: Option<
         Arc<dyn aegis_orchestrator_core::infrastructure::platform_tls::ca::TransitSigning>,
     >,
-    intake: Arc<aegis_orchestrator_core::application::execution_events::ExecutionEventIntake>,
-) {
-    use aegis_orchestrator_core::infrastructure::platform_tls::{
-        open_ca, PlatformStartError, ServerIdentity,
-    };
-    use aegis_orchestrator_core::presentation::grpc::execution_events::{
-        serve_platform, ExecutionEventsService,
-    };
+) -> Option<Arc<aegis_orchestrator_core::infrastructure::platform_tls::ca::PlatformCa>> {
+    use aegis_orchestrator_core::infrastructure::platform_tls::{open_ca, PlatformStartError};
     let Some(platform) = config.spec.platform.as_ref() else {
         tracing::error!("{}", PlatformStartError::NotConfigured);
-        return;
+        return None;
     };
-    let ca = match open_ca(&platform.ca_key, transit).await {
-        Ok(ca) => Arc::new(ca),
+    match open_ca(&platform.ca_key, transit).await {
+        Ok(ca) => Some(Arc::new(ca)),
         Err(e) => {
             tracing::error!("{e}");
+            None
+        }
+    }
+}
+
+/// The platform's public values a host or provider state names as
+/// `((platform.NAME))`: the CA's root when it opened, none otherwise.
+fn platform_values(
+    ca: Option<&Arc<aegis_orchestrator_core::infrastructure::platform_tls::ca::PlatformCa>>,
+) -> aegis_orchestrator_core::domain::platform_values::PlatformValues {
+    ca.map(|ca| {
+        aegis_orchestrator_core::domain::platform_values::PlatformValues::with_trust_bundle(
+            ca.trust_bundle_pem(),
+        )
+    })
+    .unwrap_or_default()
+}
+
+/// The platform listener on the opened CA, `ca`.
+async fn start_platform_listener(
+    config: &NodeConfigManifest,
+    ca: Arc<aegis_orchestrator_core::infrastructure::platform_tls::ca::PlatformCa>,
+    intake: Arc<aegis_orchestrator_core::application::execution_events::ExecutionEventIntake>,
+) {
+    use aegis_orchestrator_core::domain::node_config::FirstCertificatesConfig;
+    use aegis_orchestrator_core::infrastructure::platform_tls::token_review::{
+        KubernetesTokenReview, ServiceAccountReviewer,
+    };
+    use aegis_orchestrator_core::infrastructure::platform_tls::volumes::ServiceVolumes;
+    use aegis_orchestrator_core::infrastructure::platform_tls::ServerIdentity;
+    use aegis_orchestrator_core::presentation::grpc::execution_events::ExecutionEventsService;
+    use aegis_orchestrator_core::presentation::grpc::platform_identity::{
+        serve_platform, PlatformIdentityService, PlatformServices,
+    };
+    let Some(platform) = config.spec.platform.as_ref() else {
+        return;
+    };
+    // A service's first certificate: TokenReview in Kubernetes, or written
+    // into each service's own volume in the compose stack (ADR-171 U3).
+    let reviewer: Option<Arc<dyn ServiceAccountReviewer>> = match &platform.first_certificates {
+        FirstCertificatesConfig::TokenReview => match KubernetesTokenReview::in_cluster() {
+            Ok(review) => Some(Arc::new(review)),
+            Err(e) => {
+                tracing::error!(
+                    "spec.platform.first_certificates is token_review, but {e}: \
+                     the platform listener does not start"
+                );
+                return;
+            }
+        },
+        FirstCertificatesConfig::Volumes { .. } => None,
+    };
+    let services = match platform.first_certificates.volume_services() {
+        Ok(services) => services,
+        Err(e) => {
+            tracing::error!("{e}: the platform listener does not start");
             return;
         }
     };
+    if !services.is_empty() {
+        let volumes = Arc::new(ServiceVolumes::new(ca.clone(), services));
+        if let Err(e) = volumes.write_due(std::time::SystemTime::now()).await {
+            tracing::error!("{e}: the platform listener does not start");
+            return;
+        }
+        volumes.spawn_renewal();
+    }
+    let platform_identity = PlatformIdentityService::new(ca.clone(), reviewer);
     let identity = match ServerIdentity::issue(ca, std::time::SystemTime::now()).await {
         Ok(identity) => Arc::new(identity),
         Err(e) => {
@@ -486,7 +547,11 @@ async fn start_platform_listener(
     identity.clone().spawn_renewal();
     tracing::info!(%address, "platform listener serving ExecutionEvents over mutual TLS");
     tokio::spawn(async move {
-        if let Err(e) = serve_platform(tcp, identity, ExecutionEventsService::new(intake)).await {
+        let services = PlatformServices {
+            execution_events: Some(ExecutionEventsService::new(intake)),
+            platform_identity,
+        };
+        if let Err(e) = serve_platform(tcp, identity, services).await {
             tracing::error!("{e}");
         }
     });
@@ -2461,9 +2526,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // CA, where the temporal worker publishes run events (ADR-170). Its CA
     // key is where `spec.platform.ca_key` names it; a key that cannot be read
     // keeps the listener down with the reason, and nothing falls back.
-    start_platform_listener(
+    let platform_ca = open_platform_ca(&config, secrets_manager.transit()).await;
+    if let Some(ca) = platform_ca.clone() {
+        start_platform_listener(
         &config,
-        secrets_manager.transit(),
+        ca,
         Arc::new(
             aegis_orchestrator_core::application::execution_events::ExecutionEventIntake::new(
                 temporal_event_listener.clone(),
@@ -2481,6 +2548,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         ),
     )
     .await;
+    }
 
     // Carbon Forge ADR-0198, Update of 2026-10-21, R3 step 6: with the schema
     // migrations applied (`connect_postgres`) and the secrets manager that
@@ -3073,7 +3141,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         pool.clone(),
                     ),
                 ),
-            ),
+            )
+            .with_platform_values(platform_values(platform_ca.as_ref())),
         )
     });
     let host_state_service: Option<
@@ -3089,7 +3158,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 resolver.clone(),
                 fleet_dispatcher.clone(),
                 Some(secrets_manager.clone()),
-            );
+            )
+            .with_platform_values(platform_values(platform_ca.as_ref()));
             // ADR-157 D6, Placement: the edge daemon on this node's own host,
             // whose applies this node refuses.
             let own_host = config

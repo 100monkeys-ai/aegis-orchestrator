@@ -1541,6 +1541,69 @@ pub struct PlatformConfig {
     #[serde(default = "default_platform_port")]
     pub port: u16,
     pub ca_key: PlatformCaKeyConfig,
+    /// How a platform service gets its first certificate.
+    pub first_certificates: FirstCertificatesConfig,
+}
+
+/// How a platform service gets its first certificate (ADR-171 Update U3).
+/// Renewals always come over the service's own mutual-TLS session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FirstCertificatesConfig {
+    /// Kubernetes: the service presents its pod's service-account token,
+    /// which the orchestrator checks through TokenReview.
+    TokenReview,
+    /// The compose stack: the orchestrator writes each named service's
+    /// certificate into that service's own volume, mounted here.
+    Volumes {
+        services: std::collections::BTreeMap<String, std::path::PathBuf>,
+    },
+}
+
+/// `spec.platform.first_certificates` names a service that is not a
+/// platform client.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "spec.platform.first_certificates.services names {name}, which is not a platform client \
+     ({clients})"
+)]
+pub struct UnknownPlatformClient {
+    pub name: String,
+    pub clients: String,
+}
+
+impl FirstCertificatesConfig {
+    /// The services whose volumes the orchestrator writes; none for
+    /// TokenReview.
+    pub fn volume_services(
+        &self,
+    ) -> Result<
+        Vec<(
+            crate::infrastructure::platform_tls::PlatformService,
+            std::path::PathBuf,
+        )>,
+        UnknownPlatformClient,
+    > {
+        use crate::infrastructure::platform_tls::PlatformService;
+        let FirstCertificatesConfig::Volumes { services } = self else {
+            return Ok(Vec::new());
+        };
+        services
+            .iter()
+            .map(|(name, dir)| {
+                PlatformService::client_named(name)
+                    .map(|service| (service, dir.clone()))
+                    .ok_or_else(|| UnknownPlatformClient {
+                        name: name.clone(),
+                        clients: PlatformService::CLIENTS
+                            .iter()
+                            .map(|client| client.name())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    })
+            })
+            .collect()
+    }
 }
 
 /// Where the platform CA's key is.

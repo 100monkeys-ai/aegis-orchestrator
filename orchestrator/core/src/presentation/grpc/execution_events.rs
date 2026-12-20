@@ -11,20 +11,17 @@
 
 use std::sync::Arc;
 
-use aegis_orchestrator_proto::aegis::execution_events::v1::execution_events_server::{
-    ExecutionEvents, ExecutionEventsServer,
-};
+use aegis_orchestrator_proto::aegis::execution_events::v1::execution_events_server::ExecutionEvents;
 use aegis_orchestrator_proto::aegis::execution_events::v1::publish_execution_event_request::Event;
 use aegis_orchestrator_proto::aegis::execution_events::v1::{
     OutputStream as ProtoStream, PublishContainerRunOutputRequest, PublishExecutionEventRequest,
     PublishExecutionEventResponse,
 };
-use tokio::net::TcpListener;
 use tonic::{Request, Response, Status};
 
 use crate::application::execution_events::{Applied, ExecutionEventIntake, IntakeError};
 use crate::domain::execution_event_receipt::{OutputChunk, OutputStream};
-use crate::infrastructure::platform_tls::{authorize, listener, PlatformRpc, ServerIdentity};
+use crate::infrastructure::platform_tls::{authorize, PlatformRpc};
 use crate::infrastructure::temporal_event_listener::TemporalEventPayload;
 
 fn json(field: &str, text: &str) -> Result<serde_json::Value, Status> {
@@ -267,21 +264,4 @@ impl ExecutionEvents for ExecutionEventsService {
             .map(answer)
             .map_err(status)
     }
-}
-
-/// Serve the platform services on `tcp`, over mutual TLS with the
-/// orchestrator's platform certificate, which renews itself in place.
-pub async fn serve_platform(
-    tcp: TcpListener,
-    identity: Arc<ServerIdentity>,
-    execution_events: ExecutionEventsService,
-) -> anyhow::Result<()> {
-    let config = identity
-        .server_config()
-        .map_err(|e| anyhow::anyhow!("the platform listener's TLS configuration: {e}"))?;
-    tonic::transport::Server::builder()
-        .add_service(ExecutionEventsServer::new(execution_events))
-        .serve_with_incoming(listener::incoming(tcp, config))
-        .await
-        .map_err(|e| anyhow::anyhow!("the platform listener stopped: {e}"))
 }

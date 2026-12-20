@@ -224,10 +224,15 @@ impl HostStateSpec {
             .unwrap_or(DEFAULT_HOST_CONTEXT)
     }
 
-    /// The `state` argument of `host.apply`, with every `((vars.NAME))` and
-    /// `((secret.NAME))` replaced from `vars` and `secrets` (the values read
-    /// for this run). Validation refuses a placeholder that names neither.
-    pub fn apply_state(&self, secrets: &BTreeMap<String, String>) -> Value {
+    /// The `state` argument of `host.apply`, with every `((vars.NAME))`,
+    /// `((secret.NAME))` and `((platform.NAME))` replaced from `vars`,
+    /// `secrets` (the values read for this run) and `platform` (its public
+    /// values). Validation refuses a placeholder that names none of them.
+    pub fn apply_state(
+        &self,
+        secrets: &BTreeMap<String, String>,
+        platform: &crate::domain::platform_values::PlatformValues,
+    ) -> Value {
         let render = |s: &str| {
             let mut out = String::with_capacity(s.len());
             let mut last = 0;
@@ -244,7 +249,10 @@ impl HostStateSpec {
             out
         };
         serde_json::json!({
-            "resources": map_strings(&Value::Array(self.resources.clone()), &render),
+            "resources": crate::domain::platform_values::render(
+                &map_strings(&Value::Array(self.resources.clone()), &render),
+                platform,
+            ),
             "continue_on_failure": self.continue_on_failure,
         })
     }
@@ -327,6 +335,9 @@ impl HostStateManifest {
                 ));
             }
         }
+        p.extend(crate::domain::platform_values::problems(
+            &self.spec.resources,
+        ));
         for resource in &self.spec.resources {
             each_string(resource, &mut |s| {
                 for (_, scope, name) in placeholders(s) {
@@ -492,7 +503,7 @@ spec:
         let m = HostStateManifest::parse(OK).expect("valid");
         assert_eq!(m.spec.security_context(), "host-admin");
         assert_eq!(
-            m.spec.apply_state(&BTreeMap::new())["resources"]
+            m.spec.apply_state(&BTreeMap::new(), &Default::default())["resources"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -554,7 +565,7 @@ spec:
         assert!(!serde_json::to_string(&m).unwrap().contains("s3cr3t"));
         let mut values = BTreeMap::new();
         values.insert("db".to_string(), "s3cr3t".to_string());
-        let state = m.spec.apply_state(&values);
+        let state = m.spec.apply_state(&values, &Default::default());
         assert_eq!(
             state["resources"][0]["content"],
             "PORT=8080\nDB_PASSWORD=s3cr3t\n"

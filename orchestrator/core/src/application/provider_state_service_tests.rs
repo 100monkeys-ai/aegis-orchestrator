@@ -167,3 +167,57 @@ async fn a_run_revalidates_against_the_registration_as_it_stands() {
         Err(ProviderStateError::Invalid(_))
     ));
 }
+
+/// A state names the platform root as `((platform.trust_bundle))` and the
+/// run declares it in place (AEGIS ADR-171); an orchestrator with no
+/// platform CA refuses the run, and a name that is no platform value is
+/// refused at registration.
+#[tokio::test]
+async fn a_state_naming_the_trust_bundle_is_run_with_the_platform_root() {
+    const ROOT: &str = "-----BEGIN CERTIFICATE-----\nplatform-root\n-----END CERTIFICATE-----\n";
+    const BUNDLE: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: platform-trust }
+spec:
+  provider: kube
+  resources:
+    - { id: bundle, kind: label, owner: aegis, repo: platform, name: ca.pem, color: "((platform.trust_bundle))" }
+"#;
+    let a = tenant("a");
+    let svc = service();
+    svc.save_provider(&a, labels("kube"), "alice")
+        .await
+        .unwrap();
+    let state = svc.register(&a, BUNDLE, "alice").await.unwrap();
+    match svc.calls(&a, &state, true).await {
+        Err(ProviderStateError::Unavailable(reason)) => assert!(
+            reason.contains("((platform.trust_bundle))") && reason.contains("spec.platform"),
+            "{reason}"
+        ),
+        other => panic!("no platform CA, no trust bundle: {other:?}"),
+    }
+
+    let svc = svc.with_platform_values(PlatformValues::with_trust_bundle(ROOT.into()));
+    let (_, calls) = svc.calls(&a, &state, true).await.unwrap();
+    let ProviderCall::Converge(c) = &calls[0].1 else {
+        panic!("expected a converge call")
+    };
+    assert_eq!(c.declared["color"], ROOT);
+    assert_eq!(
+        state.manifest.spec.resources[0]["color"], "((platform.trust_bundle))",
+        "the stored state keeps the placeholder"
+    );
+
+    let p = svc
+        .validate(
+            &a,
+            &BUNDLE.replace("platform.trust_bundle", "platform.ca_key"),
+        )
+        .await;
+    assert!(
+        p.iter()
+            .any(|x| x.contains("((platform.ca_key)) names no platform value")),
+        "{p:?}"
+    );
+}

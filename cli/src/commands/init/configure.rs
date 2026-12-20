@@ -1304,12 +1304,17 @@ spec:
   # Mutual TLS between AEGIS's own services: the temporal worker publishes
   # run events here with its platform certificate. Without OpenBao, the
   # platform CA's key is a 0600 file in the runtime's data volume, made on
-  # the first start.
+  # the first start. The worker's certificate is written into its own
+  # volume, which only it and the runtime mount, and renewed at half-life.
   platform:
     port: 50057
     ca_key:
       source: file
       path: /app/data/platform-ca.key
+    first_certificates:
+      source: volumes
+      services:
+        temporal-worker: /app/platform/temporal-worker
 
   observability:
     logging:
@@ -1941,6 +1946,58 @@ mod tests {
             "the runtime's data volume holds /app/data"
         );
         assert!(compose["volumes"]["aegis-runtime-data"].is_mapping());
+
+        // The worker's first certificate is written by the runtime into the
+        // worker's own volume: read-write for the runtime, read-only for the
+        // worker, mounted into no other service (ADR-171 Update U3).
+        assert_eq!(
+            platform.first_certificates.volume_services().unwrap(),
+            vec![(
+                aegis_orchestrator_core::infrastructure::platform_tls::PlatformService::TemporalWorker,
+                PathBuf::from("/app/platform/temporal-worker")
+            )]
+        );
+        assert!(runtime_volumes.iter().any(|volume| volume.as_str()
+            == Some("aegis-platform-temporal-worker:/app/platform/temporal-worker")));
+        let worker_volumes = compose["services"]["temporal-worker"]["volumes"]
+            .as_sequence()
+            .expect("the worker mounts volumes");
+        assert!(worker_volumes.iter().any(
+            |volume| volume.as_str() == Some("aegis-platform-temporal-worker:/app/platform:ro")
+        ));
+        let mounting: Vec<&str> = compose["services"]
+            .as_mapping()
+            .unwrap()
+            .iter()
+            .filter(|(_, service)| {
+                service["volumes"].as_sequence().is_some_and(|volumes| {
+                    volumes.iter().any(|volume| {
+                        volume
+                            .as_str()
+                            .is_some_and(|v| v.starts_with("aegis-platform-temporal-worker:"))
+                    })
+                })
+            })
+            .map(|(name, _)| name.as_str().unwrap())
+            .collect();
+        assert_eq!(mounting, vec!["temporal-worker", "aegis-runtime"]);
+        assert!(compose["volumes"]["aegis-platform-temporal-worker"].is_mapping());
+
+        // The worker reaches the listener on the runtime's platform port and
+        // reads its certificate where the volume is mounted.
+        let worker_env: Vec<&str> = compose["services"]["temporal-worker"]["environment"]
+            .as_sequence()
+            .expect("the worker has an environment")
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect();
+        for setting in [
+            format!("AEGIS_PLATFORM_URL=aegis-runtime:{}", platform.port),
+            "AEGIS_PLATFORM_CERTIFICATES=volume".to_string(),
+            "AEGIS_PLATFORM_CERT_DIR=/app/platform".to_string(),
+        ] {
+            assert!(worker_env.contains(&setting.as_str()), "{setting}");
+        }
     }
 
     #[test]

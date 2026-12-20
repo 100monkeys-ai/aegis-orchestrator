@@ -1681,6 +1681,11 @@ fn provider_state_error(
         E::NotFound(_) => ApiError::not_found(e.to_string()),
         E::Conflict(_) => ApiError::conflict(e.to_string()),
         E::Forbidden(_) => ApiError::forbidden(e.to_string()),
+        E::Unavailable(_) => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            e.to_string(),
+        ),
         E::Repository(_) => ApiError::internal(e.to_string()),
     }
 }

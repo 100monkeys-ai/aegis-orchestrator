@@ -195,6 +195,37 @@ pub fn server_config(
     Ok(Arc::new(config))
 }
 
+/// Whether the trust bundle `bundle_pem` (as a service is given it) verifies
+/// `leaf_der`, a certificate the platform CA issued: the same check the
+/// listener makes of a client, against those roots alone.
+pub fn bundle_verifies(bundle_pem: &str, leaf_der: &[u8]) -> Result<(), ListenerError> {
+    let mut roots = RootCertStore::empty();
+    for certificate in CertificateDer::pem_slice_iter(bundle_pem.as_bytes()) {
+        let certificate =
+            certificate.map_err(|e| ListenerError(format!("the bundle is not PEM: {e}")))?;
+        roots
+            .add(certificate)
+            .map_err(|e| ListenerError(format!("a certificate in the bundle: {e}")))?;
+    }
+    if roots.is_empty() {
+        return Err(ListenerError("the bundle holds no certificate".to_string()));
+    }
+    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
+        .build()
+        .map_err(|e| ListenerError(format!("the bundle's verifier: {e}")))?
+        .verify_client_cert(
+            &CertificateDer::from(leaf_der.to_vec()),
+            &[],
+            UnixTime::now(),
+        )
+        .map(|_| ())
+        .map_err(|e| {
+            ListenerError(format!(
+                "the bundle does not verify the CA's certificate: {e}"
+            ))
+        })
+}
+
 /// The TLS connections accepted on `listener`, for tonic's
 /// `serve_with_incoming`. Each handshake runs on its own task, so a slow
 /// client holds no one else up; a failed handshake is logged and dropped.
