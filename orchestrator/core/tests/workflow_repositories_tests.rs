@@ -144,6 +144,7 @@ async fn start_for(yaml: &str) -> Start {
         ))),
         Arc::new(EventBus::new(8)),
     );
+    use_case.set_run_contexts(Arc::new(TenantTier));
     let repositories = Arc::new(RecordingRepositories::default());
     use_case.set_repositories(repositories.clone());
     Start {
@@ -303,7 +304,9 @@ spec:
           mount_path: /workspace/again
         - name: cache
           mount_path: /cache
-      network_mode: egress
+      network:
+        egress:
+          - preset: pypi
       transitions: []
 "#;
     WorkflowParser::parse_yaml(yaml)
@@ -319,4 +322,18 @@ spec:
         refused.to_string().contains("'other'"),
         "the refusal did not name the undeclared volume: {refused}"
     );
+}
+
+/// Every tenant's own tier context, for a run no person started (AEGIS
+/// ADR-169 D2), as these tests read it.
+struct TenantTier;
+
+#[async_trait::async_trait]
+impl aegis_orchestrator_core::application::run_context::TenantRunContexts for TenantTier {
+    async fn tenant_context(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+    ) -> Result<String, String> {
+        Ok("zaru-pro".to_string())
+    }
 }

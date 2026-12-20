@@ -555,6 +555,7 @@ spec:
             &workflow,
             ExecutionId(run),
             serde_json::json!({ "repositories": self.entries(run) }),
+            "aegis-system-operator".to_string(),
         );
         record.tenant_id = self.tenant.clone();
         record.status = ExecutionStatus::Running;

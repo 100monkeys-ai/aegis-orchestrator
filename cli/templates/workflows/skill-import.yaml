@@ -38,8 +38,13 @@ spec:
       name: "Fetch SKILL.md"
       image: "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/buildpack-deps:bookworm-curl@sha256:47829a8a72a39ce95fd43d0676572a3e6b7488caa2d6cadae9fe90b0ff77e755"
       shell: false
-      command: ["curl", "-fsSL", "--proto", "=http,https", "--proto-redir", "=http,https", "--", "{{{input.skill_url}}}"]
-      network_mode: egress
+      command: ["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--", "{{{input.skill_url}}}"]
+      # The skill's URL is the caller's, so any public host, on 443 alone
+      # (AEGIS ADR-169 D10); its context must allow any_public_host.
+      network:
+        egress:
+          - any_public_host: true
+            ports: [443]
       resources:
         cpu: 250
         memory: "128Mi"

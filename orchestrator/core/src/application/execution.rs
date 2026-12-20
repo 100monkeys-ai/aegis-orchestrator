@@ -3279,6 +3279,7 @@ mod tests {
                 last_transition_at: now,
                 initiating_user_sub: starter.map(str::to_string),
                 initiating_identity_kind: kind,
+                security_context_name: "aegis-system-operator".to_string(),
                 running_states: Vec::new(),
             },
         )
@@ -6542,6 +6543,7 @@ mod tests {
                 last_transition_at: now,
                 initiating_user_sub: Some("u-starter".to_string()),
                 initiating_identity_kind: None,
+                security_context_name: "aegis-system-operator".to_string(),
                 running_states: Vec::new(),
             },
         )
@@ -6703,6 +6705,7 @@ mod tests {
                 last_transition_at: now,
                 initiating_user_sub: Some("u-starter".to_string()),
                 initiating_identity_kind: None,
+                security_context_name: "aegis-system-operator".to_string(),
                 running_states: Vec::new(),
             },
         )
@@ -7652,6 +7655,7 @@ mod tests {
                 last_transition_at: now,
                 initiating_user_sub: Some("u-starter".to_string()),
                 initiating_identity_kind: None,
+                security_context_name: "aegis-system-operator".to_string(),
                 running_states: Vec::new(),
             },
         )
@@ -7822,6 +7826,7 @@ mod tests {
                 last_transition_at: now,
                 initiating_user_sub: Some("u-starter".to_string()),
                 initiating_identity_kind: None,
+                security_context_name: "aegis-system-operator".to_string(),
                 running_states: Vec::new(),
             },
         )

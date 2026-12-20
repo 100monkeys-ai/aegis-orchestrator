@@ -589,6 +589,7 @@ fn chain_workflow() -> crate::domain::workflow::Workflow {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         },
     )
     .unwrap()
@@ -730,6 +731,9 @@ async fn a_pipelines_sealed_workflow_run_records_its_workload_and_its_envelope()
     // The run carries the binding's profile, read from the registry as the
     // node wires it at startup.
     start.set_profiles(Arc::new(RepoProfiles(h.identity_profiles.clone())));
+    // A run no person started takes its tenant's own tier context (AEGIS
+    // ADR-169 D2): this tenant's, as the node reads it.
+    start.set_run_contexts(Arc::new(TeamTier));
     h.service = h.service.with_workflow_execution(Arc::new(start));
 
     // 1. The exchange (W3): the pipeline's OIDC token for a machine token.
@@ -884,6 +888,10 @@ async fn a_pipelines_sealed_workflow_run_records_its_workload_and_its_envelope()
         .expect("the run is stored");
     let subject = machine_subject(&tenant, issuer.id);
     assert_eq!(run.initiating_user_sub.as_deref(), Some(subject.as_str()));
+    assert_eq!(
+        run.security_context_name, "zaru-business",
+        "a pipeline's run is recorded under its tenant's tier context, never the SEAL context its start names"
+    );
     assert!(
         matches!(
             &run.initiating_identity_kind,
@@ -920,4 +928,14 @@ async fn a_pipelines_sealed_workflow_run_records_its_workload_and_its_envelope()
         jwt_claims(&machine_token)["jti"]
     );
     assert_eq!(attested_row.after_state["src"]["sha"], CHAIN_SHA);
+}
+
+/// A tenant's own tier context, as the node reads it: Business.
+struct TeamTier;
+
+#[async_trait::async_trait]
+impl crate::application::run_context::TenantRunContexts for TeamTier {
+    async fn tenant_context(&self, _: &TenantId) -> Result<String, String> {
+        Ok("zaru-business".to_string())
+    }
 }

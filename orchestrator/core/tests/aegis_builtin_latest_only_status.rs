@@ -451,6 +451,7 @@ async fn a_run_naming_an_archived_workflow_is_refused_with_the_active_version() 
         engine(),
         Arc::new(EventBus::new(16)),
     );
+    use_case.set_run_contexts(Arc::new(TenantTier));
     let tenant = alice();
 
     for request in [
@@ -532,7 +533,12 @@ async fn a_names_executions_roll_up_every_version() {
             .await
             .unwrap()
             .unwrap();
-        let mut execution = WorkflowExecution::new(&workflow, ExecutionId::new(), json!({}));
+        let mut execution = WorkflowExecution::new(
+            &workflow,
+            ExecutionId::new(),
+            json!({}),
+            "aegis-system-operator".to_string(),
+        );
         execution.tenant_id = system.clone();
         executions
             .save_for_tenant(&system, &execution)
@@ -546,4 +552,18 @@ async fn a_names_executions_roll_up_every_version() {
             .unwrap(),
         3
     );
+}
+
+/// Every tenant's own tier context, for a run no person started (AEGIS
+/// ADR-169 D2), as these tests read it.
+struct TenantTier;
+
+#[async_trait::async_trait]
+impl aegis_orchestrator_core::application::run_context::TenantRunContexts for TenantTier {
+    async fn tenant_context(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+    ) -> Result<String, String> {
+        Ok("zaru-pro".to_string())
+    }
 }

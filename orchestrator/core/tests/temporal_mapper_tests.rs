@@ -107,6 +107,7 @@ fn test_map_100monkeys_workflow() {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         },
     )
     .unwrap();
@@ -179,6 +180,7 @@ fn test_map_workflow_defaults_missing_version_to_one_zero_zero() {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         },
     )
     .unwrap();
@@ -238,6 +240,7 @@ fn test_spec_storage_is_mapped_to_temporal_definition() {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         },
     )
     .unwrap();
@@ -325,6 +328,7 @@ fn test_scope_mapped_to_temporal_definition() {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         },
     )
     .unwrap();
@@ -358,6 +362,7 @@ fn test_scope_mapped_to_temporal_definition() {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         },
     )
     .unwrap();

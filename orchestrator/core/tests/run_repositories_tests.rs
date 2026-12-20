@@ -1493,6 +1493,7 @@ spec:
                 &workflow,
                 ExecutionId(run),
                 serde_json::json!({ "repositories": serde_json::to_value(&entries).unwrap() }),
+                "aegis-system-operator".to_string(),
             );
         workflow_execution.tenant_id = fx.tenant.clone();
         workflow_execution.status =

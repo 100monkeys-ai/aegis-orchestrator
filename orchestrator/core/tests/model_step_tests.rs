@@ -7,7 +7,8 @@
 //! - The registry refuses a model image named without a digest when it loads,
 //!   and `resolve_model` answers a `model:` reference or refuses an unknown one.
 //! - The parser checks a `model:` reference's form and gives a model step no
-//!   network: `network_mode` absent reads `none`, any other value is refused.
+//!   network: it declares no `network` block, and one that does is refused
+//!   (AEGIS ADR-169 D1).
 //! - Resolution replaces the reference with the registry's pinned image.
 //! - The built-in `transcribe-audio` parses and resolves; each whisper image's
 //!   tag in the stack template is the one its Dockerfile's versions give for
@@ -183,46 +184,30 @@ fn resolve_model_refuses_an_unknown_model() {
     );
 }
 
-/// M5: a model step with no `network_mode` runs with `none`.
+/// M5, ADR-169 D1: a model step declares no network, so it has none.
 #[test]
-fn a_model_step_without_network_mode_runs_with_none() {
+fn a_model_step_has_no_network() {
     let workflow = WorkflowParser::parse_yaml(&model_workflow("")).expect("the model step parses");
     match container_state(&workflow, "TRANSCRIBE") {
-        StateKind::ContainerRun {
-            network_mode,
-            image,
-            ..
-        } => {
-            assert_eq!(network_mode.as_deref(), Some("none"));
+        StateKind::ContainerRun { network, image, .. } => {
+            assert_eq!(network, None);
             assert_eq!(image, "model:speech-to-text/whisper-base");
         }
         other => panic!("expected a ContainerRun, got {other:?}"),
     }
 }
 
-/// M5: `network_mode: none` written out is accepted.
+/// M5, ADR-169 D1: a model step declaring a network is refused at parse.
 #[test]
-fn a_model_step_with_network_mode_none_parses() {
-    let workflow = WorkflowParser::parse_yaml(&model_workflow("      network_mode: none"))
-        .expect("a model step with network_mode none parses");
-    match container_state(&workflow, "TRANSCRIBE") {
-        StateKind::ContainerRun { network_mode, .. } => {
-            assert_eq!(network_mode.as_deref(), Some("none"))
-        }
-        other => panic!("expected a ContainerRun, got {other:?}"),
-    }
-}
-
-/// M5: any other `network_mode` is refused at parse with M5's sentence.
-#[test]
-fn a_model_step_with_egress_is_refused() {
-    let refusal = WorkflowParser::parse_yaml(&model_workflow("      network_mode: egress"))
-        .map(|_| ())
-        .map_err(|e| e.to_string());
-    let message = refusal.expect_err("a model step with egress is refused");
+fn a_model_step_with_a_network_is_refused() {
+    let refusal = WorkflowParser::parse_yaml(&model_workflow(
+        "      network:\n        egress:\n          - host: huggingface.co\n            ports: [443]\n            protocol: tls",
+    ))
+    .map(|_| ())
+    .map_err(|e| e.to_string());
+    let message = refusal.expect_err("a model step with a network is refused");
     assert!(
-        message
-            .contains("a model step runs with no network; remove network_mode or set it to none"),
+        message.contains("a model step runs with no network; remove its network block"),
         "refusal was: {message}"
     );
 }
@@ -255,7 +240,7 @@ fn resolution_gives_the_step_the_pinned_image_and_the_models_resources() {
         StateKind::ContainerRun {
             image,
             resources,
-            network_mode,
+            network,
             ..
         } => {
             assert_eq!(
@@ -268,7 +253,7 @@ fn resolution_gives_the_step_the_pinned_image_and_the_models_resources() {
             assert_eq!(resources.cpu, Some(2000));
             assert_eq!(resources.memory.as_deref(), Some("1Gi"));
             assert_eq!(resources.timeout, Some(Duration::from_secs(600)));
-            assert_eq!(network_mode.as_deref(), Some("none"));
+            assert_eq!(network, None);
         }
         other => panic!("expected a ContainerRun, got {other:?}"),
     }

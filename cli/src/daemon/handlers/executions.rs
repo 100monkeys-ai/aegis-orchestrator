@@ -1133,6 +1133,7 @@ mod tests {
                 repositories: None,
                 profile: None,
                 approvals: Vec::new(),
+                network: None,
             },
         )
         .unwrap()
@@ -1151,7 +1152,12 @@ mod tests {
             .save_for_tenant(&tenant, &workflow)
             .await
             .unwrap();
-        let mut run = WorkflowExecution::new(&workflow, ExecutionId::new(), serde_json::json!({}));
+        let mut run = WorkflowExecution::new(
+            &workflow,
+            ExecutionId::new(),
+            serde_json::json!({}),
+            "aegis-system-operator".to_string(),
+        );
         run.tenant_id = tenant.clone();
         run.transition_to(StateName::new("BUILD").unwrap());
         shape(&mut run);

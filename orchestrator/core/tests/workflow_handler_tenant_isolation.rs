@@ -97,6 +97,7 @@ fn build_minimal_workflow(name: &str) -> Workflow {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         },
     )
     .expect("workflow")
@@ -108,7 +109,12 @@ async fn save_execution_for(
 ) -> ExecutionId {
     let workflow = build_minimal_workflow("wf-iso");
     let exec_id = ExecutionId(Uuid::new_v4());
-    let mut execution = WorkflowExecution::new(&workflow, exec_id, serde_json::json!({}));
+    let mut execution = WorkflowExecution::new(
+        &workflow,
+        exec_id,
+        serde_json::json!({}),
+        "aegis-system-operator".to_string(),
+    );
     execution.tenant_id = tenant.clone();
     execution.status = ExecutionStatus::Running;
     repo.save_for_tenant(tenant, &execution)

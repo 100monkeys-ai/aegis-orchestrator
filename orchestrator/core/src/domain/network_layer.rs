@@ -2,28 +2,207 @@
 //!
 //! No AEGIS workload has its own way off its host. A run's containers
 //! (agents, ContainerRun and ParallelContainerRun steps, git steps,
-//! services) sit on a network of the run's own with no default route; the
-//! orchestrator's network layer is the only member of it with a second
+//! services) sit on networks of the run's own with no default route; the
+//! orchestrator's network layer is the only member of them with a second
 //! interface, and every connection out goes through it, under the policy
 //! the manifest declares, deny by default, and is recorded as an event.
 //!
-//! This module holds the run network a container runtime creates for a
-//! run. The policy types, the proxy core and its frontends follow in the
-//! same batch.
+//! Each run has two such networks (ADR-169, Update of 2026-12-19, item 1):
+//! the step network, for its agent, step and git containers, and the
+//! service network, for its services. A step shares no network with a
+//! service, so its only way to a peer is the network layer's peer rule.
+//!
+//! This module holds the run networks a container runtime creates for a
+//! run, the subnets they are made in, and the runtime's port to them.
 
-/// The network of one run: internal, with no route off the host.
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
+
+use parking_lot::Mutex;
+
+/// Which of a run's two networks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RunNetworkKind {
+    /// The run's agent, step and git containers, and the network layer.
+    Steps,
+    /// The run's services, and the network layer.
+    Services,
+}
+
+impl RunNetworkKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            RunNetworkKind::Steps => "aegis-run",
+            RunNetworkKind::Services => "aegis-svc",
+        }
+    }
+}
+
+/// One network of one run: internal, with no route off the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunNetwork {
-    /// The network's name on the container runtime: `aegis-run-<execution>`.
+    /// The network's name on the container runtime: `aegis-run-<execution>`
+    /// or `aegis-svc-<execution>`.
     pub name: String,
     /// The execution the network belongs to.
     pub execution_id: uuid::Uuid,
+    pub kind: RunNetworkKind,
+    /// The network's subnet, from the node's pool; `None` where the runtime
+    /// chose it.
+    pub subnet: Option<Subnet>,
 }
 
 impl RunNetwork {
-    /// The runtime name of the network of `execution_id`.
+    /// The runtime name of the step network of `execution_id`.
     pub fn name_for(execution_id: uuid::Uuid) -> String {
-        format!("aegis-run-{}", execution_id.simple())
+        Self::name_of(RunNetworkKind::Steps, execution_id)
+    }
+
+    /// The runtime name of `kind`'s network of `execution_id`.
+    pub fn name_of(kind: RunNetworkKind, execution_id: uuid::Uuid) -> String {
+        format!("{}-{}", kind.prefix(), execution_id.simple())
+    }
+}
+
+/// An IPv4 subnet of a run network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Subnet {
+    pub base: Ipv4Addr,
+    pub prefix: u8,
+}
+
+impl Subnet {
+    /// Read `a.b.c.d/n`.
+    pub fn parse(text: &str) -> Result<Subnet, String> {
+        let (base, prefix) = text
+            .trim()
+            .split_once('/')
+            .ok_or_else(|| format!("{text:?} is not a subnet in a.b.c.d/n form"))?;
+        let base: Ipv4Addr = base
+            .parse()
+            .map_err(|_| format!("{text:?} is not a subnet in a.b.c.d/n form"))?;
+        let prefix: u8 = prefix
+            .parse()
+            .ok()
+            .filter(|p| *p <= 30)
+            .ok_or_else(|| format!("{text:?}: the prefix is 0 to 30"))?;
+        let subnet = Subnet { base, prefix };
+        if u32::from(base) & !subnet.mask() != 0 {
+            return Err(format!("{text:?}: the address has bits set past /{prefix}"));
+        }
+        Ok(subnet)
+    }
+
+    fn mask(&self) -> u32 {
+        if self.prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - self.prefix)
+        }
+    }
+
+    fn size(&self) -> u32 {
+        1u32 << (32 - self.prefix)
+    }
+
+    /// The address `offset` into the subnet.
+    pub fn host(&self, offset: u32) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.base) + offset)
+    }
+
+    /// The runtime's gateway address: the first host. On an internal
+    /// network it routes nowhere.
+    pub fn gateway(&self) -> Ipv4Addr {
+        self.host(1)
+    }
+
+    /// The network layer's address on the network: the second host.
+    pub fn nal_address(&self) -> Ipv4Addr {
+        self.host(2)
+    }
+
+    /// The addresses the run's containers are given.
+    pub fn container_addresses(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
+        (3..self.size() - 1).map(|offset| self.host(offset))
+    }
+
+    pub fn contains(&self, address: Ipv4Addr) -> bool {
+        u32::from(address) & self.mask() == u32::from(self.base)
+    }
+}
+
+impl std::fmt::Display for Subnet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.base, self.prefix)
+    }
+}
+
+/// The node's pool of run subnets (`spec.network_layer.subnet_pool`): a /28
+/// per run network (ADR-169 D8), handed out and taken back.
+#[derive(Debug)]
+pub struct SubnetPool {
+    pool: Subnet,
+    block_prefix: u8,
+    in_use: Mutex<BTreeSet<u32>>,
+}
+
+/// The size of each run network's subnet.
+pub const RUN_SUBNET_PREFIX: u8 = 28;
+
+impl SubnetPool {
+    /// The pool `pool`, cut into /28s.
+    pub fn new(pool: Subnet) -> Result<Self, String> {
+        if pool.prefix > RUN_SUBNET_PREFIX {
+            return Err(format!(
+                "spec.network_layer.subnet_pool {pool} is smaller than one /{RUN_SUBNET_PREFIX}"
+            ));
+        }
+        Ok(Self {
+            pool,
+            block_prefix: RUN_SUBNET_PREFIX,
+            in_use: Mutex::new(BTreeSet::new()),
+        })
+    }
+
+    fn blocks(&self) -> u32 {
+        1u32 << (self.block_prefix - self.pool.prefix)
+    }
+
+    /// The next free subnet, or `None` when the pool is spent.
+    pub fn allocate(&self) -> Option<Subnet> {
+        let mut in_use = self.in_use.lock();
+        let index = (0..self.blocks()).find(|i| !in_use.contains(i))?;
+        in_use.insert(index);
+        Some(self.block(index))
+    }
+
+    /// Mark `subnet` in use, as a network the runtime already holds is.
+    pub fn claim(&self, subnet: Subnet) -> bool {
+        let Some(index) = self.index_of(subnet) else {
+            return false;
+        };
+        self.in_use.lock().insert(index)
+    }
+
+    /// Give `subnet` back.
+    pub fn release(&self, subnet: Subnet) {
+        if let Some(index) = self.index_of(subnet) {
+            self.in_use.lock().remove(&index);
+        }
+    }
+
+    fn block(&self, index: u32) -> Subnet {
+        Subnet {
+            base: Ipv4Addr::from(u32::from(self.pool.base) + (index << (32 - self.block_prefix))),
+            prefix: self.block_prefix,
+        }
+    }
+
+    fn index_of(&self, subnet: Subnet) -> Option<u32> {
+        if subnet.prefix != self.block_prefix || !self.pool.contains(subnet.base) {
+            return None;
+        }
+        Some((u32::from(subnet.base) - u32::from(self.pool.base)) >> (32 - self.block_prefix))
     }
 }
 
@@ -33,6 +212,9 @@ pub enum RunNetworkError {
     /// The network layer is not built for this runtime.
     #[error("the network layer is not built for this container runtime")]
     NotBuilt,
+    /// The node's subnet pool has no subnet left.
+    #[error("spec.network_layer.subnet_pool has no subnet left for another run network")]
+    PoolSpent,
     /// The container runtime refused, in its own words.
     #[error("the container runtime refused the run network: {0}")]
     Runtime(String),
@@ -42,8 +224,27 @@ pub enum RunNetworkError {
 /// Firecracker follow): created at run start, removed at run end.
 #[async_trait::async_trait]
 pub trait RunNetworkProvider: Send + Sync {
-    /// Create the internal network of `execution_id`.
-    async fn create(&self, execution_id: uuid::Uuid) -> Result<RunNetwork, RunNetworkError>;
+    /// Create `kind`'s internal network of `execution_id`, in `subnet`
+    /// where one is given.
+    async fn create(
+        &self,
+        execution_id: uuid::Uuid,
+        kind: RunNetworkKind,
+        subnet: Option<Subnet>,
+    ) -> Result<RunNetwork, RunNetworkError>;
     /// Remove a run's network.
     async fn destroy(&self, network: &RunNetwork) -> Result<(), RunNetworkError>;
+    /// Attach the running container `container` to `network` at `address`.
+    async fn connect(
+        &self,
+        network: &RunNetwork,
+        container: &str,
+        address: Option<Ipv4Addr>,
+    ) -> Result<(), RunNetworkError>;
+    /// Detach `container` from `network`.
+    async fn disconnect(
+        &self,
+        network: &RunNetwork,
+        container: &str,
+    ) -> Result<(), RunNetworkError>;
 }

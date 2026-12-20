@@ -256,6 +256,7 @@ fn gated_workflow() -> Workflow {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         },
     )
     .unwrap()
@@ -291,7 +292,12 @@ async fn a_human_gate_event_stands_in_the_runs_event_list() {
     let tenant_id = TenantId::from_string("tenant-gate").unwrap();
     let workflow = gated_workflow();
     let execution_id = ExecutionId::new();
-    let execution = WorkflowExecution::new(&workflow, execution_id, json!({"task": "add"}));
+    let execution = WorkflowExecution::new(
+        &workflow,
+        execution_id,
+        json!({"task": "add"}),
+        "aegis-system-operator".to_string(),
+    );
     let repo = Arc::new(EventListRepo::new());
     repo.save_for_tenant(&tenant_id, &execution).await.unwrap();
 

@@ -2555,6 +2555,7 @@ mod tests {
                 tool_capabilities: None,
                 seal: None,
                 security_contexts: None,
+                network_layer: None,
                 database: None,
                 temporal: None,
                 cortex: None,

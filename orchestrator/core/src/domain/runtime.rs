@@ -639,6 +639,12 @@ pub struct ContainerStepConfig {
     /// When set, overrides the runner-level default network mode.
     pub network_mode: Option<String>,
 
+    /// The step's place on its run's step network (AEGIS ADR-169 D8): when
+    /// set, the step runs on that network alone, at its address, with the
+    /// network layer as its DNS server and proxy, and `network_mode` is not
+    /// read.
+    pub run_endpoint: Option<RunEndpoint>,
+
     /// Workflow execution UUID that owns the workspace volume. Used by the
     /// container step runner to register volumes with the correct
     /// `workflow_execution_id` in the NFS volume registry so FSAL can
@@ -648,6 +654,18 @@ pub struct ContainerStepConfig {
     /// Files placed in the container before it starts, owned by root
     /// (AEGIS ADR-005 O7c: an agent's program and its sample input).
     pub files: Vec<ContainerStepFile>,
+}
+
+/// A container's place on its run's network (AEGIS ADR-169 D8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunEndpoint {
+    /// The run network's runtime name.
+    pub network: String,
+    /// The container's address on it.
+    pub address: std::net::Ipv4Addr,
+    /// The network layer's address on it: the container's DNS server and
+    /// proxy.
+    pub nal_address: std::net::Ipv4Addr,
 }
 
 /// Result of a successfully completed container step (ADR-050).

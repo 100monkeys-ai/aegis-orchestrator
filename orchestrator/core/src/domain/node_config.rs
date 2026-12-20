@@ -191,6 +191,12 @@ pub struct NodeConfigSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security_contexts: Option<Vec<SecurityContextDefinition>>,
 
+    /// The network layer of this node's runs (AEGIS ADR-169 D5, D7, D8).
+    /// Absent: a run's containers are given no network layer, and a step
+    /// is refused at its start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_layer: Option<NetworkLayerConfig>,
+
     /// OIDC IAM configuration (ADR-041)
     /// If omitted, all auth middleware is disabled (pass-through for local development).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1005,6 +1011,69 @@ impl Default for StorageConfig {
     }
 }
 
+/// The network layer of a node's runs (`spec.network_layer`, AEGIS ADR-169
+/// D5, D7, D8 and its Updates of 2026-12-19).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkLayerConfig {
+    /// The pool each run's two networks take a /28 from, as `a.b.c.d/n`.
+    pub subnet_pool: String,
+    /// How the network layer joins a run's networks.
+    pub attach: NalAttachConfig,
+    /// The operator's presets, by name: exact hosts on 443 `tls`, added to
+    /// and overriding the built-in ones (D5).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub presets: HashMap<String, Vec<String>>,
+    /// Names the network layer may dial although they resolve to a private
+    /// address (D7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub internal_hosts: Vec<String>,
+}
+
+/// How the network layer joins a run's networks (D8, Amended 2026-12-19).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum NalAttachConfig {
+    /// A containerised orchestrator: this container (or its pod's infra
+    /// container), by name or id, joins each run network.
+    Container { container: String },
+    /// A host-process orchestrator: a sidecar of the orchestrator's own
+    /// image joins each run's networks. `image` defaults to the published
+    /// image at this build's tag; `run_root` holds each run's sockets.
+    Sidecar {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<String>,
+        run_root: String,
+    },
+}
+
+impl NetworkLayerConfig {
+    /// Refuse a configuration no run could use.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let pool = crate::domain::network_layer::Subnet::parse(&self.subnet_pool)
+            .map_err(|e| anyhow::anyhow!("spec.network_layer.subnet_pool: {e}"))?;
+        crate::domain::network_layer::SubnetPool::new(pool).map_err(anyhow::Error::msg)?;
+        if let NalAttachConfig::Container { container } = &self.attach {
+            if container.trim().is_empty() {
+                anyhow::bail!("spec.network_layer.attach.container names no container");
+            }
+        }
+        if let NalAttachConfig::Sidecar { run_root, .. } = &self.attach {
+            if !run_root.starts_with('/') {
+                anyhow::bail!(
+                    "spec.network_layer.attach.sidecar.run_root must be an absolute path"
+                );
+            }
+        }
+        for (name, hosts) in &self.presets {
+            if hosts.is_empty() {
+                anyhow::bail!("spec.network_layer.presets.{name} names no host");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// How the git steps of repository bindings run (`spec.storage.git`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GitStorageConfig {
@@ -1765,6 +1834,10 @@ pub struct SecurityContextDefinition {
     /// context keeps the tools it already had.
     #[serde(default)]
     pub own_servers: bool,
+    /// What a run under this context may declare to reach through the
+    /// network layer (AEGIS ADR-169 D2). Absent: no egress at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<crate::domain::network_decision::NetworkCeiling>,
 }
 
 /// YAML-serializable capability definition within a `SecurityContextDefinition`.
@@ -2871,6 +2944,7 @@ impl Default for NodeConfigSpec {
             seal: None,
             cluster: None,
             security_contexts: None,
+            network_layer: None,
             iam: None,
             grpc_auth: None,
             seal_gateway: None,
@@ -3252,6 +3326,10 @@ impl NodeConfigManifest {
         // Validate metadata.name
         if self.metadata.name.is_empty() {
             anyhow::bail!("metadata.name cannot be empty");
+        }
+
+        if let Some(network_layer) = &self.spec.network_layer {
+            network_layer.validate()?;
         }
 
         // Validate node ID is not empty
@@ -3638,6 +3716,7 @@ mod tests {
                 seal: None,
                 cluster: None,
                 security_contexts: None,
+                network_layer: None,
                 registry_credentials: vec![],
                 iam: None,
                 grpc_auth: None,

@@ -49,6 +49,7 @@
 //! 4. **Connection Pooling**: Efficient database connection management
 
 pub mod former_names_migration;
+pub mod network_mode_migration;
 pub mod postgres_agent;
 pub mod postgres_api_key;
 pub mod postgres_billing;
@@ -92,6 +93,7 @@ pub mod postgres_workflow;
 pub mod postgres_workflow_execution;
 pub mod postgres_workload_identity;
 pub mod postgres_workload_identity_exchange;
+pub mod run_context_backfill;
 #[cfg(test)]
 pub(crate) mod test_db;
 
@@ -1818,6 +1820,7 @@ mod tests {
             last_transition_at: chrono::DateTime::from_timestamp(started_secs, 0).unwrap(),
             initiating_user_sub: None,
             initiating_identity_kind: None,
+            security_context_name: "aegis-system-operator".to_string(),
             running_states: Vec::new(),
         }
     }

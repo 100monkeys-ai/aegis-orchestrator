@@ -596,11 +596,28 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                 Vec::new();
             let readonly_rootfs = config.read_only_root_filesystem;
             let mut hc = HostConfig {
-                // Step-level network_mode overrides the runner-level default (ADR-087 D5).
-                network_mode: config
-                    .network_mode
-                    .clone()
-                    .or_else(|| self.network_mode.clone()),
+                // A step on its run's network is on that network alone, with
+                // the network layer as its DNS server (ADR-169 D8). Otherwise
+                // the step-level network_mode overrides the runner-level
+                // default (ADR-087 D5).
+                network_mode: match &config.run_endpoint {
+                    Some(endpoint) => Some(endpoint.network.clone()),
+                    None => config
+                        .network_mode
+                        .clone()
+                        .or_else(|| self.network_mode.clone()),
+                },
+                dns: config
+                    .run_endpoint
+                    .as_ref()
+                    .map(|endpoint| vec![endpoint.nal_address.to_string()]),
+                // No step opens raw sockets, changes its network or gains a
+                // privilege it did not start with (ADR-169 D8, Update of
+                // 2026-12-19).
+                cap_drop: Some(vec!["ALL".to_string()]),
+                cap_add: Some(step_capabilities(config.run_as_user.as_deref())),
+                security_opt: Some(vec!["no-new-privileges".to_string()]),
+                privileged: Some(false),
                 readonly_rootfs: Some(readonly_rootfs),
                 // When the root filesystem is read-only, mount a writable tmpfs at /tmp
                 // so runtimes (Python, Node, etc.) can use temporary files as expected.
@@ -952,10 +969,24 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                 "Blocked orchestrator-internal env vars from container step"
             );
         }
-        let env_strings: Vec<String> = filtered_env
+        let mut env_strings: Vec<String> = filtered_env
             .iter()
             .map(|(k, v)| format!("{k}={v}"))
             .collect();
+        // A step on its run's network sends through the network layer's
+        // proxy where its client reads the proxy environment (ADR-169 D9).
+        if let Some(endpoint) = &config.run_endpoint {
+            let proxy = format!(
+                "http://{}:{}",
+                endpoint.nal_address,
+                crate::infrastructure::network_layer::nal::PROXY_PORT
+            );
+            for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+                if !filtered_env.contains_key(key) {
+                    env_strings.push(format!("{key}={proxy}"));
+                }
+            }
+        }
 
         // ─── 5. Resolve command ───────────────────────────────────────────────
         // Shell wrapping (sh -c) is applied upstream in RunContainerStepUseCase
@@ -988,6 +1019,16 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             // No tty — we want raw stdout/stderr separately
             tty: Some(false),
             host_config: Some(host_config),
+            networking_config: config.run_endpoint.as_ref().map(|endpoint| {
+                bollard::models::NetworkingConfig {
+                    endpoints_config: Some(HashMap::from([(
+                        endpoint.network.clone(),
+                        crate::infrastructure::network_layer::endpoint_settings(Some(
+                            endpoint.address,
+                        )),
+                    )])),
+                }
+            }),
             ..Default::default()
         };
 
@@ -1460,6 +1501,39 @@ fn parse_memory_string(s: &str) -> Option<i64> {
     }
 }
 
+/// The engine's default capabilities but `NET_RAW` (AEGIS ADR-169 D8):
+/// what a step running as root keeps.
+pub const ROOT_STEP_CAPABILITIES: [&str; 13] = [
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FSETID",
+    "FOWNER",
+    "MKNOD",
+    "SETGID",
+    "SETUID",
+    "SETFCAP",
+    "SETPCAP",
+    "NET_BIND_SERVICE",
+    "SYS_CHROOT",
+    "KILL",
+    "AUDIT_WRITE",
+];
+
+/// The capabilities a step's container is given, all others dropped
+/// (AEGIS ADR-169 D8, Update of 2026-12-19): none for a step that runs as a
+/// user other than root, the engine's default set but `NET_RAW` for one
+/// that runs as root or names no user, whose image may run as root.
+pub fn step_capabilities(run_as_user: Option<&str>) -> Vec<String> {
+    let user = run_as_user.map(|user| user.split(':').next().unwrap_or(user).trim());
+    match user {
+        Some(user) if !user.is_empty() && user != "0" && user != "root" => Vec::new(),
+        _ => ROOT_STEP_CAPABILITIES
+            .iter()
+            .map(|capability| capability.to_string())
+            .collect(),
+    }
+}
+
 /// The identity a step container's process has inside its own namespace,
 /// which its FUSE mount requests name: the step's `run_as_user`, else
 /// `image_user`, the user its image runs as (ADR-107 D8). `registered`, the
@@ -1581,9 +1655,9 @@ pub(crate) async fn detach_after_step(
 #[cfg(test)]
 mod tests {
     use super::{
-        capture_logs_and_wait, is_orphaned_step, parse_memory_string, step_container_identity,
-        unrecognised_registry_credentials_message, ContainerStepRunnerConfig, ListedContainer,
-        STEP_CONTAINER_PREFIX,
+        capture_logs_and_wait, is_orphaned_step, parse_memory_string, step_capabilities,
+        step_container_identity, unrecognised_registry_credentials_message,
+        ContainerStepRunnerConfig, ListedContainer, STEP_CONTAINER_PREFIX,
     };
 
     /// An engine that answers a followed log request only when the
@@ -1932,6 +2006,21 @@ mod tests {
         assert_eq!(config.network_mode.as_deref(), Some("host"));
     }
 
+    /// AEGIS ADR-169 D8, Update of 2026-12-19: a step running as a user
+    /// other than root keeps no capability; one running as root, or naming
+    /// no user, keeps the engine's default set but `NET_RAW`.
+    #[test]
+    fn a_step_keeps_no_capability_but_roots_default_set_without_net_raw() {
+        assert!(step_capabilities(Some("65534:65534")).is_empty());
+        assert!(step_capabilities(Some("node")).is_empty());
+        for root in [None, Some("0"), Some("0:0"), Some("root"), Some("")] {
+            let kept = step_capabilities(root);
+            assert_eq!(kept.len(), 13, "{root:?}");
+            assert!(!kept.iter().any(|c| c == "NET_RAW" || c == "NET_ADMIN"));
+            assert!(kept.iter().any(|c| c == "CHOWN"));
+        }
+    }
+
     /// Regression: ContainerStepConfig security fields must be stored and accessible
     /// so the runner can forward them to HostConfig/ContainerCreateBody (ADR-087 D5).
     /// Before this fix, ContainerStepConfig had no security fields and the runner
@@ -1960,6 +2049,7 @@ mod tests {
             read_only_root_filesystem: true,
             run_as_user: Some("65534:65534".to_string()),
             network_mode: Some("none".to_string()),
+            run_endpoint: None,
             workflow_execution_id: None,
             files: Vec::new(),
         };
@@ -2161,6 +2251,7 @@ mod tests {
             read_only_root_filesystem: true,
             run_as_user: None,
             network_mode: None,
+            run_endpoint: None,
             workflow_execution_id: None,
             files: Vec::new(),
         };
@@ -2278,6 +2369,7 @@ mod tests {
             read_only_root_filesystem: true,
             run_as_user: None,
             network_mode: None,
+            run_endpoint: None,
             workflow_execution_id: None,
             files: Vec::new(),
         };
@@ -2381,6 +2473,7 @@ mod tests {
             read_only_root_filesystem: true,
             run_as_user: None,
             network_mode: None,
+            run_endpoint: None,
             workflow_execution_id: None,
             files: Vec::new(),
         };

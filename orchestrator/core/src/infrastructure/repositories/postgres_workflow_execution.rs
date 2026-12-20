@@ -145,6 +145,7 @@ fn workflow_execution_from_row(
         last_transition_at: row.get("last_transition_at"),
         initiating_user_sub: row.get("initiating_user_sub"),
         initiating_identity_kind: identity_kind_of(row),
+        security_context_name: row.get("security_context_name"),
     }
 }
 
@@ -205,7 +206,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs, state_history,
                 final_output,
                 started_at, last_transition_at, completed_at,
-                initiating_user_sub, initiating_identity_kind, workload_initiator, seal_attestation
+                initiating_user_sub, initiating_identity_kind, workload_initiator, seal_attestation,
+                security_context_name
             )
             VALUES (
                 $1, $2, $3, $4, $5,
@@ -214,7 +216,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 $12,
                 $13, $14,
                 CASE WHEN $7 IN ('completed', 'failed', 'cancelled') THEN NOW() ELSE NULL END,
-                $15, $16, $17, $18
+                $15, $16, $17, $18,
+                $19
             )
             ON CONFLICT (id) DO UPDATE SET
                 tenant_id = EXCLUDED.tenant_id,
@@ -250,6 +253,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                     WHEN EXCLUDED.status IN ('completed', 'failed', 'cancelled') THEN '{}'::text[]
                     ELSE workflow_executions.running_states
                 END
+                -- The context the run started under is never changed.
             "#,
         )
         .bind(execution.id.0)
@@ -291,6 +295,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .transpose()
                 .map_err(|e| RepositoryError::Serialization(e.to_string()))?,
         )
+        .bind(&execution.security_context_name)
         .execute(&self.pool)
         .await
         .map_err(|e| {
@@ -397,7 +402,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
                 initiating_identity_kind, workload_initiator, seal_attestation,
-                running_states
+                running_states,
+                security_context_name
             FROM workflow_executions
             WHERE tenant_id = $1 AND id = $2
             "#,
@@ -484,6 +490,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 last_transition_at,
                 initiating_user_sub,
                 initiating_identity_kind,
+                security_context_name: row.get("security_context_name"),
             }))
         } else {
             Ok(None)
@@ -527,7 +534,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
                 initiating_identity_kind, workload_initiator, seal_attestation,
-                running_states
+                running_states,
+                security_context_name
             FROM workflow_executions
             WHERE tenant_id = $1 AND status = 'running'
             "#,
@@ -591,6 +599,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 last_transition_at,
                 initiating_user_sub,
                 initiating_identity_kind,
+                security_context_name: row.get("security_context_name"),
             });
         }
         Ok(executions)
@@ -611,7 +620,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
                 initiating_identity_kind, workload_initiator, seal_attestation,
-                running_states
+                running_states,
+                security_context_name
             FROM workflow_executions
             WHERE tenant_id = $1 AND workflow_id = $2
             ORDER BY started_at DESC
@@ -684,6 +694,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 last_transition_at,
                 initiating_user_sub,
                 initiating_identity_kind,
+                security_context_name: row.get("security_context_name"),
             });
         }
 
@@ -877,6 +888,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 '{}'::jsonb AS state_outputs, NULL::jsonb AS final_output,
                 w.started_at, w.last_transition_at, w.initiating_user_sub,
                 w.initiating_identity_kind, w.workload_initiator, w.seal_attestation,
+                w.security_context_name,
                 p.newest_gate_at,
                 (SELECT f.name FROM workflows f
                  WHERE f.id = w.workflow_id AND f.tenant_id IN ($1, 'aegis-system')
@@ -1054,7 +1066,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
                 initiating_identity_kind, workload_initiator, seal_attestation,
-                running_states
+                running_states,
+                security_context_name
             FROM workflow_executions
             WHERE tenant_id = $1
             ORDER BY started_at DESC
@@ -1126,6 +1139,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 last_transition_at,
                 initiating_user_sub,
                 initiating_identity_kind,
+                security_context_name: row.get("security_context_name"),
             });
         }
         Ok(executions)
@@ -1144,7 +1158,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
                 initiating_identity_kind, workload_initiator, seal_attestation,
-                running_states
+                running_states,
+                security_context_name
             FROM workflow_executions
             ORDER BY started_at DESC
             LIMIT $1 OFFSET $2
@@ -1219,6 +1234,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 last_transition_at,
                 initiating_user_sub,
                 initiating_identity_kind,
+                security_context_name: row.get("security_context_name"),
             });
         }
         Ok(executions)

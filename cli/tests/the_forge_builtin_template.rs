@@ -435,7 +435,7 @@ fn the_forges_states_are_f4s_table() {
             workdir,
             volumes,
             shell,
-            network_mode,
+            network,
             ..
         } => {
             if image != "{{input.test_image}}" {
@@ -454,8 +454,10 @@ fn the_forges_states_are_f4s_table() {
                     "EXECUTE_TESTS does not run {{{{input.test_command}}}}: command {command:?}, env {env:?}"
                 ));
             }
-            if network_mode.as_deref() != Some("egress") {
-                complaints.push(format!("EXECUTE_TESTS's network_mode is {network_mode:?}"));
+            // AEGIS ADR-169 D10: the suite installs nothing, so it has no
+            // network.
+            if network.is_some() {
+                complaints.push(format!("EXECUTE_TESTS has a network: {network:?}"));
             }
             match volumes.as_slice() {
                 [mount] if mount.name == "repository" && !mount.read_only => {

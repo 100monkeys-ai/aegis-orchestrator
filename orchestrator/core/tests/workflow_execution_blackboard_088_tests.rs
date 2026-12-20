@@ -136,6 +136,7 @@ fn build_workflow(name: &str) -> Workflow {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         },
     )
     .unwrap()

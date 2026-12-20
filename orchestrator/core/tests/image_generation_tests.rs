@@ -2055,6 +2055,7 @@ spec:
             .unwrap(),
             ExecutionId(workflow),
             json!({}),
+            "aegis-system-operator".to_string(),
         );
         workflow_run.tenant_id = tenant.clone();
         workflow_run.initiating_user_sub = Some(PERSON.to_string());

@@ -133,7 +133,10 @@ spec:
       volumes:
         - name: tree
           mount_path: "/workspace"
-      network_mode: egress
+      # The npm registry the build installs from (AEGIS ADR-169 D5, D10).
+      network:
+        egress:
+          - preset: npm
       resources:
         cpu: 2000
         memory: "4Gi"
@@ -178,7 +181,14 @@ spec:
         - name: tree
           mount_path: "/workspace"
           read_only: true
-      network_mode: egress
+      # Wrangler from the npm registry, and the Cloudflare API it deploys
+      # through (AEGIS ADR-169 D5, D10).
+      network:
+        egress:
+          - preset: npm
+          - host: api.cloudflare.com
+            ports: [443]
+            protocol: tls
       resources:
         cpu: 1000
         memory: "2Gi"

@@ -31,7 +31,8 @@ use aegis_orchestrator_core::application::execution::ExecutionService;
 use aegis_orchestrator_core::application::file_operations_service::FileOperationsService;
 use aegis_orchestrator_core::application::nfs_gateway::NfsVolumeRegistry;
 use aegis_orchestrator_core::application::run_container_step::{
-    RunContainerStepError, RunContainerStepInput, RunContainerStepUseCase, WorkflowRunAttachments,
+    RunContainerStepError, RunContainerStepInput, RunContainerStepUseCase, StepNetworks,
+    WorkflowRunAttachments,
 };
 use aegis_orchestrator_core::application::start_workflow_execution::{
     StartWorkflowExecutionRequest, StartWorkflowExecutionUseCase, StartedWorkflowExecution,
@@ -335,6 +336,7 @@ async fn steps() -> Steps {
         seen: Mutex::new(Vec::new()),
     });
     let use_case = RunContainerStepUseCase::new(runner.clone());
+    use_case.set_step_networks(Arc::new(OneNetwork));
     use_case.set_run_attachments(
         Arc::new(WorkflowRunAttachments::new(
             executions.clone(),
@@ -404,7 +406,8 @@ spec:
         )
         .unwrap();
         let run = ExecutionId::new();
-        let mut execution = WorkflowExecution::new(&workflow, run, input);
+        let mut execution =
+            WorkflowExecution::new(&workflow, run, input, "aegis-system-operator".to_string());
         execution.tenant_id = self.tenant.clone();
         execution.initiating_user_sub = Some(PERSON.to_string());
         self.executions
@@ -435,7 +438,7 @@ spec:
             shell: false,
             read_only_root_filesystem: false,
             run_as_user: None,
-            network_mode: Some("none".to_string()),
+            network: aegis_orchestrator_core::domain::network_policy::NetworkPolicy::deny_all(),
             workflow_execution_id: Some(run),
             tenant_id: self.tenant.clone(),
         }
@@ -870,6 +873,33 @@ impl aegis_orchestrator_core::domain::fsal::EventPublisher for NoOpPublisher {
     async fn publish_storage_event(
         &self,
         _event: aegis_orchestrator_core::domain::events::StorageEvent,
+    ) {
+    }
+}
+
+/// A run network that places every step at one address (AEGIS ADR-169 D8).
+struct OneNetwork;
+
+#[async_trait::async_trait]
+impl StepNetworks for OneNetwork {
+    async fn place_step(
+        &self,
+        _run: uuid::Uuid,
+        _tenant_id: &TenantId,
+        _state: &aegis_orchestrator_core::domain::workflow::StateName,
+        _declared: &aegis_orchestrator_core::domain::network_policy::NetworkPolicy,
+    ) -> Result<aegis_orchestrator_core::domain::runtime::RunEndpoint, String> {
+        Ok(aegis_orchestrator_core::domain::runtime::RunEndpoint {
+            network: "aegis-run-test".to_string(),
+            address: std::net::Ipv4Addr::new(10, 89, 0, 3),
+            nal_address: std::net::Ipv4Addr::new(10, 89, 0, 2),
+        })
+    }
+
+    async fn release_step(
+        &self,
+        _run: uuid::Uuid,
+        _endpoint: &aegis_orchestrator_core::domain::runtime::RunEndpoint,
     ) {
     }
 }

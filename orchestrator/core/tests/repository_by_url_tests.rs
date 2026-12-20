@@ -1677,6 +1677,7 @@ async fn start_with(
         ))),
         Arc::new(EventBus::new(8)),
     );
+    use_case.set_run_contexts(Arc::new(TenantTier));
     let repositories = Arc::new(Resolving {
         refuse,
         calls: Mutex::new(Vec::new()),
@@ -1761,3 +1762,17 @@ async fn a_workflow_start_whose_url_is_refused_prepares_nothing_and_starts_nothi
 // binding, with this file's fixture.
 #[path = "deny_by_default_orchestrator_2/repository.rs"]
 mod deny_by_default_orchestrator_2;
+
+/// Every tenant's own tier context, for a run no person started (AEGIS
+/// ADR-169 D2), as these tests read it.
+struct TenantTier;
+
+#[async_trait::async_trait]
+impl aegis_orchestrator_core::application::run_context::TenantRunContexts for TenantTier {
+    async fn tenant_context(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+    ) -> Result<String, String> {
+        Ok("zaru-pro".to_string())
+    }
+}

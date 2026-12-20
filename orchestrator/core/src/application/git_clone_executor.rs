@@ -616,6 +616,7 @@ impl EphemeralCliEngine {
             read_only_root_filesystem: true,
             run_as_user: None,
             network_mode: self.step_network.clone(),
+            run_endpoint: None,
             workflow_execution_id: None,
             files: Vec::new(),
         };
@@ -2653,6 +2654,7 @@ mod credential_tests {
             read_only_root_filesystem: true,
             run_as_user: None,
             network_mode: None,
+            run_endpoint: None,
             workflow_execution_id: None,
             files: Vec::new(),
         };

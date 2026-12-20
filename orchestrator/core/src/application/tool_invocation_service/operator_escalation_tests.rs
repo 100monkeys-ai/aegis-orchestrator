@@ -495,6 +495,7 @@ async fn harness_with(role_lookup: Option<Arc<StubRoleLookup>>) -> Harness {
                 last_transition_at: chrono::Utc::now(),
                 initiating_user_sub: None,
                 initiating_identity_kind: None,
+                security_context_name: "aegis-system-operator".to_string(),
                 running_states: Vec::new(),
             },
         )

@@ -315,6 +315,7 @@ mod tests {
                 repositories: None,
                 profile: None,
                 approvals: Vec::new(),
+                network: None,
             },
         )
         .unwrap()
@@ -327,7 +328,12 @@ mod tests {
     ) -> ExecutionId {
         let workflow = build_test_workflow(workflow_name);
         let execution_id = ExecutionId::new();
-        let mut execution = WorkflowExecution::new(&workflow, execution_id, json!({"task":"x"}));
+        let mut execution = WorkflowExecution::new(
+            &workflow,
+            execution_id,
+            json!({"task":"x"}),
+            "aegis-system-operator".to_string(),
+        );
         execution.blackboard.set("existing", json!("keep"));
         repo.save_for_tenant(tenant_id, &execution).await.unwrap();
         execution_id

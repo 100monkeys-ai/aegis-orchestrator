@@ -1044,7 +1044,13 @@ impl AegisRuntime for AegisRuntimeService {
             // which flows through a separate execution path.
             read_only_root_filesystem: false,
             run_as_user: None,
-            network_mode: Some(req.network_mode).filter(|mode| !mode.is_empty()),
+            // The state's policy, validated again as a manifest's is (AEGIS
+            // ADR-169, Update of 2026-12-19, item 2); the run's context
+            // bounds it when the step is placed.
+            network: crate::infrastructure::network_layer::wire::policy_from_wire(req.network)
+                .map_err(|refusal| {
+                    Status::invalid_argument(format!("the step's network: {refusal}"))
+                })?,
             workflow_execution_id: if req.workflow_execution_id.is_empty() {
                 None
             } else {

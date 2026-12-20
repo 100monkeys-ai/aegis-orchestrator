@@ -182,6 +182,11 @@ pub struct StandardStartWorkflowExecutionUseCase {
     /// `execution-token-2026-10-17` X2): the same service as `run_trees`,
     /// set with it by `set_trees()`.
     execution_tokens: std::sync::OnceLock<Arc<dyn crate::domain::execution_token::ExecutionTokens>>,
+    /// Where a run no person started reads its tenant's tier context (AEGIS
+    /// ADR-169 D2). Set once at the composition root via
+    /// `set_run_contexts()`; unset, such a run off the system tenant is
+    /// refused.
+    run_contexts: std::sync::OnceLock<Arc<dyn crate::application::run_context::TenantRunContexts>>,
 }
 
 impl StandardStartWorkflowExecutionUseCase {
@@ -261,6 +266,7 @@ impl StandardStartWorkflowExecutionUseCase {
             run_profiles: std::sync::OnceLock::new(),
             run_trees: std::sync::OnceLock::new(),
             execution_tokens: std::sync::OnceLock::new(),
+            run_contexts: std::sync::OnceLock::new(),
         }
     }
 
@@ -462,6 +468,16 @@ impl StandardStartWorkflowExecutionUseCase {
     ) {
         // OnceLock silently ignores a second set; the service is wired once at startup.
         let _ = self.run_repositories.set(repositories);
+    }
+
+    /// Read a tenant's tier context, for a run no person started, through
+    /// `contexts` (AEGIS ADR-169 D2). Wired once at startup.
+    pub fn set_run_contexts(
+        &self,
+        contexts: Arc<dyn crate::application::run_context::TenantRunContexts>,
+    ) {
+        // OnceLock silently ignores a second set; the source is wired once at startup.
+        let _ = self.run_contexts.set(contexts);
     }
 
     /// Read the profile a start's input names through `profiles` (AEGIS
@@ -929,8 +945,27 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
                     tree.on_blackboard(execution_id.0),
                 );
         }
-        let mut workflow_execution =
-            WorkflowExecution::new(&workflow, execution_id, persisted_input);
+        // The context the run is recorded under (AEGIS ADR-169 D2): its
+        // starting person's, else its tenant's own tier context. The
+        // request's `security_context_name` is its child agents' SEAL
+        // context and never this.
+        let security_context_name = crate::application::run_context::run_context(
+            tenant_id,
+            identity,
+            self.run_contexts.get().map(|contexts| contexts.as_ref()),
+        )
+        .await
+        .map_err(|why| {
+            anyhow::Error::new(crate::domain::execution::ExecutionError::Refused(format!(
+                "the run's security context cannot be determined: {why}"
+            )))
+        })?;
+        let mut workflow_execution = WorkflowExecution::new(
+            &workflow,
+            execution_id,
+            persisted_input,
+            security_context_name,
+        );
         // The person who started it, never a service account: the agents its
         // states run act for this person (AEGIS ADR-132's Update, G2).
         workflow_execution.initiating_user_sub =
@@ -1394,6 +1429,7 @@ mod tests {
                 repositories: None,
                 profile: None,
                 approvals: Vec::new(),
+                network: None,
             },
         )
         .unwrap()
@@ -1444,6 +1480,7 @@ mod tests {
             Arc::new(tokio::sync::RwLock::new(Some(engine))),
             Arc::new(EventBus::new(32)),
         );
+        service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
         let started = service
             .start_execution_for_tenant(
                 &TenantId::consumer(),
@@ -1455,7 +1492,7 @@ mod tests {
                     blackboard: None,
                     version: None,
                     tenant_id: Some(TenantId::consumer()),
-                    security_context_name: None,
+                    security_context_name: Some("aegis-system-agent-runtime".to_string()),
                     intent: None,
                 },
                 identity,
@@ -1470,6 +1507,46 @@ mod tests {
             .await
             .unwrap()
             .expect("the workflow execution is stored")
+    }
+
+    /// Every tenant's own tier context, as a test reads it.
+    struct TenantTier(&'static str);
+
+    #[async_trait]
+    impl crate::application::run_context::TenantRunContexts for TenantTier {
+        async fn tenant_context(&self, _: &TenantId) -> Result<String, String> {
+            Ok(self.0.to_string())
+        }
+    }
+
+    /// AEGIS ADR-169 D2: a run is recorded under its starting person's
+    /// context, never the SEAL context its start request names for its
+    /// child agents.
+    #[tokio::test]
+    async fn a_run_records_its_starting_persons_context_not_its_requests() {
+        let person = identity(
+            "person-1",
+            crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::Pro,
+                tenant_id: TenantId::consumer(),
+            },
+        );
+        let record = started_record(Some(&person), None).await;
+        assert_eq!(record.security_context_name, "zaru-pro");
+    }
+
+    /// AEGIS ADR-169 D2: a run no person started, a workload's or a
+    /// service account's, is recorded under its tenant's own tier context.
+    #[tokio::test]
+    async fn a_run_no_person_started_records_its_tenants_tier_context() {
+        let (initiator, workload) = a_workload();
+        let record = started_record(Some(&workload), Some(initiator)).await;
+        assert_eq!(record.security_context_name, "zaru-business");
+        let service = UserIdentity::internal_service("webhook");
+        let record = started_record(Some(&service), None).await;
+        assert_eq!(record.security_context_name, "zaru-business");
+        let record = started_record(None, None).await;
+        assert_eq!(record.security_context_name, "zaru-business");
     }
 
     fn a_workload() -> (
@@ -1592,6 +1669,7 @@ mod tests {
             Arc::new(tokio::sync::RwLock::new(Some(engine))),
             Arc::new(EventBus::new(32)),
         );
+        service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
         service.set_profiles(Arc::new(OwnersProfiles {
             owner: "binding-owner-sub",
             profile,
@@ -1767,6 +1845,8 @@ mod tests {
             event_bus,
         );
 
+        service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
+
         let result = service
             .start_execution(StartWorkflowExecutionRequest {
                 workload_initiator: None,
@@ -1847,6 +1927,8 @@ mod tests {
             Arc::new(EventBus::new(8)),
         );
 
+        service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
+
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
                 workload_initiator: None,
@@ -1892,6 +1974,8 @@ mod tests {
             Arc::new(EventBus::new(8)),
         );
 
+        service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
+
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
                 workload_initiator: None,
@@ -1930,6 +2014,8 @@ mod tests {
             Arc::new(EventBus::new(8)),
         );
 
+        service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
+
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
                 workload_initiator: None,
@@ -1965,6 +2051,8 @@ mod tests {
             Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
             Arc::new(EventBus::new(8)),
         );
+
+        service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
 
         let response = service
             .start_execution(StartWorkflowExecutionRequest {
@@ -2005,6 +2093,8 @@ mod tests {
             Arc::new(tokio::sync::RwLock::new(Some(engine))),
             Arc::new(EventBus::new(8)),
         );
+
+        service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
 
         let response = service
             .start_execution(StartWorkflowExecutionRequest {
@@ -2142,6 +2232,8 @@ mod tests {
             Arc::new(EventBus::new(8)),
         );
 
+        service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
+
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
                 workload_initiator: None,
@@ -2221,6 +2313,7 @@ mod tests {
                 repositories: None,
                 profile: None,
                 approvals: Vec::new(),
+                network: None,
             },
         )
         .unwrap()
@@ -2251,6 +2344,8 @@ mod tests {
             Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
             Arc::new(EventBus::new(8)),
         );
+
+        service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
 
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
@@ -2304,6 +2399,8 @@ mod tests {
             Arc::new(EventBus::new(8)),
         );
 
+        service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
+
         let result = service
             .start_execution(StartWorkflowExecutionRequest {
                 workload_initiator: None,
@@ -2342,6 +2439,7 @@ mod tests {
             Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
             Arc::new(EventBus::new(8)),
         );
+        service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
 
         let err = service
             .start_execution(StartWorkflowExecutionRequest {

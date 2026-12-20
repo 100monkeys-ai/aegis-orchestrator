@@ -196,6 +196,7 @@ async fn run_of(w: &World, sub: &str) -> uuid::Uuid {
         running_states: Vec::new(),
         workload_initiator: None,
         seal_attestation: None,
+        security_context_name: "aegis-system-operator".to_string(),
     };
     w.runs.save_for_tenant(&tenant(sub), &run).await.unwrap();
     id.0

@@ -119,6 +119,7 @@ fn workflow_with_schema(name: &str, schema: serde_json::Value) -> Workflow {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         },
     )
     .unwrap()
@@ -127,14 +128,16 @@ fn workflow_with_schema(name: &str, schema: serde_json::Value) -> Workflow {
 fn make_service(
     workflow_repo: Arc<InMemoryWorkflowRepository>,
 ) -> StandardStartWorkflowExecutionUseCase {
-    StandardStartWorkflowExecutionUseCase::new(
+    let service = StandardStartWorkflowExecutionUseCase::new(
         workflow_repo,
         Arc::new(InMemoryWorkflowExecutionRepository::new()),
         Arc::new(tokio::sync::RwLock::new(Some(
             Arc::new(StubEngine) as Arc<dyn WorkflowEnginePort>
         ))),
         Arc::new(EventBus::new(8)),
-    )
+    );
+    service.set_run_contexts(Arc::new(TenantTier));
+    service
 }
 
 // ---------------------------------------------------------------------------
@@ -299,4 +302,18 @@ fn agent_input_schema_does_not_validate_intent_field() {
     // in a real execution intent is a sibling field that is never sent to the validator.
     let input = json!({ "target": "production" });
     validate_agent_input(&schema, &input).unwrap();
+}
+
+/// Every tenant's own tier context, for a run no person started (AEGIS
+/// ADR-169 D2), as these tests read it.
+struct TenantTier;
+
+#[async_trait::async_trait]
+impl aegis_orchestrator_core::application::run_context::TenantRunContexts for TenantTier {
+    async fn tenant_context(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+    ) -> Result<String, String> {
+        Ok("zaru-pro".to_string())
+    }
 }

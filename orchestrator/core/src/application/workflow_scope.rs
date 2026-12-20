@@ -278,6 +278,7 @@ mod tests {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         };
 
         let mut workflow =

@@ -47,7 +47,7 @@ use std::time::Duration;
 /// The refusal of a model step given a network (ADR-143 M5): its weights are in
 /// its image, so it fetches nothing at run time.
 pub const MODEL_STEP_NETWORK_REFUSAL: &str =
-    "a model step runs with no network; remove network_mode or set it to none";
+    "a model step runs with no network; remove its network block";
 
 /// Unique name for a state within a workflow (e.g., "GENERATE", "VALIDATE")
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -491,7 +491,7 @@ impl Workflow {
                     image,
                     command,
                     volumes,
-                    network_mode,
+                    network,
                     ..
                 } => {
                     // A model step (ADR-143 M3, M5): its image is a
@@ -508,12 +508,23 @@ impl Workflow {
                             });
                         }
                     };
-                    if is_model_step && network_mode.as_deref().is_some_and(|mode| mode != "none") {
+                    if is_model_step && network.is_some() {
                         return Err(WorkflowError::InvalidContainerState {
                             state: state_name.clone(),
                             detail: MODEL_STEP_NETWORK_REFUSAL.to_string(),
                         });
                     }
+                    crate::domain::network_policy::NetworkPolicy::for_state(
+                        spec.network.as_ref(),
+                        state_name.as_str(),
+                        network.as_deref(),
+                    )
+                    .map_err(|detail| {
+                        WorkflowError::InvalidContainerState {
+                            state: state_name.clone(),
+                            detail,
+                        }
+                    })?;
                     if name.trim().is_empty() {
                         return Err(WorkflowError::InvalidContainerState {
                             state: state_name.clone(),
@@ -554,6 +565,19 @@ impl Workflow {
                     }
                 }
                 StateKind::ParallelContainerRun { steps, .. } => {
+                    for step in steps {
+                        crate::domain::network_policy::NetworkPolicy::for_state(
+                            spec.network.as_ref(),
+                            &format!("{}.{}", state_name.as_str(), step.name),
+                            step.network.as_ref(),
+                        )
+                        .map_err(|detail| {
+                            WorkflowError::InvalidContainerState {
+                                state: state_name.clone(),
+                                detail,
+                            }
+                        })?;
+                    }
                     if steps.is_empty() {
                         return Err(WorkflowError::InvalidContainerState {
                             state: state_name.clone(),
@@ -771,7 +795,6 @@ impl Workflow {
                 image,
                 command,
                 resources,
-                network_mode,
                 ..
             } = &mut state.kind
             else {
@@ -811,7 +834,6 @@ impl Workflow {
             if resources.is_none() {
                 *resources = entry.resources;
             }
-            *network_mode = Some("none".to_string());
             *image = entry.image;
         }
         Ok(())
@@ -1139,6 +1161,12 @@ pub struct WorkflowSpec {
     /// matches asks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approvals: Vec<ApprovalRule>,
+
+    /// What every container state of the workflow may reach through the
+    /// network layer (AEGIS ADR-169 D1), each state narrowing it. Absent:
+    /// nothing, except what a state declares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<crate::domain::network_policy::NetworkPolicy>,
 }
 
 // AEGIS ADR-164, Update of 2026-12-16, item 3.
@@ -1433,6 +1461,13 @@ pub struct ContainerRunConfig {
     /// When true the command is joined with spaces and executed via `sh -c`
     #[serde(default)]
     pub shell: bool,
+
+    // AEGIS ADR-169 D1.
+    /// What the step's container may reach through the network layer:
+    /// narrows the workflow's `spec.network`, never widens it. Absent: the
+    /// workflow's, or nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<crate::domain::network_policy::NetworkPolicy>,
 }
 
 /// Aggregation strategy for a ParallelContainerRun state
@@ -1620,9 +1655,11 @@ pub enum StateKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_as_user: Option<String>,
 
-        /// Docker network mode override for this state, e.g. "none" (ADR-087 D5).
+        /// What the state's container may reach through the network layer
+        /// (AEGIS ADR-169 D1): narrows the workflow's `spec.network`, never
+        /// widens it. Absent: the workflow's, or nothing.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        network_mode: Option<String>,
+        network: Option<Box<crate::domain::network_policy::NetworkPolicy>>,
 
         /// Optional egress handler fired after this state completes (ADR-103).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2474,10 +2511,20 @@ pub struct WorkflowExecution {
     /// run no envelope started, a child run among them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal_attestation: Option<crate::domain::seal_session::SealStartAttestation>,
+
+    /// The security context the run started under (AEGIS ADR-169 D2 and
+    /// its Update of 2026-12-19; migration 104): every step's network policy
+    /// is bounded by it, read from here alone.
+    pub security_context_name: String,
 }
 
 impl WorkflowExecution {
-    pub fn new(workflow: &Workflow, id: ExecutionId, input: serde_json::Value) -> Self {
+    pub fn new(
+        workflow: &Workflow,
+        id: ExecutionId,
+        input: serde_json::Value,
+        security_context_name: String,
+    ) -> Self {
         let initial_state = workflow.spec.initial_state.clone();
         let now = Utc::now();
 
@@ -2498,6 +2545,7 @@ impl WorkflowExecution {
             last_transition_at: now,
             initiating_user_sub: None,
             initiating_identity_kind: None,
+            security_context_name,
         }
     }
 
@@ -2914,6 +2962,7 @@ mod tests {
                 repositories: None,
                 profile: None,
                 approvals: Vec::new(),
+                network: None,
             },
             created_at: Utc::now(),
             updated_at: None,
@@ -2953,6 +3002,7 @@ mod tests {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -2999,6 +3049,7 @@ mod tests {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -3038,7 +3089,7 @@ mod tests {
                     shell: false,
                     read_only_root_filesystem: false,
                     run_as_user: None,
-                    network_mode: None,
+                    network: None,
                     output_handler: None,
                 },
                 transitions: vec![],
@@ -3058,6 +3109,7 @@ mod tests {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -3095,6 +3147,7 @@ mod tests {
                             resources: None,
                             registry_credentials: None,
                             shell: false,
+                            network: None,
                         },
                         ContainerRunConfig {
                             name: "lint".to_string(),
@@ -3106,6 +3159,7 @@ mod tests {
                             resources: None,
                             registry_credentials: None,
                             shell: false,
+                            network: None,
                         },
                     ],
                     completion: ParallelCompletionStrategy::AllSucceed,
@@ -3127,6 +3181,7 @@ mod tests {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -3170,7 +3225,7 @@ mod tests {
                     shell: false,
                     read_only_root_filesystem: false,
                     run_as_user: None,
-                    network_mode: None,
+                    network: None,
                     output_handler: None,
                 },
                 transitions: vec![],
@@ -3190,6 +3245,7 @@ mod tests {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -3238,6 +3294,7 @@ mod tests {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_err());
@@ -3287,6 +3344,7 @@ mod tests {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_err());
@@ -3336,6 +3394,7 @@ mod tests {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_ok());
@@ -3380,6 +3439,7 @@ mod tests {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_ok());
@@ -3429,6 +3489,7 @@ mod tests {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         };
 
         let workflow = Workflow::new(metadata, spec).expect("valid workflow");
@@ -3436,6 +3497,7 @@ mod tests {
             &workflow,
             ExecutionId::new(),
             serde_json::json!({"prompt": "hello"}),
+            "aegis-system-operator".to_string(),
         );
 
         assert!(
@@ -3484,11 +3546,16 @@ mod tests {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         };
 
         let workflow = Workflow::new(metadata, spec).expect("valid workflow");
-        let mut execution =
-            WorkflowExecution::new(&workflow, ExecutionId::new(), serde_json::json!({}));
+        let mut execution = WorkflowExecution::new(
+            &workflow,
+            ExecutionId::new(),
+            serde_json::json!({}),
+            "aegis-system-operator".to_string(),
+        );
 
         let output = serde_json::json!({"result": "hello", "score": 0.95});
         execution.final_output = Some(output.clone());

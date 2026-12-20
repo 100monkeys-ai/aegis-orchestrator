@@ -494,6 +494,7 @@ fn one_state_workflow(name: &str) -> Workflow {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         },
     )
     .unwrap()
@@ -536,6 +537,7 @@ async fn a_pro_subscribers_schedule_stored_at_free_starts_after_11_today() {
         Arc::new(EventBus::new(8)),
     )
     .with_rate_limiting(enforcer(&db.pool), resolver(&db.pool));
+    start.set_run_contexts(Arc::new(TenantTier));
     let runs = ServiceRunStarter::new(
         Arc::new(NoAgents),
         Arc::new(NoAgents),
@@ -609,5 +611,19 @@ async fn a_consumer_with_no_stored_tier_keeps_the_identitys_claim() {
             .find(|p| p.resource_type == RateLimitResourceType::WorkflowExecution)
             .unwrap();
         assert_eq!(policy, expected, "the claim {claim:?} was not kept");
+    }
+}
+
+/// Every tenant's own tier context, for a run no person started (AEGIS
+/// ADR-169 D2), as these tests read it.
+struct TenantTier;
+
+#[async_trait::async_trait]
+impl aegis_orchestrator_core::application::run_context::TenantRunContexts for TenantTier {
+    async fn tenant_context(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+    ) -> Result<String, String> {
+        Ok("zaru-pro".to_string())
     }
 }

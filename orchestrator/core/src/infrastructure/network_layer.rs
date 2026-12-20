@@ -4,15 +4,26 @@ pub mod dns;
 pub mod forwarder;
 pub mod nal;
 pub mod proxy_protocol;
+pub mod run;
+pub mod steps;
 pub mod tls;
+pub mod wire;
 
-use crate::domain::network_layer::{RunNetwork, RunNetworkError, RunNetworkProvider};
-use bollard::models::{HostConfig, NetworkCreateRequest};
+use crate::domain::network_layer::{
+    RunNetwork, RunNetworkError, RunNetworkKind, RunNetworkProvider, Subnet,
+};
+use bollard::models::{
+    EndpointIpamConfig, EndpointSettings, HostConfig, Ipam, IpamConfig, NetworkConnectRequest,
+    NetworkCreateRequest, NetworkDisconnectRequest,
+};
 use bollard::Docker;
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 
 /// The label a run network carries: the execution it belongs to.
 pub const RUN_NETWORK_EXECUTION_LABEL: &str = "aegis.ai/execution";
+/// The label naming which of a run's networks it is: `steps` or `services`.
+pub const RUN_NETWORK_KIND_LABEL: &str = "aegis.ai/run-network";
 
 /// [`RunNetworkProvider`] on a Docker-API engine: Docker, or Podman's
 /// compatible API, rootful or rootless.
@@ -31,18 +42,42 @@ impl EngineRunNetworkProvider {
 
 #[async_trait::async_trait]
 impl RunNetworkProvider for EngineRunNetworkProvider {
-    async fn create(&self, execution_id: uuid::Uuid) -> Result<RunNetwork, RunNetworkError> {
-        let name = RunNetwork::name_for(execution_id);
+    async fn create(
+        &self,
+        execution_id: uuid::Uuid,
+        kind: RunNetworkKind,
+        subnet: Option<Subnet>,
+    ) -> Result<RunNetwork, RunNetworkError> {
+        let name = RunNetwork::name_of(kind, execution_id);
+        let ipam = subnet.map(|subnet| Ipam {
+            config: Some(vec![IpamConfig {
+                subnet: Some(subnet.to_string()),
+                gateway: Some(subnet.gateway().to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
         let request = NetworkCreateRequest {
             name: name.clone(),
             driver: Some("bridge".to_string()),
             internal: Some(true),
             attachable: Some(false),
             enable_ipv6: Some(false),
-            labels: Some(HashMap::from([(
-                RUN_NETWORK_EXECUTION_LABEL.to_string(),
-                execution_id.to_string(),
-            )])),
+            ipam,
+            labels: Some(HashMap::from([
+                (
+                    RUN_NETWORK_EXECUTION_LABEL.to_string(),
+                    execution_id.to_string(),
+                ),
+                (
+                    RUN_NETWORK_KIND_LABEL.to_string(),
+                    match kind {
+                        RunNetworkKind::Steps => "steps",
+                        RunNetworkKind::Services => "services",
+                    }
+                    .to_string(),
+                ),
+            ])),
             ..Default::default()
         };
         match self.docker.create_network(request).await {
@@ -53,7 +88,12 @@ impl RunNetworkProvider for EngineRunNetworkProvider {
             Ok(_) | Err(bollard::errors::Error::JsonDataError { .. }) => {}
             Err(e) => return Err(RunNetworkError::Runtime(e.to_string())),
         }
-        Ok(RunNetwork { name, execution_id })
+        Ok(RunNetwork {
+            name,
+            execution_id,
+            kind,
+            subnet,
+        })
     }
 
     async fn destroy(&self, network: &RunNetwork) -> Result<(), RunNetworkError> {
@@ -61,6 +101,178 @@ impl RunNetworkProvider for EngineRunNetworkProvider {
             .remove_network(&network.name)
             .await
             .map_err(|e| RunNetworkError::Runtime(e.to_string()))
+    }
+
+    async fn connect(
+        &self,
+        network: &RunNetwork,
+        container: &str,
+        address: Option<Ipv4Addr>,
+    ) -> Result<(), RunNetworkError> {
+        let request = NetworkConnectRequest {
+            container: container.to_string(),
+            endpoint_config: Some(endpoint_settings(address)),
+        };
+        self.docker
+            .connect_network(&network.name, request)
+            .await
+            .map_err(|e| RunNetworkError::Runtime(e.to_string()))
+    }
+
+    async fn disconnect(
+        &self,
+        network: &RunNetwork,
+        container: &str,
+    ) -> Result<(), RunNetworkError> {
+        let request = NetworkDisconnectRequest {
+            container: container.to_string(),
+            force: Some(true),
+        };
+        self.docker
+            .disconnect_network(&network.name, request)
+            .await
+            .map_err(|e| RunNetworkError::Runtime(e.to_string()))
+    }
+}
+
+/// The network layer's sidecar on a Docker-API engine (D8, Amended
+/// 2026-12-19): `aegis nal-forward` in the orchestrator's own image, on the
+/// run's two networks at each one's network-layer address, the run
+/// directory its only mount, every capability dropped. Its one sysctl lets
+/// it listen below 1024 in its own network namespace.
+pub struct EngineSidecars {
+    docker: Docker,
+}
+
+impl EngineSidecars {
+    pub fn new(docker: Docker) -> Self {
+        Self { docker }
+    }
+
+    /// The sidecar's runtime name for `execution_id`.
+    pub fn name_for(execution_id: uuid::Uuid) -> String {
+        format!("aegis-nal-{}", execution_id.simple())
+    }
+}
+
+#[async_trait::async_trait]
+impl run::SidecarRuntime for EngineSidecars {
+    async fn start(
+        &self,
+        execution_id: uuid::Uuid,
+        image: &str,
+        user: &str,
+        run_dir: &std::path::Path,
+        steps: &RunNetwork,
+        services: &RunNetwork,
+    ) -> Result<String, RunNetworkError> {
+        use bollard::models::{ContainerCreateBody, NetworkingConfig};
+        use bollard::query_parameters::{CreateContainerOptions, StartContainerOptions};
+        let refused = |what: &str, e: bollard::errors::Error| {
+            RunNetworkError::Runtime(format!("the network layer's sidecar: {what}: {e}"))
+        };
+        let body = ContainerCreateBody {
+            image: Some(image.to_string()),
+            entrypoint: Some(vec![
+                "/usr/local/bin/aegis-runtime".to_string(),
+                "nal-forward".to_string(),
+                forwarder::SIDECAR_RUN_DIR.to_string(),
+            ]),
+            cmd: Some(Vec::new()),
+            user: Some(user.to_string()),
+            labels: Some(HashMap::from([(
+                RUN_NETWORK_EXECUTION_LABEL.to_string(),
+                execution_id.to_string(),
+            )])),
+            host_config: Some(HostConfig {
+                network_mode: Some(steps.name.clone()),
+                binds: Some(vec![format!(
+                    "{}:{}",
+                    run_dir.display(),
+                    forwarder::SIDECAR_RUN_DIR
+                )]),
+                privileged: Some(false),
+                cap_drop: Some(vec!["ALL".to_string()]),
+                security_opt: Some(vec!["no-new-privileges".to_string()]),
+                readonly_rootfs: Some(true),
+                sysctls: Some(HashMap::from([(
+                    "net.ipv4.ip_unprivileged_port_start".to_string(),
+                    "0".to_string(),
+                )])),
+                ..Default::default()
+            }),
+            networking_config: Some(NetworkingConfig {
+                endpoints_config: Some(HashMap::from([(
+                    steps.name.clone(),
+                    endpoint_settings(steps.subnet.map(|s| s.nal_address())),
+                )])),
+            }),
+            ..Default::default()
+        };
+        let name = Self::name_for(execution_id);
+        let created = self
+            .docker
+            .create_container(
+                Some(CreateContainerOptions {
+                    name: Some(name),
+                    platform: String::new(),
+                }),
+                body,
+            )
+            .await
+            .map_err(|e| refused("create", e))?;
+        let id = created.id;
+        let connected = self
+            .docker
+            .connect_network(
+                &services.name,
+                NetworkConnectRequest {
+                    container: id.clone(),
+                    endpoint_config: Some(endpoint_settings(
+                        services.subnet.map(|s| s.nal_address()),
+                    )),
+                },
+            )
+            .await
+            .map_err(|e| refused("join the service network", e));
+        let started = match connected {
+            Ok(()) => self
+                .docker
+                .start_container(&id, None::<StartContainerOptions>)
+                .await
+                .map_err(|e| refused("start", e)),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = started {
+            let _ = run::SidecarRuntime::remove(self, &id).await;
+            return Err(e);
+        }
+        Ok(id)
+    }
+
+    async fn remove(&self, id: &str) -> Result<(), RunNetworkError> {
+        use bollard::query_parameters::RemoveContainerOptions;
+        self.docker
+            .remove_container(
+                id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|e| RunNetworkError::Runtime(e.to_string()))
+    }
+}
+
+/// A container's endpoint on a run network, at `address` where one is given.
+pub fn endpoint_settings(address: Option<Ipv4Addr>) -> EndpointSettings {
+    EndpointSettings {
+        ipam_config: address.map(|address| EndpointIpamConfig {
+            ipv4_address: Some(address.to_string()),
+            ..Default::default()
+        }),
+        ..Default::default()
     }
 }
 

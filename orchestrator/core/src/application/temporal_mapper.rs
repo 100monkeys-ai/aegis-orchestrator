@@ -158,9 +158,13 @@ pub struct TemporalWorkflowState {
     /// User the container process runs as (ADR-087 D5).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container_run_run_as_user: Option<String>,
-    /// Docker network mode override (ADR-087 D5).
+    /// The state's network policy as it runs: its own `network`, or the
+    /// workflow's `spec.network` it narrows (AEGIS ADR-169 D1), in the
+    /// request's wire form. The worker sends it on the step's request as it
+    /// reads it; the orchestrator validates it again and bounds it by the
+    /// run's context. Each parallel step carries its own as `network`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub container_run_network_mode: Option<String>,
+    pub container_run_network: Option<serde_json::Value>,
 
     // ParallelContainerRun-specific fields (ADR-050)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -278,7 +282,8 @@ impl TemporalWorkflowMapper {
         // Map states
         let mut temporal_states = HashMap::new();
         for (state_name, state) in &workflow.spec.states {
-            let mut temporal_state = Self::map_workflow_state(state)?;
+            let state = Self::with_effective_network(workflow, state_name.as_str(), state)?;
+            let mut temporal_state = Self::map_workflow_state(&state)?;
             temporal_state.needs = state
                 .needs
                 .iter()
@@ -314,6 +319,38 @@ impl TemporalWorkflowMapper {
             output_schema: workflow.metadata.output_schema.clone(),
             output_template: workflow.metadata.output_template.clone(),
         })
+    }
+
+    /// `state` with each container's network policy as it runs: the
+    /// state's own, or the workflow's `spec.network` it narrows (ADR-169 D1).
+    fn with_effective_network(
+        workflow: &Workflow,
+        state_name: &str,
+        state: &WorkflowState,
+    ) -> Result<WorkflowState> {
+        use crate::domain::network_policy::NetworkPolicy;
+        let declared = workflow.spec.network.as_ref();
+        let mut state = state.clone();
+        match &mut state.kind {
+            StateKind::ContainerRun { network, .. } => {
+                let effective = NetworkPolicy::for_state(declared, state_name, network.as_deref())
+                    .map_err(anyhow::Error::msg)?;
+                *network = (effective != NetworkPolicy::deny_all()).then(|| Box::new(effective));
+            }
+            StateKind::ParallelContainerRun { steps, .. } => {
+                for step in steps {
+                    let effective = NetworkPolicy::for_state(
+                        declared,
+                        &format!("{state_name}.{}", step.name),
+                        step.network.as_ref(),
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                    step.network = (effective != NetworkPolicy::deny_all()).then_some(effective);
+                }
+            }
+            _ => {}
+        }
+        Ok(state)
     }
 
     /// Map WorkflowState to TemporalWorkflowState
@@ -386,7 +423,7 @@ impl TemporalWorkflowMapper {
                     container_run_shell: None,
                     container_run_read_only_root_filesystem: None,
                     container_run_run_as_user: None,
-                    container_run_network_mode: None,
+                    container_run_network: None,
                     parallel_container_steps: None,
                     parallel_container_completion: None,
                     subworkflow_id: None,
@@ -440,7 +477,7 @@ impl TemporalWorkflowMapper {
                 container_run_shell: None,
                 container_run_read_only_root_filesystem: None,
                 container_run_run_as_user: None,
-                container_run_network_mode: None,
+                container_run_network: None,
                 parallel_container_steps: None,
                 parallel_container_completion: None,
                 subworkflow_id: None,
@@ -489,7 +526,7 @@ impl TemporalWorkflowMapper {
                 container_run_shell: None,
                 container_run_read_only_root_filesystem: None,
                 container_run_run_as_user: None,
-                container_run_network_mode: None,
+                container_run_network: None,
                 parallel_container_steps: None,
                 parallel_container_completion: None,
                 subworkflow_id: None,
@@ -539,7 +576,7 @@ impl TemporalWorkflowMapper {
                 container_run_shell: None,
                 container_run_read_only_root_filesystem: None,
                 container_run_run_as_user: None,
-                container_run_network_mode: None,
+                container_run_network: None,
                 parallel_container_steps: None,
                 parallel_container_completion: None,
                 subworkflow_id: None,
@@ -623,7 +660,7 @@ impl TemporalWorkflowMapper {
                     container_run_shell: None,
                     container_run_read_only_root_filesystem: None,
                     container_run_run_as_user: None,
-                    container_run_network_mode: None,
+                    container_run_network: None,
                     parallel_container_steps: None,
                     parallel_container_completion: None,
                     subworkflow_id: None,
@@ -654,7 +691,7 @@ impl TemporalWorkflowMapper {
                 shell,
                 read_only_root_filesystem,
                 run_as_user,
-                network_mode,
+                network,
                 output_handler,
             } => {
                 let pull_policy_str = image_pull_policy.as_ref().map(|p| match p {
@@ -704,7 +741,9 @@ impl TemporalWorkflowMapper {
                     container_run_shell: Some(*shell),
                     container_run_read_only_root_filesystem: Some(*read_only_root_filesystem),
                     container_run_run_as_user: run_as_user.clone(),
-                    container_run_network_mode: network_mode.clone(),
+                    container_run_network: network
+                        .as_deref()
+                        .map(crate::infrastructure::network_layer::wire::policy_wire_json),
                     parallel_container_steps: None,
                     parallel_container_completion: None,
                     subworkflow_id: None,
@@ -762,10 +801,26 @@ impl TemporalWorkflowMapper {
                     container_run_shell: None,
                     container_run_read_only_root_filesystem: None,
                     container_run_run_as_user: None,
-                    container_run_network_mode: None,
-                    parallel_container_steps: Some(
-                        serde_json::to_value(steps).unwrap_or(serde_json::json!([])),
-                    ),
+                    container_run_network: None,
+                    parallel_container_steps: Some(serde_json::Value::Array(
+                        steps
+                            .iter()
+                            .map(|step| {
+                                let mut value =
+                                    serde_json::to_value(step).unwrap_or(serde_json::json!({}));
+                                if let Some(object) = value.as_object_mut() {
+                                    match &step.network {
+                                        Some(policy) => object.insert(
+                                            "network".to_string(),
+                                            crate::infrastructure::network_layer::wire::policy_wire_json(policy),
+                                        ),
+                                        None => object.remove("network"),
+                                    };
+                                }
+                                value
+                            })
+                            .collect(),
+                    )),
                     parallel_container_completion: Some(completion_str),
                     subworkflow_id: None,
                     subworkflow_mode: None,
@@ -827,7 +882,7 @@ impl TemporalWorkflowMapper {
                     container_run_shell: None,
                     container_run_read_only_root_filesystem: None,
                     container_run_run_as_user: None,
-                    container_run_network_mode: None,
+                    container_run_network: None,
                     // ParallelContainerRun fields
                     parallel_container_steps: None,
                     parallel_container_completion: None,
@@ -1198,6 +1253,7 @@ mod tests {
                 repositories: None,
                 profile: None,
                 approvals: Vec::new(),
+                network: None,
             },
         )
         .unwrap();
@@ -1234,7 +1290,7 @@ mod tests {
                     shell: false,
                     read_only_root_filesystem: false,
                     run_as_user: None,
-                    network_mode: None,
+                    network: None,
                     output_handler: None,
                 },
                 transitions: vec![],
@@ -1266,6 +1322,7 @@ mod tests {
                 repositories: None,
                 profile: None,
                 approvals: Vec::new(),
+                network: None,
             },
         )
         .unwrap();
@@ -1339,6 +1396,7 @@ mod tests {
                 repositories: None,
                 profile: None,
                 approvals: Vec::new(),
+                network: None,
             },
         )
         .unwrap();
@@ -1396,6 +1454,7 @@ mod tests {
                 repositories: None,
                 profile: None,
                 approvals: Vec::new(),
+                network: None,
             },
         )
         .unwrap();

@@ -253,6 +253,7 @@ async fn start_naming_with(
         ))),
         event_bus.clone(),
     );
+    use_case.set_run_contexts(Arc::new(TenantTier));
     // AEGIS ADR-147 C4: the start is given its tree service.
     use_case.set_trees(service.clone());
 
@@ -1152,4 +1153,18 @@ async fn carbon_tree_check_approves_its_lane_at_its_composition_with_the_runs_to
         Some("the check exited 1\n\"quoted\" \\ path\n")
     );
     assert_eq!(failure["args"]["lane"].as_str(), Some(LANE));
+}
+
+/// Every tenant's own tier context, for a run no person started (AEGIS
+/// ADR-169 D2), as these tests read it.
+struct TenantTier;
+
+#[async_trait::async_trait]
+impl aegis_orchestrator_core::application::run_context::TenantRunContexts for TenantTier {
+    async fn tenant_context(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+    ) -> Result<String, String> {
+        Ok("zaru-pro".to_string())
+    }
 }

@@ -155,6 +155,7 @@ async fn an_agent_state_cannot_choose_a_binding_its_workflow_did_not() {
             last_transition_at: now,
             initiating_user_sub: Some("u-starter".to_string()),
             initiating_identity_kind: None,
+            security_context_name: "aegis-system-operator".to_string(),
             running_states: Vec::new(),
         },
     )

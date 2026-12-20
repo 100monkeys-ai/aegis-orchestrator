@@ -112,6 +112,7 @@ fn closed_schema_workflow() -> Workflow {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         },
     )
     .unwrap()
@@ -133,6 +134,7 @@ async fn the_contexts_reach_the_persisted_execution_and_never_the_schema_or_temp
         ))),
         Arc::new(EventBus::new(8)),
     );
+    use_case.set_run_contexts(Arc::new(TenantTier));
 
     let contexts = json!({ "nuclear-notes": BINDING });
     let started = use_case
@@ -193,6 +195,7 @@ async fn the_conversation_reaches_the_persisted_execution_and_never_the_schema_o
         ))),
         Arc::new(EventBus::new(8)),
     );
+    use_case.set_run_contexts(Arc::new(TenantTier));
 
     let started = use_case
         .start_execution(StartWorkflowExecutionRequest {
@@ -289,6 +292,7 @@ async fn a_workflow_on_a_profile_keeps_it_and_its_bindings_for_its_agent_states(
         ))),
         Arc::new(EventBus::new(8)),
     );
+    use_case.set_run_contexts(Arc::new(TenantTier));
     let profile = uuid::Uuid::new_v4();
     use_case.set_profiles(Arc::new(OneProfile(profile)));
     let person = |sub: &str| UserIdentity {
@@ -468,6 +472,7 @@ async fn a_workflow_definitions_profile_narrows_its_starters() {
         ))),
         Arc::new(EventBus::new(8)),
     );
+    use_case.set_run_contexts(Arc::new(TenantTier));
     use_case.set_profiles(Arc::new(TwoProfiles { wide, narrow }));
     let start = |sub: &'static str| {
         let use_case = &use_case;
@@ -533,5 +538,19 @@ async fn a_workflow_definitions_profile_narrows_its_starters() {
     match start("someone-else").await {
         Err(e) if format!("{e:#}").contains(PROFILE_GONE) => {}
         other => panic!("a starter not owning the definition's profile was {other:?}"),
+    }
+}
+
+/// Every tenant's own tier context, for a run no person started (AEGIS
+/// ADR-169 D2), as these tests read it.
+struct TenantTier;
+
+#[async_trait::async_trait]
+impl aegis_orchestrator_core::application::run_context::TenantRunContexts for TenantTier {
+    async fn tenant_context(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+    ) -> Result<String, String> {
+        Ok("zaru-pro".to_string())
     }
 }

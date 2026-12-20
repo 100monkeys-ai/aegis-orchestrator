@@ -125,7 +125,7 @@ fn check_tests_follows_test_and_routes_a_load_failure_to_test_and_the_rest_to_co
                     workdir: check_workdir,
                     volumes: check_volumes,
                     shell: check_shell,
-                    network_mode: check_network,
+                    network: check_network,
                     command: check_command,
                     ..
                 }),
@@ -134,7 +134,7 @@ fn check_tests_follows_test_and_routes_a_load_failure_to_test_and_the_rest_to_co
                     env,
                     workdir,
                     volumes,
-                    network_mode,
+                    network,
                     ..
                 }),
             ) = (
@@ -157,7 +157,7 @@ fn check_tests_follows_test_and_routes_a_load_failure_to_test_and_the_rest_to_co
                 ));
             }
             if check_workdir != workdir
-                || check_network != network_mode
+                || check_network != network
                 || check_volumes
                     .iter()
                     .map(|v| (&v.name, &v.mount_path))

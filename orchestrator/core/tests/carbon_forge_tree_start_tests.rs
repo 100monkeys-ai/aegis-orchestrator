@@ -97,6 +97,7 @@ async fn start(input: Value) -> (anyhow::Result<String>, Vec<HashMap<String, Val
         ))),
         Arc::new(EventBus::new(8)),
     );
+    use_case.set_run_contexts(Arc::new(TenantTier));
     let started = use_case
         .start_execution(StartWorkflowExecutionRequest {
             workload_initiator: None,
@@ -155,4 +156,18 @@ async fn a_trees_entry_naming_neither_a_revision_nor_a_lane_is_refused_by_the_sh
         "AEGIS ADR-149 C2: the refusal does not give the shape [{{workspace, path, revision | lane}}]: {refusal:#}"
     );
     assert!(temporal.is_empty(), "a refused start reached Temporal");
+}
+
+/// Every tenant's own tier context, for a run no person started (AEGIS
+/// ADR-169 D2), as these tests read it.
+struct TenantTier;
+
+#[async_trait::async_trait]
+impl aegis_orchestrator_core::application::run_context::TenantRunContexts for TenantTier {
+    async fn tenant_context(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+    ) -> Result<String, String> {
+        Ok("zaru-pro".to_string())
+    }
 }

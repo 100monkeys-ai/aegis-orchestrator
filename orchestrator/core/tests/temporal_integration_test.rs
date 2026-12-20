@@ -693,6 +693,7 @@ fn build_test_workflow(name: &str) -> Workflow {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         },
     )
     .unwrap()
@@ -723,6 +724,8 @@ async fn test_register_and_start_temporal_workflow() {
         temporal_container.clone(),
         event_bus.clone(),
     );
+
+    start_use_case.set_run_contexts(Arc::new(TenantTier));
 
     let workflow_yaml = r#"
 name: echo-workflow-test
@@ -776,6 +779,8 @@ async fn start_execution_surfaces_repository_save_failure_before_temporal_start(
         Arc::new(RwLock::new(Some(engine.clone()))),
         event_bus,
     );
+
+    service.set_run_contexts(Arc::new(TenantTier));
 
     let err = service
         .start_execution(StartWorkflowExecutionRequest {
@@ -835,4 +840,18 @@ async fn recording_workflow_engine_captures_start_call_arguments() {
     assert_eq!(calls[0].execution_id, execution_id);
     assert_eq!(calls[0].input, input);
     assert_eq!(calls[0].blackboard, None);
+}
+
+/// Every tenant's own tier context, for a run no person started (AEGIS
+/// ADR-169 D2), as these tests read it.
+struct TenantTier;
+
+#[async_trait::async_trait]
+impl aegis_orchestrator_core::application::run_context::TenantRunContexts for TenantTier {
+    async fn tenant_context(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+    ) -> Result<String, String> {
+        Ok("zaru-pro".to_string())
+    }
 }

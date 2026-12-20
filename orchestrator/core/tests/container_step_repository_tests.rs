@@ -1,8 +1,8 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! A ContainerRun step that mounts its run's repository (AEGIS ADR-141 F6)
-//! and one that reaches package registries through the node's egress network
-//! for steps (F7), as the step use case hands them to the container runner.
+//! and one placed on its run's step network (AEGIS ADR-169 D8), as the step
+//! use case hands them to the container runner.
 //!
 //! | Scenario | Test |
 //! |---|---|
@@ -11,9 +11,9 @@
 //! | A run holding none | `a_step_naming_the_repository_of_a_run_holding_none_is_refused_before_any_container` |
 //! | A label the run does not hold | `a_step_naming_a_label_the_run_does_not_hold_is_refused_before_any_container` |
 //! | The run's person and entries | `the_runs_repositories_are_read_from_its_workflow_execution_as_its_person` |
-//! | `network_mode: egress` | `egress_runs_the_step_on_the_nodes_step_network` |
-//! | No egress network | `egress_on_a_node_with_no_step_network_is_refused_before_any_container` |
-//! | Another network mode | `another_network_mode_reaches_the_runner_as_given` |
+//! | Its run's step network | `a_step_runs_where_its_run_network_placed_it_and_is_released` |
+//! | No network layer | `a_step_on_a_node_with_no_network_layer_is_refused_before_any_container` |
+//! | A refused placement | `a_step_whose_policy_its_context_refuses_is_refused_before_any_container` |
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -27,15 +27,16 @@ use aegis_orchestrator_core::application::git_repo_service::{
 };
 use aegis_orchestrator_core::application::nfs_gateway::NfsVolumeRegistry;
 use aegis_orchestrator_core::application::run_container_step::{
-    RunContainerStepError, RunContainerStepInput, RunContainerStepUseCase, StepRepositories,
-    WorkflowRunRepositories,
+    RunContainerStepError, RunContainerStepInput, RunContainerStepUseCase, StepNetworks,
+    StepRepositories, WorkflowRunRepositories, NO_NETWORK_LAYER,
 };
 use aegis_orchestrator_core::domain::agent::ImagePullPolicy;
 use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::git_repo::{GitRepoBindingId, RunRepository};
+use aegis_orchestrator_core::domain::network_policy::NetworkPolicy;
 use aegis_orchestrator_core::domain::repository::WorkflowExecutionRepository;
 use aegis_orchestrator_core::domain::runtime::{
-    ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner,
+    ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner, RunEndpoint,
 };
 use aegis_orchestrator_core::domain::shared_kernel::VolumeId;
 use aegis_orchestrator_core::domain::tenant::TenantId;
@@ -130,7 +131,52 @@ impl StepRepositories for FixedRepositories {
     }
 }
 
-fn input(volumes: Vec<ContainerVolumeMount>, network_mode: Option<&str>) -> RunContainerStepInput {
+/// The run network: each step placed at one address, or refused with a
+/// sentence; it records each placement and release.
+#[derive(Default)]
+struct Networks {
+    refusal: Option<String>,
+    placed: Mutex<Vec<(uuid::Uuid, NetworkPolicy)>>,
+    released: Mutex<Vec<RunEndpoint>>,
+}
+
+fn endpoint() -> RunEndpoint {
+    RunEndpoint {
+        network: "aegis-run-test".to_string(),
+        address: std::net::Ipv4Addr::new(10, 89, 0, 3),
+        nal_address: std::net::Ipv4Addr::new(10, 89, 0, 2),
+    }
+}
+
+#[async_trait]
+impl StepNetworks for Networks {
+    async fn place_step(
+        &self,
+        run: uuid::Uuid,
+        _tenant_id: &TenantId,
+        _state: &StateName,
+        declared: &NetworkPolicy,
+    ) -> Result<RunEndpoint, String> {
+        if let Some(refusal) = &self.refusal {
+            return Err(refusal.clone());
+        }
+        self.placed.lock().unwrap().push((run, declared.clone()));
+        Ok(endpoint())
+    }
+
+    async fn release_step(&self, _run: uuid::Uuid, endpoint: &RunEndpoint) {
+        self.released.lock().unwrap().push(endpoint.clone());
+    }
+}
+
+/// The use case over `runner`, its steps placed by a [`Networks`].
+fn placed(runner: Arc<RecordingRunner>) -> RunContainerStepUseCase {
+    let use_case = RunContainerStepUseCase::new(runner);
+    use_case.set_step_networks(Arc::new(Networks::default()));
+    use_case
+}
+
+fn input(volumes: Vec<ContainerVolumeMount>) -> RunContainerStepInput {
     RunContainerStepInput {
         execution_id: ExecutionId::new(),
         state_name: StateName::new("EXECUTE_TESTS").unwrap(),
@@ -147,7 +193,7 @@ fn input(volumes: Vec<ContainerVolumeMount>, network_mode: Option<&str>) -> RunC
         shell: false,
         read_only_root_filesystem: false,
         run_as_user: None,
-        network_mode: network_mode.map(str::to_string),
+        network: NetworkPolicy::deny_all(),
         workflow_execution_id: Some(uuid::Uuid::new_v4()),
         tenant_id: TenantId::consumer(),
     }
@@ -174,14 +220,14 @@ async fn a_step_naming_repository_mounts_the_runs_working_tree_read_write_at_its
     let registry = NfsVolumeRegistry::new();
     let runner = RecordingRunner::new(registry.clone());
     let volume_id = VolumeId(uuid::Uuid::new_v4());
-    let use_case = RunContainerStepUseCase::new(runner.clone());
+    let use_case = placed(runner.clone());
     use_case.set_run_repositories(
         Arc::new(FixedRepositories(vec![("app".to_string(), volume_id)])),
         registry.clone(),
     );
 
     let output = use_case
-        .run(input(vec![volume("repository", "/workspace/app")], None))
+        .run(input(vec![volume("repository", "/workspace/app")]))
         .await
         .unwrap_or_else(|e| panic!("the step was not run: {e}"));
     assert_eq!(output.exit_code, 0);
@@ -220,7 +266,7 @@ async fn a_step_naming_a_label_mounts_that_repository() {
     let runner = RecordingRunner::new(registry.clone());
     let first = VolumeId(uuid::Uuid::new_v4());
     let second = VolumeId(uuid::Uuid::new_v4());
-    let use_case = RunContainerStepUseCase::new(runner.clone());
+    let use_case = placed(runner.clone());
     use_case.set_run_repositories(
         Arc::new(FixedRepositories(vec![
             ("app".to_string(), first),
@@ -230,7 +276,7 @@ async fn a_step_naming_a_label_mounts_that_repository() {
     );
 
     use_case
-        .run(input(vec![volume("repository:lib", "/src/lib")], None))
+        .run(input(vec![volume("repository:lib", "/src/lib")]))
         .await
         .unwrap_or_else(|e| panic!("the step was not run: {e}"));
     let seen = runner.seen.lock().unwrap();
@@ -242,12 +288,12 @@ async fn a_step_naming_a_label_mounts_that_repository() {
 async fn a_step_naming_the_repository_of_a_run_holding_none_is_refused_before_any_container() {
     let registry = NfsVolumeRegistry::new();
     let runner = RecordingRunner::new(registry.clone());
-    let use_case = RunContainerStepUseCase::new(runner.clone());
+    let use_case = placed(runner.clone());
     use_case.set_run_repositories(Arc::new(FixedRepositories(Vec::new())), registry);
 
     let sentence = refusal(
         use_case
-            .run(input(vec![volume("repository", "/workspace/app")], None))
+            .run(input(vec![volume("repository", "/workspace/app")]))
             .await,
     );
     assert_eq!(
@@ -261,7 +307,7 @@ async fn a_step_naming_the_repository_of_a_run_holding_none_is_refused_before_an
 async fn a_step_naming_a_label_the_run_does_not_hold_is_refused_before_any_container() {
     let registry = NfsVolumeRegistry::new();
     let runner = RecordingRunner::new(registry.clone());
-    let use_case = RunContainerStepUseCase::new(runner.clone());
+    let use_case = placed(runner.clone());
     use_case.set_run_repositories(
         Arc::new(FixedRepositories(vec![(
             "app".to_string(),
@@ -272,7 +318,7 @@ async fn a_step_naming_a_label_the_run_does_not_hold_is_refused_before_any_conta
 
     let sentence = refusal(
         use_case
-            .run(input(vec![volume("repository:other", "/src")], None))
+            .run(input(vec![volume("repository:other", "/src")]))
             .await,
     );
     assert_eq!(
@@ -350,6 +396,7 @@ spec:
         &workflow,
         run,
         json!({ "repositories": [{ "binding_id": binding.0.to_string(), "branch": "aegis/forge" }] }),
+        "aegis-system-operator".to_string(),
     );
     execution.tenant_id = tenant.clone();
     execution.initiating_user_sub = Some("the-person".to_string());
@@ -387,48 +434,55 @@ spec:
 }
 
 #[tokio::test]
-async fn egress_runs_the_step_on_the_nodes_step_network() {
+async fn a_step_runs_where_its_run_network_placed_it_and_is_released() {
     let runner = RecordingRunner::new(NfsVolumeRegistry::new());
-    let use_case = RunContainerStepUseCase::new(runner.clone())
-        .with_egress_network(Some("aegis-step-egress".to_string()));
+    let networks = Arc::new(Networks::default());
+    let use_case = RunContainerStepUseCase::new(runner.clone());
+    use_case.set_step_networks(networks.clone());
+    let mut step = input(Vec::new());
+    step.network = serde_yaml::from_str(
+        "egress:\n  - host: carbonforge.dev\n    ports: [443]\n    protocol: tls\n",
+    )
+    .unwrap();
+    let run = step.workflow_execution_id.unwrap();
+    let declared = step.network.clone();
 
     use_case
-        .run(input(Vec::new(), Some("egress")))
+        .run(step)
         .await
         .unwrap_or_else(|e| panic!("the step was not run: {e}"));
     let seen = runner.seen.lock().unwrap();
+    assert_eq!(seen[0].config.run_endpoint, Some(endpoint()));
+    assert_eq!(seen[0].config.network_mode, None);
     assert_eq!(
-        seen[0].config.network_mode.as_deref(),
-        Some("aegis-step-egress"),
-        "the step did not run on the step network"
+        *networks.placed.lock().unwrap(),
+        vec![(run, declared)],
+        "the step was not placed under its declared policy"
     );
+    assert_eq!(*networks.released.lock().unwrap(), vec![endpoint()]);
 }
 
 #[tokio::test]
-async fn egress_on_a_node_with_no_step_network_is_refused_before_any_container() {
+async fn a_step_on_a_node_with_no_network_layer_is_refused_before_any_container() {
     let runner = RecordingRunner::new(NfsVolumeRegistry::new());
     let use_case = RunContainerStepUseCase::new(runner.clone());
 
-    let sentence = refusal(use_case.run(input(Vec::new(), Some("egress"))).await);
-    assert_eq!(sentence, "this node has no egress network for steps");
+    let sentence = refusal(use_case.run(input(Vec::new())).await);
+    assert_eq!(sentence, NO_NETWORK_LAYER);
     assert_eq!(runner.runs(), 0, "a container was started");
 }
 
 #[tokio::test]
-async fn another_network_mode_reaches_the_runner_as_given() {
+async fn a_step_whose_policy_its_context_refuses_is_refused_before_any_container() {
     let runner = RecordingRunner::new(NfsVolumeRegistry::new());
-    let use_case = RunContainerStepUseCase::new(runner.clone())
-        .with_egress_network(Some("aegis-step-egress".to_string()));
+    let use_case = RunContainerStepUseCase::new(runner.clone());
+    let why = "egress rule any public host on 443 is outside security context zaru-free's network ceiling: it does not allow any_public_host for this workflow";
+    use_case.set_step_networks(Arc::new(Networks {
+        refusal: Some(why.to_string()),
+        ..Networks::default()
+    }));
 
-    use_case
-        .run(input(Vec::new(), Some("none")))
-        .await
-        .unwrap_or_else(|e| panic!("the step was not run: {e}"));
-    use_case
-        .run(input(Vec::new(), None))
-        .await
-        .unwrap_or_else(|e| panic!("the step was not run: {e}"));
-    let seen = runner.seen.lock().unwrap();
-    assert_eq!(seen[0].config.network_mode.as_deref(), Some("none"));
-    assert_eq!(seen[1].config.network_mode, None);
+    let sentence = refusal(use_case.run(input(Vec::new())).await);
+    assert_eq!(sentence, why);
+    assert_eq!(runner.runs(), 0, "a container was started");
 }

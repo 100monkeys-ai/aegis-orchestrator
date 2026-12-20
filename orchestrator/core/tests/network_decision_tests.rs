@@ -18,8 +18,8 @@
 use std::net::IpAddr;
 
 use aegis_orchestrator_core::domain::network_decision::{
-    forbidden_range, pin_address, ConnectTarget, Decision, DenyReason, Destination, InternalHosts,
-    NetworkCeiling, NetworkDecision,
+    forbidden_range, pin_address, AnyPublicHostGrant, ConnectTarget, Decision, DenyReason,
+    Destination, InternalHosts, NetworkCeiling, NetworkDecision,
 };
 use aegis_orchestrator_core::domain::network_policy::{NetworkPolicy, Protocol};
 
@@ -79,10 +79,17 @@ max_egress:
     );
     let inside =
         policy("egress:\n  - host: api.example.com\n    ports: [443]\n    protocol: tls\n");
-    assert_eq!(bound.bound("zaru-pro", &inside).unwrap(), inside);
+    assert_eq!(
+        bound
+            .bound("zaru-pro", AnyPublicHostGrant::None, &inside)
+            .unwrap(),
+        inside
+    );
     let outside =
         policy("egress:\n  - host: carbonforge.dev\n    ports: [443]\n    protocol: tls\n");
-    let e = bound.bound("zaru-pro", &outside).unwrap_err();
+    let e = bound
+        .bound("zaru-pro", AnyPublicHostGrant::None, &outside)
+        .unwrap_err();
     assert_eq!(
         e,
         "egress rule carbonforge.dev:443 tls is outside security context zaru-pro's network ceiling: no rule of its max_egress admits it"
@@ -93,17 +100,28 @@ max_egress:
 fn any_public_host_and_tls_terminate_need_the_contexts_leave() {
     let any = ceiling("max_egress: any\n");
     let wide = policy("egress:\n  - any_public_host: true\n    ports: [443, 22]\n");
-    let e = any.bound("zaru-free", &wide).unwrap_err();
-    assert!(e.ends_with("it does not allow any_public_host"), "{e}");
+    let e = any
+        .bound("zaru-free", AnyPublicHostGrant::None, &wide)
+        .unwrap_err();
+    assert!(
+        e.ends_with("it does not allow any_public_host for this workflow"),
+        "{e}"
+    );
     let terminated = policy(
         "egress:\n  - host: api.example.com\n    ports: [443]\n    protocol: http\n    tls: terminate\n",
     );
-    let e = any.bound("zaru-free", &terminated).unwrap_err();
+    let e = any
+        .bound("zaru-free", AnyPublicHostGrant::None, &terminated)
+        .unwrap_err();
     assert!(e.ends_with("it does not allow tls: terminate"), "{e}");
     let leave =
         ceiling("max_egress: any\nallow_any_public_host: true\nallow_tls_terminate: true\n");
-    leave.bound("aegis-system-ci", &wide).unwrap();
-    leave.bound("aegis-system-ci", &terminated).unwrap();
+    leave
+        .bound("aegis-system-ci", AnyPublicHostGrant::None, &wide)
+        .unwrap();
+    leave
+        .bound("aegis-system-ci", AnyPublicHostGrant::None, &terminated)
+        .unwrap();
     let e = serde_yaml::from_str::<NetworkCeiling>("max_egress: all\n").unwrap_err();
     assert!(
         e.to_string()
@@ -113,14 +131,39 @@ fn any_public_host_and_tls_terminate_need_the_contexts_leave() {
 }
 
 #[test]
+fn any_public_host_is_admitted_where_a_grant_pairs_the_context_with_the_workflow() {
+    // AEGIS ADR-169, Update of 2026-12-19 on where the grants live: a row
+    // of network_any_public_host_grants admits it for its workflow alone.
+    let no_leave = ceiling("max_egress: any\n");
+    let wide = policy("egress:\n  - any_public_host: true\n    ports: [443]\n");
+    no_leave
+        .bound("zaru-pro", AnyPublicHostGrant::Granted, &wide)
+        .unwrap();
+    let e = no_leave
+        .bound("zaru-pro", AnyPublicHostGrant::None, &wide)
+        .unwrap_err();
+    assert_eq!(
+        e,
+        "egress rule any public host on 443 is outside security context zaru-pro's network ceiling: it does not allow any_public_host for this workflow"
+    );
+}
+
+#[test]
 fn a_context_with_no_network_admits_no_egress() {
     let none = NetworkCeiling::default();
-    let e = none.bound("zaru-free", &ci_policy()).unwrap_err();
+    let e = none
+        .bound("zaru-free", AnyPublicHostGrant::None, &ci_policy())
+        .unwrap_err();
     assert!(
         e.contains("outside security context zaru-free's network ceiling"),
         "{e}"
     );
-    none.bound("zaru-free", &NetworkPolicy::deny_all()).unwrap();
+    none.bound(
+        "zaru-free",
+        AnyPublicHostGrant::None,
+        &NetworkPolicy::deny_all(),
+    )
+    .unwrap();
 }
 
 #[test]

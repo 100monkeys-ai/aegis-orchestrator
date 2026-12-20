@@ -247,6 +247,7 @@ fn forge() -> Workflow {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         },
     )
     .unwrap()
@@ -611,7 +612,8 @@ async fn world(
     for (tenant, starter, status, events) in runs {
         let id = ExecutionId::new();
         let workflow = &forges[&tenant];
-        let mut execution = WorkflowExecution::new(workflow, id, json!({}));
+        let mut execution =
+            WorkflowExecution::new(workflow, id, json!({}), "aegis-system-operator".to_string());
         execution.tenant_id = tenant.clone();
         execution.status = status;
         execution.initiating_user_sub = starter.map(str::to_string);
@@ -1123,7 +1125,12 @@ async fn crowded_world(runs: usize) -> String {
     let start = chrono::DateTime::parse_from_rfc3339("2026-10-13T06:00:00Z").unwrap();
     for run in 0..runs {
         let id = ExecutionId::new();
-        let mut execution = WorkflowExecution::new(&workflow, id, json!({}));
+        let mut execution = WorkflowExecution::new(
+            &workflow,
+            id,
+            json!({}),
+            "aegis-system-operator".to_string(),
+        );
         execution.tenant_id = tenant.clone();
         execution.status = ExecutionStatus::Running;
         execution.initiating_user_sub = Some(OWNER.to_string());
@@ -1320,7 +1327,12 @@ async fn repository_row_world(
     let mut ids = Vec::new();
     for events in [waiting_events, answered_events] {
         let id = ExecutionId::new();
-        let mut execution = WorkflowExecution::new(&workflow, id, json!({}));
+        let mut execution = WorkflowExecution::new(
+            &workflow,
+            id,
+            json!({}),
+            "aegis-system-operator".to_string(),
+        );
         execution.tenant_id = tenant.clone();
         execution.status = ExecutionStatus::Running;
         execution.initiating_user_sub = Some(REPOSITORY_OWNER.to_string());
@@ -1729,7 +1741,12 @@ async fn crowd(
     let mut gates: Vec<(chrono::DateTime<chrono::Utc>, String, i64)> = Vec::new();
     for run in 0..60 {
         let id = crowd_run(run);
-        let mut execution = WorkflowExecution::new(&workflow, id, json!({ "brief": bulk.clone() }));
+        let mut execution = WorkflowExecution::new(
+            &workflow,
+            id,
+            json!({ "brief": bulk.clone() }),
+            "aegis-system-operator".to_string(),
+        );
         execution.tenant_id = tenant.clone();
         execution.initiating_user_sub = Some(CROWD_OWNER.to_string());
         execution.status = match run % 3 {

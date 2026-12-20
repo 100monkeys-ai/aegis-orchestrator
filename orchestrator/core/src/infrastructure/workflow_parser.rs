@@ -52,7 +52,6 @@
 //!       transitions: []
 //! ```
 
-use crate::domain::runtime_registry::MODEL_IMAGE_PREFIX;
 use crate::domain::workflow::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -128,6 +127,12 @@ pub struct WorkflowSpecYaml {
     /// no rule names asks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approvals: Vec<crate::domain::workflow::ApprovalRule>,
+    // AEGIS ADR-169 D1.
+    /// What every container state may reach through the network layer:
+    /// `{egress: [...], peers: [...]}`, each state narrowing it. Absent:
+    /// nothing, except what a state declares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<crate::domain::network_policy::NetworkPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -244,9 +249,11 @@ pub enum StateKindYaml {
         /// User the container process runs as, e.g. "65534:65534".
         #[serde(default)]
         run_as_user: Option<String>,
-        /// Docker network mode for this step, e.g. "none".
+        // AEGIS ADR-169 D1.
+        /// What the step may reach through the network layer, narrowing
+        /// `spec.network`.
         #[serde(default)]
-        network_mode: Option<String>,
+        network: Option<Box<crate::domain::network_policy::NetworkPolicy>>,
         /// Optional egress handler fired after this state completes.
         #[serde(default)]
         output_handler: Option<crate::domain::output_handler::OutputHandlerConfig>,
@@ -524,6 +531,7 @@ impl WorkflowParser {
             repositories: manifest.spec.repositories,
             profile: manifest.spec.profile,
             approvals: Self::checked_approvals(manifest.spec.approvals)?,
+            network: manifest.spec.network,
         };
 
         // Create and validate workflow
@@ -653,34 +661,25 @@ impl WorkflowParser {
                 shell,
                 read_only_root_filesystem,
                 run_as_user,
-                network_mode,
+                network,
                 output_handler,
-            } => {
-                // A model step runs with no network (ADR-143 M5): absent reads
-                // `none`; any other value is refused by the domain invariant.
-                let network_mode = if image.starts_with(MODEL_IMAGE_PREFIX) {
-                    network_mode.or_else(|| Some("none".to_string()))
-                } else {
-                    network_mode
-                };
-                StateKind::ContainerRun {
-                    name,
-                    image,
-                    image_pull_policy,
-                    command,
-                    env,
-                    workdir,
-                    volumes,
-                    resources,
-                    registry_credentials,
-                    retry,
-                    shell,
-                    read_only_root_filesystem,
-                    run_as_user,
-                    network_mode,
-                    output_handler,
-                }
-            }
+            } => StateKind::ContainerRun {
+                name,
+                image,
+                image_pull_policy,
+                command,
+                env,
+                workdir,
+                volumes,
+                resources,
+                registry_credentials,
+                retry,
+                shell,
+                read_only_root_filesystem,
+                run_as_user,
+                network,
+                output_handler,
+            },
             StateKindYaml::ParallelContainerRun { steps, completion } => {
                 StateKind::ParallelContainerRun { steps, completion }
             }
@@ -819,6 +818,7 @@ impl WorkflowParser {
             repositories: workflow.spec.repositories,
             profile: workflow.spec.profile,
             approvals: workflow.spec.approvals.clone(),
+            network: workflow.spec.network.clone(),
         };
 
         WorkflowManifest {
@@ -930,7 +930,7 @@ impl WorkflowParser {
                 shell,
                 read_only_root_filesystem,
                 run_as_user,
-                network_mode,
+                network,
                 output_handler,
             } => StateKindYaml::ContainerRun {
                 name: name.clone(),
@@ -946,7 +946,7 @@ impl WorkflowParser {
                 shell: *shell,
                 read_only_root_filesystem: *read_only_root_filesystem,
                 run_as_user: run_as_user.clone(),
-                network_mode: network_mode.clone(),
+                network: network.clone(),
                 output_handler: output_handler.clone(),
             },
             StateKind::ParallelContainerRun { steps, completion } => {

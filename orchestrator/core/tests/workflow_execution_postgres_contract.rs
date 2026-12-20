@@ -87,6 +87,7 @@ fn build_workflow(name: &str) -> Workflow {
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         },
     )
     .unwrap()
@@ -121,6 +122,7 @@ async fn workflow_execution_repository_persists_expected_temporal_columns() {
             "topic": "copy",
             "style": "human"
         }),
+        "aegis-system-operator".to_string(),
     );
 
     PostgresWorkflowRepository::new_with_pool(pool.clone())
@@ -206,6 +208,7 @@ async fn workflow_execution_repository_resolves_tenant_and_persists_terminal_sta
         &workflow,
         ExecutionId::new(),
         serde_json::json!({ "topic": "copy" }),
+        "aegis-system-operator".to_string(),
     );
 
     PostgresWorkflowRepository::new_with_pool(pool.clone())
@@ -275,8 +278,12 @@ async fn a_blackboard_round_trips_flat_through_save_and_load() {
         .save_for_tenant(&tenant_id, &workflow)
         .await
         .expect("register the workflow");
-    let mut execution =
-        WorkflowExecution::new(&workflow, ExecutionId::new(), serde_json::json!({}));
+    let mut execution = WorkflowExecution::new(
+        &workflow,
+        ExecutionId::new(),
+        serde_json::json!({}),
+        "aegis-system-operator".to_string(),
+    );
     execution
         .blackboard
         .set("START".to_string(), serde_json::json!({"output": "ok"}));
@@ -341,8 +348,12 @@ async fn running_states_are_kept_across_concurrent_entries_and_emptied_at_the_en
         .await
         .expect("register the workflow");
     let repo = PostgresWorkflowExecutionRepository::new(pool.clone());
-    let mut execution =
-        WorkflowExecution::new(&workflow, ExecutionId::new(), serde_json::json!({}));
+    let mut execution = WorkflowExecution::new(
+        &workflow,
+        ExecutionId::new(),
+        serde_json::json!({}),
+        "aegis-system-operator".to_string(),
+    );
     repo.save_for_tenant(&tenant_id, &execution)
         .await
         .expect("save the run");

@@ -45,6 +45,14 @@ pub struct NetworkCeiling {
     pub allow_tls_terminate: bool,
 }
 
+/// Whether the run's workflow holds a per-workflow `any_public_host` grant
+/// on the run's context: a row of `network_any_public_host_grants`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnyPublicHostGrant {
+    None,
+    Granted,
+}
+
 /// A ceiling's `max_egress`: a list of rules, or `any`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MaxEgress {
@@ -100,10 +108,18 @@ impl NetworkCeiling {
     /// refusal of the first rule it does not, naming the rule and the
     /// context. Presets are expanded before this is asked, so the ceiling
     /// bounds the hosts a preset names, not its name. Peer rules stay inside
-    /// the run and are not bounded by the context.
-    pub fn bound(&self, context: &str, declared: &NetworkPolicy) -> Result<NetworkPolicy, String> {
+    /// the run and are not bounded by the context. `granted` says whether a
+    /// row of `network_any_public_host_grants` pairs the context with the
+    /// run's workflow (ADR-169, Update of 2026-12-19 on where the grants
+    /// live).
+    pub fn bound(
+        &self,
+        context: &str,
+        granted: AnyPublicHostGrant,
+        declared: &NetworkPolicy,
+    ) -> Result<NetworkPolicy, String> {
         for rule in &declared.egress {
-            if let Some(why) = self.refusal(rule) {
+            if let Some(why) = self.refusal(granted, rule) {
                 return Err(format!(
                     "egress rule {rule} is outside security context {context}'s network ceiling: {why}"
                 ));
@@ -112,9 +128,12 @@ impl NetworkCeiling {
         Ok(declared.clone())
     }
 
-    fn refusal(&self, rule: &EgressRule) -> Option<&'static str> {
-        if rule.target == EgressTarget::AnyPublicHost && !self.allow_any_public_host {
-            return Some("it does not allow any_public_host");
+    fn refusal(&self, granted: AnyPublicHostGrant, rule: &EgressRule) -> Option<&'static str> {
+        if rule.target == EgressTarget::AnyPublicHost
+            && !self.allow_any_public_host
+            && granted == AnyPublicHostGrant::None
+        {
+            return Some("it does not allow any_public_host for this workflow");
         }
         if rule.tls == TlsMode::Terminate && !self.allow_tls_terminate {
             return Some("it does not allow tls: terminate");

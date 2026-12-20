@@ -201,6 +201,7 @@ async fn a_start_with_prepared_repositories_puts_the_filled_entries_in_the_tempo
         ))),
         Arc::new(EventBus::new(8)),
     );
+    use_case.set_run_contexts(Arc::new(TenantTier));
     use_case.set_repositories(Arc::new(Filling));
     use_case
         .start_execution(StartWorkflowExecutionRequest {
@@ -244,4 +245,18 @@ async fn a_start_with_prepared_repositories_puts_the_filled_entries_in_the_tempo
         None,
         "the workflow's input holds the repositories: {payload}"
     );
+}
+
+/// Every tenant's own tier context, for a run no person started (AEGIS
+/// ADR-169 D2), as these tests read it.
+struct TenantTier;
+
+#[async_trait::async_trait]
+impl aegis_orchestrator_core::application::run_context::TenantRunContexts for TenantTier {
+    async fn tenant_context(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+    ) -> Result<String, String> {
+        Ok("zaru-pro".to_string())
+    }
 }

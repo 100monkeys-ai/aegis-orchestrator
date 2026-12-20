@@ -280,6 +280,23 @@ pub fn daemon_person_tiers(
     )
 }
 
+/// A tenant's own tier context, for a workflow run no person started
+/// (AEGIS ADR-169 D2): the tier every quota reads.
+pub fn daemon_tenant_run_contexts(
+    pool: &PgPool,
+) -> Arc<dyn aegis_orchestrator_core::application::run_context::TenantRunContexts> {
+    Arc::new(
+        aegis_orchestrator_core::application::run_context::TierTenantRunContexts::new(
+            daemon_person_tiers(pool),
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::PostgresBillingRepository::new(
+                    pool.clone(),
+                ),
+            ),
+        ),
+    )
+}
+
 /// The tenant quota service the daemon gives its agent and execution
 /// services (ADR-056; ADR-112, Update of 2026-12-12, the switch-on): a
 /// tenant's tier from its plan, its active agents and its running or
@@ -2318,6 +2335,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         {
             uc = uc.with_rate_limiting(enforcer.clone(), resolver.clone());
         }
+        if let Some(pool) = db_pool.as_ref() {
+            uc.set_run_contexts(daemon_tenant_run_contexts(pool));
+        }
         Arc::new(uc)
     };
 
@@ -2390,6 +2410,42 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             &daemon_former_names(config.spec.seal_gateway.as_ref()),
         )
         .await;
+    }
+
+    // AEGIS ADR-169 D2, Update of 2026-12-19 on the run's context: every run
+    // recorded before migration 104 is given the context it ran under, and
+    // the column is made NOT NULL, before anything is served. A run whose
+    // context cannot be determined stops the daemon, naming the run.
+    if let Some(pool) = db_pool.as_ref() {
+        let written =
+            aegis_orchestrator_core::infrastructure::repositories::run_context_backfill::run(
+                pool,
+                daemon_person_tiers(pool).as_ref(),
+                daemon_tenant_run_contexts(pool).as_ref(),
+            )
+            .await
+            .context("backfilling the workflow runs' security contexts (migration 104)")?;
+        info!(
+            written,
+            "Recorded the security context of {written} workflow runs recorded before migration 104"
+        );
+    }
+
+    // AEGIS ADR-169 D10: every stored workflow still naming `network_mode`
+    // is rewritten to network policies, its any_public_host grants written
+    // and each logged; a use it cannot map is logged and left.
+    if let Some(pool) = db_pool.as_ref() {
+        let rewritten =
+            aegis_orchestrator_core::infrastructure::repositories::network_mode_migration::run(
+                pool,
+                daemon_tenant_run_contexts(pool).as_ref(),
+            )
+            .await
+            .context("rewriting the stored workflows' network_mode to network policies")?;
+        info!(
+            rewritten,
+            "Rewrote {rewritten} stored workflows' network_mode to network policies"
+        );
     }
 
     // AEGIS ADR-137, Update of 2026-12-05, N6: once, every stored name of an
@@ -2555,9 +2611,20 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         aegis_orchestrator_core::application::run_container_step::RunContainerStepUseCase::new(
             container_step_runner.clone(),
         )
-        .with_egress_network(git_step_network.clone())
         .with_secrets(secrets_manager.clone()),
     );
+    // AEGIS ADR-169 D8: every step is placed on its run's step network.
+    crate::daemon::run_networks::wire(
+        config.spec.network_layer.as_ref(),
+        config.spec.security_contexts.as_ref(),
+        connect_container_runtime(config.spec.runtime.container_socket_path.as_deref())
+            .context("Failed to connect container runtime for the run network layer")?,
+        db_pool.as_ref(),
+        workflow_execution_repo.clone(),
+        &event_bus,
+        &run_container_step_use_case,
+    )
+    .await?;
     info!("Container step runner initialized");
 
     let tool_catalog =

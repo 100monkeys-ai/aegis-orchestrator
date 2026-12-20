@@ -194,13 +194,14 @@ async fn a_new_schedule_naming_an_archived_workflow_is_refused_with_the_active_v
     let workflows = Arc::new(InMemoryWorkflowRepository::new());
     let old = register_global(&workflows, "1.0.0").await;
     register_global(&workflows, "1.1.0").await;
-    let start: Arc<dyn StartWorkflowExecutionUseCase> =
-        Arc::new(StandardStartWorkflowExecutionUseCase::new(
-            workflows.clone(),
-            Arc::new(InMemoryWorkflowExecutionRepository::new()),
-            engine(),
-            Arc::new(EventBus::new(16)),
-        ));
+    let standard = StandardStartWorkflowExecutionUseCase::new(
+        workflows.clone(),
+        Arc::new(InMemoryWorkflowExecutionRepository::new()),
+        engine(),
+        Arc::new(EventBus::new(16)),
+    );
+    standard.set_run_contexts(Arc::new(TenantTier));
+    let start: Arc<dyn StartWorkflowExecutionUseCase> = Arc::new(standard);
     let store = Arc::new(InMemoryScheduleRepository::new());
     let temporal = Arc::new(CountingScheduleEngine::default());
     let service = ScheduleService::new(
@@ -243,4 +244,18 @@ async fn a_new_schedule_naming_an_archived_workflow_is_refused_with_the_active_v
         .await
         .expect("by name alone the schedule names the active version");
     assert_eq!(*temporal.created.lock().unwrap(), 1);
+}
+
+/// Every tenant's own tier context, for a run no person started (AEGIS
+/// ADR-169 D2), as these tests read it.
+struct TenantTier;
+
+#[async_trait::async_trait]
+impl aegis_orchestrator_core::application::run_context::TenantRunContexts for TenantTier {
+    async fn tenant_context(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+    ) -> Result<String, String> {
+        Ok("zaru-pro".to_string())
+    }
 }

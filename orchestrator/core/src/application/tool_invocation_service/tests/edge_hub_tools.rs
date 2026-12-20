@@ -802,6 +802,7 @@ async fn run_with_input(w: &World, sub: &str, input: Value) -> uuid::Uuid {
         last_transition_at: now,
         initiating_user_sub: Some(sub.to_string()),
         initiating_identity_kind: None,
+        security_context_name: "aegis-system-operator".to_string(),
         running_states: Vec::new(),
     };
     w.runs.save_for_tenant(&tenant(sub), &run).await.unwrap();

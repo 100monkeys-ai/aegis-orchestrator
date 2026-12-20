@@ -12,6 +12,7 @@
 //! sentence, so a manifest that cannot be honoured is refused at
 //! registration and never at run time.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -65,8 +66,11 @@ pub enum HostPattern {
     Address(IpAddr),
 }
 
-/// Which frontend serves a rule (ADR-169 D1 rule 4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+// ADR-169 D1 rule 4.
+/// Which frontend serves a rule.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     /// A TLS stream, routed by SNI and passed through.
@@ -79,8 +83,9 @@ pub enum Protocol {
     Ssh,
 }
 
-/// Whether the network layer reads a TLS stream's plaintext (ADR-169 D3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+// ADR-169 D3.
+/// Whether the network layer reads a TLS stream's plaintext.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum TlsMode {
     #[default]
@@ -96,8 +101,9 @@ pub struct PathRule {
     pub prefix: String,
 }
 
-/// A vault secret added to each request as a header (ADR-169 D3).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+// ADR-169 D3.
+/// A vault secret added to each request as a header.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecretInjection {
     pub header: String,
@@ -105,28 +111,41 @@ pub struct SecretInjection {
     pub secret: String,
 }
 
-/// Another container of the same run a workload may reach (ADR-169 D6).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+// ADR-169 D6.
+/// Another container of the same run a workload may reach.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PeerRule {
     pub service: String,
     pub ports: Vec<u16>,
 }
 
+/// A policy's schema is the one a manifest writes.
+impl JsonSchema for NetworkPolicy {
+    fn schema_name() -> String {
+        "NetworkPolicy".to_string()
+    }
+
+    fn json_schema(generator: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        NetworkPolicySpec::json_schema(generator)
+    }
+}
+
 // ─── Reading and validation (D1 rule 5) ─────────────────────────────────────
 
 /// A policy as a manifest writes it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkPolicySpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<EgressRuleSpec>")]
     pub egress: Vec<EgressRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<PeerRule>,
 }
 
 /// An egress rule as a manifest writes it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EgressRuleSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]

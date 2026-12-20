@@ -715,7 +715,8 @@ spec:
 "#,
         )
         .unwrap();
-        let mut execution = WorkflowExecution::new(&workflow, run, input);
+        let mut execution =
+            WorkflowExecution::new(&workflow, run, input, "aegis-system-operator".to_string());
         execution.tenant_id = self.tenant.clone();
         execution.initiating_user_sub = Some(PERSON.to_string());
         self.executions

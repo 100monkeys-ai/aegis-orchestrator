@@ -3454,12 +3454,24 @@ mod tests {
         let deploy = &states["DEPLOY"];
         for (name, state) in [("BUILD", build), ("DEPLOY", deploy)] {
             assert_eq!(state["kind"].as_str(), Some("ContainerRun"), "{name}");
-            assert_eq!(state["network_mode"].as_str(), Some("egress"), "{name}");
+            assert_eq!(
+                state["network"]["egress"][0]["preset"].as_str(),
+                Some("npm"),
+                "{name}"
+            );
             let mounts_tree = state["volumes"]
                 .as_sequence()
                 .is_some_and(|v| v.iter().any(|m| m["name"].as_str() == Some("tree")));
             assert!(mounts_tree, "{name} does not mount the run's tree");
         }
+
+        // AEGIS ADR-169 D10: the deploy reaches the Cloudflare API alone
+        // beside the npm registry.
+        assert_eq!(
+            deploy["network"]["egress"][1]["host"].as_str(),
+            Some("api.cloudflare.com")
+        );
+        assert!(build["network"]["egress"].as_sequence().unwrap().len() == 1);
 
         let secret_refs = |state: &serde_yaml::Value| -> Vec<String> {
             state["env"]

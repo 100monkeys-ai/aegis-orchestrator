@@ -838,8 +838,12 @@ spec:
         )
         .unwrap();
         let entries = serde_json::to_value(&prepared).unwrap();
-        let mut execution =
-            WorkflowExecution::new(&workflow, run, json!({ "repositories": entries }));
+        let mut execution = WorkflowExecution::new(
+            &workflow,
+            run,
+            json!({ "repositories": entries }),
+            "aegis-system-operator".to_string(),
+        );
         execution.tenant_id = self.tenant.clone();
         execution.initiating_user_sub = Some(PERSON.to_string());
         self.executions

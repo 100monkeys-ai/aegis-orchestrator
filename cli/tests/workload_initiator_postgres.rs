@@ -164,6 +164,7 @@ fn workflow_run(
         started_at: now,
         last_transition_at: now,
         initiating_user_sub: starter.map(str::to_string),
+        security_context_name: "aegis-system-operator".to_string(),
     }
 }
 

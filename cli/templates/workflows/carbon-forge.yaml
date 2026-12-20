@@ -300,7 +300,8 @@ spec:
       volumes:
         - name: tree
           mount_path: "/workspace"
-      network_mode: egress
+      # No network: the suite runs in the caller's image as it is, nothing
+      # installed (AEGIS ADR-169 D1, D10).
       resources:
         cpu: 2000
         memory: "4Gi"
@@ -388,7 +389,8 @@ spec:
       volumes:
         - name: tree
           mount_path: "/workspace"
-      network_mode: egress
+      # No network: the suite runs in the caller's image as it is, nothing
+      # installed (AEGIS ADR-169 D1, D10).
       resources:
         cpu: 2000
         memory: "4Gi"

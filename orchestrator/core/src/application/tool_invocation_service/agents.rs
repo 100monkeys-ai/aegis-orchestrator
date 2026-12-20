@@ -918,6 +918,7 @@ impl ToolInvocationService {
             read_only_root_filesystem: false,
             run_as_user: Some("1000:1000".to_string()),
             network_mode: Some("none".to_string()),
+            run_endpoint: None,
             workflow_execution_id: None,
             files: program_container_files(&program.files, Some(&sample.to_string())),
         };
@@ -1831,7 +1832,12 @@ spec:
         )
         .expect("the test workflow parses");
         let execution_id = ExecutionId::new();
-        let mut execution = WorkflowExecution::new(&workflow, execution_id, json!({}));
+        let mut execution = WorkflowExecution::new(
+            &workflow,
+            execution_id,
+            json!({}),
+            "aegis-system-operator".to_string(),
+        );
         execution.status = ExecutionStatus::Failed;
         let reason = format!(
             "Agent execution failed: Failed to start execution: Execution refused: {REFUSAL}"

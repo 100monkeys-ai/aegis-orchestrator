@@ -411,6 +411,7 @@ mod tests {
                 repositories: None,
                 profile: None,
                 approvals: Vec::new(),
+                network: None,
             },
         )
         .unwrap()
@@ -422,7 +423,12 @@ mod tests {
     ) -> (ExecutionId, Arc<dyn WorkflowExecutionRepository>) {
         let workflow = one_state_workflow();
         let execution_id = ExecutionId::new();
-        let mut execution = WorkflowExecution::new(&workflow, execution_id, serde_json::json!({}));
+        let mut execution = WorkflowExecution::new(
+            &workflow,
+            execution_id,
+            serde_json::json!({}),
+            "aegis-system-operator".to_string(),
+        );
         execution.status = status;
         let repo: Arc<dyn WorkflowExecutionRepository> =
             Arc::new(InMemoryWorkflowExecutionRepository::new());

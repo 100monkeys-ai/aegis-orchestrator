@@ -1,0 +1,534 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! The network layer of a node's runs (AEGIS ADR-169 D6, D8, and the
+//! Update of 2026-12-19, item 1).
+//!
+//! At a run's first container the layer creates its two internal networks,
+//! the step network and the service network, each in a /28 of the node's
+//! pool, and attaches the network layer to both at the subnet's second
+//! host:
+//!
+//! - on a containerised orchestrator its own container (or its pod's infra
+//!   container) joins them, and the frontends listen in-process on its two
+//!   addresses;
+//! - on a host-process orchestrator a sidecar, `aegis nal-forward` in the
+//!   orchestrator's own image, joins them and forwards each connection to
+//!   the core over the run directory's Unix sockets.
+//!
+//! Each container is then given an address on its network and bound to its
+//! policy before it starts, and unbound at its end. At the run's end the
+//! layer detaches, removes both networks and gives their subnets back.
+
+use super::forwarder::{self, Listen, CONN_SOCKET, CONTROL_SOCKET, DIAL_SOCKET};
+use super::nal::{ContainerBinding, Dialer, DirectDialer, Resolver, RunNal, Upstream};
+use crate::domain::network_decision::InternalHosts;
+use crate::domain::network_event::NetworkEventSink;
+use crate::domain::network_layer::{
+    RunNetwork, RunNetworkError, RunNetworkKind, RunNetworkProvider, Subnet, SubnetPool,
+};
+use parking_lot::Mutex;
+use std::collections::{BTreeSet, HashMap};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, UdpSocket, UnixListener, UnixStream};
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+/// How the network layer joins a run's networks (D8, Amended 2026-12-19).
+#[derive(Debug, Clone)]
+pub enum NalAttachment {
+    /// The orchestrator's own container, or its pod's infra container,
+    /// joins each run network; the frontends listen in-process.
+    Container { container: String },
+    /// A sidecar of `image` joins each run's networks as `user` and
+    /// forwards to the core through a run directory under `run_root`.
+    Sidecar {
+        image: String,
+        user: String,
+        run_root: PathBuf,
+    },
+}
+
+/// The sidecar's container, as a runtime starts and removes it.
+#[async_trait::async_trait]
+pub trait SidecarRuntime: Send + Sync {
+    /// Start the sidecar of `execution` on `steps` and `services` at each
+    /// network's network-layer address, with `run_dir` mounted; its id.
+    async fn start(
+        &self,
+        execution_id: uuid::Uuid,
+        image: &str,
+        user: &str,
+        run_dir: &std::path::Path,
+        steps: &RunNetwork,
+        services: &RunNetwork,
+    ) -> Result<String, RunNetworkError>;
+    /// Remove the sidecar.
+    async fn remove(&self, id: &str) -> Result<(), RunNetworkError>;
+}
+
+/// Where a container of a run is placed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    /// The run network's runtime name, the container's only network.
+    pub network: String,
+    /// The container's address on it.
+    pub address: Ipv4Addr,
+    /// The network layer's address on it: the container's DNS server and
+    /// proxy.
+    pub nal_address: Ipv4Addr,
+}
+
+impl Placement {
+    /// The proxy URL a container's `HTTP_PROXY` and `HTTPS_PROXY` name.
+    pub fn proxy_url(&self) -> String {
+        format!("http://{}:{}", self.nal_address, super::nal::PROXY_PORT)
+    }
+
+    /// The environment every container of a run is given, so a client that
+    /// reads it sends through the network layer's proxy (D9).
+    pub fn proxy_env(&self) -> Vec<(String, String)> {
+        let url = self.proxy_url();
+        ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
+            .into_iter()
+            .map(|k| (k.to_string(), url.clone()))
+            .chain(
+                ["NO_PROXY", "no_proxy"]
+                    .into_iter()
+                    .map(|k| (k.to_string(), String::new())),
+            )
+            .collect()
+    }
+}
+
+/// The node's run network layer.
+pub struct RunNetworkLayer {
+    provider: Arc<dyn RunNetworkProvider>,
+    sidecars: Option<Arc<dyn SidecarRuntime>>,
+    attachment: NalAttachment,
+    pool: SubnetPool,
+    resolver: Arc<dyn Resolver>,
+    internal: InternalHosts,
+    sink: Arc<dyn NetworkEventSink>,
+    runs: tokio::sync::Mutex<HashMap<uuid::Uuid, Arc<Run>>>,
+}
+
+struct Run {
+    steps: RunNetwork,
+    services: RunNetwork,
+    nal: RunNal,
+    in_use: Mutex<BTreeSet<Ipv4Addr>>,
+    listening: tokio::sync::Mutex<BTreeSet<Listen>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    control: Option<tokio::sync::Mutex<UnixStream>>,
+    sidecar: Option<String>,
+    run_dir: Option<PathBuf>,
+}
+
+impl Run {
+    fn network(&self, kind: RunNetworkKind) -> &RunNetwork {
+        match kind {
+            RunNetworkKind::Steps => &self.steps,
+            RunNetworkKind::Services => &self.services,
+        }
+    }
+
+    fn subnet(&self, kind: RunNetworkKind) -> Subnet {
+        self.network(kind)
+            .subnet
+            .expect("a run network is made in a subnet of the pool")
+    }
+}
+
+/// [`Dialer`] of a host-process node: a peer on the run's service network
+/// through the sidecar, anything else straight from the host.
+struct SidecarDialer {
+    dial_socket: PathBuf,
+    services: Subnet,
+}
+
+#[async_trait::async_trait]
+impl Dialer for SidecarDialer {
+    async fn dial(&self, address: SocketAddr) -> io::Result<Box<dyn Upstream>> {
+        match address.ip() {
+            IpAddr::V4(v4) if self.services.contains(v4) => Ok(Box::new(
+                forwarder::dial_through(&self.dial_socket, address).await?,
+            )),
+            _ => DirectDialer.dial(address).await,
+        }
+    }
+}
+
+impl RunNetworkLayer {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        provider: Arc<dyn RunNetworkProvider>,
+        sidecars: Option<Arc<dyn SidecarRuntime>>,
+        attachment: NalAttachment,
+        pool: SubnetPool,
+        resolver: Arc<dyn Resolver>,
+        internal: InternalHosts,
+        sink: Arc<dyn NetworkEventSink>,
+    ) -> Self {
+        Self {
+            provider,
+            sidecars,
+            attachment,
+            pool,
+            resolver,
+            internal,
+            sink,
+            runs: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Place a container of `execution_id` on its `kind` network, bound to
+    /// `binding` before it starts; the run's networks are made at its first.
+    pub async fn place(
+        &self,
+        execution_id: uuid::Uuid,
+        kind: RunNetworkKind,
+        binding: ContainerBinding,
+    ) -> Result<Placement, RunNetworkError> {
+        let run = self.run(execution_id).await?;
+        let subnet = run.subnet(kind);
+        let address = {
+            let mut in_use = run.in_use.lock();
+            let address = subnet
+                .container_addresses()
+                .find(|a| !in_use.contains(a))
+                .ok_or_else(|| {
+                    RunNetworkError::Runtime(format!(
+                        "run network {} has no address left for another container",
+                        run.network(kind).name
+                    ))
+                })?;
+            in_use.insert(address);
+            address
+        };
+        let nal_address = subnet.nal_address();
+        run.nal
+            .bind_container_at(IpAddr::V4(address), binding, nal_address);
+        if let Err(e) = self.listen(&run).await {
+            self.release(execution_id, address).await;
+            return Err(e);
+        }
+        Ok(Placement {
+            network: run.network(kind).name.clone(),
+            address,
+            nal_address,
+        })
+    }
+
+    /// The address of the network layer on `execution_id`'s `kind` network,
+    /// where the run has its networks.
+    pub async fn nal_address(
+        &self,
+        execution_id: uuid::Uuid,
+        kind: RunNetworkKind,
+    ) -> Option<Ipv4Addr> {
+        let runs = self.runs.lock().await;
+        runs.get(&execution_id)
+            .map(|run| run.subnet(kind).nal_address())
+    }
+
+    /// Unbind the container at `address` of `execution_id`, at its end.
+    pub async fn release(&self, execution_id: uuid::Uuid, address: Ipv4Addr) {
+        let runs = self.runs.lock().await;
+        if let Some(run) = runs.get(&execution_id) {
+            run.nal.unbind_container(IpAddr::V4(address));
+            run.in_use.lock().remove(&address);
+        }
+    }
+
+    /// End `execution_id`'s networks: detach the network layer, remove both
+    /// networks and give their subnets back. A run with none is a no-op.
+    pub async fn end_run(&self, execution_id: uuid::Uuid) {
+        let Some(run) = self.runs.lock().await.remove(&execution_id) else {
+            return;
+        };
+        for task in run.tasks.lock().drain(..) {
+            task.abort();
+        }
+        match (&self.attachment, &run.sidecar) {
+            (NalAttachment::Container { container }, _) => {
+                for network in [&run.steps, &run.services] {
+                    if let Err(e) = self.provider.disconnect(network, container).await {
+                        warn!(network = %network.name, error = %e, "the network layer did not detach from a run network");
+                    }
+                }
+            }
+            (NalAttachment::Sidecar { .. }, Some(id)) => {
+                if let Some(sidecars) = &self.sidecars {
+                    if let Err(e) = sidecars.remove(id).await {
+                        warn!(sidecar = %id, error = %e, "the network layer's sidecar was not removed");
+                    }
+                }
+            }
+            (NalAttachment::Sidecar { .. }, None) => {}
+        }
+        for network in [&run.steps, &run.services] {
+            if let Err(e) = self.provider.destroy(network).await {
+                warn!(network = %network.name, error = %e, "a run network was not removed");
+            }
+            if let Some(subnet) = network.subnet {
+                self.pool.release(subnet);
+            }
+        }
+        if let Some(dir) = &run.run_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        info!(execution_id = %execution_id, "the run's networks are removed");
+    }
+
+    async fn run(&self, execution_id: uuid::Uuid) -> Result<Arc<Run>, RunNetworkError> {
+        let mut runs = self.runs.lock().await;
+        if let Some(run) = runs.get(&execution_id) {
+            return Ok(run.clone());
+        }
+        let run = Arc::new(self.start_run(execution_id).await?);
+        runs.insert(execution_id, run.clone());
+        Ok(run)
+    }
+
+    async fn network(
+        &self,
+        execution_id: uuid::Uuid,
+        kind: RunNetworkKind,
+    ) -> Result<RunNetwork, RunNetworkError> {
+        let subnet = self.pool.allocate().ok_or(RunNetworkError::PoolSpent)?;
+        match self.provider.create(execution_id, kind, Some(subnet)).await {
+            Ok(network) => Ok(network),
+            Err(e) => {
+                self.pool.release(subnet);
+                Err(e)
+            }
+        }
+    }
+
+    async fn start_run(&self, execution_id: uuid::Uuid) -> Result<Run, RunNetworkError> {
+        let steps = self.network(execution_id, RunNetworkKind::Steps).await?;
+        let services = match self.network(execution_id, RunNetworkKind::Services).await {
+            Ok(services) => services,
+            Err(e) => {
+                self.undo(&[&steps]).await;
+                return Err(e);
+            }
+        };
+        let steps_subnet = steps.subnet.expect("made in a subnet");
+        let started = match &self.attachment {
+            NalAttachment::Container { container } => {
+                let mut joined = Vec::new();
+                let mut failed = None;
+                for network in [&steps, &services] {
+                    let address = network.subnet.map(|s| s.nal_address());
+                    match self.provider.connect(network, container, address).await {
+                        Ok(()) => joined.push(network),
+                        Err(e) => {
+                            failed = Some(e);
+                            break;
+                        }
+                    }
+                }
+                match failed {
+                    None => Ok((
+                        RunNal::new(
+                            steps_subnet.nal_address(),
+                            self.resolver.clone(),
+                            Arc::new(DirectDialer),
+                            self.internal.clone(),
+                            self.sink.clone(),
+                        ),
+                        None,
+                        None,
+                        None,
+                    )),
+                    Some(e) => {
+                        for network in joined {
+                            let _ = self.provider.disconnect(network, container).await;
+                        }
+                        Err(e)
+                    }
+                }
+            }
+            NalAttachment::Sidecar {
+                image,
+                user,
+                run_root,
+            } => self
+                .start_sidecar(execution_id, image, user, run_root, &steps, &services)
+                .await
+                .map(|(nal, control, id, dir)| (nal, Some(control), Some(id), Some(dir))),
+        };
+        let (nal, control, sidecar, run_dir) = match started {
+            Ok(started) => started,
+            Err(e) => {
+                self.undo(&[&steps, &services]).await;
+                return Err(e);
+            }
+        };
+        info!(
+            execution_id = %execution_id,
+            steps = %steps.name,
+            services = %services.name,
+            "the run's networks are made and the network layer attached"
+        );
+        Ok(Run {
+            steps,
+            services,
+            nal,
+            in_use: Mutex::new(BTreeSet::new()),
+            listening: tokio::sync::Mutex::new(BTreeSet::new()),
+            tasks: Mutex::new(Vec::new()),
+            control: control.map(tokio::sync::Mutex::new),
+            sidecar,
+            run_dir,
+        })
+    }
+
+    async fn start_sidecar(
+        &self,
+        execution_id: uuid::Uuid,
+        image: &str,
+        user: &str,
+        run_root: &std::path::Path,
+        steps: &RunNetwork,
+        services: &RunNetwork,
+    ) -> Result<(RunNal, UnixStream, String, PathBuf), RunNetworkError> {
+        let runtime_error = |what: &str, e: io::Error| {
+            RunNetworkError::Runtime(format!("the network layer's run directory: {what}: {e}"))
+        };
+        let Some(sidecars) = &self.sidecars else {
+            return Err(RunNetworkError::NotBuilt);
+        };
+        let dir = run_root.join(execution_id.simple().to_string());
+        std::fs::create_dir_all(&dir).map_err(|e| runtime_error("create", e))?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| runtime_error("restrict", e))?;
+        }
+        let control = UnixListener::bind(dir.join(CONTROL_SOCKET))
+            .map_err(|e| runtime_error("listen on control", e))?;
+        let conn = UnixListener::bind(dir.join(CONN_SOCKET))
+            .map_err(|e| runtime_error("listen on conn", e))?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for socket in [CONTROL_SOCKET, CONN_SOCKET] {
+                std::fs::set_permissions(dir.join(socket), std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| runtime_error("restrict a socket", e))?;
+            }
+        }
+        let nal = RunNal::new(
+            steps.subnet.expect("made in a subnet").nal_address(),
+            self.resolver.clone(),
+            Arc::new(SidecarDialer {
+                dial_socket: dir.join(DIAL_SOCKET),
+                services: services.subnet.expect("made in a subnet"),
+            }),
+            self.internal.clone(),
+            self.sink.clone(),
+        );
+        let id = sidecars
+            .start(execution_id, image, user, &dir, steps, services)
+            .await?;
+        let accepted =
+            tokio::time::timeout(std::time::Duration::from_secs(30), control.accept()).await;
+        let control = match accepted {
+            Ok(Ok((stream, _))) => stream,
+            Ok(Err(e)) => {
+                let _ = sidecars.remove(&id).await;
+                return Err(runtime_error("accept the sidecar", e));
+            }
+            Err(_) => {
+                let _ = sidecars.remove(&id).await;
+                return Err(RunNetworkError::Runtime(
+                    "the network layer's sidecar did not connect within 30s".to_string(),
+                ));
+            }
+        };
+        let serving = nal.clone();
+        tokio::spawn(async move {
+            if let Err(e) = serving.serve_unix(conn).await {
+                warn!(error = %e, "the network layer stopped serving its sidecar");
+            }
+        });
+        Ok((nal, control, id, dir))
+    }
+
+    async fn undo(&self, networks: &[&RunNetwork]) {
+        for network in networks {
+            let _ = self.provider.destroy(network).await;
+            if let Some(subnet) = network.subnet {
+                self.pool.release(subnet);
+            }
+        }
+    }
+
+    /// Listen on every port the run's bound containers need and the layer
+    /// does not listen on yet.
+    async fn listen(&self, run: &Run) -> Result<(), RunNetworkError> {
+        let mut listening = run.listening.lock().await;
+        let wanted = run.nal.listens();
+        for listen in wanted.difference(&listening.clone()) {
+            match &run.control {
+                Some(control) => {
+                    control
+                        .lock()
+                        .await
+                        .write_all(listen.line().as_bytes())
+                        .await
+                        .map_err(|e| {
+                            RunNetworkError::Runtime(format!(
+                                "the network layer's sidecar is gone: {e}"
+                            ))
+                        })?;
+                }
+                None => {
+                    for kind in [RunNetworkKind::Steps, RunNetworkKind::Services] {
+                        let address = run.subnet(kind).nal_address();
+                        let task = self.listen_in_process(&run.nal, address, *listen).await?;
+                        run.tasks.lock().push(task);
+                    }
+                }
+            }
+            listening.insert(*listen);
+        }
+        Ok(())
+    }
+
+    async fn listen_in_process(
+        &self,
+        nal: &RunNal,
+        address: Ipv4Addr,
+        listen: Listen,
+    ) -> Result<JoinHandle<()>, RunNetworkError> {
+        let refused = |port: u16, e: io::Error| {
+            RunNetworkError::Runtime(format!(
+                "the network layer cannot listen on {address}:{port}: {e}"
+            ))
+        };
+        let nal = nal.clone();
+        Ok(match listen {
+            Listen::Tcp(port) => {
+                let listener = TcpListener::bind((address, port))
+                    .await
+                    .map_err(|e| refused(port, e))?;
+                tokio::spawn(async move {
+                    let _ = nal.serve_tcp(listener).await;
+                })
+            }
+            Listen::Udp(port) => {
+                let socket = UdpSocket::bind((address, port))
+                    .await
+                    .map_err(|e| refused(port, e))?;
+                tokio::spawn(async move {
+                    let _ = nal.serve_dns_udp(socket).await;
+                })
+            }
+        })
+    }
+}

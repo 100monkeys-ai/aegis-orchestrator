@@ -98,7 +98,18 @@ spec:
         - name: tree
           mount_path: "/workspace"
           read_only: true
-      network_mode: egress
+      # The package registries a check installs from, and this node's Carbon
+      # Forge instance, on 443 (AEGIS ADR-169 D5, D10). `carbon-forge` is the
+      # node's own preset (spec.network_layer.presets), naming its instance's
+      # host, such as 100monkeys-ai.carbonforge.dev; a node naming none
+      # refuses the step, naming the preset.
+      network:
+        egress:
+          - preset: crates
+          - preset: npm
+          - preset: pypi
+          - preset: go
+          - preset: carbon-forge
       resources:
         cpu: 2000
         memory: "4Gi"

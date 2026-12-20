@@ -815,8 +815,12 @@ impl TestStartWorkflowExecutionUseCase {
         person: Option<&str>,
     ) {
         let runs = self.runs.as_ref().expect("the use case records runs");
-        let mut execution =
-            crate::domain::workflow::WorkflowExecution::new(workflow, run, serde_json::json!({}));
+        let mut execution = crate::domain::workflow::WorkflowExecution::new(
+            workflow,
+            run,
+            serde_json::json!({}),
+            "aegis-system-operator".to_string(),
+        );
         execution.tenant_id = tenant.clone();
         execution.initiating_user_sub = person.map(str::to_string);
         runs.executions
@@ -3043,6 +3047,7 @@ async fn workflow_execution_tools_list_and_get() {
         &workflow,
         ExecutionId::new(),
         serde_json::json!({ "task": "demo" }),
+        "aegis-system-operator".to_string(),
     );
     execution
         .blackboard
@@ -6503,6 +6508,7 @@ async fn build_workflow_list_service_with_input(
         &workflow,
         ExecutionId::new(),
         input_params,
+        "aegis-system-operator".to_string(),
     );
     workflow_execution_repo
         .save_for_tenant(&tenant_id, &execution)
@@ -7537,6 +7543,7 @@ async fn workflow_with_three_steps(
         &workflow,
         ExecutionId::new(),
         serde_json::json!({}),
+        "aegis-system-operator".to_string(),
     );
     workflow_execution.status = status;
     workflow_execution_repo
@@ -7746,6 +7753,7 @@ async fn the_workflow_wait_answers_no_files_key_without_an_execution_store() {
         &workflow,
         ExecutionId::new(),
         serde_json::json!({}),
+        "aegis-system-operator".to_string(),
     );
     workflow_execution.status = ExecutionStatus::Completed;
     workflow_execution_repo

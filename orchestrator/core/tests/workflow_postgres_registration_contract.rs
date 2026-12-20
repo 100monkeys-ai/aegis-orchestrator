@@ -84,6 +84,7 @@ fn build_workflow_with_description(name: &str, description: Option<&str>) -> Wor
             repositories: None,
             profile: None,
             approvals: Vec::new(),
+            network: None,
         },
     )
     .unwrap()

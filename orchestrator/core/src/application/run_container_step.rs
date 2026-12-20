@@ -47,8 +47,10 @@ pub struct RunContainerStepInput {
     pub read_only_root_filesystem: bool,
     /// User the container process runs as, e.g. "65534:65534" (ADR-087 D5).
     pub run_as_user: Option<String>,
-    /// Docker network mode override, e.g. "none" (ADR-087 D5).
-    pub network_mode: Option<String>,
+    /// What the step may reach through the network layer: its state's
+    /// policy as the request carried it, read back and validated (AEGIS
+    /// ADR-169 D1). The run's context bounds it at the step's start (D2).
+    pub network: crate::domain::network_policy::NetworkPolicy,
     /// Workflow execution UUID that owns the workspace volume.
     pub workflow_execution_id: Option<uuid::Uuid>,
     /// The tenant of the workflow execution the step runs in, in which its
@@ -82,22 +84,36 @@ pub struct RunContainerStepUseCase {
     /// The runs' Carbon Forge trees a step may mount (AEGIS ADR-147 C4).
     /// Unset: no step may.
     trees: std::sync::OnceLock<Arc<dyn crate::domain::run_tree::RunTrees>>,
-    /// The node's network for steps that reach public hosts (core's
-    /// `spec.storage.git.step_network`, AEGIS ADR-141 F7, ADR-136 G12).
-    egress_network: Option<String>,
+    /// Where the run's steps are placed on its step network and bound to
+    /// their policy (AEGIS ADR-169 D8). Unset: no step runs.
+    networks: std::sync::OnceLock<Arc<dyn StepNetworks>>,
     /// Where a step's `((secret.PATH#FIELD))` env references are read: the
     /// run's own workspace store (AEGIS ADR-157 D4). Unset: no step may name
     /// one.
     secrets: std::sync::OnceLock<Arc<crate::infrastructure::secrets_manager::SecretsManager>>,
 }
 
-/// The network mode a ContainerRun state names to reach package registries
-/// (AEGIS ADR-141 F7).
-pub const EGRESS_NETWORK_MODE: &str = "egress";
+/// The refusal of a step on a node with no network layer (AEGIS ADR-169
+/// D8): no tenant container runs off its run's network.
+pub const NO_NETWORK_LAYER: &str =
+    "this node has no network layer (spec.network_layer), so it runs no container steps";
 
-/// The refusal of `network_mode: egress` on a node with no step network
-/// (AEGIS ADR-141 F7).
-pub const NO_EGRESS_NETWORK: &str = "this node has no egress network for steps";
+/// A run's step network, as a step is placed on it (AEGIS ADR-169 D2, D8).
+#[async_trait::async_trait]
+pub trait StepNetworks: Send + Sync {
+    /// Place a step of `state` in the workflow run `run` on the run's step
+    /// network, bound to `declared` as the run's context bounds it; the
+    /// refusal is a sentence naming the rule and the context.
+    async fn place_step(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &crate::domain::tenant::TenantId,
+        state: &StateName,
+        declared: &crate::domain::network_policy::NetworkPolicy,
+    ) -> Result<crate::domain::runtime::RunEndpoint, String>;
+    /// Unbind a step at its end.
+    async fn release_step(&self, run: uuid::Uuid, endpoint: &crate::domain::runtime::RunEndpoint);
+}
 
 /// Why a step was not run: a refusal before any container, in its own
 /// sentence (AEGIS ADR-141 F6, F7), or the step's own failure.
@@ -441,7 +457,7 @@ impl RunContainerStepUseCase {
             attachments: std::sync::OnceLock::new(),
             trees: std::sync::OnceLock::new(),
             secrets: std::sync::OnceLock::new(),
-            egress_network: None,
+            networks: std::sync::OnceLock::new(),
         }
     }
 
@@ -475,8 +491,6 @@ impl RunContainerStepUseCase {
         let _ = self.trees.set(trees);
     }
 
-    /// The node's network for `network_mode: egress` steps (AEGIS ADR-141
-    /// F7); `None` refuses them.
     /// The store a step's secret references are read from (AEGIS ADR-157 D4).
     pub fn with_secrets(
         self,
@@ -549,27 +563,43 @@ impl RunContainerStepUseCase {
         Ok(values)
     }
 
-    pub fn with_egress_network(mut self, network: Option<String>) -> Self {
-        self.egress_network = network;
-        self
+    /// Place every step on its run's step network (AEGIS ADR-169 D8).
+    /// Wired once at startup; a second call is ignored.
+    pub fn set_step_networks(&self, networks: Arc<dyn StepNetworks>) {
+        let _ = self.networks.set(networks);
     }
 
-    /// Run one ContainerRun state's step: its run's repository resolved to
-    /// a mount through the gateway (F6) and `network_mode: egress` to the
-    /// node's step network (F7), each refused before any container when it
-    /// cannot be, then [`Self::execute`].
+    /// Run one ContainerRun state's step: placed on its run's step network
+    /// under its policy as the run's context bounds it (ADR-169 D2, D8),
+    /// its run's repository resolved to a mount through the gateway (F6),
+    /// each refused before any container when it cannot be, then
+    /// [`Self::execute`].
     pub async fn run(
         &self,
-        mut input: RunContainerStepInput,
+        input: RunContainerStepInput,
     ) -> Result<RunContainerStepOutput, RunContainerStepError> {
-        if input.network_mode.as_deref() == Some(EGRESS_NETWORK_MODE) {
-            let Some(network) = &self.egress_network else {
-                return Err(RunContainerStepError::Refused(
-                    NO_EGRESS_NETWORK.to_string(),
-                ));
-            };
-            input.network_mode = Some(network.clone());
-        }
+        let Some(networks) = self.networks.get().cloned() else {
+            return Err(RunContainerStepError::Refused(NO_NETWORK_LAYER.to_string()));
+        };
+        let Some(run) = input.workflow_execution_id else {
+            return Err(RunContainerStepError::Refused(
+                "a container step names no workflow run, so it has no run network".to_string(),
+            ));
+        };
+        let endpoint = networks
+            .place_step(run, &input.tenant_id, &input.state_name, &input.network)
+            .await
+            .map_err(RunContainerStepError::Refused)?;
+        let result = self.run_placed(input, endpoint.clone()).await;
+        networks.release_step(run, &endpoint).await;
+        result
+    }
+
+    async fn run_placed(
+        &self,
+        mut input: RunContainerStepInput,
+        endpoint: crate::domain::runtime::RunEndpoint,
+    ) -> Result<RunContainerStepOutput, RunContainerStepError> {
         let step = input.execution_id;
         self.mount_run_repositories(&mut input).await?;
         if let Err(refused) = self.mount_run_tree(&mut input).await {
@@ -590,7 +620,7 @@ impl RunContainerStepUseCase {
                 return Err(refused);
             }
         };
-        let result = self.execute(input).await;
+        let result = self.execute(input, endpoint).await;
         self.put_back(step);
         self.remove_attachments(staged).await;
         // The run's record and the workflow never see a secret's value.
@@ -864,9 +894,12 @@ impl RunContainerStepUseCase {
         Ok(())
     }
 
-    pub async fn execute(
+    /// Run the step's container on its place on the run's step network:
+    /// there is no other way to start one (AEGIS ADR-169 D8).
+    async fn execute(
         &self,
         input: RunContainerStepInput,
+        endpoint: crate::domain::runtime::RunEndpoint,
     ) -> Result<RunContainerStepOutput, ContainerStepError> {
         let max_attempts = input.max_attempts.max(1);
         // A reference reaches here only on a path that did not resolve it
@@ -912,7 +945,8 @@ impl RunContainerStepUseCase {
                 state_name: input.state_name.clone(),
                 read_only_root_filesystem: input.read_only_root_filesystem,
                 run_as_user: input.run_as_user.clone(),
-                network_mode: input.network_mode.clone(),
+                network_mode: None,
+                run_endpoint: Some(endpoint.clone()),
                 workflow_execution_id: input.workflow_execution_id,
                 files: Vec::new(),
             };
@@ -981,6 +1015,14 @@ pub struct ParallelStepResult {
     pub outcome: Result<RunContainerStepOutput, ContainerStepError>,
 }
 
+/// The workflow run a ParallelContainerRun's steps are of: each is placed
+/// on its step network (AEGIS ADR-169 D8).
+#[derive(Debug, Clone)]
+pub struct ParallelStepsRun {
+    pub workflow_execution_id: Option<uuid::Uuid>,
+    pub tenant_id: crate::domain::tenant::TenantId,
+}
+
 /// Use case: run multiple container steps in parallel with a completion strategy.
 ///
 /// - `AllSucceed`: returns success only if every step exits with code 0.
@@ -1006,7 +1048,12 @@ impl RunParallelContainerStepsUseCase {
         steps: Vec<ContainerRunConfig>,
         completion: ParallelCompletionStrategy,
         global_image_pull_policy: ImagePullPolicy,
+        run: ParallelStepsRun,
     ) -> Result<RunParallelContainerStepsOutput, ContainerStepError> {
+        let ParallelStepsRun {
+            workflow_execution_id,
+            tenant_id,
+        } = run;
         use futures::future::join_all;
 
         let step_count = steps.len() as u32;
@@ -1027,6 +1074,7 @@ impl RunParallelContainerStepsUseCase {
                 let eid = execution_id;
                 let sn = state_name.clone();
                 let pull_policy = global_image_pull_policy;
+                let tenant_id = tenant_id.clone();
 
                 async move {
                     let name = step.name.clone();
@@ -1052,11 +1100,18 @@ impl RunParallelContainerStepsUseCase {
                         // ParallelContainerRun steps do not carry per-step security overrides.
                         read_only_root_filesystem: false,
                         run_as_user: None,
-                        network_mode: None,
-                        workflow_execution_id: None,
-                        tenant_id: crate::domain::tenant::TenantId::default(),
+                        network: step
+                            .network
+                            .unwrap_or_else(crate::domain::network_policy::NetworkPolicy::deny_all),
+                        workflow_execution_id,
+                        tenant_id: tenant_id.clone(),
                     };
-                    let outcome = uc.execute(input).await;
+                    let outcome = uc.run(input).await.map_err(|e| match e {
+                        RunContainerStepError::Refused(sentence) => {
+                            ContainerStepError::DockerError(sentence)
+                        }
+                        RunContainerStepError::Step(e) => e,
+                    });
                     ParallelStepResult { name, outcome }
                 }
             })
@@ -1219,6 +1274,44 @@ mod tests {
         }
     }
 
+    /// A run network that places every step at one address.
+    struct OneNetwork;
+
+    #[async_trait]
+    impl StepNetworks for OneNetwork {
+        async fn place_step(
+            &self,
+            _run: uuid::Uuid,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _state: &StateName,
+            _declared: &crate::domain::network_policy::NetworkPolicy,
+        ) -> Result<crate::domain::runtime::RunEndpoint, String> {
+            Ok(endpoint())
+        }
+
+        async fn release_step(
+            &self,
+            _run: uuid::Uuid,
+            _endpoint: &crate::domain::runtime::RunEndpoint,
+        ) {
+        }
+    }
+
+    fn endpoint() -> crate::domain::runtime::RunEndpoint {
+        crate::domain::runtime::RunEndpoint {
+            network: "aegis-run-test".to_string(),
+            address: std::net::Ipv4Addr::new(10, 89, 0, 3),
+            nal_address: std::net::Ipv4Addr::new(10, 89, 0, 2),
+        }
+    }
+
+    /// The use case over `runner`, its steps placed on [`OneNetwork`].
+    fn placed(runner: Arc<StubContainerStepRunner>) -> RunContainerStepUseCase {
+        let use_case = RunContainerStepUseCase::new(runner);
+        use_case.set_step_networks(Arc::new(OneNetwork));
+        use_case
+    }
+
     fn make_input(name: &str) -> RunContainerStepInput {
         RunContainerStepInput {
             execution_id: ExecutionId::new(),
@@ -1236,8 +1329,8 @@ mod tests {
             shell: false,
             read_only_root_filesystem: false,
             run_as_user: None,
-            network_mode: None,
-            workflow_execution_id: None,
+            network: crate::domain::network_policy::NetworkPolicy::deny_all(),
+            workflow_execution_id: Some(uuid::Uuid::nil()),
             tenant_id: crate::domain::tenant::TenantId::default(),
         }
     }
@@ -1280,7 +1373,7 @@ mod tests {
             "deploy".to_string(),
             vec![StubOutcome::Success(echo)],
         )]));
-        let uc = RunContainerStepUseCase::new(runner.clone()).with_secrets(store);
+        let uc = placed(runner.clone()).with_secrets(store);
         let mut input = make_input("deploy");
         input.tenant_id = team;
         input.env.insert(
@@ -1302,9 +1395,7 @@ mod tests {
             .env
             .insert("T".into(), "((secret.cloudflare/zaru#api_token))".into());
         assert!(matches!(
-            RunContainerStepUseCase::new(runner.clone())
-                .run(shared)
-                .await,
+            placed(runner.clone()).run(shared).await,
             Err(RunContainerStepError::Refused(_))
         ));
     }
@@ -1320,6 +1411,7 @@ mod tests {
             resources: None,
             registry_credentials: None,
             shell,
+            network: None,
         }
     }
 
@@ -1378,7 +1470,7 @@ mod tests {
             "test".to_string(),
             vec![StubOutcome::Success(ok_result(0))],
         )]));
-        let use_case = RunContainerStepUseCase::new(runner);
+        let use_case = placed(runner);
         use_case.set_run_repositories(Arc::new(OneRepository(volume_id)), registry.clone());
         let mut input = make_input("test");
         input.workflow_execution_id = Some(uuid::Uuid::new_v4());
@@ -1422,7 +1514,7 @@ mod tests {
         input.shell = true;
         input.command = vec!["echo".to_string(), "hello world".to_string()];
 
-        let output = use_case.execute(input).await.unwrap();
+        let output = use_case.execute(input, endpoint()).await.unwrap();
 
         assert_eq!(output.exit_code, 0);
         let recorded = runner.recorded_configs();
@@ -1452,7 +1544,7 @@ mod tests {
 
         let handle = tokio::spawn({
             let use_case = use_case.clone();
-            async move { use_case.execute(input).await }
+            async move { use_case.execute(input, endpoint()).await }
         });
 
         tokio::task::yield_now().await;
@@ -1481,7 +1573,7 @@ mod tests {
 
         let handle = tokio::spawn({
             let use_case = use_case.clone();
-            async move { use_case.execute(input).await }
+            async move { use_case.execute(input, endpoint()).await }
         });
 
         tokio::task::yield_now().await;
@@ -1511,7 +1603,7 @@ mod tests {
             ("lint".to_string(), vec![StubOutcome::Success(ok_result(0))]),
             ("test".to_string(), vec![StubOutcome::Success(ok_result(0))]),
         ]));
-        let single_use_case = Arc::new(RunContainerStepUseCase::new(runner));
+        let single_use_case = Arc::new(placed(runner));
         let event_bus = Arc::new(EventBus::new(8));
         let parallel_use_case =
             RunParallelContainerStepsUseCase::new(single_use_case, event_bus.clone());
@@ -1529,6 +1621,10 @@ mod tests {
                 ],
                 ParallelCompletionStrategy::AllSucceed,
                 ImagePullPolicy::IfNotPresent,
+                ParallelStepsRun {
+                    workflow_execution_id: Some(uuid::Uuid::nil()),
+                    tenant_id: crate::domain::tenant::TenantId::default(),
+                },
             )
             .await
             .unwrap();
@@ -1561,7 +1657,7 @@ mod tests {
                 vec![StubOutcome::Success(ok_result(17))],
             ),
         ]));
-        let single_use_case = Arc::new(RunContainerStepUseCase::new(runner));
+        let single_use_case = Arc::new(placed(runner));
         let parallel_use_case =
             RunParallelContainerStepsUseCase::new(single_use_case, Arc::new(EventBus::new(8)));
 
@@ -1575,6 +1671,10 @@ mod tests {
                 ],
                 ParallelCompletionStrategy::AnySucceed,
                 ImagePullPolicy::IfNotPresent,
+                ParallelStepsRun {
+                    workflow_execution_id: Some(uuid::Uuid::nil()),
+                    tenant_id: crate::domain::tenant::TenantId::default(),
+                },
             )
             .await
             .unwrap();
@@ -1595,7 +1695,7 @@ mod tests {
                 })],
             ),
         ]));
-        let single_use_case = Arc::new(RunContainerStepUseCase::new(runner));
+        let single_use_case = Arc::new(placed(runner));
         let parallel_use_case =
             RunParallelContainerStepsUseCase::new(single_use_case, Arc::new(EventBus::new(8)));
 
@@ -1609,6 +1709,10 @@ mod tests {
                 ],
                 ParallelCompletionStrategy::BestEffort,
                 ImagePullPolicy::IfNotPresent,
+                ParallelStepsRun {
+                    workflow_execution_id: Some(uuid::Uuid::nil()),
+                    tenant_id: crate::domain::tenant::TenantId::default(),
+                },
             )
             .await
             .unwrap();

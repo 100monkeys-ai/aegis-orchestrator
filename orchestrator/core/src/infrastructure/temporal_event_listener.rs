@@ -1749,6 +1749,7 @@ mod tests {
                 repositories: None,
                 profile: None,
                 approvals: Vec::new(),
+                network: None,
             },
         )
         .unwrap()
@@ -1813,10 +1814,16 @@ mod tests {
                 "trees": [{ "workspace": "w", "path": "code/x", "revision": 1 }],
                 "contexts": { "nuclear-notes": "4f6b1c1e-2d3a-4b5c-8d7e-9f0a1b2c3d4e" }
             }),
+            "aegis-system-operator".to_string(),
         );
         execution.initiating_user_sub = Some("the-person".to_string());
         let treeless = ExecutionId::new();
-        let mut plain = WorkflowExecution::new(&workflow, treeless, json!({ "task": "ship" }));
+        let mut plain = WorkflowExecution::new(
+            &workflow,
+            treeless,
+            json!({ "task": "ship" }),
+            "aegis-system-operator".to_string(),
+        );
         plain.initiating_user_sub = Some("the-person".to_string());
         let repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
         repo.save_for_tenant(&tenant_id, &execution).await.unwrap();
@@ -1865,7 +1872,12 @@ mod tests {
         let tenant_id = TenantId::from_string("tenant-blue").unwrap();
         let workflow = build_test_workflow("listener-complete");
         let execution_id = ExecutionId::new();
-        let execution = WorkflowExecution::new(&workflow, execution_id, json!({"task": "ship"}));
+        let execution = WorkflowExecution::new(
+            &workflow,
+            execution_id,
+            json!({"task": "ship"}),
+            "aegis-system-operator".to_string(),
+        );
         let repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
         repo.save_for_tenant(&tenant_id, &execution).await.unwrap();
 
@@ -1958,7 +1970,12 @@ mod tests {
     ) {
         let workflow = build_test_workflow("listener-visit-limit");
         let execution_id = ExecutionId::new();
-        let execution = WorkflowExecution::new(&workflow, execution_id, json!({"task": "loop"}));
+        let execution = WorkflowExecution::new(
+            &workflow,
+            execution_id,
+            json!({"task": "loop"}),
+            "aegis-system-operator".to_string(),
+        );
         let repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
         repo.save_for_tenant(tenant_id, &execution).await.unwrap();
         (workflow, execution_id, repo)

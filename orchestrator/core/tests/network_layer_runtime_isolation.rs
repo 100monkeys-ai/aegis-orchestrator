@@ -8,7 +8,9 @@
 //! `AEGIS_TEST_PODMAN_SOCKET`), so there a missing engine fails the test
 //! instead of skipping it.
 
-use aegis_orchestrator_core::domain::network_layer::{RunNetwork, RunNetworkProvider};
+use aegis_orchestrator_core::domain::network_layer::{
+    RunNetwork, RunNetworkKind, RunNetworkProvider,
+};
 use aegis_orchestrator_core::infrastructure::network_layer::{
     tenant_host_config, EngineRunNetworkProvider,
 };
@@ -104,7 +106,7 @@ async fn a_run_container_has_no_way_out(runtime: Runtime, test: &str) {
     let provider = EngineRunNetworkProvider::new(engine);
     let execution = uuid::Uuid::new_v4();
     let network = provider
-        .create(execution)
+        .create(execution, RunNetworkKind::Steps, None)
         .await
         .unwrap_or_else(|e| panic!("{test}: the run network was not created: {e}"));
     assert_eq!(network.name, RunNetwork::name_for(execution));
@@ -144,6 +146,8 @@ fn a_tenant_container_has_no_host_network_and_no_privileged_escape() {
     let network = RunNetwork {
         name: RunNetwork::name_for(uuid::Uuid::nil()),
         execution_id: uuid::Uuid::nil(),
+        kind: RunNetworkKind::Steps,
+        subnet: None,
     };
     let host = tenant_host_config(&network);
     assert_eq!(host.network_mode.as_deref(), Some(network.name.as_str()));
