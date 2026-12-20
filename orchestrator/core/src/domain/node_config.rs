@@ -1023,7 +1023,10 @@ impl Default for StorageConfig {
 pub struct NetworkLayerConfig {
     /// The pool each run's two networks take a /28 from, as `a.b.c.d/n`.
     pub subnet_pool: String,
-    /// How the network layer joins a run's networks.
+    /// How the network layer joins a run's networks: a one-key map naming
+    /// the attachment, as ADR-169 D8 writes it (`{container: {...}}`), not
+    /// a YAML tag.
+    #[serde(with = "serde_yaml::with::singleton_map")]
     pub attach: NalAttachConfig,
     /// The operator's presets, by name: exact hosts on 443 `tls`, added to
     /// and overriding the built-in ones (D5).
@@ -5116,5 +5119,41 @@ goals:
             .validate()
             .expect_err("a production node with no IAM");
         assert!(!err.to_string().contains("spec.seal"), "{err}");
+    }
+
+    /// `spec.network_layer.attach` is written as AEGIS ADR-169 D8 writes it:
+    /// a one-key map naming the attachment, `{container: {container}}` or
+    /// `{sidecar: {image?, run_root}}`, not a YAML tag (zaru ITEM-1039).
+    #[test]
+    fn network_layer_attach_parses_in_its_documented_map_form() {
+        let container: NetworkLayerConfig = serde_yaml::from_str(
+            "subnet_pool: \"172.30.0.0/16\"\nattach:\n  container:\n    container: \"aegis-core-infra\"\n",
+        )
+        .expect("the container attach parses as a map");
+        assert_eq!(
+            container.attach,
+            NalAttachConfig::Container {
+                container: "aegis-core-infra".to_string()
+            }
+        );
+        container
+            .validate()
+            .expect("the container attach validates");
+        let sidecar: NetworkLayerConfig = serde_yaml::from_str(
+            "subnet_pool: \"172.30.0.0/16\"\nattach:\n  sidecar:\n    run_root: \"/run/aegis/nal\"\n",
+        )
+        .expect("the sidecar attach parses as a map");
+        assert_eq!(
+            sidecar.attach,
+            NalAttachConfig::Sidecar {
+                image: None,
+                run_root: "/run/aegis/nal".to_string()
+            }
+        );
+        let yaml = serde_yaml::to_string(&container).unwrap();
+        assert!(
+            yaml.contains("container:\n    container: aegis-core-infra"),
+            "{yaml}"
+        );
     }
 }
