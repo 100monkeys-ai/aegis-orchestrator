@@ -211,7 +211,9 @@ jobs:
 
       - name: Build the tests
         working-directory: aegis-orchestrator
-        run: cargo test --workspace --locked --no-run
+        # --keep-going: one run reports every target's compile errors, not
+        # only the first target's (one CI run per cut finds every failure).
+        run: cargo build --workspace --tests --locked --keep-going
 
       # The workspace's test binaries each link the whole workspace: with full
       # debug info they took 80G of target/debug/deps and left 2.5G of the
