@@ -601,8 +601,22 @@ pub trait ExecutionRepository: Send + Sync {
     }
 }
 
+/// An inline spec's ephemeral workflow version (AEGIS ADR-173 D2, D4): the
+/// workflow under the dispatch's name and sha256 version, the spec's exact
+/// bytes, AEGIS's sha256 of them, and who registered it.
+#[derive(Debug, Clone)]
+pub struct EphemeralWorkflowVersion {
+    pub workflow: Workflow,
+    pub source: String,
+    pub content_sha256: String,
+    pub registered_by: String,
+}
+
 /// Repository interface for Workflow aggregates
 /// One repository per aggregate root (Workflow Context)
+///
+/// Every read by name or list leaves ephemeral versions out (ADR-173 D5,
+/// D6); a read by id finds one, as an execution's does.
 #[async_trait]
 pub trait WorkflowRepository: Send + Sync {
     async fn save_for_tenant(
@@ -688,6 +702,40 @@ pub trait WorkflowRepository: Send + Sync {
         new_scope: WorkflowScope,
         new_tenant_id: &TenantId,
     ) -> Result<(), RepositoryError>;
+
+    /// The tenant's ephemeral version `name@version` (ADR-173 D2). A store
+    /// that keeps none finds none.
+    async fn find_ephemeral_for_tenant(
+        &self,
+        _tenant_id: &TenantId,
+        _name: &str,
+        _version: &str,
+    ) -> Result<Option<EphemeralWorkflowVersion>, RepositoryError> {
+        Ok(None)
+    }
+
+    /// Whether any of the tenant's ephemeral versions is named `name`
+    /// (ADR-173 D5). A store that keeps none holds no such name.
+    async fn ephemeral_name_exists(
+        &self,
+        _tenant_id: &TenantId,
+        _name: &str,
+    ) -> Result<bool, RepositoryError> {
+        Ok(false)
+    }
+
+    /// Stores `version` unless its `name@version` is stored already, and
+    /// answers the version stored: the first bytes stored under a version
+    /// win (ADR-173 D2). A store that keeps none refuses it.
+    async fn save_ephemeral_for_tenant(
+        &self,
+        _tenant_id: &TenantId,
+        _version: &EphemeralWorkflowVersion,
+    ) -> Result<EphemeralWorkflowVersion, RepositoryError> {
+        Err(RepositoryError::Database(
+            "this workflow store keeps no ephemeral versions".to_string(),
+        ))
+    }
 
     /// Fetch a workflow by ID, falling through to the system tenant if not found in the requesting tenant.
     ///

@@ -1907,6 +1907,7 @@ mod cancel_path_tests {
             Ok(
                 crate::application::start_workflow_execution::StartedWorkflowExecution {
                     execution_id: ExecutionId::new().to_string(),
+                    workflow: format!("{}@1.0.0", request.workflow_id),
                     workflow_id: request.workflow_id,
                     temporal_run_id: "run".to_string(),
                     status: "running".to_string(),

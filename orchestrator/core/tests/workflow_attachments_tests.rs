@@ -104,6 +104,7 @@ impl StartWorkflowExecutionUseCase for RecordingStart {
         self.requests.lock().unwrap().push(request);
         Ok(StartedWorkflowExecution {
             execution_id: ExecutionId::new().to_string(),
+            workflow: format!("{workflow_id}@1.0.0"),
             workflow_id,
             temporal_run_id: "temporal-run".to_string(),
             status: "started".to_string(),

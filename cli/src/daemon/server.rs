@@ -2446,6 +2446,26 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .with_image_generation(llm_registry.clone()),
     );
 
+    // ADR-021, ADR-173 U3: one run per (tenant, source, key) for 24 hours,
+    // for POST /v1/stimuli and aegis.workflow.run alike, in Postgres where
+    // there is one.
+    let stimulus_receipts: Arc<
+        dyn aegis_orchestrator_core::application::stimulus_router::StimulusReceipts,
+    > = match db_pool.as_ref() {
+        Some(pool) => Arc::new(
+            aegis_orchestrator_core::infrastructure::repositories::postgres_stimulus_receipts::PostgresStimulusReceipts::new(pool.clone()),
+        ),
+        None => Arc::new(
+            aegis_orchestrator_core::application::stimulus_router::InMemoryStimulusReceipts::default(),
+        ),
+    };
+    // Zaru's web origin, for a run's page; absent where none is configured.
+    let zaru_web_origin = config
+        .spec
+        .zaru
+        .as_ref()
+        .and_then(|cfg| resolve_env_value(cfg.public_url.expose()).ok());
+
     let start_workflow_execution_use_case = {
         let mut uc = StandardStartWorkflowExecutionUseCase::new(
             workflow_repo.clone(),
@@ -2927,6 +2947,12 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             validation_service.clone(),
         )
         .with_workflow_repository(workflow_repo.clone())
+        // ADR-173 U1 to U4: an inline spec on aegis.workflow.run.
+        .with_inline_specs(
+            register_workflow_use_case.clone(),
+            stimulus_receipts.clone(),
+            zaru_web_origin.clone(),
+        )
         .with_agent_repository(agent_repo.clone())
         .with_global_scope_audit(global_scope_audit.clone())
         .with_workflow_execution_repo(workflow_execution_repo.clone())
@@ -4245,28 +4271,16 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     let request_tiers = tier_cache.map(|tiers| {
         tiers as Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>
     });
-    // ADR-021: POST /v1/stimuli. A key is held per (tenant, source, key) for
-    // 24 hours, in Postgres where there is one.
-    let stimulus_router = {
-        use aegis_orchestrator_core::application::stimulus_router::{
-            InMemoryStimulusReceipts, StimulusReceipts, StimulusRouter,
-        };
-        let receipts: Arc<dyn StimulusReceipts> = match db_pool.as_ref() {
-            Some(pool) => Arc::new(
-                aegis_orchestrator_core::infrastructure::repositories::postgres_stimulus_receipts::PostgresStimulusReceipts::new(pool.clone()),
-            ),
-            None => Arc::new(InMemoryStimulusReceipts::default()),
-        };
-        Arc::new(StimulusRouter::new(
-            receipts,
+    // ADR-021, ADR-173: POST /v1/stimuli, a registered workflow or an
+    // inline spec, one run per key.
+    let stimulus_router = Arc::new(
+        aegis_orchestrator_core::application::stimulus_router::StimulusRouter::new(
+            stimulus_receipts.clone(),
             start_workflow_execution_use_case.clone(),
-            config
-                .spec
-                .zaru
-                .as_ref()
-                .and_then(|cfg| resolve_env_value(cfg.public_url.expose()).ok()),
-        ))
-    };
+            register_workflow_use_case.clone(),
+            zaru_web_origin.clone(),
+        ),
+    );
     let database_readiness = Arc::new(crate::daemon::handlers::health::DatabaseReadiness::new(
         config.spec.database.is_some(),
         db_pool.clone(),

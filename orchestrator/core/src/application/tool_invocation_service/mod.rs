@@ -118,6 +118,16 @@ pub enum ToolInvocationResult {
     DispatchRequired(DispatchAction),
 }
 
+/// An inline spec's registration and the receipts that hold one run per
+/// idempotency key, for `aegis.workflow.run` (AEGIS ADR-173 U1 to U4), and
+/// Zaru's web origin for a run's page.
+#[derive(Clone)]
+pub struct InlineSpecs {
+    pub ephemeral: Arc<dyn crate::application::stimulus_router::EphemeralWorkflowVersions>,
+    pub receipts: Arc<dyn crate::application::stimulus_router::StimulusReceipts>,
+    pub web_origin: Option<String>,
+}
+
 pub struct ToolInvocationService {
     seal_session_repo: Arc<dyn SealSessionRepository>,
     security_context_repo: Arc<dyn SecurityContextRepository>,
@@ -142,6 +152,10 @@ pub struct ToolInvocationService {
     validation_service: Option<Arc<ValidationService>>,
     /// Optional workflow repository for managing workflows.
     workflow_repository: Option<Arc<dyn repository::WorkflowRepository>>,
+    /// What `aegis.workflow.run` needs for an inline spec and an
+    /// idempotency key (AEGIS ADR-173, Update of 2026-12-20); `None` refuses
+    /// both.
+    inline_specs: Option<InlineSpecs>,
     /// The agents `aegis.agent.promote` and `demote` change the scope of;
     /// `None` answers both that no agent repository is configured.
     agent_repository: Option<Arc<dyn repository::AgentRepository>>,

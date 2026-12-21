@@ -87,6 +87,8 @@ pub struct StartWorkflowExecutionRequest {
 pub struct StartedWorkflowExecution {
     pub execution_id: String,
     pub workflow_id: String,
+    /// The version started, `<name>@<version>` (AEGIS ADR-173 D7, U4).
+    pub workflow: String,
     pub temporal_run_id: String,
     pub status: String,
     pub started_at: chrono::DateTime<chrono::Utc>,
@@ -1023,6 +1025,11 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
         };
 
         let workflow_id = workflow.id.to_string();
+        let started_version = format!(
+            "{}@{}",
+            workflow.metadata.name,
+            workflow.metadata.version.as_deref().unwrap_or_default()
+        );
         let temporal_workflow_id = execution_id.0.to_string();
 
         let temporal_run_id = engine
@@ -1096,6 +1103,7 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
         Ok(StartedWorkflowExecution {
             execution_id: execution_id.0.to_string(),
             workflow_id,
+            workflow: started_version,
             temporal_run_id,
             status: "running".to_string(),
             started_at: Utc::now(),

@@ -349,11 +349,174 @@ impl ToolInvocationService {
             Ok(goal_id) => goal_id,
             Err(refused) => return Ok(refused),
         };
-        let name = args.get("name").and_then(|v| v.as_str()).ok_or_else(|| {
-            SealSessionError::InvalidArguments(
-                "aegis.workflow.run requires 'name' string".to_string(),
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                SealSessionError::InvalidArguments(
+                    "aegis.workflow.run requires 'name' string".to_string(),
+                )
+            })?
+            .to_string();
+        let version = args
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+
+        // AEGIS ADR-173, Update of 2026-12-20: an inline spec (U1) and an
+        // idempotency key (U3), checked before anything is held, registered
+        // or started.
+        let dispatch = match RunDispatch::of(args, &name, version.as_deref()) {
+            Ok(dispatch) => dispatch,
+            Err(sentence) => return Ok(run_refusal("invalid_run", sentence)),
+        };
+        if dispatch.needs_inline_specs() && self.inline_specs.is_none() {
+            return Ok(run_refusal(
+                "invalid_run",
+                "This node takes no inline spec or idempotency key on aegis.workflow.run."
+                    .to_string(),
+            ));
+        }
+        let key = dispatch.key.as_ref().map(|(source, key)| {
+            crate::application::stimulus_router::ReceiptKey {
+                tenant_id: tenant_id.clone(),
+                source: source.clone(),
+                idempotency_key: key.clone(),
+            }
+        });
+        if let (Some(key), Some(inline)) = (&key, &self.inline_specs) {
+            use crate::application::stimulus_router::Reservation;
+            match inline
+                .receipts
+                .reserve(key, crate::domain::shared_kernel::StimulusId::new())
+                .await
+            {
+                Ok(Reservation::Fresh) => {}
+                Ok(Reservation::Held {
+                    workflow_execution_id: Some(execution),
+                    workflow,
+                    ..
+                }) => {
+                    return Ok(ToolInvocationResult::Direct(
+                        self.run_answer(&execution, workflow.as_deref()),
+                    ));
+                }
+                Ok(Reservation::Held { .. }) => {
+                    return Ok(run_refusal(
+                        "in_flight",
+                        "A run with this idempotency key is still starting. Call again in a moment."
+                            .to_string(),
+                    ));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "the receipts of aegis.workflow.run's keys could not be read");
+                    return Ok(run_refusal(
+                        "receipts_unavailable",
+                        "The run was not started: its idempotency key could not be checked. Call again."
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+
+        let run = self
+            .start_run(
+                args,
+                &tenant_id,
+                goal_id,
+                &dispatch,
+                caller_identity,
+                _scope,
             )
-        })?;
+            .await;
+        if let (Some(key), Some(inline)) = (&key, &self.inline_specs) {
+            // A started run completes its key; a call that started nothing
+            // lets it go (U3).
+            let kept = match &run {
+                Ok((_, Some((execution, workflow)))) => {
+                    inline.receipts.complete(key, execution, workflow).await
+                }
+                _ => inline.receipts.release(key).await,
+            };
+            if let Err(e) = kept {
+                tracing::warn!(error = %e, "an aegis.workflow.run key's receipt was not kept");
+            }
+        }
+        let (answer, _) = run?;
+        Ok(ToolInvocationResult::Direct(answer))
+    }
+
+    /// `aegis.workflow.run`'s answer for a started run: its execution, the
+    /// version it started, and its page where Zaru's web origin is known
+    /// (ADR-173 U4).
+    fn run_answer(&self, execution_id: &str, workflow: Option<&str>) -> Value {
+        let mut answer = serde_json::json!({
+            "tool": "aegis.workflow.run",
+            "execution_id": execution_id,
+            "status": "started",
+        });
+        if let Some(workflow) = workflow {
+            answer["workflow"] = Value::from(workflow);
+        }
+        if let Some(origin) = self
+            .inline_specs
+            .as_ref()
+            .and_then(|inline| inline.web_origin.as_deref())
+        {
+            answer["html_url"] = Value::from(crate::application::stimulus_router::run_page(
+                origin,
+                execution_id,
+            ));
+        }
+        answer
+    }
+
+    /// Registers the run's inline spec, if it carries one, and starts the
+    /// run: the answer, and the execution and version it started.
+    async fn start_run(
+        &self,
+        args: &mut Value,
+        tenant_id: &TenantId,
+        goal_id: Option<crate::domain::goal::GoalId>,
+        dispatch: &RunDispatch,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
+        _scope: &crate::domain::iam::TenantScope,
+    ) -> Result<(Value, Option<(String, String)>), SealSessionError> {
+        let refused = |code: &str, sentence: String| {
+            Ok((
+                serde_json::json!({"tool": "aegis.workflow.run", "code": code, "error": sentence}),
+                None,
+            ))
+        };
+        // U1, U2: the spec is registered for the caller, a workload's
+        // session's workload included, and the run starts it by its id.
+        let (name, version, shown) = match (&dispatch.inline, &self.inline_specs) {
+            (Some((spec, name, version)), Some(inline)) => {
+                let Some(caller) = caller_identity else {
+                    return refused(
+                        "invalid_run",
+                        "An inline spec is registered for its caller; this call names none."
+                            .to_string(),
+                    );
+                };
+                match inline
+                    .ephemeral
+                    .register_ephemeral(tenant_id, caller, spec, name, version)
+                    .await
+                {
+                    Ok(registered) => {
+                        let shown = format!("{}@{}", registered.name, registered.version);
+                        (registered.workflow_id, None, Some(shown))
+                    }
+                    Err(refusal) => {
+                        let (code, sentence) = refusal.code_and_sentence();
+                        return refused(code, sentence);
+                    }
+                }
+            }
+            _ => (dispatch.name.clone(), dispatch.version.clone(), None),
+        };
+        let name = name.as_str();
 
         let mut input = args.get("input").cloned().unwrap_or(serde_json::json!({}));
         // Zaru ADR-0055 D14: the dispatch's binding choices ride in the
@@ -390,16 +553,12 @@ impl ToolInvocationService {
             .get("intent")
             .and_then(|v| v.as_str())
             .map(String::from);
-        let version = args
-            .get("version")
-            .and_then(|v| v.as_str())
-            .map(String::from);
 
         // AEGIS ADR-143 S7a, S7b: an input naming an attached file is
         // filled from the run's only attachment, or the run is refused here,
         // before any execution or container exists.
         if let Some(workflow) = self
-            .workflow_for_run(&tenant_id, name, version.as_deref())
+            .workflow_for_run(tenant_id, name, version.as_deref())
             .await
         {
             if let Err(sentence) = fill_attachment_names(
@@ -407,26 +566,32 @@ impl ToolInvocationService {
                 &mut input,
                 &attachments,
             ) {
-                return Ok(ToolInvocationResult::Direct(serde_json::json!({
-                    "tool": "aegis.workflow.run",
-                    "error": sentence
-                })));
+                return Ok((
+                    serde_json::json!({
+                        "tool": "aegis.workflow.run",
+                        "error": sentence
+                    }),
+                    None,
+                ));
             }
         }
 
         let start_use_case = match &self.start_workflow_execution_use_case {
             Some(uc) => uc,
             None => {
-                return Ok(ToolInvocationResult::Direct(serde_json::json!({
-                    "tool": "aegis.workflow.run",
-                    "error": "Workflow execution service not configured"
-                })));
+                return Ok((
+                    serde_json::json!({
+                        "tool": "aegis.workflow.run",
+                        "error": "Workflow execution service not configured"
+                    }),
+                    None,
+                ));
             }
         };
 
         match start_use_case
             .start_execution_for_tenant(
-                &tenant_id,
+                tenant_id,
                 crate::application::start_workflow_execution::StartWorkflowExecutionRequest {
                     // AEGIS ADR-164 W9: a run a workload starts records it.
                     workload_initiator: _scope.workload.clone(),
@@ -444,6 +609,10 @@ impl ToolInvocationService {
             .await
         {
             Ok(started) => {
+                // An ephemeral version is named by the dispatch's name; a
+                // registered one by the version the start resolved (U4).
+                let workflow = shown.unwrap_or(started.workflow);
+                let kept = Some((started.execution_id.clone(), workflow.clone()));
                 // Bound to its goal, so the goal's cancel reaches the run and
                 // the goal's rounds see it.
                 if let Some(closed) = self
@@ -454,18 +623,20 @@ impl ToolInvocationService {
                     )
                     .await
                 {
-                    return Ok(ToolInvocationResult::Direct(closed));
+                    return Ok((closed, kept));
                 }
-                Ok(ToolInvocationResult::Direct(serde_json::json!({
-                    "tool": "aegis.workflow.run",
-                    "execution_id": started.execution_id,
-                    "status": "started"
-                })))
+                Ok((
+                    self.run_answer(&started.execution_id, Some(&workflow)),
+                    kept,
+                ))
             }
-            Err(e) => Ok(ToolInvocationResult::Direct(serde_json::json!({
-                "tool": "aegis.workflow.run",
-                "error": format!("Failed to start workflow: {e}")
-            }))),
+            Err(e) => Ok((
+                serde_json::json!({
+                    "tool": "aegis.workflow.run",
+                    "error": format!("Failed to start workflow: {e}")
+                }),
+                None,
+            )),
         }
     }
 
@@ -2469,6 +2640,89 @@ async fn read_workflow_log_page(
     })
 }
 
+/// `aegis.workflow.run`'s refusal: its code and sentence.
+fn run_refusal(code: &str, sentence: String) -> ToolInvocationResult {
+    ToolInvocationResult::Direct(serde_json::json!({
+        "tool": "aegis.workflow.run",
+        "code": code,
+        "error": sentence,
+    }))
+}
+
+/// What an `aegis.workflow.run` call asks for: a workflow by name and
+/// version, or an inline spec under `<name>@<sha256>` (AEGIS ADR-173 U1),
+/// and the (source, idempotency key) it holds one run under (U3).
+pub(super) struct RunDispatch {
+    name: String,
+    version: Option<String>,
+    /// The spec, and its name and version.
+    inline: Option<(String, String, String)>,
+    key: Option<(String, String)>,
+}
+
+impl RunDispatch {
+    /// The call's dispatch, or the sentence refusing it.
+    fn of(args: &Value, name: &str, version: Option<&str>) -> Result<Self, String> {
+        let text = |field: &str| args.get(field).and_then(Value::as_str);
+        let inline = match text("spec") {
+            None => None,
+            Some(_) if version.is_some() => {
+                return Err(
+                    "`version` cannot be given beside `spec`: an inline spec's version is the sha256 its name carries."
+                        .to_string(),
+                )
+            }
+            Some(spec) => {
+                let (spec_name, spec_version) =
+                    crate::application::stimulus_router::inline_spec(spec, name)
+                        .map_err(str::to_string)?;
+                Some((
+                    spec.to_string(),
+                    spec_name.to_string(),
+                    spec_version.to_string(),
+                ))
+            }
+        };
+        let key = match (text("source"), text("idempotency_key")) {
+            (None, None) => None,
+            (Some(source), Some(key)) => {
+                if source.is_empty()
+                    || source.len() > 64
+                    || !source
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                {
+                    return Err(
+                        "`source` must be 1 to 64 lowercase letters, digits and '-'.".to_string(),
+                    );
+                }
+                if key.is_empty()
+                    || key.chars().count()
+                        > crate::application::stimulus_router::MAX_IDEMPOTENCY_KEY_LEN
+                {
+                    return Err("`idempotency_key` must be 1 to 128 characters.".to_string());
+                }
+                Some((source.to_string(), key.to_string()))
+            }
+            _ => {
+                return Err(
+                    "`source` and `idempotency_key` are given together, or neither is.".to_string(),
+                )
+            }
+        };
+        Ok(Self {
+            name: name.to_string(),
+            version: version.map(str::to_string),
+            inline,
+            key,
+        })
+    }
+
+    fn needs_inline_specs(&self) -> bool {
+        self.inline.is_some() || self.key.is_some()
+    }
+}
+
 #[cfg(test)]
 mod workflow_log_page_tests {
     //! `aegis.workflow.logs` maps its `limit` and `offset` arguments onto the
@@ -2906,10 +3160,16 @@ mod workflow_run_tests {
             _: Option<&UserIdentity>,
         ) -> anyhow::Result<StartedWorkflowExecution> {
             let workflow_id = request.workflow_id.clone();
+            let workflow = format!(
+                "{}@{}",
+                request.workflow_id,
+                request.version.as_deref().unwrap_or("1.0.0")
+            );
             self.requests.lock().unwrap().push(request);
             Ok(StartedWorkflowExecution {
                 execution_id: ExecutionId::new().to_string(),
                 workflow_id,
+                workflow,
                 temporal_run_id: "run".to_string(),
                 status: "running".to_string(),
                 started_at: chrono::Utc::now(),
@@ -2924,12 +3184,56 @@ mod workflow_run_tests {
         async fn publish_storage_event(&self, _event: crate::domain::events::StorageEvent) {}
     }
 
+    /// The id the ephemeral version registered here answers.
+    const EPHEMERAL_ID: &str = "7c1b6d1e-6a43-4f35-9d6e-0f6b6f4d2a11";
+
+    /// A registration the mock saw: tenant, name, version, sha256 and registrant.
+    type Registered = (TenantId, String, String, String, String);
+
+    /// Registers nothing real: records each inline spec and who sent it, and
+    /// answers its version, or the refusal it is told to give.
+    #[derive(Default)]
+    struct Ephemeral {
+        registered: StdMutex<Vec<Registered>>,
+        refuse: StdMutex<Option<EphemeralRefusal>>,
+    }
+
+    #[async_trait::async_trait]
+    impl EphemeralWorkflowVersions for Ephemeral {
+        async fn register_ephemeral(
+            &self,
+            tenant: &TenantId,
+            person: &UserIdentity,
+            spec: &str,
+            name: &str,
+            version: &str,
+        ) -> Result<EphemeralVersion, EphemeralRefusal> {
+            if let Some(refusal) = self.refuse.lock().unwrap().clone() {
+                return Err(refusal);
+            }
+            self.registered.lock().unwrap().push((
+                tenant.clone(),
+                person.sub.clone(),
+                spec.to_string(),
+                name.to_string(),
+                version.to_string(),
+            ));
+            Ok(EphemeralVersion {
+                workflow_id: EPHEMERAL_ID.to_string(),
+                name: name.to_string(),
+                version: version.to_string(),
+            })
+        }
+    }
+
     struct Harness {
         service: ToolInvocationService,
         workflows: Arc<WorkflowControl>,
         starts: Arc<Starts>,
         goals: Arc<InMemoryGoalRepository>,
         workflow_repository: Arc<InMemoryWorkflowRepository>,
+        ephemeral: Arc<Ephemeral>,
+        receipts: Arc<InMemoryStimulusReceipts>,
     }
 
     fn harness() -> Harness {
@@ -2947,6 +3251,8 @@ mod workflow_run_tests {
         let starts = Arc::new(Starts::default());
         let goals = Arc::new(InMemoryGoalRepository::new());
         let workflow_repository = Arc::new(InMemoryWorkflowRepository::new());
+        let ephemeral = Arc::new(Ephemeral::default());
+        let receipts = Arc::new(InMemoryStimulusReceipts::default());
         let goal_service = Arc::new(crate::application::goal_service::GoalService::new(
             goals.clone(),
             event_bus.clone(),
@@ -2970,13 +3276,20 @@ mod workflow_run_tests {
         .with_goals(goal_service)
         .with_workflow_execution_control(workflows.clone())
         .with_workflow_execution(starts.clone())
-        .with_workflow_repository(workflow_repository.clone());
+        .with_workflow_repository(workflow_repository.clone())
+        .with_inline_specs(
+            ephemeral.clone(),
+            receipts.clone(),
+            Some("https://myzaru.com".to_string()),
+        );
         Harness {
             service,
             workflows,
             starts,
             goals,
             workflow_repository,
+            ephemeral,
+            receipts,
         }
     }
 
@@ -3022,6 +3335,23 @@ mod workflow_run_tests {
 
         fn created(&self) -> usize {
             self.starts.requests.lock().unwrap().len()
+        }
+
+        /// `aegis.workflow.run` as a workload's attested session calls it.
+        async fn workload_run(
+            &self,
+            mut args: Value,
+            initiator: &crate::domain::workload_identity_exchange::WorkloadInitiator,
+            workload: &UserIdentity,
+        ) -> Value {
+            let mut scope = TenantScope::new(TenantId::consumer(), workload.identity_kind.clone());
+            scope.workload = Some(initiator.clone());
+            direct(
+                self.service
+                    .invoke_aegis_workflow_run_tool(&mut args, &zaru_free(), Some(workload), &scope)
+                    .await
+                    .unwrap(),
+            )
         }
 
         /// The built-in `transcribe-audio`, as its template reads, visible
@@ -3226,6 +3556,231 @@ mod workflow_run_tests {
         );
         assert!(answer.get("execution_id").is_none(), "{answer}");
         assert_eq!(h.created(), 0, "an execution was created for a refused run");
+    }
+
+    // AEGIS ADR-173, Update of 2026-12-20 (U1 to U4; DEC-173 clauses 9 to
+    // 12): an inline spec on `aegis.workflow.run`, where Carbon Forge
+    // dispatches over its attested session.
+
+    use crate::application::stimulus_router::{
+        EphemeralRefusal, EphemeralVersion, EphemeralWorkflowVersions, InMemoryStimulusReceipts,
+        ReceiptKey, StimulusReceipts, MAX_SPEC_BYTES,
+    };
+
+    const SHA: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    const SPEC: &str = "{\"kind\":\"Workflow\",\"metadata\":{\"name\":\"ci\"}}";
+
+    fn inline(key: &str) -> Value {
+        json!({
+            "spec": SPEC,
+            "name": format!("repos/site/ci@{SHA}"),
+            "source": "carbon-forge",
+            "idempotency_key": key,
+            "input": {"trees": {"site": "tree-1"}},
+        })
+    }
+
+    fn a_workload() -> (
+        crate::domain::workload_identity_exchange::WorkloadInitiator,
+        UserIdentity,
+    ) {
+        let initiator = crate::domain::workload_identity_exchange::WorkloadInitiator {
+            binding: crate::domain::workload_identity_exchange::MachineTokenBinding {
+                id: uuid::Uuid::new_v4(),
+                revision: 2,
+            },
+            issuer: uuid::Uuid::new_v4(),
+            src: json!({"lane": "w-api/inline-spec"}),
+        };
+        let sub = initiator.subject(&TenantId::consumer());
+        let identity = initiator.identity(&sub, &TenantId::consumer());
+        (initiator, identity)
+    }
+
+    /// U1, U4: `{spec, name}` registers the spec as the version its name
+    /// gives, starts that version by its id, and answers the version and
+    /// the run's page.
+    #[tokio::test]
+    async fn an_inline_spec_registers_its_version_starts_it_and_answers_it() {
+        let h = harness();
+        let answer = h.workflow_run(inline("k1")).await;
+        assert_eq!(answer["status"], "started", "{answer}");
+        assert_eq!(
+            answer["workflow"],
+            format!("repos/site/ci@{SHA}"),
+            "{answer}"
+        );
+        let execution = answer["execution_id"].as_str().expect("an execution");
+        assert_eq!(
+            answer["html_url"],
+            format!("https://myzaru.com/dashboard/executions/{execution}?type=workflow"),
+            "{answer}"
+        );
+        let registered = h.ephemeral.registered.lock().unwrap().clone();
+        assert_eq!(
+            registered,
+            vec![(
+                TenantId::for_consumer_user(OWNER).unwrap(),
+                OWNER.to_string(),
+                SPEC.to_string(),
+                "repos/site/ci".to_string(),
+                SHA.to_string(),
+            )]
+        );
+        let requests = h.starts.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].workflow_id, EPHEMERAL_ID);
+        assert_eq!(requests[0].version, None);
+        assert_eq!(requests[0].input["trees"], json!({"site": "tree-1"}));
+    }
+
+    /// U4: a run by name answers the version it started and its page.
+    #[tokio::test]
+    async fn a_named_run_answers_its_version_and_page() {
+        let h = harness();
+        let answer = h
+            .workflow_run(json!({"name": "email-outreach", "version": "1.2.0"}))
+            .await;
+        assert_eq!(answer["workflow"], "email-outreach@1.2.0", "{answer}");
+        assert!(answer["html_url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("https://myzaru.com/dashboard/executions/")));
+        assert!(h.ephemeral.registered.lock().unwrap().is_empty());
+    }
+
+    /// U1: `version` beside `spec`, a name without its sha256, an empty
+    /// spec and one over 256 KiB are refused; nothing is registered or
+    /// started.
+    #[tokio::test]
+    async fn a_malformed_inline_spec_is_refused_before_anything_starts() {
+        let h = harness();
+        let calls = [
+            json!({"spec": SPEC, "name": format!("repos/site/ci@{SHA}"), "version": "1.0.0"}),
+            json!({"spec": SPEC, "name": "repos/site/ci"}),
+            json!({"spec": SPEC, "name": format!("repos/site/ci@{}", SHA.to_uppercase())}),
+            json!({"spec": SPEC, "name": format!("repos/site/ci@{}", &SHA[1..])}),
+            json!({"spec": SPEC, "name": format!("@{SHA}")}),
+            json!({"spec": "", "name": format!("repos/site/ci@{SHA}")}),
+            json!({"spec": "x".repeat(MAX_SPEC_BYTES + 1), "name": format!("repos/site/ci@{SHA}")}),
+        ];
+        for (i, args) in calls.into_iter().enumerate() {
+            let answer = h.workflow_run(args).await;
+            assert_eq!(answer["code"], "invalid_run", "case {i}: {answer}");
+            assert!(answer["error"].is_string(), "case {i}: {answer}");
+            assert!(answer.get("execution_id").is_none(), "case {i}: {answer}");
+        }
+        assert!(h.ephemeral.registered.lock().unwrap().is_empty());
+        assert_eq!(h.created(), 0);
+    }
+
+    /// U1 (D2, D3, D5): the registration's refusals answer their code and
+    /// sentence, and start nothing.
+    #[tokio::test]
+    async fn the_registrations_refusals_answer_their_sentences_and_start_nothing() {
+        let h = harness();
+        let cases = [
+            (
+                EphemeralRefusal::Invalid("missing field `spec` at line 1 column 41".to_string()),
+                "invalid_spec",
+                "missing field `spec` at line 1 column 41".to_string(),
+            ),
+            (
+                EphemeralRefusal::Conflict {
+                    name: "repos/site/ci".to_string(),
+                    version: SHA.to_string(),
+                },
+                "ephemeral_version_conflict",
+                format!(
+                    "The workflow version 'repos/site/ci@{SHA}' is already registered with other bytes; an ephemeral version never changes."
+                ),
+            ),
+            (
+                EphemeralRefusal::NameTaken {
+                    name: "repos/site/ci".to_string(),
+                },
+                "name_taken",
+                "The name 'repos/site/ci' belongs to a registered workflow; an inline spec cannot run under it."
+                    .to_string(),
+            ),
+        ];
+        for (i, (refusal, code, sentence)) in cases.into_iter().enumerate() {
+            *h.ephemeral.refuse.lock().unwrap() = Some(refusal);
+            let answer = h.workflow_run(inline(&format!("k{i}"))).await;
+            assert_eq!(answer["code"], code, "case {i}: {answer}");
+            assert_eq!(answer["error"], sentence, "case {i}: {answer}");
+        }
+        assert_eq!(h.created(), 0);
+    }
+
+    /// U2: under a workload's session the version is registered for the
+    /// workload, and its run records the workload; no person is mapped.
+    #[tokio::test]
+    async fn an_inline_spec_under_a_workload_registers_and_runs_as_the_workload() {
+        let h = harness();
+        let (initiator, workload) = a_workload();
+        let answer = h.workload_run(inline("k1"), &initiator, &workload).await;
+        assert_eq!(answer["status"], "started", "{answer}");
+        let registered = h.ephemeral.registered.lock().unwrap().clone();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].0, TenantId::consumer());
+        assert_eq!(registered[0].1, workload.sub);
+        let requests = h.starts.requests.lock().unwrap();
+        assert_eq!(requests[0].workload_initiator, Some(initiator));
+    }
+
+    /// U3: one run per (tenant, source, key): a repeat answers the first
+    /// run and starts and registers nothing more; another source is
+    /// another key.
+    #[tokio::test]
+    async fn a_repeated_key_answers_its_first_run_and_starts_nothing() {
+        let h = harness();
+        let first = h.workflow_run(inline("k1")).await;
+        let again = h.workflow_run(inline("k1")).await;
+        assert_eq!(again["execution_id"], first["execution_id"], "{again}");
+        assert_eq!(again["workflow"], first["workflow"], "{again}");
+        assert_eq!(again["html_url"], first["html_url"], "{again}");
+        assert_eq!(again["status"], "started", "{again}");
+        assert_eq!(h.created(), 1);
+        assert_eq!(h.ephemeral.registered.lock().unwrap().len(), 1);
+
+        let mut other = inline("k1");
+        other["source"] = json!("github");
+        let elsewhere = h.workflow_run(other).await;
+        assert_ne!(elsewhere["execution_id"], first["execution_id"]);
+        assert_eq!(h.created(), 2);
+    }
+
+    /// U3: a key still starting answers `in_flight`; a call that started
+    /// nothing lets its key go; a key needs its source.
+    #[tokio::test]
+    async fn a_key_in_flight_is_refused_and_a_refused_call_lets_its_key_go() {
+        let h = harness();
+        let held = ReceiptKey {
+            tenant_id: TenantId::for_consumer_user(OWNER).unwrap(),
+            source: "carbon-forge".to_string(),
+            idempotency_key: "starting".to_string(),
+        };
+        h.receipts
+            .reserve(&held, crate::domain::shared_kernel::StimulusId::new())
+            .await
+            .unwrap();
+        let answer = h.workflow_run(inline("starting")).await;
+        assert_eq!(answer["code"], "in_flight", "{answer}");
+        assert_eq!(h.created(), 0);
+
+        *h.ephemeral.refuse.lock().unwrap() =
+            Some(EphemeralRefusal::Invalid("not a workflow".to_string()));
+        let refused = h.workflow_run(inline("k2")).await;
+        assert_eq!(refused["code"], "invalid_spec", "{refused}");
+        *h.ephemeral.refuse.lock().unwrap() = None;
+        let started = h.workflow_run(inline("k2")).await;
+        assert_eq!(started["status"], "started", "{started}");
+
+        let mut no_source = inline("k3");
+        no_source.as_object_mut().unwrap().remove("source");
+        let answer = h.workflow_run(no_source).await;
+        assert_eq!(answer["code"], "invalid_run", "{answer}");
+        assert_eq!(h.created(), 1);
     }
 }
 

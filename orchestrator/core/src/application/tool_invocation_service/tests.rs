@@ -874,6 +874,7 @@ impl StartWorkflowExecutionUseCase for TestStartWorkflowExecutionUseCase {
         }
         let started = crate::application::start_workflow_execution::StartedWorkflowExecution {
             execution_id: run.to_string(),
+            workflow: format!("{}@1.0.0", request.workflow_id),
             workflow_id: request.workflow_id,
             temporal_run_id: "temporal-run-id".to_string(),
             status: "started".to_string(),

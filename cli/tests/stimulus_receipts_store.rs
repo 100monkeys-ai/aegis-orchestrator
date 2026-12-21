@@ -9,7 +9,8 @@
 //! elsewhere the tests say they were skipped and pass.
 //!
 //! They cover: a key is held once per (tenant, source, key); a held key
-//! answers its stimulus and, once completed, its run; a released key is free
+//! answers its stimulus and, once completed, its run and the workflow
+//! version that run started (ADR-173 D7); a released key is free
 //! again; a key older than 24 hours is free again; and two reservations of
 //! one key at once hold it once.
 
@@ -100,15 +101,20 @@ async fn a_key_is_held_once_and_answers_its_stimulus_then_its_run() {
         receipts.reserve(&k, StimulusId::new()).await.unwrap(),
         Reservation::Held {
             stimulus_id: first,
-            workflow_execution_id: None
+            workflow_execution_id: None,
+            workflow: None,
         }
     );
-    receipts.complete(&k, "run-1").await.unwrap();
+    receipts
+        .complete(&k, "run-1", "deploy-site@1.0.0")
+        .await
+        .unwrap();
     assert_eq!(
         receipts.reserve(&k, StimulusId::new()).await.unwrap(),
         Reservation::Held {
             stimulus_id: first,
-            workflow_execution_id: Some("run-1".to_string())
+            workflow_execution_id: Some("run-1".to_string()),
+            workflow: Some("deploy-site@1.0.0".to_string()),
         }
     );
     for other in [
@@ -146,7 +152,10 @@ async fn a_released_key_and_a_key_past_24_hours_are_free_again() {
 
     let old = key("acme", "carbon-forge", "old");
     receipts.reserve(&old, StimulusId::new()).await.unwrap();
-    receipts.complete(&old, "run-old").await.unwrap();
+    receipts
+        .complete(&old, "run-old", "deploy-site@1.0.0")
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE stimulus_receipts SET received_at = now() - interval '24 hours 1 second' \
          WHERE idempotency_key = 'old'",
@@ -163,7 +172,8 @@ async fn a_released_key_and_a_key_past_24_hours_are_free_again() {
         receipts.reserve(&old, StimulusId::new()).await.unwrap(),
         Reservation::Held {
             stimulus_id: again,
-            workflow_execution_id: None
+            workflow_execution_id: None,
+            workflow: None,
         }
     );
     db.remove().await;

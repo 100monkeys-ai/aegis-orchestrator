@@ -1,7 +1,8 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! The stimulus router's deterministic route (ADR-021), against the
-//! contract agreed with Carbon Forge (ADR-0216 D2).
+//! contract agreed with Carbon Forge (ADR-0216 D2), and its inline specs
+//! (ADR-173).
 
 use super::*;
 use crate::application::start_workflow_execution::StartedWorkflowExecution;
@@ -30,6 +31,11 @@ impl StartWorkflowExecutionUseCase for Workflows {
         }
         let execution_id = uuid::Uuid::new_v4().to_string();
         let workflow_id = request.workflow_id.clone();
+        let workflow = format!(
+            "{}@{}",
+            request.workflow_id,
+            request.version.as_deref().unwrap_or("1.0.0")
+        );
         self.started.lock().await.push((
             tenant_id.clone(),
             request,
@@ -38,9 +44,52 @@ impl StartWorkflowExecutionUseCase for Workflows {
         Ok(StartedWorkflowExecution {
             execution_id,
             workflow_id,
+            workflow,
             temporal_run_id: String::new(),
             status: "running".to_string(),
             started_at: chrono::Utc::now(),
+        })
+    }
+}
+
+/// The id the ephemeral version registered here answers.
+const EPHEMERAL_ID: &str = "7c1b6d1e-6a43-4f35-9d6e-0f6b6f4d2a11";
+
+/// A registration the mock saw: tenant, name, version, sha256 and registrant.
+type Registered = (TenantId, String, String, String, String);
+
+/// Registers nothing real: records each inline spec and the person it was
+/// sent by, and answers the version, or the refusal it is told to give.
+#[derive(Default)]
+struct Ephemeral {
+    registered: Mutex<Vec<Registered>>,
+    refuse: Mutex<Option<EphemeralRefusal>>,
+}
+
+#[async_trait]
+impl EphemeralWorkflowVersions for Ephemeral {
+    async fn register_ephemeral(
+        &self,
+        tenant: &TenantId,
+        person: &UserIdentity,
+        spec: &str,
+        name: &str,
+        version: &str,
+    ) -> Result<EphemeralVersion, EphemeralRefusal> {
+        if let Some(refusal) = self.refuse.lock().await.clone() {
+            return Err(refusal);
+        }
+        self.registered.lock().await.push((
+            tenant.clone(),
+            person.sub.clone(),
+            spec.to_string(),
+            name.to_string(),
+            version.to_string(),
+        ));
+        Ok(EphemeralVersion {
+            workflow_id: EPHEMERAL_ID.to_string(),
+            name: name.to_string(),
+            version: version.to_string(),
         })
     }
 }
@@ -49,19 +98,23 @@ struct Fixture {
     router: StimulusRouter,
     receipts: Arc<InMemoryStimulusReceipts>,
     workflows: Arc<Workflows>,
+    ephemeral: Arc<Ephemeral>,
 }
 
 fn fixture() -> Fixture {
     let receipts = Arc::new(InMemoryStimulusReceipts::default());
     let workflows = Arc::new(Workflows::default());
+    let ephemeral = Arc::new(Ephemeral::default());
     Fixture {
         router: StimulusRouter::new(
             receipts.clone(),
             workflows.clone(),
+            ephemeral.clone(),
             Some("https://myzaru.com".to_string()),
         ),
         receipts,
         workflows,
+        ephemeral,
     }
 }
 
@@ -148,7 +201,7 @@ async fn a_stimulus_starts_its_workflow_as_the_tokens_person() {
 async fn a_route_with_a_version_starts_that_version() {
     let f = fixture();
     let mut s = stimulus("k1");
-    s.route.workflow = "deploy-site@1.2.0".to_string();
+    s.route.workflow = Some("deploy-site@1.2.0".to_string());
     accepted(f.router.route(&tenant("acme"), &person(), s).await);
     let started = f.workflows.started.lock().await;
     assert_eq!(started[0].1.workflow_id, "deploy-site");
@@ -302,7 +355,7 @@ async fn an_incomplete_stimulus_is_refused() {
         |s| s.source = "Carbon Forge".to_string(),
         |s| s.idempotency_key = String::new(),
         |s| s.idempotency_key = "k".repeat(MAX_IDEMPOTENCY_KEY_LEN + 1),
-        |s| s.route.workflow = "@1.0.0".to_string(),
+        |s| s.route.workflow = Some("@1.0.0".to_string()),
     ];
     for (i, spoil) in cases.iter().enumerate() {
         let mut s = stimulus(&format!("k{i}"));
@@ -341,6 +394,7 @@ async fn with_no_web_origin_the_answer_names_no_page() {
     let router = StimulusRouter::new(
         Arc::new(InMemoryStimulusReceipts::default()),
         Arc::new(Workflows::default()),
+        Arc::new(Ephemeral::default()),
         None,
     );
     let receipt = accepted(
@@ -349,4 +403,239 @@ async fn with_no_web_origin_the_answer_names_no_page() {
             .await,
     );
     assert_eq!(receipt.html_url, None);
+}
+
+// ADR-173: an inline spec on the route.
+
+/// The sha256 an inline spec's name carries (Carbon SCM R12.5).
+const SHA: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+/// The manifest an inline spec carries, as Carbon Forge sends it.
+const SPEC: &str = "{\"kind\":\"Workflow\",\"metadata\":{\"name\":\"ci\"}}";
+
+fn spec_stimulus(key: &str) -> StimulusRequest {
+    serde_json::from_value(json!({
+        "source": "carbon-forge",
+        "idempotency_key": key,
+        "route": {"spec": SPEC, "name": format!("repos/site/ci@{SHA}")},
+        "content": {
+            "event": {"kind": "lane.updated"},
+            "input": {},
+            "trees": {"site": "tree-1"},
+            "proposed": false,
+        },
+    }))
+    .unwrap()
+}
+
+/// D1, D2, D4, D7: `{spec, name}` registers the spec's bytes as the
+/// version the name gives, for the token's person, starts that version by
+/// its id, and answers it.
+#[tokio::test]
+async fn an_inline_spec_registers_its_version_and_starts_it_as_the_tokens_person() {
+    let f = fixture();
+    let receipt = accepted(
+        f.router
+            .route(&tenant("acme"), &person(), spec_stimulus("k1"))
+            .await,
+    );
+    let registered = f.ephemeral.registered.lock().await;
+    assert_eq!(
+        *registered,
+        vec![(
+            tenant("acme"),
+            "person-1".to_string(),
+            SPEC.to_string(),
+            "repos/site/ci".to_string(),
+            SHA.to_string(),
+        )]
+    );
+    let started = f.workflows.started.lock().await;
+    assert_eq!(started.len(), 1);
+    let (in_tenant, request, as_person) = &started[0];
+    assert_eq!(in_tenant, &tenant("acme"));
+    assert_eq!(request.workflow_id, EPHEMERAL_ID);
+    assert_eq!(request.version, None);
+    assert_eq!(as_person.as_deref(), Some("person-1"));
+    assert_eq!(
+        receipt.workflow.as_deref(),
+        Some(format!("repos/site/ci@{SHA}").as_str())
+    );
+}
+
+/// D7: the `{workflow}` route answers the version it started.
+#[tokio::test]
+async fn a_named_route_answers_the_version_it_started() {
+    let f = fixture();
+    let receipt = accepted(
+        f.router
+            .route(&tenant("acme"), &person(), stimulus("k1"))
+            .await,
+    );
+    assert_eq!(receipt.workflow.as_deref(), Some("deploy-site@1.0.0"));
+    assert!(f.ephemeral.registered.lock().await.is_empty());
+}
+
+/// D7: a repeated key answers the first answer, `workflow` included, and
+/// registers and starts nothing more.
+#[tokio::test]
+async fn a_repeated_inline_spec_key_answers_the_first_run_and_registers_nothing_more() {
+    let f = fixture();
+    let first = accepted(
+        f.router
+            .route(&tenant("acme"), &person(), spec_stimulus("k1"))
+            .await,
+    );
+    let again = f
+        .router
+        .route(&tenant("acme"), &person(), spec_stimulus("k1"))
+        .await;
+    assert_eq!(again, Ok(StimulusAnswer::Repeated(first)));
+    assert_eq!(f.ephemeral.registered.lock().await.len(), 1);
+    assert_eq!(f.workflows.started.lock().await.len(), 1);
+}
+
+/// D1: any other shape of route is refused 400, and registers and starts
+/// nothing.
+#[tokio::test]
+async fn a_route_of_any_other_shape_is_refused() {
+    let f = fixture();
+    let routes = [
+        json!({"workflow": "deploy-site", "spec": SPEC, "name": format!("repos/site/ci@{SHA}")}),
+        json!({"spec": SPEC}),
+        json!({"name": format!("repos/site/ci@{SHA}")}),
+        json!({"spec": SPEC, "name": "repos/site/ci"}),
+        json!({"spec": SPEC, "name": format!("repos/site/ci@{}", SHA.to_uppercase())}),
+        json!({"spec": SPEC, "name": format!("repos/site/ci@{}", &SHA[1..])}),
+        json!({"spec": SPEC, "name": format!("@{SHA}")}),
+        json!({"spec": "", "name": format!("repos/site/ci@{SHA}")}),
+        json!({"spec": "x".repeat(MAX_SPEC_BYTES + 1), "name": format!("repos/site/ci@{SHA}")}),
+        json!({}),
+    ];
+    for (i, route) in routes.into_iter().enumerate() {
+        let s: StimulusRequest = serde_json::from_value(json!({
+            "source": "carbon-forge",
+            "idempotency_key": format!("k{i}"),
+            "route": route,
+        }))
+        .unwrap();
+        let refused = f
+            .router
+            .route(&tenant("acme"), &person(), s)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (refused.status, refused.error),
+            (400, "invalid_stimulus"),
+            "case {i}: {}",
+            refused.reason
+        );
+    }
+    assert!(f.ephemeral.registered.lock().await.is_empty());
+    assert!(f.workflows.started.lock().await.is_empty());
+}
+
+/// A route naming a field beyond the contract is not read.
+#[test]
+fn a_route_with_another_field_is_not_read() {
+    let body = json!({
+        "source": "carbon-forge",
+        "idempotency_key": "k1",
+        "route": {"spec": SPEC, "name": format!("repos/site/ci@{SHA}"), "person": "x"},
+    });
+    assert!(serde_json::from_value::<StimulusRequest>(body).is_err());
+}
+
+/// D3: a spec the parser refuses answers 422 `invalid_spec` with the
+/// parser's sentence verbatim, starts nothing, and lets its key go.
+#[tokio::test]
+async fn an_invalid_spec_is_refused_with_the_parsers_sentence_and_lets_its_key_go() {
+    let f = fixture();
+    *f.ephemeral.refuse.lock().await = Some(EphemeralRefusal::Invalid(
+        "missing field `spec` at line 1 column 41".to_string(),
+    ));
+    let refused = f
+        .router
+        .route(&tenant("acme"), &person(), spec_stimulus("k1"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused,
+        StimulusRefusal {
+            status: 422,
+            error: "invalid_spec",
+            reason: "missing field `spec` at line 1 column 41".to_string(),
+        }
+    );
+    assert!(f.workflows.started.lock().await.is_empty());
+    *f.ephemeral.refuse.lock().await = None;
+    accepted(
+        f.router
+            .route(&tenant("acme"), &person(), spec_stimulus("k1"))
+            .await,
+    );
+}
+
+/// D2, D5: other bytes under a registered version, and an inline spec under
+/// a registered workflow's name, are refused 409 with their sentences and
+/// start nothing.
+#[tokio::test]
+async fn a_changed_version_and_a_taken_name_are_refused() {
+    let f = fixture();
+    let cases = [
+        (
+            EphemeralRefusal::Conflict {
+                name: "repos/site/ci".to_string(),
+                version: SHA.to_string(),
+            },
+            "ephemeral_version_conflict",
+            format!(
+                "The workflow version 'repos/site/ci@{SHA}' is already registered with other bytes; an ephemeral version never changes."
+            ),
+        ),
+        (
+            EphemeralRefusal::NameTaken {
+                name: "repos/site/ci".to_string(),
+            },
+            "name_taken",
+            "The name 'repos/site/ci' belongs to a registered workflow; an inline spec cannot run under it."
+                .to_string(),
+        ),
+    ];
+    for (i, (refusal, error, reason)) in cases.into_iter().enumerate() {
+        *f.ephemeral.refuse.lock().await = Some(refusal);
+        let refused = f
+            .router
+            .route(&tenant("acme"), &person(), spec_stimulus(&format!("k{i}")))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            StimulusRefusal {
+                status: 409,
+                error,
+                reason,
+            },
+            "case {i}"
+        );
+    }
+    assert!(f.workflows.started.lock().await.is_empty());
+}
+
+/// D8: a proposed inline spec is refused before anything is registered.
+#[tokio::test]
+async fn a_proposed_inline_spec_is_refused_and_registers_nothing() {
+    let f = fixture();
+    let mut s = spec_stimulus("k1");
+    s.content.proposed = true;
+    let refused = f
+        .router
+        .route(&tenant("acme"), &person(), s)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.error),
+        (422, "proposed_run_not_supported")
+    );
+    assert!(f.ephemeral.registered.lock().await.is_empty());
 }

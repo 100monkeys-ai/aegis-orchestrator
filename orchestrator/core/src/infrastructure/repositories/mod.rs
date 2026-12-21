@@ -754,15 +754,23 @@ impl ExecutionRepository for InMemoryExecutionRepository {
     }
 }
 
+/// An ephemeral version's key: tenant, name and version (ADR-173 D2).
+type EphemeralKey = (TenantId, String, String);
+
 #[derive(Clone)]
 pub struct InMemoryWorkflowRepository {
     workflows: Arc<RwLock<HashMap<TenantId, HashMap<WorkflowId, Workflow>>>>,
+    /// Ephemeral versions, apart from the named workflows: no read by name
+    /// or list sees them; a read by id does.
+    ephemeral:
+        Arc<RwLock<HashMap<EphemeralKey, crate::domain::repository::EphemeralWorkflowVersion>>>,
 }
 
 impl InMemoryWorkflowRepository {
     pub fn new() -> Self {
         Self {
             workflows: Arc::new(RwLock::new(HashMap::new())),
+            ephemeral: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -775,6 +783,57 @@ impl Default for InMemoryWorkflowRepository {
 
 #[async_trait]
 impl WorkflowRepository for InMemoryWorkflowRepository {
+    async fn find_ephemeral_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+        version: &str,
+    ) -> Result<Option<crate::domain::repository::EphemeralWorkflowVersion>, RepositoryError> {
+        Ok(self
+            .ephemeral
+            .read()
+            .unwrap()
+            .get(&(tenant_id.clone(), name.to_string(), version.to_string()))
+            .cloned())
+    }
+
+    async fn ephemeral_name_exists(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+    ) -> Result<bool, RepositoryError> {
+        Ok(self
+            .ephemeral
+            .read()
+            .unwrap()
+            .keys()
+            .any(|(tenant, held, _)| tenant == tenant_id && held == name))
+    }
+
+    async fn save_ephemeral_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        version: &crate::domain::repository::EphemeralWorkflowVersion,
+    ) -> Result<crate::domain::repository::EphemeralWorkflowVersion, RepositoryError> {
+        let key = (
+            tenant_id.clone(),
+            version.workflow.metadata.name.clone(),
+            version
+                .workflow
+                .metadata
+                .version
+                .clone()
+                .unwrap_or_default(),
+        );
+        Ok(self
+            .ephemeral
+            .write()
+            .unwrap()
+            .entry(key)
+            .or_insert_with(|| version.clone())
+            .clone())
+    }
+
     async fn save_for_tenant(
         &self,
         tenant_id: &TenantId,
@@ -793,11 +852,21 @@ impl WorkflowRepository for InMemoryWorkflowRepository {
         tenant_id: &TenantId,
         id: WorkflowId,
     ) -> Result<Option<Workflow>, RepositoryError> {
-        let workflows = self.workflows.read().unwrap();
-        Ok(workflows
-            .get(tenant_id)
-            .and_then(|tenant_workflows| tenant_workflows.get(&id))
-            .cloned())
+        let found = {
+            let workflows = self.workflows.read().unwrap();
+            workflows
+                .get(tenant_id)
+                .and_then(|tenant_workflows| tenant_workflows.get(&id))
+                .cloned()
+        };
+        Ok(found.or_else(|| {
+            self.ephemeral
+                .read()
+                .unwrap()
+                .iter()
+                .find(|((tenant, _, _), version)| tenant == tenant_id && version.workflow.id == id)
+                .map(|(_, version)| version.workflow.clone())
+        }))
     }
 
     async fn find_by_name_for_tenant(

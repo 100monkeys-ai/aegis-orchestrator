@@ -19,6 +19,13 @@
 //!
 //! The workflow's input is the content without `proposed`: `{event, input,
 //! trees}`.
+//!
+//! An inline spec (AEGIS ADR-173): `route` is exactly one of `{workflow}`
+//! or `{spec, name}`. `spec` is a manifest's text and `name` is `<tree
+//! path>/<pipeline>@<sha256>`. The spec's bytes are registered as the
+//! ephemeral version `<name>@<sha256>` for the token's person, once (D1 to
+//! D4), and that version is started. Either shape's 202 names the version
+//! it started as `workflow`, and so does every repeat of its key (D7).
 
 use std::sync::Arc;
 
@@ -52,11 +59,111 @@ pub struct StimulusRequest {
     pub content: StimulusContent,
 }
 
-/// Where the stimulus goes: a registered workflow, `<name>[@<version>]`.
-#[derive(Debug, Clone, Deserialize)]
+/// The longest inline spec accepted, in bytes (ADR-173 D1).
+pub const MAX_SPEC_BYTES: usize = 256 * 1024;
+
+/// Where the stimulus goes: a registered workflow, `{workflow:
+/// "<name>[@<version>]"}`, or an inline spec, `{spec, name}` (ADR-173 D1).
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StimulusRoute {
-    pub workflow: String,
+    #[serde(default)]
+    pub workflow: Option<String>,
+    #[serde(default)]
+    pub spec: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// A route of one of the two shapes ADR-173 D1 admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route<'a> {
+    /// A registered workflow, by name and optionally version.
+    Named {
+        name: &'a str,
+        version: Option<&'a str>,
+    },
+    /// An inline spec, under `<name>@<sha256>`.
+    Inline {
+        spec: &'a str,
+        name: &'a str,
+        version: &'a str,
+    },
+}
+
+/// The ephemeral version an inline spec was registered as, or already was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EphemeralVersion {
+    /// The version's id: the run starts it by id, the only read that sees it.
+    pub workflow_id: String,
+    pub name: String,
+    pub version: String,
+}
+
+/// Why an inline spec was not registered (ADR-173 D2, D3, D5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EphemeralRefusal {
+    /// The spec failed the parser or a registration check: its sentence,
+    /// verbatim.
+    Invalid(String),
+    /// The version is registered already, with other bytes.
+    Conflict { name: String, version: String },
+    /// A registered workflow holds the name.
+    NameTaken { name: String },
+    /// The registry could not be reached or written.
+    Unavailable(String),
+}
+
+impl EphemeralRefusal {
+    /// The refusal's code and sentence, as every surface answers them.
+    pub fn code_and_sentence(&self) -> (&'static str, String) {
+        let refusal = self.clone().into_refusal();
+        (refusal.error, refusal.reason)
+    }
+
+    fn into_refusal(self) -> StimulusRefusal {
+        match self {
+            Self::Invalid(sentence) => StimulusRefusal::new(422, "invalid_spec", sentence),
+            Self::Conflict { name, version } => StimulusRefusal::new(
+                409,
+                "ephemeral_version_conflict",
+                format!(
+                    "The workflow version '{name}@{version}' is already registered with other bytes; an ephemeral version never changes."
+                ),
+            ),
+            Self::NameTaken { name } => StimulusRefusal::new(
+                409,
+                "name_taken",
+                format!(
+                    "The name '{name}' belongs to a registered workflow; an inline spec cannot run under it."
+                ),
+            ),
+            Self::Unavailable(e) => {
+                tracing::warn!(error = %e, "an inline spec could not be registered");
+                StimulusRefusal::new(
+                    503,
+                    "registry_unavailable",
+                    "The stimulus was not accepted: its workflow version could not be registered. Send it again.",
+                )
+            }
+        }
+    }
+}
+
+/// Registers an inline spec's bytes as an ephemeral workflow version, once
+/// (ADR-173 D2 to D5).
+#[async_trait]
+pub trait EphemeralWorkflowVersions: Send + Sync {
+    /// Registers `spec` as `<name>@<version>` in `tenant`, for `person`;
+    /// the same bytes again answer the version already registered.
+    async fn register_ephemeral(
+        &self,
+        tenant: &TenantId,
+        person: &UserIdentity,
+        spec: &str,
+        name: &str,
+        version: &str,
+    ) -> Result<EphemeralVersion, EphemeralRefusal>;
 }
 
 /// What the stimulus carries into the run.
@@ -78,6 +185,9 @@ pub struct StimulusContent {
 pub struct StimulusReceipt {
     pub stimulus_id: StimulusId,
     pub workflow_execution_id: String,
+    /// The version the run started, `<name>@<version>` (ADR-173 D7);
+    /// absent only on a repeat of a key completed before it was recorded.
+    pub workflow: Option<String>,
     pub html_url: Option<String>,
 }
 
@@ -122,10 +232,12 @@ pub enum Reservation {
     /// The key is now held for this stimulus.
     Fresh,
     /// The key was held, within its 24 hours, by an earlier stimulus; the
-    /// execution is absent while that stimulus is still starting.
+    /// execution and the version it started are absent while that stimulus
+    /// is still starting.
     Held {
         stimulus_id: StimulusId,
         workflow_execution_id: Option<String>,
+        workflow: Option<String>,
     },
 }
 
@@ -139,8 +251,14 @@ pub trait StimulusReceipts: Send + Sync {
         key: &ReceiptKey,
         stimulus_id: StimulusId,
     ) -> anyhow::Result<Reservation>;
-    /// Records the execution the stimulus holding `key` started.
-    async fn complete(&self, key: &ReceiptKey, workflow_execution_id: &str) -> anyhow::Result<()>;
+    /// Records the execution the stimulus holding `key` started, and the
+    /// workflow version it started, `<name>@<version>`.
+    async fn complete(
+        &self,
+        key: &ReceiptKey,
+        workflow_execution_id: &str,
+        workflow: &str,
+    ) -> anyhow::Result<()>;
     /// Lets `key` go: the stimulus holding it started nothing.
     async fn release(&self, key: &ReceiptKey) -> anyhow::Result<()>;
 }
@@ -150,6 +268,7 @@ pub trait StimulusReceipts: Send + Sync {
 pub struct StimulusRouter {
     receipts: Arc<dyn StimulusReceipts>,
     workflows: Arc<dyn StartWorkflowExecutionUseCase>,
+    ephemeral: Arc<dyn EphemeralWorkflowVersions>,
     /// Zaru's web origin, for a run's page; absent where none is configured.
     web_origin: Option<String>,
 }
@@ -158,11 +277,13 @@ impl StimulusRouter {
     pub fn new(
         receipts: Arc<dyn StimulusReceipts>,
         workflows: Arc<dyn StartWorkflowExecutionUseCase>,
+        ephemeral: Arc<dyn EphemeralWorkflowVersions>,
         web_origin: Option<String>,
     ) -> Self {
         Self {
             receipts,
             workflows,
+            ephemeral,
             web_origin,
         }
     }
@@ -174,7 +295,7 @@ impl StimulusRouter {
         person: &UserIdentity,
         request: StimulusRequest,
     ) -> Result<StimulusAnswer, StimulusRefusal> {
-        validate(&request)?;
+        let route = validate(&request)?;
         if request.content.proposed {
             return Err(StimulusRefusal::new(
                 422,
@@ -197,10 +318,13 @@ impl StimulusRouter {
             Reservation::Held {
                 stimulus_id,
                 workflow_execution_id: Some(execution),
+                workflow,
             } => {
-                return Ok(StimulusAnswer::Repeated(
-                    self.receipt(stimulus_id, execution),
-                ));
+                return Ok(StimulusAnswer::Repeated(self.receipt(
+                    stimulus_id,
+                    execution,
+                    workflow,
+                )));
             }
             Reservation::Held { .. } => {
                 return Err(StimulusRefusal::new(
@@ -211,63 +335,103 @@ impl StimulusRouter {
             }
             Reservation::Fresh => {}
         }
-        let (name, version) = request.workflow_and_version();
         let input = serde_json::json!({
             "event": request.content.event,
             "input": request.content.input,
             "trees": request.content.trees,
         });
+        let (start, shown, inline) = match route {
+            Route::Named { name, version } => (
+                start_request(name, version, tenant, input),
+                request.route.workflow.clone().unwrap_or_default(),
+                None,
+            ),
+            Route::Inline {
+                spec,
+                name,
+                version,
+            } => {
+                let registered = match self
+                    .ephemeral
+                    .register_ephemeral(tenant, person, spec, name, version)
+                    .await
+                {
+                    Ok(registered) => registered,
+                    Err(refusal) => {
+                        self.release(&key).await;
+                        return Err(refusal.into_refusal());
+                    }
+                };
+                let shown = format!("{}@{}", registered.name, registered.version);
+                (
+                    start_request(&registered.workflow_id, None, tenant, input),
+                    shown.clone(),
+                    Some(shown),
+                )
+            }
+        };
         let started = match self
             .workflows
-            .start_execution_for_tenant(
-                tenant,
-                start_request(name, version, tenant, input),
-                Some(person),
-            )
+            .start_execution_for_tenant(tenant, start, Some(person))
             .await
         {
             Ok(started) => started,
             Err(e) => {
-                if let Err(released) = self.receipts.release(&key).await {
-                    tracing::warn!(error = %released, "could not let a stimulus key go");
-                }
+                self.release(&key).await;
                 return Err(StimulusRefusal::new(
                     422,
                     "workflow_not_started",
-                    format!(
-                        "The workflow '{}' was not started: {e}",
-                        request.route.workflow
-                    ),
+                    format!("The workflow '{shown}' was not started: {e}"),
                 ));
             }
         };
-        if let Err(e) = self.receipts.complete(&key, &started.execution_id).await {
+        // An ephemeral version is named by the route's name; a registered
+        // one by the version the start resolved.
+        let workflow = inline.unwrap_or(started.workflow);
+        if let Err(e) = self
+            .receipts
+            .complete(&key, &started.execution_id, &workflow)
+            .await
+        {
             tracing::warn!(error = %e, execution = %started.execution_id,
                 "a stimulus started its run but its receipt was not completed");
         }
-        Ok(StimulusAnswer::Accepted(
-            self.receipt(stimulus_id, started.execution_id),
-        ))
+        Ok(StimulusAnswer::Accepted(self.receipt(
+            stimulus_id,
+            started.execution_id,
+            Some(workflow),
+        )))
     }
 
-    fn receipt(&self, stimulus_id: StimulusId, workflow_execution_id: String) -> StimulusReceipt {
-        let html_url = self.web_origin.as_ref().map(|origin| {
-            format!(
-                "{}/dashboard/executions/{workflow_execution_id}?type=workflow",
-                origin.trim_end_matches('/')
-            )
-        });
+    /// Lets `key` go: its stimulus started nothing.
+    async fn release(&self, key: &ReceiptKey) {
+        if let Err(released) = self.receipts.release(key).await {
+            tracing::warn!(error = %released, "could not let a stimulus key go");
+        }
+    }
+
+    fn receipt(
+        &self,
+        stimulus_id: StimulusId,
+        workflow_execution_id: String,
+        workflow: Option<String>,
+    ) -> StimulusReceipt {
+        let html_url = self
+            .web_origin
+            .as_deref()
+            .map(|origin| run_page(origin, &workflow_execution_id));
         StimulusReceipt {
             stimulus_id,
             workflow_execution_id,
+            workflow,
             html_url,
         }
     }
 }
 
 /// A source is lowercase letters, digits and `-`; a key is 1 to 128
-/// characters; a route names a workflow.
-fn validate(request: &StimulusRequest) -> Result<(), StimulusRefusal> {
+/// characters; a route is one of ADR-173 D1's two shapes.
+fn validate(request: &StimulusRequest) -> Result<Route<'_>, StimulusRefusal> {
     let invalid = |reason: &str| Err(StimulusRefusal::new(400, "invalid_stimulus", reason));
     let source = &request.source;
     if source.is_empty()
@@ -282,11 +446,61 @@ fn validate(request: &StimulusRequest) -> Result<(), StimulusRefusal> {
     if key.is_empty() || key.chars().count() > MAX_IDEMPOTENCY_KEY_LEN {
         return invalid("`idempotency_key` must be 1 to 128 characters.");
     }
-    let (name, version) = request.workflow_and_version();
-    if name.trim().is_empty() || version.is_some_and(|v| v.trim().is_empty()) {
-        return invalid("`route.workflow` must name a workflow: `<name>` or `<name>@<version>`.");
+    let route = &request.route;
+    match (&route.workflow, &route.spec, &route.name) {
+        (Some(workflow), None, None) => {
+            let (name, version) = match workflow.split_once('@') {
+                Some((name, version)) => (name, Some(version)),
+                None => (workflow.as_str(), None),
+            };
+            if name.trim().is_empty() || version.is_some_and(|v| v.trim().is_empty()) {
+                return invalid(
+                    "`route.workflow` must name a workflow: `<name>` or `<name>@<version>`.",
+                );
+            }
+            Ok(Route::Named { name, version })
+        }
+        (None, Some(spec), Some(full)) => {
+            let (name, version) = inline_spec(spec, full)
+                .map_err(|reason| StimulusRefusal::new(400, "invalid_stimulus", reason))?;
+            Ok(Route::Inline {
+                spec,
+                name,
+                version,
+            })
+        }
+        _ => invalid("`route` must be exactly one of `{workflow}` or `{spec, name}`."),
     }
-    Ok(())
+}
+
+/// An inline spec's `spec` and `name` as ADR-173 D1 admits them: a
+/// manifest's text of 1 byte to 256 KiB, and `<tree path>/<pipeline>@<sha256>`
+/// split on its last `@`. Answers the name and version, or the sentence
+/// refusing them.
+pub fn inline_spec<'a>(spec: &str, full: &'a str) -> Result<(&'a str, &'a str), &'static str> {
+    if spec.is_empty() || spec.len() > MAX_SPEC_BYTES {
+        return Err("`spec` must be a manifest's text, 1 byte to 256 KiB.");
+    }
+    let (name, version) = full.rsplit_once('@').unwrap_or((full, ""));
+    if name.is_empty()
+        || version.len() != 64
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    {
+        return Err(
+            "`name` must be `<tree path>/<pipeline>@<sha256>`, the sha256 64 lowercase hex characters.",
+        );
+    }
+    Ok((name, version))
+}
+
+/// The page of a run, on Zaru's web origin.
+pub fn run_page(web_origin: &str, workflow_execution_id: &str) -> String {
+    format!(
+        "{}/dashboard/executions/{workflow_execution_id}?type=workflow",
+        web_origin.trim_end_matches('/')
+    )
 }
 
 fn unavailable(e: anyhow::Error) -> StimulusRefusal {
@@ -298,9 +512,14 @@ fn unavailable(e: anyhow::Error) -> StimulusRefusal {
     )
 }
 
-/// A receipt held in memory: its stimulus, its run once started, and when
-/// it was received.
-type HeldReceipt = (StimulusId, Option<String>, chrono::DateTime<chrono::Utc>);
+/// A receipt held in memory: its stimulus, its run and the version it
+/// started once started, and when it was received.
+type HeldReceipt = (
+    StimulusId,
+    Option<String>,
+    Option<String>,
+    chrono::DateTime<chrono::Utc>,
+);
 
 /// Receipts held in memory, for a node with no database and for tests.
 #[derive(Default)]
@@ -312,7 +531,7 @@ impl InMemoryStimulusReceipts {
     /// Ages `key`'s receipt by `hours`, as if it were held that much earlier.
     pub async fn age(&self, key: &ReceiptKey, hours: i64) {
         if let Some(entry) = self.held.lock().await.get_mut(key) {
-            entry.2 -= chrono::Duration::hours(hours);
+            entry.3 -= chrono::Duration::hours(hours);
         }
     }
 }
@@ -326,21 +545,28 @@ impl StimulusReceipts for InMemoryStimulusReceipts {
     ) -> anyhow::Result<Reservation> {
         let mut held = self.held.lock().await;
         let now = chrono::Utc::now();
-        if let Some((id, execution, at)) = held.get(key) {
+        if let Some((id, execution, workflow, at)) = held.get(key) {
             if now - *at < chrono::Duration::hours(RECEIPT_TTL_HOURS) {
                 return Ok(Reservation::Held {
                     stimulus_id: *id,
                     workflow_execution_id: execution.clone(),
+                    workflow: workflow.clone(),
                 });
             }
         }
-        held.insert(key.clone(), (stimulus_id, None, now));
+        held.insert(key.clone(), (stimulus_id, None, None, now));
         Ok(Reservation::Fresh)
     }
 
-    async fn complete(&self, key: &ReceiptKey, workflow_execution_id: &str) -> anyhow::Result<()> {
+    async fn complete(
+        &self,
+        key: &ReceiptKey,
+        workflow_execution_id: &str,
+        workflow: &str,
+    ) -> anyhow::Result<()> {
         if let Some(entry) = self.held.lock().await.get_mut(key) {
             entry.1 = Some(workflow_execution_id.to_string());
+            entry.2 = Some(workflow.to_string());
         }
         Ok(())
     }
@@ -348,16 +574,6 @@ impl StimulusReceipts for InMemoryStimulusReceipts {
     async fn release(&self, key: &ReceiptKey) -> anyhow::Result<()> {
         self.held.lock().await.remove(key);
         Ok(())
-    }
-}
-
-impl StimulusRequest {
-    /// Splits `route.workflow` into its name and optional version.
-    pub fn workflow_and_version(&self) -> (&str, Option<&str>) {
-        match self.route.workflow.split_once('@') {
-            Some((name, version)) => (name, Some(version)),
-            None => (self.route.workflow.as_str(), None),
-        }
     }
 }
 

@@ -38,18 +38,23 @@
 
 use crate::application::agent::AgentLifecycleService;
 use crate::application::ports::WorkflowEnginePort;
+use crate::application::stimulus_router::{
+    EphemeralRefusal, EphemeralVersion, EphemeralWorkflowVersions,
+};
 use crate::application::temporal_mapper::DEFAULT_WORKFLOW_VERSION;
 use crate::domain::agent::AgentId;
-use crate::domain::repository::WorkflowRepository;
+use crate::domain::iam::UserIdentity;
+use crate::domain::repository::{EphemeralWorkflowVersion, WorkflowRepository};
 use crate::domain::runtime_registry::StandardRuntimeRegistry;
 use crate::domain::tenant::TenantId;
 use crate::domain::vision::{ImageGenerationModels, NO_IMAGE_GENERATION_MODEL};
 use crate::domain::workflow::{check_registration_consent, RegistrationConsent};
-use crate::domain::workflow::{ActionNeed, StateKind, WorkflowScope};
+use crate::domain::workflow::{ActionNeed, StateKind, Workflow, WorkflowId, WorkflowScope};
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::workflow_parser::WorkflowParser;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::info;
@@ -179,39 +184,38 @@ impl StandardRegisterWorkflowUseCase {
     }
 }
 
-#[async_trait]
-impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
-    async fn register_workflow_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        yaml_manifest: &str,
-        force: bool,
-        scope: WorkflowScope,
-        consent: &RegistrationConsent,
-    ) -> Result<RegisteredWorkflow> {
-        info!("Registering workflow from manifest (force={force})");
+/// A store read during registration failed: the manifest may be sound, so
+/// an inline spec is told the registry was unavailable, never that it is
+/// invalid. Shown as the sentence it carries.
+#[derive(Debug)]
+struct RegistryReadFailed(String);
 
-        // Step 1: Parse YAML → Workflow domain aggregate
-        let mut workflow = WorkflowParser::parse_yaml(yaml_manifest)
-            .map_err(|e| anyhow::anyhow!("Failed to parse workflow YAML manifest: {e}"))?;
+impl std::fmt::Display for RegistryReadFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
-        // Step 1a: registering a version that runs calls `unattended` is the
-        // consent to them, by the tenant's authority and with each warning
+impl StandardRegisterWorkflowUseCase {
+    /// Every registration-time check of a parsed manifest, the named route's
+    /// and an inline spec's alike (AEGIS ADR-173 D3).
+    fn check_manifest(&self, workflow: &mut Workflow, consent: &RegistrationConsent) -> Result<()> {
+        // Registering a version that runs calls `unattended` is the consent
+        // to them, by the tenant's authority and with each warning
         // acknowledged (AEGIS ADR-164, Update of 2026-12-16, item 3).
-        check_registration_consent(&workflow, consent)?;
+        check_registration_consent(workflow, consent)?;
 
-        // Step 1b: a model step's `model:<class>/<name>` image becomes the
-        // registry's pinned image before anything is stored or sent to the
-        // worker, so the step container and its ContainerRunStarted event name
-        // the digest that runs (ADR-143 M3, M7).
+        // A model step's `model:<class>/<name>` image becomes the registry's
+        // pinned image before anything is stored or sent to the worker, so
+        // the step container and its ContainerRunStarted event name the
+        // digest that runs (ADR-143 M3, M7).
         workflow
             .resolve_model_images(self.runtime_registry.as_deref())
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-        // Step 1c: an action that needs an image generation model registers
-        // only on a node that has one (ADR-143 I5). The manifest cannot say
-        // what the node holds, so this is the registration's check, not the
-        // parse's.
+        // An action that needs an image generation model registers only on
+        // a node that has one (ADR-143 I5). The manifest cannot say what the
+        // node holds, so this is the registration's check, not the parse's.
         let needs_image_model = workflow.spec.states.values().any(|state| {
             matches!(
                 &state.kind,
@@ -244,6 +248,147 @@ impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Every judge reference, resolved to its agent id before the workflow
+    /// is mapped or registered. A judge is named by its name or by its agent
+    /// id; the worker is given the id, the only form ValidateWithJudges
+    /// takes (AEGIS security-audits/015 §7). This fails deterministically
+    /// instead of surfacing a runtime "judge agent not found" error later.
+    async fn resolve_judges(
+        &self,
+        tenant_id: &TenantId,
+        workflow: &Workflow,
+    ) -> Result<HashMap<String, AgentId>> {
+        let workflow_name = &workflow.metadata.name;
+        let judge_references = workflow.referenced_judge_agents();
+        let mut judge_ids: HashMap<String, AgentId> = HashMap::new();
+        if judge_references.is_empty() {
+            return Ok(judge_ids);
+        }
+        let mut missing_judges = Vec::new();
+        for judge_ref in judge_references {
+            let judge_id = self
+                .resolve_judge(tenant_id, &judge_ref)
+                .await
+                .with_context(|| {
+                    RegistryReadFailed(format!(
+                        "Failed to resolve judge agent '{judge_ref}' in workflow '{workflow_name}'"
+                    ))
+                })?;
+            match judge_id {
+                Some(id) => {
+                    judge_ids.insert(judge_ref, id);
+                }
+                None => missing_judges.push(judge_ref),
+            }
+        }
+        if !missing_judges.is_empty() {
+            anyhow::bail!(
+                "Workflow '{workflow_name}' references missing judge agents: {}",
+                missing_judges.join(", ")
+            );
+        }
+        Ok(judge_ids)
+    }
+
+    /// The worker's definition of `workflow`, through the anti-corruption
+    /// layer, with every agent, judge and pre-execution validator named by
+    /// its agent id.
+    async fn temporal_definition(
+        &self,
+        tenant_id: &TenantId,
+        workflow: &Workflow,
+        judge_ids: &HashMap<String, AgentId>,
+    ) -> Result<crate::application::temporal_mapper::TemporalWorkflowDefinition> {
+        let mut temporal_definition =
+            crate::application::temporal_mapper::TemporalWorkflowMapper::to_temporal_definition(
+                workflow, tenant_id,
+            )
+            .context("Failed to map workflow to Temporal definition")?;
+
+        // Agent name references become UUIDs in all Agent states. Workflow
+        // YAML references agents by human-readable name (e.g. `agent:
+        // coder`); the Temporal worker and gRPC ExecuteAgent handler require
+        // a UUID. Resolving at deploy time gives a clear error message rather
+        // than a silent runtime failure.
+        for (state_name, state) in temporal_definition.states.iter_mut() {
+            if state.kind == "Agent" {
+                if let Some(ref name) = state.agent.clone() {
+                    // Skip Handlebars template expressions — resolved at execution time
+                    if name.contains("{{") {
+                        continue;
+                    }
+                    if uuid::Uuid::parse_str(name).is_err() {
+                        let agent_id = self
+                            .agent_service
+                            .lookup_agent_visible_for_tenant(tenant_id, name)
+                            .await
+                            .with_context(|| {
+                                RegistryReadFailed(format!(
+                                    "Failed to resolve agent '{name}' in state '{state_name}'"
+                                ))
+                            })?
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Agent '{name}' referenced in state '{state_name}' not found; \
+                                     deploy the agent before registering this workflow"
+                                )
+                            })?;
+                        state.agent = Some(agent_id.0.to_string());
+                    }
+                }
+            }
+        }
+
+        // Every judge, and every pre-execution validator, which the worker
+        // also runs through ValidateWithJudges, reaches the worker as its
+        // agent id.
+        for state in temporal_definition.states.values_mut() {
+            if let Some(validator) = state.pre_execution_validator.as_mut() {
+                if let Some(id) = judge_ids.get(validator.as_str()) {
+                    *validator = id.0.to_string();
+                }
+            }
+            for judge in state
+                .judges
+                .iter_mut()
+                .flatten()
+                .chain(state.judges_for_parallel.iter_mut().flatten())
+            {
+                if let Some(id) = judge_ids.get(&judge.agent_id) {
+                    judge.agent_id = id.0.to_string();
+                }
+            }
+        }
+        Ok(temporal_definition)
+    }
+
+    /// The workflow engine, once connected.
+    async fn engine(&self) -> Result<Arc<dyn WorkflowEnginePort>> {
+        let lock = self.workflow_engine.read().await;
+        lock.clone()
+            .ok_or_else(|| anyhow::anyhow!("Workflow engine not connected yet"))
+    }
+}
+
+#[async_trait]
+impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
+    async fn register_workflow_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        yaml_manifest: &str,
+        force: bool,
+        scope: WorkflowScope,
+        consent: &RegistrationConsent,
+    ) -> Result<RegisteredWorkflow> {
+        info!("Registering workflow from manifest (force={force})");
+
+        // Step 1: Parse YAML → Workflow domain aggregate
+        let mut workflow = WorkflowParser::parse_yaml(yaml_manifest)
+            .map_err(|e| anyhow::anyhow!("Failed to parse workflow YAML manifest: {e}"))?;
+        self.check_manifest(&mut workflow, consent)?;
 
         // Set scope and tenant_id on the aggregate before any persistence or
         // serialization. The caller supplies the authoritative scope; the parsed
@@ -257,42 +402,21 @@ impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
             .clone()
             .unwrap_or_else(|| DEFAULT_WORKFLOW_VERSION.to_string());
 
-        // Step 1a: Ensure every judge reference already exists before we try to
-        // map or register the workflow, and resolve each to its agent id. A
-        // judge is named by its name or by its agent id; the worker is given
-        // the id, the only form ValidateWithJudges takes (AEGIS
-        // security-audits/015 §7). This fails deterministically instead of
-        // surfacing a runtime "judge agent not found" error later.
-        let judge_references = workflow.referenced_judge_agents();
-        let mut judge_ids: HashMap<String, AgentId> = HashMap::new();
-        if !judge_references.is_empty() {
-            let mut missing_judges = Vec::new();
-            for judge_ref in judge_references {
-                let judge_id = self
-                    .resolve_judge(tenant_id, &judge_ref)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "Failed to resolve judge agent '{judge_ref}' in workflow '{workflow_name}'"
-                        )
-                    })?;
-                match judge_id {
-                    Some(id) => {
-                        judge_ids.insert(judge_ref, id);
-                    }
-                    None => missing_judges.push(judge_ref),
-                }
-            }
-
-            if !missing_judges.is_empty() {
-                anyhow::bail!(
-                    "Workflow '{workflow_name}' references missing judge agents: {}",
-                    missing_judges.join(", ")
-                );
-            }
+        // AEGIS ADR-173 D5: a name an inline spec's ephemeral versions use
+        // is never a registered workflow's.
+        if self
+            .workflow_repository
+            .ephemeral_name_exists(tenant_id, &workflow_name)
+            .await?
+        {
+            anyhow::bail!(
+                "The name '{workflow_name}' belongs to an inline spec's ephemeral versions; a registered workflow cannot take it."
+            );
         }
 
-        // Step 1b: Check for existing version if force=false
+        let judge_ids = self.resolve_judges(tenant_id, &workflow).await?;
+
+        // Check for existing version if force=false
         if let Some(existing) = self
             .workflow_repository
             .find_by_name_for_tenant(tenant_id, &workflow_name)
@@ -314,72 +438,13 @@ impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
         let workflow_id = workflow.id.to_string();
 
         // Step 2: Map to Temporal definition via anti-corruption layer
-        let mut temporal_definition =
-            crate::application::temporal_mapper::TemporalWorkflowMapper::to_temporal_definition(
-                &workflow, tenant_id,
-            )
-            .context("Failed to map workflow to Temporal definition")?;
-
-        // Step 2b: Resolve agent name references → UUIDs in all Agent states.
-        // Workflow YAML references agents by human-readable name (e.g. `agent: coder`);
-        // the Temporal worker and gRPC ExecuteAgent handler require a UUID. Resolving
-        // at deploy time gives a clear error message rather than a silent runtime failure.
-        for (state_name, state) in temporal_definition.states.iter_mut() {
-            if state.kind == "Agent" {
-                if let Some(ref name) = state.agent.clone() {
-                    // Skip Handlebars template expressions — resolved at execution time
-                    if name.contains("{{") {
-                        continue;
-                    }
-                    if uuid::Uuid::parse_str(name).is_err() {
-                        let agent_id = self
-                            .agent_service
-                            .lookup_agent_visible_for_tenant(tenant_id, name)
-                            .await
-                            .with_context(|| {
-                                format!("Failed to resolve agent '{name}' in state '{state_name}'")
-                            })?
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "Agent '{name}' referenced in state '{state_name}' not found; \
-                                     deploy the agent before registering this workflow"
-                                )
-                            })?;
-                        state.agent = Some(agent_id.0.to_string());
-                    }
-                }
-            }
-        }
-
-        // Step 2c: every judge, and every pre-execution validator, which the
-        // worker also runs through ValidateWithJudges, reaches the worker as
-        // its agent id.
-        for state in temporal_definition.states.values_mut() {
-            if let Some(validator) = state.pre_execution_validator.as_mut() {
-                if let Some(id) = judge_ids.get(validator.as_str()) {
-                    *validator = id.0.to_string();
-                }
-            }
-            for judge in state
-                .judges
-                .iter_mut()
-                .flatten()
-                .chain(state.judges_for_parallel.iter_mut().flatten())
-            {
-                if let Some(id) = judge_ids.get(&judge.agent_id) {
-                    judge.agent_id = id.0.to_string();
-                }
-            }
-        }
+        let temporal_definition = self
+            .temporal_definition(tenant_id, &workflow, &judge_ids)
+            .await?;
 
         // Step 3: Register with Temporal via HTTP to TypeScript worker
-        let engine = {
-            let lock = self.workflow_engine.read().await;
-            lock.clone()
-                .ok_or_else(|| anyhow::anyhow!("Workflow engine not connected yet"))?
-        };
-
-        engine
+        self.engine()
+            .await?
             .register_workflow(&temporal_definition)
             .await
             .context("Failed to register workflow with Temporal server")?;
@@ -420,6 +485,102 @@ impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
             status: "registered".to_string(),
             registered_at: chrono::Utc::now(),
         })
+    }
+}
+
+/// An inline spec's registration (AEGIS ADR-173 D2 to D5): the name kept
+/// from registered workflows, the version's bytes never changed, the
+/// manifest held to every check the named route holds it to, and the bytes
+/// stored as they came. No `WorkflowRegistered` is published: an ephemeral
+/// version is no workflow a tenant registered.
+#[async_trait]
+impl EphemeralWorkflowVersions for StandardRegisterWorkflowUseCase {
+    async fn register_ephemeral(
+        &self,
+        tenant_id: &TenantId,
+        person: &UserIdentity,
+        spec: &str,
+        name: &str,
+        version: &str,
+    ) -> std::result::Result<EphemeralVersion, EphemeralRefusal> {
+        let unavailable = |e: &dyn std::fmt::Display| EphemeralRefusal::Unavailable(e.to_string());
+        // A check's refusal is the spec's; a store that could not be read
+        // is not.
+        let refused = |e: anyhow::Error| match e.downcast_ref::<RegistryReadFailed>() {
+            Some(_) => EphemeralRefusal::Unavailable(format!("{e:#}")),
+            None => EphemeralRefusal::Invalid(e.to_string()),
+        };
+        let answer = |workflow_id: WorkflowId| EphemeralVersion {
+            workflow_id: workflow_id.to_string(),
+            name: name.to_string(),
+            version: version.to_string(),
+        };
+        let conflict = || EphemeralRefusal::Conflict {
+            name: name.to_string(),
+            version: version.to_string(),
+        };
+        let repository = &self.workflow_repository;
+        if repository
+            .find_by_name_for_tenant(tenant_id, name)
+            .await
+            .map_err(|e| unavailable(&e))?
+            .is_some()
+        {
+            return Err(EphemeralRefusal::NameTaken {
+                name: name.to_string(),
+            });
+        }
+        let content_sha256 = hex::encode(Sha256::digest(spec.as_bytes()));
+        if let Some(held) = repository
+            .find_ephemeral_for_tenant(tenant_id, name, version)
+            .await
+            .map_err(|e| unavailable(&e))?
+        {
+            if held.content_sha256 != content_sha256 {
+                return Err(conflict());
+            }
+            return Ok(answer(held.workflow.id));
+        }
+
+        let mut workflow = WorkflowParser::parse_yaml(spec)
+            .map_err(|e| EphemeralRefusal::Invalid(e.to_string()))?;
+        self.check_manifest(&mut workflow, &RegistrationConsent::default())
+            .map_err(refused)?;
+        workflow.scope = WorkflowScope::Tenant;
+        workflow.tenant_id = tenant_id.clone();
+        workflow.metadata.name = name.to_string();
+        workflow.metadata.version = Some(version.to_string());
+        let judge_ids = self
+            .resolve_judges(tenant_id, &workflow)
+            .await
+            .map_err(refused)?;
+        let temporal_definition = self
+            .temporal_definition(tenant_id, &workflow, &judge_ids)
+            .await
+            .map_err(refused)?;
+        self.engine()
+            .await
+            .map_err(|e| unavailable(&e))?
+            .register_workflow(&temporal_definition)
+            .await
+            .map_err(|e| unavailable(&format!("{e:#}")))?;
+        let stored = repository
+            .save_ephemeral_for_tenant(
+                tenant_id,
+                &EphemeralWorkflowVersion {
+                    workflow,
+                    source: spec.to_string(),
+                    content_sha256: content_sha256.clone(),
+                    registered_by: person.sub.clone(),
+                },
+            )
+            .await
+            .map_err(|e| unavailable(&e))?;
+        if stored.content_sha256 != content_sha256 {
+            return Err(conflict());
+        }
+        info!(workflow = %name, version = %version, "Registered an inline spec's ephemeral version");
+        Ok(answer(stored.workflow.id))
     }
 }
 
@@ -1624,5 +1785,259 @@ spec:
             .await
             .expect("nothing in it generates an image");
         assert_eq!(engine.calls().len(), 1);
+    }
+
+    // AEGIS ADR-173: an inline spec registered as an ephemeral version.
+
+    use crate::application::stimulus_router::{EphemeralRefusal, EphemeralWorkflowVersions};
+    use sha2::{Digest, Sha256};
+
+    const EPHEMERAL_NAME: &str = "repos/site/ci";
+
+    fn sha256_hex(text: &str) -> String {
+        hex::encode(Sha256::digest(text.as_bytes()))
+    }
+
+    fn sender(sub: &str) -> crate::domain::iam::UserIdentity {
+        crate::domain::iam::UserIdentity {
+            sub: sub.to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::Pro,
+                tenant_id: TenantId::default(),
+            },
+        }
+    }
+
+    fn ephemeral_service(
+        repo: Arc<InMemoryWorkflowRepository>,
+        engine: Arc<RecordingEngine>,
+    ) -> StandardRegisterWorkflowUseCase {
+        StandardRegisterWorkflowUseCase::new(
+            repo,
+            Arc::new(tokio::sync::RwLock::new(Some(engine))),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        )
+    }
+
+    /// D2, D4: the first dispatch registers one ephemeral version holding
+    /// the spec's exact bytes, their sha256 and its sender, under the name
+    /// and version the route gives; the same bytes again register nothing
+    /// new; other bytes under that version are refused, and nothing changes.
+    #[tokio::test]
+    async fn an_inline_spec_registers_one_ephemeral_version_holding_its_bytes() {
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let engine = Arc::new(RecordingEngine::new());
+        let service = ephemeral_service(repo.clone(), engine.clone());
+        let tenant = TenantId::consumer();
+        let version = sha256_hex(VALID_WORKFLOW_YAML);
+
+        let first = service
+            .register_ephemeral(
+                &tenant,
+                &sender("person-1"),
+                VALID_WORKFLOW_YAML,
+                EPHEMERAL_NAME,
+                &version,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.name, EPHEMERAL_NAME);
+        assert_eq!(first.version, version);
+        let calls = engine.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, EPHEMERAL_NAME);
+        assert_eq!(calls[0].version, version);
+        assert_eq!(calls[0].workflow_id, first.workflow_id);
+
+        let stored = repo
+            .find_ephemeral_for_tenant(&tenant, EPHEMERAL_NAME, &version)
+            .await
+            .unwrap()
+            .expect("the ephemeral version is stored");
+        assert_eq!(stored.source, VALID_WORKFLOW_YAML);
+        assert_eq!(stored.content_sha256, sha256_hex(VALID_WORKFLOW_YAML));
+        assert_eq!(stored.registered_by, "person-1");
+        assert_eq!(stored.workflow.id.to_string(), first.workflow_id);
+        assert_eq!(stored.workflow.metadata.name, EPHEMERAL_NAME);
+        assert_eq!(
+            stored.workflow.metadata.version.as_deref(),
+            Some(version.as_str())
+        );
+
+        let again = service
+            .register_ephemeral(
+                &tenant,
+                &sender("person-2"),
+                VALID_WORKFLOW_YAML,
+                EPHEMERAL_NAME,
+                &version,
+            )
+            .await
+            .unwrap();
+        assert_eq!(again, first);
+        assert_eq!(
+            engine.calls().len(),
+            1,
+            "the same bytes register nothing new"
+        );
+
+        let other_bytes = format!("{VALID_WORKFLOW_YAML}# another line\n");
+        let refused = service
+            .register_ephemeral(
+                &tenant,
+                &sender("person-1"),
+                &other_bytes,
+                EPHEMERAL_NAME,
+                &version,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            EphemeralRefusal::Conflict {
+                name: EPHEMERAL_NAME.to_string(),
+                version: version.clone(),
+            }
+        );
+        assert_eq!(engine.calls().len(), 1);
+        let unchanged = repo
+            .find_ephemeral_for_tenant(&tenant, EPHEMERAL_NAME, &version)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.source, VALID_WORKFLOW_YAML);
+    }
+
+    /// D5, D6: a named read never sees an ephemeral version; a read by its
+    /// id, as an execution's, does.
+    #[tokio::test]
+    async fn named_reads_never_see_an_ephemeral_version() {
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let engine = Arc::new(RecordingEngine::new());
+        let service = ephemeral_service(repo.clone(), engine);
+        let tenant = TenantId::consumer();
+        let version = sha256_hex(VALID_WORKFLOW_YAML);
+        let registered = service
+            .register_ephemeral(
+                &tenant,
+                &sender("person-1"),
+                VALID_WORKFLOW_YAML,
+                EPHEMERAL_NAME,
+                &version,
+            )
+            .await
+            .unwrap();
+        assert!(repo
+            .find_by_name_for_tenant(&tenant, EPHEMERAL_NAME)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(repo
+            .find_by_name_and_version_for_tenant(&tenant, EPHEMERAL_NAME, &version)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(repo
+            .resolve_by_name_and_version(&tenant, EPHEMERAL_NAME, &version)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(repo
+            .list_by_name_for_tenant(&tenant, EPHEMERAL_NAME)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(repo.list_all_for_tenant(&tenant).await.unwrap().is_empty());
+        let id = WorkflowId(uuid::Uuid::parse_str(&registered.workflow_id).unwrap());
+        assert!(repo
+            .find_by_id_for_tenant(&tenant, id)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    /// D3: a spec the parser refuses is refused with the parser's sentence,
+    /// verbatim, and nothing is registered or stored.
+    #[tokio::test]
+    async fn an_inline_spec_the_parser_refuses_is_refused_with_its_sentence() {
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let engine = Arc::new(RecordingEngine::new());
+        let service = ephemeral_service(repo.clone(), engine.clone());
+        let tenant = TenantId::consumer();
+        let spec = "kind: Workflow\nmetadata:\n  name: ci\n";
+        let sentence = WorkflowParser::parse_yaml(spec).unwrap_err().to_string();
+        let refused = service
+            .register_ephemeral(
+                &tenant,
+                &sender("person-1"),
+                spec,
+                EPHEMERAL_NAME,
+                &sha256_hex(spec),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused, EphemeralRefusal::Invalid(sentence));
+        assert!(engine.calls().is_empty());
+        assert!(repo
+            .find_ephemeral_for_tenant(&tenant, EPHEMERAL_NAME, &sha256_hex(spec))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// D5: an inline spec cannot take a registered workflow's name, and a
+    /// workflow cannot be registered under a name ephemeral versions use.
+    #[tokio::test]
+    async fn an_inline_spec_and_a_registered_workflow_never_share_a_name() {
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let engine = Arc::new(RecordingEngine::new());
+        let service = ephemeral_service(repo.clone(), engine);
+        let tenant = TenantId::consumer();
+        service
+            .register_workflow(VALID_WORKFLOW_YAML, false)
+            .await
+            .unwrap();
+        let refused = service
+            .register_ephemeral(
+                &tenant,
+                &sender("person-1"),
+                VALID_WORKFLOW_YAML,
+                "registration-test-workflow",
+                &sha256_hex(VALID_WORKFLOW_YAML),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            EphemeralRefusal::NameTaken {
+                name: "registration-test-workflow".to_string(),
+            }
+        );
+
+        service
+            .register_ephemeral(
+                &tenant,
+                &sender("person-1"),
+                VALID_WORKFLOW_YAML,
+                "deploy-site",
+                &sha256_hex(VALID_WORKFLOW_YAML),
+            )
+            .await
+            .unwrap();
+        let named = VALID_WORKFLOW_YAML.replace("registration-test-workflow", "deploy-site");
+        let error = service
+            .register_workflow(&named, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "The name 'deploy-site' belongs to an inline spec's ephemeral versions; a registered workflow cannot take it."
+        );
     }
 }

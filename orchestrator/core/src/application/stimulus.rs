@@ -972,6 +972,7 @@ mod tests {
             Ok(StartedWorkflowExecution {
                 execution_id: self.response_execution_id.clone(),
                 workflow_id: request.workflow_id.clone(),
+                workflow: format!("{}@1.0.0", request.workflow_id),
                 temporal_run_id: "temporal-run".to_string(),
                 status: "running".to_string(),
                 started_at: Utc::now(),

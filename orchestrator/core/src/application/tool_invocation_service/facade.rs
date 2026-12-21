@@ -275,6 +275,7 @@ impl ToolInvocationService {
             register_workflow_use_case: None,
             validation_service: None,
             workflow_repository: None,
+            inline_specs: None,
             agent_repository: None,
             global_scope_audit: None,
             team_repo: None,
@@ -811,6 +812,22 @@ impl ToolInvocationService {
     ) -> Self {
         self.register_workflow_use_case = Some(register_workflow_use_case);
         self.validation_service = Some(validation_service);
+        self
+    }
+
+    /// An inline spec's registration, the receipts of idempotency keys, and
+    /// Zaru's web origin, for `aegis.workflow.run` (AEGIS ADR-173 U1 to U4).
+    pub fn with_inline_specs(
+        mut self,
+        ephemeral: Arc<dyn crate::application::stimulus_router::EphemeralWorkflowVersions>,
+        receipts: Arc<dyn crate::application::stimulus_router::StimulusReceipts>,
+        web_origin: Option<String>,
+    ) -> Self {
+        self.inline_specs = Some(InlineSpecs {
+            ephemeral,
+            receipts,
+            web_origin,
+        });
         self
     }
 

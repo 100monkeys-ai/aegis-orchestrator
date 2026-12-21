@@ -2041,7 +2041,19 @@ impl ToolRouter {
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "Name of the workflow to execute."
+                    "description": "Name of the workflow to execute. With `spec`, the inline spec's name: `<tree path>/<pipeline>@<sha256>`."
+                },
+                "spec": {
+                    "type": "string",
+                    "description": "Optional: a workflow manifest's text (YAML or JSON), run as the ephemeral version `name` gives, registered once from its exact bytes. Not with `version`."
+                },
+                "source": {
+                    "type": "string",
+                    "description": "Optional, with `idempotency_key`: the system the call comes from, 1 to 64 lowercase letters, digits and '-'."
+                },
+                "idempotency_key": {
+                    "type": "string",
+                    "description": "Optional, with `source`: 1 to 128 characters. One run is started per (source, key) for 24 hours; a repeat answers that run."
                 },
                 "intent": {
                     "type": "string",

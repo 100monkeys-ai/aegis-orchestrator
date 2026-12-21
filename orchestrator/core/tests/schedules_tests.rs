@@ -1045,6 +1045,7 @@ impl StartWorkflowExecutionUseCase for RecordingWorkflowStarts {
             .push((tenant_id.clone(), request, identity.cloned()));
         Ok(StartedWorkflowExecution {
             execution_id: uuid::Uuid::new_v4().to_string(),
+            workflow: format!("{workflow_id}@1.0.0"),
             workflow_id,
             temporal_run_id: "run".into(),
             status: "running".into(),

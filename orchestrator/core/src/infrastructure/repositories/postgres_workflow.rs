@@ -44,7 +44,7 @@
 //! ```
 
 use crate::domain::repository::{
-    RepositoryError, StatusFilter, WorkflowListing, WorkflowRepository,
+    EphemeralWorkflowVersion, RepositoryError, StatusFilter, WorkflowListing, WorkflowRepository,
 };
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{Workflow, WorkflowId, WorkflowScope, WorkflowStatus};
@@ -161,6 +161,142 @@ impl PostgresWorkflowRepository {
 
 #[async_trait]
 impl WorkflowRepository for PostgresWorkflowRepository {
+    async fn find_ephemeral_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+        version: &str,
+    ) -> Result<Option<EphemeralWorkflowVersion>, RepositoryError> {
+        let row = sqlx::query(&format!(
+            r#"
+            SELECT {WORKFLOW_COLUMNS}, yaml_source, content_sha256, registered_by
+            FROM workflows
+            WHERE ephemeral AND tenant_id = $1 AND name = $2 AND version = $3
+            "#
+        ))
+        .bind(tenant_id.as_str())
+        .bind(name)
+        .bind(version)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        row.as_ref()
+            .map(|row| {
+                let column = |name: &str| {
+                    row.try_get::<String, _>(name)
+                        .map_err(|e| RepositoryError::Database(e.to_string()))
+                };
+                Ok(EphemeralWorkflowVersion {
+                    workflow: workflow_of_row(row)?,
+                    source: column("yaml_source")?,
+                    content_sha256: column("content_sha256")?,
+                    registered_by: column("registered_by")?,
+                })
+            })
+            .transpose()
+    }
+
+    async fn ephemeral_name_exists(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+    ) -> Result<bool, RepositoryError> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM workflows WHERE ephemeral AND tenant_id = $1 AND name = $2)",
+        )
+        .bind(tenant_id.as_str())
+        .bind(name)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))
+    }
+
+    /// One transaction: the row, unless `name@version` is held already, and
+    /// the worker's definition beside it; then the version held is read
+    /// back, so the first bytes stored under a version win.
+    async fn save_ephemeral_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        version: &EphemeralWorkflowVersion,
+    ) -> Result<EphemeralWorkflowVersion, RepositoryError> {
+        let workflow = &version.workflow;
+        let name = &workflow.metadata.name;
+        let number = workflow.metadata.version.clone().unwrap_or_default();
+        let definition_json = serde_json::to_value(workflow)
+            .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
+        let temporal_def =
+            crate::application::temporal_mapper::TemporalWorkflowMapper::to_temporal_definition(
+                workflow, tenant_id,
+            )
+            .map_err(|e| {
+                RepositoryError::Serialization(format!("Failed to map temporal definition: {e}"))
+            })?;
+        let temporal_def_json = serde_json::to_value(temporal_def).map_err(|e| {
+            RepositoryError::Serialization(format!("Failed to serialize temporal definition: {e}"))
+        })?;
+        let mut tx =
+            self.pool.begin().await.map_err(|e| {
+                RepositoryError::Database(format!("Failed to begin transaction: {e}"))
+            })?;
+        let inserted = sqlx::query(
+            r#"
+            INSERT INTO workflows (id, tenant_id, name, version, scope, description, yaml_source,
+                                   domain_json, temporal_def_json, status, updated_at,
+                                   ephemeral, content_sha256, registered_by)
+            VALUES ($1, $2, $3, $4, 'tenant', $5, $6, $7, $8, 'active', NOW(), true, $9, $10)
+            ON CONFLICT (tenant_id, name, version, scope) DO NOTHING
+            "#,
+        )
+        .bind(workflow.id.0)
+        .bind(tenant_id.as_str())
+        .bind(name)
+        .bind(&number)
+        .bind(&workflow.metadata.description)
+        .bind(&version.source)
+        .bind(&definition_json)
+        .bind(&temporal_def_json)
+        .bind(&version.content_sha256)
+        .bind(&version.registered_by)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RepositoryError::Database(format!("Failed to save to workflows: {e}")))?
+        .rows_affected();
+        if inserted == 1 {
+            sqlx::query(
+                r#"
+                INSERT INTO workflow_definitions (workflow_id, tenant_id, name, version, scope, definition, definition_hash, registered_at)
+                VALUES ($1, $2, $3, $4, 'tenant', $5, $6, NOW())
+                ON CONFLICT (tenant_id, name, version, scope) DO UPDATE SET
+                    workflow_id = EXCLUDED.workflow_id,
+                    definition = EXCLUDED.definition,
+                    definition_hash = EXCLUDED.definition_hash,
+                    registered_at = NOW()
+                "#,
+            )
+            .bind(workflow.id.0)
+            .bind(tenant_id.as_str())
+            .bind(name)
+            .bind(&number)
+            .bind(&temporal_def_json)
+            .bind(Self::compute_hash(&temporal_def_json))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                RepositoryError::Database(format!("Failed to save to workflow_definitions: {e}"))
+            })?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| RepositoryError::Database(format!("Failed to commit workflow: {e}")))?;
+        self.find_ephemeral_for_tenant(tenant_id, name, &number)
+            .await?
+            .ok_or_else(|| {
+                RepositoryError::Database(format!(
+                    "the ephemeral version '{name}@{number}' was not found after it was stored"
+                ))
+            })
+    }
+
     async fn save_for_tenant(
         &self,
         tenant_id: &TenantId,
@@ -342,7 +478,7 @@ impl WorkflowRepository for PostgresWorkflowRepository {
                 r#"
                 SELECT {WORKFLOW_COLUMNS}
                 FROM workflows
-                WHERE name = $2 AND status = 'active'
+                WHERE NOT ephemeral AND name = $2 AND status = 'active'
                   AND (tenant_id = $1 OR (scope = 'global' AND tenant_id = 'aegis-system'))
                 ORDER BY
                   CASE WHEN tenant_id = $1 THEN 0 ELSE 1 END,
@@ -368,7 +504,7 @@ impl WorkflowRepository for PostgresWorkflowRepository {
                 r#"
                 SELECT {WORKFLOW_COLUMNS}
                 FROM workflows
-                WHERE name = $2 AND version = $3
+                WHERE NOT ephemeral AND name = $2 AND version = $3
                   AND (tenant_id = $1 OR (scope = 'global' AND tenant_id = 'aegis-system'))
                 ORDER BY CASE WHEN tenant_id = $1 THEN 0 ELSE 1 END
                 LIMIT 1
@@ -390,7 +526,7 @@ impl WorkflowRepository for PostgresWorkflowRepository {
                 r#"
                 SELECT {WORKFLOW_COLUMNS}
                 FROM workflows
-                WHERE name = $2
+                WHERE NOT ephemeral AND name = $2
                   AND (tenant_id = $1 OR (scope = 'global' AND tenant_id = 'aegis-system'))
                 ORDER BY created_at DESC
                 "#
@@ -426,7 +562,7 @@ impl WorkflowRepository for PostgresWorkflowRepository {
                         r#"
                         SELECT {WORKFLOW_COLUMNS}
                         FROM workflows
-                        WHERE ($1 = 'all' OR status = $1)
+                        WHERE NOT ephemeral AND ($1 = 'all' OR status = $1)
                         ORDER BY tenant_id ASC, name ASC, created_at DESC
                         "#
                     ),
@@ -440,7 +576,7 @@ impl WorkflowRepository for PostgresWorkflowRepository {
                         r#"
                         SELECT {WORKFLOW_COLUMNS}
                         FROM workflows
-                        WHERE scope = 'global' AND ($1 = 'all' OR status = $1)
+                        WHERE NOT ephemeral AND scope = 'global' AND ($1 = 'all' OR status = $1)
                         ORDER BY name ASC, created_at DESC
                         "#
                     ),
@@ -454,7 +590,7 @@ impl WorkflowRepository for PostgresWorkflowRepository {
                         r#"
                         SELECT {WORKFLOW_COLUMNS}
                         FROM workflows
-                        WHERE ((tenant_id = $1)
+                        WHERE NOT ephemeral AND ((tenant_id = $1)
                                OR (scope = 'global' AND tenant_id = 'aegis-system'))
                           AND ($2 = 'all' OR status = $2)
                         ORDER BY name ASC, created_at DESC
@@ -470,7 +606,7 @@ impl WorkflowRepository for PostgresWorkflowRepository {
                         r#"
                         SELECT {WORKFLOW_COLUMNS}
                         FROM workflows
-                        WHERE tenant_id = $1 AND ($2 = 'all' OR status = $2)
+                        WHERE NOT ephemeral AND tenant_id = $1 AND ($2 = 'all' OR status = $2)
                         ORDER BY name ASC, created_at DESC
                         "#
                     ),
@@ -522,7 +658,7 @@ impl WorkflowRepository for PostgresWorkflowRepository {
                 r#"
                 SELECT {WORKFLOW_COLUMNS}
                 FROM workflows
-                WHERE name = $1 AND status = 'active'
+                WHERE NOT ephemeral AND name = $1 AND status = 'active'
                   AND (
                       (scope = 'tenant' AND tenant_id = $2)
                       OR (scope = 'global' AND tenant_id = 'aegis-system')
@@ -553,7 +689,7 @@ impl WorkflowRepository for PostgresWorkflowRepository {
                 r#"
                 SELECT {WORKFLOW_COLUMNS}
                 FROM workflows
-                WHERE name = $1 AND version = $2
+                WHERE NOT ephemeral AND name = $1 AND version = $2
                   AND (
                       (scope = 'tenant' AND tenant_id = $3)
                       OR (scope = 'global' AND tenant_id = 'aegis-system')

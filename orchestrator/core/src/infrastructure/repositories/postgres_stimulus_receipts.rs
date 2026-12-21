@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! The stimulus router's receipts in PostgreSQL (`stimulus_receipts`,
 //! migration 096): one per (tenant, source, key), held for 24 hours by the
-//! database clock.
+//! database clock, with the workflow version its run started (migration
+//! 107, AEGIS ADR-173 D7).
 
 use async_trait::async_trait;
 use sqlx::postgres::PgPool;
@@ -38,6 +39,7 @@ impl StimulusReceipts for PostgresStimulusReceipts {
              ON CONFLICT (tenant_id, source, idempotency_key) DO UPDATE \
                SET stimulus_id = EXCLUDED.stimulus_id, \
                    workflow_execution_id = NULL, \
+                   workflow = NULL, \
                    received_at = EXCLUDED.received_at \
                WHERE stimulus_receipts.received_at <= now() - make_interval(hours => $5) \
              RETURNING stimulus_id",
@@ -52,30 +54,38 @@ impl StimulusReceipts for PostgresStimulusReceipts {
         if taken.is_some() {
             return Ok(Reservation::Fresh);
         }
-        let (held, execution): (uuid::Uuid, Option<String>) = sqlx::query_as(
-            "SELECT stimulus_id, workflow_execution_id FROM stimulus_receipts \
+        let (held, execution, workflow): (uuid::Uuid, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT stimulus_id, workflow_execution_id, workflow FROM stimulus_receipts \
              WHERE tenant_id = $1 AND source = $2 AND idempotency_key = $3",
-        )
-        .bind(key.tenant_id.as_str())
-        .bind(&key.source)
-        .bind(&key.idempotency_key)
-        .fetch_one(&self.pool)
-        .await?;
+            )
+            .bind(key.tenant_id.as_str())
+            .bind(&key.source)
+            .bind(&key.idempotency_key)
+            .fetch_one(&self.pool)
+            .await?;
         Ok(Reservation::Held {
             stimulus_id: StimulusId(held),
             workflow_execution_id: execution,
+            workflow,
         })
     }
 
-    async fn complete(&self, key: &ReceiptKey, workflow_execution_id: &str) -> anyhow::Result<()> {
+    async fn complete(
+        &self,
+        key: &ReceiptKey,
+        workflow_execution_id: &str,
+        workflow: &str,
+    ) -> anyhow::Result<()> {
         sqlx::query(
-            "UPDATE stimulus_receipts SET workflow_execution_id = $4 \
+            "UPDATE stimulus_receipts SET workflow_execution_id = $4, workflow = $5 \
              WHERE tenant_id = $1 AND source = $2 AND idempotency_key = $3",
         )
         .bind(key.tenant_id.as_str())
         .bind(&key.source)
         .bind(&key.idempotency_key)
         .bind(workflow_execution_id)
+        .bind(workflow)
         .execute(&self.pool)
         .await?;
         Ok(())
