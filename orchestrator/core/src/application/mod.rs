@@ -94,6 +94,7 @@ pub mod registration_authority;
 pub mod repository_factory;
 pub mod run_container_step;
 pub mod run_context;
+pub mod run_image_build;
 pub mod script_service;
 pub mod start_workflow_execution;
 pub mod stimulus;

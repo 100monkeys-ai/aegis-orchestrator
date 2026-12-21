@@ -77,6 +77,10 @@ pub struct AegisRuntimeService {
     stimulus_service: Option<Arc<dyn StimulusService>>,
     /// BC-3: Container step runner use case (ADR-050). Optional until wired.
     run_container_step_use_case: Option<Arc<RunContainerStepUseCase>>,
+    /// The image.build use case (AEGIS ADR-174), on a build host only.
+    /// Unset: every image build is refused, this node being no build host.
+    run_image_build_use_case:
+        Option<Arc<crate::application::run_image_build::RunImageBuildUseCase>>,
     /// BC-1: Agent lifecycle service for resolving agent name → UUID at execution time (Phase 1b).
     agent_service: Option<Arc<dyn AgentLifecycleService>>,
     /// ADR-075: Discovery service for semantic search over agents and workflows.
@@ -163,6 +167,7 @@ impl AegisRuntimeService {
             cortex_client: None,
             stimulus_service: None,
             run_container_step_use_case: None,
+            run_image_build_use_case: None,
             agent_service: None,
             discovery_service: None,
             volume_service: None,
@@ -208,6 +213,15 @@ impl AegisRuntimeService {
     /// Set the container step runner use case (optional — omit if BC-3 ADR-050 is not needed)
     pub fn with_container_step_runner(mut self, use_case: Arc<RunContainerStepUseCase>) -> Self {
         self.run_container_step_use_case = Some(use_case);
+        self
+    }
+
+    /// Make this node a build host (AEGIS ADR-174 D1).
+    pub fn with_image_builds(
+        mut self,
+        use_case: Arc<crate::application::run_image_build::RunImageBuildUseCase>,
+    ) -> Self {
+        self.run_image_build_use_case = Some(use_case);
         self
     }
 
@@ -302,6 +316,58 @@ fn repository_action_response(
         Err(e @ RepositoryActionError::NotConfigured(_)) => Err(Status::unavailable(e.to_string())),
         Err(e @ RepositoryActionError::Failed(_)) => Err(Status::internal(e.to_string())),
     }
+}
+
+/// An image build that did no work: refused, in its own sentence.
+fn image_build_refused(sentence: String) -> RunImageBuildResponse {
+    RunImageBuildResponse {
+        outcome: ImageBuildOutcome::Refused as i32,
+        sentence: Some(sentence),
+        ..Default::default()
+    }
+}
+
+/// An image build's answer as the worker reads it (AEGIS ADR-174): on a
+/// build, the output reference, the image id, and the registry and digest
+/// only when pushed; otherwise the outcome and its sentence.
+fn image_build_response(
+    output: crate::application::run_image_build::RunImageBuildOutput,
+) -> RunImageBuildResponse {
+    use crate::application::run_image_build::ImageBuildOutcome as Outcome;
+    use crate::domain::image_build::BuildOutput;
+    let prefixed = |id: String| {
+        if id.starts_with("sha256:") {
+            id
+        } else {
+            format!("sha256:{id}")
+        }
+    };
+    let mut response = RunImageBuildResponse {
+        node_id: output.node_id,
+        duration_ms: output.duration_ms,
+        log: output.log,
+        ..Default::default()
+    };
+    let (outcome, sentence) = match output.outcome {
+        Outcome::Built { output, image_id } => {
+            response.image = Some(output.reference());
+            response.image_id = Some(prefixed(image_id));
+            if let BuildOutput::Pushed {
+                registry, digest, ..
+            } = output
+            {
+                response.registry = Some(registry.trim_end_matches('/').to_string());
+                response.digest = Some(prefixed(digest));
+            }
+            (ImageBuildOutcome::Built, None)
+        }
+        Outcome::Refused(sentence) => (ImageBuildOutcome::Refused, Some(sentence)),
+        Outcome::Failed(sentence) => (ImageBuildOutcome::Failed, Some(sentence)),
+        Outcome::TimedOut(sentence) => (ImageBuildOutcome::TimedOut, Some(sentence)),
+    };
+    response.outcome = outcome as i32;
+    response.sentence = sentence;
+    response
 }
 
 /// An image generation step's answer as the worker reads it (AEGIS ADR-143
@@ -1202,6 +1268,68 @@ impl AegisRuntime for AegisRuntimeService {
             path: req.path,
         };
         image_generate_response(service.run_image_generate(&tenant_id, run, &step).await)
+    }
+
+    /// Run a workflow's image.build state on this node's rootless engine
+    /// (AEGIS ADR-174). The tenant is the caller's, never the request's;
+    /// every rule is checked again by the use case before any work.
+    async fn run_image_build(
+        &self,
+        request: Request<RunImageBuildRequest>,
+    ) -> Result<Response<RunImageBuildResponse>, Status> {
+        use crate::application::run_image_build::{RunImageBuildInput, NO_IMAGE_BUILDS};
+        let auth = self.authorize(&request, "RunImageBuild").await?;
+        let tenant_id = Self::step_tenant(auth, &request, "");
+        let req = request.into_inner();
+        let run = uuid::Uuid::parse_str(&req.workflow_execution_id).map_err(|e| {
+            Status::invalid_argument(format!(
+                "invalid workflow_execution_id '{}': {e}",
+                req.workflow_execution_id
+            ))
+        })?;
+        let refused = |sentence: String| Ok(Response::new(image_build_refused(sentence)));
+        let Some(use_case) = self.run_image_build_use_case.as_ref() else {
+            return refused(NO_IMAGE_BUILDS.to_string());
+        };
+        let state_name = match crate::domain::workflow::StateName::new(req.state_name.clone()) {
+            Ok(state_name) => state_name,
+            Err(e) => return refused(format!("state_name '{}': {e}", req.state_name)),
+        };
+        let network =
+            match crate::infrastructure::network_layer::wire::policy_from_wire(req.network) {
+                Ok(network) => network,
+                Err(refusal) => return refused(format!("the build's network: {refusal}")),
+            };
+        let timeout = if req.timeout.trim().is_empty() {
+            None
+        } else {
+            match humantime_serde::re::humantime::parse_duration(req.timeout.trim()) {
+                Ok(timeout) => Some(timeout),
+                Err(e) => return refused(format!("timeout '{}': {e}", req.timeout)),
+            }
+        };
+        let source = req.source.unwrap_or_default();
+        let input = RunImageBuildInput {
+            workflow_execution_id: run,
+            tenant_id,
+            state_name,
+            name: req.name,
+            source: crate::domain::workflow::ImageBuildSource {
+                tree: source.tree,
+                revision: source.revision,
+            },
+            context: req.context,
+            file: req.file,
+            target: req.target,
+            platforms: req.platforms,
+            build_args: req.build_args.into_iter().collect(),
+            destination: req.destination,
+            network,
+            timeout,
+        };
+        Ok(Response::new(image_build_response(
+            use_case.run(input).await,
+        )))
     }
 
     /// Search for agents matching a natural-language query (ADR-075).
@@ -3293,6 +3421,120 @@ mod tests {
             tonic::Code::InvalidArgument,
             "{malformed:?}"
         );
+    }
+
+    /// AEGIS ADR-174: a node with no build host refuses an image build with
+    /// its sentence, and a workflow execution id that is not one is refused
+    /// before anything is read.
+    #[tokio::test]
+    async fn run_image_build_on_a_node_with_no_build_host_is_refused() {
+        let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+            execution_id: ExecutionId::new(),
+            stream_events: Vec::new(),
+            persisted_execution: None,
+            tenant_lookups: Mutex::new(Vec::new()),
+        });
+        let validation_service = test_validation_service(execution_service.clone());
+        let service = AegisRuntimeService::new(execution_service, validation_service);
+        let build = |workflow_execution_id: String| RunImageBuildRequest {
+            workflow_execution_id,
+            state_name: "APP_IMAGE".to_string(),
+            name: "app".to_string(),
+            ..Default::default()
+        };
+
+        let malformed = service
+            .run_image_build(Request::new(build("not-a-run".to_string())))
+            .await
+            .expect_err("a malformed workflow execution id was accepted");
+        assert_eq!(
+            malformed.code(),
+            tonic::Code::InvalidArgument,
+            "{malformed:?}"
+        );
+
+        let refused = service
+            .run_image_build(Request::new(build(uuid::Uuid::new_v4().to_string())))
+            .await
+            .expect("a refusal is an answer")
+            .into_inner();
+        assert_eq!(refused.outcome, ImageBuildOutcome::Refused as i32);
+        assert!(
+            refused
+                .sentence
+                .as_deref()
+                .unwrap_or_default()
+                .contains("spec.image_builds"),
+            "{refused:?}"
+        );
+        assert_eq!(refused.image, None);
+    }
+
+    /// AEGIS ADR-174 D6: a build reaches the worker field by field: the
+    /// output reference, the image id, and the registry and digest only
+    /// when pushed.
+    #[test]
+    fn an_image_build_answer_reaches_the_response_field_by_field() {
+        use crate::application::run_image_build::{
+            ImageBuildOutcome as Outcome, RunImageBuildOutput,
+        };
+        use crate::domain::image_build::BuildOutput;
+        let id = format!("sha256:{}", "2".repeat(64));
+        let digest = "3".repeat(64);
+        let pushed = image_build_response(RunImageBuildOutput {
+            outcome: Outcome::Built {
+                output: BuildOutput::Pushed {
+                    registry: "registry.example.com".to_string(),
+                    destination: "acme/app".to_string(),
+                    digest: digest.clone(),
+                },
+                image_id: id.clone(),
+            },
+            node_id: "node-7".to_string(),
+            duration_ms: 1200,
+            log: "done".to_string(),
+        });
+        assert_eq!(pushed.outcome, ImageBuildOutcome::Built as i32);
+        assert_eq!(
+            pushed.image.as_deref(),
+            Some(format!("registry.example.com/acme/app@sha256:{digest}").as_str())
+        );
+        assert_eq!(pushed.image_id.as_deref(), Some(id.as_str()));
+        assert_eq!(pushed.registry.as_deref(), Some("registry.example.com"));
+        assert_eq!(
+            pushed.digest.as_deref(),
+            Some(format!("sha256:{digest}").as_str())
+        );
+        assert_eq!(
+            (pushed.node_id.as_str(), pushed.duration_ms),
+            ("node-7", 1200)
+        );
+        assert_eq!(pushed.sentence, None);
+
+        let local = image_build_response(RunImageBuildOutput {
+            outcome: Outcome::Built {
+                output: BuildOutput::Local {
+                    image_id: id.clone(),
+                },
+                image_id: id.clone(),
+            },
+            node_id: "node-7".to_string(),
+            duration_ms: 1,
+            log: String::new(),
+        });
+        assert_eq!(local.image.as_deref(), Some(id.as_str()));
+        assert_eq!((local.registry, local.digest), (None, None));
+
+        let timed_out = image_build_response(RunImageBuildOutput {
+            outcome: Outcome::TimedOut("stopped".to_string()),
+            node_id: "node-7".to_string(),
+            duration_ms: 1,
+            log: "STEP 2/2".to_string(),
+        });
+        assert_eq!(timed_out.outcome, ImageBuildOutcome::TimedOut as i32);
+        assert_eq!(timed_out.sentence.as_deref(), Some("stopped"));
+        assert_eq!(timed_out.image, None);
+        assert_eq!(timed_out.log, "STEP 2/2");
     }
 
     /// AEGIS ADR-141 F5: what a step answers reaches the worker field by
