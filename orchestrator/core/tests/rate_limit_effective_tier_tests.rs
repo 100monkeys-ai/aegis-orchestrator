@@ -472,6 +472,7 @@ fn one_state_workflow(name: &str) -> Workflow {
             outcome: Default::default(),
             needs: Vec::new(),
             concurrency: None,
+            services: Vec::new(),
         },
     );
     Workflow::new(

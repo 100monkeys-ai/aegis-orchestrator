@@ -11,13 +11,14 @@
 use super::nal::ContainerBinding;
 use super::run::RunNetworkLayer;
 use crate::application::run_container_step::StepNetworks;
+use crate::application::state_services::{ServiceNetworks, StatePeers};
 use crate::domain::network_decision::{AnyPublicHostGrant, NetworkCeiling};
 use crate::domain::network_event::NetworkEventContext;
 use crate::domain::network_layer::RunNetworkKind;
 use crate::domain::network_policy::{NetworkPolicy, PresetCatalog};
 use crate::domain::runtime::RunEndpoint;
 use crate::domain::tenant::TenantId;
-use crate::domain::workflow::StateName;
+use crate::domain::workflow::{ContainerService, StateName};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::info;
@@ -49,9 +50,18 @@ pub struct RunStepNetworks {
     /// not configure admits no egress.
     ceilings: HashMap<String, NetworkCeiling>,
     contexts: Arc<dyn RunContexts>,
+    /// Each running state's services: a step's peers (AEGIS ADR-169,
+    /// Update of 2026-12-19, where a service is declared).
+    peers: Arc<StatePeers>,
 }
 
 impl RunStepNetworks {
+    /// The running states' services every step of theirs may reach.
+    pub fn with_state_peers(mut self, peers: Arc<StatePeers>) -> Self {
+        self.peers = peers;
+        self
+    }
+
     pub fn new(
         layer: Arc<RunNetworkLayer>,
         presets: PresetCatalog,
@@ -63,6 +73,7 @@ impl RunStepNetworks {
             presets,
             ceilings,
             contexts,
+            peers: Arc::new(StatePeers::new()),
         }
     }
 
@@ -110,7 +121,7 @@ impl StepNetworks for RunStepNetworks {
                 container_role: "step".to_string(),
                 workload_identity: None,
             },
-            peers: HashMap::new(),
+            peers: self.peers.of(run, state),
         };
         let placement = self
             .layer
@@ -126,6 +137,57 @@ impl StepNetworks for RunStepNetworks {
 
     async fn release_step(&self, run: uuid::Uuid, endpoint: &RunEndpoint) {
         self.layer.release(run, endpoint.address).await;
+    }
+}
+
+#[async_trait::async_trait]
+impl ServiceNetworks for RunStepNetworks {
+    async fn place_service(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        state: &StateName,
+        service: &ContainerService,
+    ) -> Result<RunEndpoint, String> {
+        // A service has no egress of its own unless it declares one (D6),
+        // and what it declares is bounded by the run's context, as a step's.
+        let declared = service
+            .network
+            .clone()
+            .unwrap_or_else(NetworkPolicy::deny_all);
+        let policy = self.effective(tenant_id, run, &declared).await?;
+        let binding = ContainerBinding {
+            policy,
+            context: NetworkEventContext {
+                tenant_id: tenant_id.as_str().to_string(),
+                execution_id: run,
+                state_name: Some(state.as_str().to_string()),
+                container_role: format!("service {}", service.name),
+                workload_identity: None,
+            },
+            peers: HashMap::new(),
+        };
+        let placement = self
+            .layer
+            .place(run, RunNetworkKind::Services, binding)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(RunEndpoint {
+            network: placement.network,
+            address: placement.address,
+            nal_address: placement.nal_address,
+        })
+    }
+
+    async fn release_service(&self, run: uuid::Uuid, endpoint: &RunEndpoint) {
+        self.layer.release(run, endpoint.address).await;
+    }
+
+    async fn accepts(&self, run: uuid::Uuid, address: std::net::SocketAddr) -> Result<(), String> {
+        self.layer
+            .probe(run, address)
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 

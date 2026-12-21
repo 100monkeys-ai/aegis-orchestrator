@@ -1110,6 +1110,7 @@ mod tests {
                     outcome: Default::default(),
                     needs: Vec::new(),
                     concurrency: None,
+                    services: Vec::new(),
                 },
             );
         }

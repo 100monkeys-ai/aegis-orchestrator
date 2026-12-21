@@ -70,6 +70,7 @@ fn closed_schema_workflow() -> Workflow {
             outcome: Default::default(),
             needs: Vec::new(),
             concurrency: None,
+            services: Vec::new(),
         },
     );
     states.insert(
@@ -86,6 +87,7 @@ fn closed_schema_workflow() -> Workflow {
             outcome: Default::default(),
             needs: Vec::new(),
             concurrency: None,
+            services: Vec::new(),
         },
     );
     Workflow::new(

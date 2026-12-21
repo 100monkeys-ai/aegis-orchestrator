@@ -477,6 +477,10 @@ impl Workflow {
         // Validate: concurrency groups (AEGIS ADR-050, Update of 2026-12-19, E4)
         validate_concurrency(&spec)?;
 
+        // Validate: a container state's services (AEGIS ADR-169, Update of
+        // 2026-12-19, where a service is declared)
+        validate_services(&spec)?;
+
         // Validate: only a terminal state may end the run failed
         for (state_name, state) in &spec.states {
             if state.outcome == StateOutcome::Failed && !state.transitions.is_empty() {
@@ -1485,6 +1489,158 @@ pub struct WorkflowState {
     /// ADR-050, Update of 2026-12-19, E4 item 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<ConcurrencyGroup>,
+
+    /// The services a container state's steps reach under `network.peers`
+    /// rules, started before its steps and removed when it ends (AEGIS
+    /// ADR-169, Update of 2026-12-19, where a service is declared).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ContainerService>,
+}
+
+// AEGIS ADR-169, Update of 2026-12-19 (where a service is declared), item 1.
+/// A service of a container state: a container on the run's service network,
+/// reached by the state's steps only through a `network.peers` rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerService {
+    /// The service's peer name in the run's DNS, unique within the state.
+    pub name: String,
+    pub image: String,
+    /// Handlebars templates over the blackboard, rendered when the state starts.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
+    /// Empty keeps the image's own command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// The TCP ports the service listens on.
+    pub ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_credentials: Option<String>,
+    /// The service's own egress policy; none when absent (ADR-169 D6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<crate::domain::network_policy::NetworkPolicy>,
+}
+
+/// The longest service name: one DNS label.
+const MAX_SERVICE_NAME_LEN: usize = 63;
+
+/// Why a service's name cannot be a peer name in the run's DNS, or None.
+fn service_name_refusal(name: &str) -> Option<String> {
+    let label = name.len() <= MAX_SERVICE_NAME_LEN
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && !name.ends_with('-');
+    (!label).then(|| {
+        format!(
+            "service name '{name}' is not a DNS label: lowercase letters, digits and '-', starting with a letter, at most 63 characters"
+        )
+    })
+}
+
+/// Registration refuses a service that cannot run, a `services` list on a
+/// state that runs no containers, and a `peers` rule naming a service or a
+/// port the state does not declare (the Update's items 1 and 3).
+fn validate_services(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
+    let refuse = |state: &StateName, detail: String| WorkflowError::InvalidContainerState {
+        state: state.clone(),
+        detail,
+    };
+    let mut names: Vec<&StateName> = spec.states.keys().collect();
+    names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    let mut every_service: HashMap<&str, Vec<u16>> = HashMap::new();
+    for name in &names {
+        let state = &spec.states[*name];
+        let declared_policies: Vec<&crate::domain::network_policy::NetworkPolicy> =
+            match &state.kind {
+                StateKind::ContainerRun { network, .. } => network.as_deref().into_iter().collect(),
+                StateKind::ParallelContainerRun { steps, .. } => {
+                    steps.iter().filter_map(|s| s.network.as_ref()).collect()
+                }
+                _ if state.services.is_empty() => continue,
+                _ => {
+                    return Err(refuse(
+                        name,
+                        "only a ContainerRun or ParallelContainerRun state may declare services"
+                            .to_string(),
+                    ))
+                }
+            };
+        let mut ports_of: HashMap<&str, &[u16]> = HashMap::new();
+        for service in &state.services {
+            if let Some(refusal) = service_name_refusal(&service.name) {
+                return Err(refuse(name, refusal));
+            }
+            if ports_of.insert(&service.name, &service.ports).is_some() {
+                return Err(refuse(
+                    name,
+                    format!("service '{}' is declared twice", service.name),
+                ));
+            }
+            if service.image.trim().is_empty() {
+                return Err(refuse(
+                    name,
+                    format!("service '{}' names no image", service.name),
+                ));
+            }
+            if service.ports.is_empty() || service.ports.contains(&0) {
+                return Err(refuse(
+                    name,
+                    format!(
+                        "service '{}' must declare the TCP ports it listens on, each from 1 to 65535",
+                        service.name
+                    ),
+                ));
+            }
+            if let Some(policy) = &service.network {
+                if !policy.peers.is_empty() {
+                    return Err(refuse(
+                        name,
+                        format!("service '{}' may not have peers of its own", service.name),
+                    ));
+                }
+            }
+            every_service
+                .entry(&service.name)
+                .or_default()
+                .extend(service.ports.iter().copied());
+        }
+        for policy in declared_policies {
+            for peer in &policy.peers {
+                let Some(ports) = ports_of.get(peer.service.as_str()) else {
+                    return Err(refuse(
+                        name,
+                        format!(
+                            "peer rule names service '{}', which this state does not declare",
+                            peer.service
+                        ),
+                    ));
+                };
+                if let Some(port) = peer.ports.iter().find(|p| !ports.contains(p)) {
+                    return Err(refuse(
+                        name,
+                        format!(
+                            "peer rule names port {port} of service '{}', which the service does not declare",
+                            peer.service
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(policy) = &spec.network {
+        for peer in &policy.peers {
+            let declared = every_service.get(peer.service.as_str());
+            if declared.is_none_or(|ports| peer.ports.iter().any(|p| !ports.contains(p))) {
+                return Err(WorkflowError::UndeclaredPeerService {
+                    service: peer.service.clone(),
+                    ports: peer.ports.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// How a run ends in a terminal state: `Completed` (the default) or `Failed`.
@@ -2815,6 +2971,9 @@ pub enum WorkflowError {
     #[error("state '{0}' has transitions, so it cannot end the run: only a terminal state (transitions: []) may say outcome: failed")]
     FailedOutcomeOnNonTerminalState(StateName),
 
+    #[error("spec.network's peer rule names service '{service}' on ports {ports:?}, which no state declares")]
+    UndeclaredPeerService { service: String, ports: Vec<u16> },
+
     #[error("the concurrency group of {owner} is refused: {reason}")]
     InvalidConcurrencyGroup { owner: String, reason: String },
 
@@ -3103,6 +3262,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
         states.insert(
@@ -3144,6 +3304,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
 
@@ -3249,6 +3410,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
 
@@ -3312,6 +3474,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
         let spec = WorkflowSpec {
@@ -3386,6 +3549,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
         let spec = WorkflowSpec {
@@ -3452,6 +3616,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
         let spec = WorkflowSpec {
@@ -3503,6 +3668,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
         let spec = WorkflowSpec {
@@ -3555,6 +3721,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
         let spec = WorkflowSpec {
@@ -3607,6 +3774,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
         let spec = WorkflowSpec {
@@ -3654,6 +3822,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
         let spec = WorkflowSpec {
@@ -3705,6 +3874,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
 
@@ -3764,6 +3934,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
 

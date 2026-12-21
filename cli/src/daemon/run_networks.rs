@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use aegis_orchestrator_core::application::run_container_step::RunContainerStepUseCase;
+use aegis_orchestrator_core::application::state_services::StateServicesUseCase;
 use aegis_orchestrator_core::domain::events::WorkflowEvent;
 use aegis_orchestrator_core::domain::network_decision::{InternalHosts, NetworkCeiling};
 use aegis_orchestrator_core::domain::network_event::{NetworkEvent, NetworkEventSink};
@@ -183,6 +184,7 @@ pub async fn wire(
     executions: Arc<dyn WorkflowExecutionRepository>,
     event_bus: &EventBus,
     steps: &RunContainerStepUseCase,
+    services: &Arc<StateServicesUseCase>,
 ) -> Result<()> {
     // AEGIS ADR-169 D8: no network layer, no step.
     let Some(config) = config else {
@@ -199,12 +201,20 @@ pub async fn wire(
     if let Some(pool) = db {
         report_unknown_grant_contexts(pool, &ceilings).await?;
     }
-    steps.set_step_networks(Arc::new(RunStepNetworks::new(
-        layer.clone(),
-        presets,
-        ceilings,
-        Arc::new(RecordRunContexts::new(executions, db.cloned())),
-    )));
+    let networks = Arc::new(
+        RunStepNetworks::new(
+            layer.clone(),
+            presets,
+            ceilings,
+            Arc::new(RecordRunContexts::new(executions, db.cloned())),
+        )
+        .with_state_peers(services.peers()),
+    );
+    steps.set_step_networks(networks.clone());
+    // A container state's services sit on the run's service network
+    // (ADR-169, Update of 2026-12-19, where a service is declared).
+    services.set_service_networks(networks);
+    let services = services.clone();
     let mut events = event_bus.subscribe();
     tokio::spawn(async move {
         loop {
@@ -217,6 +227,12 @@ pub async fn wire(
                 Ok(_) | Err(EventBusError::Lagged(_)) | Err(EventBusError::Empty) => continue,
                 Err(_) => return,
             };
+            // A service the worker did not stop, its run cancelled or its
+            // worker gone, is removed before its network.
+            let removed = services.stop_run(execution_id.0).await;
+            if removed > 0 {
+                info!(execution_id = %execution_id.0, removed, "a run's services are removed at its end");
+            }
             layer.end_run(execution_id.0).await;
         }
     });

@@ -46,6 +46,7 @@ fn test_map_100monkeys_workflow() {
             outcome: Default::default(),
             needs: Vec::new(),
             concurrency: None,
+            services: Vec::new(),
         },
     );
 
@@ -68,6 +69,7 @@ fn test_map_100monkeys_workflow() {
             outcome: Default::default(),
             needs: Vec::new(),
             concurrency: None,
+            services: Vec::new(),
         },
     );
 
@@ -86,6 +88,7 @@ fn test_map_100monkeys_workflow() {
             outcome: Default::default(),
             needs: Vec::new(),
             concurrency: None,
+            services: Vec::new(),
         },
     );
 
@@ -161,6 +164,7 @@ fn test_map_workflow_defaults_missing_version_to_one_zero_zero() {
             outcome: Default::default(),
             needs: Vec::new(),
             concurrency: None,
+            services: Vec::new(),
         },
     );
 
@@ -214,6 +218,7 @@ fn test_spec_storage_is_mapped_to_temporal_definition() {
             outcome: Default::default(),
             needs: Vec::new(),
             concurrency: None,
+            services: Vec::new(),
         },
     );
 
@@ -312,6 +317,7 @@ fn test_scope_mapped_to_temporal_definition() {
             outcome: Default::default(),
             needs: Vec::new(),
             concurrency: None,
+            services: Vec::new(),
         },
     );
 

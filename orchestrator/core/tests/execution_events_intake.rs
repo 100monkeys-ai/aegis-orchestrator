@@ -52,6 +52,7 @@ fn system_state(target: Option<&str>) -> WorkflowState {
         outcome: Default::default(),
         needs: Vec::new(),
         concurrency: None,
+        services: Vec::new(),
     }
 }
 

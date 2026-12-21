@@ -163,6 +163,9 @@ pub struct WorkflowStateYaml {
     /// `{group, cancel_in_progress}`: a group held only while this state runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<crate::domain::workflow::ConcurrencyGroup>,
+    /// A container state's services (AEGIS ADR-169, Update of 2026-12-19).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<crate::domain::workflow::ContainerService>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -541,6 +544,7 @@ impl WorkflowParser {
                     outcome: state_yaml.outcome,
                     needs,
                     concurrency: state_yaml.concurrency,
+                    services: state_yaml.services,
                 },
             );
         }
@@ -861,6 +865,7 @@ impl WorkflowParser {
                         .map(|needed| needed.as_str().to_string())
                         .collect(),
                     concurrency: state.concurrency.clone(),
+                    services: state.services.clone(),
                 },
             );
         }
@@ -1910,6 +1915,150 @@ spec:
             "cancel_in_progress: true\n    queue: true",
         );
         assert!(WorkflowParser::parse_yaml(&unknown).is_err());
+    }
+
+    // AEGIS ADR-169, Update of 2026-12-19 (where a service is declared):
+    // a container state declares its services; peers stay explicit.
+    const A_TEST_WITH_POSTGRES: &str = r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: ci
+  version: "1.0.0"
+spec:
+  initial_state: TEST
+  states:
+    TEST:
+      kind: ContainerRun
+      name: test
+      image: "node:24"
+      command: ["npm", "test"]
+      network:
+        peers:
+          - { service: postgres, ports: [5432] }
+      services:
+        - name: postgres
+          image: "pgvector/pgvector:pg18"
+          env:
+            POSTGRES_PASSWORD: "{{input.password}}"
+          ports: [5432]
+      transitions: []
+"#;
+
+    #[test]
+    fn a_container_state_declares_its_services() {
+        let workflow =
+            WorkflowParser::parse_yaml(A_TEST_WITH_POSTGRES).expect("the manifest parses");
+        let test = StateName::new("TEST").expect("state name");
+        let services = &workflow.spec.states[&test].services;
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].name, "postgres");
+        assert_eq!(services[0].ports, vec![5432]);
+        assert_eq!(services[0].env["POSTGRES_PASSWORD"], "{{input.password}}");
+        assert!(services[0].network.is_none());
+
+        let yaml = WorkflowParser::to_yaml(&workflow).expect("serialises");
+        let again = WorkflowParser::parse_yaml(&yaml).expect("re-parses");
+        assert_eq!(&again.spec.states[&test].services, services);
+
+        let sent = serde_json::to_value(
+            crate::application::temporal_mapper::TemporalWorkflowMapper::to_temporal_definition(
+                &workflow,
+                &crate::domain::tenant::TenantId::consumer(),
+            )
+            .expect("maps"),
+        )
+        .expect("json");
+        assert_eq!(sent["states"]["TEST"]["services"][0]["name"], "postgres");
+        assert_eq!(
+            sent["states"]["TEST"]["services"][0]["ports"],
+            serde_json::json!([5432])
+        );
+    }
+
+    #[test]
+    fn each_services_refusal_is_its_own() {
+        let cases = [
+            (
+                A_TEST_WITH_POSTGRES.replace("{ service: postgres, ports: [5432] }", "{ service: redis, ports: [6379] }"),
+                "peer rule names service 'redis', which this state does not declare",
+            ),
+            (
+                A_TEST_WITH_POSTGRES.replace("{ service: postgres, ports: [5432] }", "{ service: postgres, ports: [5433] }"),
+                "peer rule names port 5433 of service 'postgres', which the service does not declare",
+            ),
+            (
+                A_TEST_WITH_POSTGRES.replace("ports: [5432]\n      transitions", "ports: []\n      transitions"),
+                "service 'postgres' must declare the TCP ports it listens on",
+            ),
+            (
+                A_TEST_WITH_POSTGRES.replace("- name: postgres", "- name: Postgres_DB"),
+                "service name 'Postgres_DB' is not a DNS label",
+            ),
+            (
+                A_TEST_WITH_POSTGRES.replace(
+                    "      transitions: []",
+                    "        - name: postgres\n          image: postgres:17\n          ports: [5432]\n      transitions: []",
+                ),
+                "service 'postgres' is declared twice",
+            ),
+            (
+                A_TEST_WITH_POSTGRES.replace("image: \"pgvector/pgvector:pg18\"", "image: \" \""),
+                "service 'postgres' names no image",
+            ),
+        ];
+        for (yaml, refusal) in cases {
+            let error = needs_refusal(&yaml);
+            assert!(
+                error.contains(refusal),
+                "expected {refusal:?}, got {error:?}\n{yaml}"
+            );
+        }
+        let unknown = A_TEST_WITH_POSTGRES.replace(
+            "ports: [5432]\n      transitions",
+            "ports: [5432]\n          healthcheck: pg_isready\n      transitions",
+        );
+        assert!(
+            WorkflowParser::parse_yaml(&unknown).is_err(),
+            "an unknown service field is refused"
+        );
+    }
+
+    #[test]
+    fn only_a_container_state_may_declare_services() {
+        let yaml = r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: not-a-container
+  version: "1.0.0"
+spec:
+  initial_state: ASK
+  states:
+    ASK:
+      kind: Human
+      prompt: "ok?"
+      services:
+        - { name: postgres, image: "postgres:17", ports: [5432] }
+      transitions: []
+"#;
+        let error = needs_refusal(yaml);
+        assert!(
+            error
+                .contains("only a ContainerRun or ParallelContainerRun state may declare services"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_workflows_peer_rule_must_name_a_declared_service() {
+        let yaml = A_TEST_WITH_POSTGRES.replace(
+            "  initial_state: TEST\n",
+            "  initial_state: TEST\n  network:\n    peers:\n      - { service: postgres, ports: [5432] }\n      - { service: redis, ports: [6379] }\n",
+        );
+        let error = needs_refusal(&yaml);
+        assert!(
+            error.contains("spec.network's peer rule names service 'redis' on ports [6379], which no state declares"),
+            "{error}"
+        );
     }
 
     #[test]

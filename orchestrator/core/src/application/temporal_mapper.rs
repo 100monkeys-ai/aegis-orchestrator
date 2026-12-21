@@ -78,6 +78,20 @@ pub struct TemporalWorkflowDefinition {
     pub concurrency: Option<crate::domain::workflow::ConcurrencyGroup>,
 }
 
+/// A container state's service as the worker sends it on StartStateServices:
+/// the manifest's fields, its `network` in the wire form a step's has (AEGIS
+/// ADR-169, Update of 2026-12-19, where a service is declared).
+fn service_wire_json(service: &crate::domain::workflow::ContainerService) -> serde_json::Value {
+    let mut json = serde_json::to_value(service).unwrap_or(serde_json::Value::Null);
+    if let (Some(object), Some(policy)) = (json.as_object_mut(), service.network.as_ref()) {
+        object.insert(
+            "network".to_string(),
+            crate::infrastructure::network_layer::wire::policy_wire_json(policy),
+        );
+    }
+    json
+}
+
 /// Individual state in Temporal workflow
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TemporalWorkflowState {
@@ -221,6 +235,14 @@ pub struct TemporalWorkflowState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<crate::domain::workflow::ConcurrencyGroup>,
 
+    /// The state's services, which the worker starts before its steps and
+    /// stops when it ends (AEGIS ADR-169, Update of 2026-12-19); sent only
+    /// when the state declares some.
+    /// Each as the manifest declares it, its `network` in the step
+    /// request's wire form, as a step's is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<serde_json::Value>,
+
     // Transitions
     pub transitions: Vec<TemporalTransitionRule>,
 }
@@ -304,6 +326,7 @@ impl TemporalWorkflowMapper {
                 .map(|needed| needed.as_str().to_string())
                 .collect();
             temporal_state.concurrency = state.concurrency.clone();
+            temporal_state.services = state.services.iter().map(service_wire_json).collect();
             temporal_states.insert(state_name.as_str().to_string(), temporal_state);
         }
 
@@ -460,6 +483,7 @@ impl TemporalWorkflowMapper {
                     needs: Vec::new(),
                     concurrency: None,
                     transitions,
+                    services: Vec::new(),
                 })
             }
 
@@ -514,6 +538,7 @@ impl TemporalWorkflowMapper {
                 needs: Vec::new(),
                 concurrency: None,
                 transitions,
+                services: Vec::new(),
             }),
 
             // The worker dispatches on `action` and renders `args`
@@ -565,6 +590,7 @@ impl TemporalWorkflowMapper {
                 needs: Vec::new(),
                 concurrency: None,
                 transitions,
+                services: Vec::new(),
             }),
 
             StateKind::Human {
@@ -617,6 +643,7 @@ impl TemporalWorkflowMapper {
                 needs: Vec::new(),
                 concurrency: None,
                 transitions,
+                services: Vec::new(),
             }),
 
             StateKind::ParallelAgents {
@@ -705,6 +732,7 @@ impl TemporalWorkflowMapper {
                     needs: Vec::new(),
                     concurrency: None,
                     transitions,
+                    services: Vec::new(),
                 })
             }
 
@@ -790,6 +818,7 @@ impl TemporalWorkflowMapper {
                     needs: Vec::new(),
                     concurrency: None,
                     transitions,
+                    services: Vec::new(),
                 })
             }
 
@@ -866,6 +895,7 @@ impl TemporalWorkflowMapper {
                     needs: Vec::new(),
                     concurrency: None,
                     transitions,
+                    services: Vec::new(),
                 })
             }
 
@@ -947,6 +977,7 @@ impl TemporalWorkflowMapper {
                     needs: Vec::new(),
                     concurrency: None,
                     transitions,
+                    services: Vec::new(),
                 })
             }
 
@@ -1016,6 +1047,7 @@ impl TemporalWorkflowMapper {
                     needs: Vec::new(),
                     concurrency: None,
                     transitions,
+                    services: Vec::new(),
                 })
             }
         }
@@ -1352,6 +1384,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
         states.insert(
@@ -1368,6 +1401,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
 
@@ -1439,6 +1473,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
 
@@ -1505,6 +1540,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
 
@@ -1575,6 +1611,7 @@ mod tests {
                 outcome: Default::default(),
                 needs: Vec::new(),
                 concurrency: None,
+                services: Vec::new(),
             },
         );
 

@@ -2756,6 +2756,22 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             }
         });
     }
+    // AEGIS ADR-169, Update of 2026-12-19 (where a service is declared): a
+    // service is held only in this process's memory, so one found at start
+    // has nothing left to stop it.
+    let orphaned_services = step_runner.remove_orphaned_services().await;
+    if orphaned_services > 0 {
+        info!(
+            removed = orphaned_services,
+            "orphaned service containers removed"
+        );
+    }
+    let state_services = Arc::new(
+        aegis_orchestrator_core::application::state_services::StateServicesUseCase::new(
+            step_runner.clone(),
+            Arc::new(aegis_orchestrator_core::application::state_services::StatePeers::new()),
+        ),
+    );
     let container_step_runner: Arc<
         dyn aegis_orchestrator_core::domain::runtime::ContainerStepRunner,
     > = step_runner;
@@ -2775,6 +2791,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         workflow_execution_repo.clone(),
         &event_bus,
         &run_container_step_use_case,
+        &state_services,
     )
     .await?;
     info!("Container step runner initialized");
@@ -4589,6 +4606,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 tool_invocation_service: Some(tool_invocation_service),
                 cortex_client,
                 run_container_step_use_case: Some(run_container_step_use_case),
+                state_services_use_case: Some(state_services),
                 agent_service: Some(agent_service_for_grpc),
                 // GrpcServerConfig now accepts an optional StimulusService, making
                 // stimulus routing configurable per callsite. In the CLI daemon it remains

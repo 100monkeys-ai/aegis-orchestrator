@@ -235,6 +235,19 @@ impl RunNetworkLayer {
             .map(|run| run.subnet(kind).nal_address())
     }
 
+    /// Whether `address`, on one of `execution_id`'s networks, accepts a TCP
+    /// connection from the network layer. A run with no networks does not.
+    pub async fn probe(&self, execution_id: uuid::Uuid, address: SocketAddr) -> io::Result<()> {
+        let run = self.runs.lock().await.get(&execution_id).cloned();
+        match run {
+            Some(run) => run.nal.probe(address).await,
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("run {execution_id} has no networks"),
+            )),
+        }
+    }
+
     /// Unbind the container at `address` of `execution_id`, at its end.
     pub async fn release(&self, execution_id: uuid::Uuid, address: Ipv4Addr) {
         let runs = self.runs.lock().await;

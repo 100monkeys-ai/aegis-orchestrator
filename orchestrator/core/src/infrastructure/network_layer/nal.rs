@@ -157,6 +157,20 @@ impl RunNal {
         }
     }
 
+    /// Whether `address` accepts a TCP connection from the network layer,
+    /// over the path a peer connection takes (AEGIS ADR-169, Update of
+    /// 2026-12-19, where a service is declared, item 2).
+    pub async fn probe(&self, address: SocketAddr) -> io::Result<()> {
+        match tokio::time::timeout(DIAL_TIMEOUT, self.inner.dialer.dial(address)).await {
+            Ok(Ok(_upstream)) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no answer from {address} within {DIAL_TIMEOUT:?}"),
+            )),
+        }
+    }
+
     pub fn nal_address(&self) -> Ipv4Addr {
         self.inner.nal_address
     }

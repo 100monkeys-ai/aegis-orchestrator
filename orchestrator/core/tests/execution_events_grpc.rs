@@ -324,6 +324,7 @@ async fn the_worker_publishes_over_the_platform_listener_and_no_one_else_does() 
             outcome: Default::default(),
             needs: Vec::new(),
             concurrency: None,
+            services: Vec::new(),
         },
     );
     let workflow = Workflow::new(

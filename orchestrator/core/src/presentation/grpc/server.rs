@@ -52,6 +52,64 @@ fn method_path(method: &str) -> String {
     format!("/{AEGIS_RUNTIME_SERVICE}/{method}")
 }
 
+/// The run and the state a services request names.
+fn state_of(
+    execution_id: &str,
+    state_name: &str,
+) -> Result<(uuid::Uuid, crate::domain::workflow::StateName), Status> {
+    let run = uuid::Uuid::parse_str(execution_id)
+        .map_err(|e| Status::invalid_argument(format!("Invalid execution_id: {e}")))?;
+    let state = crate::domain::workflow::StateName::new(state_name.to_string())
+        .map_err(|e| Status::invalid_argument(format!("Invalid state_name: {e}")))?;
+    Ok((run, state))
+}
+
+/// A service as the worker sent it, validated as a manifest's is.
+fn service_from_wire(
+    service: ContainerService,
+) -> Result<crate::domain::workflow::ContainerService, Status> {
+    let ports = service
+        .ports
+        .iter()
+        .map(|p| {
+            u16::try_from(*p).ok().filter(|p| *p != 0).ok_or_else(|| {
+                Status::invalid_argument(format!(
+                    "service '{}' port {p} is not a TCP port",
+                    service.name
+                ))
+            })
+        })
+        .collect::<Result<Vec<u16>, Status>>()?;
+    let network = match service.network {
+        None => None,
+        Some(policy) => Some(
+            crate::infrastructure::network_layer::wire::policy_from_wire(Some(policy)).map_err(
+                |refusal| {
+                    Status::invalid_argument(format!(
+                        "service '{}' network: {refusal}",
+                        service.name
+                    ))
+                },
+            )?,
+        ),
+    };
+    if service.name.is_empty() || service.image.is_empty() || ports.is_empty() {
+        return Err(Status::invalid_argument(
+            "a service needs a name, an image and at least one port",
+        ));
+    }
+    Ok(crate::domain::workflow::ContainerService {
+        name: service.name,
+        image: service.image,
+        env: service.env.into_iter().collect(),
+        command: service.command,
+        ports,
+        registry_credentials: (!service.registry_credentials.is_empty())
+            .then_some(service.registry_credentials),
+        network,
+    })
+}
+
 /// Normalizes the maximum number of attempts for running a container step.
 /// Treats `0` (the proto3 default for unset fields) as `1`, since at least
 /// one attempt must always be made to run the container step.
@@ -77,6 +135,10 @@ pub struct AegisRuntimeService {
     stimulus_service: Option<Arc<dyn StimulusService>>,
     /// BC-3: Container step runner use case (ADR-050). Optional until wired.
     run_container_step_use_case: Option<Arc<RunContainerStepUseCase>>,
+    /// Container states' services (AEGIS ADR-169, Update of 2026-12-19).
+    /// Unset: every service is refused.
+    state_services_use_case:
+        Option<Arc<crate::application::state_services::StateServicesUseCase>>,
     /// The image.build use case (AEGIS ADR-174), on a build host only.
     /// Unset: every image build is refused, this node being no build host.
     run_image_build_use_case:
@@ -167,6 +229,7 @@ impl AegisRuntimeService {
             cortex_client: None,
             stimulus_service: None,
             run_container_step_use_case: None,
+            state_services_use_case: None,
             run_image_build_use_case: None,
             agent_service: None,
             discovery_service: None,
@@ -213,6 +276,16 @@ impl AegisRuntimeService {
     /// Set the container step runner use case (optional — omit if BC-3 ADR-050 is not needed)
     pub fn with_container_step_runner(mut self, use_case: Arc<RunContainerStepUseCase>) -> Self {
         self.run_container_step_use_case = Some(use_case);
+        self
+    }
+
+    /// Run container states' services on this node (AEGIS ADR-169, Update
+    /// of 2026-12-19, where a service is declared).
+    pub fn with_state_services(
+        mut self,
+        use_case: Arc<crate::application::state_services::StateServicesUseCase>,
+    ) -> Self {
+        self.state_services_use_case = Some(use_case);
         self
     }
 
@@ -999,6 +1072,58 @@ impl AegisRuntime for AegisRuntimeService {
         Ok(Response::new(IngestStimulusResponse {
             stimulus_id,
             workflow_execution_id,
+        }))
+    }
+
+    /// Start a container state's services (AEGIS ADR-169, Update of
+    /// 2026-12-19, where a service is declared).
+    async fn start_state_services(
+        &self,
+        request: Request<StartStateServicesRequest>,
+    ) -> Result<Response<StartStateServicesResponse>, Status> {
+        let auth = self.authorize(&request, "StartStateServices").await?;
+        let tenant_id = Self::step_tenant(auth, &request, &request.get_ref().tenant_id);
+        let req = request.into_inner();
+        let use_case = self
+            .state_services_use_case
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("services are not configured on this node"))?;
+        let (run, state) = state_of(&req.execution_id, &req.state_name)?;
+        let services = req
+            .services
+            .into_iter()
+            .map(service_from_wire)
+            .collect::<Result<Vec<_>, Status>>()?;
+        let started = use_case
+            .start(run, &tenant_id, &state, &services)
+            .await
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(StartStateServicesResponse {
+            services: started
+                .into_iter()
+                .map(|s| StartedService {
+                    name: s.name,
+                    address: s.address.to_string(),
+                })
+                .collect(),
+        }))
+    }
+
+    /// Remove a container state's services when it ends.
+    async fn stop_state_services(
+        &self,
+        request: Request<StopStateServicesRequest>,
+    ) -> Result<Response<StopStateServicesResponse>, Status> {
+        self.authorize(&request, "StopStateServices").await?;
+        let req = request.into_inner();
+        let use_case = self
+            .state_services_use_case
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("services are not configured on this node"))?;
+        let (run, state) = state_of(&req.execution_id, &req.state_name)?;
+        let removed = use_case.stop(run, &state).await;
+        Ok(Response::new(StopStateServicesResponse {
+            removed: removed as u32,
         }))
     }
 
@@ -2165,6 +2290,8 @@ pub struct GrpcServerConfig {
         Option<Arc<crate::application::tool_invocation_service::ToolInvocationService>>,
     pub cortex_client: Option<Arc<crate::infrastructure::CortexGrpcClient>>,
     pub run_container_step_use_case: Option<Arc<RunContainerStepUseCase>>,
+    pub state_services_use_case:
+        Option<Arc<crate::application::state_services::StateServicesUseCase>>,
     pub agent_service: Option<Arc<dyn AgentLifecycleService>>,
     pub stimulus_service: Option<Arc<dyn StimulusService>>,
     pub discovery_service: Option<Arc<dyn DiscoveryService>>,
@@ -2225,6 +2352,10 @@ pub async fn serve_grpc_server(
 
     if let Some(uc) = config.run_container_step_use_case {
         service = service.with_container_step_runner(uc);
+    }
+
+    if let Some(uc) = config.state_services_use_case {
+        service = service.with_state_services(uc);
     }
 
     if let Some(stimulus) = config.stimulus_service {
@@ -3668,6 +3799,7 @@ mod tests {
                 let up = check_up.load(Ordering::SeqCst);
                 async move { up }
             })],
+            state_services_use_case: None,
         };
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -3765,6 +3897,7 @@ mod tests {
             fsal: None,
             fuse_mount_client: None,
             readiness: vec![],
+            state_services_use_case: None,
         };
 
         assert!(
@@ -4152,6 +4285,7 @@ mod tests {
             fsal: None,
             fuse_mount_client: None,
             readiness: vec![],
+            state_services_use_case: None,
         };
         assert!(
             config.fsal.is_none(),
@@ -5128,6 +5262,7 @@ mod tests {
                 fsal: None,
                 fuse_mount_client: None,
                 readiness: vec![],
+                state_services_use_case: None,
             };
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
             tokio::spawn(async move {

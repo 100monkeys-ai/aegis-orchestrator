@@ -130,6 +130,151 @@ impl ContainerStepRunnerImpl {
         }
     }
 
+    /// The registry credentials `registry_credentials` names for pulling
+    /// `image` in `tenant_id`'s run (ADR-050): `None` (anonymous),
+    /// `env:VAR_NAME` (the platform's own runs only) or `secret:engine/path`.
+    /// Any other form is refused, so a misconfiguration fails fast.
+    async fn registry_credentials_for(
+        &self,
+        image: &str,
+        registry_credentials: Option<&String>,
+        tenant_id: Option<&crate::domain::shared_kernel::TenantId>,
+    ) -> Result<Option<bollard::auth::DockerCredentials>, ContainerStepError> {
+        match registry_credentials {
+            None => Ok(None),
+            Some(s) if s.starts_with("env:") && !runs_as_platform(tenant_id) => {
+                // The orchestrator's environment is the platform's, not a
+                // tenant's: a tenant's step that named a variable would
+                // send its value to the registry the step names.
+                let _ = s;
+                Err(ContainerStepError::ImagePullFailed {
+                image: image.to_string(),
+                error: "registry_credentials env:NAME reads the orchestrator's own environment, which only the platform's own runs may; store the credential as a secret of your tenant and name it secret:kv/<path>".to_string(),
+            })
+            }
+            Some(s) if s.starts_with("env:") => {
+                let var_name = s.strip_prefix("env:").unwrap();
+
+                // Validate that the env var reference doesn't target orchestrator-internal vars
+                if let Err(reason) = crate::domain::env_guard::validate_env_ref(var_name) {
+                    return Err(ContainerStepError::ImagePullFailed {
+                        image: image.to_string(),
+                        error: reason,
+                    });
+                }
+
+                let resolved =
+                    (|| -> Result<bollard::auth::DockerCredentials, ContainerStepError> {
+                        let raw = std::env::var(var_name).map_err(|_| {
+                        ContainerStepError::ImagePullFailed {
+                            image: image.to_string(),
+                            error: format!(
+                            "environment variable '{var_name}' (from registry_credentials) is not set"
+                        ),
+                        }
+                    })?;
+
+                        // Expected format: "username:password@serveraddress" or "username:password".
+                        // Split on the last '@' so passwords that contain '@' still work.
+                        let (user_pass, serveraddress) = if let Some(pos) = raw.rfind('@') {
+                            (&raw[..pos], Some(raw[pos + 1..].to_string()))
+                        } else {
+                            (raw.as_str(), None)
+                        };
+
+                        let (username, password) = user_pass.split_once(':').ok_or_else(|| {
+                            ContainerStepError::ImagePullFailed {
+                                image: image.to_string(),
+                                error: format!(
+                                "env var '{var_name}' must be in format 'username:password' or \
+                                 'username:password@serveraddress'"
+                            ),
+                            }
+                        })?;
+
+                        Ok(bollard::auth::DockerCredentials {
+                            username: Some(username.to_string()),
+                            password: Some(password.to_string()),
+                            serveraddress,
+                            ..Default::default()
+                        })
+                    })();
+
+                resolved.map(Some)
+            }
+            Some(s) if s.starts_with("secret:") => {
+                let secret_ref_path = s.strip_prefix("secret:").unwrap();
+                let resolved = async {
+                let (engine, secret_path) =
+                    secret_ref_path.split_once('/').ok_or_else(|| {
+                        ContainerStepError::ImagePullFailed {
+                            image: image.to_string(),
+                            error: format!(
+                                "secret registry_credentials '{s}' must be in format \
+                                 'secret:engine/path'"
+                            ),
+                        }
+                    })?;
+
+                let ctx = AccessContext::system("orchestrator");
+                // A tenant's run reads only its own namespace (ADR-056);
+                // the platform's own runs read the global one.
+                let (mount, scoped_path) =
+                    registry_secret_location(tenant_id, engine, secret_path)
+                        .map_err(|error| ContainerStepError::ImagePullFailed {
+                            image: image.to_string(),
+                            error,
+                        })?;
+                let fields = self
+                    .secrets_manager
+                    .read_secret(&mount, &scoped_path, &ctx)
+                    .await
+                    .map_err(|e| ContainerStepError::ImagePullFailed {
+                        image: image.to_string(),
+                        error: format!(
+                            "failed to read registry credentials from OpenBao at '{secret_ref_path}': {e}"
+                        ),
+                    })?;
+
+                let username = fields.get("username").ok_or_else(|| {
+                    ContainerStepError::ImagePullFailed {
+                        image: image.to_string(),
+                        error: format!(
+                            "OpenBao secret at '{secret_ref_path}' is missing required field 'username'"
+                        ),
+                    }
+                })?;
+
+                let password = fields.get("password").ok_or_else(|| {
+                    ContainerStepError::ImagePullFailed {
+                        image: image.to_string(),
+                        error: format!(
+                            "OpenBao secret at '{secret_ref_path}' is missing required field 'password'"
+                        ),
+                    }
+                })?;
+
+                let serveraddress = fields.get("serveraddress").map(|v| v.expose().to_string());
+                Ok::<bollard::auth::DockerCredentials, ContainerStepError>(
+                    bollard::auth::DockerCredentials {
+                        username: Some(username.expose().to_string()),
+                        password: Some(password.expose().to_string()),
+                        serveraddress,
+                        ..Default::default()
+                    },
+                )
+            }
+            .await;
+
+                resolved.map(Some)
+            }
+            Some(s) => Err(ContainerStepError::ImagePullFailed {
+                image: image.to_string(),
+                error: unrecognised_registry_credentials_message(s),
+            }),
+        }
+    }
+
     fn failure_reason_for_error(error: &ContainerStepError) -> ContainerRunFailureReason {
         match error {
             ContainerStepError::ImagePullFailed { image, error } => {
@@ -423,144 +568,13 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         // ─── 2. Resolve per-step registry credentials (ADR-050) ───────────────
         // Supports `None` (anonymous), `env:VAR_NAME`, and `secret:engine/path`.
         // Any other format is rejected immediately so misconfigurations fail fast.
-        let credentials_override_result: Result<
-            Option<bollard::auth::DockerCredentials>,
-            ContainerStepError,
-        > = match &config.registry_credentials {
-            None => Ok(None),
-            Some(s) if s.starts_with("env:") && !runs_as_platform(&config) => {
-                // The orchestrator's environment is the platform's, not a
-                // tenant's: a tenant's step that named a variable would
-                // send its value to the registry the step names.
-                let _ = s;
-                Err(ContainerStepError::ImagePullFailed {
-                    image: config.image.clone(),
-                    error: "registry_credentials env:NAME reads the orchestrator's own environment, which only the platform's own runs may; store the credential as a secret of your tenant and name it secret:kv/<path>".to_string(),
-                })
-            }
-            Some(s) if s.starts_with("env:") => {
-                let var_name = s.strip_prefix("env:").unwrap();
-
-                // Validate that the env var reference doesn't target orchestrator-internal vars
-                if let Err(reason) = crate::domain::env_guard::validate_env_ref(var_name) {
-                    let error = ContainerStepError::ImagePullFailed {
-                        image: config.image.clone(),
-                        error: reason,
-                    };
-                    self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
-                    return Err(error);
-                }
-
-                let resolved =
-                    (|| -> Result<bollard::auth::DockerCredentials, ContainerStepError> {
-                        let raw = std::env::var(var_name).map_err(|_| {
-                            ContainerStepError::ImagePullFailed {
-                                image: config.image.clone(),
-                                error: format!(
-                                "environment variable '{var_name}' (from registry_credentials) is not set"
-                            ),
-                            }
-                        })?;
-
-                        // Expected format: "username:password@serveraddress" or "username:password".
-                        // Split on the last '@' so passwords that contain '@' still work.
-                        let (user_pass, serveraddress) = if let Some(pos) = raw.rfind('@') {
-                            (&raw[..pos], Some(raw[pos + 1..].to_string()))
-                        } else {
-                            (raw.as_str(), None)
-                        };
-
-                        let (username, password) = user_pass.split_once(':').ok_or_else(|| {
-                            ContainerStepError::ImagePullFailed {
-                                image: config.image.clone(),
-                                error: format!(
-                                    "env var '{var_name}' must be in format 'username:password' or \
-                                     'username:password@serveraddress'"
-                                ),
-                            }
-                        })?;
-
-                        Ok(bollard::auth::DockerCredentials {
-                            username: Some(username.to_string()),
-                            password: Some(password.to_string()),
-                            serveraddress,
-                            ..Default::default()
-                        })
-                    })();
-
-                resolved.map(Some)
-            }
-            Some(s) if s.starts_with("secret:") => {
-                let secret_ref_path = s.strip_prefix("secret:").unwrap();
-                let resolved = async {
-                    let (engine, secret_path) =
-                        secret_ref_path.split_once('/').ok_or_else(|| {
-                            ContainerStepError::ImagePullFailed {
-                                image: config.image.clone(),
-                                error: format!(
-                                    "secret registry_credentials '{s}' must be in format \
-                                     'secret:engine/path'"
-                                ),
-                            }
-                        })?;
-
-                    let ctx = AccessContext::system("orchestrator");
-                    // A tenant's run reads only its own namespace (ADR-056);
-                    // the platform's own runs read the global one.
-                    let (mount, scoped_path) =
-                        registry_secret_location(config.tenant_id.as_ref(), engine, secret_path)
-                            .map_err(|error| ContainerStepError::ImagePullFailed {
-                                image: config.image.clone(),
-                                error,
-                            })?;
-                    let fields = self
-                        .secrets_manager
-                        .read_secret(&mount, &scoped_path, &ctx)
-                        .await
-                        .map_err(|e| ContainerStepError::ImagePullFailed {
-                            image: config.image.clone(),
-                            error: format!(
-                                "failed to read registry credentials from OpenBao at '{secret_ref_path}': {e}"
-                            ),
-                        })?;
-
-                    let username = fields.get("username").ok_or_else(|| {
-                        ContainerStepError::ImagePullFailed {
-                            image: config.image.clone(),
-                            error: format!(
-                                "OpenBao secret at '{secret_ref_path}' is missing required field 'username'"
-                            ),
-                        }
-                    })?;
-
-                    let password = fields.get("password").ok_or_else(|| {
-                        ContainerStepError::ImagePullFailed {
-                            image: config.image.clone(),
-                            error: format!(
-                                "OpenBao secret at '{secret_ref_path}' is missing required field 'password'"
-                            ),
-                        }
-                    })?;
-
-                    let serveraddress = fields.get("serveraddress").map(|v| v.expose().to_string());
-                    Ok::<bollard::auth::DockerCredentials, ContainerStepError>(
-                        bollard::auth::DockerCredentials {
-                            username: Some(username.expose().to_string()),
-                            password: Some(password.expose().to_string()),
-                            serveraddress,
-                            ..Default::default()
-                        },
-                    )
-                }
-                .await;
-
-                resolved.map(Some)
-            }
-            Some(s) => Err(ContainerStepError::ImagePullFailed {
-                image: config.image.clone(),
-                error: unrecognised_registry_credentials_message(s),
-            }),
-        };
+        let credentials_override_result = self
+            .registry_credentials_for(
+                &config.image,
+                config.registry_credentials.as_ref(),
+                config.tenant_id.as_ref(),
+            )
+            .await;
 
         let credentials_override = match credentials_override_result {
             Ok(value) => value,
@@ -1582,8 +1596,8 @@ fn registry_secret_location(
 
 /// Whether the step is the platform's own (no tenant, or the system tenant),
 /// the only steps that may name the orchestrator's environment.
-fn runs_as_platform(config: &ContainerStepConfig) -> bool {
-    config.tenant_id.as_ref().is_none_or(|t| t.is_system())
+fn runs_as_platform(tenant_id: Option<&crate::domain::shared_kernel::TenantId>) -> bool {
+    tenant_id.is_none_or(|t| t.is_system())
 }
 
 /// The error text for a step's `registry_credentials` value that is neither
@@ -1648,6 +1662,261 @@ pub(crate) async fn detach_after_step(
                 container_id = %container_id,
                 "Volume detached after execution"
             );
+        }
+    }
+}
+
+// AEGIS ADR-169, Update of 2026-12-19 (where a service is declared).
+/// The name every service container's name starts with.
+pub const SERVICE_CONTAINER_PREFIX: &str = "aegis-service-";
+
+/// A service container's name: its run, its state and its peer name, so an
+/// engine's listing says whose it is.
+fn service_container_name(
+    execution_id: uuid::Uuid,
+    state: &crate::domain::workflow::StateName,
+    service: &str,
+) -> String {
+    let state: String = state
+        .as_str()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("{SERVICE_CONTAINER_PREFIX}{execution_id}-{state}-{service}")
+}
+
+impl ContainerStepRunnerImpl {
+    /// Remove every service container on this engine. Called once at the
+    /// daemon's start, before any run: a service is held only in the memory
+    /// of the process that started it, so one found then has no state left
+    /// to stop it.
+    pub async fn remove_orphaned_services(&self) -> usize {
+        use bollard::query_parameters::ListContainersOptionsBuilder;
+        let mut filters = HashMap::new();
+        filters.insert(
+            "name".to_string(),
+            vec![SERVICE_CONTAINER_PREFIX.to_string()],
+        );
+        let listed = match self
+            .docker
+            .list_containers(Some(
+                ListContainersOptionsBuilder::new()
+                    .all(true)
+                    .filters(&filters)
+                    .build(),
+            ))
+            .await
+        {
+            Ok(listed) => listed,
+            Err(e) => {
+                warn!(error = %e, "service containers could not be listed");
+                return 0;
+            }
+        };
+        let mut removed = 0;
+        for container in listed {
+            let named = container.names.iter().flatten().any(|n| {
+                n.trim_start_matches('/')
+                    .starts_with(SERVICE_CONTAINER_PREFIX)
+            });
+            let Some(id) = container.id.filter(|_| named) else {
+                continue;
+            };
+            crate::application::state_services::ServiceContainers::remove_service(self, &id).await;
+            removed += 1;
+        }
+        removed
+    }
+}
+
+#[async_trait]
+impl crate::application::state_services::ServiceContainers for ContainerStepRunnerImpl {
+    async fn start_service(
+        &self,
+        execution_id: uuid::Uuid,
+        tenant_id: &crate::domain::tenant::TenantId,
+        state: &crate::domain::workflow::StateName,
+        service: &crate::domain::workflow::ContainerService,
+        endpoint: &crate::domain::runtime::RunEndpoint,
+    ) -> Result<String, String> {
+        let credentials = self
+            .registry_credentials_for(
+                &service.image,
+                service.registry_credentials.as_ref(),
+                Some(tenant_id),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        self.image_manager
+            .ensure_image(
+                &service.image,
+                crate::domain::shared_kernel::ImagePullPolicy::IfNotPresent,
+                credentials,
+            )
+            .await
+            .map_err(|e| format!("image {} could not be pulled: {e}", service.image))?;
+
+        let (env, blocked) = crate::domain::env_guard::filter_env_vars(&service.env);
+        if !blocked.is_empty() {
+            warn!(
+                execution_id = %execution_id,
+                service = %service.name,
+                blocked = ?blocked,
+                "Blocked orchestrator-internal env vars from a service"
+            );
+        }
+        let proxy = format!(
+            "http://{}:{}",
+            endpoint.nal_address,
+            crate::infrastructure::network_layer::nal::PROXY_PORT
+        );
+        let mut env_strings: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            if !env.contains_key(key) {
+                env_strings.push(format!("{key}={proxy}"));
+            }
+        }
+
+        let name = service_container_name(execution_id, state, &service.name);
+        let body = ContainerCreateBody {
+            image: Some(service.image.clone()),
+            cmd: (!service.command.is_empty()).then(|| service.command.clone()),
+            env: Some(env_strings),
+            hostname: Some(service.name.clone()),
+            labels: Some(HashMap::from([
+                (
+                    "ai.100monkeys.aegis.execution".to_string(),
+                    execution_id.to_string(),
+                ),
+                (
+                    "ai.100monkeys.aegis.state".to_string(),
+                    state.as_str().to_string(),
+                ),
+                (
+                    "ai.100monkeys.aegis.service".to_string(),
+                    service.name.clone(),
+                ),
+            ])),
+            host_config: Some(HostConfig {
+                // On the run's service network alone, with the network layer
+                // as its DNS server (ADR-169 D8 and the Update of 2026-12-19,
+                // two networks per run).
+                network_mode: Some(endpoint.network.clone()),
+                dns: Some(vec![endpoint.nal_address.to_string()]),
+                security_opt: Some(vec!["no-new-privileges".to_string()]),
+                privileged: Some(false),
+                ..Default::default()
+            }),
+            networking_config: Some(bollard::models::NetworkingConfig {
+                endpoints_config: Some(HashMap::from([(
+                    endpoint.network.clone(),
+                    crate::infrastructure::network_layer::endpoint_settings(Some(endpoint.address)),
+                )])),
+            }),
+            ..Default::default()
+        };
+        let created = self
+            .docker
+            .create_container(
+                Some(CreateContainerOptions {
+                    name: Some(name.clone()),
+                    platform: String::new(),
+                }),
+                body,
+            )
+            .await
+            .map_err(|e| format!("its container could not be created: {e}"))?;
+        if let Err(e) = self
+            .docker
+            .start_container(&created.id, None::<StartContainerOptions>)
+            .await
+        {
+            crate::application::state_services::ServiceContainers::remove_service(
+                self,
+                &created.id,
+            )
+            .await;
+            return Err(format!("its container could not be started: {e}"));
+        }
+        info!(
+            execution_id = %execution_id,
+            state = %state,
+            service = %service.name,
+            container = %name,
+            "a state's service started"
+        );
+        Ok(created.id)
+    }
+
+    async fn exited(&self, container_id: &str) -> Option<String> {
+        use bollard::query_parameters::InspectContainerOptions;
+        let inspected = match self
+            .docker
+            .inspect_container(container_id, None::<InspectContainerOptions>)
+            .await
+        {
+            Ok(inspected) => inspected,
+            Err(e) => return Some(format!("its container is gone: {e}")),
+        };
+        let state = inspected.state?;
+        if state.running == Some(true) {
+            return None;
+        }
+        let tail = self.log_tail(container_id).await;
+        Some(match state.exit_code {
+            Some(code) => format!("exited with code {code}{tail}"),
+            None => format!("is not running{tail}"),
+        })
+    }
+
+    async fn remove_service(&self, container_id: &str) {
+        if let Err(e) = self
+            .docker
+            .remove_container(
+                container_id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    v: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+        {
+            warn!(container = %container_id, error = %e, "a service container was not removed");
+        }
+    }
+}
+
+impl ContainerStepRunnerImpl {
+    /// The last lines a stopped service wrote, for its failure's reason.
+    async fn log_tail(&self, container_id: &str) -> String {
+        let mut logs = self.docker.logs(
+            container_id,
+            Some(LogsOptions {
+                stdout: true,
+                stderr: true,
+                tail: "5".to_string(),
+                ..Default::default()
+            }),
+        );
+        let mut tail = String::new();
+        while let Some(Ok(line)) = logs.next().await {
+            tail.push_str(&String::from_utf8_lossy(&line.into_bytes()));
+        }
+        let tail = tail.trim();
+        if tail.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; its last output: {}",
+                tail.chars().take(800).collect::<String>()
+            )
         }
     }
 }
