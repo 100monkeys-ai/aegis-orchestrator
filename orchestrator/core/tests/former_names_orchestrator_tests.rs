@@ -482,6 +482,7 @@ async fn the_run_tree_server_is_the_entry_formerly_named_nuclear_notes() {
             },
             &contexts,
             &tree,
+            None,
             &["trees.materialize", "blobs.get"],
         )
         .await;

@@ -28,6 +28,9 @@
 //! | X3: the child's secret is in no record or event | `execution_token_secret_is_in_no_serialized_execution_record_or_event` |
 //! | Carbon Forge ADR-0222: the mint sends no `workflow` argument | `execution_token_mint_sends_no_workflow_argument` |
 //! | ADR-167 D12: carbon-tree-check's `tool_call` verdict on its lane, with the run's token | `carbon_tree_check_approves_its_lane_at_its_composition_with_the_runs_token` |
+//! | ADR-167 D12 (Update of 2026-12-21): a `cut.prepared` run is minted for its candidate, attested | `a_cut_prepared_run_is_minted_for_its_candidate_with_an_attestation_naming_it` |
+//! | the same: no other event's run names a candidate | `a_run_of_any_other_event_is_minted_for_no_candidate` |
+//! | the same: a run not on its candidate's revision is refused before the mint | `a_cut_prepared_run_on_a_revision_its_candidate_does_not_hold_is_refused_before_any_mint` |
 
 mod carbon_forge_support;
 
@@ -1026,6 +1029,181 @@ async fn a_start_naming_both_a_revision_and_a_lane_is_refused() {
 // AEGIS ADR-167 D12: carbon-tree-check's verdict, a `tool_call` on
 // `lanes.approve` with the run's execution token
 // ===========================================================================
+
+/// The candidate a `cut.prepared` pipeline run checks: Carbon Forge's
+/// `carbon_pipeline.snapshot_id` (Carbon Forge ADR-0216 D2).
+const CANDIDATE: &str = "6c1d2e3f-0000-4000-8000-0000000000c1";
+
+/// A gate's workflow, as a pipeline names it: its schema admits the
+/// `carbon_pipeline` Carbon Forge dispatches it with.
+fn cut_check() -> aegis_orchestrator_core::domain::workflow::Workflow {
+    WorkflowParser::parse_yaml(
+        r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: carbon-ci
+  version: "1.0.0"
+  input_schema:
+    type: object
+    properties:
+      carbon_pipeline: { type: object }
+spec:
+  initial_state: CHECK
+  states:
+    CHECK:
+      kind: ContainerRun
+      name: check
+      image: "alpine:3.20"
+      command: ["cat", "/workspace/tree/README.md"]
+      volumes:
+        - name: tree
+          mount_path: /workspace/tree
+          read_only: true
+      transitions: []
+"#,
+    )
+    .unwrap()
+}
+
+/// `carbon_pipeline` as Carbon Forge dispatches a cut run of `event` on
+/// `TREE_PATH` at `REVISION`, for the candidate `CANDIDATE`.
+fn cut_run_input(event: &str) -> Value {
+    json!({
+        "carbon_pipeline": {
+            "run_id": "0d0d0d0d-0000-4000-8000-0000000000d1",
+            "pipeline": "checks",
+            "event": event,
+            "tree": TREE_PATH,
+            "lane": null,
+            "revision_id": REVISION,
+            "composition_hash": null,
+            "seal_hash": "f".repeat(64),
+            "cut": "v1.4.0",
+            "snapshot_id": CANDIDATE,
+        }
+    })
+}
+
+/// [`cut_check`] started as Carbon Forge starts a cut run of `event`, its
+/// tree at `REVISION`; Carbon Forge answers that the candidate holds
+/// `held` of the tree.
+async fn start_cut_run(event: &str, held: i64) -> Started {
+    start_naming_with(
+        cut_check(),
+        json!({ "workspace": WORKSPACE, "path": TREE_PATH, "revision": REVISION }),
+        cut_run_input(event),
+        README_BEFORE,
+        |answers| {
+            answers.insert(
+                "trees.get".to_string(),
+                Answer::Result(json!({
+                    "path": TREE_PATH,
+                    "revision_id": held,
+                    "entries": [],
+                })),
+            );
+        },
+    )
+    .await
+}
+
+/// The claims of the mint's attestation, verified with the SEAL key from the
+/// SEAL issuer to the tree server's origin.
+fn attested(mint: &Value) -> Value {
+    let Some(jws) = mint["attestation"].as_str() else {
+        panic!("the mint carries no attestation: {mint}");
+    };
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.set_issuer(&[SEAL_ISSUER]);
+    validation.set_audience(&[FORGE_ORIGIN]);
+    jsonwebtoken::decode::<Value>(
+        jws,
+        &jsonwebtoken::DecodingKey::from_rsa_pem(SEAL_PUBLIC_PEM.as_bytes()).unwrap(),
+        &validation,
+    )
+    .expect("the attestation does not verify with the SEAL key")
+    .claims
+}
+
+/// ADR-167 D12, amended for Carbon Forge ADR-0216 D2: a `cut.prepared` run
+/// checks its candidate, so it is minted for the candidate, not a tree path
+/// and lane, and its SEAL mint attestation names that candidate with no
+/// lane or composition. Carbon Forge mints that child to approve only the
+/// candidate, and only when the attestation names it.
+#[tokio::test]
+async fn a_cut_prepared_run_is_minted_for_its_candidate_with_an_attestation_naming_it() {
+    let started = start_cut_run("cut.prepared", REVISION).await;
+    let run = run_of(&started);
+    let mint = the_mint(&started);
+    assert_eq!(
+        mint["candidate"].as_str(),
+        Some(CANDIDATE),
+        "the cut.prepared run was not minted for its candidate: {mint}"
+    );
+    assert_eq!(
+        (mint.get("tree_path"), mint.get("lane_label")),
+        (None, None),
+        "a candidate's mint names a tree path or lane: {mint}"
+    );
+    let claims = attested(&mint);
+    assert_eq!(
+        claims["candidate"].as_str(),
+        Some(CANDIDATE),
+        "the attestation does not name the candidate: {claims}"
+    );
+    assert_eq!(claims["exec_id"].as_str(), Some(run.to_string().as_str()));
+    assert_eq!(claims["workflow_version"].as_str(), Some("1.0.0"));
+    assert_eq!(claims["tree"].as_str(), Some(TREE_PATH));
+    assert_eq!(
+        (claims.get("lane"), claims.get("composition_hash")),
+        (None, None),
+        "a candidate's attestation names a lane or composition: {claims}"
+    );
+}
+
+/// Only a `cut.prepared` run checks a candidate: a run of any other event
+/// is minted for its tree and lane, and nothing it is minted with names a
+/// candidate, though its `carbon_pipeline` names the cut's snapshot.
+#[tokio::test]
+async fn a_run_of_any_other_event_is_minted_for_no_candidate() {
+    let started = start_cut_run("cut.taken", REVISION).await;
+    run_of(&started);
+    let mint = the_mint(&started);
+    assert_eq!(
+        mint.get("candidate"),
+        None,
+        "a cut.taken run was minted for a candidate: {mint}"
+    );
+    assert_eq!(mint["tree_path"].as_str(), Some(TREE_PATH));
+    if mint.get("attestation").is_some() {
+        assert_eq!(attested(&mint).get("candidate"), None);
+    }
+}
+
+/// The attestation says what ran: a `cut.prepared` run whose tree is not
+/// the revision its candidate holds would approve a candidate it never
+/// checked, so it is refused, naming both revisions, before any token is
+/// minted.
+#[tokio::test]
+async fn a_cut_prepared_run_on_a_revision_its_candidate_does_not_hold_is_refused_before_any_mint() {
+    let started = start_cut_run("cut.prepared", REVISION + 1).await;
+    let Err(refusal) = &started.answer else {
+        panic!("a cut.prepared run on another revision than its candidate's started");
+    };
+    let sentence = refusal.to_string();
+    assert!(
+        sentence.contains(CANDIDATE)
+            && sentence.contains(&(REVISION + 1).to_string())
+            && sentence.contains(&REVISION.to_string()),
+        "the refusal does not name the candidate and both revisions: {sentence}"
+    );
+    assert!(
+        calls_of(&started.calls)
+            .iter()
+            .all(|(tool, _)| tool != "tokens.mint_execution"),
+        "a token was minted for a run that was refused"
+    );
+}
 
 /// carbon-tree-check as registered, its `tool_call`s naming this node's tree
 /// server `SERVER` as the template names `carbon-forge`.

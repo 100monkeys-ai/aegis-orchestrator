@@ -32,8 +32,8 @@ use crate::application::git_repo_service::{RepositoryActionAnswer, RepositoryAct
 use crate::application::nfs_gateway::VolumeRegistration;
 use crate::domain::execution::{ExecutionContexts, ExecutionId, CONTEXTS_INPUT_KEY};
 use crate::domain::execution_token::{
-    ExecutionToken, ExecutionTokens, RunWorkflow, EXECUTION_TOKEN_LIFETIME_SECONDS,
-    MINT_EXECUTION_TOOL, REVOKE_EXECUTION_TOOL,
+    ExecutionToken, ExecutionTokens, RunWorkflow, CANDIDATE_REVISION_TOOL,
+    EXECUTION_TOKEN_LIFETIME_SECONDS, MINT_EXECUTION_TOOL, REVOKE_EXECUTION_TOOL,
 };
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::run_tree::{
@@ -684,7 +684,9 @@ impl ToolInvocationService {
 
     /// Call `tool` of Carbon Forge for the run `run` with the binding its
     /// `contexts` chose: only to ground, mint and revoke its execution token
-    /// (ADR-147 Update `execution-token-2026-10-17` X2, X4).
+    /// (ADR-147 Update `execution-token-2026-10-17` X2, X4), and to read the
+    /// revision a candidate holds before a candidate's mint (ADR-167 D12,
+    /// Update of 2026-12-21).
     async fn carbon_forge_with_binding(
         &self,
         run: uuid::Uuid,
@@ -1903,11 +1905,14 @@ impl ToolInvocationService {
     /// `run` of `workflow` on `tree`, signed with this node's SEAL key and
     /// addressed to the origin the tree server's grounding `ground` names.
     ///
+    /// A run checking `candidate` is attested by the candidate, with no lane
+    /// or composition (ADR-167 D12, Update of 2026-12-21).
+    ///
     /// `None`, and the run is minted for without one, when:
     /// - this node holds no SEAL key for it;
-    /// - the run is not pinned to a lane's composition: a run on a trunk
-    ///   revision works on a lane of its own that does not exist yet, so
-    ///   there is no composition to attest;
+    /// - the run checks no candidate and is not pinned to a lane's
+    ///   composition: a run on a trunk revision works on a lane of its own
+    ///   that does not exist yet, so there is no composition to attest;
     /// - the grounding names no `origin`, so the attestation has no
     ///   audience. This is logged once per process, not per run.
     fn mint_attestation(
@@ -1916,13 +1921,18 @@ impl ToolInvocationService {
         run: uuid::Uuid,
         workflow: &RunWorkflow,
         tree: &RunTree,
+        candidate: Option<&str>,
         ground: &Value,
     ) -> Result<Option<String>, RunTreeError> {
         let Some(issuer) = &self.mint_attestation_issuer else {
             return Ok(None);
         };
-        let (Some(lane), Some(composition_hash)) = (&tree.lane, &tree.composition_hash) else {
-            return Ok(None);
+        let (lane, composition_hash) = match (candidate, &tree.lane, &tree.composition_hash) {
+            (Some(_), _, _) => (None, None),
+            (None, Some(lane), Some(composition_hash)) => {
+                (Some(lane.clone()), Some(composition_hash.clone()))
+            }
+            (None, _, _) => return Ok(None),
         };
         let Some(origin) = ground
             .get("origin")
@@ -1952,8 +1962,9 @@ impl ToolInvocationService {
             workflow_id: workflow.id.clone(),
             workflow_version: workflow.version.clone(),
             tree: tree.path.clone(),
-            lane: lane.clone(),
-            composition_hash: composition_hash.clone(),
+            lane,
+            composition_hash,
+            candidate: candidate.map(str::to_string),
         };
         issuer
             .sign_mint_attestation(&mut claims)
@@ -1961,6 +1972,61 @@ impl ToolInvocationService {
             .map_err(|e| {
                 RunTreeError::Failed(format!("signing the run's mint attestation failed: {e}"))
             })
+    }
+
+    /// ADR-167 D12, Update of 2026-12-21: the attestation says what ran. A
+    /// run checking `candidate` is minted for it only when its tree is a
+    /// revision, the one Carbon Forge answers the candidate holds of the
+    /// run's tree (`trees.get` with `snapshot_id`, read with the person's
+    /// binding). Otherwise it is refused, naming both revisions: it would
+    /// approve a candidate it never checked.
+    async fn confirm_candidate_revision(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        acting: &GatewayActing,
+        tree: &RunTree,
+        candidate: &str,
+    ) -> Result<(), RunTreeError> {
+        let (Some(revision), None) = (tree.revision, &tree.lane) else {
+            return Err(RunTreeError::Refused(format!(
+                "This run checks candidate {candidate}, so its tree is the revision the candidate holds of {}, named by revision, never a lane.",
+                tree.path
+            )));
+        };
+        let read = self
+            .carbon_forge_with_binding(
+                run,
+                tenant_id,
+                acting,
+                CANDIDATE_REVISION_TOOL,
+                json!({
+                    "workspace": tree.workspace,
+                    "path_or_id": tree.path,
+                    "snapshot_id": candidate,
+                    "limit": 1,
+                }),
+            )
+            .await
+            .map_err(|e| match step_refusal(&e) {
+                Some(sentence) => RunTreeError::Refused(sentence),
+                None => RunTreeError::Failed(format!(
+                    "reading the revision candidate {candidate} holds failed: {e}"
+                )),
+            })?;
+        let Some(held) = read.get("revision_id").and_then(Value::as_i64) else {
+            return Err(RunTreeError::Failed(format!(
+                "Carbon Forge's read of {} in candidate {candidate} named no revision",
+                tree.path
+            )));
+        };
+        if held != revision {
+            return Err(RunTreeError::Refused(format!(
+                "This run checks candidate {candidate}, which holds revision {held} of {}, and its tree is revision {revision}: it would approve a candidate it never checked.",
+                tree.path
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -1984,6 +2050,7 @@ impl ExecutionTokens for ToolInvocationService {
         workflow: &RunWorkflow,
         contexts: &ExecutionContexts,
         tree: &RunTree,
+        candidate: Option<&str>,
         tools: &[&str],
     ) -> Result<(), RunTreeError> {
         if let crate::domain::run_tree::RunTreeServer::Unresolved(sentence) = &self.run_tree_server
@@ -2033,12 +2100,26 @@ impl ExecutionTokens for ToolInvocationService {
             "execution_id": run,
             "instance_id": instance_id,
             "workspace_id": workspace_id,
-            "tree_path": tree.path,
-            "lane_label": tree.lane_of_run(run),
             "tools": tools,
             "lifetime_seconds": EXECUTION_TOKEN_LIFETIME_SECONDS,
         });
-        if let Some(attestation) = self.mint_attestation(tenant_id, run, workflow, tree, &ground)? {
+        // ADR-167 D12, Update of 2026-12-21: a run checking a candidate is
+        // minted for the candidate, once its tree is shown to be the
+        // revision the candidate holds; any other run for its tree and lane.
+        match candidate {
+            Some(candidate) => {
+                self.confirm_candidate_revision(run, tenant_id, &acting, tree, candidate)
+                    .await?;
+                arguments["candidate"] = Value::String(candidate.to_string());
+            }
+            None => {
+                arguments["tree_path"] = Value::String(tree.path.clone());
+                arguments["lane_label"] = Value::String(tree.lane_of_run(run));
+            }
+        }
+        if let Some(attestation) =
+            self.mint_attestation(tenant_id, run, workflow, tree, candidate, &ground)?
+        {
             arguments["attestation"] = Value::String(attestation);
         }
         let minted = self

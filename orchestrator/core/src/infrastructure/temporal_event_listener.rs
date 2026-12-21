@@ -1639,6 +1639,7 @@ mod tests {
             _: &crate::domain::execution_token::RunWorkflow,
             _: &crate::domain::execution::ExecutionContexts,
             _: &crate::domain::run_tree::RunTree,
+            _: Option<&str>,
             _: &[&str],
         ) -> Result<(), crate::domain::run_tree::RunTreeError> {
             Ok(())

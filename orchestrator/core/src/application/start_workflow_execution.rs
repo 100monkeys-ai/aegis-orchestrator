@@ -368,6 +368,10 @@ impl StandardStartWorkflowExecutionUseCase {
         let contexts = crate::domain::execution::ExecutionContexts::from_value(
             input.get(crate::domain::execution::CONTEXTS_INPUT_KEY),
         );
+        // ADR-167 D12, Update of 2026-12-21: a cut.prepared run is minted
+        // for the candidate it checks.
+        let candidate = crate::domain::execution_token::checked_candidate(input)
+            .map_err(|sentence| anyhow::Error::new(ExecutionError::Refused(sentence)))?;
         tokens
             .mint_for_run(
                 tenant_id,
@@ -376,6 +380,7 @@ impl StandardStartWorkflowExecutionUseCase {
                 &crate::domain::execution_token::RunWorkflow::of(workflow),
                 &contexts,
                 tree,
+                candidate.as_deref(),
                 &reach,
             )
             .await

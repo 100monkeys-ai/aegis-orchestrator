@@ -28,6 +28,41 @@ use crate::domain::workflow::{ActionName, ActionNeed, StateKind, Workflow};
 /// The Carbon Forge tool that mints a run's execution token (X2).
 pub const MINT_EXECUTION_TOOL: &str = "tokens.mint_execution";
 
+/// The input Carbon Forge dispatches a pipeline's run with: the pipeline,
+/// its event and, for a cut run, the cut and its snapshot (Carbon Forge
+/// ADR-0217 D2.5).
+pub const CARBON_PIPELINE_INPUT_KEY: &str = "carbon_pipeline";
+
+/// The pipeline event whose run checks a prepared cut candidate (Carbon
+/// Forge ADR-0216 D2).
+pub const CUT_PREPARED_EVENT: &str = "cut.prepared";
+
+/// The Carbon Forge tool that reads the revision a candidate holds of a
+/// tree (`snapshot_id`), before a candidate's mint.
+pub const CANDIDATE_REVISION_TOOL: &str = "trees.get";
+
+/// ADR-167 D12, Update of 2026-12-21: the candidate a run checks, which its
+/// token is minted for and its mint attestation names. That is
+/// `carbon_pipeline.snapshot_id` of a run whose `carbon_pipeline.event` is
+/// `cut.prepared`, and nothing for any other run. A `cut.prepared` run that
+/// names no candidate by a UUID is refused with the sentence returned.
+pub fn checked_candidate(input: &serde_json::Value) -> Result<Option<String>, String> {
+    let Some(pipeline) = input.get(CARBON_PIPELINE_INPUT_KEY) else {
+        return Ok(None);
+    };
+    if pipeline.get("event").and_then(serde_json::Value::as_str) != Some(CUT_PREPARED_EVENT) {
+        return Ok(None);
+    }
+    pipeline
+        .get("snapshot_id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .map(|id| Some(id.to_string()))
+        .ok_or_else(|| {
+            "A cut.prepared run checks a candidate, and its carbon_pipeline names none: its snapshot_id is not a UUID.".to_string()
+        })
+}
+
 /// The Carbon Forge tool that revokes it (X4).
 pub const REVOKE_EXECUTION_TOOL: &str = "tokens.revoke_execution";
 
@@ -184,6 +219,12 @@ pub trait ExecutionTokens: Send + Sync {
     /// declares no `workflow` argument. A run pinned to a lane's composition
     /// carries `workflow` only in the SEAL mint attestation this deployment
     /// signs for the mint (Carbon Forge ADR-0222 D3, D5).
+    ///
+    /// With `candidate` ([`checked_candidate`]), the run checks that
+    /// prepared candidate: its tree must be the revision the candidate
+    /// holds, the token is minted for the candidate in place of a tree path
+    /// and lane, and its attestation names the candidate (ADR-167 D12,
+    /// Update of 2026-12-21).
     #[allow(clippy::too_many_arguments)]
     async fn mint_for_run(
         &self,
@@ -193,6 +234,7 @@ pub trait ExecutionTokens: Send + Sync {
         workflow: &RunWorkflow,
         contexts: &ExecutionContexts,
         tree: &RunTree,
+        candidate: Option<&str>,
         tools: &[&str],
     ) -> Result<(), RunTreeError>;
 
@@ -206,4 +248,41 @@ pub trait ExecutionTokens: Send + Sync {
         run: uuid::Uuid,
         contexts: &ExecutionContexts,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// ADR-167 D12, Update of 2026-12-21: only a cut.prepared run checks a
+    /// candidate, the one its `carbon_pipeline` names by UUID.
+    #[test]
+    fn only_a_cut_prepared_run_checks_the_candidate_its_pipeline_names() {
+        let id = "6c1d2e3f-0000-4000-8000-0000000000c1";
+        let run = |event: &str| json!({ "carbon_pipeline": { "event": event, "snapshot_id": id } });
+        assert_eq!(
+            checked_candidate(&run("cut.prepared")),
+            Ok(Some(id.to_string()))
+        );
+        for event in ["cut.taken", "lane.updated", "lane.landed", "manual"] {
+            assert_eq!(checked_candidate(&run(event)), Ok(None), "{event}");
+        }
+        assert_eq!(checked_candidate(&json!({ "task": "x" })), Ok(None));
+    }
+
+    /// A cut.prepared run naming no candidate by a UUID is refused, not run
+    /// unattested.
+    #[test]
+    fn a_cut_prepared_run_naming_no_candidate_is_refused() {
+        for pipeline in [
+            json!({ "event": "cut.prepared" }),
+            json!({ "event": "cut.prepared", "snapshot_id": "v1.4.0" }),
+            json!({ "event": "cut.prepared", "snapshot_id": 7 }),
+        ] {
+            let refusal = checked_candidate(&json!({ "carbon_pipeline": pipeline }))
+                .expect_err("a cut.prepared run with no candidate was accepted");
+            assert!(refusal.contains("names none"), "{refusal}");
+        }
+    }
 }

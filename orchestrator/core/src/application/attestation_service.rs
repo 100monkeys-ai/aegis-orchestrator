@@ -686,8 +686,9 @@ mod tests {
             workflow_id: "wf-1".to_string(),
             workflow_version: Some("1.0.0".to_string()),
             tree: "code/x".to_string(),
-            lane: "feature/x".to_string(),
-            composition_hash: "a".repeat(64),
+            lane: Some("feature/x".to_string()),
+            composition_hash: Some("a".repeat(64)),
+            candidate: None,
         };
         let jws = SecurityTokenIssuerPort::sign_mint_attestation(&issuer, &mut claims)
             .expect("the attestation");

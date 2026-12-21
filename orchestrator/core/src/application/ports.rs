@@ -172,8 +172,10 @@ pub const MINT_ATTESTATION_TYP: &str = "seal-mint+jwt";
 pub const MINT_ATTESTATION_LIFETIME_SECONDS: i64 = 300;
 
 /// The claims of a SEAL mint attestation (Carbon Forge ADR-0222 D3): what
-/// this deployment signs for one `tokens.mint_execution` of one run on a
-/// lane. The issuer sets `iss`, `iat` and `exp`; the caller names the rest.
+/// this deployment signs for one `tokens.mint_execution` of one run: a run
+/// on a lane, by its lane and composition, or a `cut.prepared` run, by the
+/// candidate it checks (ADR-167 D12, Update of 2026-12-21). The issuer sets
+/// `iss`, `iat` and `exp`; the caller names the rest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MintAttestationClaims {
     /// The deployment's SEAL issuer, as its security tokens name it.
@@ -188,12 +190,19 @@ pub struct MintAttestationClaims {
     pub exec_id: String,
     pub workflow_id: String,
     pub workflow_version: Option<String>,
-    /// The tree path the mint names.
+    /// The run's tree path.
     pub tree: String,
-    /// The lane label the mint names.
-    pub lane: String,
-    /// The lane's composition when the run was pinned to it.
-    pub composition_hash: String,
+    /// The lane label the mint names; absent for a candidate's mint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+    /// The lane's composition when the run was pinned to it; absent for a
+    /// candidate's mint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition_hash: Option<String>,
+    /// The prepared candidate a `cut.prepared` run checks, which the mint
+    /// names in place of a tree path and lane; absent for any other run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<String>,
 }
 
 pub trait SecurityTokenIssuerPort: Send + Sync {
