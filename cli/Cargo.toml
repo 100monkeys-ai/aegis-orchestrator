@@ -87,7 +87,7 @@ sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
 subtle = "2.6"
-keyring = "3"
+keyring = "4"
 aes-gcm = "0.10"
 tonic = { workspace = true }
 prost = { workspace = true }
