@@ -379,7 +379,7 @@ impl StandardStartWorkflowExecutionUseCase {
                 tenant_id,
                 person.as_deref(),
                 run.0,
-                &crate::domain::execution_token::RunWorkflow::of(workflow),
+                &crate::domain::execution_token::RunWorkflow::of(workflow, input),
                 &contexts,
                 tree,
                 candidate.as_deref(),

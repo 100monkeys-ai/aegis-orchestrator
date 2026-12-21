@@ -179,9 +179,9 @@ pub fn tool_call_tools(workflow: &Workflow, tree_server: Option<&str>) -> BTreeS
         .collect()
 }
 
-/// The workflow a run runs, by identity: its id and its version, as the
-/// run's mint attestation names them (Carbon Forge ADR-0222 D3, D5), never
-/// its name.
+/// The workflow a run runs, by identity, as the run's mint attestation
+/// names it in `workflow_id` and `workflow_version` (Carbon Forge ADR-0222
+/// D3, D5; ADR-167 D12.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunWorkflow {
     pub id: String,
@@ -189,10 +189,26 @@ pub struct RunWorkflow {
 }
 
 impl RunWorkflow {
-    /// The identity of `workflow`.
-    pub fn of(workflow: &Workflow) -> Self {
+    /// The identity of `workflow` in a run started with `input`.
+    ///
+    /// A run Carbon Forge dispatched as a pipeline, whose input carries
+    /// `carbon_pipeline`, is named as Carbon Forge dispatched it and records
+    /// it on the run: the workflow's name and version, for an inline spec
+    /// `<tree path>/<pipeline>` at the file's blob sha256 (ADR-173 U1). A
+    /// gate names that workflow so (Carbon SCM R12.5a), and Carbon Forge
+    /// refuses a mint for its run that names another. Any other run is named
+    /// by its workflow's id, which is minted per version (ADR-167, Update of
+    /// 2026-12-21 on a Carbon pipeline run's workflow).
+    pub fn of(workflow: &Workflow, input: &serde_json::Value) -> Self {
+        let dispatched_as_pipeline = input
+            .get(CARBON_PIPELINE_INPUT_KEY)
+            .is_some_and(serde_json::Value::is_object);
         Self {
-            id: workflow.id.to_string(),
+            id: if dispatched_as_pipeline {
+                workflow.metadata.name.clone()
+            } else {
+                workflow.id.to_string()
+            },
             version: workflow.metadata.version.clone(),
         }
     }
@@ -218,7 +234,8 @@ pub trait ExecutionTokens: Send + Sync {
     /// own sentence. The mint names no workflow: `tokens.mint_execution`
     /// declares no `workflow` argument. A run pinned to a lane's composition
     /// carries `workflow` only in the SEAL mint attestation this deployment
-    /// signs for the mint (Carbon Forge ADR-0222 D3, D5).
+    /// signs for the mint (Carbon Forge ADR-0222 D3, D5), as
+    /// [`RunWorkflow::of`] names it.
     ///
     /// With `candidate` ([`checked_candidate`]), the run checks that
     /// prepared candidate: its tree must be the revision the candidate

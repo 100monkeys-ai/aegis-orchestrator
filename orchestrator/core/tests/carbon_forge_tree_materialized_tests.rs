@@ -1152,6 +1152,11 @@ async fn a_cut_prepared_run_is_minted_for_its_candidate_with_an_attestation_nami
         "the attestation does not name the candidate: {claims}"
     );
     assert_eq!(claims["exec_id"].as_str(), Some(run.to_string().as_str()));
+    assert_eq!(
+        claims["workflow_id"].as_str(),
+        Some("carbon-ci"),
+        "a pipeline's run is not attested with the workflow Carbon Forge dispatched it to: {claims}"
+    );
     assert_eq!(claims["workflow_version"].as_str(), Some("1.0.0"));
     assert_eq!(claims["tree"].as_str(), Some(TREE_PATH));
     assert_eq!(
@@ -1202,6 +1207,94 @@ async fn a_cut_prepared_run_on_a_revision_its_candidate_does_not_hold_is_refused
             .iter()
             .all(|(tool, _)| tool != "tokens.mint_execution"),
         "a token was minted for a run that was refused"
+    );
+}
+
+/// [`cut_check`] as Carbon Forge dispatches an inline spec: the ephemeral
+/// version named `<tree path>/<pipeline>` at the file's blob sha256 (AEGIS
+/// ADR-173 D1, U1).
+fn pipeline_workflow(
+    pipeline: &str,
+    sha256: &str,
+) -> aegis_orchestrator_core::domain::workflow::Workflow {
+    let mut workflow = cut_check();
+    workflow.metadata.name = format!("{TREE_PATH}/{pipeline}");
+    workflow.metadata.version = Some(sha256.to_string());
+    workflow
+}
+
+/// `workflow` started as Carbon Forge starts a `lane.updated` run of
+/// `pipeline` on the lane `LANE` at its composition.
+async fn start_lane_pipeline(
+    workflow: aegis_orchestrator_core::domain::workflow::Workflow,
+    pipeline: &str,
+) -> Started {
+    start_naming_with(
+        workflow,
+        json!({ "workspace": WORKSPACE, "path": TREE_PATH, "lane": LANE }),
+        json!({
+            "carbon_pipeline": {
+                "run_id": "0d0d0d0d-0000-4000-8000-0000000000d2",
+                "pipeline": pipeline,
+                "event": "lane.updated",
+                "tree": TREE_PATH,
+                "lane": LANE,
+                "revision_id": null,
+                "composition_hash": LANE_COMPOSITION,
+                "seal_hash": "f".repeat(64),
+            }
+        }),
+        README_BEFORE,
+        |_| {},
+    )
+    .await
+}
+
+/// ADR-167 D12, Update of 2026-12-21 (a Carbon pipeline run's workflow):
+/// a run Carbon Forge dispatched as a pipeline is attested with the
+/// workflow name and version it was dispatched to, which Carbon Forge
+/// records on the run and a gate names (Carbon SCM R12.5a), never the
+/// per-version id.
+#[tokio::test]
+async fn a_carbon_pipeline_run_is_attested_with_the_workflow_name_and_version_it_was_dispatched_to()
+{
+    let sha256 = "a".repeat(64);
+    let workflow = pipeline_workflow("ci", &sha256);
+    let started = start_lane_pipeline(workflow.clone(), "ci").await;
+    run_of(&started);
+    let claims = attested(&the_mint(&started));
+    let dispatched = format!("{TREE_PATH}/ci");
+    assert_eq!(
+        (
+            claims["workflow_id"].as_str(),
+            claims["workflow_version"].as_str()
+        ),
+        (Some(dispatched.as_str()), Some(sha256.as_str())),
+        "the attestation does not name the workflow Carbon Forge dispatched the run to: {claims}"
+    );
+    assert_ne!(
+        claims["workflow_id"].as_str(),
+        Some(workflow.id.to_string().as_str()),
+        "a pipeline's run is attested with its per-version id: {claims}"
+    );
+}
+
+/// Each pipeline's run is attested with its own workflow: a run of another
+/// pipeline of the same tree names that pipeline and its own version.
+#[tokio::test]
+async fn a_run_of_another_pipeline_is_attested_with_its_own_workflow_name() {
+    let sha256 = "b".repeat(64);
+    let started = start_lane_pipeline(pipeline_workflow("deploy", &sha256), "deploy").await;
+    run_of(&started);
+    let claims = attested(&the_mint(&started));
+    let dispatched = format!("{TREE_PATH}/deploy");
+    assert_eq!(
+        (
+            claims["workflow_id"].as_str(),
+            claims["workflow_version"].as_str()
+        ),
+        (Some(dispatched.as_str()), Some(sha256.as_str())),
+        "the run of another pipeline is not attested with its own workflow: {claims}"
     );
 }
 
