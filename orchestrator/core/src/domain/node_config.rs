@@ -224,6 +224,12 @@ pub struct NodeConfigSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trees: Option<TreesConfig>,
 
+    /// This node is a build host for `image.build` states, for the one
+    /// tenant it names (AEGIS ADR-174 D1, D2). Absent: the node builds no
+    /// image, and such a state is refused before any work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_builds: Option<ImageBuildsConfig>,
+
     /// Whether to deploy vendored built-in agent and workflow templates on startup.
     /// Includes agent-creator-agent, workflow-generator-planner-agent, judge agents, etc.
     /// Default: false (disabled). Enable in deployment configs that need agent/workflow generation.
@@ -2241,6 +2247,16 @@ pub struct SealGatewayConfig {
     pub remote_servers: RemoteServers,
 }
 
+/// `spec.image_builds` (AEGIS ADR-174 D1, D2): this node builds images
+/// through its own rootless engine, for one tenant only, because the
+/// engine's image store is a layer cache every build on the host shares.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageBuildsConfig {
+    /// The tenant whose `image.build` states this node runs, by its slug.
+    pub tenant: String,
+}
+
 /// `spec.trees` (AEGIS ADR-147): where workflow runs' code trees live.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3050,6 +3066,7 @@ impl Default for NodeConfigSpec {
             grpc_auth: None,
             seal_gateway: None,
             trees: None,
+            image_builds: None,
             image_tag: None,
             deploy_builtins: false,
             force_deploy_builtins: None,
@@ -3824,6 +3841,7 @@ mod tests {
                 grpc_auth: None,
                 seal_gateway: None,
                 trees: None,
+                image_builds: None,
                 image_tag: None,
                 deploy_builtins: false,
                 force_deploy_builtins: None,

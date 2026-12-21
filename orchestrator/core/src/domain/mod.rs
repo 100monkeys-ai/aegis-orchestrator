@@ -75,6 +75,7 @@ pub mod global_scope;
 pub mod goal;
 pub mod host_state;
 pub mod iam;
+pub mod image_build;
 pub mod llm;
 pub mod machine_read;
 pub mod mcp;

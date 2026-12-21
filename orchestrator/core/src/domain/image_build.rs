@@ -1,0 +1,395 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! # The first hosted image builder (AEGIS ADR-174)
+//!
+//! An `image.build` state runs through the node's own rootless engine, on a
+//! node configured as a build host for the one tenant it names (D1, D2).
+//! Before any work the orchestrator refuses a node that is no build host, a
+//! rootful engine and another tenant's build (D1, D2), and reads the build
+//! file: every `FROM` names an image by digest, a stage built earlier in the
+//! same file, or `scratch` (D4). The output is the image's content address on
+//! the build host, or under a publish binding its registry reference by
+//! digest (D6).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::domain::node_config::ImageBuildsConfig;
+use crate::domain::shared_kernel::TenantId;
+
+/// How the node's container engine runs. Only a rootless one builds (D1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineMode {
+    /// The engine runs as an unprivileged user, in its own user namespace.
+    Rootless,
+    /// The engine runs as root.
+    Rootful,
+}
+
+/// Whether node `node` may run an `image.build` state for `tenant`: `Ok`,
+/// or the sentence the state is refused with before any work (D1, D2).
+///
+/// `config` is the node's `spec.image_builds`: absent, the node is no build
+/// host. A rootful engine never builds. A build host serves the one tenant
+/// its configuration names.
+pub fn admit_build(
+    node: &str,
+    config: Option<&ImageBuildsConfig>,
+    engine: EngineMode,
+    tenant: &TenantId,
+) -> Result<(), String> {
+    let Some(config) = config else {
+        return Err(format!(
+            "Node {node} is not a build host: an image.build state runs only on a node whose configuration sets spec.image_builds."
+        ));
+    };
+    if engine == EngineMode::Rootful {
+        return Err(format!(
+            "Node {node}'s container engine runs as root: an image.build state runs only on a rootless engine."
+        ));
+    }
+    if config.tenant != tenant.as_str() {
+        return Err(format!(
+            "Node {node} builds images for tenant {} only: tenant {tenant}'s image.build state does not run there.",
+            config.tenant
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `reference` names an image by digest: a registry reference
+/// ending `@sha256:<64 hex>`, or a content address on the build host,
+/// `sha256:<64 hex>`, as an earlier state's output is with no binding (D6).
+fn is_digest_reference(reference: &str) -> bool {
+    let hex = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    match reference.rsplit_once("@sha256:") {
+        Some((name, digest)) => !name.is_empty() && hex(digest),
+        None => reference.strip_prefix("sha256:").is_some_and(hex),
+    }
+}
+
+/// `text` with every `$NAME` and `${NAME}` replaced by its value in `args`;
+/// `None` when one names no value.
+fn substitute(text: &str, args: &HashMap<String, Option<String>>) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let (name, tail) = if let Some(braced) = after.strip_prefix('{') {
+            let end = braced.find('}')?;
+            (&braced[..end], &braced[end + 1..])
+        } else {
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            (&after[..end], &after[end..])
+        };
+        if name.is_empty() {
+            return None;
+        }
+        out.push_str(args.get(name)?.as_deref()?);
+        rest = tail;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// The build file's instructions, each with the line it starts on: line
+/// continuations joined, comments and blank lines left out.
+fn instructions(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut current: Option<(usize, String)> = None;
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if current.is_none() && (line.is_empty() || line.starts_with('#')) {
+            continue;
+        }
+        let (start, mut joined) = current.take().unwrap_or((index + 1, String::new()));
+        let (body, continues) = match line.strip_suffix('\\') {
+            Some(body) => (body.trim_end(), true),
+            None => (line, false),
+        };
+        if !body.starts_with('#') {
+            if !joined.is_empty() && !body.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(body);
+        }
+        if continues {
+            current = Some((start, joined));
+        } else if !joined.is_empty() {
+            out.push((start, joined));
+        }
+    }
+    if let Some((start, joined)) = current {
+        if !joined.is_empty() {
+            out.push((start, joined));
+        }
+    }
+    out
+}
+
+/// Every `FROM` of the build file `path`, whose text is `text`, names an
+/// image by digest, a stage built earlier in the same file, or `scratch`
+/// (D4): `Ok`, or the sentence the state is refused with, naming the line.
+///
+/// An `ARG` in a `FROM` is read with the value the build uses: the state's
+/// `build_args`, else the `ARG`'s default. One with neither is unknown, and
+/// an unknown image is not pinned.
+pub fn check_pinned_from(
+    path: &str,
+    text: &str,
+    build_args: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut args: HashMap<String, Option<String>> = HashMap::new();
+    let mut stages: HashSet<String> = HashSet::new();
+    for (line, instruction) in instructions(text) {
+        let mut words = instruction.split_whitespace();
+        let Some(keyword) = words.next() else {
+            continue;
+        };
+        if keyword.eq_ignore_ascii_case("ARG") {
+            for declared in words {
+                let (name, default) = match declared.split_once('=') {
+                    Some((name, value)) => (name, Some(value.trim_matches('"').to_string())),
+                    None => (declared, None),
+                };
+                let value = build_args.get(name).cloned().or(default);
+                args.insert(name.to_string(), value);
+            }
+            continue;
+        }
+        if !keyword.eq_ignore_ascii_case("FROM") {
+            continue;
+        }
+        let refused = || {
+            format!(
+                "{path}, line {line}: {instruction} names neither an image by digest, a stage built earlier in the file nor scratch, so the build would fetch a moving reference."
+            )
+        };
+        let operands: Vec<&str> = words.filter(|w| !w.starts_with("--")).collect();
+        let image = operands.first().copied().ok_or_else(refused)?;
+        let resolved = substitute(image, &args).ok_or_else(refused)?;
+        let pinned = resolved.eq_ignore_ascii_case("scratch")
+            || stages.contains(&resolved.to_ascii_lowercase())
+            || is_digest_reference(&resolved);
+        if !pinned {
+            return Err(refused());
+        }
+        if let [_, keyword, name] = operands.as_slice() {
+            if keyword.eq_ignore_ascii_case("AS") {
+                stages.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The image a build made, as `<STATE>.output.image` names it (D6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildOutput {
+    /// No publish binding: kept in the build host's store, by its content
+    /// address.
+    Local {
+        /// The image's id, with or without its `sha256:` prefix.
+        image_id: String,
+    },
+    /// Pushed under the run's publish binding.
+    Pushed {
+        /// The binding's registry.
+        registry: String,
+        /// The state's `destination`, a repository in that registry.
+        destination: String,
+        /// The pushed manifest's digest, with or without its `sha256:` prefix.
+        digest: String,
+    },
+}
+
+impl BuildOutput {
+    /// `sha256:<id>`, or `<registry>/<destination>@sha256:<digest>`.
+    pub fn reference(&self) -> String {
+        let prefixed = |id: &str| {
+            if id.starts_with("sha256:") {
+                id.to_string()
+            } else {
+                format!("sha256:{id}")
+            }
+        };
+        match self {
+            Self::Local { image_id } => prefixed(image_id),
+            Self::Pushed {
+                registry,
+                destination,
+                digest,
+            } => format!(
+                "{}/{}@{}",
+                registry.trim_end_matches('/'),
+                destination.trim_matches('/'),
+                prefixed(digest)
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::node_config::ImageBuildsConfig;
+    use crate::domain::shared_kernel::TenantId;
+    use std::collections::BTreeMap;
+
+    const DIGEST: &str = "8f1f5a6a3b0d9e2c4b7a1e0f9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c";
+
+    fn tenant(slug: &str) -> TenantId {
+        TenantId::new(slug).expect("a valid tenant slug")
+    }
+
+    fn host(slug: &str) -> ImageBuildsConfig {
+        ImageBuildsConfig {
+            tenant: slug.to_string(),
+        }
+    }
+
+    fn no_args() -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
+    #[test]
+    fn a_node_that_is_no_build_host_refuses_before_any_work_naming_the_node_and_the_rule() {
+        let refusal = admit_build("node-7", None, EngineMode::Rootless, &tenant("acme"))
+            .expect_err("a node with no spec.image_builds is no build host");
+        assert!(refusal.contains("node-7"), "{refusal}");
+        assert!(refusal.contains("spec.image_builds"), "{refusal}");
+    }
+
+    #[test]
+    fn a_rootful_engine_refuses_before_any_work_naming_the_node_and_the_rule() {
+        let refusal = admit_build(
+            "node-7",
+            Some(&host("acme")),
+            EngineMode::Rootful,
+            &tenant("acme"),
+        )
+        .expect_err("a rootful engine never builds");
+        assert!(refusal.contains("node-7"), "{refusal}");
+        assert!(refusal.contains("rootless"), "{refusal}");
+    }
+
+    #[test]
+    fn a_build_host_serves_the_one_tenant_its_configuration_names() {
+        assert_eq!(
+            admit_build(
+                "node-7",
+                Some(&host("acme")),
+                EngineMode::Rootless,
+                &tenant("acme")
+            ),
+            Ok(())
+        );
+        let refusal = admit_build(
+            "node-7",
+            Some(&host("acme")),
+            EngineMode::Rootless,
+            &tenant("globex"),
+        )
+        .expect_err("another tenant's build is refused there");
+        assert!(refusal.contains("node-7"), "{refusal}");
+        assert!(refusal.contains("acme"), "{refusal}");
+        assert!(refusal.contains("globex"), "{refusal}");
+    }
+
+    #[test]
+    fn every_from_naming_a_digest_an_earlier_stage_or_scratch_is_admitted() {
+        let file = format!(
+            "# syntax note\n\
+             FROM registry.example/node@sha256:{DIGEST} AS base\n\
+             RUN echo one\n\
+             FROM --platform=linux/amd64 base AS build\n\
+             FROM \\\n  registry.example/debian@sha256:{DIGEST} AS app\n\
+             FROM app AS smoke\n\
+             FROM scratch\n"
+        );
+        assert_eq!(check_pinned_from("Dockerfile", &file, &no_args()), Ok(()));
+    }
+
+    #[test]
+    fn a_from_naming_a_tag_is_refused_with_its_line() {
+        let file =
+            "# a layer over the app\n\nFROM localhost/nuclear-notes/app:cf-current\nRUN true\n";
+        let refusal = check_pinned_from("deployment/app/Dockerfile", file, &no_args())
+            .expect_err("a tag is a moving reference");
+        assert!(refusal.contains("deployment/app/Dockerfile"), "{refusal}");
+        assert!(refusal.contains("line 3"), "{refusal}");
+        assert!(
+            refusal.contains("FROM localhost/nuclear-notes/app:cf-current"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn a_from_naming_a_stage_not_yet_built_is_refused() {
+        let file = format!("FROM later\nFROM registry.example/x@sha256:{DIGEST} AS later\n");
+        let refusal = check_pinned_from("Dockerfile", &file, &no_args())
+            .expect_err("a stage is earlier only once it is built");
+        assert!(refusal.contains("line 1"), "{refusal}");
+    }
+
+    #[test]
+    fn a_from_through_an_arg_is_checked_with_the_value_the_build_uses() {
+        let file = format!("ARG BASE=registry.example/x@sha256:{DIGEST}\nFROM ${{BASE}}\n");
+        assert_eq!(check_pinned_from("Dockerfile", &file, &no_args()), Ok(()));
+
+        // An earlier state's output on the build host, passed as a build arg.
+        let mut args = BTreeMap::new();
+        args.insert("BASE".to_string(), format!("sha256:{DIGEST}"));
+        let file = "ARG BASE=localhost/app:latest\nFROM $BASE AS layer\n";
+        assert_eq!(check_pinned_from("Dockerfile", file, &args), Ok(()));
+
+        // The default is a tag and no build arg replaces it.
+        let refusal = check_pinned_from("Dockerfile", file, &no_args())
+            .expect_err("the build would pull a tag");
+        assert!(refusal.contains("line 2"), "{refusal}");
+
+        // An arg with no value leaves the image unknown.
+        let refusal = check_pinned_from("Dockerfile", "ARG BASE\nFROM ${BASE}\n", &no_args())
+            .expect_err("an unknown image is not pinned");
+        assert!(refusal.contains("line 2"), "{refusal}");
+    }
+
+    #[test]
+    fn a_digest_must_be_a_whole_sha256() {
+        let file = "FROM registry.example/x@sha256:abc\n";
+        assert!(check_pinned_from("Dockerfile", file, &no_args()).is_err());
+        let file = "FROM sha256:abc\n";
+        assert!(check_pinned_from("Dockerfile", file, &no_args()).is_err());
+    }
+
+    #[test]
+    fn the_output_is_the_content_address_on_the_host_or_the_pushed_reference_by_digest() {
+        let local = BuildOutput::Local {
+            image_id: DIGEST.to_string(),
+        };
+        assert_eq!(local.reference(), format!("sha256:{DIGEST}"));
+        let local = BuildOutput::Local {
+            image_id: format!("sha256:{DIGEST}"),
+        };
+        assert_eq!(local.reference(), format!("sha256:{DIGEST}"));
+        let pushed = BuildOutput::Pushed {
+            registry: "registry.example".to_string(),
+            destination: "nuclear-notes/app".to_string(),
+            digest: format!("sha256:{DIGEST}"),
+        };
+        assert_eq!(
+            pushed.reference(),
+            format!("registry.example/nuclear-notes/app@sha256:{DIGEST}")
+        );
+    }
+
+    #[test]
+    fn spec_image_builds_names_its_tenant_and_nothing_else() {
+        let parsed: ImageBuildsConfig =
+            serde_yaml::from_str("tenant: acme\n").expect("the tenant is the whole block");
+        assert_eq!(parsed, host("acme"));
+        assert!(serde_yaml::from_str::<ImageBuildsConfig>("tenant: acme\nshared: true\n").is_err());
+    }
+}
