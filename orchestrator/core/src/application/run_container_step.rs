@@ -573,7 +573,7 @@ impl RunContainerStepUseCase {
     /// under its policy as the run's context bounds it (ADR-169 D2, D8),
     /// its run's repository resolved to a mount through the gateway (F6),
     /// each refused before any container when it cannot be, then
-    /// [`Self::execute`].
+    /// `execute`.
     pub async fn run(
         &self,
         input: RunContainerStepInput,

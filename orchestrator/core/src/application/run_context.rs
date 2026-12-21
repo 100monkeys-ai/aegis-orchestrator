@@ -52,7 +52,7 @@ pub fn context_of_tenant_tier(tier: &TenantTier) -> &'static str {
 }
 
 /// The database's answer: the tier every quota reads
-/// ([`quota_tier`]), the consumer pool excepted.
+/// (`quota_tier`), the consumer pool excepted.
 pub struct TierTenantRunContexts {
     person_tiers: Arc<dyn PersonTiers>,
     billing: Arc<dyn BillingRepository>,
