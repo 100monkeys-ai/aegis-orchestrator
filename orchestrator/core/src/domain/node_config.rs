@@ -202,6 +202,11 @@ pub struct NodeConfigSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_layer: Option<NetworkLayerConfig>,
 
+    /// Limits on the pipelines this node runs (AEGIS ADR-050, Update of
+    /// 2026-12-21, E7 item 7). Absent: the defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci: Option<CiConfig>,
+
     /// OIDC IAM configuration (ADR-041)
     /// If omitted, all auth middleware is disabled (pass-through for local development).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3034,6 +3039,25 @@ pub struct WorkloadIdentityConfig {
     pub trusted_proxies: Vec<String>,
 }
 
+/// `spec.ci` (AEGIS ADR-050, Update of 2026-12-21).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CiConfig {
+    #[serde(default)]
+    pub cache: CiCacheConfig,
+}
+
+/// `spec.ci.cache` (E7 item 7): each limit's default when absent is 10 GB
+/// and 7 days.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CiCacheConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes_per_tenant: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evict_after_days: Option<u32>,
+}
+
 impl Default for NodeConfigSpec {
     fn default() -> Self {
         Self {
@@ -3062,6 +3086,7 @@ impl Default for NodeConfigSpec {
             platform: None,
             security_contexts: None,
             network_layer: None,
+            ci: None,
             iam: None,
             grpc_auth: None,
             seal_gateway: None,
@@ -3836,6 +3861,7 @@ mod tests {
                 platform: None,
                 security_contexts: None,
                 network_layer: None,
+                ci: None,
                 registry_credentials: vec![],
                 iam: None,
                 grpc_auth: None,

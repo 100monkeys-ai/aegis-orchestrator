@@ -1576,6 +1576,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
         states.insert(
@@ -1593,6 +1595,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
 

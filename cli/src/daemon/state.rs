@@ -224,6 +224,10 @@ pub(crate) struct AppState {
     pub(crate) profile_service: Option<
         Arc<aegis_orchestrator_core::application::profile_service::ProfileService>,
     >,
+    /// A run's artifacts (AEGIS ADR-050, Update of 2026-12-21, E8); `None`
+    /// on a node that keeps none, where every artifact route answers 503.
+    pub(crate) step_files:
+        Option<Arc<aegis_orchestrator_core::application::step_files::StepFilesUseCase>>,
 }
 
 impl AppState {

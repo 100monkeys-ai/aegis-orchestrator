@@ -656,6 +656,8 @@ fn build_test_workflow(name: &str) -> Workflow {
             needs: Vec::new(),
             concurrency: None,
             services: Vec::new(),
+            artifacts: None,
+            cache: None,
         },
     );
     states.insert(
@@ -673,6 +675,8 @@ fn build_test_workflow(name: &str) -> Workflow {
             needs: Vec::new(),
             concurrency: None,
             services: Vec::new(),
+            artifacts: None,
+            cache: None,
         },
     );
 

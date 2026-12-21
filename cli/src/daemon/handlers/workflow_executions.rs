@@ -671,6 +671,162 @@ pub(crate) async fn get_workflow_execution_handler(
         .into_response())
 }
 
+/// The run's tenant may read its artifacts; any other request, and a run it
+/// cannot see, answers 404 (AEGIS ADR-050, Update of 2026-12-21, E8 item 4).
+async fn artifacts_of_visible_run(
+    state: &AppState,
+    tenant_id: &TenantId,
+    execution_id: Uuid,
+) -> Result<
+    Arc<aegis_orchestrator_core::application::step_files::StepFilesUseCase>,
+    Box<axum::response::Response>,
+> {
+    let Some(files) = state.step_files.clone() else {
+        return Err(Box::new(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": "this node keeps no run artifacts"})),
+            )
+                .into_response(),
+        ));
+    };
+    match state
+        .workflow_execution_repo
+        .find_by_id_for_tenant(tenant_id, ExecutionId(execution_id))
+        .await
+    {
+        Ok(Some(_)) => Ok(files),
+        Ok(None) => Err(Box::new(
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "workflow execution not found"})),
+            )
+                .into_response(),
+        )),
+        Err(e) => Err(Box::new(
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response(),
+        )),
+    }
+}
+
+/// GET /v1/workflows/executions/:execution_id/artifacts - a run's artifacts
+/// (AEGIS ADR-050, Update of 2026-12-21, E8 item 4).
+pub(crate) async fn list_run_artifacts_handler(
+    State(state): State<Arc<AppState>>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
+    Path(execution_id): Path<Uuid>,
+) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    scope_guard.require("workflow:read")?;
+    let tenant_id = tenant_for_request(
+        identity.as_ref().map(|identity| &identity.0),
+        workspace.as_ref().map(|w| &w.0),
+    );
+    let files = match artifacts_of_visible_run(&state, &tenant_id, execution_id).await {
+        Ok(files) => files,
+        Err(response) => return Ok(*response),
+    };
+    match files.list_artifacts(&tenant_id, execution_id).await {
+        Ok(artifacts) => Ok((
+            StatusCode::OK,
+            Json(serde_json::json!({ "artifacts": artifacts })),
+        )
+            .into_response()),
+        Err(e) => Ok((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response()),
+    }
+}
+
+/// GET /v1/workflows/executions/:execution_id/artifacts/:name - one artifact,
+/// a tar of its paths (AEGIS ADR-050, Update of 2026-12-21, E8 item 4).
+pub(crate) async fn download_run_artifact_handler(
+    State(state): State<Arc<AppState>>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
+    Path((execution_id, name)): Path<(Uuid, String)>,
+) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    scope_guard.require("workflow:read")?;
+    let tenant_id = tenant_for_request(
+        identity.as_ref().map(|identity| &identity.0),
+        workspace.as_ref().map(|w| &w.0),
+    );
+    let files = match artifacts_of_visible_run(&state, &tenant_id, execution_id).await {
+        Ok(files) => files,
+        Err(response) => return Ok(*response),
+    };
+    let out = std::env::temp_dir().join(format!("aegis-artifact-{}.tar", Uuid::new_v4()));
+    let found = files
+        .download_artifact(&tenant_id, execution_id, &name, &out)
+        .await;
+    if !matches!(found, Ok(Some(_))) {
+        let _ = tokio::fs::remove_file(&out).await;
+    }
+    match found {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return Ok((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "artifact not found"})),
+            )
+                .into_response())
+        }
+        Err(e) => {
+            return Ok((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e})),
+            )
+                .into_response())
+        }
+    }
+    // The temporary file is removed once it is open: the stream holds it.
+    let opened = tokio::fs::File::open(&out).await;
+    let _ = tokio::fs::remove_file(&out).await;
+    let file = match opened {
+        Ok(file) => file,
+        Err(e) => {
+            return Ok((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response())
+        }
+    };
+    let stream = futures::stream::try_unfold(file, |mut file| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buffer = vec![0u8; 1 << 20];
+        let read = file.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok::<_, std::io::Error>(None);
+        }
+        buffer.truncate(read);
+        Ok(Some((axum::body::Bytes::from(buffer), file)))
+    });
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/x-tar".to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}.tar\""),
+            ),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response())
+}
+
 #[derive(serde::Deserialize)]
 pub(crate) struct WorkflowSignalRequest {
     response: String,

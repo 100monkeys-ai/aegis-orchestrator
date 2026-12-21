@@ -83,6 +83,8 @@ fn workflow_with_schema(name: &str, schema: serde_json::Value) -> Workflow {
             needs: Vec::new(),
             concurrency: None,
             services: Vec::new(),
+            artifacts: None,
+            cache: None,
         },
     );
     states.insert(
@@ -100,6 +102,8 @@ fn workflow_with_schema(name: &str, schema: serde_json::Value) -> Workflow {
             needs: Vec::new(),
             concurrency: None,
             services: Vec::new(),
+            artifacts: None,
+            cache: None,
         },
     );
     Workflow::new(

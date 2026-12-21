@@ -45,6 +45,8 @@ fn build_workflow_with_description(name: &str, description: Option<&str>) -> Wor
             needs: Vec::new(),
             concurrency: None,
             services: Vec::new(),
+            artifacts: None,
+            cache: None,
         },
     );
     states.insert(
@@ -62,6 +64,8 @@ fn build_workflow_with_description(name: &str, description: Option<&str>) -> Wor
             needs: Vec::new(),
             concurrency: None,
             services: Vec::new(),
+            artifacts: None,
+            cache: None,
         },
     );
 

@@ -154,6 +154,7 @@ impl ContainerStepRunner for ShellStepRunner {
                 stdout: String::from_utf8_lossy(&out.stdout).to_string(),
                 stderr: String::from_utf8_lossy(&out.stderr).to_string(),
                 duration_ms: started.elapsed().as_millis() as u64,
+                collected: Vec::new(),
             })
         })
         .await

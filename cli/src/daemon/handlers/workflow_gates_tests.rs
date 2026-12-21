@@ -211,6 +211,8 @@ fn forge() -> Workflow {
             needs: Vec::new(),
             concurrency: None,
             services: Vec::new(),
+            artifacts: None,
+            cache: None,
         },
     );
     states.insert(
@@ -228,6 +230,8 @@ fn forge() -> Workflow {
             needs: Vec::new(),
             concurrency: None,
             services: Vec::new(),
+            artifacts: None,
+            cache: None,
         },
     );
     Workflow::new(

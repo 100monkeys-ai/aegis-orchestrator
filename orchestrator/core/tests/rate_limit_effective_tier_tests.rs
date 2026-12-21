@@ -473,6 +473,8 @@ fn one_state_workflow(name: &str) -> Workflow {
             needs: Vec::new(),
             concurrency: None,
             services: Vec::new(),
+            artifacts: None,
+            cache: None,
         },
     );
     Workflow::new(

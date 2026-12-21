@@ -284,6 +284,7 @@ impl ContainerStepRunner for RecordingRunner {
             stdout: String::new(),
             stderr: String::new(),
             duration_ms: 1,
+            collected: Vec::new(),
         })
     }
 }
@@ -442,6 +443,8 @@ spec:
             network: aegis_orchestrator_core::domain::network_policy::NetworkPolicy::deny_all(),
             workflow_execution_id: Some(run),
             tenant_id: self.tenant.clone(),
+            cache: None,
+            artifacts: None,
         }
     }
 

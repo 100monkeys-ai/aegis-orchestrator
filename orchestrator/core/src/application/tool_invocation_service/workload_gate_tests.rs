@@ -556,6 +556,8 @@ fn chain_workflow() -> crate::domain::workflow::Workflow {
         needs: Vec::new(),
         concurrency: None,
         services: Vec::new(),
+        cache: None,
+        artifacts: None,
     };
     let mut states = HashMap::new();
     states.insert(

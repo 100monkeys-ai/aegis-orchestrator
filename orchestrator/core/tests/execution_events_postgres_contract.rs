@@ -118,6 +118,8 @@ fn state(target: Option<&str>) -> WorkflowState {
         needs: Vec::new(),
         concurrency: None,
         services: Vec::new(),
+        artifacts: None,
+        cache: None,
     }
 }
 

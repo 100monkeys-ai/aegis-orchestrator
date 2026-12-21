@@ -243,6 +243,14 @@ pub struct TemporalWorkflowState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<serde_json::Value>,
 
+    /// A `ContainerRun` state's dependency cache (AEGIS ADR-050 E7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<crate::domain::workflow::StepCache>,
+
+    /// A `ContainerRun` state's run artifacts (AEGIS ADR-050 E8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<crate::domain::workflow::StepArtifacts>,
+
     // Transitions
     pub transitions: Vec<TemporalTransitionRule>,
 }
@@ -327,6 +335,8 @@ impl TemporalWorkflowMapper {
                 .collect();
             temporal_state.concurrency = state.concurrency.clone();
             temporal_state.services = state.services.iter().map(service_wire_json).collect();
+            temporal_state.cache = state.cache.clone();
+            temporal_state.artifacts = state.artifacts.clone();
             temporal_states.insert(state_name.as_str().to_string(), temporal_state);
         }
 
@@ -484,6 +494,8 @@ impl TemporalWorkflowMapper {
                     concurrency: None,
                     transitions,
                     services: Vec::new(),
+                    cache: None,
+                    artifacts: None,
                 })
             }
 
@@ -539,6 +551,8 @@ impl TemporalWorkflowMapper {
                 concurrency: None,
                 transitions,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             }),
 
             // The worker dispatches on `action` and renders `args`
@@ -591,6 +605,8 @@ impl TemporalWorkflowMapper {
                 concurrency: None,
                 transitions,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             }),
 
             StateKind::Human {
@@ -644,6 +660,8 @@ impl TemporalWorkflowMapper {
                 concurrency: None,
                 transitions,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             }),
 
             StateKind::ParallelAgents {
@@ -733,6 +751,8 @@ impl TemporalWorkflowMapper {
                     concurrency: None,
                     transitions,
                     services: Vec::new(),
+                    cache: None,
+                    artifacts: None,
                 })
             }
 
@@ -819,6 +839,8 @@ impl TemporalWorkflowMapper {
                     concurrency: None,
                     transitions,
                     services: Vec::new(),
+                    cache: None,
+                    artifacts: None,
                 })
             }
 
@@ -896,6 +918,8 @@ impl TemporalWorkflowMapper {
                     concurrency: None,
                     transitions,
                     services: Vec::new(),
+                    cache: None,
+                    artifacts: None,
                 })
             }
 
@@ -978,6 +1002,8 @@ impl TemporalWorkflowMapper {
                     concurrency: None,
                     transitions,
                     services: Vec::new(),
+                    cache: None,
+                    artifacts: None,
                 })
             }
 
@@ -1048,6 +1074,8 @@ impl TemporalWorkflowMapper {
                     concurrency: None,
                     transitions,
                     services: Vec::new(),
+                    cache: None,
+                    artifacts: None,
                 })
             }
         }
@@ -1385,6 +1413,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
         states.insert(
@@ -1402,6 +1432,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
 
@@ -1474,6 +1506,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
 
@@ -1541,6 +1575,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
 
@@ -1612,6 +1648,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
 

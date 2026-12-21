@@ -1111,6 +1111,8 @@ mod tests {
                     needs: Vec::new(),
                     concurrency: None,
                     services: Vec::new(),
+                    artifacts: None,
+                    cache: None,
                 },
             );
         }

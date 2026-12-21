@@ -100,6 +100,7 @@ impl ContainerStepRunner for RecordingRunner {
             stdout: String::new(),
             stderr: String::new(),
             duration_ms: 1,
+            collected: Vec::new(),
         })
     }
 }
@@ -196,6 +197,8 @@ fn input(volumes: Vec<ContainerVolumeMount>) -> RunContainerStepInput {
         network: NetworkPolicy::deny_all(),
         workflow_execution_id: Some(uuid::Uuid::new_v4()),
         tenant_id: TenantId::consumer(),
+        artifacts: None,
+        cache: None,
     }
 }
 

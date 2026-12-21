@@ -654,6 +654,44 @@ pub struct ContainerStepConfig {
     /// Files placed in the container before it starts, owned by root
     /// (AEGIS ADR-005 O7c: an agent's program and its sample input).
     pub files: Vec<ContainerStepFile>,
+
+    /// Archives put into the container before it starts, each read by the
+    /// engine at its `parent` (AEGIS ADR-050, Update of 2026-12-21, E7 item
+    /// 3: a restored cache). One that cannot be put is logged and skipped.
+    pub restore: Vec<RestoreArchive>,
+
+    /// Paths read out of the stopped container before it is removed (E7
+    /// item 4, E8 item 2), each request into its own directory.
+    pub collect: Vec<CollectRequest>,
+}
+
+/// An archive of one path, put into a step's container before it starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreArchive {
+    /// The directory the archive's top entry is put in.
+    pub parent: String,
+    /// The archive on this node's disk.
+    pub tar: std::path::PathBuf,
+}
+
+/// Paths to read out of a step's stopped container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectRequest {
+    /// Absolute paths in the container; one that does not exist is skipped.
+    pub paths: Vec<String>,
+    /// Where each path's archive is written, as `<index>.tar`.
+    pub into: std::path::PathBuf,
+    /// Only when the step exits 0 (a cache), or whatever its exit (artifacts).
+    pub only_on_success: bool,
+}
+
+/// One path read out of a step's container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectedArchive {
+    /// The path in the container.
+    pub path: String,
+    /// Its archive on this node's disk, rooted at the path's last component.
+    pub tar: std::path::PathBuf,
 }
 
 /// A container's place on its run's network (AEGIS ADR-169 D8).
@@ -682,6 +720,10 @@ pub struct ContainerStepResult {
 
     /// Wall-clock duration of the container execution in milliseconds
     pub duration_ms: u64,
+
+    /// For each of the config's `collect` requests, in order, the paths read
+    /// out of the container (empty when it was not read).
+    pub collected: Vec<Vec<CollectedArchive>>,
 }
 
 /// Errors that can arise during a container step execution (ADR-050).

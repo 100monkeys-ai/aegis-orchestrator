@@ -921,6 +921,8 @@ impl ToolInvocationService {
             run_endpoint: None,
             workflow_execution_id: None,
             files: program_container_files(&program.files, Some(&sample.to_string())),
+            restore: Vec::new(),
+            collect: Vec::new(),
         };
         let result = match runner.run_step(config).await {
             Ok(result) => result,
@@ -1920,6 +1922,7 @@ spec:
                         stdout: stdout.to_string(),
                         stderr: stderr.to_string(),
                         duration_ms: 12,
+                        collected: Vec::new(),
                     },
                 ))),
                 seen: std::sync::Mutex::new(Vec::new()),

@@ -56,6 +56,10 @@ pub struct RunContainerStepInput {
     /// The tenant of the workflow execution the step runs in, in which its
     /// repositories are read (AEGIS ADR-141 F6).
     pub tenant_id: crate::domain::tenant::TenantId,
+    /// The step's dependency cache, its keys rendered (AEGIS ADR-050 E7).
+    pub cache: Option<crate::domain::workflow::StepCache>,
+    /// The step's run artifacts (AEGIS ADR-050 E8).
+    pub artifacts: Option<crate::domain::workflow::StepArtifacts>,
 }
 
 /// Output from a single container step execution.
@@ -66,6 +70,12 @@ pub struct RunContainerStepOutput {
     pub duration_ms: u64,
     /// Number of attempts consumed (useful for telemetry).
     pub attempts: u32,
+    /// What became of the step's cache and artifacts (AEGIS ADR-050 E7 item
+    /// 8, E8).
+    pub files: crate::application::step_files::StepFileOutcome,
+    /// The paths the engine read out of the container, for the plan's
+    /// collect requests in order.
+    pub collected: Vec<Vec<crate::domain::runtime::CollectedArchive>>,
 }
 
 /// Use case: run a single `ContainerRun` workflow state, applying retry logic.
@@ -91,6 +101,9 @@ pub struct RunContainerStepUseCase {
     /// run's own workspace store (AEGIS ADR-157 D4). Unset: no step may name
     /// one.
     secrets: std::sync::OnceLock<Arc<crate::infrastructure::secrets_manager::SecretsManager>>,
+    /// Where a step's cache and artifacts are kept (AEGIS ADR-050 E7, E8).
+    /// Unset: a step runs without them, and that is logged.
+    files: std::sync::OnceLock<Arc<crate::application::step_files::StepFilesUseCase>>,
 }
 
 /// The refusal of a step on a node with no network layer (AEGIS ADR-169
@@ -457,6 +470,7 @@ impl RunContainerStepUseCase {
             attachments: std::sync::OnceLock::new(),
             trees: std::sync::OnceLock::new(),
             secrets: std::sync::OnceLock::new(),
+            files: std::sync::OnceLock::new(),
             networks: std::sync::OnceLock::new(),
         }
     }
@@ -569,6 +583,15 @@ impl RunContainerStepUseCase {
         let _ = self.networks.set(networks);
     }
 
+    /// Keep a step's cache and artifacts with `files` (AEGIS ADR-050 E7, E8).
+    pub fn with_step_files(
+        self,
+        files: Arc<crate::application::step_files::StepFilesUseCase>,
+    ) -> Self {
+        let _ = self.files.set(files);
+        self
+    }
+
     /// Run one ContainerRun state's step: placed on its run's step network
     /// under its policy as the run's context bounds it (ADR-169 D2, D8),
     /// its run's repository resolved to a mount through the gateway (F6),
@@ -620,17 +643,80 @@ impl RunContainerStepUseCase {
                 return Err(refused);
             }
         };
-        let result = self.execute(input, endpoint).await;
+        let plan = match self.plan_step_files(&input).await {
+            Ok(plan) => plan,
+            Err(refused) => {
+                self.put_back(step);
+                self.remove_attachments(staged).await;
+                return Err(refused);
+            }
+        };
+        let identity = (
+            input.tenant_id.clone(),
+            input.workflow_execution_id,
+            input.state_name.to_string(),
+            input.name.clone(),
+        );
+        let (restore, collect) = match &plan {
+            Some(plan) => (plan.restore.clone(), plan.collect.clone()),
+            None => (Vec::new(), Vec::new()),
+        };
+        let result = self.execute_with(input, endpoint, restore, collect).await;
         self.put_back(step);
         self.remove_attachments(staged).await;
         // The run's record and the workflow never see a secret's value.
         let mut output = result?;
+        if let (Some(plan), Some(files), Some(run)) = (plan, self.files.get(), identity.1) {
+            let collected = std::mem::take(&mut output.collected);
+            output.files = files
+                .keep(
+                    &crate::application::step_files::StepIdentity {
+                        tenant: &identity.0,
+                        execution_id: run,
+                        state_name: &identity.2,
+                        step_name: &identity.3,
+                    },
+                    plan,
+                    &collected,
+                )
+                .await;
+        }
         if !secrets.is_empty() {
             use crate::domain::workspace_secrets::scrub;
             output.stdout = scrub(&output.stdout, &secrets);
             output.stderr = scrub(&output.stderr, &secrets);
         }
         Ok(output)
+    }
+
+    /// The step's cache and artifacts, planned (AEGIS ADR-050 E7, E8). A key
+    /// outside its alphabet is refused before any container (E7 item 1);
+    /// a node that keeps none runs the step without them.
+    async fn plan_step_files(
+        &self,
+        input: &RunContainerStepInput,
+    ) -> Result<Option<crate::application::step_files::StepFilePlan>, RunContainerStepError> {
+        if input.cache.is_none() && input.artifacts.is_none() {
+            return Ok(None);
+        }
+        let (Some(files), Some(run)) = (self.files.get(), input.workflow_execution_id) else {
+            warn!(
+                step_name = %input.name,
+                "this node keeps no step cache or artifacts; the step runs without them"
+            );
+            return Ok(None);
+        };
+        let identity = crate::application::step_files::StepIdentity {
+            tenant: &input.tenant_id,
+            execution_id: run,
+            state_name: input.state_name.as_str(),
+            step_name: &input.name,
+        };
+        files
+            .plan(&identity, input.cache.as_ref(), input.artifacts.as_ref())
+            .await
+            .map(Some)
+            .map_err(RunContainerStepError::Refused)
     }
 
     /// The step's end: its own registrations of the run's repositories are
@@ -896,10 +982,22 @@ impl RunContainerStepUseCase {
 
     /// Run the step's container on its place on the run's step network:
     /// there is no other way to start one (AEGIS ADR-169 D8).
+    #[cfg(test)]
     async fn execute(
         &self,
         input: RunContainerStepInput,
         endpoint: crate::domain::runtime::RunEndpoint,
+    ) -> Result<RunContainerStepOutput, ContainerStepError> {
+        self.execute_with(input, endpoint, Vec::new(), Vec::new())
+            .await
+    }
+
+    async fn execute_with(
+        &self,
+        input: RunContainerStepInput,
+        endpoint: crate::domain::runtime::RunEndpoint,
+        restore: Vec<crate::domain::runtime::RestoreArchive>,
+        collect: Vec<crate::domain::runtime::CollectRequest>,
     ) -> Result<RunContainerStepOutput, ContainerStepError> {
         let max_attempts = input.max_attempts.max(1);
         // A reference reaches here only on a path that did not resolve it
@@ -949,6 +1047,8 @@ impl RunContainerStepUseCase {
                 run_endpoint: Some(endpoint.clone()),
                 workflow_execution_id: input.workflow_execution_id,
                 files: Vec::new(),
+                restore: restore.clone(),
+                collect: collect.clone(),
             };
 
             match self.runner.run_step(config).await {
@@ -966,6 +1066,8 @@ impl RunContainerStepUseCase {
                         stderr: result.stderr,
                         duration_ms: result.duration_ms,
                         attempts: attempt,
+                        files: Default::default(),
+                        collected: result.collected,
                     });
                 }
                 Err(e) if attempt < max_attempts => {
@@ -1105,6 +1207,8 @@ impl RunParallelContainerStepsUseCase {
                             .unwrap_or_else(crate::domain::network_policy::NetworkPolicy::deny_all),
                         workflow_execution_id,
                         tenant_id: tenant_id.clone(),
+                        cache: step.cache,
+                        artifacts: step.artifacts,
                     };
                     let outcome = uc.run(input).await.map_err(|e| match e {
                         RunContainerStepError::Refused(sentence) => {
@@ -1332,6 +1436,8 @@ mod tests {
             network: crate::domain::network_policy::NetworkPolicy::deny_all(),
             workflow_execution_id: Some(uuid::Uuid::nil()),
             tenant_id: crate::domain::tenant::TenantId::default(),
+            cache: None,
+            artifacts: None,
         }
     }
 
@@ -1368,6 +1474,7 @@ mod tests {
             stdout: "deployed with cf-T0K3N-value".into(),
             stderr: String::new(),
             duration_ms: 1,
+            collected: Vec::new(),
         };
         let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
             "deploy".to_string(),
@@ -1412,6 +1519,8 @@ mod tests {
             registry_credentials: None,
             shell,
             network: None,
+            cache: None,
+            artifacts: None,
         }
     }
 
@@ -1421,6 +1530,7 @@ mod tests {
             stdout: "ok".to_string(),
             stderr: String::new(),
             duration_ms: 25,
+            collected: Vec::new(),
         }
     }
 

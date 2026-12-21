@@ -166,6 +166,12 @@ pub struct WorkflowStateYaml {
     /// A container state's services (AEGIS ADR-169, Update of 2026-12-19).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<crate::domain::workflow::ContainerService>,
+    /// A `ContainerRun` state's dependency cache (AEGIS ADR-050 E7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<crate::domain::workflow::StepCache>,
+    /// A `ContainerRun` state's run artifacts (AEGIS ADR-050 E8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<crate::domain::workflow::StepArtifacts>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -545,6 +551,8 @@ impl WorkflowParser {
                     needs,
                     concurrency: state_yaml.concurrency,
                     services: state_yaml.services,
+                    cache: state_yaml.cache,
+                    artifacts: state_yaml.artifacts,
                 },
             );
         }
@@ -866,6 +874,8 @@ impl WorkflowParser {
                         .collect(),
                     concurrency: state.concurrency.clone(),
                     services: state.services.clone(),
+                    cache: state.cache.clone(),
+                    artifacts: state.artifacts.clone(),
                 },
             );
         }

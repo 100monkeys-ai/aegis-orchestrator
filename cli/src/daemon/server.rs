@@ -2775,11 +2775,56 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     let container_step_runner: Arc<
         dyn aegis_orchestrator_core::domain::runtime::ContainerStepRunner,
     > = step_runner;
+    // AEGIS ADR-050, Update of 2026-12-21, E7 and E8: a step's cache and
+    // artifacts are kept in its tenant's persistent volumes, indexed in
+    // PostgreSQL (migration 108), or in process on a node without one.
+    let step_files = {
+        use aegis_orchestrator_core::application::step_files::{
+            CacheLimits, InMemoryStepFileIndex, PostgresStepFileIndex, StepFileIndex,
+            StepFilesUseCase,
+        };
+        let configured = config.spec.ci.clone().unwrap_or_default().cache;
+        let defaults = CacheLimits::default();
+        let limits = CacheLimits {
+            max_bytes_per_tenant: configured
+                .max_bytes_per_tenant
+                .unwrap_or(defaults.max_bytes_per_tenant),
+            evict_after_days: configured
+                .evict_after_days
+                .unwrap_or(defaults.evict_after_days),
+        };
+        let index: Arc<dyn StepFileIndex> = match db_pool.as_ref() {
+            Some(pool) => Arc::new(PostgresStepFileIndex::new(pool.clone())),
+            None => Arc::new(InMemoryStepFileIndex::default()),
+        };
+        let store = Arc::new(
+            aegis_orchestrator_core::infrastructure::step_file_store::VolumeStepFileStore::new(
+                volume_service.clone(),
+                storage_provider.clone(),
+                limits.max_bytes_per_tenant,
+            ),
+        );
+        Arc::new(StepFilesUseCase::new(store, index, limits))
+    };
+    {
+        // The daily sweep (E7 item 7, E8 item 5).
+        let step_files = step_files.clone();
+        tokio::spawn(async move {
+            let mut every_day = tokio::time::interval(std::time::Duration::from_secs(24 * 3600));
+            every_day.tick().await;
+            loop {
+                every_day.tick().await;
+                let (evicted, expired) = step_files.sweep(chrono::Utc::now()).await;
+                info!(evicted, expired, "step cache and run artifacts swept");
+            }
+        });
+    }
     let run_container_step_use_case = Arc::new(
         aegis_orchestrator_core::application::run_container_step::RunContainerStepUseCase::new(
             container_step_runner.clone(),
         )
-        .with_secrets(secrets_manager.clone()),
+        .with_secrets(secrets_manager.clone())
+        .with_step_files(step_files.clone()),
     );
     // AEGIS ADR-169 D8: every step is placed on its run's step network.
     crate::daemon::run_networks::wire(
@@ -4304,6 +4349,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         crate::daemon::handlers::health::DATABASE_PROBE_TTL,
     ));
     let app_state = AppState {
+        step_files: Some(step_files.clone()),
         token_exchange,
         workload_attestor,
         machine_read,

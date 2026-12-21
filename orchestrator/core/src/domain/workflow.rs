@@ -481,6 +481,10 @@ impl Workflow {
         // 2026-12-19, where a service is declared)
         validate_services(&spec)?;
 
+        // Validate: a step's cache and artifacts (AEGIS ADR-050, Update of
+        // 2026-12-21, E7 and E8)
+        validate_step_files(&spec)?;
+
         // Validate: only a terminal state may end the run failed
         for (state_name, state) in &spec.states {
             if state.outcome == StateOutcome::Failed && !state.transitions.is_empty() {
@@ -1495,6 +1499,174 @@ pub struct WorkflowState {
     /// ADR-169, Update of 2026-12-19, where a service is declared).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<ContainerService>,
+
+    /// A `ContainerRun` state's dependency cache (AEGIS ADR-050, Update of
+    /// 2026-12-21, E7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<StepCache>,
+
+    /// A `ContainerRun` state's run artifacts (E8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<StepArtifacts>,
+}
+
+// AEGIS ADR-050, Update of 2026-12-21, E7 item 1.
+/// A step's dependency cache: `key` and `restore_keys` are templates over the
+/// blackboard, rendered when the step starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepCache {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restore_keys: Vec<String>,
+    pub paths: Vec<String>,
+}
+
+// AEGIS ADR-050, Update of 2026-12-21, E8 item 1.
+/// A step's run artifacts, kept whatever its exit code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepArtifacts {
+    pub name: String,
+    pub paths: Vec<String>,
+    /// From `1d` to `400d`; `90d` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire_in: Option<String>,
+}
+
+/// The most paths a cache or an artifact may name.
+pub const MAX_STEP_FILE_PATHS: usize = 16;
+
+/// An artifact's retention when its `expire_in` is absent (E8 item 1).
+pub const DEFAULT_ARTIFACT_DAYS: u32 = 90;
+
+/// The longest an artifact may be kept (E8 item 1).
+pub const MAX_ARTIFACT_DAYS: u32 = 400;
+
+/// Whether `value` is 1 to `max` characters of `[A-Za-z0-9._-]`: a rendered
+/// cache key (E7 item 1) or an artifact's name (E8 item 1).
+pub fn is_step_file_name(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// An artifact's `expire_in` in days, or why it is refused.
+pub fn artifact_days(expire_in: Option<&str>) -> Result<u32, String> {
+    let Some(value) = expire_in else {
+        return Ok(DEFAULT_ARTIFACT_DAYS);
+    };
+    let days = value
+        .strip_suffix('d')
+        .and_then(|n| n.parse::<u32>().ok())
+        .filter(|d| (1..=MAX_ARTIFACT_DAYS).contains(d));
+    days.ok_or_else(|| {
+        format!("expire_in '{value}' is not a number of days from 1d to {MAX_ARTIFACT_DAYS}d")
+    })
+}
+
+/// Why a cache's or an artifact's `paths` are refused, or None.
+fn step_paths_refusal(what: &str, paths: &[String]) -> Option<String> {
+    if paths.is_empty() || paths.len() > MAX_STEP_FILE_PATHS {
+        return Some(format!("{what} must name 1 to {MAX_STEP_FILE_PATHS} paths"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for path in paths {
+        if !path.starts_with('/') || path == "/" || path.split('/').any(|c| c == "..") {
+            return Some(format!(
+                "{what} path '{path}' is not an absolute path below '/'"
+            ));
+        }
+        if !seen.insert(path.trim_end_matches('/')) {
+            return Some(format!("{what} names path '{path}' twice"));
+        }
+    }
+    None
+}
+
+/// Registration refuses a cache or artifacts it cannot keep, either on a
+/// state that runs no containers, and an artifact name used twice (E7 item
+/// 1, E8 item 1).
+fn validate_step_files(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
+    let mut names: Vec<&StateName> = spec.states.keys().collect();
+    names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    let mut artifact_names: HashMap<String, String> = HashMap::new();
+    for name in names {
+        let state = &spec.states[name];
+        let refuse = |detail: String| WorkflowError::InvalidContainerState {
+            state: name.clone(),
+            detail,
+        };
+        let mut declared: Vec<(String, Option<&StepCache>, Option<&StepArtifacts>)> = Vec::new();
+        match &state.kind {
+            StateKind::ContainerRun { .. } => {
+                declared.push((name.to_string(), state.cache.as_ref(), state.artifacts.as_ref()));
+            }
+            StateKind::ParallelContainerRun { steps, .. } => {
+                if state.cache.is_some() || state.artifacts.is_some() {
+                    return Err(refuse(
+                        "a ParallelContainerRun declares cache and artifacts on each step, not on the state"
+                            .to_string(),
+                    ));
+                }
+                for step in steps {
+                    declared.push((
+                        format!("{name}.{}", step.name),
+                        step.cache.as_ref(),
+                        step.artifacts.as_ref(),
+                    ));
+                }
+            }
+            _ if state.cache.is_none() && state.artifacts.is_none() => continue,
+            _ => {
+                return Err(refuse(
+                    "only a ContainerRun state, or a ParallelContainerRun's step, may declare cache or artifacts"
+                        .to_string(),
+                ))
+            }
+        }
+        for (owner, cache, artifacts) in declared {
+            if let Some(cache) = cache {
+                if cache.key.trim().is_empty() {
+                    return Err(refuse(format!("the cache of {owner} names no key")));
+                }
+                if cache.restore_keys.iter().any(|k| k.trim().is_empty()) {
+                    return Err(refuse(format!(
+                        "the cache of {owner} names an empty restore key"
+                    )));
+                }
+                if let Some(refusal) =
+                    step_paths_refusal(&format!("the cache of {owner}"), &cache.paths)
+                {
+                    return Err(refuse(refusal));
+                }
+            }
+            if let Some(artifacts) = artifacts {
+                if !is_step_file_name(&artifacts.name, 128) {
+                    return Err(refuse(format!(
+                        "artifact name '{}' is not 1 to 128 characters of letters, digits, '.', '_' and '-'",
+                        artifacts.name
+                    )));
+                }
+                if let Some(other) = artifact_names.insert(artifacts.name.clone(), owner.clone()) {
+                    return Err(refuse(format!(
+                        "artifact name '{}' is declared by {other} and {owner}",
+                        artifacts.name
+                    )));
+                }
+                if let Some(refusal) =
+                    step_paths_refusal(&format!("artifact '{}'", artifacts.name), &artifacts.paths)
+                {
+                    return Err(refuse(refusal));
+                }
+                artifact_days(artifacts.expire_in.as_deref())
+                    .map_err(|e| refuse(format!("artifact '{}': {e}", artifacts.name)))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 // AEGIS ADR-169, Update of 2026-12-19 (where a service is declared), item 1.
@@ -1796,6 +1968,14 @@ pub struct ContainerRunConfig {
     /// workflow's, or nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::domain::network_policy::NetworkPolicy>,
+
+    /// The step's dependency cache (AEGIS ADR-050, Update of 2026-12-21, E7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<StepCache>,
+
+    /// The step's run artifacts (E8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<StepArtifacts>,
 }
 
 /// Aggregation strategy for a ParallelContainerRun state
@@ -3263,6 +3443,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
         states.insert(
@@ -3305,6 +3487,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
 
@@ -3411,6 +3595,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
 
@@ -3475,6 +3661,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
         let spec = WorkflowSpec {
@@ -3527,6 +3715,8 @@ mod tests {
                             registry_credentials: None,
                             shell: false,
                             network: None,
+                            cache: None,
+                            artifacts: None,
                         },
                         ContainerRunConfig {
                             name: "lint".to_string(),
@@ -3539,6 +3729,8 @@ mod tests {
                             registry_credentials: None,
                             shell: false,
                             network: None,
+                            cache: None,
+                            artifacts: None,
                         },
                     ],
                     completion: ParallelCompletionStrategy::AllSucceed,
@@ -3550,6 +3742,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
         let spec = WorkflowSpec {
@@ -3617,6 +3811,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
         let spec = WorkflowSpec {
@@ -3669,6 +3865,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
         let spec = WorkflowSpec {
@@ -3722,6 +3920,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
         let spec = WorkflowSpec {
@@ -3775,6 +3975,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
         let spec = WorkflowSpec {
@@ -3823,6 +4025,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
         let spec = WorkflowSpec {
@@ -3875,6 +4079,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
 
@@ -3935,6 +4141,8 @@ mod tests {
                 needs: Vec::new(),
                 concurrency: None,
                 services: Vec::new(),
+                cache: None,
+                artifacts: None,
             },
         );
 

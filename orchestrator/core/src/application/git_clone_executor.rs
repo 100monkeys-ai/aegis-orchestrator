@@ -619,6 +619,8 @@ impl EphemeralCliEngine {
             run_endpoint: None,
             workflow_execution_id: None,
             files: Vec::new(),
+            restore: Vec::new(),
+            collect: Vec::new(),
         };
 
         let result = self.runner.run_step(cfg).await.map_err(|e| {
@@ -2575,6 +2577,7 @@ mod credential_tests {
                 stdout: format!("{}\n", "a".repeat(40)),
                 stderr: String::new(),
                 duration_ms: 1,
+                collected: Vec::new(),
             })
         }
     }
@@ -2657,6 +2660,8 @@ mod credential_tests {
             run_endpoint: None,
             workflow_execution_id: None,
             files: Vec::new(),
+            restore: Vec::new(),
+            collect: Vec::new(),
         };
         let started = std::time::Instant::now();
         let result =

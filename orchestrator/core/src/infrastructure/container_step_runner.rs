@@ -1134,6 +1134,21 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             }
         }
 
+        // ─── 6d. Restore the step's cache (AEGIS ADR-050 E7 item 3) ──────────
+        // A cache never fails a step (item 5): one that cannot be put is
+        // logged and the step runs without it.
+        for archive in &config.restore {
+            if let Err(e) = self.restore_archive(&container_id, archive).await {
+                warn!(
+                    execution_id = %config.execution_id,
+                    step_name = %config.name,
+                    parent = %archive.parent,
+                    error = %e,
+                    "a step's cache was not restored"
+                );
+            }
+        }
+
         // ─── 7. Start container ───────────────────────────────────────────────
         if let Err(e) = self
             .docker
@@ -1193,6 +1208,15 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
 
         let capture_result =
             capture_logs_and_wait(&self.docker, &container_id, timeout_duration).await;
+
+        // ─── 9b. Read the paths the step keeps (E7 item 4, E8 item 2) ────────
+        let collected = match &capture_result {
+            Ok(captured) => {
+                self.collect_paths(&container_id, &config, captured.exit_code)
+                    .await
+            }
+            Err(_) => vec![Vec::new(); config.collect.len()],
+        };
 
         // ─── 10. Always remove container ───────────────────────────────────────────
         container_guard.disarm();
@@ -1286,6 +1310,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             }
             Ok(captured) => {
                 let result = ContainerStepResult {
+                    collected,
                     exit_code: captured.exit_code,
                     stdout: captured.stdout,
                     stderr: captured.stderr,
@@ -1664,6 +1689,165 @@ pub(crate) async fn detach_after_step(
             );
         }
     }
+}
+
+impl ContainerStepRunnerImpl {
+    /// Put `archive` into the created container at its parent, making the
+    /// parent's directories first, since the image may not have them.
+    async fn restore_archive(
+        &self,
+        container_id: &str,
+        archive: &crate::domain::runtime::RestoreArchive,
+    ) -> Result<(), String> {
+        let parents = directories_archive(&archive.parent)?;
+        self.docker
+            .upload_to_container(
+                container_id,
+                Some(UploadToContainerOptions {
+                    path: "/".to_string(),
+                    ..Default::default()
+                }),
+                bollard::body_full(parents.into()),
+            )
+            .await
+            .map_err(|e| format!("its directories could not be made: {e}"))?;
+        let file = tokio::fs::File::open(&archive.tar)
+            .await
+            .map_err(|e| format!("the archive could not be opened: {e}"))?;
+        let stream = futures::stream::try_unfold(file, |mut file| async move {
+            use tokio::io::AsyncReadExt;
+            let mut buffer = vec![0u8; 1 << 20];
+            let read = file.read(&mut buffer).await?;
+            if read == 0 {
+                return Ok(None);
+            }
+            buffer.truncate(read);
+            Ok(Some((bytes::Bytes::from(buffer), file)))
+        });
+        self.docker
+            .upload_to_container(
+                container_id,
+                Some(UploadToContainerOptions {
+                    path: archive.parent.clone(),
+                    ..Default::default()
+                }),
+                bollard::body_try_stream(stream),
+            )
+            .await
+            .map_err(|e| format!("the archive could not be put: {e}"))
+    }
+
+    /// Each of `config.collect`'s requests that applies to `exit_code`,
+    /// read out of the stopped container: one archive per existing path.
+    async fn collect_paths(
+        &self,
+        container_id: &str,
+        config: &ContainerStepConfig,
+        exit_code: i32,
+    ) -> Vec<Vec<crate::domain::runtime::CollectedArchive>> {
+        let mut all = Vec::with_capacity(config.collect.len());
+        for request in &config.collect {
+            let mut kept = Vec::new();
+            if request.only_on_success && exit_code != 0 {
+                all.push(kept);
+                continue;
+            }
+            if let Err(e) = tokio::fs::create_dir_all(&request.into).await {
+                warn!(step_name = %config.name, error = %e, "a step's paths could not be kept");
+                all.push(kept);
+                continue;
+            }
+            for (index, path) in request.paths.iter().enumerate() {
+                let tar = request.into.join(format!("{index}.tar"));
+                match self.download_path(container_id, path, &tar).await {
+                    Ok(true) => kept.push(crate::domain::runtime::CollectedArchive {
+                        path: path.clone(),
+                        tar,
+                    }),
+                    Ok(false) => {
+                        debug!(step_name = %config.name, path = %path, "a kept path does not exist")
+                    }
+                    Err(e) => {
+                        let _ = tokio::fs::remove_file(&tar).await;
+                        warn!(step_name = %config.name, path = %path, error = %e, "a step's path could not be read");
+                    }
+                }
+            }
+            all.push(kept);
+        }
+        all
+    }
+
+    /// Write `path`'s archive from the container to `tar`; false when the
+    /// path does not exist.
+    async fn download_path(
+        &self,
+        container_id: &str,
+        path: &str,
+        tar: &std::path::Path,
+    ) -> Result<bool, String> {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = self.docker.download_from_container(
+            container_id,
+            Some(bollard::query_parameters::DownloadFromContainerOptions {
+                path: path.to_string(),
+            }),
+        );
+        let mut file: Option<tokio::fs::File> = None;
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                }) if file.is_none() => {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+            if file.is_none() {
+                file = Some(
+                    tokio::fs::File::create(tar)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            file.as_mut()
+                .expect("just made")
+                .write_all(&chunk)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        match file {
+            Some(mut file) => {
+                file.flush().await.map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+}
+
+/// A tar of the directories `/a`, `/a/b`, ... that make up `path`, rooted at
+/// `/`, so the engine makes any the image does not have.
+fn directories_archive(path: &str) -> Result<Vec<u8>, String> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut so_far = String::new();
+    for component in path.trim_matches('/').split('/').filter(|c| !c.is_empty()) {
+        if component == ".." {
+            return Err(format!("'{path}' is not below '/'"));
+        }
+        so_far.push_str(component);
+        so_far.push('/');
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(0o755);
+        header.set_size(0);
+        header.set_mtime(0);
+        builder
+            .append_data(&mut header, &so_far, std::io::empty())
+            .map_err(|e| e.to_string())?;
+    }
+    builder.into_inner().map_err(|e| e.to_string())
 }
 
 // AEGIS ADR-169, Update of 2026-12-19 (where a service is declared).
@@ -2321,6 +2505,8 @@ mod tests {
             run_endpoint: None,
             workflow_execution_id: None,
             files: Vec::new(),
+            restore: Vec::new(),
+            collect: Vec::new(),
         };
 
         assert!(config.read_only_root_filesystem);
@@ -2523,6 +2709,8 @@ mod tests {
             run_endpoint: None,
             workflow_execution_id: None,
             files: Vec::new(),
+            restore: Vec::new(),
+            collect: Vec::new(),
         };
 
         // While the step sleeps, read what the engine shows about it.
@@ -2641,6 +2829,8 @@ mod tests {
             run_endpoint: None,
             workflow_execution_id: None,
             files: Vec::new(),
+            restore: Vec::new(),
+            collect: Vec::new(),
         };
 
         let started = std::time::Instant::now();
@@ -2745,6 +2935,8 @@ mod tests {
             run_endpoint: None,
             workflow_execution_id: None,
             files: Vec::new(),
+            restore: Vec::new(),
+            collect: Vec::new(),
         };
 
         let mut filters = HashMap::new();

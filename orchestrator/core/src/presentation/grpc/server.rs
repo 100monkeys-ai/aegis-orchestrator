@@ -1248,6 +1248,18 @@ impl AegisRuntime for AegisRuntimeService {
                 uuid::Uuid::parse_str(&req.workflow_execution_id).ok()
             },
             tenant_id,
+            cache: req.cache.map(|c| crate::domain::workflow::StepCache {
+                key: c.key,
+                restore_keys: c.restore_keys,
+                paths: c.paths,
+            }),
+            artifacts: req
+                .artifacts
+                .map(|a| crate::domain::workflow::StepArtifacts {
+                    name: a.name,
+                    paths: a.paths,
+                    expire_in: (!a.expire_in.is_empty()).then_some(a.expire_in),
+                }),
         };
 
         match use_case.run(input).await {
@@ -1257,6 +1269,9 @@ impl AegisRuntime for AegisRuntimeService {
                 stderr: output.stderr,
                 duration_ms: output.duration_ms,
                 attempts: output.attempts,
+                cache_restored_key: output.files.restored_key.unwrap_or_default(),
+                cache_saved: output.files.cache_saved,
+                artifacts_kept: output.files.artifacts_kept,
             })),
             // A step refused before any container (AEGIS ADR-141 F6, F7)
             // answers its sentence alone.

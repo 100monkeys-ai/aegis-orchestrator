@@ -134,6 +134,7 @@ impl ContainerStepRunner for ShellStepRunner {
                 stdout: String::from_utf8_lossy(&out.stdout).to_string(),
                 stderr: String::from_utf8_lossy(&out.stderr).to_string(),
                 duration_ms: started.elapsed().as_millis() as u64,
+                collected: Vec::new(),
             })
         })
         .await
@@ -976,6 +977,7 @@ impl ContainerStepRunner for CapturingRunner {
             stdout: format!("{}\n", "a".repeat(40)),
             stderr: String::new(),
             duration_ms: 1,
+            collected: Vec::new(),
         })
     }
 }

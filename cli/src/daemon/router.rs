@@ -99,7 +99,8 @@ use crate::daemon::handlers::vault_client_secrets::{
 };
 use crate::daemon::handlers::volumes;
 use crate::daemon::handlers::workflow_executions::{
-    cancel_workflow_execution_handler, get_workflow_execution_handler, get_workflow_logs_handler,
+    cancel_workflow_execution_handler, download_run_artifact_handler,
+    get_workflow_execution_handler, get_workflow_logs_handler, list_run_artifacts_handler,
     list_workflow_executions_handler, remove_workflow_execution_handler,
     signal_workflow_execution_handler, stream_workflow_logs_handler,
 };
@@ -211,6 +212,14 @@ pub(crate) fn create_router(
         .route(
             "/v1/workflows/executions/{execution_id}/logs/stream",
             get(stream_workflow_logs_handler),
+        )
+        .route(
+            "/v1/workflows/executions/{execution_id}/artifacts",
+            get(list_run_artifacts_handler),
+        )
+        .route(
+            "/v1/workflows/executions/{execution_id}/artifacts/{name}",
+            get(download_run_artifact_handler),
         )
         .route(
             "/v1/workflows/executions/{execution_id}/signal",
