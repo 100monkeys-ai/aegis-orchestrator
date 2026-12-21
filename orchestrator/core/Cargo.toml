@@ -104,7 +104,7 @@ encoding_rs = "0.8"
 # WebDAV multistatus answers of a calendar server (the CalDAV client).
 quick-xml = "0.41"
 jsonwebtoken = { version = "10.3.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
-opendal = "0.58"
+opendal = "0.60"
 vaultrs = "0.7"
 
 # Secrets Manager (ADR-034)
@@ -135,7 +135,7 @@ webpki-roots = "1"
 # provider can be exercised against a real local filesystem under a scratch
 # root, which is the only way a behaviour difference in `delete_directory` is
 # measurable rather than mocked away.
-opendal = { version = "0.58", features = ["services-fs"] }
+opendal = { version = "0.60", features = ["services-fs"] }
 tokio-test = "0.4"
 tempfile = "3.27"
 mockito = "1"
