@@ -471,6 +471,7 @@ fn one_state_workflow(name: &str) -> Workflow {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     Workflow::new(
@@ -495,6 +496,7 @@ fn one_state_workflow(name: &str) -> Workflow {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         },
     )
     .unwrap()

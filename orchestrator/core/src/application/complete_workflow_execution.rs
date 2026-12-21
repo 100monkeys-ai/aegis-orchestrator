@@ -276,6 +276,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
         states.insert(
@@ -291,6 +292,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
 
@@ -316,6 +318,7 @@ mod tests {
                 profile: None,
                 approvals: Vec::new(),
                 network: None,
+                concurrency: None,
             },
         )
         .unwrap()

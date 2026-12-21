@@ -51,6 +51,7 @@ fn system_state(target: Option<&str>) -> WorkflowState {
         max_state_visits: None,
         outcome: Default::default(),
         needs: Vec::new(),
+        concurrency: None,
     }
 }
 
@@ -81,6 +82,7 @@ fn workflow() -> Workflow {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         },
     )
     .unwrap()

@@ -43,6 +43,7 @@ fn build_workflow_with_description(name: &str, description: Option<&str>) -> Wor
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     states.insert(
@@ -58,6 +59,7 @@ fn build_workflow_with_description(name: &str, description: Option<&str>) -> Wor
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
 
@@ -85,6 +87,7 @@ fn build_workflow_with_description(name: &str, description: Option<&str>) -> Wor
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         },
     )
     .unwrap()

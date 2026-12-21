@@ -69,6 +69,7 @@ fn closed_schema_workflow() -> Workflow {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     states.insert(
@@ -84,6 +85,7 @@ fn closed_schema_workflow() -> Workflow {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     Workflow::new(
@@ -113,6 +115,7 @@ fn closed_schema_workflow() -> Workflow {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         },
     )
     .unwrap()

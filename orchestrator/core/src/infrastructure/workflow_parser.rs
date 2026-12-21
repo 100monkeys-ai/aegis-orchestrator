@@ -133,6 +133,10 @@ pub struct WorkflowSpecYaml {
     /// nothing, except what a state declares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::domain::network_policy::NetworkPolicy>,
+    // AEGIS ADR-050, Update of 2026-12-19, E4.
+    /// `{group, cancel_in_progress}`: the group every run holds while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<crate::domain::workflow::ConcurrencyGroup>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -156,6 +160,9 @@ pub struct WorkflowStateYaml {
     /// succeeded, and no transition enters it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<String>,
+    /// `{group, cancel_in_progress}`: a group held only while this state runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<crate::domain::workflow::ConcurrencyGroup>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -533,6 +540,7 @@ impl WorkflowParser {
                     max_state_visits: state_yaml.max_state_visits,
                     outcome: state_yaml.outcome,
                     needs,
+                    concurrency: state_yaml.concurrency,
                 },
             );
         }
@@ -558,6 +566,7 @@ impl WorkflowParser {
             profile: manifest.spec.profile,
             approvals: Self::checked_approvals(manifest.spec.approvals)?,
             network: manifest.spec.network,
+            concurrency: manifest.spec.concurrency,
         };
 
         // Create and validate workflow
@@ -851,6 +860,7 @@ impl WorkflowParser {
                         .iter()
                         .map(|needed| needed.as_str().to_string())
                         .collect(),
+                    concurrency: state.concurrency.clone(),
                 },
             );
         }
@@ -866,6 +876,7 @@ impl WorkflowParser {
             profile: workflow.spec.profile,
             approvals: workflow.spec.approvals.clone(),
             network: workflow.spec.network.clone(),
+            concurrency: workflow.spec.concurrency.clone(),
         };
 
         WorkflowManifest {
@@ -1788,6 +1799,117 @@ spec:
         WorkflowParser::parse_yaml(yaml)
             .expect_err("the manifest is refused")
             .to_string()
+    }
+
+    // AEGIS ADR-050, Update of 2026-12-19, E4 item 5: `spec.concurrency`
+    // and a state's own block are parsed, validated and mapped to the worker.
+    const A_DEPLOY: &str = r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: deploy
+  version: "1.0.0"
+spec:
+  initial_state: MIGRATE
+  concurrency:
+    group: "deploy-{{input.environment}}"
+    cancel_in_progress: true
+  states:
+    MIGRATE:
+      kind: ContainerRun
+      name: migrate
+      image: "alpine:3.20"
+      command: ["true"]
+      concurrency: { group: deploy-production }
+      transitions: []
+"#;
+
+    #[test]
+    fn a_workflow_and_a_state_name_their_concurrency_groups() {
+        let workflow = WorkflowParser::parse_yaml(A_DEPLOY).expect("the deploy parses");
+        assert_eq!(
+            workflow.spec.concurrency,
+            Some(crate::domain::workflow::ConcurrencyGroup {
+                group: "deploy-{{input.environment}}".to_string(),
+                cancel_in_progress: true,
+            })
+        );
+        let migrate = StateName::new("MIGRATE").expect("state name");
+        assert_eq!(
+            workflow.spec.states[&migrate].concurrency,
+            Some(crate::domain::workflow::ConcurrencyGroup {
+                group: "deploy-production".to_string(),
+                cancel_in_progress: false,
+            })
+        );
+
+        let yaml = WorkflowParser::to_yaml(&workflow).expect("serialises");
+        let again = WorkflowParser::parse_yaml(&yaml).expect("re-parses");
+        assert_eq!(again.spec.concurrency, workflow.spec.concurrency);
+        assert_eq!(
+            again.spec.states[&migrate].concurrency,
+            workflow.spec.states[&migrate].concurrency
+        );
+        let diamond = WorkflowParser::parse_yaml(A_DIAMOND).expect("a diamond parses");
+        let diamond_yaml = WorkflowParser::to_yaml(&diamond).expect("serialises");
+        assert!(!diamond_yaml.contains("concurrency"), "{diamond_yaml}");
+    }
+
+    #[test]
+    fn the_worker_is_sent_the_workflows_group_and_each_states_own() {
+        let workflow = WorkflowParser::parse_yaml(A_DEPLOY).expect("the deploy parses");
+        let definition =
+            crate::application::temporal_mapper::TemporalWorkflowMapper::to_temporal_definition(
+                &workflow,
+                &crate::domain::tenant::TenantId::consumer(),
+            )
+            .expect("maps");
+        let sent = serde_json::to_value(&definition).expect("json");
+        assert_eq!(
+            sent["concurrency"],
+            serde_json::json!({"group": "deploy-{{input.environment}}", "cancel_in_progress": true})
+        );
+        assert_eq!(
+            sent["states"]["MIGRATE"]["concurrency"],
+            serde_json::json!({"group": "deploy-production", "cancel_in_progress": false})
+        );
+        let diamond = WorkflowParser::parse_yaml(A_DIAMOND).expect("a diamond parses");
+        let plain = serde_json::to_value(
+            crate::application::temporal_mapper::TemporalWorkflowMapper::to_temporal_definition(
+                &diamond,
+                &crate::domain::tenant::TenantId::consumer(),
+            )
+            .expect("maps"),
+        )
+        .expect("json");
+        assert!(plain.get("concurrency").is_none());
+        assert!(plain["states"]["A"].get("concurrency").is_none());
+    }
+
+    #[test]
+    fn a_group_that_can_name_nothing_is_refused_at_registration() {
+        let empty = A_DEPLOY.replace(r#"group: "deploy-{{input.environment}}""#, r#"group: "  ""#);
+        assert!(
+            needs_refusal(&empty)
+                .contains("the concurrency group of the workflow is refused: `group` is empty"),
+            "{}",
+            needs_refusal(&empty)
+        );
+        let long = A_DEPLOY.replace(
+            "group: deploy-production",
+            &format!("group: {}", "g".repeat(257)),
+        );
+        assert!(
+            needs_refusal(&long).contains(
+                "the concurrency group of state 'MIGRATE' is refused: `group` is longer than 256 bytes"
+            ),
+            "{}",
+            needs_refusal(&long)
+        );
+        let unknown = A_DEPLOY.replace(
+            "cancel_in_progress: true",
+            "cancel_in_progress: true\n    queue: true",
+        );
+        assert!(WorkflowParser::parse_yaml(&unknown).is_err());
     }
 
     #[test]

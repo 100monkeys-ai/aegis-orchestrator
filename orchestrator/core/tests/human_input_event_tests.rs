@@ -218,6 +218,7 @@ fn gated_workflow() -> Workflow {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     states.insert(
@@ -233,6 +234,7 @@ fn gated_workflow() -> Workflow {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     Workflow::new(
@@ -257,6 +259,7 @@ fn gated_workflow() -> Workflow {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         },
     )
     .unwrap()

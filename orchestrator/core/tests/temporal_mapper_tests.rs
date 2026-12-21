@@ -45,6 +45,7 @@ fn test_map_100monkeys_workflow() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
 
@@ -66,6 +67,7 @@ fn test_map_100monkeys_workflow() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
 
@@ -83,6 +85,7 @@ fn test_map_100monkeys_workflow() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
 
@@ -108,6 +111,7 @@ fn test_map_100monkeys_workflow() {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         },
     )
     .unwrap();
@@ -156,6 +160,7 @@ fn test_map_workflow_defaults_missing_version_to_one_zero_zero() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
 
@@ -181,6 +186,7 @@ fn test_map_workflow_defaults_missing_version_to_one_zero_zero() {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         },
     )
     .unwrap();
@@ -207,6 +213,7 @@ fn test_spec_storage_is_mapped_to_temporal_definition() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
 
@@ -241,6 +248,7 @@ fn test_spec_storage_is_mapped_to_temporal_definition() {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         },
     )
     .unwrap();
@@ -303,6 +311,7 @@ fn test_scope_mapped_to_temporal_definition() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
 
@@ -329,6 +338,7 @@ fn test_scope_mapped_to_temporal_definition() {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         },
     )
     .unwrap();
@@ -363,6 +373,7 @@ fn test_scope_mapped_to_temporal_definition() {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         },
     )
     .unwrap();

@@ -474,6 +474,9 @@ impl Workflow {
         // Validate: `needs` (AEGIS ADR-015, Update of 2026-12-19)
         validate_needs(&spec)?;
 
+        // Validate: concurrency groups (AEGIS ADR-050, Update of 2026-12-19, E4)
+        validate_concurrency(&spec)?;
+
         // Validate: only a terminal state may end the run failed
         for (state_name, state) in &spec.states {
             if state.outcome == StateOutcome::Failed && !state.transitions.is_empty() {
@@ -1197,6 +1200,71 @@ pub struct WorkflowSpec {
     /// nothing, except what a state declares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::domain::network_policy::NetworkPolicy>,
+
+    /// The concurrency group every run of the workflow holds while it runs
+    /// (AEGIS ADR-050, Update of 2026-12-19, E4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<ConcurrencyGroup>,
+}
+
+// AEGIS ADR-050, Update of 2026-12-19, E4.
+/// A concurrency group: `group` is a Handlebars template rendered against
+/// the run's input when the run (or the state declaring it) starts, scoped
+/// to the tenant. At most one run or state holds a group; with
+/// `cancel_in_progress` a new one supersedes the holder, otherwise it waits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConcurrencyGroup {
+    pub group: String,
+    #[serde(default)]
+    pub cancel_in_progress: bool,
+}
+
+/// The longest group template a workflow may declare.
+pub const MAX_CONCURRENCY_GROUP_LEN: usize = 256;
+
+impl ConcurrencyGroup {
+    /// Why this group is refused at registration, or None.
+    fn refusal(&self) -> Option<&'static str> {
+        if self.group.trim().is_empty() {
+            Some("`group` is empty")
+        } else if self.group.len() > MAX_CONCURRENCY_GROUP_LEN {
+            Some("`group` is longer than 256 bytes")
+        } else if self.group.chars().any(char::is_control) {
+            Some("`group` holds a control character")
+        } else {
+            None
+        }
+    }
+}
+
+/// Registration refuses a concurrency group that cannot name one (E4 item 1).
+fn validate_concurrency(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
+    if let Some(reason) = spec
+        .concurrency
+        .as_ref()
+        .and_then(ConcurrencyGroup::refusal)
+    {
+        return Err(WorkflowError::InvalidConcurrencyGroup {
+            owner: "the workflow".to_string(),
+            reason: reason.to_string(),
+        });
+    }
+    let mut names: Vec<&StateName> = spec.states.keys().collect();
+    names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    for name in names {
+        if let Some(reason) = spec.states[name]
+            .concurrency
+            .as_ref()
+            .and_then(ConcurrencyGroup::refusal)
+        {
+            return Err(WorkflowError::InvalidConcurrencyGroup {
+                owner: format!("state '{name}'"),
+                reason: reason.to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 // AEGIS ADR-164, Update of 2026-12-16, item 3.
@@ -1412,6 +1480,11 @@ pub struct WorkflowState {
     /// ended a visit other than `failed`, beside the run's other branches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<StateName>,
+
+    /// A concurrency group this state holds only while it runs (AEGIS
+    /// ADR-050, Update of 2026-12-19, E4 item 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<ConcurrencyGroup>,
 }
 
 /// How a run ends in a terminal state: `Completed` (the default) or `Failed`.
@@ -2742,6 +2815,9 @@ pub enum WorkflowError {
     #[error("state '{0}' has transitions, so it cannot end the run: only a terminal state (transitions: []) may say outcome: failed")]
     FailedOutcomeOnNonTerminalState(StateName),
 
+    #[error("the concurrency group of {owner} is refused: {reason}")]
+    InvalidConcurrencyGroup { owner: String, reason: String },
+
     #[error("state '{state}' needs '{needed}', which is not a state of this workflow")]
     NeedsUnknownState { state: StateName, needed: StateName },
 
@@ -3026,6 +3102,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
         states.insert(
@@ -3066,6 +3143,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
 
@@ -3095,6 +3173,7 @@ mod tests {
                 profile: None,
                 approvals: Vec::new(),
                 network: None,
+                concurrency: None,
             },
             created_at: Utc::now(),
             updated_at: None,
@@ -3135,6 +3214,7 @@ mod tests {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -3168,6 +3248,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
 
@@ -3182,6 +3263,7 @@ mod tests {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -3229,6 +3311,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
         let spec = WorkflowSpec {
@@ -3242,6 +3325,7 @@ mod tests {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -3301,6 +3385,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
         let spec = WorkflowSpec {
@@ -3314,6 +3399,7 @@ mod tests {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -3365,6 +3451,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
         let spec = WorkflowSpec {
@@ -3378,6 +3465,7 @@ mod tests {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -3414,6 +3502,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
         let spec = WorkflowSpec {
@@ -3427,6 +3516,7 @@ mod tests {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_err());
@@ -3464,6 +3554,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
         let spec = WorkflowSpec {
@@ -3477,6 +3568,7 @@ mod tests {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_err());
@@ -3514,6 +3606,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
         let spec = WorkflowSpec {
@@ -3527,6 +3620,7 @@ mod tests {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_ok());
@@ -3559,6 +3653,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
         let spec = WorkflowSpec {
@@ -3572,6 +3667,7 @@ mod tests {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_ok());
@@ -3608,6 +3704,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
 
@@ -3622,6 +3719,7 @@ mod tests {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         };
 
         let workflow = Workflow::new(metadata, spec).expect("valid workflow");
@@ -3665,6 +3763,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
 
@@ -3679,6 +3778,7 @@ mod tests {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         };
 
         let workflow = Workflow::new(metadata, spec).expect("valid workflow");

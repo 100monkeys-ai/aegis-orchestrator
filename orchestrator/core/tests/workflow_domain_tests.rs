@@ -59,6 +59,7 @@ fn single_system_state_spec(state_name: &str) -> WorkflowSpec {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     WorkflowSpec {
@@ -72,6 +73,7 @@ fn single_system_state_spec(state_name: &str) -> WorkflowSpec {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     }
 }
 
@@ -97,6 +99,7 @@ fn two_state_spec(from: &str, to: &str) -> WorkflowSpec {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     states.insert(
@@ -112,6 +115,7 @@ fn two_state_spec(from: &str, to: &str) -> WorkflowSpec {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     WorkflowSpec {
@@ -125,6 +129,7 @@ fn two_state_spec(from: &str, to: &str) -> WorkflowSpec {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     }
 }
 
@@ -204,6 +209,7 @@ fn workflow_rejects_empty_states() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("bad"), spec).unwrap_err();
     assert!(err.to_string().contains("at least one state"));
@@ -226,6 +232,7 @@ fn workflow_rejects_missing_initial_state() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -239,6 +246,7 @@ fn workflow_rejects_missing_initial_state() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("bad"), spec).unwrap_err();
     assert!(err.to_string().contains("not found"));
@@ -265,6 +273,7 @@ fn workflow_rejects_transition_to_nonexistent_state() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -278,6 +287,7 @@ fn workflow_rejects_transition_to_nonexistent_state() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("bad"), spec).unwrap_err();
     assert!(err.to_string().contains("NOWHERE"));
@@ -302,6 +312,7 @@ fn workflow_allows_duplicate_state_name_inserts_overwrite_in_hashmap() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     states.insert(
@@ -317,6 +328,7 @@ fn workflow_allows_duplicate_state_name_inserts_overwrite_in_hashmap() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let wf = Workflow::new(
@@ -332,6 +344,7 @@ fn workflow_allows_duplicate_state_name_inserts_overwrite_in_hashmap() {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         },
     );
     assert!(wf.is_ok());
@@ -556,6 +569,7 @@ fn workflow_validates_all_transition_targets() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     states.insert(
@@ -571,6 +585,7 @@ fn workflow_validates_all_transition_targets() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
 
@@ -585,6 +600,7 @@ fn workflow_validates_all_transition_targets() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("bad-transition"), spec).unwrap_err();
     assert!(err.to_string().contains("GHOST"));
@@ -1041,6 +1057,7 @@ fn container_run_rejects_empty_name() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1054,6 +1071,7 @@ fn container_run_rejects_empty_name() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("bad-name"), spec).unwrap_err();
     assert!(err.to_string().contains("name cannot be empty"));
@@ -1072,6 +1090,7 @@ fn container_run_rejects_empty_image() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1085,6 +1104,7 @@ fn container_run_rejects_empty_image() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("bad-image"), spec).unwrap_err();
     assert!(err.to_string().contains("image cannot be empty"));
@@ -1103,6 +1123,7 @@ fn container_run_rejects_empty_command() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1116,6 +1137,7 @@ fn container_run_rejects_empty_command() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("bad-cmd"), spec).unwrap_err();
     assert!(err.to_string().contains("at least one token"));
@@ -1143,6 +1165,7 @@ fn container_run_rejects_non_absolute_mount_path() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1156,6 +1179,7 @@ fn container_run_rejects_non_absolute_mount_path() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("bad-mount"), spec).unwrap_err();
     assert!(err.to_string().contains("absolute path"));
@@ -1183,6 +1207,7 @@ fn container_run_accepts_valid_mount() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1196,6 +1221,7 @@ fn container_run_accepts_valid_mount() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     assert!(Workflow::new(minimal_metadata("good-mount"), spec).is_ok());
 }
@@ -1220,6 +1246,7 @@ fn parallel_container_run_rejects_empty_steps() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1233,6 +1260,7 @@ fn parallel_container_run_rejects_empty_steps() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("empty-par"), spec).unwrap_err();
     assert!(err.to_string().contains("at least one step"));
@@ -1266,6 +1294,7 @@ fn parallel_container_run_rejects_duplicate_step_names() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1279,6 +1308,7 @@ fn parallel_container_run_rejects_duplicate_step_names() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("dup-par"), spec).unwrap_err();
     assert!(err.to_string().contains("must be unique"));
@@ -1315,6 +1345,7 @@ fn parallel_container_run_rejects_non_absolute_step_mount() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1328,6 +1359,7 @@ fn parallel_container_run_rejects_non_absolute_step_mount() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("bad-par-mount"), spec).unwrap_err();
     assert!(err.to_string().contains("non-absolute mount_path"));
@@ -1360,6 +1392,7 @@ fn parallel_container_run_rejects_empty_step_image() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1373,6 +1406,7 @@ fn parallel_container_run_rejects_empty_step_image() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("empty-img"), spec).unwrap_err();
     assert!(err.to_string().contains("empty image"));
@@ -1405,6 +1439,7 @@ fn parallel_container_run_rejects_empty_step_command() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1418,6 +1453,7 @@ fn parallel_container_run_rejects_empty_step_command() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("empty-cmd"), spec).unwrap_err();
     assert!(err.to_string().contains("at least one token"));
@@ -1445,6 +1481,7 @@ fn subworkflow_blocking_requires_result_key() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1458,6 +1495,7 @@ fn subworkflow_blocking_requires_result_key() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("sub-bad"), spec).unwrap_err();
     assert!(err.to_string().contains("result_key"));
@@ -1481,6 +1519,7 @@ fn subworkflow_fire_and_forget_forbids_result_key() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1494,6 +1533,7 @@ fn subworkflow_fire_and_forget_forbids_result_key() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("sub-bad2"), spec).unwrap_err();
     assert!(err.to_string().contains("must not specify result_key"));
@@ -1517,6 +1557,7 @@ fn subworkflow_rejects_empty_workflow_id() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1530,6 +1571,7 @@ fn subworkflow_rejects_empty_workflow_id() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("sub-empty"), spec).unwrap_err();
     assert!(err.to_string().contains("workflow_id cannot be empty"));
@@ -1553,6 +1595,7 @@ fn subworkflow_blocking_with_result_key_accepted() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1566,6 +1609,7 @@ fn subworkflow_blocking_with_result_key_accepted() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     assert!(Workflow::new(minimal_metadata("sub-ok"), spec).is_ok());
 }
@@ -1588,6 +1632,7 @@ fn subworkflow_fire_and_forget_without_result_key_accepted() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1601,6 +1646,7 @@ fn subworkflow_fire_and_forget_without_result_key_accepted() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     assert!(Workflow::new(minimal_metadata("sub-ok2"), spec).is_ok());
 }
@@ -1631,6 +1677,7 @@ fn volume_mount_rejects_undeclared_volume() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1651,6 +1698,7 @@ fn volume_mount_rejects_undeclared_volume() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("bad-vol"), spec).unwrap_err();
     assert!(err.to_string().contains("ghost-vol"));
@@ -1679,6 +1727,7 @@ fn volume_mount_accepts_declared_volume() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1699,6 +1748,7 @@ fn volume_mount_accepts_declared_volume() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     assert!(Workflow::new(minimal_metadata("good-vol"), spec).is_ok());
 }
@@ -1726,6 +1776,7 @@ fn volume_mount_skips_validation_when_no_volumes_declared() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1739,6 +1790,7 @@ fn volume_mount_skips_validation_when_no_volumes_declared() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     assert!(Workflow::new(minimal_metadata("no-vol-decl"), spec).is_ok());
 }
@@ -1774,6 +1826,7 @@ fn parallel_container_run_mount_rejects_undeclared_volume() {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1794,6 +1847,7 @@ fn parallel_container_run_mount_rejects_undeclared_volume() {
         profile: None,
         approvals: Vec::new(),
         network: None,
+        concurrency: None,
     };
     let err = Workflow::new(minimal_metadata("bad-par-vol"), spec).unwrap_err();
     assert!(err.to_string().contains("missing-vol"));

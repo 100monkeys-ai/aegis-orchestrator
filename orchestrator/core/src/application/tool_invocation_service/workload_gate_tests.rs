@@ -554,6 +554,7 @@ fn chain_workflow() -> crate::domain::workflow::Workflow {
         max_state_visits: None,
         outcome: Default::default(),
         needs: Vec::new(),
+        concurrency: None,
     };
     let mut states = HashMap::new();
     states.insert(
@@ -590,6 +591,7 @@ fn chain_workflow() -> crate::domain::workflow::Workflow {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         },
     )
     .unwrap()

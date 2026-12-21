@@ -323,6 +323,7 @@ async fn the_worker_publishes_over_the_platform_listener_and_no_one_else_does() 
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     let workflow = Workflow::new(
@@ -347,6 +348,7 @@ async fn the_worker_publishes_over_the_platform_listener_and_no_one_else_does() 
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         },
     )
     .unwrap();

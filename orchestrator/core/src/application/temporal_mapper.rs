@@ -72,6 +72,10 @@ pub struct TemporalWorkflowDefinition {
     /// Optional Handlebars template mapping blackboard values to output fields.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_template: Option<serde_json::Value>,
+
+    /// The run's concurrency group (AEGIS ADR-050, Update of 2026-12-19, E4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<crate::domain::workflow::ConcurrencyGroup>,
 }
 
 /// Individual state in Temporal workflow
@@ -212,6 +216,11 @@ pub struct TemporalWorkflowState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<String>,
 
+    /// A concurrency group held only while this state runs (AEGIS ADR-050,
+    /// Update of 2026-12-19, E4); sent only when the state declares one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<crate::domain::workflow::ConcurrencyGroup>,
+
     // Transitions
     pub transitions: Vec<TemporalTransitionRule>,
 }
@@ -294,6 +303,7 @@ impl TemporalWorkflowMapper {
                 .iter()
                 .map(|needed| needed.as_str().to_string())
                 .collect();
+            temporal_state.concurrency = state.concurrency.clone();
             temporal_states.insert(state_name.as_str().to_string(), temporal_state);
         }
 
@@ -323,6 +333,7 @@ impl TemporalWorkflowMapper {
             max_total_transitions: workflow.spec.max_total_transitions,
             output_schema: workflow.metadata.output_schema.clone(),
             output_template: workflow.metadata.output_template.clone(),
+            concurrency: workflow.spec.concurrency.clone(),
         })
     }
 
@@ -447,6 +458,7 @@ impl TemporalWorkflowMapper {
                     max_state_visits: state.max_state_visits,
                     outcome: state.outcome,
                     needs: Vec::new(),
+                    concurrency: None,
                     transitions,
                 })
             }
@@ -500,6 +512,7 @@ impl TemporalWorkflowMapper {
                 max_state_visits: state.max_state_visits,
                 outcome: state.outcome,
                 needs: Vec::new(),
+                concurrency: None,
                 transitions,
             }),
 
@@ -550,6 +563,7 @@ impl TemporalWorkflowMapper {
                 max_state_visits: state.max_state_visits,
                 outcome: state.outcome,
                 needs: Vec::new(),
+                concurrency: None,
                 transitions,
             }),
 
@@ -601,6 +615,7 @@ impl TemporalWorkflowMapper {
                 max_state_visits: state.max_state_visits,
                 outcome: state.outcome,
                 needs: Vec::new(),
+                concurrency: None,
                 transitions,
             }),
 
@@ -688,6 +703,7 @@ impl TemporalWorkflowMapper {
                     max_state_visits: state.max_state_visits,
                     outcome: state.outcome,
                     needs: Vec::new(),
+                    concurrency: None,
                     transitions,
                 })
             }
@@ -772,6 +788,7 @@ impl TemporalWorkflowMapper {
                     max_state_visits: state.max_state_visits,
                     outcome: state.outcome,
                     needs: Vec::new(),
+                    concurrency: None,
                     transitions,
                 })
             }
@@ -847,6 +864,7 @@ impl TemporalWorkflowMapper {
                     max_state_visits: state.max_state_visits,
                     outcome: state.outcome,
                     needs: Vec::new(),
+                    concurrency: None,
                     transitions,
                 })
             }
@@ -927,6 +945,7 @@ impl TemporalWorkflowMapper {
                     max_state_visits: state.max_state_visits,
                     outcome: state.outcome,
                     needs: Vec::new(),
+                    concurrency: None,
                     transitions,
                 })
             }
@@ -995,6 +1014,7 @@ impl TemporalWorkflowMapper {
                     max_state_visits: state.max_state_visits,
                     outcome: state.outcome,
                     needs: Vec::new(),
+                    concurrency: None,
                     transitions,
                 })
             }
@@ -1331,6 +1351,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
         states.insert(
@@ -1346,6 +1367,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
 
@@ -1371,6 +1393,7 @@ mod tests {
                 profile: None,
                 approvals: Vec::new(),
                 network: None,
+                concurrency: None,
             },
         )
         .unwrap();
@@ -1415,6 +1438,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
 
@@ -1440,6 +1464,7 @@ mod tests {
                 profile: None,
                 approvals: Vec::new(),
                 network: None,
+                concurrency: None,
             },
         )
         .unwrap();
@@ -1479,6 +1504,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
 
@@ -1514,6 +1540,7 @@ mod tests {
                 profile: None,
                 approvals: Vec::new(),
                 network: None,
+                concurrency: None,
             },
         )
         .unwrap();
@@ -1547,6 +1574,7 @@ mod tests {
                 max_state_visits: None,
                 outcome: Default::default(),
                 needs: Vec::new(),
+                concurrency: None,
             },
         );
 
@@ -1572,6 +1600,7 @@ mod tests {
                 profile: None,
                 approvals: Vec::new(),
                 network: None,
+                concurrency: None,
             },
         )
         .unwrap();

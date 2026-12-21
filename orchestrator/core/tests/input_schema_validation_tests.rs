@@ -81,6 +81,7 @@ fn workflow_with_schema(name: &str, schema: serde_json::Value) -> Workflow {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     states.insert(
@@ -96,6 +97,7 @@ fn workflow_with_schema(name: &str, schema: serde_json::Value) -> Workflow {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     Workflow::new(
@@ -120,6 +122,7 @@ fn workflow_with_schema(name: &str, schema: serde_json::Value) -> Workflow {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         },
     )
     .unwrap()

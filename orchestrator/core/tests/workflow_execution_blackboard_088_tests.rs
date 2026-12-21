@@ -97,6 +97,7 @@ fn build_workflow(name: &str) -> Workflow {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
     states.insert(
@@ -112,6 +113,7 @@ fn build_workflow(name: &str) -> Workflow {
             max_state_visits: None,
             outcome: Default::default(),
             needs: Vec::new(),
+            concurrency: None,
         },
     );
 
@@ -137,6 +139,7 @@ fn build_workflow(name: &str) -> Workflow {
             profile: None,
             approvals: Vec::new(),
             network: None,
+            concurrency: None,
         },
     )
     .unwrap()
