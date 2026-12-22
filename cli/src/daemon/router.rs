@@ -246,11 +246,6 @@ pub(crate) fn create_router(
         )
         .route("/v1/stimuli/{stimulus_id}", get(get_stimulus_handler))
         .route(
-            "/v1/workspace-secrets/{*path}",
-            get(crate::daemon::handlers::workspace_secrets::get_workspace_secret_handler)
-                .put(crate::daemon::handlers::workspace_secrets::put_workspace_secret_handler),
-        )
-        .route(
             "/v1/webhook-sources",
             get(crate::daemon::handlers::webhook_sources::list_webhook_sources_handler)
                 .post(crate::daemon::handlers::webhook_sources::register_webhook_source_handler),
@@ -551,6 +546,20 @@ pub(crate) fn create_router(
             memberships: app_state.membership_repo.clone(),
         },
     ));
+
+    // A workspace's own secrets, which a workflow's container step names as
+    // ((secret.PATH#FIELD)): in a team only the owner or an admin writes by
+    // this route, and each write writes a vault audit row.
+    let router = router.merge(
+        crate::daemon::handlers::workspace_secrets::workspace_secrets_router(
+            crate::daemon::handlers::workspace_secrets::WorkspaceSecretsState {
+                secrets_manager: app_state.secrets_manager.clone(),
+                audit: vault_audit.clone(),
+                teams: app_state.team_repo.clone(),
+                memberships: app_state.membership_repo.clone(),
+            },
+        ),
+    );
 
     // Listing the platform's secret paths (AEGIS ADR-150 V8), over its own
     // narrow state beside `GET /v1/secrets/{path}`.
