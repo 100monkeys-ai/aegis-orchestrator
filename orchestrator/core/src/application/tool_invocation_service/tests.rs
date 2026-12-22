@@ -5740,7 +5740,11 @@ fn started_tenant(captured: &Arc<std::sync::Mutex<Option<ExecutionInput>>>) -> V
         .unwrap()
         .clone()
         .expect("start_execution must be called");
-    started.input.get("tenant_id").cloned().unwrap_or(Value::Null)
+    started
+        .input
+        .get("tenant_id")
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 #[tokio::test]
@@ -5931,7 +5935,10 @@ async fn start_execution_in_scope_admits_a_delegation_and_an_escalated_admin() {
     });
     let mut wrong = Vec::new();
     for (who, scope) in [
-        ("an ADR-100 service account", service_account_scope(home.clone())),
+        (
+            "an ADR-100 service account",
+            service_account_scope(home.clone()),
+        ),
         ("an ADR-129 D17 escalated aegis:admin", escalated_admin),
     ] {
         let (executions, captured) = in_scope_service();

@@ -1094,7 +1094,10 @@ async fn a_webhook_refreshes_nothing_once_the_owner_has_dropped_to_free() {
         .unwrap()
         .expect("the binding")
         .status;
-    assert_eq!(after, before, "a Free owner's webhook refreshed the binding");
+    assert_eq!(
+        after, before,
+        "a Free owner's webhook refreshed the binding"
+    );
 }
 
 /// While the owner keeps a tier with webhook refresh, a signed push still
@@ -1243,7 +1246,12 @@ async fn webhook_secret_is_persisted_as_ciphertext_plus_lookup_hash_only() {
     // hash will not match any binding.
     let res_bogus = fx
         .service
-        .handle_webhook("000000000000000000000000bogus000", &auth, Some("push"), body)
+        .handle_webhook(
+            "000000000000000000000000bogus000",
+            &auth,
+            Some("push"),
+            body,
+        )
         .await;
     assert!(
         matches!(res_bogus, Err(GitRepoError::WebhookRejected(_))),

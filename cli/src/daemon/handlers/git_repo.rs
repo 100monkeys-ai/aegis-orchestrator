@@ -440,7 +440,12 @@ pub(crate) async fn webhook_git_repo(
     let request = webhook_request(&headers)?;
 
     match svc
-        .handle_webhook(&request.secret, &request.auth, request.event.as_deref(), &body)
+        .handle_webhook(
+            &request.secret,
+            &request.auth,
+            request.event.as_deref(),
+            &body,
+        )
         .await
     {
         Ok(()) => Ok((StatusCode::ACCEPTED, Json(json!({ "received": true })))),
