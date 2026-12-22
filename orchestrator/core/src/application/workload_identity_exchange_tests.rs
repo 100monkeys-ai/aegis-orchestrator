@@ -938,7 +938,8 @@ async fn an_inactive_binding_or_issuer_matches_nothing() {
         .await
         .unwrap();
     let r = exchange(&f, &rs256(Some("gh-1"), &github_claims())).await;
-    assert_refused(&r, 400, "invalid_grant", "no_binding_matches");
+    // A disabled binding that matches issues nothing, and says it is disabled.
+    assert_refused(&r, 400, "invalid_grant", "binding_disabled");
 
     let mut issuer = f.forge.spec.clone();
     issuer.status = RegistryStatus::Disabled;
@@ -948,6 +949,45 @@ async fn an_inactive_binding_or_issuer_matches_nothing() {
         .unwrap();
     let r = exchange(&f, &es256(&f, &forge_claims())).await;
     assert_refused(&r, 400, "invalid_grant", "issuer_not_trusted");
+}
+
+/// A tenant admin stops a workload's runs by disabling its binding (ADR-164,
+/// Update of 2026-12-22): the exchange says so and names the binding, audits
+/// it, and spends nothing of the caller address's refusal budget.
+#[tokio::test]
+async fn a_token_only_a_disabled_binding_matches_is_refused_binding_disabled() {
+    let f = fixture().await;
+    let mut spec = binding_spec("archive", json!({ "sub": CARBON_SUB }));
+    spec.status = RegistryStatus::Disabled;
+    f.registry
+        .put_binding(&tenant(), f.forge.id, &spec, "owner")
+        .await
+        .unwrap();
+
+    let r = exchange_from(&f, &es256(&f, &forge_claims()), None, "203.0.113.20").await;
+    assert_refused(&r, 400, "invalid_grant", "binding_disabled");
+    assert_eq!(
+        r.unwrap_err().description,
+        "The binding archive that matches this token is disabled. A tenant admin enables it again to resume this workload's runs."
+    );
+    let rows = f.audit.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].action, WorkloadAuditAction::ExchangeRefused);
+    assert_eq!(rows[0].after_state["outcome"], "binding_disabled");
+    assert_eq!(rows[0].after_state["binding"]["name"], "archive");
+    assert!(rows[0].after_state["issued_jti"].is_null());
+
+    // Nine more from the same address (the tenant's burst is ten), then
+    // eleven refusals that count: the address is not held, so the disabled
+    // binding's refusals spent none of its twenty.
+    for i in 0..9 {
+        let r = exchange_from(&f, &es256(&f, &forge_claims()), None, "203.0.113.20").await;
+        assert_eq!(code(&r), "binding_disabled", "exchange {i}");
+    }
+    for i in 0..11 {
+        let r = exchange_from(&f, "not-a-jwt", None, "203.0.113.20").await;
+        assert_eq!(code(&r), "exchange_malformed", "refusal {i}");
+    }
 }
 
 #[tokio::test]

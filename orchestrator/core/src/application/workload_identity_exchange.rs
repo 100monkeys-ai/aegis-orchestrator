@@ -323,6 +323,10 @@ impl TokenExchangeService {
                 return Err(NoBindingMatches.into());
             }
             BindingChoice::Ambiguous => return Err(BindingAmbiguous.into()),
+            BindingChoice::Disabled(b) => {
+                trail.binding = Some(b.clone());
+                return Err(ExchangeRefusal::binding_disabled(&b.spec.name));
+            }
         };
         trail.matched = Some(Value::Object(
             binding

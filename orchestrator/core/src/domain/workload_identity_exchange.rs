@@ -70,6 +70,7 @@ pub enum RefusalReason {
     TokenMissingJti,
     TokenReplayed,
     NoBindingMatches,
+    BindingDisabled,
     PullRequestRefRefused,
     BindingAmbiguous,
     RateLimited,
@@ -111,6 +112,7 @@ impl RefusalReason {
             Self::TokenMissingJti => "token_missing_jti",
             Self::TokenReplayed => "token_replayed",
             Self::NoBindingMatches => "no_binding_matches",
+            Self::BindingDisabled => "binding_disabled",
             Self::PullRequestRefRefused => "pull_request_ref_refused",
             Self::BindingAmbiguous => "binding_ambiguous",
             Self::RateLimited => "rate_limited",
@@ -143,6 +145,9 @@ impl RefusalReason {
             }
             Self::TokenReplayed => "This token has already been exchanged. Request a fresh one.",
             Self::NoBindingMatches => "No binding of this tenant matches this token's claims.",
+            Self::BindingDisabled => {
+                "The binding that matches this token is disabled. A tenant admin enables it again to resume this workload's runs."
+            }
             Self::PullRequestRefRefused => {
                 "Tokens from pull-request refs are not accepted by this binding."
             }
@@ -158,9 +163,10 @@ impl RefusalReason {
     }
 
     /// Whether this refusal counts against the client address's refusal
-    /// budget: every 400.
+    /// budget: every 400 but `binding_disabled`, whose caller proved who it
+    /// is (ADR-164, Update of 2026-12-22).
     pub fn counts_against_client(&self) -> bool {
-        self.status() == 400
+        self.status() == 400 && *self != Self::BindingDisabled
     }
 }
 
@@ -186,6 +192,17 @@ impl ExchangeRefusal {
             reason: RefusalReason::IssuerKeysUnavailable,
             description: format!(
                 "The issuer's published keys could not be fetched from {jwks_url}. Try again shortly."
+            ),
+        }
+    }
+
+    /// `binding_disabled`, naming the binding: the token proved who it is
+    /// and matched every claim the binding names.
+    pub fn binding_disabled(name: &str) -> Self {
+        Self {
+            reason: RefusalReason::BindingDisabled,
+            description: format!(
+                "The binding {name} that matches this token is disabled. A tenant admin enables it again to resume this workload's runs."
             ),
         }
     }
@@ -343,11 +360,31 @@ pub enum BindingChoice<'a> {
         closest_unmatched: Option<String>,
     },
     Ambiguous,
+    /// No active binding matches, and a disabled one does: the tenant
+    /// stopped this workload (ADR-164, Update of 2026-12-22).
+    Disabled(&'a Binding),
+}
+
+/// Whether `binding` matches `claims` but for its status: it meets its
+/// kind's claim rules, `scope` names it when given, and every claim it names
+/// matches.
+fn matches_but_for_status(
+    binding: &Binding,
+    kind: IssuerKind,
+    claims: &Map<String, Value>,
+    scope: Option<&str>,
+) -> bool {
+    validate_claim_rules(kind, &binding.spec.claim_matches, binding.spec.allow_pull_request_refs)
+        .is_ok()
+        && scope.is_none_or(|name| binding.spec.name == name)
+        && first_unmatched_claim(&binding.spec, claims).is_none()
 }
 
 /// Choose the one active binding of `bindings` (an issuer of `kind`'s)
 /// whose claims all match, or the one `scope` names if it matches. A
 /// binding that no longer meets its kind's claim rules matches nothing.
+/// When none does, a disabled binding that would have is answered as
+/// [`BindingChoice::Disabled`].
 pub fn choose_binding<'a>(
     bindings: &'a [Binding],
     kind: IssuerKind,
@@ -380,9 +417,13 @@ pub fn choose_binding<'a>(
             }
         }
     }
-    match matching.as_slice() {
-        [one] => BindingChoice::Chosen(one),
-        [] => BindingChoice::NoMatch {
+    let disabled = bindings.iter().find(|b| {
+        b.spec.status == RegistryStatus::Disabled && matches_but_for_status(b, kind, claims, scope)
+    });
+    match (matching.as_slice(), disabled) {
+        ([one], _) => BindingChoice::Chosen(one),
+        ([], Some(b)) => BindingChoice::Disabled(b),
+        ([], None) => BindingChoice::NoMatch {
             closest_unmatched: closest.map(|(_, name)| name),
         },
         _ => BindingChoice::Ambiguous,
@@ -826,6 +867,7 @@ mod tests {
             TokenMissingJti,
             TokenReplayed,
             NoBindingMatches,
+            BindingDisabled,
             PullRequestRefRefused,
             BindingAmbiguous,
             RateLimited,
@@ -843,6 +885,16 @@ mod tests {
             };
             assert_eq!((r.status(), r.error()), expected, "{r:?}");
         }
+    }
+
+    #[test]
+    fn a_disabled_binding_is_named_and_spends_nothing_of_the_callers_budget() {
+        assert!(!RefusalReason::BindingDisabled.counts_against_client());
+        assert!(RefusalReason::NoBindingMatches.counts_against_client());
+        assert_eq!(
+            ExchangeRefusal::binding_disabled("ci").description,
+            "The binding ci that matches this token is disabled. A tenant admin enables it again to resume this workload's runs."
+        );
     }
 
     #[test]
