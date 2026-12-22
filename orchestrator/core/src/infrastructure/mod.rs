@@ -52,6 +52,7 @@ pub mod edge;
 pub mod event_bus;
 pub mod fuse;
 pub mod iam;
+pub mod image_build;
 pub mod image_manager;
 pub mod llm;
 pub mod log_sanitizer;

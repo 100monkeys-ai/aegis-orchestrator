@@ -2834,7 +2834,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .with_step_files(step_files.clone()),
     );
     // AEGIS ADR-169 D8: every step is placed on its run's step network.
-    crate::daemon::run_networks::wire(
+    let image_build_networks = crate::daemon::run_networks::wire(
         config.spec.network_layer.as_ref(),
         config.spec.security_contexts.as_ref(),
         connect_container_runtime(config.spec.runtime.container_socket_path.as_deref())
@@ -4640,6 +4640,40 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             },
         );
 
+    // AEGIS ADR-174 D1: a node whose configuration sets spec.image_builds is
+    // a build host. Its image.build states run on its own engine, read their
+    // run's tree as their source (D3), and their RUN containers join the
+    // run's step networks (D5).
+    let run_image_build_use_case = match config.spec.image_builds.clone() {
+        Some(image_builds) => {
+            use aegis_orchestrator_core::infrastructure::image_build;
+            let docker =
+                connect_container_runtime(config.spec.runtime.container_socket_path.as_deref())
+                    .context("Failed to connect container runtime for image builds")?;
+            let states = Arc::new(image_build::RecordedRunStates::new(
+                workflow_execution_repo.clone(),
+                workflow_repo.clone(),
+            ));
+            info!(tenant = %image_builds.tenant, "This node is a build host");
+            Some(Arc::new(
+                aegis_orchestrator_core::application::run_image_build::RunImageBuildUseCase::new(
+                    config.spec.node.id.clone(),
+                    Some(image_builds),
+                    states,
+                    Arc::new(image_build::NodeImageEngine::new(docker)),
+                    tool_invocation_service.clone(),
+                    Arc::new(image_build::NoPublishBindings),
+                    image_build_networks,
+                    Arc::new(image_build::LoggedBuildMinutes),
+                ),
+            ))
+        }
+        None => {
+            info!("spec.image_builds is not set: this node is no build host");
+            None
+        }
+    };
+
     // The main gRPC server is ready while its database answers, when it has
     // one; without one it serves from in-memory repositories.
     let grpc_readiness: Vec<ReadinessCheck> = db_pool
@@ -4660,6 +4694,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 cortex_client,
                 run_container_step_use_case: Some(run_container_step_use_case),
                 state_services_use_case: Some(state_services),
+                run_image_build_use_case,
                 agent_service: Some(agent_service_for_grpc),
                 // GrpcServerConfig now accepts an optional StimulusService, making
                 // stimulus routing configurable per callsite. In the CLI daemon it remains
@@ -6645,6 +6680,48 @@ models:
                 .count(),
             1,
             "ADR-0222 D5: the tool invocation service is not given the SEAL key once"
+        );
+    }
+
+    /// AEGIS ADR-174 D1: a node whose configuration sets spec.image_builds
+    /// is a build host. The daemon builds the image build use case from it
+    /// and gives it to the main gRPC server, so an image.build state is no
+    /// longer refused as on a node that builds nothing. Read from
+    /// start_daemon's own source, as the wiring above is; the server's side
+    /// is proved in core by
+    /// `the_main_grpc_server_answers_image_builds_with_the_use_case_it_is_given`.
+    #[test]
+    fn image_builds_the_daemon_gives_a_build_hosts_use_case_to_the_main_grpc_server() {
+        let source = include_str!("server.rs");
+        let start = source
+            .find("pub async fn start_daemon(")
+            .expect("server.rs defines start_daemon");
+        let body = &source[start..];
+        let body = &body[..body.find("\n#[cfg(test)]").unwrap_or(body.len())];
+        let built =
+            "aegis_orchestrator_core::application::run_image_build::RunImageBuildUseCase::new(";
+        assert_eq!(
+            body.matches(built).count(),
+            1,
+            "the daemon does not build the image build use case once"
+        );
+        assert!(
+            body.contains("match config.spec.image_builds.clone()"),
+            "the image build use case is not built from spec.image_builds"
+        );
+        let given = "run_image_build_use_case,";
+        assert_eq!(
+            body.matches(given).count(),
+            1,
+            "the main gRPC server is not given the image build use case"
+        );
+        assert!(
+            body.find(built).expect("built") < body.find(given).expect("given"),
+            "the use case is given before it is built"
+        );
+        assert!(
+            body.contains("let image_build_networks = crate::daemon::run_networks::wire("),
+            "an image build's RUN containers are not given the run's step networks"
         );
     }
 

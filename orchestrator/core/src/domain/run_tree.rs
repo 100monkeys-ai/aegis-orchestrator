@@ -330,6 +330,71 @@ pub fn blob_mismatch(path: &str, expected: &str, actual: &str) -> String {
     )
 }
 
+/// Why an `image.build` state's `source` is not its run's own tree as the
+/// run's start materialized it (AEGIS ADR-174 D3): `None` when it is.
+///
+/// The source names the run's tree by its path. A run started on a trunk
+/// revision builds that revision and no other. A run started on a lane
+/// builds the lane's composition its start pinned (AEGIS ADR-149 C2); the
+/// revision its source names is the trunk revision that composition was
+/// read over, so a change on the lane is built as the lane holds it, never
+/// as the trunk does.
+pub fn build_source_refusal(
+    tree: &RunTree,
+    source: &crate::domain::workflow::ImageBuildSource,
+) -> Option<String> {
+    if source.tree.trim().trim_matches('/') != tree.path.trim_matches('/') {
+        return Some(format!(
+            "source.tree '{}' is not this run's tree ({}): an image.build builds the tree its run was started on",
+            source.tree, tree.path
+        ));
+    }
+    // A lane run builds the lane's composition, whatever trunk revision its
+    // source names.
+    let revision = tree.revision?;
+    if source.revision.trim().parse::<i64>().ok() == Some(revision) {
+        return None;
+    }
+    Some(format!(
+        "source.revision '{}' is not the revision this run's tree holds ({revision}): an image.build builds its run's tree as the run's start materialized it",
+        source.revision
+    ))
+}
+
+/// The files of the run's tree a build reads (AEGIS ADR-174 D3): every
+/// blob the run's record names (C4), read back from its volume as `files`,
+/// refused unless it still hashes to that blob. A file the volume holds and
+/// the record does not name, written there by a later state, is left out.
+pub fn verified_tree_files(
+    tree: &RunTree,
+    mut files: std::collections::BTreeMap<String, Vec<u8>>,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
+    if tree.blobs.is_empty() {
+        return Err(format!(
+            "this run's tree {} names no file its start verified, so an image.build has no source",
+            tree.path
+        ));
+    }
+    let mut verified = std::collections::BTreeMap::new();
+    for blob in &tree.blobs {
+        let Some(bytes) = files.remove(&blob.path) else {
+            return Err(format!(
+                "'{}' of this run's tree is no longer in its volume",
+                blob.path
+            ));
+        };
+        let actual = sha256_hex(&bytes);
+        if actual != blob.sha256 {
+            return Err(format!(
+                "'{}' of this run's tree changed after its start verified it: it was SHA-256 {}, it is {actual} now",
+                blob.path, blob.sha256
+            ));
+        }
+        verified.insert(blob.path.clone(), bytes);
+    }
+    Ok(verified)
+}
+
 /// Why a run's tree could not be prepared or mounted.
 #[derive(Debug, thiserror::Error)]
 pub enum RunTreeError {
@@ -864,5 +929,83 @@ spec:
             after: Some(&[0xff]),
         });
         assert_eq!(binary, "Binary files a/b.bin and b/b.bin differ\n");
+    }
+
+    mod image_build_source {
+        use super::super::{
+            build_source_refusal, sha256_hex, verified_tree_files, RunTree, TreeBlob,
+        };
+        use crate::domain::workflow::ImageBuildSource;
+        use std::collections::BTreeMap;
+
+        fn run_tree(revision: Option<i64>, lane: Option<&str>) -> RunTree {
+            RunTree {
+                workspace: "ws".to_string(),
+                path: "repos/app".to_string(),
+                revision,
+                lane: lane.map(str::to_string),
+                composition_hash: lane.map(|_| "c".repeat(64)),
+                volume_id: Some(uuid::Uuid::nil().to_string()),
+                blobs: vec![TreeBlob {
+                    path: "docker/Dockerfile".to_string(),
+                    sha256: sha256_hex(b"FROM scratch\n"),
+                }],
+            }
+        }
+
+        fn source(tree: &str, revision: &str) -> ImageBuildSource {
+            ImageBuildSource {
+                tree: tree.to_string(),
+                revision: revision.to_string(),
+            }
+        }
+
+        #[test]
+        fn a_trunk_runs_build_reads_its_own_tree_at_its_own_revision() {
+            let run = run_tree(Some(8390), None);
+            assert_eq!(build_source_refusal(&run, &source("repos/app", "8390")), None);
+            let other = build_source_refusal(&run, &source("repos/other", "8390"))
+                .expect("another tree is refused");
+            assert!(other.contains("not this run's tree"), "{other}");
+            let older = build_source_refusal(&run, &source("repos/app", "8389"))
+                .expect("another revision is refused");
+            assert!(older.contains("8389") && older.contains("8390"), "{older}");
+        }
+
+        #[test]
+        fn a_lane_runs_build_reads_the_lanes_composition_over_the_trunk_revision_it_names() {
+            let run = run_tree(None, Some("app/w/fix"));
+            assert_eq!(build_source_refusal(&run, &source("repos/app", "8390")), None);
+            assert!(build_source_refusal(&run, &source("repos/other", "8390")).is_some());
+        }
+
+        #[test]
+        fn a_builds_files_are_the_blobs_its_runs_start_verified() {
+            let run = run_tree(Some(1), None);
+            let files = BTreeMap::from([
+                ("docker/Dockerfile".to_string(), b"FROM scratch\n".to_vec()),
+                ("out/written-later".to_string(), b"x".to_vec()),
+            ]);
+            let verified = verified_tree_files(&run, files).expect("verified");
+            assert_eq!(
+                verified.keys().cloned().collect::<Vec<String>>(),
+                vec!["docker/Dockerfile".to_string()]
+            );
+
+            let changed = BTreeMap::from([("docker/Dockerfile".to_string(), b"x".to_vec())]);
+            let refused =
+                verified_tree_files(&run, changed).expect_err("a changed file is refused");
+            assert!(refused.contains("docker/Dockerfile"), "{refused}");
+
+            let missing =
+                verified_tree_files(&run, BTreeMap::new()).expect_err("a missing file is refused");
+            assert!(missing.contains("docker/Dockerfile"), "{missing}");
+
+            let unverified = RunTree {
+                blobs: Vec::new(),
+                ..run_tree(Some(1), None)
+            };
+            assert!(verified_tree_files(&unverified, BTreeMap::new()).is_err());
+        }
     }
 }

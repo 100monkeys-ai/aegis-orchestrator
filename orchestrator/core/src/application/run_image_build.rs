@@ -166,6 +166,68 @@ pub struct SourceCheckout {
     pub _keep: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
+impl SourceCheckout {
+    /// `files`, by their paths relative to the source's root, written into a
+    /// new directory of this host's own for the run `run`, which is removed
+    /// when the checkout is dropped. A path that does not stay inside the
+    /// source is refused, and nothing written is kept.
+    pub async fn written(
+        run: uuid::Uuid,
+        files: BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self, String> {
+        let name = format!("aegis-image-build-{run}-{}", uuid::Uuid::new_v4());
+        let root = std::env::temp_dir().join(name);
+        let keep = RemovedOnDrop(root.clone());
+        tokio::fs::create_dir_all(&root)
+            .await
+            .map_err(|e| format!("the source could not be written: {e}"))?;
+        for (path, bytes) in files {
+            if !stays_inside(&path) {
+                return Err(format!(
+                    "the source names the path '{path}', which does not stay inside it"
+                ));
+            }
+            let at = root.join(&path);
+            if let Some(parent) = at.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| format!("the source could not be written at '{path}': {e}"))?;
+            }
+            tokio::fs::write(&at, bytes)
+                .await
+                .map_err(|e| format!("the source could not be written at '{path}': {e}"))?;
+        }
+        Ok(Self {
+            root,
+            _keep: Some(Box::new(keep)),
+        })
+    }
+}
+
+/// Whether `path` stays inside the directory it is relative to: relative,
+/// with no empty, `.` or `..` component.
+fn stays_inside(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// A directory removed, with everything in it, when this is dropped.
+struct RemovedOnDrop(PathBuf);
+
+impl Drop for RemovedOnDrop {
+    fn drop(&mut self) {
+        let Err(e) = std::fs::remove_dir_all(&self.0) else {
+            return;
+        };
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(path = %self.0.display(), error = %e, "an image build's source was not removed");
+        }
+    }
+}
+
 #[async_trait]
 pub trait BuildSources: Send + Sync {
     /// The run's tree at `source`'s revision, as a directory on this host;
@@ -993,6 +1055,32 @@ mod tests {
             "{output:?}"
         );
         assert!(output.log.contains("exit status 1"));
+    }
+
+    #[tokio::test]
+    async fn a_checkout_is_written_from_the_runs_files_and_removed_when_dropped() {
+        let files = BTreeMap::from([
+            ("docker/Dockerfile".to_string(), b"FROM scratch\n".to_vec()),
+            ("README.md".to_string(), b"app".to_vec()),
+        ]);
+        let checkout = SourceCheckout::written(uuid::Uuid::nil(), files)
+            .await
+            .expect("written");
+        let root = checkout.root.clone();
+        assert_eq!(
+            std::fs::read_to_string(root.join("docker/Dockerfile")).unwrap(),
+            "FROM scratch\n"
+        );
+        assert_eq!(std::fs::read(root.join("README.md")).unwrap(), b"app");
+        drop(checkout);
+        assert!(!root.exists(), "{} was left behind", root.display());
+
+        let climbing = BTreeMap::from([("../escape".to_string(), Vec::new())]);
+        let refused = SourceCheckout::written(uuid::Uuid::nil(), climbing)
+            .await
+            .err()
+            .expect("a path leaving the source is refused");
+        assert!(refused.contains("../escape"), "{refused}");
     }
 
     #[test]

@@ -12,7 +12,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use aegis_orchestrator_core::application::run_container_step::RunContainerStepUseCase;
+use aegis_orchestrator_core::application::run_container_step::{
+    RunContainerStepUseCase, StepNetworks,
+};
 use aegis_orchestrator_core::application::state_services::StateServicesUseCase;
 use aegis_orchestrator_core::domain::events::WorkflowEvent;
 use aegis_orchestrator_core::domain::network_decision::{InternalHosts, NetworkCeiling};
@@ -24,6 +26,7 @@ use aegis_orchestrator_core::domain::node_config::{
 };
 use aegis_orchestrator_core::domain::repository::WorkflowExecutionRepository;
 use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus, EventBusError};
+use aegis_orchestrator_core::infrastructure::image_build::NoStepNetworks;
 use aegis_orchestrator_core::infrastructure::network_layer::nal::SystemResolver;
 use aegis_orchestrator_core::infrastructure::network_layer::run::{NalAttachment, RunNetworkLayer};
 use aegis_orchestrator_core::infrastructure::network_layer::steps::{
@@ -174,7 +177,9 @@ pub async fn run_network_layer(
 }
 
 /// Give `steps` the node's run network layer, and end each run's networks
-/// when it ends. Nothing with no `network_layer`.
+/// when it ends. Nothing with no `network_layer`. Answers the step networks
+/// an image build's `RUN` containers join (AEGIS ADR-174 D5): with no
+/// `network_layer`, none, so only a build with no network runs.
 #[allow(clippy::too_many_arguments)]
 pub async fn wire(
     config: Option<&NetworkLayerConfig>,
@@ -185,14 +190,14 @@ pub async fn wire(
     event_bus: &EventBus,
     steps: &RunContainerStepUseCase,
     services: &Arc<StateServicesUseCase>,
-) -> Result<()> {
+) -> Result<Arc<dyn StepNetworks>> {
     // AEGIS ADR-169 D8: no network layer, no step.
     let Some(config) = config else {
         warn!(
             "spec.network_layer is not configured: every ContainerRun step on this node is \
              refused at its start"
         );
-        return Ok(());
+        return Ok(Arc::new(NoStepNetworks));
     };
     let layer = run_network_layer(config, docker).await?;
     let presets = PresetCatalog::with_operator(&config.presets)
@@ -211,6 +216,7 @@ pub async fn wire(
         .with_state_peers(services.peers()),
     );
     steps.set_step_networks(networks.clone());
+    let image_builds: Arc<dyn StepNetworks> = networks.clone();
     // A container state's services sit on the run's service network
     // (ADR-169, Update of 2026-12-19, where a service is declared).
     services.set_service_networks(networks);
@@ -237,5 +243,5 @@ pub async fn wire(
         }
     });
     info!("Run network layer initialized");
-    Ok(())
+    Ok(image_builds)
 }

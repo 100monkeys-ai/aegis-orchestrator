@@ -2307,6 +2307,10 @@ pub struct GrpcServerConfig {
     pub run_container_step_use_case: Option<Arc<RunContainerStepUseCase>>,
     pub state_services_use_case:
         Option<Arc<crate::application::state_services::StateServicesUseCase>>,
+    /// The image.build use case (AEGIS ADR-174), on a build host only.
+    /// Unset: every image build is refused, this node being no build host.
+    pub run_image_build_use_case:
+        Option<Arc<crate::application::run_image_build::RunImageBuildUseCase>>,
     pub agent_service: Option<Arc<dyn AgentLifecycleService>>,
     pub stimulus_service: Option<Arc<dyn StimulusService>>,
     pub discovery_service: Option<Arc<dyn DiscoveryService>>,
@@ -2371,6 +2375,10 @@ pub async fn serve_grpc_server(
 
     if let Some(uc) = config.state_services_use_case {
         service = service.with_state_services(uc);
+    }
+
+    if let Some(uc) = config.run_image_build_use_case {
+        service = service.with_image_builds(uc);
     }
 
     if let Some(stimulus) = config.stimulus_service {
@@ -3616,6 +3624,147 @@ mod tests {
         assert_eq!(refused.image, None);
     }
 
+    /// AEGIS ADR-174 D1: the main gRPC server a build host's daemon starts
+    /// answers image.build states with the use case it is given; given none,
+    /// it answers as a node that is no build host.
+    #[tokio::test]
+    async fn the_main_grpc_server_answers_image_builds_with_the_use_case_it_is_given() {
+        use crate::application::run_image_build::{
+            BuildSources, EngineBuild, EngineBuildResult, ImageEngine, PublishBinding,
+            RunImageBuildUseCase, RunStates, SourceCheckout,
+        };
+        use crate::infrastructure::image_build::{
+            LoggedBuildMinutes, NoPublishBindings, NoStepNetworks,
+        };
+
+        /// Every port the use case holds: none is reached, the build being
+        /// refused by its registration rules first.
+        struct Untouched;
+
+        #[async_trait]
+        impl ImageEngine for Untouched {
+            async fn mode(&self) -> Result<crate::domain::image_build::EngineMode, String> {
+                unreachable!("the build is refused before the engine is asked")
+            }
+            async fn build(&self, _build: EngineBuild) -> EngineBuildResult {
+                unreachable!("the build is refused before the engine builds")
+            }
+            async fn push(
+                &self,
+                _image_id: &str,
+                _reference: &str,
+                _binding: &PublishBinding,
+            ) -> Result<String, String> {
+                unreachable!("the build is refused before anything is pushed")
+            }
+        }
+
+        #[async_trait]
+        impl BuildSources for Untouched {
+            async fn checkout(
+                &self,
+                _tenant_id: &TenantId,
+                _run: uuid::Uuid,
+                _source: &crate::domain::workflow::ImageBuildSource,
+            ) -> Result<SourceCheckout, String> {
+                unreachable!("the build is refused before its source is read")
+            }
+        }
+
+        #[async_trait]
+        impl RunStates for Untouched {
+            async fn image_build_state(
+                &self,
+                _tenant_id: &TenantId,
+                _run: uuid::Uuid,
+                _state: &crate::domain::workflow::StateName,
+            ) -> Result<(), String> {
+                unreachable!("the build is refused before its run is read")
+            }
+        }
+
+        let use_case = Arc::new(RunImageBuildUseCase::new(
+            "node-7",
+            None,
+            Arc::new(Untouched),
+            Arc::new(Untouched),
+            Arc::new(Untouched),
+            Arc::new(NoPublishBindings),
+            Arc::new(NoStepNetworks),
+            Arc::new(LoggedBuildMinutes),
+        ));
+        let request = RunImageBuildRequest {
+            workflow_execution_id: uuid::Uuid::new_v4().to_string(),
+            state_name: "APP_IMAGE".to_string(),
+            name: "app".to_string(),
+            source: Some(ImageBuildSource {
+                tree: "repos/app".to_string(),
+                revision: "main".to_string(),
+            }),
+            context: ".".to_string(),
+            file: "Dockerfile".to_string(),
+            destination: "acme/app".to_string(),
+            ..Default::default()
+        };
+
+        let mut sentences = Vec::new();
+        for given in [Some(use_case), None] {
+            let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+                execution_id: ExecutionId::new(),
+                stream_events: vec![],
+                persisted_execution: None,
+                tenant_lookups: Mutex::new(Vec::new()),
+            });
+            let validation_service = test_validation_service(execution_service.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind an ephemeral loopback port");
+            let addr = listener.local_addr().expect("local_addr");
+            let config = GrpcServerConfig {
+                addr,
+                execution_service,
+                validation_service,
+                grpc_auth: None,
+                attestation_service: None,
+                tool_invocation_service: None,
+                cortex_client: None,
+                run_container_step_use_case: None,
+                state_services_use_case: None,
+                run_image_build_use_case: given,
+                agent_service: None,
+                stimulus_service: None,
+                discovery_service: None,
+                volume_service: None,
+                output_handler_service: None,
+                fsal: None,
+                fuse_mount_client: None,
+                readiness: vec![],
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = serve_grpc_server(config, listener, Duration::from_millis(25), async {
+                    let _ = rx.await;
+                })
+                .await;
+            });
+            let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
+                .expect("valid URI")
+                .connect()
+                .await
+                .expect("connect to the main gRPC server");
+            let answer = aegis_runtime_client::AegisRuntimeClient::new(channel)
+                .run_image_build(request.clone())
+                .await
+                .expect("a refusal is an answer")
+                .into_inner();
+            let _ = tx.send(());
+            assert_eq!(answer.outcome, ImageBuildOutcome::Refused as i32, "{answer:?}");
+            sentences.push(answer.sentence.unwrap_or_default());
+        }
+        assert!(sentences[0].contains("not a full revision"), "{sentences:?}");
+        assert!(sentences[1].contains("spec.image_builds"), "{sentences:?}");
+    }
+
     /// AEGIS ADR-174 D6: a build reaches the worker field by field: the
     /// output reference, the image id, and the registry and digest only
     /// when pushed.
@@ -3815,6 +3964,7 @@ mod tests {
                 async move { up }
             })],
             state_services_use_case: None,
+            run_image_build_use_case: None,
         };
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -3913,6 +4063,7 @@ mod tests {
             fuse_mount_client: None,
             readiness: vec![],
             state_services_use_case: None,
+            run_image_build_use_case: None,
         };
 
         assert!(
@@ -4301,6 +4452,7 @@ mod tests {
             fuse_mount_client: None,
             readiness: vec![],
             state_services_use_case: None,
+            run_image_build_use_case: None,
         };
         assert!(
             config.fsal.is_none(),
@@ -5278,6 +5430,7 @@ mod tests {
                 fuse_mount_client: None,
                 readiness: vec![],
                 state_services_use_case: None,
+                run_image_build_use_case: None,
             };
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
             tokio::spawn(async move {

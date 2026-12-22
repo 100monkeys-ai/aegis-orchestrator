@@ -2415,6 +2415,43 @@ impl RunTrees for ToolInvocationService {
     }
 }
 
+/// An image build's source on this host (AEGIS ADR-174 D3): the run's own
+/// tree as its start materialized and verified it, read back from its
+/// volume, written into a checkout of the build's own. A lane run's build
+/// reads the lane's composition, never the trunk's.
+#[async_trait::async_trait]
+impl crate::application::run_image_build::BuildSources for ToolInvocationService {
+    async fn checkout(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        source: &crate::domain::workflow::ImageBuildSource,
+    ) -> Result<crate::application::run_image_build::SourceCheckout, String> {
+        use crate::domain::run_tree::{build_source_refusal, verified_tree_files};
+        let tree = match self.tree_of_run(tenant_id, run).await {
+            Ok(Ok(tree)) => tree,
+            Ok(Err(sentence)) => return Err(sentence),
+            Err(e) => return Err(format!("the run's tree could not be read: {e}")),
+        };
+        if let Some(sentence) = build_source_refusal(&tree.tree, source) {
+            return Err(sentence);
+        }
+        let volume_id = Self::volume_of(&tree).map_err(|e| e.to_string())?;
+        let files = self.files_of(volume_id).await.map_err(|e| e.to_string())?;
+        let files = verified_tree_files(&tree.tree, files)?;
+        tracing::info!(
+            workflow_execution_id = %run,
+            tree = %tree.tree.path,
+            revision = ?tree.tree.revision,
+            lane = ?tree.tree.lane,
+            composition_hash = ?tree.tree.composition_hash,
+            files = files.len(),
+            "An image build's source is the run's tree"
+        );
+        crate::application::run_image_build::SourceCheckout::written(run, files).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
