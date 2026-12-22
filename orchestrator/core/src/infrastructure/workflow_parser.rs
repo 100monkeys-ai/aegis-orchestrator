@@ -458,6 +458,7 @@ impl WorkflowParser {
             serde_yaml::from_str(yaml).map_err(|e| WorkflowParseError::YamlError(e.to_string()))?;
         crate::domain::schedule::refuse_spec_schedule(&raw)
             .map_err(WorkflowParseError::ValidationError)?;
+        refuse_retired_volumes(&raw).map_err(WorkflowParseError::ValidationError)?;
         let manifest: WorkflowManifest = serde_yaml::from_value(raw)
             .map_err(|e| WorkflowParseError::YamlError(e.to_string()))?;
 
@@ -1154,6 +1155,58 @@ pub enum WorkflowParseError {
     ValidationError(String),
 }
 
+/// AEGIS ADR-050 clause 9 (ITEM-66): a workflow declares its volumes only
+/// under `spec.storage.shared_volumes`, each with a `storage_class`. The
+/// retired top-level `spec.volumes` and a `persistent` key on a workflow
+/// volume are refused, never dropped unread; pre-alpha, so there is no
+/// compatibility path. A state-level `volumes:` mount is not touched.
+fn refuse_retired_volumes(manifest: &serde_yaml::Value) -> Result<(), String> {
+    let Some(spec) = manifest.get("spec") else {
+        return Ok(());
+    };
+    if spec.get("volumes").is_some() {
+        return Err("spec.volumes is retired: declare a workflow's volumes under \
+             spec.storage.shared_volumes, each with a storage_class, and mount them \
+             from a state's volumes:"
+            .to_string());
+    }
+    let Some(storage) = spec.get("storage") else {
+        return Ok(());
+    };
+    let retired = |volume: &serde_yaml::Value, at: &str| {
+        volume.get("persistent").map(|_| {
+            format!(
+                "{at} carries persistent, which is retired: set storage_class: \
+                 persistent or storage_class: ephemeral instead"
+            )
+        })
+    };
+    if let Some(sentence) = storage
+        .get("workspace")
+        .and_then(|workspace| retired(workspace, "spec.storage.workspace"))
+    {
+        return Err(sentence);
+    }
+    for volume in storage
+        .get("shared_volumes")
+        .and_then(serde_yaml::Value::as_sequence)
+        .into_iter()
+        .flatten()
+    {
+        let name = volume
+            .get("name")
+            .and_then(serde_yaml::Value::as_str)
+            .unwrap_or_default();
+        if let Some(sentence) = retired(
+            volume,
+            &format!("spec.storage.shared_volumes: the volume '{name}'"),
+        ) {
+            return Err(sentence);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1503,6 +1556,75 @@ spec:
             err_str.contains("undeclared-volume"),
             "Error message should mention the undeclared volume name, got: {err_str}"
         );
+    }
+
+    /// AEGIS ADR-050 clause 9 (ITEM-66): workflow volumes are declared only
+    /// under `spec.storage.shared_volumes`; the retired top-level
+    /// `spec.volumes` and a `persistent` key are refused, never dropped
+    /// unread, while a state-level `volumes:` mount still parses.
+    #[test]
+    fn retired_spec_volumes_and_persistent_are_refused() {
+        let manifest = |storage: &str| {
+            format!(
+                r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: retired-volumes
+spec:
+  initial_state: build
+{storage}
+  states:
+    build:
+      kind: ContainerRun
+      name: step
+      image: "alpine:3"
+      command: ["ls"]
+      volumes:
+        - name: cache
+          mount_path: /cache
+      shell: false
+      transitions: []
+"#
+            )
+        };
+        let mut complaints = Vec::new();
+
+        let top_level = manifest(
+            "  volumes:\n    - name: cache\n  storage:\n    shared_volumes:\n      - name: cache\n        storage_class: ephemeral",
+        );
+        match WorkflowParser::parse_yaml(&top_level) {
+            Err(e)
+                if e.to_string().contains("spec.volumes")
+                    && e.to_string().contains("spec.storage.shared_volumes") => {}
+            other => complaints.push(format!(
+                "top-level spec.volumes answered {:?}",
+                other.map(|w| w.metadata.name)
+            )),
+        }
+
+        let persistent =
+            manifest("  storage:\n    shared_volumes:\n      - name: cache\n        persistent: true");
+        match WorkflowParser::parse_yaml(&persistent) {
+            Err(e)
+                if e.to_string().contains("'cache'")
+                    && e.to_string().contains("persistent")
+                    && e.to_string().contains("storage_class") => {}
+            other => complaints.push(format!(
+                "persistent: true on a shared volume answered {:?}",
+                other.map(|w| w.metadata.name)
+            )),
+        }
+
+        let declared = manifest(
+            "  storage:\n    shared_volumes:\n      - name: cache\n        storage_class: persistent",
+        );
+        if let Err(e) = WorkflowParser::parse_yaml(&declared) {
+            complaints.push(format!(
+                "a shared volume with storage_class and its state-level mount was refused: {e}"
+            ));
+        }
+        assert!(complaints.is_empty(), "{}", complaints.join("\n"));
     }
 
     #[test]
