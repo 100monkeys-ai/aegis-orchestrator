@@ -4,7 +4,10 @@
 //!
 //! Mediates REST-facing file operations against user-owned persistent volumes.
 //! Authorization uses `AegisFSAL::authorize_for_user`; path sanitization reuses
-//! the domain `PathSanitizer`.
+//! the domain `PathSanitizer`. A write is admitted by the FSAL against the
+//! volume's quota and counted in its usage (`AegisFSAL::admit_user_write`,
+//! AEGIS ADR-079 SD2 and clause 8), and a delete or move drops the volume's
+//! count, so the quota holds for a person's writes as for an execution's.
 
 use std::sync::Arc;
 
@@ -342,6 +345,13 @@ impl FileOperationsService {
             .await?;
         let full_path = self.sanitize_and_resolve(path, &volume)?;
 
+        // ITEM-87: held to the volume's quota before anything is written; a
+        // volume whose usage cannot be read refuses the write.
+        let admission = self
+            .fsal
+            .admit_user_write(&volume, &full_path, data.len() as u64)
+            .await?;
+
         // Ensure parent directory exists
         if let Some(parent) = std::path::Path::new(&full_path).parent() {
             let parent_str = parent.to_string_lossy();
@@ -367,10 +377,14 @@ impl FileOperationsService {
         let written = storage.write_at(&handle, 0, data).await;
         let _ = storage.close_file(&handle).await;
         if let Err(e) = written {
+            // The file was created and may hold part of the bytes: its count
+            // is read again in full.
+            self.fsal.forget_user_usage(&volume);
             return Err(self
                 .storage_failure(path, &full_path, Expected::NewFile, e)
                 .await);
         }
+        self.fsal.record_user_write(&admission, data.len() as u64);
 
         Ok(())
     }
@@ -417,7 +431,10 @@ impl FileOperationsService {
             other => other,
         };
         match deleted {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.fsal.forget_user_usage(&volume);
+                Ok(())
+            }
             Err(e) => Err(self
                 .storage_failure(path, &full_path, Expected::Existing, e)
                 .await),
@@ -471,7 +488,10 @@ impl FileOperationsService {
             .rename(&from_full, &to_full)
             .await
         {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.fsal.forget_user_usage(&volume);
+                Ok(())
+            }
             Err(e) => Err(self
                 .storage_failure(from, &from_full, Expected::Existing, e)
                 .await),

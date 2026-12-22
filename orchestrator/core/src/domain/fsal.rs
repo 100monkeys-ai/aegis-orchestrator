@@ -393,6 +393,16 @@ struct AuthorizedVolume {
     volume: Volume,
 }
 
+/// A person's write the FSAL admitted against its volume's quota
+/// ([`AegisFSAL::admit_user_write`]), to be counted once its bytes are
+/// written ([`AegisFSAL::record_user_write`]).
+#[derive(Debug, Clone)]
+pub struct UserWriteAdmission {
+    usage_path: String,
+    file_path: String,
+    size_before: Option<u64>,
+}
+
 /// Borrowed read-only access to an existing volume, exposed under a distinct alias volume ID.
 #[derive(Debug, Clone)]
 pub struct BorrowedVolumeAccess {
@@ -819,6 +829,80 @@ impl AegisFSAL {
         }
 
         Ok(volume)
+    }
+
+    /// Hold a person's write of the file at `file_path` (a full storage path
+    /// in `volume`, which `authorize_for_user` answered) to `size` bytes to
+    /// the volume's quota, as [`Self::write`] holds an execution's (AEGIS
+    /// ADR-079 SD2 and clause 8; aegis-architecture ITEM-87): the volume's
+    /// usage is read from the running count, and a usage that cannot be read
+    /// refuses the write ([`StorageError::UsageUnreadable`], never read as
+    /// zero); a write that adds bytes past the quota is refused with
+    /// [`FsalError::QuotaExceeded`] and its event. A write that adds no bytes
+    /// is never refused. Called before anything is written; the admission is
+    /// passed to [`Self::record_user_write`] once the file is written.
+    pub async fn admit_user_write(
+        &self,
+        volume: &Volume,
+        file_path: &str,
+        size: u64,
+    ) -> Result<UserWriteAdmission, FsalError> {
+        let usage_path = self.routed_usage_path(volume);
+        let current_usage = self
+            .usage
+            .usage(&self.storage_provider, &usage_path)
+            .await?;
+        let size_before = self
+            .usage
+            .size_before(&self.storage_provider, &usage_path, file_path)
+            .await;
+        let requested_bytes = match size_before {
+            Some(before) => size.saturating_sub(before),
+            None => size,
+        };
+        let projected_usage = current_usage.saturating_add(requested_bytes);
+        if requested_bytes > 0 && projected_usage > volume.size_limit_bytes {
+            let available_bytes = volume.size_limit_bytes.saturating_sub(current_usage);
+            self.event_publisher
+                .publish_storage_event(StorageEvent::QuotaExceeded {
+                    execution_id: None,
+                    workflow_execution_id: None,
+                    volume_id: volume.id,
+                    requested_bytes,
+                    available_bytes,
+                    exceeded_at: Utc::now(),
+                    caller_node_id: None,
+                    host_node_id: None,
+                })
+                .await;
+            return Err(FsalError::QuotaExceeded {
+                requested_bytes,
+                available_bytes,
+            });
+        }
+        Ok(UserWriteAdmission {
+            usage_path,
+            file_path: file_path.to_string(),
+            size_before,
+        })
+    }
+
+    /// Count an admitted write ([`Self::admit_user_write`]) whose file now
+    /// holds `size` bytes.
+    pub fn record_user_write(&self, admission: &UserWriteAdmission, size: u64) {
+        self.usage.record_size(
+            &admission.usage_path,
+            &admission.file_path,
+            admission.size_before,
+            size,
+        );
+    }
+
+    /// A person's delete or move changed what `volume` holds: its count is
+    /// dropped, so the next write reads the volume's usage again in full and
+    /// the freed bytes are free (ITEM-87).
+    pub fn forget_user_usage(&self, volume: &Volume) {
+        self.usage.forget(&self.routed_usage_path(volume));
     }
 
     /// Enforce filesystem policy for read operation
