@@ -92,14 +92,17 @@ pub enum OwnMcpRefusal {
     /// The binding store or the secret store could not be read or
     /// written. 503. Nothing changed.
     Unavailable,
+    /// The person's tier holds no more credentials (ADR-078 SD5): 403
+    /// `tier_limit` with the sentence. Nothing is stored or dialled.
+    TierLimit(String),
 }
 
 impl OwnMcpRefusal {
     pub fn sentence(&self) -> String {
         match self {
-            Self::Unprocessable(sentence) | Self::ListingRefused { sentence, .. } => {
-                sentence.clone()
-            }
+            Self::Unprocessable(sentence)
+            | Self::ListingRefused { sentence, .. }
+            | Self::TierLimit(sentence) => sentence.clone(),
             Self::Forbidden => FORBIDDEN.to_string(),
             Self::GatewayUnreachable(stage) => gateway_unreachable(*stage),
             Self::NotFound => NOT_FOUND.to_string(),

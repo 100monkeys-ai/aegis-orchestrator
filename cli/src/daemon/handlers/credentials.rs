@@ -976,7 +976,7 @@ fn own_mcp_scope(scope: &str, team_id: Option<uuid::Uuid>) -> Result<CredentialS
 }
 
 /// The answer of an own server's refusal: 422, 403, 502 or 503 with its
-/// sentence as `message`; a binding the caller may not reach is answered as
+/// sentence as `message` (a tier refusal also carries `error: tier_limit`); a binding the caller may not reach is answered as
 /// the other by-id routes answer one that does not exist.
 fn own_mcp_refusal_answer(
     refusal: &aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal,
@@ -1000,6 +1000,14 @@ fn own_mcp_refusal_answer(
                 .into_response();
         }
         OwnMcpRefusal::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        // ADR-078 SD5: answered as every other tier refusal is.
+        OwnMcpRefusal::TierLimit(_) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "tier_limit", "message": refusal.sentence()})),
+            )
+                .into_response();
+        }
         OwnMcpRefusal::NotFound => {
             return (
                 StatusCode::NOT_FOUND,
@@ -1381,6 +1389,12 @@ pub(crate) async fn create_mailbox_handler(
                 Json(json!({"error": format!("Invalid mailbox settings: {detail}")})),
             )
                 .into_response(),
+            // ADR-078 SD5: the person's tier holds no more credentials.
+            Some(refusal @ CredentialError::TierLimit(_)) => (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "tier_limit", "message": refusal.to_string()})),
+            )
+                .into_response(),
             _ => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"error": e.to_string()})),
@@ -1504,6 +1518,12 @@ pub(crate) async fn create_calendar_handler(
             Some(CredentialError::InvalidCalendarSettings(detail)) => (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error": format!("Invalid calendar settings: {detail}")})),
+            )
+                .into_response(),
+            // ADR-078 SD5: the person's tier holds no more credentials.
+            Some(refusal @ CredentialError::TierLimit(_)) => (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "tier_limit", "message": refusal.to_string()})),
             )
                 .into_response(),
             _ => (

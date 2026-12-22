@@ -3751,6 +3751,16 @@ impl CredentialManagementService for StandardCredentialManagementService {
         )
         .await?;
 
+        // ADR-078 SD5: an own server is one of its person's credentials,
+        // held to their tier before it is checked, dialled or stored. A tier
+        // that cannot be read is the vault being unavailable.
+        self.hold_to_tier(&owner_user_id, &tenant_id, None)
+            .await
+            .map_err(|e| match e.downcast::<CredentialError>() {
+                Ok(CredentialError::TierLimit(sentence)) => OwnMcpRefusal::TierLimit(sentence),
+                _ => OwnMcpRefusal::Unavailable,
+            })?;
+
         let reserved = self.reserved_own_names();
         let prepared = prepare_own_mcp(
             &name,
@@ -4007,6 +4017,9 @@ impl CredentialManagementService for StandardCredentialManagementService {
             settings,
             password,
         } = cmd;
+        // ADR-078 SD5: a mailbox is one of its person's credentials, held to
+        // their tier before anything is checked, dialled or stored.
+        self.hold_to_tier(&owner_user_id, &tenant_id, None).await?;
         settings
             .validate()
             .map_err(CredentialError::InvalidMailboxSettings)?;
@@ -4099,6 +4112,10 @@ impl CredentialManagementService for StandardCredentialManagementService {
             username,
             password,
         } = cmd;
+        // ADR-078 SD5: a calendar account is one of its person's
+        // credentials, held to their tier before anything is checked,
+        // dialled or stored.
+        self.hold_to_tier(&owner_user_id, &tenant_id, None).await?;
         let url = url.trim().to_string();
         let username = username.trim().to_string();
         if username.is_empty() {
@@ -5332,8 +5349,11 @@ mod tier_limit_tests {
     //! GitHub or Google; Pro 25 and 5.
     use super::*;
     use crate::application::person_tier::{PersonTierError, PersonTiers};
-    use crate::domain::credential::{CredentialGrant, GrantTarget, OAuthPendingState};
+    use crate::domain::credential::{
+        CredentialGrant, GrantTarget, MailSecurity, OAuthPendingState,
+    };
     use crate::domain::iam::ZaruTier;
+    use crate::domain::own_mcp::OwnMcpRefusal;
     use crate::domain::secrets::{DomainDynamicSecret, SecretStore, SecretsError};
     use std::sync::Mutex;
     use std::time::Duration;
@@ -5609,6 +5629,93 @@ mod tier_limit_tests {
             .await
             .expect_err("a fourth credential on Free was stored");
         assert!(is_tier_limit(&fourth), "not the tier refusal: {fourth}");
+        assert_eq!(bindings.0.lock().unwrap().len(), 3, "the fourth was stored");
+    }
+
+    /// A Free person holding their three credentials.
+    async fn free_person_at_the_cap(
+        bindings: Arc<Bindings>,
+    ) -> StandardCredentialManagementService {
+        let service = service(ZaruTier::Free, bindings);
+        for n in 1..=3 {
+            store(&service, n)
+                .await
+                .expect("Free holds three credentials");
+        }
+        service
+    }
+
+    #[tokio::test]
+    async fn a_free_persons_fourth_credential_as_an_own_server_is_refused() {
+        let bindings = Arc::new(Bindings::default());
+        let service = free_person_at_the_cap(bindings.clone()).await;
+        let refused = service
+            .store_own_mcp_server(StoreOwnMcpServer {
+                owner_user_id: PERSON.to_string(),
+                tenant_id: tenant(),
+                name: "my-server".to_string(),
+                label: "My server".to_string(),
+                url: "https://mcp.example.test/mcp".to_string(),
+                scope: CredentialScope::Personal,
+                token: Some(SensitiveString::new("own-token")),
+                template: None,
+                secret: None,
+            })
+            .await
+            .expect_err("a fourth credential on Free was stored as an own server");
+        assert!(
+            matches!(refused, OwnMcpRefusal::TierLimit(_)),
+            "not the tier refusal: {refused:?}"
+        );
+        assert_eq!(bindings.0.lock().unwrap().len(), 3, "the fourth was stored");
+    }
+
+    #[tokio::test]
+    async fn a_free_persons_fourth_credential_as_an_imap_mailbox_is_refused() {
+        let bindings = Arc::new(Bindings::default());
+        let service = free_person_at_the_cap(bindings.clone()).await;
+        let refused = service
+            .create_imap_mailbox(CreateImapMailboxCommand {
+                owner_user_id: PERSON.to_string(),
+                tenant_id: tenant(),
+                label: None,
+                scope: CredentialScope::Personal,
+                settings: MailboxSettings {
+                    address: "person@mail.example.test".to_string(),
+                    display_name: None,
+                    imap_host: "imap.mail.example.test".to_string(),
+                    imap_port: 993,
+                    imap_security: MailSecurity::Tls,
+                    smtp_host: "smtp.mail.example.test".to_string(),
+                    smtp_port: 465,
+                    smtp_security: MailSecurity::Tls,
+                    username: "person@mail.example.test".to_string(),
+                },
+                password: SensitiveString::new("mail-password"),
+            })
+            .await
+            .expect_err("a fourth credential on Free was stored as a mailbox");
+        assert!(is_tier_limit(&refused), "not the tier refusal: {refused}");
+        assert_eq!(bindings.0.lock().unwrap().len(), 3, "the fourth was stored");
+    }
+
+    #[tokio::test]
+    async fn a_free_persons_fourth_credential_as_a_caldav_calendar_is_refused() {
+        let bindings = Arc::new(Bindings::default());
+        let service = free_person_at_the_cap(bindings.clone()).await;
+        let refused = service
+            .create_caldav_calendar(CreateCalDavCalendarCommand {
+                owner_user_id: PERSON.to_string(),
+                tenant_id: tenant(),
+                label: None,
+                scope: CredentialScope::Personal,
+                url: "https://dav.example.test/".to_string(),
+                username: "person".to_string(),
+                password: SensitiveString::new("dav-password"),
+            })
+            .await
+            .expect_err("a fourth credential on Free was stored as a calendar");
+        assert!(is_tier_limit(&refused), "not the tier refusal: {refused}");
         assert_eq!(bindings.0.lock().unwrap().len(), 3, "the fourth was stored");
     }
 
