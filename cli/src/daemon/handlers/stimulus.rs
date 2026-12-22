@@ -267,6 +267,19 @@ pub(crate) async fn ingest_stimulus_handler(
     workspace: Option<axum::extract::Extension<aegis_orchestrator_core::domain::tenant::TenantId>>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
+    ingest_stimulus(&state.stimulus_router, scope_guard, identity, workspace, body).await
+}
+
+/// [`ingest_stimulus_handler`]'s answer over the stimulus router alone, so a
+/// test drives the route beneath the daemon's request-authentication stack
+/// without a whole `AppState` (aegis-architecture ITEM-63).
+pub(crate) async fn ingest_stimulus(
+    router: &aegis_orchestrator_core::application::stimulus_router::StimulusRouter,
+    scope_guard: aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard,
+    identity: Option<axum::extract::Extension<aegis_orchestrator_core::domain::iam::UserIdentity>>,
+    workspace: Option<axum::extract::Extension<aegis_orchestrator_core::domain::tenant::TenantId>>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
     use aegis_orchestrator_core::application::stimulus_router::{StimulusAnswer, StimulusRequest};
     let refuse = |status: StatusCode, error: &str, reason: String| {
         (status, Json(json!({ "error": error, "reason": reason }))).into_response()
@@ -299,7 +312,7 @@ pub(crate) async fn ingest_stimulus_handler(
         Some(&person),
         workspace.as_ref().map(|w| &w.0),
     );
-    match state.stimulus_router.route(&tenant, &person, request).await {
+    match router.route(&tenant, &person, request).await {
         Ok(StimulusAnswer::Accepted(receipt)) => {
             info!(tenant = %tenant, stimulus = %receipt.stimulus_id,
                 execution = %receipt.workflow_execution_id, "a stimulus started its workflow");
@@ -759,5 +772,156 @@ mod unregistered_source_tests {
             once < started,
             "the replay check must come before the workflow starts"
         );
+    }
+}
+
+/// aegis-architecture ITEM-63 (AEGIS ADR-021 clause 4): `POST /v1/stimuli`
+/// driven over HTTP beneath the daemon's request-authentication stack
+/// (`router::apply_request_auth_layers`, through `test_support::serve`):
+/// no token and an invalid token are 401, a token without
+/// `stimulus:ingest` is 403 `insufficient_scope`, and neither starts a run;
+/// a token with it is 202 and starts the run in the token's tenant.
+#[cfg(test)]
+mod request_auth_tests {
+    use std::sync::Arc;
+
+    use aegis_orchestrator_core::application::start_workflow_execution::{
+        StartWorkflowExecutionRequest, StartWorkflowExecutionUseCase, StartedWorkflowExecution,
+    };
+    use aegis_orchestrator_core::application::stimulus_router::{
+        EphemeralRefusal, EphemeralVersion, EphemeralWorkflowVersions, InMemoryStimulusReceipts,
+        StimulusRouter,
+    };
+    use aegis_orchestrator_core::domain::iam::UserIdentity;
+    use aegis_orchestrator_core::domain::tenant::TenantId;
+    use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
+    use axum::extract::{Extension, State};
+    use axum::routing::post;
+    use axum::Router;
+
+    use crate::daemon::handlers::test_support::{consumer, identity_provider, send, serve};
+
+    /// Starts every run it is asked to, recording the tenant and workflow.
+    #[derive(Default)]
+    struct Starts(std::sync::Mutex<Vec<(TenantId, String)>>);
+
+    #[async_trait::async_trait]
+    impl StartWorkflowExecutionUseCase for Starts {
+        async fn start_execution_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            request: StartWorkflowExecutionRequest,
+            _identity: Option<&UserIdentity>,
+        ) -> anyhow::Result<StartedWorkflowExecution> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((tenant_id.clone(), request.workflow_id.clone()));
+            Ok(StartedWorkflowExecution {
+                execution_id: "11111111-1111-4111-8111-111111111111".to_string(),
+                workflow_id: request.workflow_id,
+                workflow: "triage@1.0.0".to_string(),
+                temporal_run_id: "run-1".to_string(),
+                status: "running".to_string(),
+                started_at: chrono::Utc::now(),
+            })
+        }
+    }
+
+    /// A route naming a registered workflow registers no inline spec.
+    struct NoInlineSpecs;
+
+    #[async_trait::async_trait]
+    impl EphemeralWorkflowVersions for NoInlineSpecs {
+        async fn register_ephemeral(
+            &self,
+            _tenant: &TenantId,
+            _person: &UserIdentity,
+            _spec: &str,
+            _name: &str,
+            _version: &str,
+        ) -> Result<EphemeralVersion, EphemeralRefusal> {
+            unreachable!("a named route registers no inline spec")
+        }
+    }
+
+    async fn stimuli_route(
+        State(router): State<Arc<StimulusRouter>>,
+        scope_guard: ScopeGuard,
+        identity: Option<Extension<UserIdentity>>,
+        workspace: Option<Extension<TenantId>>,
+        body: axum::body::Bytes,
+    ) -> axum::response::Response {
+        super::ingest_stimulus(&router, scope_guard, identity, workspace, body).await
+    }
+
+    async fn served(starts: Arc<Starts>) -> String {
+        let router = Arc::new(StimulusRouter::new(
+            Arc::new(InMemoryStimulusReceipts::default()),
+            starts,
+            Arc::new(NoInlineSpecs),
+            None,
+        ));
+        let app = Router::new()
+            .route("/v1/stimuli", post(stimuli_route))
+            .with_state(router);
+        serve(
+            app,
+            Some(identity_provider(&[
+                ("sender", consumer("alice"), "openid stimulus:ingest"),
+                ("reader", consumer("alice"), "openid workflow:list"),
+            ])),
+            None,
+        )
+        .await
+    }
+
+    fn stimulus() -> Option<serde_json::Value> {
+        Some(serde_json::json!({
+            "source": "github",
+            "idempotency_key": "delivery-1",
+            "route": { "workflow": "triage" },
+        }))
+    }
+
+    #[tokio::test]
+    async fn post_stimuli_needs_a_bearer_token_with_stimulus_ingest() {
+        let starts = Arc::new(Starts::default());
+        let base = served(starts.clone()).await;
+        let post = reqwest::Method::POST;
+        let mut complaints = Vec::new();
+
+        let (status, _) = send(&base, &post, "/v1/stimuli", &stimulus(), None).await;
+        if status != 401 {
+            complaints.push(format!("no Authorization header answered {status}, not 401"));
+        }
+        let (status, _) = send(&base, &post, "/v1/stimuli", &stimulus(), Some("forged")).await;
+        if status != 401 {
+            complaints.push(format!("a token that does not validate answered {status}, not 401"));
+        }
+        let (status, body) = send(&base, &post, "/v1/stimuli", &stimulus(), Some("reader")).await;
+        if status != 403 || body["error"] != "insufficient_scope" {
+            complaints.push(format!(
+                "a token without stimulus:ingest answered {status} {body}, not 403 insufficient_scope"
+            ));
+        }
+        if !starts.0.lock().unwrap().is_empty() {
+            complaints.push("a refused stimulus started a run".to_string());
+        }
+
+        let (status, body) = send(&base, &post, "/v1/stimuli", &stimulus(), Some("sender")).await;
+        if status != 202 {
+            complaints.push(format!(
+                "a token with stimulus:ingest answered {status} {body}, not 202"
+            ));
+        }
+        let started = starts.0.lock().unwrap().clone();
+        let alice = TenantId::for_consumer_user("alice").expect("per-user tenant id");
+        if started.len() != 1 || started[0].0 != alice {
+            complaints.push(format!(
+                "the accepted stimulus started {started:?}, not one run in alice's tenant {alice}"
+            ));
+        }
+        assert!(complaints.is_empty(), "{}", complaints.join("\n"));
     }
 }
