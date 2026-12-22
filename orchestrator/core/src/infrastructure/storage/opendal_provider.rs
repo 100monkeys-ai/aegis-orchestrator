@@ -98,6 +98,7 @@ impl From<opendal::Error> for StorageError {
 #[async_trait]
 impl StorageProvider for OpenDalStorageProvider {
     async fn create_directory(&self, path: &str) -> Result<(), StorageError> {
+        crate::domain::storage::check_plain_storage_path(path)?;
         let path = if !path.ends_with('/') {
             format!("{path}/")
         } else {
@@ -118,6 +119,7 @@ impl StorageProvider for OpenDalStorageProvider {
     /// upstream defines it as `delete_with(path).recursive(true)` — and the
     /// deprecation is an error under CI's `-D warnings`.
     async fn delete_directory(&self, path: &str) -> Result<(), StorageError> {
+        crate::domain::storage::check_plain_storage_path(path)?;
         self.operator
             .delete_with(path)
             .recursive(true)
@@ -142,6 +144,7 @@ impl StorageProvider for OpenDalStorageProvider {
     // --- POSIX File Operations (ADR-036) ---
 
     async fn open_file(&self, path: &str, _mode: OpenMode) -> Result<FileHandle, StorageError> {
+        crate::domain::storage::check_plain_storage_path(path)?;
         // OpenDAL doesn't keep a persistent remote file session open across all APIs.
         // We encode the path into the FileHandle.
         let path_bytes = path.as_bytes().to_vec();
@@ -193,6 +196,7 @@ impl StorageProvider for OpenDalStorageProvider {
     }
 
     async fn stat(&self, path: &str) -> Result<FileAttributes, StorageError> {
+        crate::domain::storage::check_plain_storage_path(path)?;
         let meta = self.operator.stat(path).await?;
 
         let file_type = match meta.mode() {
@@ -231,6 +235,7 @@ impl StorageProvider for OpenDalStorageProvider {
     }
 
     async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>, StorageError> {
+        crate::domain::storage::check_plain_storage_path(path)?;
         let entries = self.operator.list(path).await?;
         let mut result = Vec::new();
         for entry in entries {
@@ -248,20 +253,25 @@ impl StorageProvider for OpenDalStorageProvider {
     }
 
     async fn create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
+        crate::domain::storage::check_plain_storage_path(path)?;
         self.write_whole(path, Vec::new(), mode).await?;
         let path_bytes = path.as_bytes().to_vec();
         Ok(FileHandle(path_bytes))
     }
 
     async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
+        crate::domain::storage::check_plain_storage_path(path)?;
         self.operator.delete(path).await.map_err(Into::into)
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
+        crate::domain::storage::check_plain_storage_path(from)?;
+        crate::domain::storage::check_plain_storage_path(to)?;
         self.operator.rename(from, to).await.map_err(Into::into)
     }
 
     async fn truncate(&self, path: &str, size: u64) -> Result<(), StorageError> {
+        crate::domain::storage::check_plain_storage_path(path)?;
         // An object is written whole: read it, cut or zero-extend it, and
         // write it back.
         let mut content = self.operator.read(path).await?.to_vec();
@@ -274,6 +284,7 @@ impl StorageProvider for OpenDalStorageProvider {
     }
 
     async fn set_mode(&self, path: &str, mode: u32) -> Result<(), StorageError> {
+        crate::domain::storage::check_plain_storage_path(path)?;
         // An object's user metadata is written with it: the object is
         // written again whole, its bytes as they were, with the new mode.
         let meta = self.operator.stat(path).await?;
@@ -341,6 +352,40 @@ mod tests {
         let full = root.join(rel);
         std::fs::create_dir_all(full.parent().expect("a parent")).expect("mkdir -p");
         std::fs::write(&full, contents).expect("write fixture file");
+    }
+
+    /// ITEM-1516: a `..` segment in any spelling, or a backslash, is refused
+    /// before OpenDAL is asked, so nothing outside the provider's root is
+    /// read or removed.
+    #[tokio::test]
+    async fn a_path_out_of_the_root_is_refused() {
+        let tmp = TempDir::new().expect("scratch root");
+        place(tmp.path(), "secret.txt", "other tenant");
+        let root = tmp.path().join("volume");
+        std::fs::create_dir_all(&root).expect("volume root");
+        let provider = fs_provider(&root);
+
+        for path in [
+            "/../secret.txt",
+            "/dir/../../secret.txt",
+            "/..\\secret.txt",
+            "/%2e%2e/secret.txt",
+        ] {
+            let stat = provider.stat(path).await;
+            assert!(
+                matches!(stat, Err(StorageError::InvalidPath(_))),
+                "stat of {path:?}: {stat:?}"
+            );
+            let deleted = provider.delete_file(path).await;
+            assert!(
+                matches!(deleted, Err(StorageError::InvalidPath(_))),
+                "delete of {path:?}: {deleted:?}"
+            );
+        }
+        assert!(
+            tmp.path().join("secret.txt").exists(),
+            "a file outside the root was removed"
+        );
     }
 
     #[tokio::test]

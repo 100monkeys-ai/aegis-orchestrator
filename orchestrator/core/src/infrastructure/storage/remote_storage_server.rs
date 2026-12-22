@@ -208,11 +208,7 @@ impl RemoteStorageServiceHandler {
             .path_sanitizer
             .canonicalize(path, Some("/"))
             .map_err(|e| Status::invalid_argument(format!("Path traversal blocked: {e}")))?;
-        Ok(canonical
-            .to_str()
-            .unwrap_or("/")
-            .replace('\\', "/")
-            .to_string())
+        Ok(canonical.to_str().unwrap_or("/").to_string())
     }
 }
 

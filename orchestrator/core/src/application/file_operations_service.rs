@@ -190,7 +190,7 @@ impl FileOperationsService {
             .path_sanitizer
             .canonicalize(path, Some("/"))
             .map_err(|e| FileOperationsError::InvalidPath(e.to_string()))?;
-        Ok(canonical.to_string_lossy().replace('\\', "/"))
+        Ok(canonical.to_string_lossy().into_owned())
     }
 
     fn sanitize_and_resolve(
@@ -199,7 +199,17 @@ impl FileOperationsService {
         volume: &crate::domain::volume::Volume,
     ) -> Result<String, FileOperationsError> {
         let canonical_str = self.sanitize(path)?;
-        Ok(routed_path(volume, &canonical_str))
+        let routed = routed_path(volume, &canonical_str);
+        // Defence in depth (ITEM-1516): the routed path, read as a URL parser
+        // or a filesystem reads it, is still under the volume's own root.
+        if !stays_under(&routed, &routed_path(volume, "")) {
+            tracing::warn!(
+                path = %path.escape_debug(),
+                "Volume path resolves outside the volume"
+            );
+            return Err(FileOperationsError::InvalidPath(path.to_string()));
+        }
+        Ok(routed)
     }
 
     /// The answer for `error`, a storage failure at `routed`, the volume's
@@ -972,6 +982,35 @@ fn routed_path(volume: &crate::domain::volume::Volume, path: &str) -> String {
     }
 }
 
+/// Whether `routed`, resolved as [`resolved_as_parsed`] resolves it, is
+/// `root` or lies under it, `root` resolved the same way.
+fn stays_under(routed: &str, root: &str) -> bool {
+    match (resolved_as_parsed(routed), resolved_as_parsed(root)) {
+        (Some(routed), Some(root)) => {
+            routed == root || routed.starts_with(&format!("{}/", root.trim_end_matches('/')))
+        }
+        _ => false,
+    }
+}
+
+/// `path` as a URL parser or a filesystem resolves it: `\\` read as `/`,
+/// `%2e` as `.`, empty and `.` segments dropped and each `..` segment
+/// applied. `None` when a `..` climbs above the top of `path`.
+fn resolved_as_parsed(path: &str) -> Option<String> {
+    let unified = path.replace('\\', "/");
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in unified.split('/') {
+        match segment.to_ascii_lowercase().replace("%2e", ".").as_str() {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            _ => segments.push(segment),
+        }
+    }
+    Some(format!("/{}", segments.join("/")))
+}
+
 pub(crate) fn guess_content_type(path: &str) -> String {
     let ext = std::path::Path::new(path)
         .extension()
@@ -1005,5 +1044,24 @@ mod tests {
         assert!(s.canonicalize("../foo", Some("/")).is_err());
         assert!(s.canonicalize("/etc/passwd", Some("/workspace")).is_err());
         assert!(s.canonicalize("foo/../../bar", Some("/")).is_err());
+    }
+
+    /// ITEM-1516: the check behind the sanitizer reads a routed path as a
+    /// URL parser does, so an encoded dot segment or a backslash that
+    /// reached it would not leave the volume's root.
+    #[test]
+    fn a_routed_path_is_held_under_its_volume_root_as_a_url_parser_reads_it() {
+        let root = "/aegis/volumes/v1/";
+        assert!(super::stays_under("/aegis/volumes/v1/a/b.txt", root));
+        assert!(super::stays_under("/aegis/volumes/v1/", root));
+        assert!(super::stays_under("/aegis/volumes/v1/100%.txt", root));
+        assert!(!super::stays_under("/aegis/volumes/v1/%2e%2e", root));
+        assert!(!super::stays_under("/aegis/volumes/v1/.%2E/v2", root));
+        assert!(!super::stays_under(
+            "/aegis/volumes/v1/a/..\\..\\v2/f",
+            root
+        ));
+        assert!(!super::stays_under("/aegis/volumes/v10/f", root));
+        assert!(!super::stays_under("/../../etc", root));
     }
 }

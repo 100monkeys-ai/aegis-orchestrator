@@ -399,7 +399,9 @@ pub(crate) async fn download_file(
         .into_response())
 }
 
-/// Reject paths containing `..`, absolute prefixes, or control characters.
+/// Reject paths containing `..`, absolute prefixes, backslashes, a `.` or
+/// `..` segment in any spelling (`%2e` for a dot, as a URL parser reads it),
+/// or control characters.
 /// Path-sanitization downstream is the source of truth, but we fail fast at
 /// the edge so multipart parsing isn't even attempted on a hostile filename.
 fn validate_dest_path(path: &str) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
@@ -421,6 +423,23 @@ fn validate_dest_path(path: &str) -> Result<(), (StatusCode, Json<serde_json::Va
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"error": "destination path may not contain '..'"})),
+        ));
+    }
+    if path.contains('\\') {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"error": "destination path may not contain '\\'"})),
+        ));
+    }
+    if path
+        .split('/')
+        .any(aegis_orchestrator_core::domain::path_sanitizer::is_dot_segment)
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(
+                serde_json::json!({"error": "destination path may not contain a '.' or '..' segment"}),
+            ),
         ));
     }
     if path.chars().any(|c| c.is_control()) {
@@ -890,6 +909,18 @@ mod tests {
         assert!(validate_dest_path("a/b/c/d.png").is_ok());
         // dot in name is fine (not a segment)
         assert!(validate_dest_path("file.tar.gz").is_ok());
+    }
+
+    /// ITEM-1516: a backslash, which the filer URL read as a separator, and
+    /// a segment whose dots are percent-encoded, which it read as `..`, are
+    /// refused at the edge as a literal `..` is.
+    #[test]
+    fn validate_dest_path_rejects_backslashes_and_encoded_dot_segments() {
+        assert!(validate_dest_path("..\\..\\etc\\passwd").is_err());
+        assert!(validate_dest_path("dir\\file.txt").is_err());
+        assert!(validate_dest_path("%2e%2e/victim/file.txt").is_err());
+        assert!(validate_dest_path("dir/.%2E/file.txt").is_err());
+        assert!(validate_dest_path("100%.txt").is_ok());
     }
 
     /// Regression test for ADR-113: MIME type MUST be derived from file

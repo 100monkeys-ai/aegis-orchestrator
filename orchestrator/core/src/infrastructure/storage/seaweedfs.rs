@@ -222,9 +222,26 @@ impl SeaweedFSAdapter {
         }
     }
 
-    /// Build full URL for API endpoint
-    fn build_url(&self, path: &str) -> String {
-        format!("{}{}", self.filer_url, path)
+    /// The filer URL of `path`, each of its segments percent-encoded (see
+    /// [`encode_filer_path`]), so the filer is asked for exactly the names
+    /// `path` holds (ITEM-1516): joined as it was, `%2e%2e` reached the URL
+    /// parser as a parent folder and `\\` as a separator. A path that is not
+    /// plain names is refused before any request, and the URL is parsed back
+    /// and refused unless its path still ends in the path built, so no parser
+    /// rule moves a request out of `path`.
+    fn build_url(&self, path: &str) -> Result<String, StorageError> {
+        crate::domain::storage::check_plain_storage_path(path)?;
+        let encoded = encode_filer_path(path);
+        let url = format!("{}{}", self.filer_url, encoded);
+        let parsed = reqwest::Url::parse(&url)
+            .map_err(|e| StorageError::InvalidPath(format!("{}: {e}", path.escape_debug())))?;
+        if !parsed.path().ends_with(encoded.as_str()) {
+            return Err(StorageError::InvalidPath(format!(
+                "{} does not stay itself in a filer URL",
+                path.escape_debug()
+            )));
+        }
+        Ok(url)
     }
 
     /// The sum of the file sizes under `root` by the filer's listing, or the
@@ -297,7 +314,7 @@ impl SeaweedFSAdapter {
 
         let response = self
             .client
-            .get(self.build_url(dir))
+            .get(self.build_url(dir).map_err(|e| e.to_string())?)
             .header("Accept", "application/json")
             .query(&query)
             .send()
@@ -358,7 +375,7 @@ impl SeaweedFSAdapter {
     /// raced another change to the entry and asks for it again; it is sent
     /// again, with the same bytes at the same offset.
     async fn put_at(&self, path: &str, at: PutAt, body: Vec<u8>) -> Result<(), StorageError> {
-        let url = self.build_url(path);
+        let url = self.build_url(path)?;
         let body = bytes::Bytes::from(body);
         let mut attempt = 0;
         loop {
@@ -400,7 +417,7 @@ impl SeaweedFSAdapter {
         }
         let response = self
             .client
-            .get(self.build_url(path))
+            .get(self.build_url(path)?)
             .header("Range", format!("bytes=0-{}", size - 1))
             .send()
             .await?;
@@ -459,7 +476,7 @@ impl SeaweedFSAdapter {
 
         let response = self
             .client
-            .get(self.build_url(path))
+            .get(self.build_url(path)?)
             .header("Accept", "application/json")
             .query(&[("metadata", "true")])
             .send()
@@ -553,7 +570,7 @@ impl StorageProvider for SeaweedFSAdapter {
 
         let response = self
             .client
-            .post(self.build_url(&format!("{dir}/")))
+            .post(self.build_url(&format!("{dir}/"))?)
             .send()
             .await?;
 
@@ -594,7 +611,7 @@ impl StorageProvider for SeaweedFSAdapter {
                 "The filer's root is not deleted".to_string(),
             ));
         }
-        let url = self.build_url(&format!("{dir}/"));
+        let url = self.build_url(&format!("{dir}/"))?;
 
         let response = self
             .client
@@ -627,7 +644,7 @@ impl StorageProvider for SeaweedFSAdapter {
             ));
         }
 
-        let url = self.build_url("/quota");
+        let url = self.build_url("/quota")?;
 
         let form = multipart::Form::new()
             .text("path", path.to_string())
@@ -673,7 +690,7 @@ impl StorageProvider for SeaweedFSAdapter {
     }
 
     async fn health_check(&self) -> Result<(), StorageError> {
-        let url = self.build_url("/");
+        let url = self.build_url("/")?;
 
         let response = self
             .client
@@ -700,7 +717,7 @@ impl StorageProvider for SeaweedFSAdapter {
             ));
         }
 
-        let url = self.build_url(path);
+        let url = self.build_url(path)?;
 
         let response = self
             .client
@@ -785,7 +802,7 @@ impl StorageProvider for SeaweedFSAdapter {
             return Ok(Vec::new());
         }
 
-        let url = self.build_url(&path);
+        let url = self.build_url(&path)?;
 
         // Use HTTP Range header for partial reads
         let range_header = format!("bytes={}-{}", offset, offset + length as u64 - 1);
@@ -871,7 +888,7 @@ impl StorageProvider for SeaweedFSAdapter {
                 // Content held inline in the filer's entry is small by the
                 // filer's own limit; it is spliced whole.
                 tracing::debug!(%path, held_as, "write at 0 spliced into the whole file");
-                let url = self.build_url(&path);
+                let url = self.build_url(&path)?;
                 let mut content = self.existing_content(&url, &path).await?;
                 if content.len() < data.len() {
                     content.resize(data.len(), 0);
@@ -973,7 +990,7 @@ impl StorageProvider for SeaweedFSAdapter {
 
 impl SeaweedFSAdapter {
     async fn filer_readdir(&self, path: &str) -> Result<Vec<DirEntry>, StorageError> {
-        let url = self.build_url(path);
+        let url = self.build_url(path)?;
 
         let response = self
             .client
@@ -1012,7 +1029,7 @@ impl SeaweedFSAdapter {
     }
 
     async fn filer_create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
-        let url = self.build_url(path);
+        let url = self.build_url(path)?;
 
         // An empty file, with the mode it keeps: the filer's `PUT` takes it
         // as `mode=` in octal (ADR-036 Update `file-modes-2026-12-22`, M2).
@@ -1037,7 +1054,7 @@ impl SeaweedFSAdapter {
     }
 
     async fn filer_delete_file(&self, path: &str) -> Result<(), StorageError> {
-        let url = self.build_url(path);
+        let url = self.build_url(path)?;
 
         let response = self.client.delete(&url).send().await?;
 
@@ -1057,9 +1074,10 @@ impl SeaweedFSAdapter {
         // replaces an existing file at `to`, and answers 204. A POST without
         // `mv.from` is an upload, which the filer refuses unless it is
         // multipart.
+        crate::domain::storage::check_plain_storage_path(from)?;
         let response = self
             .client
-            .post(self.build_url(to))
+            .post(self.build_url(to)?)
             .query(&[("mv.from", from)])
             .send()
             .await?;
@@ -1241,6 +1259,23 @@ impl FilerEntryMetadata {
     }
 }
 
+/// `path` with every byte but `/` and an RFC 3986 unreserved one (letters,
+/// digits, `-`, `.`, `_`, `~`) percent-encoded, so no URL parser reads a
+/// segment as other than the name it is (ITEM-1516). The filer decodes the
+/// path back to the same names.
+fn encode_filer_path(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                encoded.push(char::from(byte))
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1254,8 +1289,18 @@ mod tests {
     #[test]
     fn test_url_building() {
         let adapter = SeaweedFSAdapter::new("http://localhost:8888");
-        assert_eq!(adapter.build_url("/dir/"), "http://localhost:8888/dir/");
-        assert_eq!(adapter.build_url("/quota"), "http://localhost:8888/quota");
+        assert_eq!(
+            adapter.build_url("/dir/").unwrap(),
+            "http://localhost:8888/dir/"
+        );
+        assert_eq!(
+            adapter.build_url("/quota").unwrap(),
+            "http://localhost:8888/quota"
+        );
+        assert_eq!(
+            adapter.build_url("/v/100%/a b#c?d").unwrap(),
+            "http://localhost:8888/v/100%25/a%20b%23c%3Fd"
+        );
     }
 
     #[tokio::test]
@@ -2320,6 +2365,52 @@ mod tests {
             "a delete of the filer's root was not refused: {result:?}"
         );
         any.assert_async().await;
+    }
+
+    /// ITEM-1516: a name holding `%`, a space and `#` reaches the filer as
+    /// that name, each percent-encoded. Joined into the URL as it was, `#`
+    /// began a fragment and `%2e%2e` was read as a parent folder (a dot
+    /// segment in any spelling is now refused outright, below).
+    #[tokio::test]
+    async fn readdir_of_a_name_with_url_characters_asks_the_filer_for_that_name() {
+        let server = filer_listing("/tenant/vol/100%25%20a%23b", GIT_DIRECTORY_LISTING).await;
+
+        let entries = SeaweedFSAdapter::new(server.url())
+            .readdir("/tenant/vol/100% a#b")
+            .await
+            .expect("readdir of the name `100% a#b`");
+
+        assert_eq!(
+            entries.len(),
+            2,
+            "the filer was not asked for the name itself"
+        );
+    }
+
+    /// ITEM-1516: a path holding a dot segment, in any spelling, or a
+    /// backslash, which an http URL reads as a separator, is refused before
+    /// the filer is asked anything.
+    #[tokio::test]
+    async fn a_dot_segment_or_backslash_is_refused_before_any_request() {
+        let mut server = mockito::Server::new_async().await;
+        let mocks = refuse_every_other_request(&mut server).await;
+        let adapter = SeaweedFSAdapter::new(server.url());
+
+        for path in [
+            "/tenant/vol/../other/f",
+            "/tenant/vol/./f",
+            "/tenant/vol/..\\other\\f",
+            "/tenant/vol/a\\b",
+        ] {
+            let result = adapter.stat(path).await;
+            assert!(
+                matches!(result, Err(StorageError::InvalidPath(_))),
+                "{path:?} was not refused: {result:?}"
+            );
+        }
+        for mock in mocks {
+            mock.assert_async().await;
+        }
     }
 
     /// Regression for security audit 002 §4.22. A hostile / compromised

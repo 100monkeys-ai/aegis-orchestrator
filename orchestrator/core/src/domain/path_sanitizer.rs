@@ -37,7 +37,8 @@ pub enum PathSanitizerError {
 ///
 /// # Security Guarantees
 /// - Rejects paths containing `..` components
-/// - Normalizes separators (`\` → `/` on Windows)
+/// - Rejects a segment a URL parser reads as `.` or `..` because its dots are
+///   percent-encoded (`%2e%2e`), a backslash, NUL and every control character
 /// - Ensures absolute paths start from volume root
 /// - Prevents symlink attacks (future: requires storage backend support)
 pub struct PathSanitizer {
@@ -89,6 +90,22 @@ impl PathSanitizer {
         // Check path length
         if path.len() > self.max_path_len {
             return Err(PathSanitizerError::PathTooLong(path.to_string()));
+        }
+
+        // Refuse what a URL parser or another platform reads as a separator
+        // or a dot segment before the components are read (ITEM-1516): on
+        // Linux `..\x` and `%2e%2e` are each one ordinary component, and the
+        // filer URL built from them climbed out of the volume.
+        refuse_unplain_characters(path)?;
+        if path
+            .split('/')
+            .any(|segment| segment.contains('%') && is_dot_segment(segment))
+        {
+            tracing::warn!(
+                path = %path.escape_debug(),
+                "Path traversal attempt detected: percent-encoded dot segment"
+            );
+            return Err(PathSanitizerError::PathTraversal(path.to_string()));
         }
 
         // Convert to Path
@@ -207,6 +224,34 @@ impl PathSanitizer {
     }
 }
 
+/// Whether `segment`, one `/`-separated part of a path, is a dot segment as
+/// a URL parser reads one: `.` or `..`, any of its dots written `%2e` or
+/// `%2E` (WHATWG URL Standard, single-dot and double-dot path segments).
+pub fn is_dot_segment(segment: &str) -> bool {
+    let dots = segment.to_ascii_lowercase().replace("%2e", ".");
+    dots == "." || dots == ".."
+}
+
+/// Refuse `path` if it holds a backslash, which a URL parser and Windows
+/// read as a separator, or NUL or another control character.
+fn refuse_unplain_characters(path: &str) -> Result<(), PathSanitizerError> {
+    if path.contains('\\') {
+        tracing::warn!(path = %path.escape_debug(), "Path contains a backslash");
+        return Err(PathSanitizerError::InvalidPath(format!(
+            "{} contains a backslash",
+            path.escape_debug()
+        )));
+    }
+    if path.chars().any(char::is_control) {
+        tracing::warn!(path = %path.escape_debug(), "Path contains a control character");
+        return Err(PathSanitizerError::InvalidPath(format!(
+            "{} contains a control character",
+            path.escape_debug()
+        )));
+    }
+    Ok(())
+}
+
 impl Default for PathSanitizer {
     fn default() -> Self {
         Self::new()
@@ -296,5 +341,41 @@ mod tests {
         let sanitizer = PathSanitizer::new();
         let result = sanitizer.strip_volume_root("/etc/passwd", "/workspace");
         assert!(result.is_err());
+    }
+
+    /// ITEM-1516: a segment a URL parser reads as `..` or `.` because its
+    /// dots are percent-encoded, a backslash (a separator to a URL parser),
+    /// NUL and every other control character are refused. They passed as
+    /// ordinary names, and the SeaweedFS filer URL built from them left the
+    /// volume.
+    #[test]
+    fn refuses_encoded_dot_segments_backslashes_and_control_characters() {
+        let sanitizer = PathSanitizer::new();
+        for path in [
+            "%2e%2e",
+            "%2e%2e/victim/file.txt",
+            "%2E%2E/victim/file.txt",
+            ".%2e/victim/file.txt",
+            "%2e./victim/file.txt",
+            "dir/%2e%2e/%2e%2e/victim",
+            "%2e",
+            "..\\victim\\file.txt",
+            "dir\\file.txt",
+            "dir/a\0b",
+            "dir/a\nb",
+            "dir/a\u{7f}b",
+        ] {
+            assert!(
+                sanitizer.canonicalize(path, Some("/")).is_err(),
+                "{path:?} was accepted"
+            );
+        }
+        // A percent sign, or an encoded dot inside a longer name, is a name.
+        for path in ["100%.txt", "a%2eb/c.txt", "%2e%2e%2e"] {
+            assert!(
+                sanitizer.canonicalize(path, Some("/")).is_ok(),
+                "{path:?} was refused"
+            );
+        }
     }
 }

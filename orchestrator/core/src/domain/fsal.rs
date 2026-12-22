@@ -2085,7 +2085,7 @@ impl AegisFSAL {
 
         // 2. Sanitize path
         let canonical = self.path_sanitizer.canonicalize(path, Some("/"))?;
-        let path_string = canonical.to_str().unwrap().replace('\\', "/");
+        let path_string = canonical.to_str().unwrap().to_string();
 
         // 3. Route to storage backend
         let storage_path = self.routed_storage_path(&volume, &path_string);
@@ -2182,8 +2182,7 @@ impl AegisFSAL {
             .usage(&self.storage_provider, &usage_path)
             .await?;
         let canonical = self.path_sanitizer.canonicalize(path, Some("/"))?;
-        let full_path =
-            self.routed_storage_path(&volume, &canonical.to_str().unwrap().replace('\\', "/"));
+        let full_path = self.routed_storage_path(&volume, canonical.to_str().unwrap());
         let size_before = self
             .usage
             .size_before(&self.storage_provider, &usage_path, &full_path)

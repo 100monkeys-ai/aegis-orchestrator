@@ -42,16 +42,27 @@ impl LocalHostStorageProvider {
         Ok(Self { mount_point: path })
     }
 
-    fn resolve_path(&self, path: &str) -> PathBuf {
-        let path = path.strip_prefix('/').unwrap_or(path);
-        self.mount_point.join(path)
+    /// The host path of `path` under the mount point: refused when `path` is
+    /// not plain names (a dot segment in any spelling, a backslash, a control
+    /// character) or, joined, does not lie under the mount point (ITEM-1516).
+    fn resolve_path(&self, path: &str) -> Result<PathBuf, StorageError> {
+        crate::domain::storage::check_plain_storage_path(path)?;
+        let relative = path.strip_prefix('/').unwrap_or(path);
+        let resolved = self.mount_point.join(relative);
+        if !resolved.starts_with(&self.mount_point) {
+            return Err(StorageError::InvalidPath(format!(
+                "{} is outside the mount point",
+                path.escape_debug()
+            )));
+        }
+        Ok(resolved)
     }
 }
 
 #[async_trait]
 impl StorageProvider for LocalHostStorageProvider {
     async fn create_directory(&self, path: &str) -> Result<(), StorageError> {
-        let fs_path = self.resolve_path(path);
+        let fs_path = self.resolve_path(path)?;
         if fs_path.exists() {
             return Err(StorageError::AlreadyExists(path.to_string()));
         }
@@ -61,7 +72,7 @@ impl StorageProvider for LocalHostStorageProvider {
     }
 
     async fn delete_directory(&self, path: &str) -> Result<(), StorageError> {
-        let fs_path = self.resolve_path(path);
+        let fs_path = self.resolve_path(path)?;
         if !fs_path.exists() {
             return Err(StorageError::NotFound(path.to_string()));
         }
@@ -91,7 +102,7 @@ impl StorageProvider for LocalHostStorageProvider {
     // --- POSIX File Operations (ADR-036) ---
 
     async fn open_file(&self, path: &str, mode: OpenMode) -> Result<FileHandle, StorageError> {
-        let fs_path = self.resolve_path(path);
+        let fs_path = self.resolve_path(path)?;
         match mode {
             OpenMode::ReadOnly => {
                 let metadata = std::fs::metadata(&fs_path)
@@ -130,7 +141,7 @@ impl StorageProvider for LocalHostStorageProvider {
     ) -> Result<Vec<u8>, StorageError> {
         let path = String::from_utf8(handle.0.clone())
             .map_err(|_| StorageError::InvalidPath("Invalid handle".into()))?;
-        let fs_path = self.resolve_path(&path);
+        let fs_path = self.resolve_path(&path)?;
 
         let mut file =
             File::open(&fs_path).map_err(|e| StorageError::FileNotFound(e.to_string()))?;
@@ -153,7 +164,7 @@ impl StorageProvider for LocalHostStorageProvider {
     ) -> Result<usize, StorageError> {
         let path = String::from_utf8(handle.0.clone())
             .map_err(|_| StorageError::InvalidPath("Invalid handle".into()))?;
-        let fs_path = self.resolve_path(&path);
+        let fs_path = self.resolve_path(&path)?;
 
         let mut file = File::options()
             .write(true)
@@ -171,7 +182,7 @@ impl StorageProvider for LocalHostStorageProvider {
     }
 
     async fn stat(&self, path: &str) -> Result<FileAttributes, StorageError> {
-        let fs_path = self.resolve_path(path);
+        let fs_path = self.resolve_path(path)?;
         let metadata =
             std::fs::metadata(&fs_path).map_err(|e| StorageError::FileNotFound(e.to_string()))?;
 
@@ -228,7 +239,7 @@ impl StorageProvider for LocalHostStorageProvider {
     }
 
     async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>, StorageError> {
-        let fs_path = self.resolve_path(path);
+        let fs_path = self.resolve_path(path)?;
         let mut entries = Vec::new();
 
         let read_dir = std::fs::read_dir(&fs_path).map_err(|e| match e.kind() {
@@ -253,7 +264,7 @@ impl StorageProvider for LocalHostStorageProvider {
     }
 
     async fn create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
-        let fs_path = self.resolve_path(path);
+        let fs_path = self.resolve_path(path)?;
         if let Some(p) = fs_path.parent() {
             std::fs::create_dir_all(p).map_err(|e| StorageError::IoError(e.to_string()))?;
         }
@@ -273,18 +284,18 @@ impl StorageProvider for LocalHostStorageProvider {
     }
 
     async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
-        let fs_path = self.resolve_path(path);
+        let fs_path = self.resolve_path(path)?;
         std::fs::remove_file(&fs_path).map_err(|e| StorageError::IoError(e.to_string()))
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
-        let from_path = self.resolve_path(from);
-        let to_path = self.resolve_path(to);
+        let from_path = self.resolve_path(from)?;
+        let to_path = self.resolve_path(to)?;
         std::fs::rename(from_path, to_path).map_err(|e| StorageError::IoError(e.to_string()))
     }
 
     async fn truncate(&self, path: &str, size: u64) -> Result<(), StorageError> {
-        let fs_path = self.resolve_path(path);
+        let fs_path = self.resolve_path(path)?;
         let file = File::options()
             .write(true)
             .open(&fs_path)
@@ -294,7 +305,7 @@ impl StorageProvider for LocalHostStorageProvider {
     }
 
     async fn set_mode(&self, path: &str, mode: u32) -> Result<(), StorageError> {
-        let fs_path = self.resolve_path(path);
+        let fs_path = self.resolve_path(path)?;
         let metadata =
             std::fs::metadata(&fs_path).map_err(|e| StorageError::FileNotFound(e.to_string()))?;
         if metadata.is_dir() {
@@ -333,6 +344,39 @@ mod tests {
 
         provider.truncate("/f", 5).await.expect("truncate to 5");
         assert_eq!(std::fs::read(root.path().join("f")).unwrap(), b"012\0\0");
+    }
+
+    /// ITEM-1516: a path that would leave the provider's root, by a `..`
+    /// segment in any spelling or a backslash, is refused, and nothing
+    /// outside the root is read or removed.
+    #[tokio::test]
+    async fn a_path_out_of_the_root_is_refused() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        std::fs::write(scratch.path().join("secret.txt"), b"other tenant").expect("fixture");
+        let provider =
+            LocalHostStorageProvider::new(scratch.path().join("volume")).expect("provider");
+
+        for path in [
+            "/../secret.txt",
+            "/dir/../../secret.txt",
+            "/..\\secret.txt",
+            "/%2e%2e/secret.txt",
+        ] {
+            let stat = provider.stat(path).await;
+            assert!(
+                matches!(stat, Err(StorageError::InvalidPath(_))),
+                "stat of {path:?}: {stat:?}"
+            );
+            let deleted = provider.delete_file(path).await;
+            assert!(
+                matches!(deleted, Err(StorageError::InvalidPath(_))),
+                "delete of {path:?}: {deleted:?}"
+            );
+        }
+        assert!(
+            scratch.path().join("secret.txt").exists(),
+            "a file outside the root was removed"
+        );
     }
 
     /// ITEM-1418: a file is created on the host with the mode it is created

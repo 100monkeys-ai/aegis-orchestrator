@@ -49,6 +49,27 @@ pub enum FileType {
     Symlink,
 }
 
+/// Refuse a storage path any `/`-separated segment of which a backend could
+/// read as other than a plain name: `.` or `..` in any spelling (`%2e` for a
+/// dot, which a URL parser reads as one), a backslash (a separator in an http
+/// URL and on Windows), or a control character. Every storage provider checks
+/// the path it is handed with this before the path reaches its backend, so no
+/// path climbs out of the volume it was routed under (ITEM-1516).
+pub fn check_plain_storage_path(path: &str) -> Result<(), StorageError> {
+    if path.contains('\\')
+        || path.chars().any(char::is_control)
+        || path
+            .split('/')
+            .any(crate::domain::path_sanitizer::is_dot_segment)
+    {
+        return Err(StorageError::InvalidPath(format!(
+            "{} is not a plain storage path",
+            path.escape_debug()
+        )));
+    }
+    Ok(())
+}
+
 /// POSIX file attributes
 ///
 /// Represents file metadata returned by stat() operations.
