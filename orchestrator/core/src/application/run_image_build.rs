@@ -524,7 +524,8 @@ mod tests {
     use std::sync::Mutex;
 
     const DIGEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
-    const IMAGE: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    const IMAGE_ID: &str =
+        "sha256:2222222222222222222222222222222222222222222222222222222222222222";
     const PUSHED: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
 
     struct Engine {
@@ -545,7 +546,7 @@ mod tests {
         }
         fn built() -> EngineBuildResult {
             EngineBuildResult::Built {
-                image_id: IMAGE.to_string(),
+                image_id: IMAGE_ID.to_string(),
                 log: "STEP 1/2: FROM scratch\n".to_string(),
             }
         }
@@ -877,8 +878,8 @@ mod tests {
         let output = fixture.use_case().run(input()).await;
         match &output.outcome {
             ImageBuildOutcome::Built { output, image_id } => {
-                assert_eq!(output.reference(), IMAGE);
-                assert_eq!(image_id, IMAGE);
+                assert_eq!(output.reference(), IMAGE_ID);
+                assert_eq!(image_id, IMAGE_ID);
             }
             other => panic!("expected a build, got {other:?}"),
         }
@@ -923,7 +924,7 @@ mod tests {
         assert_eq!(
             fixture.engine.pushes.lock().unwrap().as_slice(),
             [(
-                IMAGE.to_string(),
+                IMAGE_ID.to_string(),
                 "registry.example.com/acme/app".to_string(),
                 "ci".to_string()
             )]
