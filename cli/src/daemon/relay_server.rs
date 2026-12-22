@@ -97,12 +97,7 @@ pub async fn run_relay_coordinator(
         )
     })?;
 
-    let bind_addr = config
-        .spec
-        .network
-        .as_ref()
-        .map(|n| n.bind_address.as_str())
-        .unwrap_or("0.0.0.0");
+    let bind_addr = relay_bind_address(&config);
 
     let cluster_grpc_port = config
         .spec
@@ -464,6 +459,20 @@ const RELAY_DATABASE_READINESS_TIMEOUT: Duration = Duration::from_secs(3);
 /// every `NodeClusterService` RPC it hosts reads or writes. OpenBao is not
 /// re-probed: the relay authenticates to it at boot and does not start if it
 /// cannot (`SecretsManager::from_config`).
+/// The address the relay's cluster gRPC listener binds: `spec.network`'s
+/// `bind_address`, which validation refuses off loopback without TLS or
+/// `allow_insecure_bind`, else loopback (ADR-059 CLAUSE-1033: every listener
+/// binds 127.0.0.1 by default, the cluster gRPC listener included;
+/// aegis-architecture ITEM-24).
+pub(crate) fn relay_bind_address(config: &NodeConfigManifest) -> &str {
+    config
+        .spec
+        .network
+        .as_ref()
+        .map(|n| n.bind_address.as_str())
+        .unwrap_or("127.0.0.1")
+}
+
 pub(crate) fn relay_readiness(pool: &PgPool) -> Vec<ReadinessCheck> {
     vec![postgres_readiness(
         pool.clone(),
@@ -522,6 +531,18 @@ mod tests {
 
     /// The overall server, as `grpc_health_probe -addr=…` asks without `-service`.
     const OVERALL: &str = "";
+
+    /// aegis-architecture ITEM-24 (ADR-059 CLAUSE-1033): with no
+    /// `spec.network` the relay's cluster listener binds loopback, never
+    /// every interface; a plaintext listener on 0.0.0.0 is only ever bound
+    /// when the operator wrote it (and `allow_insecure_bind`, which
+    /// validation requires for it).
+    #[test]
+    fn the_relays_cluster_listener_binds_loopback_without_a_network_block() {
+        let config = NodeConfigManifest::default();
+        assert!(config.spec.network.is_none());
+        assert_eq!(super::relay_bind_address(&config), "127.0.0.1");
+    }
 
     /// A pool that never connects until used, to a host under the reserved
     /// `.invalid` domain: every query fails at once.
