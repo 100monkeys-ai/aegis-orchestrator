@@ -25,8 +25,6 @@ const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 /// pipeline.yml's jobs not translated yet, each with the reason.
 const NOT_YET: &[(&str, &str)] = &[
-    ("doc", "translated in a later step of ITEM-726"),
-    ("shell", "translated in a later step of ITEM-726"),
     (
         "build",
         "the release binary is built only on main and tags: ITEM-726's publish step",

@@ -11,7 +11,7 @@
 # runs never gate and never publish, and are compared with GitHub's Pipeline
 # run on the same commit, job by job (ADR-0229 D2).
 #
-# Translated so far: fmt, clippy and test. doc, shell, build, build-deploy and
+# Translated so far: fmt, clippy, test, doc and shell. build, build-deploy and
 # deploy come in later steps of ITEM-726 (the test names each in NOT_YET).
 #
 # The run's tree is materialized by the start into the volume `tree`
@@ -128,6 +128,79 @@ spec:
             - preset: crates
             - preset: apt-debian
             - { host: static.rust-lang.org, ports: [443], protocol: tls }
+        transitions: []
+
+      # ---- doc: Documentation ---------------------------------------------
+      DOC:
+        kind: ContainerRun
+        name: Documentation
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            apt-get update
+            apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev
+            cp -a /workspace/. /src/ && cd /src
+            cargo doc \
+              --workspace \
+              --locked \
+              --no-deps \
+              --document-private-items \
+              -p aegis-orchestrator-core \
+              -p aegis-orchestrator-swarm \
+              -p aegis-orchestrator-sdk \
+              -p aegis-orchestrator
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: /cache/target
+          RUSTDOCFLAGS: --cfg docsrs -D warnings
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 8000, memory: 16Gi, timeout: 60m }
+        cache:
+          key: cargo-aegis-orchestrator-doc
+          restore_keys: [cargo-aegis-orchestrator-]
+          paths: [/usr/local/rustup, /usr/local/cargo/registry, /cache/target]
+        network:
+          egress:
+            - preset: crates
+            - preset: apt-debian
+            - { host: static.rust-lang.org, ports: [443], protocol: tls }
+        transitions: []
+
+      # ---- shell: Shell ---------------------------------------------------
+      # GitHub ran it on ubuntu-22.04 with that release's shellcheck and
+      # bats; here they are Debian bookworm's, from the rust image's own apt,
+      # so the step needs no image of its own. GitHub checked out no
+      # submodule for it; the run's tree holds vendor/aegis-proto, which
+      # base-images.sh also reads (its workflows name no image).
+      SHELL:
+        kind: ContainerRun
+        name: Shell
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            apt-get update
+            apt-get install -y --no-install-recommends shellcheck bats
+            shellcheck --version
+            bats --version
+            cp -a /workspace/. /src/ && cd /src
+            shellcheck install.sh
+            bats tests/install
+            shellcheck scripts/ci/*.sh
+            bats tests/ci
+            scripts/ci/base-images.sh
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 1000, memory: 2Gi, timeout: 20m }
+        network:
+          egress:
+            - preset: apt-debian
         transitions: []
 
       # ---- test: Test -----------------------------------------------------
