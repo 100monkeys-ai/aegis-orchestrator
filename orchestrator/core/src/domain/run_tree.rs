@@ -1327,7 +1327,10 @@ spec:
             "./host-states/web-pod.yaml",
         ] {
             let refused = tree_file_blob(&tree, outside).expect_err(outside);
-            assert!(refused.contains("not a path inside"), "{outside}: {refused}");
+            assert!(
+                refused.contains("not a path inside"),
+                "{outside}: {refused}"
+            );
         }
         let unnamed = tree_file_blob(&tree, "host-states/db-pod.yaml").expect_err("unnamed");
         assert!(
@@ -1368,7 +1371,9 @@ spec:
             .map(|b| b.path.as_str())
             .collect();
         assert_eq!(named, ["Makefile", "scripts/a.sh", "scripts/b.sh"]);
-        assert!(checkout_blobs(&tree, &paths(&["docs"])).unwrap_err().contains("docs"));
+        assert!(checkout_blobs(&tree, &paths(&["docs"]))
+            .unwrap_err()
+            .contains("docs"));
         assert!(checkout_blobs(&tree, &paths(&["../x"])).is_err());
         assert!(checkout_blobs(&tree, &paths(&[])).is_err());
 

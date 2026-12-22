@@ -552,7 +552,12 @@ fn pki_issue_path_ok(pki: &str) -> bool {
 fn strings(r: &Value, k: &str) -> Vec<String> {
     r.get(k)
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -583,7 +588,10 @@ async fn leaf_current(
     }
     let (c, k) = (cert.display().to_string(), key.display().to_string());
     let secs = (renew_hours * 3600).to_string();
-    if !openssl(&["x509", "-in", &c, "-noout", "-checkend", &secs]).await.0 {
+    if !openssl(&["x509", "-in", &c, "-noout", "-checkend", &secs])
+        .await
+        .0
+    {
         return false;
     }
     for name in std::iter::once(cn).chain(names.iter().map(String::as_str)) {
@@ -683,7 +691,11 @@ async fn private_ids(r: &Value) -> Result<(Option<u32>, Option<u32>), String> {
                 format!("no subordinate uid of {o} in /etc/subuid holds container uid {cuid}")
             })?)
         }
-        _ => return Err("container_uid needs owner, the user whose rootless containers it is in".into()),
+        _ => {
+            return Err(
+                "container_uid needs owner, the user whose rootless containers it is in".into(),
+            )
+        }
     };
     let gid = match s(r, "group") {
         Some(g) => Some(gid_of(g).await.ok_or_else(|| format!("no group {g}"))?),
@@ -757,7 +769,12 @@ async fn pki_issue(
         .json(&json!({ "role_id": role_id, "secret_id": secret_id }))
         .send()
         .await
-        .map_err(|e| format!("OpenBao at {base}: {}; nothing was written", e.without_url()))?;
+        .map_err(|e| {
+            format!(
+                "OpenBao at {base}: {}; nothing was written",
+                e.without_url()
+            )
+        })?;
     let status = login.status();
     if !status.is_success() {
         return Err(format!(
@@ -782,14 +799,24 @@ async fn pki_issue(
         }))
         .send()
         .await
-        .map_err(|e| format!("OpenBao at {base}: {}; nothing was written", e.without_url()))?;
+        .map_err(|e| {
+            format!(
+                "OpenBao at {base}: {}; nothing was written",
+                e.without_url()
+            )
+        })?;
     let status = answer.status();
     let body: Value = answer.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
         let why = body
             .get("errors")
             .and_then(Value::as_array)
-            .map(|e| e.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "))
+            .map(|e| {
+                e.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
             .unwrap_or_default();
         return Err(format!(
             "OpenBao refused to issue {cn} from {pki} ({status}): {why}; nothing was written"
@@ -1341,7 +1368,14 @@ mod tests {
         let key = dir.join(format!("{cn}.key"));
         let crt = dir.join(format!("{cn}.crt"));
         let out = std::process::Command::new("openssl")
-            .args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"])
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:P-256",
+            ])
             .args(["-nodes", "-days", "30", "-subj"])
             .arg(format!("/CN={cn}"))
             .arg("-addext")
@@ -1352,7 +1386,11 @@ mod tests {
             .arg(&crt)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         (
             std::fs::read_to_string(crt).unwrap(),
             std::fs::read_to_string(key).unwrap(),
@@ -1417,7 +1455,10 @@ mod tests {
     fn assert_nothing_secret_in(report: &Value, pems: &[&str]) {
         let text = report.to_string();
         for pem in pems {
-            for line in pem.lines().filter(|l| !l.starts_with("-----") && l.len() > 8) {
+            for line in pem
+                .lines()
+                .filter(|l| !l.starts_with("-----") && l.len() > 8)
+            {
                 assert!(!text.contains(line), "a PEM line in the report: {text}");
             }
         }
@@ -1437,10 +1478,7 @@ mod tests {
 
         let dry = apply(&state, true).await;
         assert_eq!(dry["changed"], 1, "{dry}");
-        assert!(
-            !dir.path().join("tls").exists(),
-            "check mode wrote nothing"
-        );
+        assert!(!dir.path().join("tls").exists(), "check mode wrote nothing");
 
         let first = apply(&state, false).await;
         assert_eq!(first["changed"], 1, "{first}");
@@ -1528,12 +1566,28 @@ mod tests {
     #[test]
     fn a_container_uid_maps_through_the_owners_subordinate_range() {
         let subuid = "nuclear:165536:65536\naegis:100000:65536\n1002:300000:65536\n";
-        assert_eq!(subuid_host_uid(subuid, "aegis", 1000, 0), Some(1000), "container root is the owner");
+        assert_eq!(
+            subuid_host_uid(subuid, "aegis", 1000, 0),
+            Some(1000),
+            "container root is the owner"
+        );
         assert_eq!(subuid_host_uid(subuid, "aegis", 1000, 1), Some(100_000));
         assert_eq!(subuid_host_uid(subuid, "aegis", 1000, 10000), Some(109_999));
-        assert_eq!(subuid_host_uid(subuid, "other", 1002, 10000), Some(309_999), "a line may name the uid");
-        assert_eq!(subuid_host_uid(subuid, "aegis", 1000, 65537), None, "past the range");
-        assert_eq!(subuid_host_uid(subuid, "nobody", 1003, 10000), None, "no range");
+        assert_eq!(
+            subuid_host_uid(subuid, "other", 1002, 10000),
+            Some(309_999),
+            "a line may name the uid"
+        );
+        assert_eq!(
+            subuid_host_uid(subuid, "aegis", 1000, 65537),
+            None,
+            "past the range"
+        );
+        assert_eq!(
+            subuid_host_uid(subuid, "nobody", 1003, 10000),
+            None,
+            "no range"
+        );
     }
 
     #[tokio::test]
@@ -1543,10 +1597,7 @@ mod tests {
         state["resources"][0]["container_uid"] = json!(10000);
         let r = apply(&state, false).await;
         assert_eq!(r["failed"], 1, "{r}");
-        assert!(
-            r.to_string().contains("container_uid needs owner"),
-            "{r}"
-        );
+        assert!(r.to_string().contains("container_uid needs owner"), "{r}");
         assert!(!dir.path().join("tls").exists());
     }
 }

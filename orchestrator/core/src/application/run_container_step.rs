@@ -1812,7 +1812,9 @@ mod tests {
             _run: uuid::Uuid,
         ) -> anyhow::Result<Option<&'static str>> {
             if self.0 {
-                return Ok(Some(crate::domain::proposed_run::PROPOSED_RUN_READS_NO_VAULT));
+                return Ok(Some(
+                    crate::domain::proposed_run::PROPOSED_RUN_READS_NO_VAULT,
+                ));
             }
             Ok(None)
         }
@@ -1887,11 +1889,10 @@ spec:
             Arc::new(TestSecretStore::new()),
             Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
         ));
-        let at = crate::domain::workspace_secrets::SecretRef::parse(
-            "carbon-scm-site/carbon#read_token",
-        )
-        .unwrap()
-        .location(&team);
+        let at =
+            crate::domain::workspace_secrets::SecretRef::parse("carbon-scm-site/carbon#read_token")
+                .unwrap()
+                .location(&team);
         store
             .write_secret(
                 &at.effective_mount(),
@@ -1950,7 +1951,10 @@ spec:
             let out = uc.run(input).await;
             if deploy_environment {
                 assert!(out.is_ok(), "a cut-over run's step was not run");
-                assert_eq!(runner.recorded_configs()[0].env["CARBON_TOKEN"], "carbon-R34D-value");
+                assert_eq!(
+                    runner.recorded_configs()[0].env["CARBON_TOKEN"],
+                    "carbon-R34D-value"
+                );
             } else {
                 assert!(
                     matches!(
@@ -2386,7 +2390,9 @@ spec:
                 seen.push((
                     *volume,
                     self.registry.holds(*volume, config.execution_id),
-                    self.registry.lookup(*volume).map(|context| context.remote_path),
+                    self.registry
+                        .lookup(*volume)
+                        .map(|context| context.remote_path),
                 ));
             }
             Ok(ok_result(0))
@@ -2473,7 +2479,11 @@ spec:
             owner: "someone".to_string(),
         };
 
-        assert!(run_owns_volume(&volume(tenant.clone(), owned_by(run)), &tenant, run));
+        assert!(run_owns_volume(
+            &volume(tenant.clone(), owned_by(run)),
+            &tenant,
+            run
+        ));
         assert!(!run_owns_volume(
             &volume(tenant.clone(), owned_by(uuid::Uuid::new_v4())),
             &tenant,
@@ -2484,6 +2494,10 @@ spec:
             &tenant,
             run
         ));
-        assert!(!run_owns_volume(&volume(tenant.clone(), someones), &tenant, run));
+        assert!(!run_owns_volume(
+            &volume(tenant.clone(), someones),
+            &tenant,
+            run
+        ));
     }
 }

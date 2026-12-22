@@ -1663,14 +1663,18 @@ mod host_action_tests {
     #[test]
     fn a_host_state_apply_naming_a_file_of_the_runs_tree_needs_its_files() {
         let args = |keys: &[&str]| -> std::collections::HashMap<String, String> {
-            keys.iter().map(|k| (k.to_string(), "x".to_string())).collect()
+            keys.iter()
+                .map(|k| (k.to_string(), "x".to_string()))
+                .collect()
         };
         let apply = ActionName::HostStateApply;
         assert_eq!(apply.check_args(&args(&["name", "path", "vars"])), Ok(()));
         assert!(apply.needs_tree_files(&args(&["name", "path"])));
         assert!(!apply.needs_tree_files(&args(&["name", "vars"])));
         assert!(!ActionName::HostStatePlan.needs_tree_files(&args(&["name"])));
-        assert!(ActionName::HostStatePlan.check_args(&args(&["name", "path"])).is_err());
+        assert!(ActionName::HostStatePlan
+            .check_args(&args(&["name", "path"]))
+            .is_err());
         assert!(ActionName::TreeDiff.needs_tree_files(&args(&[])));
     }
 

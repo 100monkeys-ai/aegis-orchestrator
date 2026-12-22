@@ -500,7 +500,9 @@ spec:
             );
             crate::infrastructure::workflow_parser::WorkflowParser::parse_yaml(&yaml).unwrap()
         };
-        assert!(materializes(&workflow("{ name: web-pod, path: host-states/web-pod.yaml }")));
+        assert!(materializes(&workflow(
+            "{ name: web-pod, path: host-states/web-pod.yaml }"
+        )));
         assert!(!materializes(&workflow("{ name: web-pod }")));
     }
 

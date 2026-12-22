@@ -140,7 +140,10 @@ mod tests {
 
         let again = checkout(&args(&dest, files)).await;
         assert_eq!(again["ok"], false);
-        assert!(again["error"].as_str().unwrap().contains("fresh directory"), "{again}");
+        assert!(
+            again["error"].as_str().unwrap().contains("fresh directory"),
+            "{again}"
+        );
     }
 
     /// A file whose bytes do not hash to its SHA-256, or a set whose digest
@@ -153,13 +156,19 @@ mod tests {
         bad.content_base64 = base64::engine::general_purpose::STANDARD.encode(b"rm -rf /\n");
         let report = checkout(&args(&dest, vec![bad])).await;
         assert_eq!(report["ok"], false);
-        assert!(report["error"].as_str().unwrap().contains("Makefile"), "{report}");
+        assert!(
+            report["error"].as_str().unwrap().contains("Makefile"),
+            "{report}"
+        );
         assert!(!dest.exists());
 
         let mut wrong = args(&dest, vec![file("Makefile", "100644", b"all:\n")]);
         wrong["files_sha256"] = json!("0".repeat(64));
         let report = checkout(&wrong).await;
-        assert!(report["error"].as_str().unwrap().contains("digest"), "{report}");
+        assert!(
+            report["error"].as_str().unwrap().contains("digest"),
+            "{report}"
+        );
         assert!(!dest.exists());
         assert_eq!(
             std::fs::read_dir(dir.path()).unwrap().count(),

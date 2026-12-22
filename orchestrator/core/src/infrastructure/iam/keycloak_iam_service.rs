@@ -1491,13 +1491,16 @@ mod tests {
     #[test]
     fn the_relay_coordinator_client_is_not_a_service_account() {
         let service = make_test_service();
-        let kind =
-            service.resolve_identity_kind(&system_claims_from("relay-coordinator"), &system_realm());
+        let kind = service
+            .resolve_identity_kind(&system_claims_from("relay-coordinator"), &system_realm());
         assert!(
             !matches!(kind, Ok(IdentityKind::ServiceAccount { .. })),
             "relay-coordinator must not be classed a service account, got {kind:?}"
         );
-        assert!(kind.is_err(), "relay-coordinator without aegis_role must be refused");
+        assert!(
+            kind.is_err(),
+            "relay-coordinator without aegis_role must be refused"
+        );
     }
 
     #[test]

@@ -1531,7 +1531,10 @@ impl ToolInvocationService {
         let step = step
             .as_object()
             .ok_or("host.checkout's args must be a JSON object of paths, dest and owner")?;
-        if let Some(key) = step.keys().find(|k| !["paths", "dest", "owner"].contains(&k.as_str())) {
+        if let Some(key) = step
+            .keys()
+            .find(|k| !["paths", "dest", "owner"].contains(&k.as_str()))
+        {
             return Err(format!(
                 "host.checkout takes paths, dest and owner; '{key}' is not one: its files are the run's tree's, never a step's"
             ));
@@ -1549,7 +1552,10 @@ impl ToolInvocationService {
             .and_then(Value::as_str)
             .ok_or("host.checkout needs dest, the directory it writes")?
             .to_string();
-        let owner = step.get("owner").and_then(Value::as_str).map(str::to_string);
+        let owner = step
+            .get("owner")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let tree = match self.tree_of_run(tenant_id, run).await {
             Ok(Ok(tree)) => tree,
             Ok(Err(sentence)) => return Err(sentence),
