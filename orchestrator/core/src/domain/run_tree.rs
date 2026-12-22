@@ -212,11 +212,47 @@ pub struct RunTree {
     pub blobs: Vec<TreeBlob>,
 }
 
-/// One file of a materialized tree and the blob it was verified against.
+/// One file of a materialized tree, the blob it was verified against, and
+/// the git mode it was written with (AEGIS ADR-147 Update
+/// `tree-modes-and-links-2026-12-22`, L1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeBlob {
     pub path: String,
     pub sha256: String,
+    /// `100755` or `100644`. A run recorded before modes were kept holds
+    /// none, and its files read as `100644`.
+    #[serde(default = "regular_git_mode")]
+    pub mode: String,
+}
+
+fn regular_git_mode() -> String {
+    "100644".to_string()
+}
+
+impl TreeBlob {
+    /// The mode the file is written with ([`file_mode_of`]).
+    pub fn file_mode(&self) -> u32 {
+        file_mode_of(&self.mode)
+    }
+}
+
+/// The volume file mode of a tree entry's git mode: 0755 for `100755`,
+/// else 0644 (AEGIS ADR-036 Update `file-modes-2026-12-22`, M1).
+pub fn file_mode_of(git_mode: &str) -> u32 {
+    if git_mode == "100755" {
+        crate::domain::storage::EXECUTABLE_FILE_MODE
+    } else {
+        crate::domain::storage::REGULAR_FILE_MODE
+    }
+}
+
+/// A file of a run's tree as its start verified it: its bytes, and the mode
+/// the run's record holds for it (AEGIS ADR-147 Update
+/// `tree-modes-and-links-2026-12-22`, L4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedFile {
+    pub bytes: Vec<u8>,
+    pub mode: u32,
 }
 
 /// The trees a start names (C2): none, or exactly one entry of
@@ -363,12 +399,13 @@ pub fn build_source_refusal(
 
 /// The files of the run's tree a build reads (AEGIS ADR-174 D3): every
 /// blob the run's record names (C4), read back from its volume as `files`,
-/// refused unless it still hashes to that blob. A file the volume holds and
-/// the record does not name, written there by a later state, is left out.
+/// refused unless it still hashes to that blob, with the mode the record
+/// holds for it. A file the volume holds and the record does not name,
+/// written there by a later state, is left out.
 pub fn verified_tree_files(
     tree: &RunTree,
     mut files: std::collections::BTreeMap<String, Vec<u8>>,
-) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
+) -> Result<std::collections::BTreeMap<String, VerifiedFile>, String> {
     if tree.blobs.is_empty() {
         return Err(format!(
             "this run's tree {} names no file its start verified, so an image.build has no source",
@@ -390,7 +427,8 @@ pub fn verified_tree_files(
                 blob.path, blob.sha256
             ));
         }
-        verified.insert(blob.path.clone(), bytes);
+        let mode = blob.file_mode();
+        verified.insert(blob.path.clone(), VerifiedFile { bytes, mode });
     }
     Ok(verified)
 }
@@ -971,6 +1009,7 @@ spec:
                 blobs: vec![TreeBlob {
                     path: "docker/Dockerfile".to_string(),
                     sha256: sha256_hex(b"FROM scratch\n"),
+                    mode: "100755".to_string(),
                 }],
             }
         }
@@ -1019,6 +1058,10 @@ spec:
                 verified.keys().cloned().collect::<Vec<String>>(),
                 vec!["docker/Dockerfile".to_string()]
             );
+            // ITEM-1418: each file keeps the mode the run's record holds
+            // (AEGIS ADR-147 Update `tree-modes-and-links-2026-12-22`, L4).
+            assert_eq!(verified["docker/Dockerfile"].mode, 0o755);
+            assert_eq!(verified["docker/Dockerfile"].bytes, b"FROM scratch\n");
 
             let changed = BTreeMap::from([("docker/Dockerfile".to_string(), b"x".to_vec())]);
             let refused =
@@ -1034,6 +1077,20 @@ spec:
                 ..run_tree(Some(1), None)
             };
             assert!(verified_tree_files(&unverified, BTreeMap::new()).is_err());
+        }
+
+        /// ITEM-1418: a run recorded before modes were kept reads each file
+        /// as 0644 (AEGIS ADR-147 Update `tree-modes-and-links-2026-12-22`).
+        #[test]
+        fn a_recorded_blob_without_a_mode_is_a_regular_file() {
+            let recorded = serde_json::json!({ "path": "a", "sha256": "b" });
+            let blob: TreeBlob = serde_json::from_value(recorded).unwrap();
+            assert_eq!((blob.mode.as_str(), blob.file_mode()), ("100644", 0o644));
+            let executable = TreeBlob {
+                mode: "100755".to_string(),
+                ..blob
+            };
+            assert_eq!(executable.file_mode(), 0o755);
         }
     }
 }

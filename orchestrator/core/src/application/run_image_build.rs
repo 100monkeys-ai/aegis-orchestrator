@@ -30,6 +30,7 @@ use crate::application::run_container_step::StepNetworks;
 use crate::domain::image_build::{admit_build, check_pinned_from, BuildOutput, EngineMode};
 use crate::domain::network_policy::NetworkPolicy;
 use crate::domain::node_config::ImageBuildsConfig;
+use crate::domain::run_tree::VerifiedFile;
 use crate::domain::runtime::RunEndpoint;
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{image_build_refusal, ImageBuildSource, StateName};
@@ -175,7 +176,7 @@ impl SourceCheckout {
     /// source is refused, and nothing written is kept.
     pub async fn written(
         run: uuid::Uuid,
-        files: BTreeMap<String, Vec<u8>>,
+        files: BTreeMap<String, VerifiedFile>,
     ) -> Result<Self, String> {
         let name = format!("aegis-image-build-{run}-{}", uuid::Uuid::new_v4());
         let root = std::env::temp_dir().join(name);
@@ -183,7 +184,7 @@ impl SourceCheckout {
         tokio::fs::create_dir_all(&root)
             .await
             .map_err(|e| format!("the source could not be written: {e}"))?;
-        for (path, bytes) in files {
+        for (path, file) in files {
             if !stays_inside(&path) {
                 return Err(format!(
                     "the source names the path '{path}', which does not stay inside it"
@@ -195,9 +196,18 @@ impl SourceCheckout {
                     .await
                     .map_err(|e| format!("the source could not be written at '{path}': {e}"))?;
             }
-            tokio::fs::write(&at, bytes)
+            tokio::fs::write(&at, file.bytes)
                 .await
                 .map_err(|e| format!("the source could not be written at '{path}': {e}"))?;
+            // The file keeps the mode the run's tree holds it with (AEGIS
+            // ADR-147 Update `tree-modes-and-links-2026-12-22`, L4).
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tokio::fs::set_permissions(&at, std::fs::Permissions::from_mode(file.mode))
+                    .await
+                    .map_err(|e| format!("the source could not be written at '{path}': {e}"))?;
+            }
         }
         Ok(Self {
             root,
@@ -1077,11 +1087,18 @@ mod tests {
         assert!(output.log.contains("exit status 1"));
     }
 
+    fn file(bytes: &[u8], mode: u32) -> VerifiedFile {
+        VerifiedFile {
+            bytes: bytes.to_vec(),
+            mode,
+        }
+    }
+
     #[tokio::test]
     async fn a_checkout_is_written_from_the_runs_files_and_removed_when_dropped() {
         let files = BTreeMap::from([
-            ("docker/Dockerfile".to_string(), b"FROM scratch\n".to_vec()),
-            ("README.md".to_string(), b"app".to_vec()),
+            ("docker/Dockerfile".to_string(), file(b"FROM scratch\n", 0o644)),
+            ("README.md".to_string(), file(b"app", 0o644)),
         ]);
         let checkout = SourceCheckout::written(uuid::Uuid::nil(), files)
             .await
@@ -1095,12 +1112,36 @@ mod tests {
         drop(checkout);
         assert!(!root.exists(), "{} was left behind", root.display());
 
-        let climbing = BTreeMap::from([("../escape".to_string(), Vec::new())]);
+        let climbing = BTreeMap::from([("../escape".to_string(), file(b"", 0o644))]);
         let refused = SourceCheckout::written(uuid::Uuid::nil(), climbing)
             .await
             .err()
             .expect("a path leaving the source is refused");
         assert!(refused.contains("../escape"), "{refused}");
+    }
+
+    /// ITEM-1418: a checkout writes each file with the mode the run's
+    /// record holds, so a build's executable script stays executable (AEGIS
+    /// ADR-147 Update `tree-modes-and-links-2026-12-22`, L4).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_checkout_writes_each_file_with_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let files = BTreeMap::from([
+            ("build.sh".to_string(), file(b"#!/bin/sh\n", 0o755)),
+            ("README.md".to_string(), file(b"app", 0o644)),
+        ]);
+        let checkout = SourceCheckout::written(uuid::Uuid::nil(), files)
+            .await
+            .expect("written");
+        let mode = |path: &str| {
+            std::fs::metadata(checkout.root.join(path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!((mode("build.sh"), mode("README.md")), (0o755, 0o644));
     }
 
     #[test]

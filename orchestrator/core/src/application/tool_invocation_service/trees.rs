@@ -45,9 +45,9 @@ use crate::domain::execution_token::{
 };
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::run_tree::{
-    blob_mismatch, lane_in_conflict, lane_moved, lane_not_open, parse_run_trees, sha256_hex,
-    unified_diff, FileChange, RunTree, RunTreeError, RunTrees, TreeBlob, RUN_HOLDS_NO_TREE,
-    TREES_INPUT_KEY,
+    blob_mismatch, file_mode_of, lane_in_conflict, lane_moved, lane_not_open, parse_run_trees,
+    sha256_hex, unified_diff, FileChange, RunTree, RunTreeError, RunTrees, TreeBlob,
+    RUN_HOLDS_NO_TREE, TREES_INPUT_KEY,
 };
 use crate::domain::seal_session::{CallerAnswer, SealSessionError};
 use crate::domain::secrets::SensitiveString;
@@ -473,6 +473,13 @@ impl ManifestEntry {
         self.mode == "160000"
     }
 
+    /// A symbolic link (120000): its blob is its target, and the run's
+    /// volume holds what it names instead (AEGIS ADR-147 Update
+    /// `tree-modes-and-links-2026-12-22`, L2).
+    fn is_symlink(&self) -> bool {
+        self.mode == "120000"
+    }
+
     /// The entry as `trees.put` takes it.
     fn put_entry(&self, sha256: Option<&str>) -> Value {
         let mut entry = json!({ "path": self.path, "mode": self.mode });
@@ -506,6 +513,179 @@ fn inside_a_link(manifest: &[ManifestEntry], path: &str) -> bool {
         path.strip_prefix(link.path.as_str())
             .is_some_and(|rest| rest.starts_with('/'))
     })
+}
+
+/// The workspace whose blobs hold `entry`: the run tree's own, or the one
+/// the reference of the submodule link it lies under names (ITEM-1112).
+fn entry_workspace<'a>(
+    manifest: &'a [ManifestEntry],
+    tree_workspace: &'a str,
+    entry: &ManifestEntry,
+) -> Result<&'a str, RunTreeError> {
+    let Some(within) = &entry.within else {
+        return Ok(tree_workspace);
+    };
+    manifest
+        .iter()
+        .find(|link| link.is_link() && &link.path == within)
+        .and_then(|link| link.reference.as_deref())
+        .and_then(reference_workspace)
+        .ok_or_else(|| {
+            RunTreeError::Refused(format!(
+                "the tree's file '{}' is under the submodule link '{within}', which names no tree:<workspace>/<path>@<cut> reference",
+                entry.path
+            ))
+        })
+}
+
+/// The most links one path is followed through, as Linux's `MAXSYMLINKS`.
+const MAX_LINKS: usize = 40;
+
+/// The tree path that the link at `link`, whose target is `target`, names:
+/// the target resolved against the link's directory. `None` when it leaves
+/// the tree: an absolute target, or `..` above the tree's root.
+fn link_target(link: &str, target: &str) -> Option<String> {
+    if target.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = link.split('/').collect();
+    parts.pop();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// `path` under `dir`, either of them empty.
+fn joined(dir: &str, path: &str) -> String {
+    match (dir.is_empty(), path.is_empty()) {
+        (true, _) => path.to_string(),
+        (_, true) => dir.to_string(),
+        _ => format!("{dir}/{path}"),
+    }
+}
+
+/// What the link `link` stands for in `manifest` (AEGIS ADR-147 Update
+/// `tree-modes-and-links-2026-12-22`, L2, L3): each file it is written as,
+/// by its path under the link's own (empty for the link itself), with the
+/// entry whose bytes and mode it takes. `targets` holds each link's target
+/// and `followed` the links on the way to this one. A link that leaves the
+/// tree, names nothing in it, or loops is refused, naming it and its
+/// target.
+fn follow_link<'a>(
+    manifest: &'a [ManifestEntry],
+    targets: &BTreeMap<String, String>,
+    link: &ManifestEntry,
+    followed: &mut Vec<String>,
+) -> Result<Vec<(String, &'a ManifestEntry)>, RunTreeError> {
+    let target = targets
+        .get(&link.path)
+        .map(String::as_str)
+        .unwrap_or_default();
+    let refused = |why: &str| {
+        RunTreeError::Refused(format!(
+            "the tree's link '{}' points at '{target}', which {why}",
+            link.path
+        ))
+    };
+    if followed.contains(&link.path) || followed.len() >= MAX_LINKS {
+        return Err(refused("loops"));
+    }
+    let Some(named) = link_target(&link.path, target) else {
+        return Err(refused("leaves the tree"));
+    };
+    followed.push(link.path.clone());
+    let mut files = Vec::new();
+    match manifest.iter().find(|e| e.path == named) {
+        Some(entry) if entry.is_file() => files.push((String::new(), entry)),
+        Some(entry) if entry.is_symlink() => {
+            files = follow_link(manifest, targets, entry, followed)?;
+        }
+        Some(_) => return Err(refused("is a submodule link")),
+        None => {
+            let under = format!("{named}/");
+            for entry in manifest {
+                let Some(rest) = entry.path.strip_prefix(&under) else {
+                    continue;
+                };
+                if entry.is_file() {
+                    files.push((rest.to_string(), entry));
+                } else if entry.is_symlink() {
+                    for (below, file) in follow_link(manifest, targets, entry, followed)? {
+                        files.push((joined(rest, &below), file));
+                    }
+                }
+            }
+        }
+    }
+    followed.pop();
+    if files.is_empty() {
+        return Err(refused("names nothing in the tree"));
+    }
+    Ok(files)
+}
+
+/// Each file the run's tree is written as, by its path in the volume, with
+/// the entry whose bytes and mode it takes: every file of `manifest` at its
+/// own path, and every link dereferenced (AEGIS ADR-147 Update
+/// `tree-modes-and-links-2026-12-22`, L1 to L3).
+fn tree_files<'a>(
+    manifest: &'a [ManifestEntry],
+    targets: &BTreeMap<String, String>,
+) -> Result<Vec<(String, &'a ManifestEntry)>, RunTreeError> {
+    let mut files = Vec::new();
+    for entry in manifest {
+        if entry.is_file() {
+            files.push((entry.path.clone(), entry));
+        } else if entry.is_symlink() {
+            for (under, file) in follow_link(manifest, targets, entry, &mut Vec::new())? {
+                files.push((joined(&entry.path, &under), file));
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Whether `path` is one of `manifest`'s symlinks or lies under one: a path
+/// materialize wrote by dereferencing the link (AEGIS ADR-147 Update
+/// `tree-modes-and-links-2026-12-22`, L2).
+fn at_a_symlink(manifest: &[ManifestEntry], path: &str) -> bool {
+    manifest.iter().filter(|e| e.is_symlink()).any(|link| {
+        let rest = path.strip_prefix(link.path.as_str());
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// The paths of `files` that are a link's dereferenced copy still holding
+/// what the run's start wrote there: the link's, not the run's change.
+fn link_copies(
+    manifest: &[ManifestEntry],
+    tree: &RunTree,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> std::collections::BTreeSet<String> {
+    let mut copies = std::collections::BTreeSet::new();
+    for (path, bytes) in files {
+        let wrote = tree.blobs.iter().find(|blob| &blob.path == path);
+        if at_a_symlink(manifest, path) && wrote.is_some_and(|b| b.sha256 == sha256_hex(bytes)) {
+            copies.insert(path.clone());
+        }
+    }
+    copies
+}
+
+/// The sentence a run's write is refused with when it changed a link's
+/// dereferenced copy: the link is the tree's, and its target is the file
+/// to change (AEGIS ADR-147 Update `tree-modes-and-links-2026-12-22`, L2).
+fn link_changed(path: &str) -> String {
+    format!(
+        "the run changed '{path}', which its tree holds as a link; change the file the link points at instead"
+    )
 }
 
 /// A run's tree as its own steps act on it.
@@ -669,8 +849,14 @@ async fn read_file(storage: &dyn StorageProvider, path: &str) -> Result<Vec<u8>,
     read.map(|()| bytes)
 }
 
-/// Write `bytes` as the file `path`, its parent directories made first.
-async fn write_file(storage: &dyn StorageProvider, path: &str, bytes: &[u8]) -> Result<(), String> {
+/// Write `bytes` as the file `path` with `mode`, its parent directories
+/// made first.
+async fn write_file(
+    storage: &dyn StorageProvider,
+    path: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), String> {
     if let Some((parent, _)) = path.rsplit_once('/') {
         // A directory that already exists is answered as an error by some
         // providers; the file's creation says whether the path is usable.
@@ -678,7 +864,7 @@ async fn write_file(storage: &dyn StorageProvider, path: &str, bytes: &[u8]) -> 
     }
     let failed =
         |e: crate::domain::storage::StorageError| format!("'{path}' could not be written: {e}");
-    let handle = storage.create_file(path, 0o644).await.map_err(failed)?;
+    let handle = storage.create_file(path, mode).await.map_err(failed)?;
     let written = storage.write_at(&handle, 0, bytes).await;
     let _ = storage.close_file(&handle).await;
     written.map(|_| ()).map_err(failed)
@@ -1106,43 +1292,46 @@ impl ToolInvocationService {
             })?;
             let root = volume_root(&volume).map_err(RunTreeError::Failed)?;
             let storage = self.fsal.storage_provider().as_ref();
+            // Each link's target, read from its blob and verified as a
+            // file's is (AEGIS ADR-147 Update
+            // `tree-modes-and-links-2026-12-22`, L2).
+            let mut targets = BTreeMap::new();
+            for link in manifest.iter().filter(|e| e.is_symlink()) {
+                let Some(expected) = link.sha256.as_deref() else {
+                    continue;
+                };
+                let workspace = entry_workspace(&manifest, &tree.workspace, link)?;
+                let bytes = self
+                    .verified_blob(run, tenant_id, acting, workspace, &link.path, expected)
+                    .await?;
+                targets.insert(
+                    link.path.clone(),
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                );
+            }
+            // Every file at its own path and every link as what it names,
+            // each with its mode (L1 to L3).
             let mut blobs = Vec::new();
-            for entry in manifest.iter().filter(|e| e.is_file()) {
+            for (path, entry) in tree_files(&manifest, &targets)? {
                 let Some(expected) = entry.sha256.as_deref() else {
                     continue;
                 };
-                let workspace = match &entry.within {
-                    None => tree.workspace.as_str(),
-                    Some(within) => manifest
-                        .iter()
-                        .find(|link| link.is_link() && &link.path == within)
-                        .and_then(|link| link.reference.as_deref())
-                        .and_then(reference_workspace)
-                        .ok_or_else(|| {
-                            RunTreeError::Refused(format!(
-                                "the tree's file '{}' is under the submodule link '{within}', which names no tree:<workspace>/<path>@<cut> reference",
-                                entry.path
-                            ))
-                        })?,
-                };
+                let workspace = entry_workspace(&manifest, &tree.workspace, entry)?;
                 let bytes = self
-                    .blob_bytes(run, tenant_id, acting, workspace, expected)
-                    .await
-                    .map_err(refused_or_failed)?;
-                let actual = sha256_hex(&bytes);
-                if actual != expected {
-                    return Err(RunTreeError::Refused(blob_mismatch(
-                        &entry.path,
-                        expected,
-                        &actual,
-                    )));
-                }
-                write_file(storage, &format!("{root}/{}", entry.path), &bytes)
-                    .await
-                    .map_err(RunTreeError::Failed)?;
+                    .verified_blob(run, tenant_id, acting, workspace, &entry.path, expected)
+                    .await?;
+                write_file(
+                    storage,
+                    &format!("{root}/{path}"),
+                    &bytes,
+                    file_mode_of(&entry.mode),
+                )
+                .await
+                .map_err(RunTreeError::Failed)?;
                 blobs.push(TreeBlob {
-                    path: entry.path.clone(),
-                    sha256: actual,
+                    path,
+                    sha256: expected.to_string(),
+                    mode: entry.mode.clone(),
                 });
             }
             // AEGIS ADR-149 C2: the lane read is the composition pinned
@@ -1168,6 +1357,31 @@ impl ToolInvocationService {
             }
         }
         filled
+    }
+
+    /// The bytes of the blob `expected` of the tree's entry `path`, read in
+    /// `workspace` and verified against that SHA-256 (C4).
+    async fn verified_blob(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        acting: &GatewayActing,
+        workspace: &str,
+        path: &str,
+        expected: &str,
+    ) -> Result<Vec<u8>, RunTreeError> {
+        let bytes = self
+            .blob_bytes(run, tenant_id, acting, workspace, expected)
+            .await
+            .map_err(|e| match step_refusal(&e) {
+                Some(sentence) => RunTreeError::Refused(sentence),
+                None => RunTreeError::Failed(format!("materializing the run's tree failed: {e}")),
+            })?;
+        let actual = sha256_hex(&bytes);
+        if actual != expected {
+            return Err(RunTreeError::Refused(blob_mismatch(path, expected, &actual)));
+        }
+        Ok(bytes)
     }
 
     /// The tree the workflow run `run` holds, read from its record in
@@ -1578,6 +1792,9 @@ impl ToolInvocationService {
         };
         let mut files = self.files_of(Self::volume_of(tree)?).await?;
         files.retain(|path, _| !inside_a_link(&manifest, path));
+        // A link's copy holding what the start wrote is the link's (L2).
+        let copies = link_copies(&manifest, &tree.tree, &files);
+        files.retain(|path, _| !copies.contains(path));
         let before: BTreeMap<&str, &ManifestEntry> = manifest
             .iter()
             .filter(|e| e.is_file())
@@ -1640,6 +1857,14 @@ impl ToolInvocationService {
         // SCM R3.13).
         let mut files = self.files_of(Self::volume_of(tree)?).await?;
         files.retain(|path, _| !inside_a_link(&manifest, path));
+        // A link's dereferenced copy is the link's, kept as the revision
+        // has it; a run that changed one is refused (AEGIS ADR-147 Update
+        // `tree-modes-and-links-2026-12-22`, L2).
+        let copies = link_copies(&manifest, &tree.tree, &files);
+        files.retain(|path, _| !copies.contains(path));
+        if let Some(path) = files.keys().find(|path| at_a_symlink(&manifest, path)) {
+            return Ok(Ok(Some(link_changed(path))));
+        }
         let by_path: BTreeMap<&str, &ManifestEntry> =
             manifest.iter().map(|e| (e.path.as_str(), e)).collect();
         let mut entries: BTreeMap<String, Value> = BTreeMap::new();
@@ -2888,6 +3113,104 @@ mod tests {
         .unwrap_err();
         assert_eq!(remote_tool_error(&error), Some("Lane x has 1 conflict(s)"));
         assert_eq!(tool_answer(json!({ "a": 1 })).unwrap(), json!({ "a": 1 }));
+    }
+
+    fn entry(path: &str, mode: &str) -> ManifestEntry {
+        let entry = json!({ "path": path, "mode": mode });
+        serde_json::from_value(entry).unwrap()
+    }
+
+    /// ITEM-1418: a link's target is resolved against the link's directory;
+    /// one that is absolute or climbs above the tree's root leaves the tree.
+    #[test]
+    fn a_links_target_is_resolved_against_its_directory() {
+        for (link, target, named) in [
+            ("CLAUDE.md", "AGENTS.md", Some("AGENTS.md")),
+            ("docs/run", "../scripts/./run.sh", Some("scripts/run.sh")),
+            ("a/b/c", "../../d", Some("d")),
+            ("escape", "../etc/passwd", None),
+            ("a/escape", "../../etc", None),
+            ("abs", "/etc/passwd", None),
+        ] {
+            assert_eq!(
+                link_target(link, target).as_deref(),
+                named,
+                "{link} -> {target}"
+            );
+        }
+    }
+
+    /// ITEM-1418: each file is written at its own path and each link as
+    /// what it names in the tree: a file, a link to a file, or a directory
+    /// whose files go under the link's path; a submodule link is neither
+    /// (AEGIS ADR-147 Update `tree-modes-and-links-2026-12-22`, L2).
+    #[test]
+    fn a_tree_is_written_as_its_files_and_its_links_dereferenced() {
+        let manifest = vec![
+            entry("AGENTS.md", "100644"),
+            entry("CLAUDE.md", "120000"),
+            entry("bin/run.sh", "100755"),
+            entry("run", "120000"),
+            entry("again", "120000"),
+            entry("tools", "120000"),
+            entry("vendor/proto", "160000"),
+        ];
+        let targets = BTreeMap::from([
+            ("CLAUDE.md".to_string(), "AGENTS.md".to_string()),
+            ("run".to_string(), "bin/run.sh".to_string()),
+            ("again".to_string(), "run".to_string()),
+            ("tools".to_string(), "./bin".to_string()),
+        ]);
+
+        let files = tree_files(&manifest, &targets).unwrap();
+        let written: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, entry)| (path.as_str(), entry.path.as_str()))
+            .collect();
+
+        assert_eq!(
+            written,
+            vec![
+                ("AGENTS.md", "AGENTS.md"),
+                ("CLAUDE.md", "AGENTS.md"),
+                ("bin/run.sh", "bin/run.sh"),
+                ("run", "bin/run.sh"),
+                ("again", "bin/run.sh"),
+                ("tools/run.sh", "bin/run.sh"),
+            ]
+        );
+    }
+
+    fn refusal(links: &[(&str, &str)]) -> String {
+        let mut manifest = vec![entry("README.md", "100644")];
+        manifest.extend(links.iter().map(|(link, _)| entry(link, "120000")));
+        let targets: BTreeMap<String, String> = links
+            .iter()
+            .map(|(link, target)| (link.to_string(), target.to_string()))
+            .collect();
+        match tree_files(&manifest, &targets) {
+            Err(RunTreeError::Refused(sentence)) => sentence,
+            other => panic!("{links:?} was not refused: {other:?}"),
+        }
+    }
+
+    /// ITEM-1418: a link that leaves the tree, names nothing in it, or
+    /// loops is refused with a sentence naming the link and its target
+    /// (AEGIS ADR-147 Update `tree-modes-and-links-2026-12-22`, L3).
+    #[test]
+    fn a_link_leaving_the_tree_dangling_or_looping_is_refused() {
+        assert_eq!(
+            refusal(&[("up", "../README.md")]),
+            "the tree's link 'up' points at '../README.md', which leaves the tree"
+        );
+        assert_eq!(
+            refusal(&[("gone", "missing.md")]),
+            "the tree's link 'gone' points at 'missing.md', which names nothing in the tree"
+        );
+        assert_eq!(
+            refusal(&[("a", "b"), ("b", "a")]),
+            "the tree's link 'a' points at 'b', which loops"
+        );
     }
 
     #[test]

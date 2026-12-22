@@ -411,7 +411,11 @@ async fn a_run_reaches_analyze_with_its_tree_materialized_from_the_recorded_revi
     assert_eq!(tree["revision"].as_i64(), Some(REVISION));
     assert_eq!(
         tree["blobs"],
-        json!([{ "path": "README.md", "sha256": sha256_hex(README_BEFORE.as_bytes()) }]),
+        json!([{
+            "path": "README.md",
+            "sha256": sha256_hex(README_BEFORE.as_bytes()),
+            "mode": "100644"
+        }]),
         "AEGIS ADR-147 C4: the run's record does not quote the blob refs it materialized"
     );
     let volume = tree["volume_id"]
@@ -1580,10 +1584,174 @@ async fn a_runs_tree_holds_each_submodules_files_at_the_commit_its_tree_pins() {
             .as_array()
             .is_some_and(|blobs| blobs.contains(&json!({
                 "path": PROTO_FILE,
-                "sha256": sha256_hex(PROTO_BYTES.as_bytes())
+                "sha256": sha256_hex(PROTO_BYTES.as_bytes()),
+                "mode": "100644"
             }))),
         "AEGIS ADR-147 C4: the run's record does not quote the submodule's blob: {}",
         tree["blobs"]
+    );
+}
+
+/// `trees.materialize` and `blobs.get` of a tree holding `entries`, each
+/// `(path, mode, bytes)`; a link's bytes are its target (ITEM-1418).
+fn tree_of(entries: &[(&str, &str, &str)]) -> (Answer, Answer) {
+    let listed: Vec<Value> = entries
+        .iter()
+        .map(|(path, mode, bytes)| {
+            json!({
+                "path": path,
+                "mode": mode,
+                "size": bytes.len(),
+                "sha256": sha256_hex(bytes.as_bytes()),
+                "url": null
+            })
+        })
+        .collect();
+    let mut answer = materialized();
+    answer["entries"] = json!(listed);
+    let blobs: HashMap<String, String> = entries
+        .iter()
+        .map(|(_, _, bytes)| (sha256_hex(bytes.as_bytes()), bytes.to_string()))
+        .collect();
+    (
+        Answer::Result(answer),
+        Answer::by(move |args| {
+            let sha = args["sha256"].as_str().unwrap_or_default();
+            match blobs.get(sha) {
+                Some(bytes) => Answer::Result(blob_part(bytes)),
+                None => Answer::RemoteError(format!("No blob {sha}.")),
+            }
+        }),
+    )
+}
+
+/// The run's persisted tree, and its volume's root on this node's disk.
+async fn tree_volume(started: &Started) -> (Value, std::path::PathBuf) {
+    let run = ExecutionId(run_of(started));
+    let persisted = started
+        .executions
+        .find_by_id_for_tenant(&started.tenant, run)
+        .await
+        .unwrap()
+        .expect("the run was persisted");
+    let tree = persisted.input["trees"][0].clone();
+    let volume = tree["volume_id"]
+        .as_str()
+        .and_then(|v| uuid::Uuid::parse_str(v).ok())
+        .map(VolumeId)
+        .expect("the run's tree names its volume");
+    let volume = started
+        .volumes
+        .find_by_id(volume)
+        .await
+        .unwrap()
+        .expect("the run's tree volume exists");
+    let aegis_orchestrator_core::domain::volume::VolumeBackend::HostPath { path } = &volume.backend
+    else {
+        panic!("the run's tree volume is not on this node's disk: {volume:?}");
+    };
+    let root = started
+        ._dirs
+        .path()
+        .join("fsal")
+        .join(path.strip_prefix("/").unwrap_or(path));
+    (tree, root)
+}
+
+/// ITEM-1418: a run's tree holds each file with its tree's mode, 100755 as
+/// 0755 and 100644 as 0644, and each link whose target is in the tree as
+/// that target's bytes and mode; the run's record keeps each mode (AEGIS
+/// ADR-147 Update `tree-modes-and-links-2026-12-22`, L1, L2).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_runs_tree_holds_its_files_modes_and_its_links_dereferenced() {
+    use std::os::unix::fs::PermissionsExt;
+    const RUN_SH: &str = "#!/bin/sh\necho ok\n";
+    let (materialize, blobs) = tree_of(&[
+        ("README.md", "100644", README_BEFORE),
+        ("scripts/run.sh", "100755", RUN_SH),
+        ("CLAUDE.md", "120000", "README.md"),
+        ("docs/run", "120000", "../scripts/run.sh"),
+    ]);
+    let started = start_answering(README_BEFORE, |answers| {
+        answers.insert("trees.materialize".to_string(), materialize);
+        answers.insert("blobs.get".to_string(), blobs);
+    })
+    .await;
+    let (tree, root) = tree_volume(&started).await;
+
+    let mode = |path: &str| {
+        std::fs::metadata(root.join(path))
+            .map(|m| m.permissions().mode() & 0o777)
+            .ok()
+    };
+    assert_eq!(
+        mode("scripts/run.sh"),
+        Some(0o755),
+        "run.sh is not executable"
+    );
+    assert_eq!(mode("README.md"), Some(0o644));
+    assert_eq!(
+        std::fs::read_to_string(root.join("CLAUDE.md"))
+            .ok()
+            .as_deref(),
+        Some(README_BEFORE),
+        "the link CLAUDE.md does not hold its target's bytes"
+    );
+    assert_eq!(mode("CLAUDE.md"), Some(0o644));
+    assert_eq!(
+        std::fs::read_to_string(root.join("docs/run"))
+            .ok()
+            .as_deref(),
+        Some(RUN_SH),
+        "the link docs/run does not hold its target's bytes"
+    );
+    assert_eq!(
+        mode("docs/run"),
+        Some(0o755),
+        "docs/run does not keep its target's mode"
+    );
+    let blobs = tree["blobs"].as_array().cloned().unwrap_or_default();
+    for (path, sha, mode) in [
+        ("scripts/run.sh", sha256_hex(RUN_SH.as_bytes()), "100755"),
+        ("docs/run", sha256_hex(RUN_SH.as_bytes()), "100755"),
+        ("CLAUDE.md", sha256_hex(README_BEFORE.as_bytes()), "100644"),
+    ] {
+        assert!(
+            blobs.contains(&json!({ "path": path, "sha256": sha, "mode": mode })),
+            "the run's record does not keep {path} as {mode}: {blobs:?}"
+        );
+    }
+}
+
+/// ITEM-1418: a link whose target leaves the tree refuses the start with a
+/// sentence naming the link and its target, before the run reaches
+/// Temporal (AEGIS ADR-147 Update `tree-modes-and-links-2026-12-22`, L3).
+#[tokio::test]
+async fn a_link_leaving_the_tree_refuses_the_start_naming_it_and_its_target() {
+    let (materialize, blobs) = tree_of(&[
+        ("README.md", "100644", README_BEFORE),
+        ("escape", "120000", "../../etc/passwd"),
+    ]);
+    let started = start_answering(README_BEFORE, |answers| {
+        answers.insert("trees.materialize".to_string(), materialize);
+        answers.insert("blobs.get".to_string(), blobs);
+    })
+    .await;
+
+    let Err(refusal) = &started.answer else {
+        panic!("a link leaving the tree was materialized");
+    };
+    let text = refusal.to_string();
+    assert!(
+        text.contains("'escape'")
+            && text.contains("'../../etc/passwd'")
+            && text.contains("leaves the tree"),
+        "the refusal does not name the link and its target: {text}"
+    );
+    assert!(
+        started.temporal.is_empty(),
+        "a refused start reached Temporal"
     );
 }
 
