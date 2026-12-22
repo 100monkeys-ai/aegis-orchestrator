@@ -1780,8 +1780,8 @@ impl AegisRuntime for AegisRuntimeService {
         };
         let volume_id = crate::domain::volume::VolumeId::from_string(&req.volume_id)
             .map_err(|e| Status::invalid_argument(format!("Invalid volume_id: {e}")))?;
-        let workflow_execution_id = uuid::Uuid::parse_str(&req.workflow_execution_id)
-            .map_err(|e| {
+        let workflow_execution_id =
+            uuid::Uuid::parse_str(&req.workflow_execution_id).map_err(|e| {
                 Status::invalid_argument(format!("Invalid workflow_execution_id UUID: {e}"))
             })?;
         let volume = volume_service

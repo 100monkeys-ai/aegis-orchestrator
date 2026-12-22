@@ -897,7 +897,8 @@ mod prod_handler_stubs {
         async fn count_pending_challenges(
             &self,
             _node_id: &NodeId,
-        ) -> anyhow::Result<aegis_orchestrator_core::domain::cluster::PendingChallengeCounts> {
+        ) -> anyhow::Result<aegis_orchestrator_core::domain::cluster::PendingChallengeCounts>
+        {
             unimplemented!("test stub")
         }
     }
@@ -1695,13 +1696,16 @@ mod node_role_mapping_stubs {
         async fn count_pending_challenges(
             &self,
             node_id: &NodeId,
-        ) -> anyhow::Result<aegis_orchestrator_core::domain::cluster::PendingChallengeCounts> {
+        ) -> anyhow::Result<aegis_orchestrator_core::domain::cluster::PendingChallengeCounts>
+        {
             let saved = self.saved.lock();
             let live = saved.values().filter(|c| !c.is_expired());
-            Ok(aegis_orchestrator_core::domain::cluster::PendingChallengeCounts {
-                for_node: live.clone().filter(|c| &c.node_id == node_id).count() as u64,
-                total: live.count() as u64,
-            })
+            Ok(
+                aegis_orchestrator_core::domain::cluster::PendingChallengeCounts {
+                    for_node: live.clone().filter(|c| &c.node_id == node_id).count() as u64,
+                    total: live.count() as u64,
+                },
+            )
         }
     }
 

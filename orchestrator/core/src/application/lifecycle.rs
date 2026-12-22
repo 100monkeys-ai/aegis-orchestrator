@@ -982,7 +982,9 @@ spec:
             .deploy_agent_for_tenant(&alice, both, false, AgentScope::Tenant, None)
             .await
         {
-            Err(e) if e.to_string().starts_with("spec.runtime: cannot specify both") => {}
+            Err(e)
+                if e.to_string()
+                    .starts_with("spec.runtime: cannot specify both") => {}
             other => complaints.push(format!("create answered {other:?}")),
         }
         if svc
@@ -1009,7 +1011,9 @@ spec:
         unqualified.spec.runtime.version = None;
         unqualified.spec.runtime.image = Some("myimage:latest".to_string());
         match svc.update_agent_for_tenant(&alice, id, unqualified).await {
-            Err(e) if e.to_string().starts_with("spec.runtime: image must be fully-qualified") => {}
+            Err(e)
+                if e.to_string()
+                    .starts_with("spec.runtime: image must be fully-qualified") => {}
             other => complaints.push(format!("update answered {other:?}")),
         }
         let kept = svc.get_agent_for_tenant(&alice, id).await.expect("get ok");

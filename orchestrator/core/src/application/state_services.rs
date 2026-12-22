@@ -576,7 +576,12 @@ mod tests {
             .await
             .expect("the services start");
 
-        assert_eq!(services.stop(run, &TenantId::consumer(), &test_state()).await, 2);
+        assert_eq!(
+            services
+                .stop(run, &TenantId::consumer(), &test_state())
+                .await,
+            2
+        );
 
         assert_eq!(
             *containers.removed.lock(),
@@ -585,7 +590,9 @@ mod tests {
         assert_eq!(networks.released.lock().len(), 2);
         assert!(services.peers().of(run, &test_state()).is_empty());
         assert_eq!(
-            services.stop(run, &TenantId::consumer(), &test_state()).await,
+            services
+                .stop(run, &TenantId::consumer(), &test_state())
+                .await,
             0,
             "a second stop is a no-op"
         );

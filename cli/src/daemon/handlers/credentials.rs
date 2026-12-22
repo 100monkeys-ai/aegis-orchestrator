@@ -4562,10 +4562,8 @@ mod oauth_callback_answer_tests {
     /// provider still answers 202 pending.
     #[tokio::test]
     async fn a_device_poll_for_another_persons_flow_answers_403() {
-        let response = super::device_poll_answer(
-            Err(CredentialError::OAuthStateNotOwned.into()),
-            "google",
-        );
+        let response =
+            super::device_poll_answer(Err(CredentialError::OAuthStateNotOwned.into()), "google");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
             .await

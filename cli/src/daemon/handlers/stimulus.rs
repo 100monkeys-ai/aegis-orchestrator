@@ -267,7 +267,14 @@ pub(crate) async fn ingest_stimulus_handler(
     workspace: Option<axum::extract::Extension<aegis_orchestrator_core::domain::tenant::TenantId>>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    ingest_stimulus(&state.stimulus_router, scope_guard, identity, workspace, body).await
+    ingest_stimulus(
+        &state.stimulus_router,
+        scope_guard,
+        identity,
+        workspace,
+        body,
+    )
+    .await
 }
 
 /// [`ingest_stimulus_handler`]'s answer over the stimulus router alone, so a
@@ -893,11 +900,15 @@ mod request_auth_tests {
 
         let (status, _) = send(&base, &post, "/v1/stimuli", &stimulus(), None).await;
         if status != 401 {
-            complaints.push(format!("no Authorization header answered {status}, not 401"));
+            complaints.push(format!(
+                "no Authorization header answered {status}, not 401"
+            ));
         }
         let (status, _) = send(&base, &post, "/v1/stimuli", &stimulus(), Some("forged")).await;
         if status != 401 {
-            complaints.push(format!("a token that does not validate answered {status}, not 401"));
+            complaints.push(format!(
+                "a token that does not validate answered {status}, not 401"
+            ));
         }
         let (status, body) = send(&base, &post, "/v1/stimuli", &stimulus(), Some("reader")).await;
         if status != 403 || body["error"] != "insufficient_scope" {

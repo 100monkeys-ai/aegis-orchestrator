@@ -3894,10 +3894,19 @@ mod tests {
         assert!(!is_push_event(WebhookProvider::GitHub, Some("issues")));
         assert!(!is_push_event(WebhookProvider::GitHub, None));
         assert!(is_push_event(WebhookProvider::GitLab, Some("Push Hook")));
-        assert!(!is_push_event(WebhookProvider::GitLab, Some("Merge Request Hook")));
-        assert!(is_push_event(WebhookProvider::Bitbucket, Some("repo:refs_changed")));
+        assert!(!is_push_event(
+            WebhookProvider::GitLab,
+            Some("Merge Request Hook")
+        ));
+        assert!(is_push_event(
+            WebhookProvider::Bitbucket,
+            Some("repo:refs_changed")
+        ));
         assert!(is_push_event(WebhookProvider::Bitbucket, Some("repo:push")));
-        assert!(!is_push_event(WebhookProvider::Bitbucket, Some("pr:opened")));
+        assert!(!is_push_event(
+            WebhookProvider::Bitbucket,
+            Some("pr:opened")
+        ));
     }
 
     fn gh_signature(secret: &[u8], body: &[u8]) -> String {
