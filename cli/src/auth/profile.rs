@@ -120,43 +120,77 @@ pub fn save_store(store: &AuthStore) -> Result<()> {
     Ok(())
 }
 
-fn encryption_key() -> [u8; 32] {
+/// What to do when no key protects the store (DEC-93 clause 3).
+const NO_KEY: &str = "No key protects ~/.aegis/auth.json: the system keyring holds none and \
+     cannot store one, and AEGIS_AUTH_KEY is not set. Set AEGIS_AUTH_KEY (or use AEGIS_KEY), \
+     then run 'aegis auth login' again.";
+
+/// The store's key from its secret: the system keyring's, else
+/// `AEGIS_AUTH_KEY`'s. With neither there is no key (DEC-93 clause 3,
+/// aegis-architecture ITEM-9): a key derived from the host name or a constant
+/// let anyone who could read the file decrypt the session in it.
+fn key_from_sources(
+    keyring_secret: Option<String>,
+    env_secret: Option<String>,
+) -> Option<[u8; 32]> {
     use sha2::Digest;
 
-    // 1. Try system keyring
-    if let Ok(entry) = keyring::Entry::new("aegis-cli", "auth-store-key") {
-        if let Ok(stored) = entry.get_password() {
-            let hash = sha2::Sha256::digest(stored.as_bytes());
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&hash);
-            return key;
-        }
-    }
-
-    // 2. AEGIS_AUTH_KEY env var
-    if let Ok(val) = std::env::var("AEGIS_AUTH_KEY") {
-        let hash = sha2::Sha256::digest(val.as_bytes());
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&hash);
-        return key;
-    }
-
-    // 3. Machine-local fallback (HOSTNAME env var)
-    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "aegis-local".to_string());
-    let hash = sha2::Sha256::digest(format!("aegis-auth-{hostname}").as_bytes());
+    let secret = keyring_secret
+        .filter(|s| !s.is_empty())
+        .or(env_secret.filter(|s| !s.is_empty()))?;
+    let hash = sha2::Sha256::digest(secret.as_bytes());
     let mut key = [0u8; 32];
     key.copy_from_slice(&hash);
-    key
+    Some(key)
+}
+
+fn keyring_entry() -> Option<keyring::Entry> {
+    keyring::Entry::new("aegis-cli", "auth-store-key").ok()
+}
+
+/// The key the store is read with.
+fn encryption_key() -> Result<[u8; 32]> {
+    let stored = keyring_entry().and_then(|entry| entry.get_password().ok());
+    key_from_sources(stored, std::env::var("AEGIS_AUTH_KEY").ok())
+        .ok_or_else(|| anyhow::anyhow!(NO_KEY))
+}
+
+/// The key the store is written with: the one it is read with, else a random
+/// secret created now and kept in the system keyring.
+fn encryption_key_for_write() -> Result<[u8; 32]> {
+    use aes_gcm::aead::{rand_core::RngCore, OsRng};
+
+    if let Ok(key) = encryption_key() {
+        return Ok(key);
+    }
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let mut secret = String::with_capacity(64);
+    for byte in bytes {
+        secret.push_str(&format!("{byte:02x}"));
+    }
+    let entry = keyring_entry().ok_or_else(|| anyhow::anyhow!(NO_KEY))?;
+    entry
+        .set_password(&secret)
+        .map_err(|_| anyhow::anyhow!(NO_KEY))?;
+    key_from_sources(Some(secret), None).ok_or_else(|| anyhow::anyhow!(NO_KEY))
 }
 
 fn encrypt_store(plaintext: &[u8]) -> Result<Vec<u8>> {
+    seal_with(&encryption_key_for_write()?, plaintext)
+}
+
+fn decrypt_store(data: &[u8]) -> Result<Vec<u8>> {
+    open_with(&encryption_key()?, data)
+}
+
+fn seal_with(key_bytes: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>> {
     use aes_gcm::{
         aead::{rand_core::RngCore, Aead, KeyInit, OsRng},
         Aes256Gcm, Nonce,
     };
 
-    let key_bytes = encryption_key();
-    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+    let cipher = Aes256Gcm::new_from_slice(key_bytes)
         .map_err(|e| anyhow::anyhow!("Failed to init cipher: {e}"))?;
 
     let mut nonce_bytes = [0u8; 12];
@@ -172,7 +206,7 @@ fn encrypt_store(plaintext: &[u8]) -> Result<Vec<u8>> {
     Ok(result)
 }
 
-fn decrypt_store(data: &[u8]) -> Result<Vec<u8>> {
+fn open_with(key_bytes: &[u8; 32], data: &[u8]) -> Result<Vec<u8>> {
     use aes_gcm::{
         aead::{Aead, KeyInit},
         Aes256Gcm, Nonce,
@@ -182,13 +216,13 @@ fn decrypt_store(data: &[u8]) -> Result<Vec<u8>> {
         anyhow::bail!("Auth store is corrupted (too short to contain nonce)");
     }
     let (nonce_bytes, ciphertext) = data.split_at(12);
-    let key_bytes = encryption_key();
-    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+    let cipher = Aes256Gcm::new_from_slice(key_bytes)
         .map_err(|e| anyhow::anyhow!("Failed to init cipher: {e}"))?;
     let nonce = Nonce::from_slice(nonce_bytes);
     cipher.decrypt(nonce, ciphertext).map_err(|_| {
         anyhow::anyhow!(
-            "Failed to decrypt auth store. If AEGIS_AUTH_KEY changed, run 'aegis auth login' again."
+            "Failed to decrypt auth store. If AEGIS_AUTH_KEY changed, or the store was written \
+             under the old host-name key, run 'aegis auth login' again."
         )
     })
 }
@@ -263,5 +297,30 @@ mod tests {
                 "personal": {"id": "07993000-0000-4000-8000-000000000000"},
             })
         );
+    }
+
+    // DEC-93 clause 3 (aegis-architecture ITEM-9): ~/.aegis/auth.json is
+    // unreadable without a secret. The key comes from the system keyring or
+    // AEGIS_AUTH_KEY, never from HOSTNAME or a constant.
+    #[test]
+    fn no_key_is_derived_without_the_keyring_or_aegis_auth_key() {
+        assert!(key_from_sources(None, None).is_none());
+        assert!(key_from_sources(None, Some(String::new())).is_none());
+    }
+
+    #[test]
+    fn a_store_sealed_under_one_key_opens_only_under_that_key() {
+        let key_a = key_from_sources(None, Some("a".to_string())).unwrap();
+        let key_b = key_from_sources(None, Some("b".to_string())).unwrap();
+        let sealed = seal_with(&key_a, b"{}").unwrap();
+        assert!(open_with(&key_b, &sealed).is_err());
+        assert_eq!(open_with(&key_a, &sealed).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn the_key_is_not_derived_from_hostname() {
+        let source = include_str!("profile.rs");
+        assert!(!source.contains(concat!("env::var(\"HOST", "NAME\")")));
+        assert!(!source.contains(concat!("\"aegis-", "local\"")));
     }
 }
