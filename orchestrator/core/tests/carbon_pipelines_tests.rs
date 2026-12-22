@@ -162,6 +162,42 @@ fn every_github_job_has_its_state_or_a_reason() {
     }
 }
 
+/// The Debian images' apt reads deb.debian.org over http, on port 80, and the
+/// `apt-debian` preset admits deb.debian.org on 443 alone, as TLS (AEGIS
+/// ADR-169 D5): a state that runs apt-get on such an image points apt at
+/// https first, or the network layer refuses every fetch and the state
+/// fails (zaru ITEM-1343).
+const APT_OVER_HTTPS: &str =
+    "sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources";
+
+#[test]
+fn apt_fetches_over_https_as_the_apt_debian_preset_admits() {
+    let states = spec()["spec"]["states"]
+        .as_mapping()
+        .expect("ci.yaml's manifest has states")
+        .clone();
+    let mut refused = Vec::new();
+    for (name, state) in &states {
+        let name = name.as_str().unwrap_or("?");
+        let command: Vec<&str> = state["command"]
+            .as_sequence()
+            .map(|c| c.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let command = command.join("\n");
+        let Some(apt) = command.find("apt-get") else {
+            continue;
+        };
+        match command.find(APT_OVER_HTTPS) {
+            Some(https) if https < apt => {}
+            _ => refused.push(name.to_string()),
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "states that run apt-get before `{APT_OVER_HTTPS}`: {refused:?}"
+    );
+}
+
 /// Every image a state or service pulls is ours or our mirror's
 /// (scripts/ci/base-images.sh), or a template naming a built image.
 #[test]
