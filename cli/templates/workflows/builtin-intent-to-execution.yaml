@@ -83,12 +83,6 @@ spec:
         INTENT_INPUTS keys: {{{keys input.inputs}}}
         INTENT_INPUTS JSON: {{{input.inputs_json}}}
 
-        {{#if blackboard.EXECUTE_CODE}}
-        PREVIOUS RUNTIME ERROR (exit_code={{blackboard.EXECUTE_CODE.output.exit_code}}):
-        {{{blackboard.EXECUTE_CODE.output.stderr}}}
-        Fix the bug and rewrite the solution.
-        {{/if}}
-
         {{#if blackboard.VALIDATE_CODE}}
         PREVIOUS VALIDATION FAILURE:
         {{{blackboard.VALIDATE_CODE.output.summary}}}
@@ -166,20 +160,20 @@ spec:
         - condition: exit_code_non_zero
           target: EXECUTION_FAILED
 
+    # ADR-087 D2: the two failure ends are terminal and end the run failed.
     WRITE_FAILED:
       kind: Action
       action: update_blackboard
       args:
         failed_at: "WRITE_CODE"
+      outcome: failed
       transitions: []
 
     EXECUTION_FAILED:
       kind: Action
       action: update_blackboard
-      max_state_visits: 2
       args:
         failed_at: "EXECUTE_CODE"
         exit_code: "{{blackboard.EXECUTE_CODE.output.exit_code}}"
-      transitions:
-        - condition: on_success
-          target: WRITE_CODE
+      outcome: failed
+      transitions: []

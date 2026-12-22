@@ -3146,6 +3146,69 @@ mod tests {
         }
     }
 
+    /// AEGIS ADR-087 D2 (aegis-architecture ITEM-104): `builtin-intent-to-execution`
+    /// ends in WRITE_FAILED when the code cannot be written or validated and in
+    /// EXECUTION_FAILED when the written code exits non-zero, and both end the
+    /// run failed. Before this, WRITE_FAILED said no `outcome: failed`, so a
+    /// write failure ended the run completed, and EXECUTION_FAILED looped back
+    /// to WRITE_CODE, so it was never an end at all.
+    #[test]
+    fn intent_to_execution_ends_failed_in_write_failed_and_execution_failed() {
+        use aegis_orchestrator_core::domain::workflow::{StateOutcome, TransitionCondition};
+        let Some((_, yaml)) = BUILTIN_WORKFLOWS
+            .iter()
+            .find(|(n, _)| *n == INTENT_EXECUTION_WORKFLOW_NAME)
+        else {
+            panic!("AEGIS ADR-087 D2: builtin-intent-to-execution is not registered");
+        };
+        let parsed =
+            aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser::parse_yaml(
+                yaml,
+            )
+            .unwrap_or_else(|e| panic!("builtin-intent-to-execution does not parse: {e}"));
+        let state = |name: &str| {
+            parsed
+                .spec
+                .states
+                .iter()
+                .find(|(n, _)| n.as_str() == name)
+                .map(|(_, s)| s)
+                .unwrap_or_else(|| panic!("builtin-intent-to-execution has no state {name}"))
+        };
+        for end in ["WRITE_FAILED", "EXECUTION_FAILED"] {
+            assert!(
+                state(end).transitions.is_empty(),
+                "{end} must be terminal (transitions: []), it has {:?}",
+                state(end).transitions
+            );
+            assert_eq!(
+                state(end).outcome,
+                StateOutcome::Failed,
+                "{end} must say outcome: failed, or the run ends completed"
+            );
+        }
+        let targets = |name: &str| -> Vec<String> {
+            state(name)
+                .transitions
+                .iter()
+                .map(|t| t.target.as_str().to_string())
+                .collect()
+        };
+        assert!(
+            state("EXECUTE_CODE").transitions.iter().any(|t| {
+                matches!(t.condition, TransitionCondition::ExitCodeNonZero)
+                    && t.target.as_str() == "EXECUTION_FAILED"
+            }),
+            "EXECUTE_CODE must route a non-zero exit to EXECUTION_FAILED: {:?}",
+            targets("EXECUTE_CODE")
+        );
+        assert!(
+            targets("WRITE_CODE").contains(&"WRITE_FAILED".to_string()),
+            "WRITE_CODE must route its failure to WRITE_FAILED: {:?}",
+            targets("WRITE_CODE")
+        );
+    }
+
     /// AEGIS ADR-149 C2, C3, C4: `carbon-deploy` is a built-in registered
     /// after carbon-forge; it takes `cut`, `environment` and `trees`; RENDER
     /// (`archive_render`), PUSH (`archive_push`) and COMPLETE, with
