@@ -4316,6 +4316,18 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         _ => None,
     };
 
+    // The vault's audit rows (AEGIS ADR-150 V7) go to admin_audit_log; a
+    // node without a database keeps them in process.
+    let vault_audit: Arc<dyn aegis_orchestrator_core::domain::vault_audit::VaultAuditSink> =
+        match db_pool.as_ref() {
+            Some(pool) => Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::postgres_vault_audit::PostgresVaultAuditSink::new(pool.clone()),
+            ),
+            None => Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::postgres_vault_audit::InMemoryVaultAuditSink::new(),
+            ),
+        };
+
     // ADR-117 §F: assemble the `/v1/edge/*` REST surface from the edge
     // components built above (one EdgeConnectionRegistry per process). Its
     // action routes run through the tool-invocation service's SEAL
@@ -4334,6 +4346,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     host_states: host_state_service.clone(),
                     provider_states: provider_state_service.clone(),
                     sealed: Some(tool_invocation_service.clone()),
+                    // aegis-architecture ITEM-183: a team's host state
+                    // secret is written by its owner or an admin, audited.
+                    vault_audit: vault_audit.clone(),
+                    teams: team_repo_opt.clone(),
+                    memberships: membership_repo_opt.clone(),
                 }
             },
         );
@@ -4579,18 +4596,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             }
         });
     }
-
-    // The vault's audit rows (AEGIS ADR-150 V7) go to admin_audit_log; a
-    // node without a database keeps them in process.
-    let vault_audit: Arc<dyn aegis_orchestrator_core::domain::vault_audit::VaultAuditSink> =
-        match db_pool.as_ref() {
-            Some(pool) => Arc::new(
-                aegis_orchestrator_core::infrastructure::repositories::postgres_vault_audit::PostgresVaultAuditSink::new(pool.clone()),
-            ),
-            None => Arc::new(
-                aegis_orchestrator_core::infrastructure::repositories::postgres_vault_audit::InMemoryVaultAuditSink::new(),
-            ),
-        };
 
     info!("Building router...");
     // Build HTTP router

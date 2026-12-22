@@ -80,6 +80,14 @@ pub struct EdgeApiState {
     /// The SEAL pipeline a sealed action request runs (seal-on-rest);
     /// `None` where no tool invocation service runs.
     pub sealed: Option<Arc<dyn SealedToolPipeline>>,
+    /// Where the vault's audit rows go (ADR-150 V7): every host state secret
+    /// write, answered or refused, appends one (aegis-architecture ITEM-183).
+    pub vault_audit: Arc<dyn crate::domain::vault_audit::VaultAuditSink>,
+    /// The teams, to find the one a request acts in; `None` without a
+    /// database, when a team's host state secret write fails closed.
+    pub teams: Option<Arc<dyn crate::domain::team::TeamRepository>>,
+    /// The memberships, for the caller's role in that team.
+    pub memberships: Option<Arc<dyn crate::domain::team::MembershipRepository>>,
 }
 
 /// Mount the `/v1/edge` router.
@@ -931,6 +939,11 @@ mod tests {
             host_states: None,
             provider_states: None,
             sealed: None,
+            vault_audit: Arc::new(
+                crate::infrastructure::repositories::postgres_vault_audit::InMemoryVaultAuditSink::new(),
+            ),
+            teams: None,
+            memberships: None,
         }
     }
 
@@ -2166,17 +2179,153 @@ struct HostStateSecretBody {
 
 /// ADR-157 D2: store a secret a host state names as `path#field`. The
 /// values are write-only.
+///
+/// Who may write (aegis-architecture ITEM-183): in a person's workspace,
+/// that person; in a team's, only the team's owner or an admin, because a
+/// stored value reaches the team's edge hosts at their next apply. A member
+/// is refused, and the write fails closed when the role cannot be read.
+/// Every write, answered or refused, appends one `vault.secret_written` row
+/// (ADR-150 V7).
 async fn put_host_state_secret(
     State(s): State<EdgeApiState>,
+    identity: Option<Extension<UserIdentity>>,
     Extension(tenant): Extension<TenantId>,
     Path(path): Path<String>,
     Json(body): Json<HostStateSecretBody>,
 ) -> Result<StatusCode, ApiError> {
-    host_states(&s)?
-        .put_secret(&tenant, &path, body.fields)
+    let actor = identity
+        .as_ref()
+        .map(|e| e.0.sub.as_str())
+        .filter(|sub| !sub.is_empty());
+    let answer = write_host_state_secret(&s, actor, &tenant, &path, body).await;
+    let outcome = match &answer {
+        Ok(()) => crate::domain::vault_audit::OUTCOME_ANSWERED,
+        Err((code, _)) => *code,
+    };
+    audit_host_state_secret_write(&s, actor.unwrap_or("anonymous"), &tenant, &path, outcome).await;
+    answer
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|(_, refusal)| refusal)
+}
+
+/// Write `body` at `path` in `tenant` as `actor`, or the refusal's audit
+/// outcome and its answer.
+async fn write_host_state_secret(
+    s: &EdgeApiState,
+    actor: Option<&str>,
+    tenant: &TenantId,
+    path: &str,
+    body: HostStateSecretBody,
+) -> Result<(), (&'static str, ApiError)> {
+    let Some(sub) = actor else {
+        return Err((
+            "authentication_required",
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "authentication_required",
+                "A host state secret is written by a signed-in person.",
+            ),
+        ));
+    };
+    if tenant.is_team() {
+        require_team_owner_or_admin(s, tenant, sub).await?;
+    }
+    let service = host_states(s).map_err(|e| ("store_unavailable", e))?;
+    service
+        .put_secret(tenant, path, body.fields)
         .await
-        .map_err(host_state_error)?;
-    Ok(StatusCode::NO_CONTENT)
+        .map_err(|e| {
+            let outcome = match &e {
+                crate::application::host_state_service::HostStateError::Invalid(_) => "bad_request",
+                _ => "store_unavailable",
+            };
+            (outcome, host_state_error(e))
+        })
+}
+
+/// Refuse `sub` unless they are an active owner or admin of the team whose
+/// workspace `team` is. Fails closed when the team or the membership cannot
+/// be read (aegis-architecture ITEM-183, as ITEM-40 for workspace secrets).
+async fn require_team_owner_or_admin(
+    s: &EdgeApiState,
+    team: &TenantId,
+    sub: &str,
+) -> Result<(), (&'static str, ApiError)> {
+    use crate::domain::team::{MembershipRole, MembershipStatus};
+    let unavailable = || {
+        (
+            "membership_unavailable",
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "membership_unavailable",
+                "Your role in this team could not be read, so the secret was not written.",
+            ),
+        )
+    };
+    let refused = || {
+        (
+            "host_state_secret_role",
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "host_state_secret_role",
+                "Only the team's owner or an admin can write a team's host state secret.",
+            ),
+        )
+    };
+    let (Some(teams), Some(memberships)) = (s.teams.as_ref(), s.memberships.as_ref()) else {
+        return Err(unavailable());
+    };
+    let team = match teams.find_by_tenant_id(team).await {
+        Ok(Some(team)) => team,
+        Ok(None) => return Err(refused()),
+        Err(_) => return Err(unavailable()),
+    };
+    let role = memberships
+        .find_by_team(&team.id)
+        .await
+        .map_err(|_| unavailable())?
+        .into_iter()
+        .find(|m| m.user_id == sub && m.status == MembershipStatus::Active)
+        .map(|m| m.role);
+    match role {
+        Some(MembershipRole::Owner | MembershipRole::Admin) => Ok(()),
+        Some(MembershipRole::Member) | None => Err(refused()),
+    }
+}
+
+/// Append the `vault.secret_written` row of one host state secret write:
+/// who, where (the secret's path in the workspace's store) and its outcome.
+/// No value is ever in it.
+async fn audit_host_state_secret_write(
+    s: &EdgeApiState,
+    actor: &str,
+    tenant: &TenantId,
+    path: &str,
+    outcome: &str,
+) {
+    use crate::domain::vault_audit::{
+        append_after_act, BindingAuditState, VaultAction, VaultAuditRow, VaultCaller,
+    };
+    let at = crate::application::host_state_service::host_state_secret_path(tenant, path);
+    append_after_act(
+        s.vault_audit.as_ref(),
+        VaultAuditRow::secret_path(
+            actor,
+            VaultAction::SecretWritten,
+            &at.effective_mount(),
+            &at.path,
+            &BindingAuditState {
+                caller: VaultCaller::Session,
+                tenant_id: Some(tenant.as_str().to_string()),
+                provider: None,
+                binding_type: None,
+                purpose: None,
+                outcome: outcome.to_string(),
+                execution_id: None,
+            },
+        ),
+    )
+    .await;
 }
 
 /// The field names of a host state secret, never their values.
@@ -2293,3 +2442,7 @@ async fn apply_provider_state(
     )
     .await
 }
+
+#[cfg(test)]
+#[path = "edge_host_state_secret_tests.rs"]
+mod host_state_secret_tests;
