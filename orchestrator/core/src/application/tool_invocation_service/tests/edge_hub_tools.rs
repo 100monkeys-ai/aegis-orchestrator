@@ -1598,3 +1598,210 @@ async fn a_gated_host_action_of_a_profiled_run_carries_the_runs_profile() {
         "the gated host action of a profiled run was stored with no profile"
     );
 }
+
+// ─── aegis-architecture ITEM-16: enrolment in a team's workspace ─────────
+
+const CAROL: &str = "9c0d0000-carol";
+
+/// One team, `ALICE` its owner, `BOB` an admin and `CAROL` a plain member.
+#[derive(Default)]
+struct OneTeam(Vec<crate::domain::team::Team>);
+
+#[async_trait]
+impl crate::domain::team::TeamRepository for OneTeam {
+    async fn save(&self, _: &crate::domain::team::Team) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+    async fn find_by_id(
+        &self,
+        id: &crate::domain::team::TeamId,
+    ) -> Result<Option<crate::domain::team::Team>, RepositoryError> {
+        Ok(self.0.iter().find(|t| t.id == *id).cloned())
+    }
+    async fn find_by_slug(
+        &self,
+        _: &crate::domain::team::TeamSlug,
+    ) -> Result<Option<crate::domain::team::Team>, RepositoryError> {
+        Ok(None)
+    }
+    async fn find_by_owner(
+        &self,
+        owner: &str,
+    ) -> Result<Vec<crate::domain::team::Team>, RepositoryError> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|t| t.owner_user_id == owner)
+            .cloned()
+            .collect())
+    }
+    async fn find_by_tenant_id(
+        &self,
+        tenant_id: &crate::domain::tenant::TenantId,
+    ) -> Result<Option<crate::domain::team::Team>, RepositoryError> {
+        Ok(self.0.iter().find(|t| &t.tenant_id == tenant_id).cloned())
+    }
+    async fn delete(&self, _: &crate::domain::team::TeamId) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct TeamMembers(Vec<crate::domain::team::Membership>);
+
+#[async_trait]
+impl crate::domain::team::MembershipRepository for TeamMembers {
+    async fn save(&self, _: &crate::domain::team::Membership) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+    async fn find_by_team(
+        &self,
+        team_id: &crate::domain::team::TeamId,
+    ) -> Result<Vec<crate::domain::team::Membership>, RepositoryError> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|m| m.team_id == *team_id)
+            .cloned()
+            .collect())
+    }
+    async fn find_by_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<crate::domain::team::Membership>, RepositoryError> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|m| m.user_id == user_id)
+            .cloned()
+            .collect())
+    }
+    async fn find_active_for_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<crate::domain::team::Membership>, RepositoryError> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|m| {
+                m.user_id == user_id && m.status == crate::domain::team::MembershipStatus::Active
+            })
+            .cloned()
+            .collect())
+    }
+    async fn find_active_team_tenants_for_user(
+        &self,
+        _: &str,
+    ) -> Result<Vec<String>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn is_active_member(
+        &self,
+        user_id: &str,
+        team_id: &crate::domain::team::TeamId,
+    ) -> Result<bool, RepositoryError> {
+        Ok(self.0.iter().any(|m| {
+            m.user_id == user_id
+                && m.team_id == *team_id
+                && m.status == crate::domain::team::MembershipStatus::Active
+        }))
+    }
+    async fn count_active(&self, _: &crate::domain::team::TeamId) -> Result<u32, RepositoryError> {
+        Ok(self.0.len() as u32)
+    }
+    async fn revoke(
+        &self,
+        _: &crate::domain::team::TeamId,
+        _: &str,
+    ) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+}
+
+/// The world with one team wired in, and the team's tenant.
+fn team_world() -> (World, TenantId) {
+    use crate::domain::team::{Membership, MembershipRole, Team};
+    let team = Team::provision(
+        "Infrastructure".into(),
+        ALICE.into(),
+        crate::domain::tenancy::TenantTier::Business,
+    )
+    .expect("a team");
+    let tenant = team.tenant_id.clone();
+    let members = TeamMembers(vec![
+        Membership::new_active(team.id, ALICE.into(), MembershipRole::Owner),
+        Membership::new_active(team.id, BOB.into(), MembershipRole::Admin),
+        Membership::new_active(team.id, CAROL.into(), MembershipRole::Member),
+    ]);
+    let mut w = world();
+    w.service = w
+        .service
+        .with_teams(Arc::new(OneTeam(vec![team])), Arc::new(members));
+    (w, tenant)
+}
+
+/// `tool` called by `sub` acting in the team's workspace.
+async fn call_in_team(w: &World, sub: &str, team: &TenantId, tool: &str, mut args: Value) -> Value {
+    let id = identity(sub);
+    let scope = TenantScope::new(team.clone(), identity(sub).identity_kind);
+    match w
+        .service
+        .invoke_aegis_edge_spoke_tool(tool, &mut args, ExecutionId::new(), Some(&id), &scope)
+        .await
+    {
+        Ok(ToolInvocationResult::Direct(v)) => v,
+        other => panic!("{tool} answered {other:?}"),
+    }
+}
+
+/// ADR-111 clause 8: in a team's workspace only the team's owner or an
+/// admin enrols an edge daemon. A plain member's enrolment token request is
+/// refused before any token is issued; the owner's and an admin's are
+/// issued with the team's tenant.
+#[tokio::test]
+async fn only_a_teams_owner_or_admin_is_issued_an_enrolment_token_in_the_team() {
+    let (w, team) = team_world();
+    let refused = call_in_team(
+        &w,
+        CAROL,
+        &team,
+        "aegis.edge.enrollment.issue",
+        json!({ "issued_to": "laptop" }),
+    )
+    .await;
+    let sentence = refused["error"].as_str().unwrap_or_default();
+    assert!(sentence.contains("owner or an admin"), "{refused}");
+    assert!(refused.get("token").is_none(), "{refused}");
+    assert!(w.issuer.tenants().is_empty());
+
+    for who in [ALICE, BOB] {
+        let issued = call_in_team(
+            &w,
+            who,
+            &team,
+            "aegis.edge.enrollment.issue",
+            json!({ "issued_to": "laptop" }),
+        )
+        .await;
+        assert_eq!(issued["token"], TOKEN_MARKER, "{who}: {issued}");
+    }
+    assert_eq!(w.issuer.tenants(), vec![team.clone(), team]);
+}
+
+/// A bootstrap issues an enrolment token too: a plain member is refused it
+/// in the team's workspace before any spoke is read or token issued.
+#[tokio::test]
+async fn a_team_member_cannot_bootstrap_a_spoke_into_the_team() {
+    let (w, team) = team_world();
+    let refused = call_in_team(
+        &w,
+        CAROL,
+        &team,
+        "aegis.edge.spoke.bootstrap",
+        json!({ "spoke_id": ENROLLED, "release": release() }),
+    )
+    .await;
+    let sentence = refused["error"].as_str().unwrap_or_default();
+    assert!(sentence.contains("owner or an admin"), "{refused}");
+    assert!(w.issuer.tenants().is_empty());
+}

@@ -60,6 +60,11 @@ pub(super) const EDGE_HOST_TOOLS: [&str; 6] = [
 
 const NO_EDGE_HOSTS: &str = "Edge hosts and groups are not available on this node.";
 
+/// Why an edge daemon is not enrolled in a team's workspace for this caller
+/// (ADR-111 clause 8).
+const TEAM_ENROLMENT_REFUSED: &str =
+    "In a team's workspace only the team's owner or an admin can enrol an edge host.";
+
 fn node_id_arg(args: &Value) -> Result<NodeId, String> {
     let raw = args.get("node_id").and_then(Value::as_str).unwrap_or("");
     NodeId::from_string(raw.trim()).map_err(|_| format!("`node_id` {raw:?} is not a node id."))
@@ -218,6 +223,39 @@ impl ToolInvocationService {
         }))
     }
 
+    /// ADR-111 clause 8 (aegis-architecture ITEM-16): in a team's workspace
+    /// only an active owner or admin of the team enrols an edge daemon,
+    /// whatever the tenant switch admitted. A person's call is checked; a
+    /// call with no person (a run) is refused when `person_required`, and
+    /// otherwise left to the authority its run was registered under.
+    async fn may_enrol_in(
+        &self,
+        tenant: &TenantId,
+        caller: Option<&UserIdentity>,
+        person_required: bool,
+    ) -> Result<(), String> {
+        if !tenant.is_team() {
+            return Ok(());
+        }
+        let holds = match caller {
+            None => !person_required,
+            Some(person) => {
+                crate::application::registration_authority::holds_registration_authority(
+                    self.team_repo.as_deref(),
+                    self.membership_repo.as_deref(),
+                    &person.sub,
+                    tenant,
+                )
+                .await
+            }
+        };
+        if holds {
+            Ok(())
+        } else {
+            Err(TEAM_ENROLMENT_REFUSED.to_string())
+        }
+    }
+
     async fn edge_spoke_answer(
         &self,
         tool_name: &str,
@@ -297,6 +335,7 @@ impl ToolInvocationService {
                 Ok(json!({ "deleted": id.to_string() }))
             }
             "aegis.edge.enrollment.issue" => {
+                self.may_enrol_in(tenant, caller_identity, true).await?;
                 let issued_to = args
                     .get("issued_to")
                     .and_then(Value::as_str)
@@ -425,6 +464,7 @@ impl ToolInvocationService {
                 Ok(json!({ "deleted": id.to_string() }))
             }
             "aegis.edge.spoke.bootstrap" => {
+                self.may_enrol_in(tenant, caller_identity, false).await?;
                 let id = spoke_id(args)?;
                 let release = release_arg(args)?;
                 let ssh_hub = args
