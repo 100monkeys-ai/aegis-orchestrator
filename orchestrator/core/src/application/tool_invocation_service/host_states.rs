@@ -314,6 +314,11 @@ impl ToolInvocationService {
         args: serde_json::Map<String, Value>,
     ) -> HostActionAnswer {
         if action == "http_check" {
+            // zaru ITEM-1690: only a step of the tenant's own run checks a
+            // URL, and only a public one.
+            if let Some(refused) = self.refuse_unknown_run(tenant, run).await {
+                return refused;
+            }
             return http_check(&args).await;
         }
         if action == "tool_call" {
@@ -385,6 +390,28 @@ impl ToolInvocationService {
             &principal,
         )
         .await
+    }
+
+    /// The refusal of a step whose run is not `tenant`'s workflow run, or
+    /// `None` when it is (zaru ITEM-1690).
+    async fn refuse_unknown_run(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        run: uuid::Uuid,
+    ) -> Option<HostActionAnswer> {
+        let Some(executions) = self.workflow_execution_repo.as_ref() else {
+            return Some(HostActionAnswer::refused(
+                "the workflow execution store is not configured",
+            ));
+        };
+        match executions
+            .find_by_id_for_tenant(tenant, crate::domain::execution::ExecutionId(run))
+            .await
+        {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(HostActionAnswer::refused(format!("no workflow run {run}"))),
+            Err(e) => Some(HostActionAnswer::refused(e.to_string())),
+        }
     }
 
     /// A changing host action at the approval gate (ADR-126 D2): run at once
@@ -878,20 +905,60 @@ fn tree_source(
     })
 }
 
+/// Where an http_check may go (zaru ITEM-1690): an https URL whose host
+/// resolves, once, to public addresses only, as a webhook's must (ADR-103
+/// D2, ITEM-1473). Answers the URL, its host and the addresses the check is
+/// pinned to, or the refusal.
+async fn http_check_destination(
+    url: &str,
+) -> Result<(reqwest::Url, String, Vec<std::net::SocketAddr>), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("`url` is not a URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("`url` must be an https URL".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "`url` names no host".to_string())?
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let lookup = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((lookup, port))
+        .await
+        .map_err(|e| format!("{host} did not resolve: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("{host} resolved to no address"));
+    }
+    use crate::application::output_handler_service::webhook_ip_is_forbidden;
+    if let Some(internal) = addrs.iter().find(|addr| webhook_ip_is_forbidden(addr.ip())) {
+        return Err(format!(
+            "{host} resolves to {}, an internal address (loopback, private, link-local or \
+             reserved)",
+            internal.ip()
+        ));
+    }
+    Ok((parsed, host, addrs))
+}
+
 /// A rollout's health gate: `url` answering `expect_status`, tried
-/// `attempts` times `interval_secs` apart. Only https URLs are checked.
+/// `attempts` times `interval_secs` apart. Only an https URL whose host
+/// resolves to public addresses is checked, pinned to those addresses, and
+/// no redirect is followed (zaru ITEM-1690).
 async fn http_check(args: &serde_json::Map<String, Value>) -> HostActionAnswer {
     let Some(url) = args.get("url").and_then(Value::as_str) else {
         return HostActionAnswer::refused("`url` is required");
     };
-    if !url.starts_with("https://") {
-        return HostActionAnswer::refused("`url` must be an https URL");
-    }
+    let (target, host, addrs) = match http_check_destination(url).await {
+        Ok(destination) => destination,
+        Err(sentence) => return HostActionAnswer::refused(sentence),
+    };
     let expect = arg_u64(args, "expect_status", 200) as u16;
     let attempts = arg_u64(args, "attempts", 10).clamp(1, 60);
     let interval = std::time::Duration::from_secs(arg_u64(args, "interval_secs", 6).clamp(1, 60));
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(&host, &addrs)
         .build()
     {
         Ok(c) => c,
@@ -900,7 +967,7 @@ async fn http_check(args: &serde_json::Map<String, Value>) -> HostActionAnswer {
     let mut last = None;
     for attempt in 1..=attempts {
         let status = client
-            .get(url)
+            .get(target.clone())
             .send()
             .await
             .map(|r| r.status().as_u16())
@@ -1681,6 +1748,29 @@ mod host_action_tests {
         let answer = http_check(&args).await;
         assert!(!answer.ok);
         assert!(answer.sentence.unwrap().contains("https"));
+    }
+
+    /// zaru ITEM-1690: an http_check never reaches an internal address:
+    /// loopback, private, link-local (the cloud metadata address) and their
+    /// IPv4-mapped forms are refused before any request is made.
+    #[tokio::test]
+    async fn an_http_check_refuses_an_internal_address() {
+        for url in [
+            "https://127.0.0.1:1/",
+            "https://[::ffff:127.0.0.1]:1/",
+            "https://10.0.0.1:1/",
+            "https://169.254.169.254/latest/meta-data/",
+        ] {
+            let args: serde_json::Map<String, Value> =
+                serde_json::from_value(json!({ "url": url, "attempts": 1 })).unwrap();
+            let answer = http_check(&args).await;
+            assert!(!answer.ok, "{url}");
+            let sentence = answer.sentence.unwrap_or_default();
+            assert!(
+                sentence.contains("an internal address"),
+                "{url}: {sentence}"
+            );
+        }
     }
 
     /// zaru ITEM-757, within AEGIS ADR-054's Update of 2026-12-17, C3: a

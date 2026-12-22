@@ -283,3 +283,28 @@ async fn agent_create_needs_its_manifest() {
     assert_eq!(answer.sentence.as_deref(), Some("`manifest` is required"));
     assert!(w.deploys.0.lock().is_empty());
 }
+
+/// zaru ITEM-1690: an `http_check` runs only as a step of the caller's
+/// tenant's own run; another tenant's run is refused before any request.
+#[tokio::test]
+async fn another_tenants_run_checks_no_url() {
+    let w = world();
+    let run = run_of(&w, ALICE).await;
+
+    let answer = w
+        .service
+        .run_host_action(
+            &tenant(BOB),
+            run,
+            None,
+            "http_check",
+            &json!({ "url": "https://127.0.0.1:1/", "attempts": 1 }).to_string(),
+        )
+        .await;
+
+    assert!(!answer.ok, "{}", answer.result);
+    assert_eq!(
+        answer.sentence.as_deref(),
+        Some(format!("no workflow run {run}").as_str())
+    );
+}

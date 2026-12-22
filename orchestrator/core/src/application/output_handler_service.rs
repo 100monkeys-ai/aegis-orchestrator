@@ -450,7 +450,7 @@ async fn deliver_webhook(
 /// carrier-grade NAT, unspecified, multicast, broadcast, documentation,
 /// benchmarking and reserved IPv4 ranges, their IPv6 counterparts, and the
 /// IPv4-mapped and NAT64 forms of any IPv4 address forbidden here.
-fn webhook_ip_is_forbidden(ip: std::net::IpAddr) -> bool {
+pub(crate) fn webhook_ip_is_forbidden(ip: std::net::IpAddr) -> bool {
     use std::net::{IpAddr, Ipv4Addr};
     match ip {
         IpAddr::V4(v4) => {
