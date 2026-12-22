@@ -1195,7 +1195,11 @@ mod tests {
         let mismatch = pinned_version_refusal(&agents, &caller, global, "9.9.9")
             .await
             .map(|(status, _)| status);
-        assert_eq!(mismatch, Some(StatusCode::CONFLICT), "a wrong version of the global agent");
+        assert_eq!(
+            mismatch,
+            Some(StatusCode::CONFLICT),
+            "a wrong version of the global agent"
+        );
 
         let hidden = pinned_version_refusal(&agents, &caller, foreign, "1.0.0")
             .await
