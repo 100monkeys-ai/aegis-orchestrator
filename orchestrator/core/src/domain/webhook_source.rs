@@ -291,8 +291,7 @@ mod tests {
     /// the body alone keeps working.
     #[test]
     fn signed_timestamps_are_off_unless_a_source_turns_them_on() {
-        let plain: WebhookSourceSpec =
-            serde_json::from_value(json!({ "workflow": "w" })).unwrap();
+        let plain: WebhookSourceSpec = serde_json::from_value(json!({ "workflow": "w" })).unwrap();
         assert!(!plain.signed_timestamp);
         let on: WebhookSourceSpec =
             serde_json::from_value(json!({ "workflow": "w", "signed_timestamp": true })).unwrap();

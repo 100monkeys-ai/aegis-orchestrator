@@ -571,8 +571,13 @@ mod tests {
         // The relay holds the stream; revoke runs on a process whose registry
         // never held its sender (ADR-152 D8).
         let relay = EdgeConnectionRegistry::new();
-        let (inbound, mut outbound, driver) =
-            hold_stream(repo.clone(), relay.clone(), node_id, Duration::from_millis(20)).await;
+        let (inbound, mut outbound, driver) = hold_stream(
+            repo.clone(),
+            relay.clone(),
+            node_id,
+            Duration::from_millis(20),
+        )
+        .await;
         inbound.send(heartbeat()).await.unwrap();
         heartbeats_reach(&repo, 1).await;
 

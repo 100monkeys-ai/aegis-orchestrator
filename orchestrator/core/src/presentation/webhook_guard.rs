@@ -192,9 +192,10 @@ impl WebhookAuthError {
             WebhookAuthError::MissingTimestamp => (StatusCode::UNAUTHORIZED, "missing_timestamp"),
             WebhookAuthError::StaleTimestamp => (StatusCode::UNAUTHORIZED, "stale_timestamp"),
             WebhookAuthError::ReplayedDelivery => (StatusCode::CONFLICT, "replayed_delivery"),
-            WebhookAuthError::DeliveryStoreUnavailable => {
-                (StatusCode::SERVICE_UNAVAILABLE, "delivery_store_unavailable")
-            }
+            WebhookAuthError::DeliveryStoreUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "delivery_store_unavailable",
+            ),
         }
     }
 }
@@ -843,9 +844,16 @@ mod tests {
                 .expect("the signature verifies both times");
             answers.push(guard.accept_once(&store).await);
         }
-        assert!(answers[0].is_ok(), "the first delivery is accepted: {:?}", answers[0]);
+        assert!(
+            answers[0].is_ok(),
+            "the first delivery is accepted: {:?}",
+            answers[0]
+        );
         let refused = answers.remove(1).expect_err("the second is a replay");
-        assert!(matches!(refused, WebhookAuthError::ReplayedDelivery), "{refused:?}");
+        assert!(
+            matches!(refused, WebhookAuthError::ReplayedDelivery),
+            "{refused:?}"
+        );
         assert_eq!(refused.into_response().status(), StatusCode::CONFLICT);
         assert_eq!(WEBHOOK_REPLAY_WINDOW.as_secs(), 24 * 3600);
     }
@@ -866,7 +874,10 @@ mod tests {
             "/v1/webhooks/github",
             &[
                 ("X-Hub-Signature-256", sig.clone()),
-                ("X-GitHub-Delivery", "72d3162e-cc78-11e3-81ab-4c9367dc0958".into()),
+                (
+                    "X-GitHub-Delivery",
+                    "72d3162e-cc78-11e3-81ab-4c9367dc0958".into(),
+                ),
             ],
             body,
         );
@@ -939,7 +950,10 @@ mod tests {
         let unbound = delivery(
             "/v1/webhooks/ts",
             &[
-                ("X-Aegis-Signature", compute_webhook_signature(body, b"ts-secret")),
+                (
+                    "X-Aegis-Signature",
+                    compute_webhook_signature(body, b"ts-secret"),
+                ),
                 ("X-Aegis-Timestamp", now.to_string()),
             ],
             body,
@@ -950,7 +964,11 @@ mod tests {
         let old = WebhookHmacGuard::from_request_at(old, &provider, &tenants, now).await;
         let unbound = WebhookHmacGuard::from_request_at(unbound, &provider, &tenants, now).await;
 
-        assert!(fresh.is_ok(), "a fresh signed timestamp verifies: {:?}", fresh.err());
+        assert!(
+            fresh.is_ok(),
+            "a fresh signed timestamp verifies: {:?}",
+            fresh.err()
+        );
         assert!(
             matches!(missing, Err(WebhookAuthError::MissingTimestamp)),
             "{:?}",
@@ -984,7 +1002,10 @@ mod tests {
         let req = delivery(
             "/v1/webhooks/plain",
             &[
-                ("X-Aegis-Signature", compute_webhook_signature(body, b"plain")),
+                (
+                    "X-Aegis-Signature",
+                    compute_webhook_signature(body, b"plain"),
+                ),
                 ("X-Aegis-Timestamp", "1".to_string()),
             ],
             body,

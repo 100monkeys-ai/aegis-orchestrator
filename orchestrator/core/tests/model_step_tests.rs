@@ -560,8 +560,9 @@ fn a_model_step_runs_with_no_network_under_a_workflow_that_admits_egress() {
     workflow
         .resolve_model_images(Some(&whisper_registry()))
         .expect("the model step resolves");
-    let definition = TemporalWorkflowMapper::to_temporal_definition(&workflow, &TenantId::consumer())
-        .expect("the workflow maps");
+    let definition =
+        TemporalWorkflowMapper::to_temporal_definition(&workflow, &TenantId::consumer())
+            .expect("the workflow maps");
     let transcribe = &definition.states["TRANSCRIBE"];
     assert_eq!(
         transcribe.container_run_network, None,

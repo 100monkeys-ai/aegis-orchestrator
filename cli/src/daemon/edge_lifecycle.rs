@@ -1279,10 +1279,14 @@ mod tests {
 
     #[test]
     fn verify_inner_envelope_refuses_another_tenants_command() {
-        let err = verify_inner_envelope(&envelope_for("t-other"), "ctx", Some("t-mine"))
-            .unwrap_err();
+        let err =
+            verify_inner_envelope(&envelope_for("t-other"), "ctx", Some("t-mine")).unwrap_err();
         assert_eq!(err.error_kind, "envelope_invalid");
-        assert!(err.error_message.contains("tenant"), "{}", err.error_message);
+        assert!(
+            err.error_message.contains("tenant"),
+            "{}",
+            err.error_message
+        );
     }
 
     #[test]
@@ -1317,7 +1321,11 @@ mod tests {
         };
         assert!(verify_inner_envelope(&env, "ctx", Some("t-other")).is_ok());
         let err = verify_inner_envelope(&env, "ctx", Some("t-mine")).unwrap_err();
-        assert!(err.error_message.contains("tenant"), "{}", err.error_message);
+        assert!(
+            err.error_message.contains("tenant"),
+            "{}",
+            err.error_message
+        );
     }
 
     #[test]
@@ -1792,13 +1800,11 @@ mod attestation_tests {
         )
         .is_err());
         let hollow = serde_json::json!({ "via": "seal_session", "principal": "" });
-        assert!(
-            verify_inner_envelope(
-                &envelope("", Some(hollow), "host-admin"),
-                "host-admin",
-                Some("t-1")
-            )
-            .is_err()
-        );
+        assert!(verify_inner_envelope(
+            &envelope("", Some(hollow), "host-admin"),
+            "host-admin",
+            Some("t-1")
+        )
+        .is_err());
     }
 }
