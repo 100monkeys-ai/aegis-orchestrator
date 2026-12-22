@@ -189,26 +189,17 @@ pub struct RunWorkflow {
 }
 
 impl RunWorkflow {
-    /// The identity of `workflow` in a run started with `input`.
-    ///
-    /// A run Carbon Forge dispatched as a pipeline, whose input carries
-    /// `carbon_pipeline`, is named as Carbon Forge dispatched it and records
-    /// it on the run: the workflow's name and version, for an inline spec
-    /// `<tree path>/<pipeline>` at the file's blob sha256 (ADR-173 U1). A
-    /// gate names that workflow so (Carbon SCM R12.5a), and Carbon Forge
-    /// refuses a mint for its run that names another. Any other run is named
-    /// by its workflow's id, which is minted per version (ADR-167, Update of
-    /// 2026-12-21 on a Carbon pipeline run's workflow).
-    pub fn of(workflow: &Workflow, input: &serde_json::Value) -> Self {
-        let dispatched_as_pipeline = input
-            .get(CARBON_PIPELINE_INPUT_KEY)
-            .is_some_and(serde_json::Value::is_object);
+    /// The identity of `workflow`: its name in the run's tenant and its
+    /// version, for an inline spec `<tree path>/<pipeline>` at the file's
+    /// blob sha256 (ADR-173 U1), as Carbon Forge records a pipeline's run
+    /// and a gate names it (Carbon SCM R12.5a). Never its `WorkflowId`,
+    /// which is minted per version, so a gate naming it would accept one
+    /// version only (ADR-167, Update of 2026-12-21: every run is named by
+    /// its workflow's name; Carbon Forge ADR-0222 Update
+    /// `workflow-name-2026-12-21`).
+    pub fn of(workflow: &Workflow) -> Self {
         Self {
-            id: if dispatched_as_pipeline {
-                workflow.metadata.name.clone()
-            } else {
-                workflow.id.to_string()
-            },
+            id: workflow.metadata.name.clone(),
             version: workflow.metadata.version.clone(),
         }
     }

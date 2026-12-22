@@ -762,7 +762,7 @@ fn the_mint(started: &Started) -> Value {
 /// minted for with a SEAL mint attestation. This node signs it with its
 /// SEAL key under its `kid`, as `typ` `seal-mint+jwt`, from its SEAL issuer
 /// to the origin the tree server's own grounding names. Its claims name the
-/// run's tenant, the run, its workflow by id and version, and the tree
+/// run's tenant, the run, its workflow by name and version, and the tree
 /// path, lane and composition the mint names, and it lives at most 900 s.
 #[tokio::test]
 async fn a_start_on_a_lane_mints_with_a_seal_mint_attestation_of_its_run_workflow_and_composition()
@@ -814,8 +814,8 @@ async fn a_start_on_a_lane_mints_with_a_seal_mint_attestation_of_its_run_workflo
     assert_eq!(claims["exec_id"].as_str(), Some(run.to_string().as_str()));
     assert_eq!(
         claims["workflow_id"].as_str(),
-        Some(workflow.id.to_string().as_str()),
-        "ADR-0222 D5: the attestation does not name the run's workflow by id"
+        Some(workflow.metadata.name.as_str()),
+        "a run that is not a pipeline's is not attested by its workflow's name, which every version shares: {claims}"
     );
     assert_eq!(claims["workflow_version"].as_str(), Some("1.2.0"));
     assert_eq!(claims["tree"].as_str(), Some(TREE_PATH));
