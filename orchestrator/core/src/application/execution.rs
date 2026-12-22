@@ -102,6 +102,40 @@ pub trait ExecutionService: Send + Sync {
         identity: Option<&UserIdentity>,
     ) -> Result<ExecutionId>;
 
+    /// Start an execution for a caller whose tenant `scope` verified at the
+    /// dispatch boundary. `do_start_execution` takes the run's tenant from
+    /// `input.input.tenant_id` and never sees the caller's verified tenant, so
+    /// a start site that wrote another tenant there would begin the run, and
+    /// every tool its agent calls, in a tenant the caller never proved
+    /// (ITEM-116, ITEM-150). This admits the input's tenant as
+    /// [`crate::domain::iam::TenantScope::admit_run_tenant`] does (the scope's
+    /// own, an ADR-100 delegation, an ADR-129 D17 escalated `aegis:admin`'s
+    /// named tenant), refuses any other with [`ExecutionError::Refused`]
+    /// before anything starts, writes the admitted tenant over the input and
+    /// then starts the run with [`ExecutionService::start_execution`]
+    /// (ADR-097; ITEM-174).
+    async fn start_execution_in_scope(
+        &self,
+        agent_id: AgentId,
+        mut input: ExecutionInput,
+        security_context_name: String,
+        identity: Option<&UserIdentity>,
+        scope: &crate::domain::iam::TenantScope,
+    ) -> Result<ExecutionId> {
+        let tenant = scope
+            .admit_run_tenant(&input.input)
+            .map_err(ExecutionError::Refused)?;
+        if let Some(map) = input.input.as_object_mut() {
+            map.remove("tenant");
+            map.insert(
+                "tenant_id".to_string(),
+                JsonValue::String(tenant.as_str().to_string()),
+            );
+        }
+        self.start_execution(agent_id, input, security_context_name, identity)
+            .await
+    }
+
     /// Start an execution with a pre-assigned ID (used for cluster forwarding).
     /// The execution_id is imported from the originating node to preserve tracing correlation.
     async fn start_execution_with_id(

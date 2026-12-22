@@ -288,7 +288,7 @@ impl ToolInvocationService {
 
         match self
             .execution_service
-            .start_execution(
+            .start_execution_in_scope(
                 agent_id,
                 crate::domain::execution::ExecutionInput {
                     intent: None,
@@ -301,6 +301,7 @@ impl ToolInvocationService {
                 },
                 "aegis-system-agent-runtime".to_string(),
                 caller_identity,
+                _scope,
             )
             .await
         {

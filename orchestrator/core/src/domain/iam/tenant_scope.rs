@@ -120,6 +120,37 @@ impl TenantScope {
         matches!(self.identity_kind, IdentityKind::ServiceAccount { .. })
     }
 
+    /// The tenant a run this dispatch starts runs in, read from the run's
+    /// input as `do_start_execution` reads it (`tenant_id`, or a legacy
+    /// `tenant`), admitted by the rule `enforce_tenant_arg` applies to a tool's
+    /// `tenant_id` argument (ADR-097, ADR-100, AEGIS ADR-129 D17): absent, it
+    /// is `authenticated_tenant`; present, it must be that tenant, unless the
+    /// caller may delegate or may name a tenant as an escalated `aegis:admin`.
+    /// Any other tenant answers the refusal's sentence (ITEM-116, ITEM-174).
+    pub fn admit_run_tenant(&self, input: &serde_json::Value) -> Result<TenantId, String> {
+        let named = input
+            .get("tenant_id")
+            .and_then(|v| v.as_str())
+            .or_else(|| input.get("tenant").and_then(|v| v.as_str()));
+        let Some(raw) = named else {
+            return Ok(self.authenticated_tenant.clone());
+        };
+        let tenant = TenantId::from_string(raw)
+            .map_err(|e| format!("invalid tenant identifier '{raw}': {e}"))?;
+        if tenant == self.authenticated_tenant
+            || self.may_delegate()
+            || self.may_name_tenant_as_admin()
+        {
+            Ok(tenant)
+        } else {
+            Err(format!(
+                "the run names tenant '{}', which is not the caller's verified tenant '{}'",
+                tenant.as_str(),
+                self.authenticated_tenant.as_str()
+            ))
+        }
+    }
+
     /// Whether the dispatch was authenticated as an operator: an operator
     /// identity, or a SEAL session attested by an operator-escalated API key
     /// (AEGIS ADR-129 D17). Only an operator writes a global workflow or agent

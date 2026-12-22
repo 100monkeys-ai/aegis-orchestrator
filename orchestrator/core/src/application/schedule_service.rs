@@ -854,8 +854,14 @@ impl ServiceRunStarter {
         agent_id: crate::domain::agent::AgentId,
         input: serde_json::Value,
     ) -> Result<ExecutionId, String> {
+        // The schedule's tenant, verified when it was made, is the run's
+        // scope: the start refuses any other tenant in the input (ITEM-174).
+        let scope = crate::domain::iam::TenantScope::new(
+            schedule.tenant_id.clone(),
+            owner.identity_kind.clone(),
+        );
         self.execution_service
-            .start_execution(
+            .start_execution_in_scope(
                 agent_id,
                 ExecutionInput {
                     intent: schedule.intent.clone(),
@@ -868,6 +874,7 @@ impl ServiceRunStarter {
                 },
                 SCHEDULED_RUN_SECURITY_CONTEXT.to_string(),
                 Some(owner),
+                &scope,
             )
             .await
             .map_err(|e| match e.downcast_ref::<ExecutionError>() {

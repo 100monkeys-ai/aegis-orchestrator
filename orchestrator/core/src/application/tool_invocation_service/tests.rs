@@ -5829,6 +5829,134 @@ async fn task_execute_delegation_names_the_tenant_by_the_argument_never_by_input
 }
 
 // =============================================================================
+// ITEM-174 (ITEM-116 part b): `ExecutionService::start_execution_in_scope`
+// admits the run's input tenant only as `enforce_tenant_arg` admits a tenant
+// argument: the scope's own, an ADR-100 delegation, or an ADR-129 D17
+// escalated `aegis:admin`'s named tenant. Anything else is refused before
+// anything starts, so no start site can begin a run in a tenant its caller
+// never proved, whatever it wrote into the input.
+// =============================================================================
+
+fn in_scope_service() -> (
+    AttachmentsCapturingExecutionService,
+    Arc<std::sync::Mutex<Option<ExecutionInput>>>,
+) {
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    (
+        AttachmentsCapturingExecutionService {
+            captured_input: Arc::clone(&captured),
+        },
+        captured,
+    )
+}
+
+fn in_scope_input(input: Value) -> ExecutionInput {
+    ExecutionInput {
+        intent: None,
+        input,
+        workspace_volume_id: None,
+        workspace_volume_mount_path: None,
+        workspace_remote_path: None,
+        workflow_execution_id: None,
+        attachments: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn start_execution_in_scope_refuses_an_input_tenant_the_scope_never_proved() {
+    let (executions, captured) = in_scope_service();
+    let tenant_a = TenantId::for_consumer_user("user-a-sub").unwrap();
+    let tenant_b = TenantId::for_consumer_user("user-b-sub").unwrap();
+    let mut wrong = Vec::new();
+    for key in ["tenant_id", "tenant"] {
+        let started = executions
+            .start_execution_in_scope(
+                AgentId::new(),
+                in_scope_input(serde_json::json!({ key: tenant_b.to_string() })),
+                "aegis-system-agent-runtime".to_string(),
+                None,
+                &consumer_tenant_scope(tenant_a.clone()),
+            )
+            .await;
+        match started {
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<crate::domain::execution::ExecutionError>(),
+                    Some(crate::domain::execution::ExecutionError::Refused(_))
+                ) => {}
+            other => wrong.push(format!("input.{key} = B from a scope in A: {other:?}")),
+        }
+    }
+    if captured.lock().unwrap().is_some() {
+        wrong.push("a refused run reached start_execution".to_string());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn start_execution_in_scope_fills_the_scopes_tenant_when_the_input_names_none() {
+    let (executions, captured) = in_scope_service();
+    let tenant_a = TenantId::for_consumer_user("user-a-sub").unwrap();
+    executions
+        .start_execution_in_scope(
+            AgentId::new(),
+            in_scope_input(serde_json::json!({ "topic": "units" })),
+            "aegis-system-agent-runtime".to_string(),
+            None,
+            &consumer_tenant_scope(tenant_a.clone()),
+        )
+        .await
+        .expect("a run in the caller's own tenant starts");
+    assert_eq!(
+        started_tenant(&captured),
+        Value::String(tenant_a.to_string())
+    );
+}
+
+#[tokio::test]
+async fn start_execution_in_scope_admits_a_delegation_and_an_escalated_admin() {
+    use crate::domain::iam::tenant_scope::EscalationScope;
+    use crate::domain::iam::{AegisRole, IdentityKind, TenantScope};
+
+    let home = TenantId::for_consumer_user("worker-home-sub").unwrap();
+    let named = TenantId::for_consumer_user("user-b-sub").unwrap();
+    let escalated_admin = TenantScope::new(
+        home.clone(),
+        IdentityKind::Operator {
+            aegis_role: AegisRole::Admin,
+        },
+    )
+    .with_operator_escalation(EscalationScope {
+        aegis_role: AegisRole::Admin,
+    });
+    let mut wrong = Vec::new();
+    for (who, scope) in [
+        ("an ADR-100 service account", service_account_scope(home.clone())),
+        ("an ADR-129 D17 escalated aegis:admin", escalated_admin),
+    ] {
+        let (executions, captured) = in_scope_service();
+        let started = executions
+            .start_execution_in_scope(
+                AgentId::new(),
+                in_scope_input(serde_json::json!({ "tenant_id": named.to_string() })),
+                "aegis-system-agent-runtime".to_string(),
+                None,
+                &scope,
+            )
+            .await;
+        if let Err(e) = started {
+            wrong.push(format!("{who} naming B was refused: {e}"));
+        } else if started_tenant(&captured) != Value::String(named.to_string()) {
+            wrong.push(format!(
+                "{who} naming B started in {}",
+                started_tenant(&captured)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// =============================================================================
 // Regression tests — ADR-097 tenant scope enforcement on aegis.* tool dispatch.
 //
 // Each test below corresponds to the leak documented in
