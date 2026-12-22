@@ -249,9 +249,29 @@ impl aegis_orchestrator_core::application::ports::WorkflowExecutionControlPort
 
     async fn remove_workflow_execution(
         &self,
-        _tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+        tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
         execution_id: aegis_orchestrator_core::domain::execution::ExecutionId,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // ITEM-1461 (ADR-097): the execution must be this tenant's before
+        // anything is removed. Temporal's workflow id does not encode the
+        // tenant, so the record is the only proof of ownership, and a caller
+        // that skipped its own pre-flight check no longer reaches the delete.
+        match self
+            .workflow_execution_repo
+            .find_by_id_for_tenant(tenant_id, execution_id)
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(format!(
+                    "workflow execution {} not found for this tenant",
+                    execution_id.0
+                )
+                .into())
+            }
+            Err(e) => return Err(e.to_string().into()),
+        }
+
         let namespace = temporal_namespace(&self.config)
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
         let mut client = connect_temporal_workflow_client(&self.config)
@@ -277,9 +297,12 @@ impl aegis_orchestrator_core::application::ports::WorkflowExecutionControlPort
                     .connect(&database_url)
                     .await
                 {
-                    let _ = sqlx::query("DELETE FROM workflow_executions WHERE id = $1")
-                        .bind(execution_id.0)
-                        .execute(&pool)
+                    let _ = sqlx::query(
+                        "DELETE FROM workflow_executions WHERE id = $1 AND tenant_id = $2",
+                    )
+                    .bind(execution_id.0)
+                    .bind(tenant_id.as_str())
+                    .execute(&pool)
                         .await;
                 }
             }
@@ -576,5 +599,41 @@ mod tests {
             TemporalRun::Gone
         );
         assert!(temporal_run_from_describe(Err(tonic::Status::unavailable("down"))).is_err());
+    }
+
+    /// Regression (ITEM-1461, ADR-025/ADR-097): `remove_workflow_execution`
+    /// ignored its tenant, deleting the Temporal run and the row by id alone.
+    /// Tenant B naming tenant A's execution id is refused not-found before
+    /// anything is removed, and A's record stays.
+    #[tokio::test]
+    async fn remove_of_another_tenants_workflow_execution_is_refused_and_removes_nothing() {
+        let owner = TenantId::consumer();
+        let other = TenantId::new("t-other".to_string()).unwrap();
+        let (execution_id, repo) = record(&owner, ExecutionStatus::Completed).await;
+        let control = DaemonWorkflowExecutionControl {
+            config: NodeConfigManifest::default(),
+            temporal_client_container: Arc::new(tokio::sync::RwLock::new(None)),
+            workflow_execution_repo: repo.clone(),
+            event_bus: Arc::new(EventBus::new(16)),
+        };
+
+        let err = aegis_orchestrator_core::application::ports::WorkflowExecutionControlPort::remove_workflow_execution(
+            &control,
+            &other,
+            execution_id,
+        )
+        .await
+        .expect_err("another tenant's execution is not removable");
+        assert!(
+            err.to_string().contains("not found for this tenant"),
+            "refusal: {err}"
+        );
+        assert!(
+            repo.find_by_id_for_tenant(&owner, execution_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "the owner's record is untouched"
+        );
     }
 }
