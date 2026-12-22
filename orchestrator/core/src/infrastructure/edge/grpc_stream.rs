@@ -32,7 +32,7 @@ pub async fn handle_connect_edge(
         if let Some(first) = inbound.next().await {
             match first {
                 Ok(event) => {
-                    if let Err(e) = svc.handle_stream(event, inbound, cmd_tx.clone()).await {
+                    if let Err(e) = svc.handle_stream(event, inbound, cmd_tx).await {
                         tracing::warn!(error = %e, "ConnectEdge stream terminated with error");
                     }
                 }

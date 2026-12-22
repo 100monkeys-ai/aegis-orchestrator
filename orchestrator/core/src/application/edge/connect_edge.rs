@@ -15,7 +15,7 @@
 use anyhow::{anyhow, Result};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tokio_stream::StreamExt;
+use tokio_stream::{Stream, StreamExt};
 use tonic::Streaming;
 use uuid::Uuid;
 
@@ -38,7 +38,13 @@ pub struct ConnectEdgeService {
         Arc<dyn crate::infrastructure::edge::EdgeStreamOwners>,
         NodeId,
     )>,
+    /// How often a held stream re-reads its edge when no event arrives
+    /// (ADR-117 §C): revoke or rotation on any process ends it within this.
+    enrollment_recheck: std::time::Duration,
 }
+
+/// Default for [`ConnectEdgeService::with_enrollment_recheck`].
+pub const ENROLLMENT_RECHECK: std::time::Duration = std::time::Duration::from_secs(15);
 
 impl ConnectEdgeService {
     pub fn new(
@@ -51,7 +57,15 @@ impl ConnectEdgeService {
             registry,
             envelope_verifier,
             ownership: None,
+            enrollment_recheck: ENROLLMENT_RECHECK,
         }
+    }
+
+    /// How often a held stream re-checks, between events, that its edge is
+    /// still enrolled under the key its Hello was verified against.
+    pub fn with_enrollment_recheck(mut self, every: std::time::Duration) -> Self {
+        self.enrollment_recheck = every;
+        self
     }
 
     /// ADR-152 D8: record each stream this process holds as `member`'s.
@@ -109,6 +123,10 @@ impl ConnectEdgeService {
             // Allow connection but mark active on first heartbeat.
         }
 
+        // The registry holds the only strong sender, so evicting it closes
+        // the daemon's outbound stream; this task keeps a weak one only.
+        let enrolled_key = edge.public_key.clone();
+        let outbound = cmd_tx.downgrade();
         let _guard = self.registry.register(node_id, cmd_tx);
         tracing::info!(node_id = %node_id, "edge connected");
         // ADR-152 D8: the cluster learns which member holds this stream.
@@ -126,22 +144,90 @@ impl ConnectEdgeService {
             let _ = self.edge_repo.update_capabilities(&node_id, &caps).await;
         }
 
-        while let Some(msg) = rest.next().await {
-            match msg {
-                Ok(ev) => self.handle_event(node_id, ev).await?,
-                Err(e) => {
-                    tracing::warn!(error = %e, node_id = %node_id, "edge stream error");
-                    break;
-                }
-            }
-        }
+        let driven = self
+            .drive(node_id, &enrolled_key, &mut rest, outbound)
+            .await;
         if let Some((owners, _)) = &self.ownership {
             if let Err(e) = owners.release(node_id, stream_id).await {
                 tracing::warn!(error = %e, node_id = %node_id, "could not release the edge stream's record");
             }
         }
         // Guard drops here, deregistering and resolving pending oneshots.
-        Ok(())
+        driven
+    }
+
+    /// Drive a held stream's inbound events until the daemon closes it, it
+    /// errors, or the edge stops being enrolled under `enrolled_key`
+    /// (ADR-117 §C; zaru ITEM-1475). Revoke deletes the row and evicts the
+    /// registry's sender; rotation changes the key. The edge is re-checked
+    /// before every event and every `enrollment_recheck`, so a stream held by
+    /// a process whose registry revoke never reached (the relay, ADR-152 D8)
+    /// ends too.
+    pub(crate) async fn drive<S>(
+        &self,
+        node_id: NodeId,
+        enrolled_key: &[u8],
+        mut rest: S,
+        outbound: mpsc::WeakSender<EdgeCommand>,
+    ) -> Result<()>
+    where
+        S: Stream<Item = Result<EdgeEvent, tonic::Status>> + Unpin,
+    {
+        let mut recheck = tokio::time::interval(self.enrollment_recheck);
+        recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                msg = rest.next() => match msg {
+                    None => return Ok(()),
+                    Some(Err(e)) => {
+                        tracing::warn!(error = %e, node_id = %node_id, "edge stream error");
+                        return Ok(());
+                    }
+                    Some(Ok(ev)) => {
+                        if !self.still_enrolled(&node_id, enrolled_key, &outbound).await {
+                            return Ok(());
+                        }
+                        self.handle_event(node_id, ev).await?;
+                    }
+                },
+                _ = recheck.tick() => {
+                    if !self.still_enrolled(&node_id, enrolled_key, &outbound).await {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    /// True while the stream's sender is registered and the edge's row
+    /// exists with the key its Hello was verified against. A row that cannot
+    /// be read ends the stream: the daemon reconnects, and its Hello is
+    /// verified afresh.
+    async fn still_enrolled(
+        &self,
+        node_id: &NodeId,
+        enrolled_key: &[u8],
+        outbound: &mpsc::WeakSender<EdgeCommand>,
+    ) -> bool {
+        if outbound.upgrade().is_none() {
+            tracing::info!(node_id = %node_id, "edge stream evicted; closing it");
+            return false;
+        }
+        match self.edge_repo.get(node_id).await {
+            Ok(Some(edge)) if edge.public_key == enrolled_key => true,
+            Ok(Some(_)) => {
+                tracing::info!(node_id = %node_id, "edge key rotated; closing the stream opened under the old key");
+                false
+            }
+            Ok(None) => {
+                tracing::info!(node_id = %node_id, "edge revoked; closing its stream");
+                false
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, node_id = %node_id, "could not re-check the edge; closing its stream");
+                false
+            }
+        }
     }
 
     async fn handle_event(&self, node_id: NodeId, ev: EdgeEvent) -> Result<()> {
@@ -250,9 +336,12 @@ mod tests {
     impl EdgeDaemonRepository for RecordingRepo {
         async fn update_public_key(
             &self,
-            _: &crate::domain::shared_kernel::NodeId,
-            _: &[u8],
+            node_id: &crate::domain::shared_kernel::NodeId,
+            key: &[u8],
         ) -> anyhow::Result<()> {
+            if let Some(e) = self.edges.lock().await.get_mut(node_id) {
+                e.public_key = key.to_vec();
+            }
             Ok(())
         }
         async fn upsert(&self, edge: &EdgeDaemon) -> anyhow::Result<()> {
@@ -295,7 +384,8 @@ mod tests {
         ) -> anyhow::Result<()> {
             Ok(())
         }
-        async fn delete(&self, _: &NodeId) -> anyhow::Result<()> {
+        async fn delete(&self, node_id: &NodeId) -> anyhow::Result<()> {
+            self.edges.lock().await.remove(node_id);
             Ok(())
         }
     }
@@ -361,5 +451,198 @@ mod tests {
             "an inbound heartbeat must reset status to Active so a daemon \
              that briefly went unhealthy recovers without manual intervention"
         );
+    }
+
+    // ── ADR-117 §C: a held stream ends when its edge stops being enrolled ──
+    //
+    // Regression for zaru ITEM-1475. The stream task kept its own copy of the
+    // outbound sender, so evicting the registry's copy never closed the
+    // daemon's stream, and the inbound loop never re-read the edge, so a
+    // revoked edge (row deleted) or a rotated one (key changed) kept handling
+    // events. In production the relay process holds the stream (ADR-152 D8)
+    // and revoke runs elsewhere, so eviction alone never reaches it: the
+    // stream itself must re-check the edge's row and key.
+
+    use crate::application::edge::revoke_edge::RevokeEdgeService;
+    use std::time::Duration;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    type Inbound = mpsc::Sender<Result<EdgeEvent, tonic::Status>>;
+
+    fn heartbeat() -> Result<EdgeEvent, tonic::Status> {
+        Ok(EdgeEvent {
+            event: Some(InboundEvent::Heartbeat(HeartbeatEvent {
+                envelope: None,
+                active_invocations: 0,
+            })),
+        })
+    }
+
+    /// A stream past its Hello, held the way `handle_stream` holds it: the
+    /// registry owns the only outbound sender, the driver a weak one.
+    async fn hold_stream(
+        repo: Arc<RecordingRepo>,
+        registry: EdgeConnectionRegistry,
+        node_id: NodeId,
+        recheck: Duration,
+    ) -> (
+        Inbound,
+        mpsc::Receiver<EdgeCommand>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let svc = Arc::new(
+            ConnectEdgeService::new(
+                repo.clone(),
+                registry.clone(),
+                Arc::new(NodeEnvelopeVerifier::new(
+                    Arc::new(crate::infrastructure::secrets_manager::TestSecretStore::new()),
+                    "unused".to_string(),
+                )),
+            )
+            .with_enrollment_recheck(recheck),
+        );
+        let enrolled_key = repo.get(&node_id).await.unwrap().unwrap().public_key;
+        let (cmd_tx, cmd_rx) = mpsc::channel::<EdgeCommand>(4);
+        let (in_tx, in_rx) = mpsc::channel(4);
+        let outbound = cmd_tx.downgrade();
+        let guard = registry.register(node_id, cmd_tx);
+        let driver = tokio::spawn(async move {
+            let _guard = guard;
+            svc.drive(node_id, &enrolled_key, ReceiverStream::new(in_rx), outbound)
+                .await
+        });
+        (in_tx, cmd_rx, driver)
+    }
+
+    async fn heartbeats_reach(repo: &RecordingRepo, n: u32) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while *repo.heartbeats.lock().await < n {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("heartbeat handled");
+    }
+
+    #[tokio::test]
+    async fn revoking_an_edge_closes_its_outbound_and_ends_its_held_stream() {
+        let node_id = NodeId::new();
+        let repo = Arc::new(RecordingRepo::new(seed_edge(node_id)));
+        let registry = EdgeConnectionRegistry::new();
+        let (inbound, mut outbound, driver) = hold_stream(
+            repo.clone(),
+            registry.clone(),
+            node_id,
+            Duration::from_secs(3600),
+        )
+        .await;
+        inbound.send(heartbeat()).await.unwrap();
+        heartbeats_reach(&repo, 1).await;
+
+        RevokeEdgeService::new(repo.clone(), registry.clone())
+            .revoke(&TenantId::new("t-test").unwrap(), node_id)
+            .await
+            .expect("revoke");
+
+        let closed = tokio::time::timeout(Duration::from_secs(5), outbound.recv())
+            .await
+            .expect("the daemon's outbound stream must close when its edge is revoked");
+        assert!(closed.is_none());
+
+        // The daemon keeps its inbound open and sends again: that event is
+        // refused and the stream ends.
+        let _ = inbound.send(heartbeat()).await;
+        let ended = tokio::time::timeout(Duration::from_secs(5), driver)
+            .await
+            .expect("a revoked edge's stream must end");
+        assert!(ended.unwrap().is_ok());
+        assert_eq!(
+            *repo.heartbeats.lock().await,
+            1,
+            "no event from a revoked edge may be handled"
+        );
+        assert!(!registry.is_connected(&node_id));
+    }
+
+    #[tokio::test]
+    async fn a_stream_held_by_another_process_ends_when_its_edge_is_revoked() {
+        let node_id = NodeId::new();
+        let repo = Arc::new(RecordingRepo::new(seed_edge(node_id)));
+        // The relay holds the stream; revoke runs on a process whose registry
+        // never held its sender (ADR-152 D8).
+        let relay = EdgeConnectionRegistry::new();
+        let (inbound, mut outbound, driver) =
+            hold_stream(repo.clone(), relay.clone(), node_id, Duration::from_millis(20)).await;
+        inbound.send(heartbeat()).await.unwrap();
+        heartbeats_reach(&repo, 1).await;
+
+        RevokeEdgeService::new(repo.clone(), EdgeConnectionRegistry::new())
+            .revoke(&TenantId::new("t-test").unwrap(), node_id)
+            .await
+            .expect("revoke");
+
+        let ended = tokio::time::timeout(Duration::from_secs(5), driver)
+            .await
+            .expect("the relay's stream must end without waiting for another event");
+        assert!(ended.unwrap().is_ok());
+        let closed = tokio::time::timeout(Duration::from_secs(5), outbound.recv())
+            .await
+            .expect("the daemon's outbound stream must close");
+        assert!(closed.is_none());
+        assert!(!relay.is_connected(&node_id));
+        drop(inbound);
+    }
+
+    #[tokio::test]
+    async fn rotating_an_edge_key_ends_the_stream_opened_under_the_old_key() {
+        let node_id = NodeId::new();
+        let repo = Arc::new(RecordingRepo::new(seed_edge(node_id)));
+        let registry = EdgeConnectionRegistry::new();
+        let (inbound, _outbound, driver) = hold_stream(
+            repo.clone(),
+            registry.clone(),
+            node_id,
+            Duration::from_secs(3600),
+        )
+        .await;
+        inbound.send(heartbeat()).await.unwrap();
+        heartbeats_reach(&repo, 1).await;
+
+        repo.update_public_key(&node_id, &[7u8; 32]).await.unwrap();
+        let _ = inbound.send(heartbeat()).await;
+
+        let ended = tokio::time::timeout(Duration::from_secs(5), driver)
+            .await
+            .expect("a stream opened under a rotated-out key must end");
+        assert!(ended.unwrap().is_ok());
+        assert_eq!(*repo.heartbeats.lock().await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_stream_whose_edge_stays_enrolled_keeps_handling_events() {
+        let node_id = NodeId::new();
+        let repo = Arc::new(RecordingRepo::new(seed_edge(node_id)));
+        let registry = EdgeConnectionRegistry::new();
+        let (inbound, _outbound, driver) = hold_stream(
+            repo.clone(),
+            registry.clone(),
+            node_id,
+            Duration::from_millis(10),
+        )
+        .await;
+        inbound.send(heartbeat()).await.unwrap();
+        heartbeats_reach(&repo, 1).await;
+        // Several re-checks pass while the edge stays enrolled.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!driver.is_finished());
+        inbound.send(heartbeat()).await.unwrap();
+        heartbeats_reach(&repo, 2).await;
+        assert!(registry.is_connected(&node_id));
+
+        drop(inbound);
+        let ended = tokio::time::timeout(Duration::from_secs(5), driver)
+            .await
+            .expect("the stream ends when the daemon closes it");
+        assert!(ended.unwrap().is_ok());
     }
 }
