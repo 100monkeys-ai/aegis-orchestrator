@@ -211,11 +211,12 @@ impl WorkloadIdentityService {
 
     async fn issuer_of(&self, tenant: &TenantId, args: &Value) -> Result<Issuer, String> {
         let iss = arg_str(args, "issuer")?;
+        let workspace = tenant.as_str();
         self.repo
             .find_issuer(tenant, iss)
             .await
             .map_err(store_failed)?
-            .ok_or_else(|| format!("This workspace trusts no issuer {iss:?}."))
+            .ok_or_else(|| format!("This workspace ({workspace}) trusts no issuer {iss:?}."))
     }
 
     async fn parse_binding(
@@ -235,8 +236,9 @@ impl WorkloadIdentityService {
             .map_err(store_failed)?;
         if !profile.is_some_and(|p| &p.tenant_id == tenant) {
             return Err(format!(
-                "`profile` {} is no active profile of this workspace.",
-                spec.profile
+                "`profile` {} is no active profile of this workspace ({}), the one this call acts in.",
+                spec.profile,
+                tenant.as_str()
             ));
         }
         Ok((issuer, spec))

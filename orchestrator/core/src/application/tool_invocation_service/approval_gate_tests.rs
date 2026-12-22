@@ -3160,3 +3160,71 @@ async fn identity_list_answers_the_callers_issuers_and_bindings() {
         .expect("listed");
     assert_eq!(theirs["issuers"], json!([]), "{theirs}");
 }
+
+// ---------------------------------------------------------------------------
+// ITEM-1306: a call says which workspace (tenant) it acted in, so a person
+// whose connection acts somewhere they did not expect can see it.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn identity_list_names_the_workspace_it_read() {
+    let h = harness().await;
+    let listed = h
+        .identity_call(&h.tenant.clone(), "aegis.identity.list", json!({}))
+        .await
+        .expect("listed");
+    assert_eq!(listed["tenant"], h.tenant.as_str(), "{listed}");
+    let other = TenantId::for_consumer_user("user-2").unwrap();
+    let theirs = h
+        .identity_call(&other, "aegis.identity.list", json!({}))
+        .await
+        .expect("listed");
+    assert_eq!(theirs["tenant"], other.as_str(), "{theirs}");
+}
+
+#[tokio::test]
+async fn a_held_identity_change_names_the_workspace_it_will_act_in() {
+    let h = harness().await;
+    let held = h
+        .identity_call(&h.tenant.clone(), ISSUER_PUT, identity_issuer_args(&h.tenant))
+        .await
+        .expect("the change answers");
+    assert_eq!(held["status"], "approval_pending", "{held}");
+    assert_eq!(held["tenant"], h.tenant.as_str(), "{held}");
+}
+
+#[tokio::test]
+async fn a_refused_identity_change_names_the_workspace_the_call_acted_in() {
+    let h = harness().await;
+    let profile = h.identity_profile(&h.tenant).await;
+    // No issuer yet: refused, naming this call's workspace.
+    let no_issuer = h
+        .identity_call(&h.tenant.clone(), BINDING_PUT, h.binding_args(profile, "b", json!([])))
+        .await;
+    assert!(
+        matches!(&no_issuer, Err(SealSessionError::InvalidArguments(e))
+            if e.contains(h.tenant.as_str())),
+        "{no_issuer:?}"
+    );
+
+    let id = h
+        .pending_identity(ISSUER_PUT, identity_issuer_args(&h.tenant))
+        .await;
+    h.decide(id, ToolApprovalDecision::Once).await.unwrap();
+    // A profile of another workspace: refused, naming this call's workspace.
+    let other_tenants_profile = h
+        .identity_profile(&TenantId::for_consumer_user("user-2").unwrap())
+        .await;
+    let elsewhere = h
+        .identity_call(
+            &h.tenant.clone(),
+            BINDING_PUT,
+            h.binding_args(other_tenants_profile, "b", json!([])),
+        )
+        .await;
+    assert!(
+        matches!(&elsewhere, Err(SealSessionError::InvalidArguments(e))
+            if e.contains(h.tenant.as_str())),
+        "{elsewhere:?}"
+    );
+}

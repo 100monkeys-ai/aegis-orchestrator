@@ -397,6 +397,7 @@ impl ToolApprovalService {
                     "status": ToolApprovalStatus::AutoDenied.as_str(),
                     "approval_id": request.id.to_string(),
                     "summary": request.summary,
+                    "tenant": request.tenant_id.as_str(),
                 }),
             });
         }
@@ -434,10 +435,13 @@ impl ToolApprovalService {
                 requested_at: now,
             });
         Ok(GateOutcome::Pending {
+            // The tenant the call will act in, so the caller sees which
+            // workspace its session is in before anyone answers (ITEM-1306).
             result: serde_json::json!({
                 "status": "approval_pending",
                 "approval_id": request.id.to_string(),
                 "summary": request.summary,
+                "tenant": request.tenant_id.as_str(),
             }),
         })
     }

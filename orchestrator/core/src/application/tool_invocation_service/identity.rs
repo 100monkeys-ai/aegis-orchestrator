@@ -113,8 +113,9 @@ impl ToolInvocationService {
     }
 
     /// One identity tool past the gate. The list answers the tenant's
-    /// issuers and bindings; a change reached here has no answer of its
-    /// person's and changes nothing.
+    /// issuers and bindings, naming the tenant it read (ITEM-1306), so a
+    /// caller can see which workspace its session acts in; a change reached
+    /// here has no answer of its person's and changes nothing.
     pub(super) async fn invoke_aegis_identity_tool(
         &self,
         tool_name: &str,
@@ -126,7 +127,11 @@ impl ToolInvocationService {
             (IDENTITY_LIST_TOOL, Some(service)) => {
                 match (service.issuers(tenant).await, service.bindings(tenant).await) {
                     (Ok(issuers), Ok(bindings)) => {
-                        Ok(json!({ "issuers": issuers, "bindings": bindings }))
+                        Ok(json!({
+                            "tenant": tenant.as_str(),
+                            "issuers": issuers,
+                            "bindings": bindings,
+                        }))
                     }
                     (Err(e), _) | (_, Err(e)) => Err(e),
                 }
