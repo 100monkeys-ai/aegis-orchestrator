@@ -1,0 +1,147 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! A key never carries more than its creator's role grants (AEGIS DEC-93
+//! SD8; ITEM-8). The cap was a fixed list of admin-only scopes, so an
+//! `aegis:readonly` operator could still mint a key with write scopes, and a
+//! scope outside the catalog was stored as given. The list answer names what
+//! the caller may put on a key, so the Zaru form offers only that.
+
+use axum::http::StatusCode;
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+
+use aegis_orchestrator_core::domain::iam::{AegisRole, IdentityKind, UserIdentity};
+
+use super::{checked_key_grant, list_answer, SCOPES_REFUSAL};
+use crate::daemon::handlers::test_key_workspaces::{Keys, MEMBER};
+use crate::daemon::handlers::test_support::consumer;
+
+fn operator(role: AegisRole) -> UserIdentity {
+    UserIdentity {
+        sub: "op-1".to_string(),
+        realm_slug: "aegis-system".to_string(),
+        email: None,
+        email_verified: false,
+        name: None,
+        identity_kind: IdentityKind::Operator { aegis_role: role },
+    }
+}
+
+fn in_30_days() -> Option<DateTime<Utc>> {
+    Some(Utc::now() + chrono::Duration::days(30))
+}
+
+fn scopes(list: &[&str]) -> Vec<String> {
+    list.iter().map(|scope| scope.to_string()).collect()
+}
+
+/// The scopes a list answer offers for a new key.
+fn offered(listed: &Value) -> Vec<String> {
+    serde_json::from_value(listed["key_grant"]["scopes"].clone())
+        .unwrap_or_else(|e| panic!("key_grant.scopes is not a list of scopes ({e}): {listed}"))
+}
+
+/// `aegis:readonly` is view-only access to all surfaces: its key carries
+/// read, list, logs and stream scopes, and nothing that changes anything.
+#[test]
+fn a_readonly_operators_key_carries_view_scopes_only() {
+    let readonly = operator(AegisRole::Readonly);
+    for scope in [
+        "agent:deploy",
+        "agent:execute",
+        "workflow:run",
+        "secret:write",
+        "key:create",
+    ] {
+        let (status, body) =
+            checked_key_grant(&readonly, in_30_days(), &scopes(&["agent:read", scope]))
+                .expect_err("a readonly operator's key with a write scope is refused");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{scope}: {body}");
+        assert_eq!(body["error"], SCOPES_REFUSAL, "{scope}: {body}");
+        assert_eq!(body["scopes"], json!([scope]), "{scope}: {body}");
+    }
+    let views = scopes(&[
+        "agent:read",
+        "workflow:list",
+        "execution:logs",
+        "execution:stream",
+    ]);
+    checked_key_grant(&readonly, in_30_days(), &views)
+        .expect("a readonly operator's view scopes are kept");
+}
+
+/// `aegis:operator` deploys and runs, but holds no admin-only action.
+#[test]
+fn an_operators_key_carries_its_roles_scopes_and_no_admin_scope() {
+    let op = operator(AegisRole::Operator);
+    checked_key_grant(
+        &op,
+        in_30_days(),
+        &scopes(&["agent:deploy", "workflow:run", "secret:write"]),
+    )
+    .expect("an operator's own scopes are kept");
+    let (status, body) = checked_key_grant(
+        &op,
+        in_30_days(),
+        &scopes(&["agent:deploy", "node:register"]),
+    )
+    .expect_err("an operator's key with an admin-only scope is refused");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["scopes"], json!(["node:register"]), "{body}");
+}
+
+/// A scope outside DEC-93 SD8's catalog is no role's grant: a non-admin's
+/// key never carries one, a role name least of all.
+#[test]
+fn a_non_admins_key_carries_no_scope_outside_the_catalog() {
+    for identity in [consumer(MEMBER), operator(AegisRole::Operator)] {
+        for scope in ["aegis:admin", "agent:everything", "*"] {
+            let (status, body) =
+                checked_key_grant(&identity, in_30_days(), &scopes(&["agent:read", scope]))
+                    .expect_err("a scope outside the catalog is refused");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{scope}: {body}");
+            assert_eq!(body["error"], SCOPES_REFUSAL, "{scope}: {body}");
+            assert_eq!(body["scopes"], json!([scope]), "{scope}: {body}");
+        }
+    }
+}
+
+/// `GET /v1/api-keys` answers `key_grant`: the scopes the caller may put on
+/// a key and whether it may make one without an expiry, which the Zaru form
+/// offers and nothing more.
+#[tokio::test]
+async fn the_list_answer_names_what_the_caller_may_put_on_a_key() {
+    let keys = Keys::default();
+
+    let (status, listed) = list_answer(&keys, None, &operator(AegisRole::Readonly)).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let readonly = offered(&listed);
+    assert!(readonly.contains(&"agent:read".to_string()), "{listed}");
+    assert!(!readonly.contains(&"agent:deploy".to_string()), "{listed}");
+    assert_eq!(
+        listed["key_grant"]["without_expiry"],
+        json!(false),
+        "{listed}"
+    );
+
+    let (_, listed) = list_answer(&keys, None, &consumer(MEMBER)).await;
+    let person = offered(&listed);
+    assert!(person.contains(&"agent:deploy".to_string()), "{listed}");
+    assert!(!person.contains(&"node:register".to_string()), "{listed}");
+    assert_eq!(
+        listed["key_grant"]["without_expiry"],
+        json!(false),
+        "{listed}"
+    );
+
+    let (_, listed) = list_answer(&keys, None, &operator(AegisRole::Admin)).await;
+    assert!(
+        offered(&listed).contains(&"node:register".to_string()),
+        "{listed}"
+    );
+    assert_eq!(
+        listed["key_grant"]["without_expiry"],
+        json!(true),
+        "{listed}"
+    );
+}

@@ -24,7 +24,9 @@ use uuid::Uuid;
 
 use aegis_orchestrator_core::application::profile_service::ProfileService;
 use aegis_orchestrator_core::domain::events::IamEvent;
-use aegis_orchestrator_core::domain::iam::{resolve_effective_tenant, IdentityKind, UserIdentity};
+use aegis_orchestrator_core::domain::iam::{
+    resolve_effective_tenant, AegisRole, IdentityKind, UserIdentity,
+};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_api_key::{
     ApiKeyRow, CreateApiKeyRow,
@@ -365,7 +367,11 @@ pub(crate) async fn list_answer(
     let personal = resolve_effective_tenant(Some(owner), None);
     (
         StatusCode::OK,
-        serde_json::json!({ "api_keys": keys, "personal_workspace": personal.as_str() }),
+        serde_json::json!({
+            "api_keys": keys,
+            "personal_workspace": personal.as_str(),
+            "key_grant": key_grant(owner),
+        }),
     )
 }
 
@@ -377,6 +383,78 @@ pub(crate) const NO_EXPIRY_REFUSAL: &str =
 /// The refusal of a key whose scopes exceed its creator's role; the answer
 /// names the scopes in `scopes` (AEGIS DEC-93 SD8; ITEM-8).
 pub(crate) const SCOPES_REFUSAL: &str = "A key may not carry scopes beyond its creator's role";
+
+/// DEC-93 SD8's scope catalog: every `resource:action` scope a key may
+/// carry. A scope outside it is no role's grant.
+pub(crate) const SCOPE_CATALOG: &[&str] = &[
+    "agent:deploy",
+    "agent:read",
+    "agent:list",
+    "agent:execute",
+    "agent:generate",
+    "agent:logs",
+    "agent:delete",
+    "workflow:deploy",
+    "workflow:read",
+    "workflow:list",
+    "workflow:run",
+    "workflow:validate",
+    "workflow:generate",
+    "workflow:logs",
+    "workflow:signal",
+    "workflow:cancel",
+    "workflow:delete",
+    "execution:read",
+    "execution:list",
+    "execution:stream",
+    "execution:logs",
+    "execution:cancel",
+    "execution:remove",
+    "swarm:read",
+    "swarm:list",
+    "swarm:cancel",
+    "secret:read",
+    "secret:write",
+    "secret:list",
+    "secret:delete",
+    "secret:rotate",
+    "credential:read",
+    "credential:list",
+    "credential:create",
+    "credential:delete",
+    "credential:rotate",
+    "credential:grant",
+    "approval:read",
+    "approval:list",
+    "approval:approve",
+    "approval:reject",
+    "stimulus:ingest",
+    "node:read",
+    "node:list",
+    "node:register",
+    "node:deregister",
+    "node:drain",
+    "node:shutdown",
+    "stack:read",
+    "stack:up",
+    "stack:down",
+    "stack:restart",
+    "stack:update",
+    "stack:uninstall",
+    "key:read",
+    "key:list",
+    "key:create",
+    "key:revoke",
+    "tenant:read",
+    "tenant:list",
+    "tenant:onboard",
+    "tenant:provision",
+];
+
+/// The actions an `aegis:readonly` operator holds, view-only access to all
+/// surfaces (`AegisRole::Readonly`): reading, listing, logs and the event
+/// stream.
+const VIEW_ACTIONS: &[&str] = &["read", "list", "logs", "stream"];
 
 /// The scopes only an `aegis:admin` may put on a key (DEC-93 SD8's catalog:
 /// `node:register` and above, `stack:up` and above, `tenant:onboard` and
@@ -395,21 +473,61 @@ const ADMIN_ONLY_SCOPES: &[&str] = &[
     "tenant:provision",
 ];
 
+/// Whether `identity` is an `aegis:admin` operator, whose role grants every
+/// scope and a key without an expiry.
+fn is_admin(identity: &UserIdentity) -> bool {
+    matches!(
+        identity.identity_kind,
+        IdentityKind::Operator {
+            aegis_role: AegisRole::Admin
+        }
+    )
+}
+
+/// Whether the role of `identity` grants `scope`, so that a key it makes may
+/// carry it (DEC-93 SD8: never beyond the issuing user's role). An
+/// `aegis:admin` holds every scope; anyone else holds only catalogued scopes
+/// outside the admin-only ones, and an `aegis:readonly` operator only the
+/// view actions among those.
+pub(crate) fn role_grants(identity: &UserIdentity, scope: &str) -> bool {
+    if is_admin(identity) {
+        return true;
+    }
+    if !SCOPE_CATALOG.contains(&scope) || ADMIN_ONLY_SCOPES.contains(&scope) {
+        return false;
+    }
+    match &identity.identity_kind {
+        IdentityKind::Operator {
+            aegis_role: AegisRole::Readonly,
+        } => scope
+            .split_once(':')
+            .is_some_and(|(_, action)| VIEW_ACTIONS.contains(&action)),
+        _ => true,
+    }
+}
+
+/// What `identity` may put on a key, as `GET /v1/api-keys` answers it in
+/// `key_grant` for the Zaru form to offer: the catalogued scopes its role
+/// grants, and whether it may make a key without an expiry.
+pub(crate) fn key_grant(identity: &UserIdentity) -> serde_json::Value {
+    let scopes: Vec<&str> = SCOPE_CATALOG
+        .iter()
+        .copied()
+        .filter(|scope| role_grants(identity, scope))
+        .collect();
+    serde_json::json!({ "scopes": scopes, "without_expiry": is_admin(identity) })
+}
+
 /// Whether `identity` may mint a key with this expiry and these scopes: a
-/// key without an expiry, or with an admin-only scope, is an `aegis:admin`
-/// operator's alone. Refused with 400 and a named error otherwise.
+/// key without an expiry is an `aegis:admin` operator's alone, and a key
+/// carries only scopes its creator's role grants (`role_grants`). Refused
+/// with 400 and a named error otherwise.
 pub(crate) fn checked_key_grant(
     identity: &UserIdentity,
     expires_at: Option<DateTime<Utc>>,
     scopes: &[String],
 ) -> Result<(), (StatusCode, serde_json::Value)> {
-    let admin = matches!(
-        identity.identity_kind,
-        IdentityKind::Operator {
-            aegis_role: aegis_orchestrator_core::domain::iam::AegisRole::Admin
-        }
-    );
-    if admin {
+    if is_admin(identity) {
         return Ok(());
     }
     if expires_at.is_none() {
@@ -421,7 +539,7 @@ pub(crate) fn checked_key_grant(
     let beyond: Vec<&str> = scopes
         .iter()
         .map(String::as_str)
-        .filter(|scope| ADMIN_ONLY_SCOPES.contains(scope))
+        .filter(|scope| !role_grants(identity, scope))
         .collect();
     if !beyond.is_empty() {
         return Err((
@@ -1156,3 +1274,7 @@ mod key_workspace_api_keys_tests;
 #[cfg(test)]
 #[path = "api_key_names_tests.rs"]
 mod api_key_names_tests;
+
+#[cfg(test)]
+#[path = "key_role_cap_tests.rs"]
+mod key_role_cap_tests;
