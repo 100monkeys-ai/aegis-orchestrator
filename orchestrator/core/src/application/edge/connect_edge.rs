@@ -20,7 +20,7 @@ use tonic::Streaming;
 use uuid::Uuid;
 
 use crate::domain::cluster::NodePeerStatus;
-use crate::domain::edge::{EdgeCapabilities, EdgeDaemonRepository};
+use crate::domain::edge::{EdgeCapabilities, EdgeDaemonRepository, EdgeStatus};
 use crate::domain::shared_kernel::NodeId;
 use crate::infrastructure::aegis_cluster_proto::{
     edge_event::Event as InboundEvent, EdgeCommand, EdgeEvent,
@@ -39,7 +39,7 @@ pub struct ConnectEdgeService {
         NodeId,
     )>,
     /// How often a held stream re-reads its edge when no event arrives
-    /// (ADR-117 §C): revoke or rotation on any process ends it within this.
+    /// (ADR-117 §C): a revoke on any process ends it within this.
     enrollment_recheck: std::time::Duration,
 }
 
@@ -62,7 +62,7 @@ impl ConnectEdgeService {
     }
 
     /// How often a held stream re-checks, between events, that its edge is
-    /// still enrolled under the key its Hello was verified against.
+    /// still enrolled (not revoked).
     pub fn with_enrollment_recheck(mut self, every: std::time::Duration) -> Self {
         self.enrollment_recheck = every;
         self
@@ -125,7 +125,6 @@ impl ConnectEdgeService {
 
         // The registry holds the only strong sender, so evicting it closes
         // the daemon's outbound stream; this task keeps a weak one only.
-        let enrolled_key = edge.public_key.clone();
         let outbound = cmd_tx.downgrade();
         let _guard = self.registry.register(node_id, cmd_tx);
         tracing::info!(node_id = %node_id, "edge connected");
@@ -144,9 +143,7 @@ impl ConnectEdgeService {
             let _ = self.edge_repo.update_capabilities(&node_id, &caps).await;
         }
 
-        let driven = self
-            .drive(node_id, &enrolled_key, &mut rest, outbound)
-            .await;
+        let driven = self.drive(node_id, &mut rest, outbound).await;
         if let Some((owners, _)) = &self.ownership {
             if let Err(e) = owners.release(node_id, stream_id).await {
                 tracing::warn!(error = %e, node_id = %node_id, "could not release the edge stream's record");
@@ -157,16 +154,15 @@ impl ConnectEdgeService {
     }
 
     /// Drive a held stream's inbound events until the daemon closes it, it
-    /// errors, or the edge stops being enrolled under `enrolled_key`
-    /// (ADR-117 §C; zaru ITEM-1475). Revoke deletes the row and evicts the
-    /// registry's sender; rotation changes the key. The edge is re-checked
-    /// before every event and every `enrollment_recheck`, so a stream held by
-    /// a process whose registry revoke never reached (the relay, ADR-152 D8)
-    /// ends too.
+    /// errors, or the edge is revoked (ADR-117 §C; DEC-117 clause 4, zaru
+    /// ITEM-1475). Revoke marks the edge Revoked and evicts the registry's
+    /// sender. The edge is re-checked before every event and every
+    /// `enrollment_recheck`, so a stream held by a process whose registry
+    /// revoke never reached (the relay, ADR-152 D8) ends too. A key rotation
+    /// keeps the live stream (DEC-117 clause 6, CLAUSE-935).
     pub(crate) async fn drive<S>(
         &self,
         node_id: NodeId,
-        enrolled_key: &[u8],
         mut rest: S,
         outbound: mpsc::WeakSender<EdgeCommand>,
     ) -> Result<()>
@@ -184,14 +180,14 @@ impl ConnectEdgeService {
                         return Ok(());
                     }
                     Some(Ok(ev)) => {
-                        if !self.still_enrolled(&node_id, enrolled_key, &outbound).await {
+                        if !self.still_enrolled(&node_id, &outbound).await {
                             return Ok(());
                         }
                         self.handle_event(node_id, ev).await?;
                     }
                 },
                 _ = recheck.tick() => {
-                    if !self.still_enrolled(&node_id, enrolled_key, &outbound).await {
+                    if !self.still_enrolled(&node_id, &outbound).await {
                         return Ok(());
                     }
                 }
@@ -199,27 +195,21 @@ impl ConnectEdgeService {
         }
     }
 
-    /// True while the stream's sender is registered and the edge's row
-    /// exists with the key its Hello was verified against. A row that cannot
-    /// be read ends the stream: the daemon reconnects, and its Hello is
-    /// verified afresh.
+    /// True while the stream's sender is registered and the edge is enrolled.
+    /// A key rotation leaves it enrolled. A status that cannot be read ends
+    /// the stream: the daemon reconnects, and its Hello is verified afresh.
     async fn still_enrolled(
         &self,
         node_id: &NodeId,
-        enrolled_key: &[u8],
         outbound: &mpsc::WeakSender<EdgeCommand>,
     ) -> bool {
         if outbound.upgrade().is_none() {
             tracing::info!(node_id = %node_id, "edge stream evicted; closing it");
             return false;
         }
-        match self.edge_repo.get(node_id).await {
-            Ok(Some(edge)) if edge.public_key == enrolled_key => true,
-            Ok(Some(_)) => {
-                tracing::info!(node_id = %node_id, "edge key rotated; closing the stream opened under the old key");
-                false
-            }
-            Ok(None) => {
+        match self.edge_repo.edge_status(node_id).await {
+            Ok(Some(EdgeStatus::Enrolled)) => true,
+            Ok(Some(EdgeStatus::Revoked { .. })) | Ok(None) => {
                 tracing::info!(node_id = %node_id, "edge revoked; closing its stream");
                 false
             }
@@ -303,7 +293,7 @@ mod tests {
     //! in a single UPDATE.
     use super::*;
     use crate::domain::edge::{
-        EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository,
+        EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeStatus,
     };
     use crate::domain::shared_kernel::TenantId;
     use crate::infrastructure::aegis_cluster_proto::{
@@ -319,6 +309,9 @@ mod tests {
     struct RecordingRepo {
         edges: Mutex<HashMap<NodeId, EdgeDaemon>>,
         heartbeats: Mutex<u32>,
+        /// Edges revoked, with when: their rows are kept, as the Postgres
+        /// store keeps them (DEC-97 clause 7).
+        revoked: Mutex<HashMap<NodeId, chrono::DateTime<chrono::Utc>>>,
     }
 
     impl RecordingRepo {
@@ -328,6 +321,7 @@ mod tests {
             Self {
                 edges: Mutex::new(m),
                 heartbeats: Mutex::new(0),
+                revoked: Mutex::new(HashMap::new()),
             }
         }
     }
@@ -386,6 +380,28 @@ mod tests {
         }
         async fn delete(&self, node_id: &NodeId) -> anyhow::Result<()> {
             self.edges.lock().await.remove(node_id);
+            Ok(())
+        }
+        async fn edge_status(&self, node_id: &NodeId) -> anyhow::Result<Option<EdgeStatus>> {
+            if let Some(at) = self.revoked.lock().await.get(node_id) {
+                return Ok(Some(EdgeStatus::Revoked { at: *at }));
+            }
+            Ok(self
+                .edges
+                .lock()
+                .await
+                .get(node_id)
+                .map(|_| EdgeStatus::Enrolled))
+        }
+        async fn revoke(
+            &self,
+            node_id: &NodeId,
+            _tokens_valid_until: chrono::DateTime<chrono::Utc>,
+        ) -> anyhow::Result<()> {
+            self.revoked
+                .lock()
+                .await
+                .insert(*node_id, chrono::Utc::now());
             Ok(())
         }
     }
@@ -458,10 +474,10 @@ mod tests {
     // Regression for zaru ITEM-1475. The stream task kept its own copy of the
     // outbound sender, so evicting the registry's copy never closed the
     // daemon's stream, and the inbound loop never re-read the edge, so a
-    // revoked edge (row deleted) or a rotated one (key changed) kept handling
-    // events. In production the relay process holds the stream (ADR-152 D8)
-    // and revoke runs elsewhere, so eviction alone never reaches it: the
-    // stream itself must re-check the edge's row and key.
+    // revoked edge kept handling events. In production the relay process
+    // holds the stream (ADR-152 D8) and revoke runs elsewhere, so eviction
+    // alone never reaches it: the stream itself re-checks the edge's status.
+    // A key rotation keeps the live stream (DEC-117 clause 6, CLAUSE-935).
 
     use crate::application::edge::revoke_edge::RevokeEdgeService;
     use std::time::Duration;
@@ -501,14 +517,13 @@ mod tests {
             )
             .with_enrollment_recheck(recheck),
         );
-        let enrolled_key = repo.get(&node_id).await.unwrap().unwrap().public_key;
         let (cmd_tx, cmd_rx) = mpsc::channel::<EdgeCommand>(4);
         let (in_tx, in_rx) = mpsc::channel(4);
         let outbound = cmd_tx.downgrade();
         let guard = registry.register(node_id, cmd_tx);
         let driver = tokio::spawn(async move {
             let _guard = guard;
-            svc.drive(node_id, &enrolled_key, ReceiverStream::new(in_rx), outbound)
+            svc.drive(node_id, ReceiverStream::new(in_rx), outbound)
                 .await
         });
         (in_tx, cmd_rx, driver)
@@ -562,6 +577,12 @@ mod tests {
             "no event from a revoked edge may be handled"
         );
         assert!(!registry.is_connected(&node_id));
+        // Revoke marks the edge Revoked and keeps its row (DEC-97 clause 7).
+        assert!(matches!(
+            repo.edge_status(&node_id).await.unwrap(),
+            Some(EdgeStatus::Revoked { .. })
+        ));
+        assert!(repo.get(&node_id).await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -598,8 +619,9 @@ mod tests {
         drop(inbound);
     }
 
+    /// DEC-117 clause 6 (CLAUSE-935): a key rotation keeps the live stream.
     #[tokio::test]
-    async fn rotating_an_edge_key_ends_the_stream_opened_under_the_old_key() {
+    async fn rotating_an_edge_key_keeps_the_live_stream() {
         let node_id = NodeId::new();
         let repo = Arc::new(RecordingRepo::new(seed_edge(node_id)));
         let registry = EdgeConnectionRegistry::new();
@@ -607,20 +629,28 @@ mod tests {
             repo.clone(),
             registry.clone(),
             node_id,
-            Duration::from_secs(3600),
+            Duration::from_millis(10),
         )
         .await;
         inbound.send(heartbeat()).await.unwrap();
         heartbeats_reach(&repo, 1).await;
 
         repo.update_public_key(&node_id, &[7u8; 32]).await.unwrap();
-        let _ = inbound.send(heartbeat()).await;
+        // Several re-checks pass after the rotation, and events still flow.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !driver.is_finished(),
+            "a key rotation must keep the live stream"
+        );
+        inbound.send(heartbeat()).await.unwrap();
+        heartbeats_reach(&repo, 2).await;
+        assert!(registry.is_connected(&node_id));
 
+        drop(inbound);
         let ended = tokio::time::timeout(Duration::from_secs(5), driver)
             .await
-            .expect("a stream opened under a rotated-out key must end");
+            .expect("the stream ends when the daemon closes it");
         assert!(ended.unwrap().is_ok());
-        assert_eq!(*repo.heartbeats.lock().await, 1);
     }
 
     #[tokio::test]

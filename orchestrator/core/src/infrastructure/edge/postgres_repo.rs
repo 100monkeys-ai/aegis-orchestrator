@@ -9,9 +9,68 @@ use sqlx::Row;
 
 use crate::domain::cluster::NodePeerStatus;
 use crate::domain::edge::{
-    EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository,
+    EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeStatus,
 };
 use crate::domain::shared_kernel::{NodeId, TenantId};
+
+/// The blacklist entry of one token (see `node_envelope::node_token_id`).
+fn token_blacklist_id(token_id: &str) -> String {
+    format!("sha256:{token_id}")
+}
+
+/// The blacklist entry that refuses every token of a revoked edge.
+fn node_blacklist_id(node_id: &NodeId) -> String {
+    format!("node:{}", node_id.0)
+}
+
+/// Marks the enrolled edge `$1` revoked and blacklists every token of it
+/// until `$2`, in one statement.
+const REVOKE_EDGE: &str = r#"
+    WITH revoked AS (
+        UPDATE edge_daemons SET revoked_at = NOW()
+        WHERE node_id = $1 AND revoked_at IS NULL
+        RETURNING node_id
+    )
+    INSERT INTO edge_token_blacklist (token_id, node_id, expires_at)
+    SELECT 'node:' || node_id::text, node_id, $2::timestamptz FROM revoked
+    ON CONFLICT (token_id) DO UPDATE
+        SET expires_at = GREATEST(edge_token_blacklist.expires_at, EXCLUDED.expires_at)
+    RETURNING node_id
+"#;
+
+/// The same for every enrolled edge of the tenant `$1`.
+const REVOKE_TENANT_EDGES: &str = r#"
+    WITH revoked AS (
+        UPDATE edge_daemons SET revoked_at = NOW()
+        WHERE tenant_id = $1 AND revoked_at IS NULL
+        RETURNING node_id
+    )
+    INSERT INTO edge_token_blacklist (token_id, node_id, expires_at)
+    SELECT 'node:' || node_id::text, node_id, $2::timestamptz FROM revoked
+    ON CONFLICT (token_id) DO UPDATE
+        SET expires_at = GREATEST(edge_token_blacklist.expires_at, EXCLUDED.expires_at)
+    RETURNING node_id
+"#;
+
+/// Entries whose tokens have expired refuse nothing; they are dropped.
+const PRUNE_BLACKLIST: &str = "DELETE FROM edge_token_blacklist WHERE expires_at <= NOW()";
+
+/// Revoke every enrolled edge of `tenant` inside the caller's transaction
+/// (DEC-97 clause 7, DEC-111 clause 8): mark each Revoked, keeping its row,
+/// and blacklist every token issued to it until `tokens_valid_until`.
+/// Answers the edges revoked.
+pub async fn revoke_tenant_edges(
+    conn: &mut sqlx::PgConnection,
+    tenant: &str,
+    tokens_valid_until: DateTime<Utc>,
+) -> Result<Vec<NodeId>, sqlx::Error> {
+    let revoked: Vec<uuid::Uuid> = sqlx::query_scalar(REVOKE_TENANT_EDGES)
+        .bind(tenant)
+        .bind(tokens_valid_until)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(revoked.into_iter().map(NodeId).collect())
+}
 
 pub struct PgEdgeDaemonRepository {
     pool: PgPool,
@@ -69,6 +128,7 @@ fn row_to_edge(row: &sqlx::postgres::PgRow) -> anyhow::Result<EdgeDaemon> {
 impl EdgeDaemonRepository for PgEdgeDaemonRepository {
     async fn upsert(&self, edge: &EdgeDaemon) -> anyhow::Result<()> {
         let caps_json = serde_json::to_value(&edge.capabilities)?;
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query(
             r#"
             INSERT INTO edge_daemons (
@@ -81,13 +141,19 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
                 SELECT 1 FROM tenants WHERE slug = $2::text AND status = 'deleted'
             )
             ON CONFLICT (node_id) DO UPDATE SET
+                tenant_id = EXCLUDED.tenant_id,
                 public_key = EXCLUDED.public_key,
                 capabilities_json = EXCLUDED.capabilities_json,
                 tags = EXCLUDED.tags,
                 status = EXCLUDED.status,
                 last_heartbeat_at = EXCLUDED.last_heartbeat_at,
-                display_name = EXCLUDED.display_name
+                display_name = EXCLUDED.display_name,
+                enrolled_at = CASE WHEN edge_daemons.revoked_at IS NULL
+                                   THEN edge_daemons.enrolled_at
+                                   ELSE EXCLUDED.enrolled_at END,
+                revoked_at = NULL
             WHERE edge_daemons.tenant_id = EXCLUDED.tenant_id
+               OR edge_daemons.revoked_at IS NOT NULL
             "#,
         )
         .bind(edge.node_id.0)
@@ -99,18 +165,27 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
         .bind(edge.enrolled_at)
         .bind(edge.last_heartbeat_at)
         .bind(&edge.display_name)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        // An edge's tenant is immutable (ITEM-1474): a conflicting row owned
-        // by another tenant is left untouched and the write is refused. No
-        // edge is written under a deleted tenant (ITEM-12: a deleted team's
-        // enrolment tokens enrol nothing).
+        // An edge's tenant is immutable while it is enrolled (ITEM-1474): a
+        // conflicting row owned by another tenant is left untouched and the
+        // write is refused. A revoked edge's node may be enrolled afresh, as
+        // before revoke kept the row. No edge is written under a deleted
+        // tenant (ITEM-12: a deleted team's enrolment tokens enrol nothing).
         if result.rows_affected() == 0 {
             anyhow::bail!(
                 "edge {} is enrolled under another tenant, or its tenant is deleted; refusing",
                 edge.node_id.0
             );
         }
+        // A fresh enrolment (a new one-use token) lifts a revocation, and the
+        // node-wide blacklist entry with it; a rotated-out token stays
+        // blacklisted until it expires.
+        sqlx::query("DELETE FROM edge_token_blacklist WHERE token_id = $1")
+            .bind(node_blacklist_id(&edge.node_id))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -119,7 +194,7 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
             r#"
             SELECT node_id, tenant_id, public_key, capabilities_json, tags, status,
                    enrolled_at, last_heartbeat_at, display_name
-            FROM edge_daemons WHERE node_id = $1
+            FROM edge_daemons WHERE node_id = $1 AND revoked_at IS NULL
             "#,
         )
         .bind(node_id.0)
@@ -133,7 +208,7 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
             r#"
             SELECT node_id, tenant_id, public_key, capabilities_json, tags, status,
                    enrolled_at, last_heartbeat_at, display_name
-            FROM edge_daemons WHERE tenant_id = $1
+            FROM edge_daemons WHERE tenant_id = $1 AND revoked_at IS NULL
             "#,
         )
         .bind(tenant_id.as_str())
@@ -147,7 +222,7 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
             r#"
             SELECT node_id, tenant_id, public_key, capabilities_json, tags, status,
                    enrolled_at, last_heartbeat_at, display_name
-            FROM edge_daemons
+            FROM edge_daemons WHERE revoked_at IS NULL
             "#,
         )
         .fetch_all(&self.pool)
@@ -229,5 +304,82 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn edge_status(&self, node_id: &NodeId) -> anyhow::Result<Option<EdgeStatus>> {
+        let row: Option<Option<DateTime<Utc>>> =
+            sqlx::query_scalar("SELECT revoked_at FROM edge_daemons WHERE node_id = $1")
+                .bind(node_id.0)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|revoked_at| match revoked_at {
+            Some(at) => EdgeStatus::Revoked { at },
+            None => EdgeStatus::Enrolled,
+        }))
+    }
+
+    async fn revoke(
+        &self,
+        node_id: &NodeId,
+        tokens_valid_until: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(REVOKE_EDGE)
+            .bind(node_id.0)
+            .bind(tokens_valid_until)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(PRUNE_BLACKLIST).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    async fn rotate_key(
+        &self,
+        node_id: &NodeId,
+        public_key: &[u8],
+        old_token_id: &str,
+        old_token_expires_at: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let updated = sqlx::query(
+            "UPDATE edge_daemons SET public_key = $1 WHERE node_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(public_key)
+        .bind(node_id.0)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            anyhow::bail!(
+                "edge {} is not enrolled; refusing the key rotation",
+                node_id.0
+            );
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO edge_token_blacklist (token_id, node_id, expires_at)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (token_id) DO UPDATE
+                SET expires_at = GREATEST(edge_token_blacklist.expires_at, EXCLUDED.expires_at)
+            "#,
+        )
+        .bind(token_blacklist_id(old_token_id))
+        .bind(node_id.0)
+        .bind(old_token_expires_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        sqlx::query(PRUNE_BLACKLIST).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    async fn is_token_blacklisted(&self, node_id: &NodeId, token_id: &str) -> anyhow::Result<bool> {
+        let hit: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM edge_token_blacklist \
+             WHERE token_id IN ($1, $2) AND expires_at > NOW() LIMIT 1",
+        )
+        .bind(token_blacklist_id(token_id))
+        .bind(node_blacklist_id(node_id))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(hit.is_some())
     }
 }

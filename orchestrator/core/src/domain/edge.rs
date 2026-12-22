@@ -197,6 +197,16 @@ pub struct EdgeDaemon {
     pub display_name: String,
 }
 
+/// Whether an edge may still act (ADR-117 §C; DEC-117 clause 4, DEC-97
+/// clause 7, DEC-111 clause 8). A revoked edge keeps its row, since stored
+/// tenant state is never removed, and is refused on every call: its
+/// envelopes, its key rotation and its held stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EdgeStatus {
+    Enrolled,
+    Revoked { at: DateTime<Utc> },
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // EnrollmentToken
 // ──────────────────────────────────────────────────────────────────────────────
@@ -282,6 +292,52 @@ pub trait EdgeDaemonRepository: Send + Sync {
     /// have stored new capabilities since the rotation read the edge.
     async fn update_public_key(&self, node_id: &NodeId, public_key: &[u8]) -> anyhow::Result<()>;
     async fn delete(&self, node_id: &NodeId) -> anyhow::Result<()>;
+
+    // Revocation (ADR-117 §C; DEC-117 clauses 4 and 6, DEC-97 clause 7,
+    // DEC-111 clause 8). The defaults serve stores that keep no revocation
+    // record, the in-memory test doubles: a present row is enrolled, revoking
+    // removes it, a rotation replaces the key alone and nothing is
+    // blacklisted. The Postgres store keeps the row, marks it and keeps the
+    // blacklist.
+
+    /// The edge's status; `None` when no row exists.
+    async fn edge_status(&self, node_id: &NodeId) -> anyhow::Result<Option<EdgeStatus>> {
+        Ok(self.get(node_id).await?.map(|_| EdgeStatus::Enrolled))
+    }
+
+    /// Revoke the edge: mark it [`EdgeStatus::Revoked`], keeping its row, and
+    /// blacklist every token issued to it until `tokens_valid_until`, the
+    /// latest any of them can expire. A revoked edge leaves `get` and the
+    /// lists.
+    async fn revoke(
+        &self,
+        node_id: &NodeId,
+        tokens_valid_until: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        let _ = tokens_valid_until;
+        self.delete(node_id).await
+    }
+
+    /// A key rotation: in one write, replace the key of an enrolled edge and
+    /// blacklist the token the rotation was presented with (`old_token_id`)
+    /// until it expires. Refused for an edge that is not enrolled.
+    async fn rotate_key(
+        &self,
+        node_id: &NodeId,
+        public_key: &[u8],
+        old_token_id: &str,
+        old_token_expires_at: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        let _ = (old_token_id, old_token_expires_at);
+        self.update_public_key(node_id, public_key).await
+    }
+
+    /// True when the token `token_id` of `node_id` is blacklisted: that token
+    /// itself, or every token of a revoked edge, until it expires.
+    async fn is_token_blacklisted(&self, node_id: &NodeId, token_id: &str) -> anyhow::Result<bool> {
+        let _ = (node_id, token_id);
+        Ok(false)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

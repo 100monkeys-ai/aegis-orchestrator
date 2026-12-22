@@ -8,9 +8,10 @@
 //!      `sha256("aegis-edge-rotate" || node_id || new_public_key || nonce)`
 //!      using the NEW key.
 //!
-//! Atomically updates `edge_daemons.public_key`, blacklists prior
-//! NodeSecurityToken, and issues a new one bound to the new key. An overlap
-//! window of 60s lets the in-flight stream cycle out without disconnect.
+//! Refuses a revoked edge and a blacklisted presented token; then, in one
+//! write, updates `edge_daemons.public_key` and blacklists the presented
+//! NodeSecurityToken until it expires, and issues a new one bound to the new
+//! key. The live stream is kept (DEC-117 clause 6, CLAUSE-935).
 
 use anyhow::{anyhow, Result};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -19,7 +20,8 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-use crate::domain::edge::EdgeDaemonRepository;
+use crate::application::cluster::node_token::NODE_TOKEN_TTL;
+use crate::domain::edge::{EdgeDaemonRepository, EdgeStatus};
 use crate::domain::secrets::SecretStore;
 use crate::domain::shared_kernel::NodeId;
 use crate::infrastructure::aegis_cluster_proto::{
@@ -101,6 +103,21 @@ impl RotateEdgeKeyService {
             .get(&node_id)
             .await?
             .ok_or_else(|| anyhow!("unknown edge {node_id}"))?;
+        // ADR-117 §C: a revoked edge, or a token already blacklisted, cannot
+        // rotate.
+        if self.edge_repo.edge_status(&node_id).await? != Some(EdgeStatus::Enrolled) {
+            return Err(anyhow!("edge {node_id} is revoked"));
+        }
+        let old_token_id = crate::infrastructure::cluster::node_envelope::node_token_id(
+            &envelope.node_security_token,
+        );
+        if self
+            .edge_repo
+            .is_token_blacklisted(&node_id, &old_token_id)
+            .await?
+        {
+            return Err(anyhow!("the presented node security token is revoked"));
+        }
         let old_pk_bytes: [u8; 32] = edge
             .public_key
             .clone()
@@ -137,14 +154,23 @@ impl RotateEdgeKeyService {
             .verify(&challenge, &new_sig)
             .map_err(|_| anyhow!("new-key signature invalid"))?;
 
-        // Atomic: update public_key + issue new NodeSecurityToken.
-        // We rely on a single UPDATE of the edge_daemons row to persist the new
-        // public key — token blacklist and issuance are externalised to the
-        // existing NodeSecurityToken minting path.
-        // The key alone: the daemon refreshes its token as it connects, and
-        // its Hello may have stored new capabilities since `edge` was read.
+        // One write: the key alone (the daemon refreshes its token as it
+        // connects, and its Hello may have stored new capabilities since
+        // `edge` was read) and the presented token's blacklist entry, kept
+        // until that token expires. Its lifetime is at most the longer of the
+        // two minting TTLs.
+        let old_token_until = Utc::now()
+            + std::cmp::max(
+                NODE_TOKEN_TTL,
+                ChronoDuration::seconds(self.token_ttl_seconds),
+            );
         self.edge_repo
-            .update_public_key(&node_id, &inner.new_public_key)
+            .rotate_key(
+                &node_id,
+                &inner.new_public_key,
+                &old_token_id,
+                old_token_until,
+            )
             .await?;
 
         // Issue replacement NodeSecurityToken via the existing minting path.
@@ -201,10 +227,11 @@ async fn mint_node_security_token(
 mod tests {
     use super::*;
     use crate::domain::cluster::NodePeerStatus;
-    use crate::domain::edge::{EdgeCapabilities, EdgeConnectionState, EdgeDaemon};
+    use crate::domain::edge::{EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeStatus};
     use crate::domain::secrets::{SecretStore, SecretsError};
     use crate::domain::shared_kernel::TenantId;
     use crate::infrastructure::aegis_cluster_proto::SealNodeEnvelope;
+    use crate::infrastructure::cluster::node_envelope::node_token_id;
     use async_trait::async_trait;
     use base64::Engine;
     use ed25519_dalek::{Signer, SigningKey};
@@ -228,6 +255,9 @@ mod tests {
         /// Capabilities a Hello persists right after the next `get`: the
         /// daemon's Hello racing its own token refresh at start.
         hello_after_get: Mutex<Option<EdgeCapabilities>>,
+        /// Token ids blacklisted, and the edges revoked (DEC-117 clauses 4, 6).
+        blacklisted: Mutex<std::collections::HashSet<String>>,
+        revoked: Mutex<std::collections::HashSet<NodeId>>,
     }
 
     #[async_trait]
@@ -279,6 +309,49 @@ mod tests {
         }
         async fn delete(&self, _: &NodeId) -> anyhow::Result<()> {
             Ok(())
+        }
+        async fn edge_status(&self, node_id: &NodeId) -> anyhow::Result<Option<EdgeStatus>> {
+            if self.revoked.lock().await.contains(node_id) {
+                return Ok(Some(EdgeStatus::Revoked {
+                    at: chrono::Utc::now(),
+                }));
+            }
+            Ok(self
+                .edges
+                .lock()
+                .await
+                .get(node_id)
+                .map(|_| EdgeStatus::Enrolled))
+        }
+        async fn revoke(
+            &self,
+            node_id: &NodeId,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> anyhow::Result<()> {
+            self.revoked.lock().await.insert(*node_id);
+            Ok(())
+        }
+        async fn rotate_key(
+            &self,
+            node_id: &NodeId,
+            public_key: &[u8],
+            old_token_id: &str,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> anyhow::Result<()> {
+            self.update_public_key(node_id, public_key).await?;
+            self.blacklisted
+                .lock()
+                .await
+                .insert(old_token_id.to_string());
+            Ok(())
+        }
+        async fn is_token_blacklisted(
+            &self,
+            node_id: &NodeId,
+            token_id: &str,
+        ) -> anyhow::Result<bool> {
+            Ok(self.revoked.lock().await.contains(node_id)
+                || self.blacklisted.lock().await.contains(token_id))
         }
     }
 
@@ -612,6 +685,65 @@ mod tests {
             (25..=35).contains(&delta),
             "exp-iat={delta} expected ~30s for ttl=30; service ignored configured TTL"
         );
+    }
+
+    /// DEC-117 clause 6 (CLAUSE-935): a rotation blacklists the token it was
+    /// presented with in the same write as the new key. A rotation presented
+    /// with a blacklisted token, or for a revoked edge, is refused.
+    #[tokio::test]
+    async fn a_rotation_blacklists_its_old_token_and_a_revoked_one_cannot_rotate() {
+        use ed25519_dalek::rand_core::UnwrapErr;
+        use getrandom::SysRng;
+        let mut rng = UnwrapErr(SysRng);
+        let old_key = SigningKey::generate(&mut rng);
+        let new_key = SigningKey::generate(&mut rng);
+        let node_id = NodeId(uuid::Uuid::new_v4());
+        let repo = Arc::new(StubRepo::default());
+        repo.upsert(&EdgeDaemon {
+            node_id,
+            tenant_id: TenantId::new("t-test").unwrap(),
+            public_key: old_key.verifying_key().to_bytes().to_vec(),
+            capabilities: EdgeCapabilities::default(),
+            status: NodePeerStatus::Active,
+            connection: EdgeConnectionState::Disconnected {
+                since: chrono::Utc::now(),
+            },
+            last_heartbeat_at: None,
+            enrolled_at: chrono::Utc::now(),
+            display_name: String::new(),
+        })
+        .await
+        .unwrap();
+        let svc = RotateEdgeKeyService::new(
+            repo.clone(),
+            Arc::new(StubSecretStore),
+            "transit/keys/test".to_string(),
+            DEFAULT_TOKEN_TTL_SECONDS,
+        );
+        let presented = |signer: &SigningKey, token: &str| {
+            let mut req = build_request(signer, &new_key, &node_id);
+            if let Some(env) = req.current_envelope.as_mut() {
+                env.node_security_token = token.to_string();
+            }
+            req
+        };
+
+        svc.rotate(presented(&old_key, "old-token"))
+            .await
+            .expect("the rotation succeeds");
+        assert!(repo
+            .is_token_blacklisted(&node_id, &node_token_id("old-token"))
+            .await
+            .unwrap());
+        assert_eq!(
+            repo.get(&node_id).await.unwrap().unwrap().public_key,
+            new_key.verifying_key().to_bytes().to_vec()
+        );
+        // The old token cannot rotate again, even signed by the new key.
+        assert!(svc.rotate(presented(&new_key, "old-token")).await.is_err());
+        // A revoked edge cannot rotate.
+        repo.revoke(&node_id, chrono::Utc::now()).await.unwrap();
+        assert!(svc.rotate(presented(&new_key, "new-token")).await.is_err());
     }
 
     #[tokio::test]

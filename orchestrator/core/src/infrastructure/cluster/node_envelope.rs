@@ -15,7 +15,9 @@
 //!    OpenBao Transit key verifies, and it has not expired;
 //! 3. its Ed25519 signature over [`signed_bytes`] verifies against the key
 //!    the token's node registered;
-//! 4. this process has not already accepted that node's nonce.
+//! 4. its token is not blacklisted (ADR-117 §C: a revoked edge's tokens, a
+//!    token a key rotation replaced);
+//! 5. this process has not already accepted that node's nonce.
 //!
 //! The nonce is remembered only after the signature verifies, so a forged
 //! envelope cannot fill the memory, and only for as long as an envelope
@@ -32,7 +34,7 @@ use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 
 use crate::domain::cluster::{NodeClusterRepository, NodeId};
-use crate::domain::edge::EdgeDaemonRepository;
+use crate::domain::edge::{EdgeDaemonRepository, EdgeStatus};
 use crate::domain::secrets::SecretStore;
 use crate::infrastructure::aegis_cluster_proto::SealNodeEnvelope;
 
@@ -58,6 +60,16 @@ pub fn signed_bytes(issued_at_ms: i64, nonce: &[u8], payload: &[u8]) -> Vec<u8> 
     out.extend_from_slice(nonce);
     out.extend_from_slice(payload);
     out
+}
+
+/// The id a `NodeSecurityToken` is blacklisted under (ADR-117 §C): the hex
+/// SHA-256 of the token. Node tokens carry no `jti`; the digest names one
+/// token exactly and reveals nothing of it.
+pub fn node_token_id(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Seal `payload` for sending: stamp it now, draw a fresh nonce, and sign.
@@ -136,6 +148,8 @@ pub enum EnvelopeError {
     Signature,
     #[error("envelope nonce already used")]
     Replayed,
+    #[error("node security token revoked")]
+    Revoked,
     /// The secret store or a repository could not answer; the caller may retry.
     #[error("cannot verify now: {0}")]
     Unavailable(String),
@@ -284,6 +298,13 @@ impl NodeTokenVerifier {
 #[async_trait]
 pub trait NodeKeys: Send + Sync {
     async fn public_key(&self, node_id: &NodeId) -> anyhow::Result<Option<Vec<u8>>>;
+
+    /// True when the token `token_id` ([`node_token_id`]) presented for
+    /// `node_id` is blacklisted. Nodes with no blacklist answer false.
+    async fn token_revoked(&self, node_id: &NodeId, token_id: &str) -> anyhow::Result<bool> {
+        let _ = (node_id, token_id);
+        Ok(false)
+    }
 }
 
 /// Cluster nodes: the key in `cluster_nodes`.
@@ -302,7 +323,15 @@ pub struct EdgeDaemonKeys(pub Arc<dyn EdgeDaemonRepository>);
 #[async_trait]
 impl NodeKeys for EdgeDaemonKeys {
     async fn public_key(&self, node_id: &NodeId) -> anyhow::Result<Option<Vec<u8>>> {
+        // A revoked edge answers no key, so none of its envelopes opens.
+        if self.0.edge_status(node_id).await? != Some(EdgeStatus::Enrolled) {
+            return Ok(None);
+        }
         Ok(self.0.get(node_id).await?.map(|e| e.public_key))
+    }
+
+    async fn token_revoked(&self, node_id: &NodeId, token_id: &str) -> anyhow::Result<bool> {
+        self.0.is_token_blacklisted(node_id, token_id).await
     }
 }
 
@@ -413,6 +442,15 @@ impl NodeEnvelopeVerifier {
             )
             .map_err(|_| EnvelopeError::Signature)?;
 
+        let token_id = node_token_id(&envelope.node_security_token);
+        if keys
+            .token_revoked(&token.node_id, &token_id)
+            .await
+            .map_err(|e| EnvelopeError::Unavailable(format!("token blacklist lookup: {e}")))?
+        {
+            return Err(EnvelopeError::Revoked);
+        }
+
         if !self.nonces.admit(token.node_id, &envelope.nonce, now) {
             return Err(EnvelopeError::Replayed);
         }
@@ -516,6 +554,20 @@ mod tests {
     impl NodeKeys for OneKey {
         async fn public_key(&self, node_id: &NodeId) -> anyhow::Result<Option<Vec<u8>>> {
             Ok((*node_id == self.0).then(|| self.1.clone()))
+        }
+    }
+
+    /// Keys whose store blacklists one token of the node (ADR-117 §C; DEC-117
+    /// clauses 4 and 6).
+    struct Blacklisting(OneKey, String);
+
+    #[async_trait]
+    impl NodeKeys for Blacklisting {
+        async fn public_key(&self, node_id: &NodeId) -> anyhow::Result<Option<Vec<u8>>> {
+            self.0.public_key(node_id).await
+        }
+        async fn token_revoked(&self, node_id: &NodeId, token_id: &str) -> anyhow::Result<bool> {
+            Ok(*node_id == self.0 .0 && token_id == self.1)
         }
     }
 
@@ -688,6 +740,30 @@ mod tests {
             f.verifier.open(&env, &f.keys).await,
             Err(EnvelopeError::UnknownNode)
         ));
+    }
+
+    #[tokio::test]
+    async fn an_envelope_under_a_blacklisted_token_is_refused() {
+        let f = fixture().await;
+        let keys = Blacklisting(OneKey(f.node, f.keys.1.clone()), node_token_id(&f.token));
+        let env = seal(&f.signing_key, f.token.clone(), b"x".to_vec());
+        assert!(matches!(
+            f.verifier.open(&env, &keys).await,
+            Err(EnvelopeError::Revoked)
+        ));
+        // The node's other token still opens.
+        let other = token_for(f.transit.clone(), f.node, Utc::now().timestamp() + 3601).await;
+        let env = seal(&f.signing_key, other, b"x".to_vec());
+        f.verifier.open(&env, &keys).await.unwrap();
+    }
+
+    #[test]
+    fn a_token_id_is_the_hex_sha256_of_the_token() {
+        let id = node_token_id("abc");
+        assert_eq!(
+            id,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use crate::application::cluster::node_token::NODE_TOKEN_TTL;
 use crate::domain::edge::EdgeDaemonRepository;
 use crate::domain::shared_kernel::{NodeId, TenantId};
 use crate::infrastructure::edge::EdgeConnectionRegistry;
@@ -35,15 +36,12 @@ impl RevokeEdgeService {
     ///
     /// 1. Verify the row belongs to the caller's tenant (cross-tenant
     ///    revoke must 404 — never silently mutate another tenant's host).
-    /// 2. **Hard-delete** the `edge_daemons` row. Marking it `Unhealthy`
-    ///    is not enough: `list_by_tenant` has no status filter, so any
-    ///    non-deleted row would still appear in Zaru's host list, leaving
-    ///    the operator unable to actually remove a host. Deletion also
-    ///    causes the next `ConnectEdge` handshake from the same daemon
-    ///    to fail with `unknown edge` (see
-    ///    [`crate::application::edge::connect_edge::ConnectEdgeService::handle_stream`]),
-    ///    so the now-stale `NodeSecurityToken` cannot be used to
-    ///    re-attach.
+    /// 2. **Mark the edge Revoked and blacklist its tokens** (DEC-117 clause
+    ///    4, CLAUSE-933), keeping its row: stored tenant state is never
+    ///    removed. A revoked edge leaves `get`, `list_by_tenant` and
+    ///    `list_all`, so it leaves Zaru's host list; its envelopes open
+    ///    against no key and its tokens are refused until they expire, so
+    ///    the now-stale `NodeSecurityToken` cannot be used to re-attach.
     /// 3. **Evict the live `ConnectEdge` stream** from
     ///    [`EdgeConnectionRegistry`]. Removing the sender closes the
     ///    `mpsc` channel, which terminates the `ReceiverStream` the
@@ -69,8 +67,9 @@ impl RevokeEdgeService {
             // the same contract via an inline tenant gate.
             return Err(RevokeEdgeError::NotFound);
         }
+        // Every token issued before now expires within NODE_TOKEN_TTL.
         self.edge_repo
-            .delete(&node_id)
+            .revoke(&node_id, chrono::Utc::now() + NODE_TOKEN_TTL)
             .await
             .map_err(|e| RevokeEdgeError::Repo(e.to_string()))?;
         self.registry.evict(&node_id);
@@ -99,24 +98,29 @@ mod tests {
     //!     could continue dispatching commands using its now-revoked
     //!     `NodeSecurityToken` until its next reconnect.
     //!
-    //! The tests below pin the new contract: revoke deletes the row AND
-    //! evicts the live stream sender so the daemon's gRPC stream drops.
+    //! The tests below pin the contract (DEC-117 clause 4, CLAUSE-933): revoke
+    //! marks the edge Revoked and blacklists its tokens, keeping its row,
+    //! drops it from the host list, AND evicts the live stream sender so the
+    //! daemon's gRPC stream drops.
 
     use super::*;
     use crate::domain::cluster::NodePeerStatus;
-    use crate::domain::edge::{EdgeCapabilities, EdgeConnectionState, EdgeDaemon};
+    use crate::domain::edge::{EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeStatus};
     use async_trait::async_trait;
     use std::collections::HashMap;
     use tokio::sync::Mutex;
 
     struct InMemoryRepo {
         edges: Mutex<HashMap<NodeId, EdgeDaemon>>,
+        /// Revoked edges keep their rows, as the Postgres store does.
+        revoked: Mutex<HashMap<NodeId, chrono::DateTime<chrono::Utc>>>,
     }
 
     impl InMemoryRepo {
         fn new() -> Self {
             Self {
                 edges: Mutex::new(HashMap::new()),
+                revoked: Mutex::new(HashMap::new()),
             }
         }
         async fn seed(&self, edge: EdgeDaemon) {
@@ -141,12 +145,13 @@ mod tests {
             Ok(self.edges.lock().await.get(node_id).cloned())
         }
         async fn list_by_tenant(&self, tenant: &TenantId) -> anyhow::Result<Vec<EdgeDaemon>> {
+            let revoked = self.revoked.lock().await;
             Ok(self
                 .edges
                 .lock()
                 .await
                 .values()
-                .filter(|e| &e.tenant_id == tenant)
+                .filter(|e| &e.tenant_id == tenant && !revoked.contains_key(&e.node_id))
                 .cloned()
                 .collect())
         }
@@ -179,6 +184,25 @@ mod tests {
             self.edges.lock().await.remove(id);
             Ok(())
         }
+        async fn edge_status(&self, id: &NodeId) -> anyhow::Result<Option<EdgeStatus>> {
+            if let Some(at) = self.revoked.lock().await.get(id) {
+                return Ok(Some(EdgeStatus::Revoked { at: *at }));
+            }
+            Ok(self
+                .edges
+                .lock()
+                .await
+                .get(id)
+                .map(|_| EdgeStatus::Enrolled))
+        }
+        async fn revoke(
+            &self,
+            id: &NodeId,
+            _tokens_valid_until: chrono::DateTime<chrono::Utc>,
+        ) -> anyhow::Result<()> {
+            self.revoked.lock().await.insert(*id, chrono::Utc::now());
+            Ok(())
+        }
     }
 
     fn seed_edge(node_id: NodeId, tenant: &TenantId) -> EdgeDaemon {
@@ -201,9 +225,10 @@ mod tests {
     /// `list_by_tenant` projection. Before this fix the service set
     /// `status = Unhealthy` but `list_by_tenant` has no status filter, so
     /// the host stayed in the UI and the operator perceived Revoke as a
-    /// no-op.
+    /// no-op. Revoke marks the edge Revoked and keeps its row (DEC-117
+    /// clause 4, DEC-97 clause 7); the projection leaves revoked edges out.
     #[tokio::test]
-    async fn revoke_deletes_row_and_removes_from_list_by_tenant() {
+    async fn revoke_marks_the_edge_revoked_keeps_its_row_and_removes_it_from_list_by_tenant() {
         let tenant = TenantId::new("t-consumer").unwrap();
         let nid = NodeId::new();
         let repo = Arc::new(InMemoryRepo::new());
@@ -214,8 +239,15 @@ mod tests {
         svc.revoke(&tenant, nid).await.expect("revoke must succeed");
 
         assert!(
-            repo.get(&nid).await.unwrap().is_none(),
-            "revoke MUST hard-delete the edge_daemons row"
+            matches!(
+                repo.edge_status(&nid).await.unwrap(),
+                Some(EdgeStatus::Revoked { .. })
+            ),
+            "revoke MUST mark the edge Revoked"
+        );
+        assert!(
+            repo.edges.lock().await.contains_key(&nid),
+            "revoke MUST keep the edge_daemons row"
         );
         assert!(
             repo.list_by_tenant(&tenant).await.unwrap().is_empty(),
@@ -297,6 +329,11 @@ mod tests {
             repo.get(&nid).await.unwrap().is_some(),
             "cross-tenant revoke MUST NOT delete the foreign tenant's row"
         );
+        assert_eq!(
+            repo.edge_status(&nid).await.unwrap(),
+            Some(EdgeStatus::Enrolled),
+            "cross-tenant revoke MUST NOT revoke the foreign tenant's edge"
+        );
     }
 
     /// Regression: revoking a host that was never connected (no live
@@ -315,6 +352,9 @@ mod tests {
         svc.revoke(&tenant, nid)
             .await
             .expect("revoke must succeed even with no live stream");
-        assert!(repo.get(&nid).await.unwrap().is_none());
+        assert!(matches!(
+            repo.edge_status(&nid).await.unwrap(),
+            Some(EdgeStatus::Revoked { .. })
+        ));
     }
 }

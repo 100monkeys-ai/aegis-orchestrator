@@ -1,12 +1,14 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! Deleting a team revokes its edges (ADR-111 Addendum, DEC-111 clause 8;
-//! aegis-architecture ITEM-12), against a real PostgreSQL:
+//! Deleting a team or a tenant, or revoking an edge, revokes it (ADR-111
+//! Addendum, DEC-111 clause 8, DEC-97 clause 7, DEC-117 clauses 4 and 6;
+//! aegis-architecture ITEM-12, zaru ITEM-1475), against a real PostgreSQL:
 //!
-//! - every `edge_daemons` row of the team's tenant is deleted in the team's
-//!   delete transaction, so each edge's next envelope (Hello, RotateEdgeKey)
-//!   finds no key and is refused, and a stream it holds ends at its next
-//!   re-check (ADR-117 §C, zaru ITEM-1475);
+//! - every edge of the team's tenant is marked Revoked in the team's delete
+//!   transaction, its row kept, and every token it holds blacklisted until it
+//!   expires, so each edge's next envelope (Hello, RotateEdgeKey) is refused
+//!   and a stream it holds ends at its next re-check (ADR-117 §C);
+//! - a key rotation blacklists the token it was presented with, and no other;
 //! - the team's tenant is marked deleted (`tenants.status`, `deleted_at`),
 //!   losing nothing else;
 //! - an enrolment token issued to the team before the delete, and redeemed
@@ -20,7 +22,7 @@ use std::collections::HashMap;
 
 use aegis_orchestrator_core::domain::cluster::NodePeerStatus;
 use aegis_orchestrator_core::domain::edge::{
-    EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository,
+    EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeStatus,
 };
 use aegis_orchestrator_core::domain::shared_kernel::{NodeId, TenantId};
 use aegis_orchestrator_core::domain::team::{TeamId, TeamRepository};
@@ -107,6 +109,35 @@ fn edge_of(tenant: &str) -> EdgeDaemon {
     }
 }
 
+/// The `edge_daemons` rows of `tenant`, revoked ones included.
+async fn edge_rows(pool: &PgPool, tenant: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM edge_daemons WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(pool)
+        .await
+        .expect("count the edge rows")
+}
+
+/// True when `node` is revoked, its row kept, and its tokens blacklisted.
+async fn revoked(edges: &PgEdgeDaemonRepository, node: &NodeId) -> bool {
+    edges.get(node).await.unwrap().is_none()
+        && matches!(
+            edges.edge_status(node).await.unwrap(),
+            Some(EdgeStatus::Revoked { .. })
+        )
+        && edges
+            .is_token_blacklisted(node, "a-token-issued-before-the-revocation")
+            .await
+            .unwrap()
+}
+
+/// True when `node` is enrolled and none of its tokens is blacklisted.
+async fn enrolled(edges: &PgEdgeDaemonRepository, node: &NodeId) -> bool {
+    edges.get(node).await.unwrap().is_some()
+        && edges.edge_status(node).await.unwrap() == Some(EdgeStatus::Enrolled)
+        && !edges.is_token_blacklisted(node, "a-token").await.unwrap()
+}
+
 /// A team whose tenant row exists, as `TeamService` provisions it.
 async fn team(pool: &PgPool, tenant: &str, slug: &str) -> TeamId {
     sqlx::query(
@@ -153,16 +184,22 @@ async fn deleting_a_team_revokes_its_edges_and_marks_its_tenant_deleted() {
         .await
         .expect("delete the team");
 
-    // The key every envelope of these edges is verified against is gone.
-    assert!(edges.get(&a.node_id).await.unwrap().is_none());
-    assert!(edges.get(&b.node_id).await.unwrap().is_none());
+    // The team's edges are revoked, their rows kept and their tokens
+    // blacklisted.
+    assert!(revoked(&edges, &a.node_id).await);
+    assert!(revoked(&edges, &b.node_id).await);
+    assert_eq!(
+        edge_rows(&db.pool, gone_tenant).await,
+        2,
+        "the rows are kept"
+    );
     assert!(edges
         .list_by_tenant(&TenantId::new(gone_tenant.to_string()).unwrap())
         .await
         .unwrap()
         .is_empty());
     // Another tenant's edge stays enrolled.
-    assert!(edges.get(&other.node_id).await.unwrap().is_some());
+    assert!(enrolled(&edges, &other.node_id).await);
 
     let (status, deleted_at): (String, Option<DateTime<Utc>>) =
         sqlx::query_as("SELECT status, deleted_at FROM tenants WHERE slug = $1")
@@ -245,12 +282,108 @@ async fn deleting_a_user_tenant_revokes_its_edges() {
         .expect("delete the user tenant");
 
     assert!(
-        edges.get(&mine.node_id).await.unwrap().is_none(),
+        revoked(&edges, &mine.node_id).await,
         "a deleted user tenant's edge must be revoked"
     );
-    assert!(edges.get(&other.node_id).await.unwrap().is_some());
+    assert_eq!(edge_rows(&db.pool, gone_tenant).await, 1, "the row is kept");
+    assert!(enrolled(&edges, &other.node_id).await);
     // And nothing enrols under it afterwards.
     assert!(edges.upsert(&edge_of(gone_tenant)).await.is_err());
+
+    db.remove().await;
+}
+
+/// DEC-117 clause 4 (CLAUSE-933): revoking an edge marks it Revoked, keeps its
+/// row and blacklists every token issued to it; a revoked edge cannot rotate;
+/// a later enrolment of the node (a fresh one-use token) lifts both.
+#[tokio::test]
+async fn revoking_an_edge_marks_it_revoked_and_blacklists_its_tokens() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let tenant = "t-3c2b1a09-8f7e-4d6c-b5a4-938271605f4e";
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    let edge = edge_of(tenant);
+    let other = edge_of(tenant);
+    for e in [&edge, &other] {
+        edges.upsert(e).await.expect("enroll an edge");
+    }
+    let until = Utc::now() + chrono::Duration::hours(1);
+
+    edges.revoke(&edge.node_id, until).await.expect("revoke");
+
+    assert!(revoked(&edges, &edge.node_id).await);
+    assert_eq!(edge_rows(&db.pool, tenant).await, 2, "the row is kept");
+    let listed = edges
+        .list_by_tenant(&TenantId::new(tenant.to_string()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].node_id, other.node_id);
+    assert!(enrolled(&edges, &other.node_id).await);
+    assert!(
+        edges
+            .rotate_key(&edge.node_id, &[8; 32], "a-token", until)
+            .await
+            .is_err(),
+        "a revoked edge cannot rotate its key"
+    );
+
+    edges.upsert(&edge).await.expect("enroll the node again");
+    assert!(enrolled(&edges, &edge.node_id).await);
+
+    db.remove().await;
+}
+
+/// DEC-117 clause 6 (CLAUSE-935): a rotation replaces the key and blacklists
+/// the token it was presented with until that token expires, and no other.
+#[tokio::test]
+async fn rotating_a_key_blacklists_the_presented_token_only() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    let edge = edge_of("t-7a6b5c4d-3e2f-4a1b-9c8d-7e6f5a4b3c2d");
+    edges.upsert(&edge).await.expect("enroll an edge");
+
+    edges
+        .rotate_key(
+            &edge.node_id,
+            &[9; 32],
+            "old-token",
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("rotate");
+
+    let stored = edges.get(&edge.node_id).await.unwrap().unwrap();
+    assert_eq!(stored.public_key, vec![9u8; 32]);
+    assert!(edges
+        .is_token_blacklisted(&edge.node_id, "old-token")
+        .await
+        .unwrap());
+    assert!(!edges
+        .is_token_blacklisted(&edge.node_id, "new-token")
+        .await
+        .unwrap());
+    assert_eq!(
+        edges.edge_status(&edge.node_id).await.unwrap(),
+        Some(EdgeStatus::Enrolled)
+    );
+    // An entry past its token's expiry refuses nothing.
+    edges
+        .rotate_key(
+            &edge.node_id,
+            &[9; 32],
+            "expired-token",
+            Utc::now() - chrono::Duration::seconds(1),
+        )
+        .await
+        .expect("rotate");
+    assert!(!edges
+        .is_token_blacklisted(&edge.node_id, "expired-token")
+        .await
+        .unwrap());
 
     db.remove().await;
 }

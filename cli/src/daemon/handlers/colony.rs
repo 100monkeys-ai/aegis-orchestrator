@@ -524,6 +524,18 @@ pub(crate) async fn delete_team(
         )
             .into_response();
     }
+    // DEC-111 clause 8 (aegis-architecture ITEM-12): the delete below revokes
+    // the team's edges; the streams this process holds drop at once (one a
+    // relay holds ends at its next re-check, ADR-117 §C).
+    let team_edges: Vec<_> = match state.edge_api.as_ref() {
+        Some(api) => api
+            .edge_repo
+            .list_by_tenant(&team.tenant_id)
+            .await
+            .map(|edges| edges.into_iter().map(|e| e.node_id).collect())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     // Cancel billing (best-effort) via team_service's underlying billing. The
     // trait does not expose cancel_team_subscription today at the TeamService
     // layer — delegate directly to the billing service that provisioned it.
@@ -534,6 +546,11 @@ pub(crate) async fn delete_team(
             Json(serde_json::json!({"error": e.to_string()})),
         )
             .into_response();
+    }
+    if let Some(api) = state.edge_api.as_ref() {
+        for node_id in &team_edges {
+            api.connection_registry.evict(node_id);
+        }
     }
     // Tear down the Keycloak realm for Enterprise teams. For Pro/Business
     // remove the group.

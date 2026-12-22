@@ -217,15 +217,18 @@ impl TeamRepository for PgTeamRepository {
                 .await
                 .map_err(db)?;
         if let Some(tenant) = gone.as_deref() {
-            // ADR-111 Addendum (aegis-architecture ITEM-12): the team's edges
-            // are revoked in the same transaction. An edge's envelopes are
-            // verified against its row's key and a held stream re-checks its
-            // row (ADR-117 §C), so deleting the rows refuses them all.
-            sqlx::query("DELETE FROM edge_daemons WHERE tenant_id = $1")
-                .bind(tenant)
-                .execute(&mut *tx)
-                .await
-                .map_err(db)?;
+            // ADR-111 Addendum, DEC-111 clause 8 (aegis-architecture ITEM-12):
+            // the team's edges are revoked in the same transaction, marked
+            // Revoked with their rows kept and every token of each
+            // blacklisted until it expires. Every edge envelope and a held
+            // stream's re-check refuse a revoked edge (ADR-117 §C).
+            crate::infrastructure::edge::postgres_repo::revoke_tenant_edges(
+                &mut tx,
+                tenant,
+                Utc::now() + crate::application::cluster::node_token::NODE_TOKEN_TTL,
+            )
+            .await
+            .map_err(db)?;
             // The tenant row is kept and marked deleted; the edge store
             // refuses to enrol under it, so an enrolment token issued to the
             // team before now enrols nothing.
