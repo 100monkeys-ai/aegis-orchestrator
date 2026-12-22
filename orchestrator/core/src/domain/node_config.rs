@@ -1184,9 +1184,12 @@ pub struct OpenDalConfig {
     /// Scheme provider (e.g. "s3", "gcs", "memory", "fs")
     pub provider: String,
 
-    /// Configuration options for the provider. Values can use "env:VAR_NAME"
-    /// Provider options. Held as [`SensitiveString`] because they include
-    /// the provider's credentials (e.g. an S3 `secret_access_key`).
+    /// Provider options. Held as [`SensitiveString`] because they name the
+    /// provider's credentials (e.g. an S3 `secret_access_key`). A credential
+    /// is an OpenBao reference, `secret:engine/path#field` (or
+    /// `secret:engine/path`, reading the field named like the option), read
+    /// by the orchestrator when it builds the backend; `env:` values and
+    /// literal credentials are refused (ADR-047 clause 2, ITEM-70).
     #[serde(default)]
     pub options: std::collections::HashMap<String, SensitiveString>,
 }

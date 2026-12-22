@@ -1450,6 +1450,34 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         }
     };
 
+    // Built before the storage backend, which reads its credentials from
+    // OpenBao through it (ADR-047 clause 2, aegis-architecture ITEM-70).
+    // Secrets manager: initialize from `spec.secrets.backend`, otherwise use an in-memory store for local development/testing.
+    let secrets_manager: Arc<aegis_orchestrator_core::infrastructure::secrets_manager::SecretsManager> =
+        match config.spec.secrets.as_ref().and_then(|s| s.backend.as_ref()) {
+            Some(secret_backend_config) => {
+                match aegis_orchestrator_core::infrastructure::secrets_manager::SecretsManager::from_config(
+                    secret_backend_config,
+                    event_bus.clone(),
+                ).await {
+                    Ok(manager) => {
+                        info!("OpenBao secrets manager initialized");
+                        Arc::new(manager)
+                    }
+                    Err(e) => {
+                        return Err(anyhow::anyhow!("Failed to initialize OpenBao secrets manager: {e}"));
+                    }
+                }
+            }
+            None => {
+                warn!("No spec.secrets.backend configured; using in-memory secret store (development/testing only, not production-safe)");
+                Arc::new(aegis_orchestrator_core::infrastructure::secrets_manager::SecretsManager::from_store(
+                    Arc::new(aegis_orchestrator_core::infrastructure::secrets_manager::TestSecretStore::new()),
+                    event_bus.clone(),
+                ))
+            }
+        };
+
     // Initialize volume service (with SeaweedFS or fallback to local)
     info!("Initializing volume service...");
     let storage_config = config
@@ -1508,13 +1536,15 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             }
             "opendal" => {
                 let opendal_config = storage_config.opendal.as_ref().cloned().unwrap_or_default();
-                // Resolve env variables in config map
-                let mut resolved_options = std::collections::HashMap::new();
-                for (k, v) in opendal_config.options {
-                    let raw = v.expose_owned();
-                    let value = resolve_env_value(&raw).unwrap_or(raw);
-                    resolved_options.insert(k, value);
-                }
+                // ADR-047 clause 2 (aegis-architecture ITEM-70): the
+                // backend's credentials are read from OpenBao, never from
+                // node configuration, and stay in the orchestrator.
+                let resolved_options =
+                    aegis_orchestrator_core::infrastructure::storage::resolve_opendal_options(
+                        &opendal_config.options,
+                        &secrets_manager,
+                    )
+                    .await?;
                 aegis_orchestrator_core::infrastructure::storage::create_storage_provider(
                     aegis_orchestrator_core::infrastructure::storage::StorageBackend::OpenDal {
                         provider: opendal_config.provider,
@@ -2515,32 +2545,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     let attestation_service: Arc<
         dyn aegis_orchestrator_core::infrastructure::seal::attestation::AttestationService,
     > = Arc::new(attestation_service_builder);
-
-    // Secrets manager: initialize from `spec.secrets.backend`, otherwise use an in-memory store for local development/testing.
-    let secrets_manager: Arc<aegis_orchestrator_core::infrastructure::secrets_manager::SecretsManager> =
-        match config.spec.secrets.as_ref().and_then(|s| s.backend.as_ref()) {
-            Some(secret_backend_config) => {
-                match aegis_orchestrator_core::infrastructure::secrets_manager::SecretsManager::from_config(
-                    secret_backend_config,
-                    event_bus.clone(),
-                ).await {
-                    Ok(manager) => {
-                        info!("OpenBao secrets manager initialized");
-                        Arc::new(manager)
-                    }
-                    Err(e) => {
-                        return Err(anyhow::anyhow!("Failed to initialize OpenBao secrets manager: {e}"));
-                    }
-                }
-            }
-            None => {
-                warn!("No spec.secrets.backend configured; using in-memory secret store (development/testing only, not production-safe)");
-                Arc::new(aegis_orchestrator_core::infrastructure::secrets_manager::SecretsManager::from_store(
-                    Arc::new(aegis_orchestrator_core::infrastructure::secrets_manager::TestSecretStore::new()),
-                    event_bus.clone(),
-                ))
-            }
-        };
 
     // The platform listener (AEGIS ADR-171): mutual TLS under the platform
     // CA, where the temporal worker publishes run events (ADR-170). Its CA

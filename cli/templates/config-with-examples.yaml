@@ -385,6 +385,10 @@ spec:
       provider: "memory"
       options:
         region: "us-east-1"
+        # Credentials are OpenBao references, read by the orchestrator when it
+        # builds the backend; env: values and literal credentials are refused.
+        # access_key_id: "secret:aegis-system/storage/s3"
+        # secret_access_key: "secret:aegis-system/storage/s3#secret_access_key"
 
   # --------------------------------------------------------------------------
   # Deploy Built-In Templates (Optional)

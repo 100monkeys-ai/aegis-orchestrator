@@ -114,7 +114,83 @@ pub fn create_storage_provider(
     }
 }
 
+/// Option names under which an OpenDAL service takes a credential. A value
+/// under one of them must be an OpenBao reference (aegis-architecture
+/// ITEM-70).
+const OPENDAL_CREDENTIAL_OPTIONS: &[&str] = &[
+    "access_key_id",
+    "secret_access_key",
+    "session_token",
+    "security_token",
+    "account_key",
+    "sas_token",
+    "credential",
+    "password",
+    "token",
+    "access_token",
+    "refresh_token",
+    "client_secret",
+    "master_key",
+];
+
+/// The OpenDAL backend's options as the orchestrator builds its operator
+/// with them (ADR-047 clause 2, aegis-architecture ITEM-70).
+///
+/// A value written `secret:engine/path#field` is read from OpenBao through
+/// the secrets manager; `secret:engine/path` reads the field named like the
+/// option, so one secret can hold every credential of a backend. Any other
+/// value is configuration and is passed as written. A credential is never
+/// taken from node configuration: an `env:` value is refused, and so is a
+/// literal under a credential option name. The values are read when the
+/// backend is built and stay in the orchestrator, inside the operator;
+/// nothing passes them to an agent container.
+///
+/// # Errors
+///
+/// A refused option, a malformed reference, or a reference OpenBao cannot
+/// answer. The error names the option and the reference, never a value.
+pub async fn resolve_opendal_options(
+    options: &std::collections::HashMap<String, crate::domain::secrets::SensitiveString>,
+    secrets: &crate::infrastructure::secrets_manager::SecretsManager,
+) -> Result<std::collections::HashMap<String, String>, anyhow::Error> {
+    let context = crate::domain::secrets::AccessContext::system("orchestrator");
+    let mut resolved = std::collections::HashMap::with_capacity(options.len());
+    for (name, value) in options {
+        let raw = value.expose();
+        let value = if let Some(reference) = raw.strip_prefix("secret:") {
+            let (kv_path, field) = reference
+                .rsplit_once('#')
+                .unwrap_or((reference, name.as_str()));
+            let (engine, path) = kv_path.split_once('/').with_context(|| {
+                format!("OpenDAL option '{name}': '{raw}' is not secret:engine/path[#field]")
+            })?;
+            secrets
+                .read_secret_field(engine, path, field, &context)
+                .await
+                .with_context(|| format!("OpenDAL option '{name}': reading '{raw}' from OpenBao"))?
+                .expose()
+                .to_string()
+        } else if raw.starts_with("env:") {
+            anyhow::bail!(
+                "OpenDAL option '{name}' names an environment variable ('{raw}'): the \
+                 backend's credentials are read from OpenBao, written \
+                 secret:engine/path[#field] (ADR-047)"
+            );
+        } else if OPENDAL_CREDENTIAL_OPTIONS.contains(&name.to_ascii_lowercase().as_str()) {
+            anyhow::bail!(
+                "OpenDAL option '{name}' is a credential written into node configuration: \
+                 it is read from OpenBao, written secret:engine/path[#field] (ADR-047)"
+            );
+        } else {
+            raw.to_string()
+        };
+        resolved.insert(name.clone(), value);
+    }
+    Ok(resolved)
+}
+
 // Re-export the test storage provider for testing.
+
 pub use test_support::TestStorageProvider;
 
 mod test_support {
@@ -402,6 +478,118 @@ mod tests {
                 result.is_ok(),
                 "'{provider}' is registered by this build and must be accepted"
             );
+        }
+    }
+
+    // ─── aegis-architecture ITEM-70 (ADR-047 clause 2) ─────────────────────
+    //
+    // The OpenDAL backend's credentials came from node configuration through
+    // `env:` indirection. They are read from OpenBao by the orchestrator
+    // instead, and node configuration carries none.
+
+    use crate::domain::secrets::{SecretStore, SensitiveString};
+    use crate::infrastructure::event_bus::EventBus;
+    use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+    use std::collections::HashMap;
+
+    /// A secrets manager whose OpenBao holds the S3 credentials at
+    /// `aegis-system/storage/s3`.
+    async fn openbao_with_s3_credentials() -> SecretsManager {
+        let store = Arc::new(TestSecretStore::new());
+        store
+            .write(
+                "aegis-system",
+                "storage/s3",
+                HashMap::from([
+                    (
+                        "access_key_id".to_string(),
+                        SensitiveString::new("Mk7-access-key-id"),
+                    ),
+                    (
+                        "secret_access_key".to_string(),
+                        SensitiveString::new("Mk7-secret-access-key"),
+                    ),
+                ]),
+            )
+            .await
+            .expect("the test store takes the write");
+        SecretsManager::from_store(store, Arc::new(EventBus::new(16)))
+    }
+
+    fn options(pairs: &[(&str, &str)]) -> HashMap<String, SensitiveString> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), SensitiveString::new(*v)))
+            .collect()
+    }
+
+    /// ITEM-70: a `secret:` option is read from OpenBao, by its `#field` or
+    /// by the option's own name; configuration options pass as written.
+    #[tokio::test]
+    async fn opendal_credentials_are_read_from_openbao() {
+        let secrets = openbao_with_s3_credentials().await;
+        let resolved = resolve_opendal_options(
+            &options(&[
+                ("bucket", "datasets"),
+                ("region", "us-east-1"),
+                ("access_key_id", "secret:aegis-system/storage/s3"),
+                (
+                    "secret_access_key",
+                    "secret:aegis-system/storage/s3#secret_access_key",
+                ),
+            ]),
+            &secrets,
+        )
+        .await
+        .expect("OpenBao references resolve");
+
+        assert_eq!(resolved["bucket"], "datasets");
+        assert_eq!(resolved["region"], "us-east-1");
+        assert_eq!(resolved["access_key_id"], "Mk7-access-key-id");
+        assert_eq!(resolved["secret_access_key"], "Mk7-secret-access-key");
+    }
+
+    /// ITEM-70: node configuration is not a source of credentials: an `env:`
+    /// option is refused, and so is a literal credential.
+    #[tokio::test]
+    async fn opendal_credentials_are_never_taken_from_node_configuration() {
+        let secrets = openbao_with_s3_credentials().await;
+
+        let err = resolve_opendal_options(
+            &options(&[("secret_access_key", "env:AWS_SECRET_ACCESS_KEY")]),
+            &secrets,
+        )
+        .await
+        .expect_err("an env: option must be refused");
+        assert!(format!("{err:#}").contains("OpenBao"), "{err:#}");
+
+        let err = resolve_opendal_options(
+            &options(&[("secret_access_key", "Mk7-literal-in-node-config")]),
+            &secrets,
+        )
+        .await
+        .expect_err("a literal credential must be refused");
+        let printed = format!("{err:#}");
+        assert!(printed.contains("secret_access_key"), "{printed}");
+        assert!(
+            !printed.contains("Mk7-literal-in-node-config"),
+            "the refusal must not print the credential: {printed}"
+        );
+    }
+
+    /// ITEM-70: a reference OpenBao cannot answer fails the backend's
+    /// construction rather than building it without its credentials.
+    #[tokio::test]
+    async fn an_unreadable_openbao_reference_is_an_error() {
+        let secrets = openbao_with_s3_credentials().await;
+        for reference in [
+            "secret:aegis-system/storage/gcs",
+            "secret:aegis-system/storage/s3#no_such_field",
+            "secret:no-path",
+        ] {
+            let result =
+                resolve_opendal_options(&options(&[("access_key_id", reference)]), &secrets).await;
+            assert!(result.is_err(), "'{reference}' must not resolve");
         }
     }
 }
