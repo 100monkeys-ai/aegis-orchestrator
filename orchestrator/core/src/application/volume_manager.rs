@@ -677,6 +677,17 @@ impl VolumeService for StandardVolumeService {
                     }
                 }
                 "opendal" | "hostPath" | "seal" => {
+                    // zaru ITEM-1521: a hostPath volume names a storage path,
+                    // and a seal volume another node's volume; neither is a
+                    // tenant's to choose, so only the platform's own agents
+                    // declare them.
+                    if spec.volume_type != "opendal" && !tenant_id.is_system() {
+                        return Err(anyhow::anyhow!(
+                            "Volume '{}' is refused: a {} volume is declared by only the platform's own agents",
+                            spec.name,
+                            spec.volume_type
+                        ));
+                    }
                     // Custom non-standard volume types.
                     // Construct backend directly and persist without the standard SeaweedFS routine.
                     let backend = match spec.volume_type.as_str() {
@@ -685,21 +696,28 @@ impl VolumeService for StandardVolumeService {
                             config: spec.config.clone(),
                             cache_path: None,
                         },
-                        "hostPath" => VolumeBackend::HostPath {
-                            path: PathBuf::from(
-                                spec.config
-                                    .as_ref()
-                                    .and_then(|c| c.get("path"))
-                                    .and_then(|v| v.as_str())
-                                    .map(std::borrow::ToOwned::to_owned)
-                                    .unwrap_or_else(|| {
-                                        std::env::temp_dir()
-                                            .join("aegis")
-                                            .to_string_lossy()
-                                            .into_owned()
-                                    }),
-                            ),
-                        },
+                        "hostPath" => {
+                            let path = spec
+                                .config
+                                .as_ref()
+                                .and_then(|c| c.get("path"))
+                                .and_then(|v| v.as_str())
+                                .map(std::borrow::ToOwned::to_owned)
+                                .unwrap_or_else(|| {
+                                    std::env::temp_dir()
+                                        .join("aegis")
+                                        .to_string_lossy()
+                                        .into_owned()
+                                });
+                            // A plain path only: no dot segment climbs out of
+                            // the storage root (zaru ITEM-1521, ITEM-1516).
+                            crate::domain::storage::check_plain_storage_path(&path).map_err(
+                                |e| anyhow::anyhow!("Volume '{}' is refused: {e}", spec.name),
+                            )?;
+                            VolumeBackend::HostPath {
+                                path: PathBuf::from(path),
+                            }
+                        }
                         "seal" => VolumeBackend::Seal {
                             node_id: spec
                                 .config
@@ -1319,6 +1337,100 @@ mod tests {
             expected_dir.is_dir(),
             "Expected local_host directory to exist at {}",
             expected_dir.display()
+        );
+    }
+
+    fn custom_volume_spec(volume_type: &str, config: serde_json::Value) -> VolumeSpec {
+        VolumeSpec {
+            name: "data".to_string(),
+            storage_class: "persistent".to_string(),
+            volume_type: volume_type.to_string(),
+            provider: None,
+            config: Some(config),
+            mount_path: "/data".to_string(),
+            access_mode: "read-write".to_string(),
+            size_limit: "1Gi".to_string(),
+            ttl_hours: None,
+        }
+    }
+
+    /// zaru ITEM-1521: a tenant's agent manifest never names a storage path
+    /// or another node's volume. A hostPath or seal volume is refused for
+    /// every tenant but the platform's own, and no volume is recorded.
+    #[tokio::test]
+    async fn a_tenants_host_path_or_seal_volume_is_refused() {
+        let (service, repository, _tempdir) = create_local_host_test_service();
+        for tenant_id in [
+            TenantId::consumer(),
+            TenantId::for_consumer_user("item-1521").unwrap(),
+        ] {
+            for spec in [
+                custom_volume_spec("hostPath", serde_json::json!({ "path": "/aegis/volumes" })),
+                custom_volume_spec(
+                    "seal",
+                    serde_json::json!({
+                        "node_id": "another-node",
+                        "volume_id": VolumeId::new().to_string(),
+                    }),
+                ),
+            ] {
+                let refused = service
+                    .create_volumes_for_execution(
+                        ExecutionId::new(),
+                        tenant_id.clone(),
+                        std::slice::from_ref(&spec),
+                        "local_host",
+                    )
+                    .await
+                    .expect_err("a tenant's hostPath or seal volume is refused");
+                assert!(
+                    refused
+                        .to_string()
+                        .contains("only the platform's own agents"),
+                    "{tenant_id} {}: {refused}",
+                    spec.volume_type
+                );
+            }
+        }
+        assert!(
+            repository.volumes.lock().await.is_empty(),
+            "a volume was recorded"
+        );
+    }
+
+    /// The platform's own agents keep hostPath volumes, at a plain storage
+    /// path only (zaru ITEM-1521).
+    #[tokio::test]
+    async fn a_platform_host_path_volume_takes_only_a_plain_path() {
+        let (service, _repository, _tempdir) = create_local_host_test_service();
+        let climbing =
+            custom_volume_spec("hostPath", serde_json::json!({ "path": "/aegis/../etc" }));
+        let refused = service
+            .create_volumes_for_execution(
+                ExecutionId::new(),
+                TenantId::system(),
+                std::slice::from_ref(&climbing),
+                "local_host",
+            )
+            .await
+            .expect_err("a dot segment is refused");
+        assert!(refused.to_string().contains("not a plain"), "{refused}");
+
+        let plain = custom_volume_spec("hostPath", serde_json::json!({ "path": "/platform/data" }));
+        let volumes = service
+            .create_volumes_for_execution(
+                ExecutionId::new(),
+                TenantId::system(),
+                std::slice::from_ref(&plain),
+                "local_host",
+            )
+            .await
+            .expect("a plain path is taken");
+        assert_eq!(
+            volumes[0].backend,
+            VolumeBackend::HostPath {
+                path: PathBuf::from("/platform/data")
+            }
         );
     }
 
