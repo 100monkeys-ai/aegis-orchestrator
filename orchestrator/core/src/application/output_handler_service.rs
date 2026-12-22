@@ -377,8 +377,16 @@ async fn invoke_webhook_handler(
 
     let timeout = Duration::from_secs(timeout_seconds.unwrap_or(30));
 
+    // ADR-103 D2 (ITEM-1473): the orchestrator delivers only to public
+    // addresses. The host is resolved once, every answer is checked, and the
+    // connection is pinned to those answers, so a second DNS answer cannot
+    // move it onto an internal address; redirects are not followed.
+    let (url, host, addrs) = webhook_destination(url).await?;
+
     let client = reqwest::Client::builder()
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(&host, &addrs)
         .build()
         .map_err(|e| anyhow!("Failed to build HTTP client: {}", e))?;
 
@@ -412,13 +420,97 @@ async fn invoke_webhook_handler(
         ));
     }
 
-    let response_body = response.text().await.unwrap_or_default();
+    // ADR-103 D2: the state's output is left unchanged and only the delivery
+    // is recorded. Returning the reply as the output let an agent author read
+    // back whatever the orchestrator could reach (ITEM-1473).
+    tracing::info!(host = %host, status = %response.status(), "webhook delivered");
+    Ok(None)
+}
 
-    Ok(if response_body.is_empty() {
-        None
-    } else {
-        Some(response_body)
-    })
+/// Whether a webhook may not be delivered to `ip` (ADR-103 D2; ITEM-1473):
+/// loopback, private, link-local (the cloud metadata address among them),
+/// carrier-grade NAT, unspecified, multicast, broadcast, documentation,
+/// benchmarking and reserved IPv4 ranges, their IPv6 counterparts, and the
+/// IPv4-mapped and NAT64 forms of any IPv4 address forbidden here.
+fn webhook_ip_is_forbidden(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || o[0] >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return webhook_ip_is_forbidden(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            if s[0] == 0x64 && s[1] == 0xff9b && s[2..6].iter().all(|x| *x == 0) {
+                let [a, b] = s[6].to_be_bytes();
+                let [c, d] = s[7].to_be_bytes();
+                return webhook_ip_is_forbidden(IpAddr::V4(Ipv4Addr::new(a, b, c, d)));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfec0
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+        }
+    }
+}
+
+/// Parse a webhook URL, resolve its host and refuse it unless its scheme is
+/// http or https and every address it resolves to is public (ADR-103 D2;
+/// ITEM-1473). Returns the URL, its host and the addresses the delivery is
+/// pinned to.
+async fn webhook_destination(
+    url: &str,
+) -> anyhow::Result<(reqwest::Url, String, Vec<std::net::SocketAddr>)> {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|e| anyhow!("Webhook URL '{url}' is not a URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(anyhow!(
+            "Webhook URL '{url}' refused: its scheme '{}' is not http or https",
+            parsed.scheme()
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("Webhook URL '{url}' refused: it names no host"))?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| anyhow!("Webhook URL '{url}' refused: it names no port"))?;
+    let lookup = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((lookup, port))
+        .await
+        .map_err(|e| anyhow!("Webhook host '{host}' refused: it did not resolve: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(anyhow!(
+            "Webhook host '{host}' refused: it resolved to no address"
+        ));
+    }
+    if let Some(internal) = addrs.iter().find(|addr| webhook_ip_is_forbidden(addr.ip())) {
+        return Err(anyhow!(
+            "Webhook host '{host}' refused: it resolves to {}, an internal address \
+             (loopback, private, link-local or reserved)",
+            internal.ip()
+        ));
+    }
+    Ok((parsed, host, addrs))
 }
 
 #[cfg(test)]
@@ -1132,5 +1224,83 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Webhook destinations (ADR-103 D2; zaru ITEM-1473)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod webhook_destination_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::net::IpAddr;
+
+    #[test]
+    fn internal_addresses_are_forbidden_and_public_ones_are_not() {
+        for forbidden in [
+            "127.0.0.1",
+            "127.1.2.3",
+            "0.0.0.0",
+            "10.0.0.5",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+        ] {
+            let ip: IpAddr = forbidden.parse().unwrap();
+            assert!(webhook_ip_is_forbidden(ip), "{forbidden} must be forbidden");
+        }
+        for allowed in ["8.8.8.8", "93.184.215.14", "2606:4700:4700::1111"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!webhook_ip_is_forbidden(ip), "{allowed} must be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_urls_naming_internal_hosts_or_other_schemes_are_refused() {
+        for url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://localhost:8080/hook",
+            "http://[::1]/hook",
+            "http://[::ffff:127.0.0.1]/hook",
+            "http://10.89.0.2:8088/v1/executions",
+            "file:///etc/passwd",
+            "gopher://8.8.8.8/",
+        ] {
+            assert!(
+                webhook_destination(url).await.is_err(),
+                "{url} must be refused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_webhook_to_loopback_is_refused_before_any_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+
+        let result =
+            invoke_webhook_handler(&url, "POST", &HashMap::new(), None, "the output", Some(2))
+                .await;
+
+        let err = result.expect_err("a webhook to a loopback address must be refused");
+        assert!(err.to_string().contains("refused"), "{err}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "the orchestrator connected to the loopback webhook"
+        );
     }
 }
