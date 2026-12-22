@@ -307,7 +307,7 @@ pub(crate) async fn execute_agent_handler(
         )
         .await
         {
-            return Ok((status, Json(body)));
+            return Ok((status, Json(body)).into_response());
         }
     }
 
@@ -353,10 +353,11 @@ pub(crate) async fn execute_agent_handler(
         Ok(id) => Ok((
             StatusCode::OK,
             Json(serde_json::json!({"execution_id": id.0})),
-        )),
+        )
+            .into_response()),
         Err(e) => {
-            let (status, body) = execute_start_failure(&e);
-            Ok((status, Json(body)))
+            let (status, headers, body) = execute_start_failure(&e);
+            Ok((status, headers, Json(body)).into_response())
         }
     }
 }
@@ -393,14 +394,62 @@ async fn pinned_version_refusal(
     }
 }
 
+/// The 429 of a start an exhausted rate-limit window refused (AEGIS ADR-072
+/// §9): `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining` and
+/// `X-RateLimit-Reset` (the window's close, in Unix seconds), as the SEAL
+/// REST path answers them, and a body naming the resource, the window and
+/// the retry time. `None` when `e` is not such a refusal.
+pub(super) fn rate_limit_refusal(
+    e: &anyhow::Error,
+) -> Option<(StatusCode, HeaderMap, serde_json::Value)> {
+    use aegis_orchestrator_core::domain::rate_limit::RateLimitExceeded;
+    let refused = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<RateLimitExceeded>())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let reset = now + refused.retry_after_seconds;
+    let mut headers = HeaderMap::new();
+    for (name, value) in [
+        ("retry-after", refused.retry_after_seconds.to_string()),
+        ("x-ratelimit-limit", refused.limit.to_string()),
+        ("x-ratelimit-remaining", refused.remaining.to_string()),
+        ("x-ratelimit-reset", reset.to_string()),
+    ] {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&value) {
+            headers.insert(name, value);
+        }
+    }
+    Some((
+        StatusCode::TOO_MANY_REQUESTS,
+        headers,
+        serde_json::json!({
+            "error": refused.to_string(),
+            "resource": refused.resource_name(),
+            "window": refused.window_name(),
+            "retry_after_seconds": refused.retry_after_seconds,
+            "limit": refused.limit,
+            "remaining": refused.remaining,
+            "reset": reset,
+        }),
+    ))
+}
+
 /// The answer of `POST /v1/agents/{agent_id}/execute` when the execution did
-/// not start.
-fn execute_start_failure(e: &anyhow::Error) -> (StatusCode, serde_json::Value) {
+/// not start: its status, its headers and its body.
+fn execute_start_failure(e: &anyhow::Error) -> (StatusCode, HeaderMap, serde_json::Value) {
     use aegis_orchestrator_core::domain::execution::ExecutionError;
+    // AEGIS ADR-072 §9: an exhausted rate limit is 429 with its headers.
+    if let Some(limited) = rate_limit_refusal(e) {
+        return limited;
+    }
     // AEGIS ADR-005 O6: an agent O4 or O5 refuses is refused at start, 422.
     if let Some(refused @ ExecutionError::Refused(_)) = e.downcast_ref::<ExecutionError>() {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
+            HeaderMap::new(),
             serde_json::json!({"error": refused.to_string()}),
         );
     }
@@ -411,6 +460,7 @@ fn execute_start_failure(e: &anyhow::Error) -> (StatusCode, serde_json::Value) {
     {
         return (
             StatusCode::CONFLICT,
+            HeaderMap::new(),
             serde_json::json!({
                 "error": archived.to_string(),
                 "active_version": archived.active_version,
@@ -423,7 +473,11 @@ fn execute_start_failure(e: &anyhow::Error) -> (StatusCode, serde_json::Value) {
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     };
-    (status, serde_json::json!({"error": error_str}))
+    (
+        status,
+        HeaderMap::new(),
+        serde_json::json!({"error": error_str}),
+    )
 }
 
 pub(crate) async fn stream_agent_events_handler(
@@ -1324,6 +1378,70 @@ mod tests {
         );
     }
 
+    /// AEGIS ADR-072 §9 (aegis-architecture ITEM-83): an execution an
+    /// exhausted window refuses answers 429 with `Retry-After`,
+    /// `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`,
+    /// and a body naming the resource, the window and the retry time, never
+    /// a 500 a client cannot tell from a crash.
+    #[test]
+    fn a_rate_limited_execute_answers_429_with_its_limit() {
+        let refused: anyhow::Error =         aegis_orchestrator_core::domain::rate_limit::RateLimitExceeded {
+            resource_type: aegis_orchestrator_core::domain::rate_limit::RateLimitResourceType::AgentExecution,
+            scope: aegis_orchestrator_core::domain::rate_limit::RateLimitScope::Tenant {
+                tenant_id: TenantId::consumer(),
+            },
+            bucket: Some(aegis_orchestrator_core::domain::rate_limit::RateLimitBucket::PerMinute),
+            limit: 10,
+            remaining: 0,
+            retry_after_seconds: 42,
+        }
+        .into();
+        let (status, headers, body) = execute_start_failure(&refused);
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        assert_eq!(header("retry-after").as_deref(), Some("42"), "{headers:?}");
+        assert_eq!(
+            header("x-ratelimit-limit").as_deref(),
+            Some("10"),
+            "{headers:?}"
+        );
+        assert_eq!(
+            header("x-ratelimit-remaining").as_deref(),
+            Some("0"),
+            "{headers:?}"
+        );
+        let reset: i64 = header("x-ratelimit-reset")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("no X-RateLimit-Reset: {headers:?}"));
+        assert_eq!(body["reset"], serde_json::json!(reset), "{body}");
+        assert_eq!(
+            (
+                &body["error"],
+                &body["resource"],
+                &body["window"],
+                &body["retry_after_seconds"],
+                &body["limit"],
+                &body["remaining"]
+            ),
+            (
+                &serde_json::json!(
+                    "Rate limit exceeded for agent execution (tenant: zaru-consumer), retry after 42s"
+                ),
+                &serde_json::json!("agent_execution"),
+                &serde_json::json!("per_minute"),
+                &serde_json::json!(42),
+                &serde_json::json!(10),
+                &serde_json::json!(0)
+            ),
+            "{body}"
+        );
+    }
+
     /// AEGIS ADR-005 O6: an execution the start path refuses answers 422 with
     /// the refusal as `error`, the whole sentence.
     #[test]
@@ -1335,7 +1453,7 @@ mod tests {
                         mount_path /workspace; inside a workflow it yields to the workflow's \
                         workspace.";
         let refused: anyhow::Error = ExecutionError::Refused(sentence.to_string()).into();
-        let (status, body) = execute_start_failure(&refused);
+        let (status, _, body) = execute_start_failure(&refused);
         assert_eq!(
             (status, body),
             (

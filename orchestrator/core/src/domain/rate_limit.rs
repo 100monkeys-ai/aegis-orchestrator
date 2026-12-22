@@ -100,6 +100,98 @@ pub struct RateLimitDecision {
     pub remaining: HashMap<RateLimitBucket, u64>,
 }
 
+/// A start refused because a rate-limit window is exhausted (AEGIS ADR-072
+/// §9). A service answers it as its error, so a transport reads the limit
+/// from it rather than from the sentence: REST answers 429 with
+/// `Retry-After` and the `X-RateLimit-*` headers, and a body naming the
+/// resource, the window and the retry time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitExceeded {
+    pub resource_type: RateLimitResourceType,
+    pub scope: RateLimitScope,
+    /// The window that refused, when the enforcer names one.
+    pub bucket: Option<RateLimitBucket>,
+    /// That window's limit.
+    pub limit: u64,
+    /// What that window has left.
+    pub remaining: u64,
+    /// Seconds until that window closes.
+    pub retry_after_seconds: u64,
+}
+
+impl RateLimitExceeded {
+    /// The refusal `decision` makes under `policy`. Without a retry time from
+    /// the enforcer, the refusing window's length bounds it (a window closes
+    /// at most one length after it opens), and the shortest window's when
+    /// none is named.
+    pub fn from_decision(decision: &RateLimitDecision, policy: &RateLimitPolicy) -> Self {
+        let bucket = decision.exhausted_bucket;
+        let window = bucket.and_then(|b| policy.windows.get(&b));
+        Self {
+            resource_type: decision.resource_type.clone(),
+            scope: decision.scope.clone(),
+            bucket,
+            limit: window.map(|w| w.limit).unwrap_or(0),
+            remaining: bucket
+                .and_then(|b| decision.remaining.get(&b).copied())
+                .unwrap_or(0),
+            retry_after_seconds: decision
+                .retry_after_seconds
+                .or_else(|| bucket.map(RateLimitBucket::window_seconds))
+                .unwrap_or_else(|| RateLimitBucket::PerMinute.window_seconds()),
+        }
+    }
+
+    /// The resource's name in an answer: `agent_execution`,
+    /// `workflow_execution`, `seal_tool_call`, `llm_call` or `llm_token`.
+    pub fn resource_name(&self) -> &'static str {
+        match &self.resource_type {
+            RateLimitResourceType::SealToolCall { .. } => "seal_tool_call",
+            RateLimitResourceType::AgentExecution => "agent_execution",
+            RateLimitResourceType::WorkflowExecution => "workflow_execution",
+            RateLimitResourceType::LlmCall => "llm_call",
+            RateLimitResourceType::LlmToken => "llm_token",
+        }
+    }
+
+    /// The refusing window's name: `per_minute`, `hourly`, `daily`,
+    /// `weekly` or `monthly`.
+    pub fn window_name(&self) -> Option<&'static str> {
+        self.bucket.map(|bucket| match bucket {
+            RateLimitBucket::PerMinute => "per_minute",
+            RateLimitBucket::Hourly => "hourly",
+            RateLimitBucket::Daily => "daily",
+            RateLimitBucket::Weekly => "weekly",
+            RateLimitBucket::Monthly => "monthly",
+        })
+    }
+}
+
+impl std::fmt::Display for RateLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match &self.resource_type {
+            RateLimitResourceType::SealToolCall { tool_pattern } => {
+                format!("tool calls ({tool_pattern})")
+            }
+            RateLimitResourceType::AgentExecution => "agent execution".to_string(),
+            RateLimitResourceType::WorkflowExecution => "workflow execution".to_string(),
+            RateLimitResourceType::LlmCall => "LLM calls".to_string(),
+            RateLimitResourceType::LlmToken => "LLM tokens".to_string(),
+        };
+        let who = match &self.scope {
+            RateLimitScope::Tenant { tenant_id } => format!("tenant: {}", tenant_id.as_str()),
+            RateLimitScope::User { user_id, .. } => format!("user: {user_id}"),
+        };
+        write!(
+            f,
+            "Rate limit exceeded for {what} ({who}), retry after {}s",
+            self.retry_after_seconds
+        )
+    }
+}
+
+impl std::error::Error for RateLimitExceeded {}
+
 /// Source of a resolved rate limit policy (for audit/debug).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RateLimitPolicySource {
@@ -381,6 +473,84 @@ fn enterprise_defaults() -> Vec<RateLimitPolicy> {
     p.extend(seal_policies(1_200, 500, 600));
     p.extend(discovery_search_policies(5_000));
     p
+}
+
+/// A resolver and an enforcer for tests of a start an exhausted window
+/// refuses (AEGIS ADR-072 §9).
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// One policy for every resource: 10 a minute.
+    pub(crate) struct TenAMinute;
+
+    #[async_trait]
+    impl RateLimitPolicyResolver for TenAMinute {
+        async fn resolve_policy(
+            &self,
+            _identity: &UserIdentity,
+            _tenant_id: &TenantId,
+            resource_type: &RateLimitResourceType,
+        ) -> Result<RateLimitPolicy, RateLimitError> {
+            Ok(RateLimitPolicy {
+                resource_type: resource_type.clone(),
+                windows: HashMap::from([(
+                    RateLimitBucket::PerMinute,
+                    RateLimitWindow {
+                        limit: 10,
+                        window_seconds: 60,
+                        burst: None,
+                    },
+                )]),
+            })
+        }
+    }
+
+    /// Every check refused by the exhausted per-minute window, which closes
+    /// in 42 seconds.
+    pub(crate) struct Exhausted;
+
+    #[async_trait]
+    impl RateLimitEnforcer for Exhausted {
+        async fn check_and_increment(
+            &self,
+            scope: &RateLimitScope,
+            policy: &RateLimitPolicy,
+            _cost: u64,
+        ) -> Result<RateLimitDecision, RateLimitError> {
+            Ok(RateLimitDecision {
+                allowed: false,
+                resource_type: policy.resource_type.clone(),
+                scope: scope.clone(),
+                exhausted_bucket: Some(RateLimitBucket::PerMinute),
+                retry_after_seconds: Some(42),
+                remaining: HashMap::from([(RateLimitBucket::PerMinute, 0)]),
+            })
+        }
+
+        async fn remaining(
+            &self,
+            _scope: &RateLimitScope,
+            _policy: &RateLimitPolicy,
+        ) -> Result<HashMap<RateLimitBucket, u64>, RateLimitError> {
+            Ok(HashMap::from([(RateLimitBucket::PerMinute, 0)]))
+        }
+
+        async fn record_report(
+            &self,
+            _scope: &RateLimitScope,
+            _charges: &[(&RateLimitPolicy, u64)],
+            _idempotency_key: &str,
+        ) -> Result<bool, RateLimitError> {
+            Ok(false)
+        }
+    }
+
+    /// The typed refusal in `e`'s chain, if the start answered one.
+    pub(crate) fn refusal_in(e: &anyhow::Error) -> Option<&RateLimitExceeded> {
+        e.chain()
+            .find_map(|cause| cause.downcast_ref::<RateLimitExceeded>())
+    }
 }
 
 #[cfg(test)]

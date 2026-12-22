@@ -2171,6 +2171,71 @@ mod tests {
         );
     }
 
+    /// AEGIS ADR-072 §9 (aegis-architecture ITEM-83): an agent execution an
+    /// exhausted window refuses answers the typed refusal, carrying the
+    /// resource, the window, its limit, what is left and the retry time, so
+    /// the REST answer can be 429 with its headers rather than a 500.
+    #[tokio::test]
+    async fn a_rate_limited_agent_execution_answers_the_typed_refusal() {
+        use crate::domain::rate_limit::test_support::{refusal_in, Exhausted, TenAMinute};
+        use crate::domain::rate_limit::{RateLimitBucket, RateLimitResourceType};
+        let runtime = Arc::new(TestRuntime::default());
+        let service = StandardExecutionService::new(
+            Arc::new(InMemoryAgentRepository::new()),
+            Arc::new(TestVolumeService {
+                volumes: HashMap::new(),
+            }),
+            Arc::new(Supervisor::new(runtime)),
+            Arc::new(InMemoryExecutionRepository::new()),
+            Arc::new(EventBus::new(16)),
+            Arc::new(crate::domain::node_config::NodeConfigManifest::default()),
+        )
+        .with_rate_limiting(Arc::new(Exhausted), Arc::new(TenAMinute));
+
+        let refused = service
+            .start_execution_with_id(
+                crate::domain::execution::ExecutionId::new(),
+                crate::domain::agent::AgentId::new(),
+                ExecutionInput {
+                    intent: Some("say hello".to_string()),
+                    input: serde_json::json!({ "tenant_id": "zaru-consumer" }),
+                    workspace_volume_id: None,
+                    workspace_volume_mount_path: None,
+                    workspace_remote_path: None,
+                    workflow_execution_id: None,
+                    attachments: Vec::new(),
+                },
+                "zaru-free".to_string(),
+                None,
+            )
+            .await
+            .expect_err("an exhausted window refuses the execution");
+
+        let limit = refusal_in(&refused).unwrap_or_else(|| {
+            panic!("the refusal carries no rate limit, only the sentence: {refused}")
+        });
+        assert_eq!(
+            (
+                &limit.resource_type,
+                limit.bucket,
+                limit.limit,
+                limit.remaining,
+                limit.retry_after_seconds
+            ),
+            (
+                &RateLimitResourceType::AgentExecution,
+                Some(RateLimitBucket::PerMinute),
+                10,
+                0,
+                42
+            )
+        );
+        assert_eq!(
+            refused.to_string(),
+            "Rate limit exceeded for agent execution (tenant: zaru-consumer), retry after 42s"
+        );
+    }
+
     #[tokio::test]
     async fn judge_inherits_parent_explicit_volumes_as_read_only_mounts() {
         let tenant_id = CoreTenantId::consumer();
@@ -9861,7 +9926,9 @@ impl StandardExecutionService {
         if let (Some(enforcer), Some(resolver)) =
             (&self.rate_limit_enforcer, &self.rate_limit_resolver)
         {
-            use crate::domain::rate_limit::{RateLimitResourceType, RateLimitScope};
+            use crate::domain::rate_limit::{
+                RateLimitExceeded, RateLimitResourceType, RateLimitScope,
+            };
 
             let scope = RateLimitScope::Tenant {
                 tenant_id: tenant_id.clone(),
@@ -9888,20 +9955,16 @@ impl StandardExecutionService {
             {
                 Ok(policy) => match enforcer.check_and_increment(&scope, &policy, 1).await {
                     Ok(decision) if !decision.allowed => {
-                        let retry_hint = decision
-                            .retry_after_seconds
-                            .map(|s| format!(", retry after {s}s"))
-                            .unwrap_or_default();
                         tracing::warn!(
                             tenant_id = %tenant_id.as_str(),
                             agent_id = %agent_id,
                             bucket = ?decision.exhausted_bucket,
                             "Rate limit exceeded for AgentExecution"
                         );
-                        anyhow::bail!(
-                            "Rate limit exceeded for agent execution (tenant: {}){retry_hint}",
-                            tenant_id.as_str()
-                        );
+                        // ADR-072 §9: the refusal carries its limit, so a transport
+                        // answers 429 with it rather than reading this sentence.
+                        let refused = RateLimitExceeded::from_decision(&decision, &policy);
+                        return Err(refused.into());
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -9936,10 +9999,6 @@ impl StandardExecutionService {
                     Ok(policy) => {
                         match enforcer.check_and_increment(&user_scope, &policy, 1).await {
                             Ok(decision) if !decision.allowed => {
-                                let retry_hint = decision
-                                    .retry_after_seconds
-                                    .map(|s| format!(", retry after {s}s"))
-                                    .unwrap_or_default();
                                 tracing::warn!(
                                     user_id = %id.sub,
                                     tenant_id = %tenant_id.as_str(),
@@ -9947,10 +10006,10 @@ impl StandardExecutionService {
                                     bucket = ?decision.exhausted_bucket,
                                     "User-scoped rate limit exceeded for AgentExecution"
                                 );
-                                anyhow::bail!(
-                                    "Rate limit exceeded for agent execution (user: {}){retry_hint}",
-                                    id.sub
-                                );
+                                // ADR-072 §9: the refusal carries its limit, so a transport
+                                // answers 429 with it rather than reading this sentence.
+                                let refused = RateLimitExceeded::from_decision(&decision, &policy);
+                                return Err(refused.into());
                             }
                             Err(e) => {
                                 tracing::warn!(

@@ -761,7 +761,9 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
         if let (Some(enforcer), Some(resolver)) =
             (&self.rate_limit_enforcer, &self.rate_limit_resolver)
         {
-            use crate::domain::rate_limit::{RateLimitResourceType, RateLimitScope};
+            use crate::domain::rate_limit::{
+                RateLimitExceeded, RateLimitResourceType, RateLimitScope,
+            };
 
             let scope = RateLimitScope::Tenant {
                 tenant_id: tenant_id.clone(),
@@ -788,20 +790,16 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
             {
                 Ok(policy) => match enforcer.check_and_increment(&scope, &policy, 1).await {
                     Ok(decision) if !decision.allowed => {
-                        let retry_hint = decision
-                            .retry_after_seconds
-                            .map(|s| format!(", retry after {s}s"))
-                            .unwrap_or_default();
                         tracing::warn!(
                             tenant_id = %tenant_id.as_str(),
                             workflow_id = %request.workflow_id,
                             bucket = ?decision.exhausted_bucket,
                             "Rate limit exceeded for WorkflowExecution"
                         );
-                        anyhow::bail!(
-                            "Rate limit exceeded for workflow execution (tenant: {}){retry_hint}",
-                            tenant_id.as_str()
-                        );
+                        // ADR-072 §9: the refusal carries its limit, so a transport
+                        // answers 429 with it rather than reading this sentence.
+                        let refused = RateLimitExceeded::from_decision(&decision, &policy);
+                        return Err(refused.into());
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -833,10 +831,6 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
                     Ok(policy) => {
                         match enforcer.check_and_increment(&user_scope, &policy, 1).await {
                             Ok(decision) if !decision.allowed => {
-                                let retry_hint = decision
-                                    .retry_after_seconds
-                                    .map(|s| format!(", retry after {s}s"))
-                                    .unwrap_or_default();
                                 tracing::warn!(
                                     user_id = %id.sub,
                                     tenant_id = %tenant_id.as_str(),
@@ -844,10 +838,10 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
                                     bucket = ?decision.exhausted_bucket,
                                     "User-scoped rate limit exceeded for WorkflowExecution"
                                 );
-                                anyhow::bail!(
-                                    "Rate limit exceeded for workflow execution (user: {}){retry_hint}",
-                                    id.sub
-                                );
+                                // ADR-072 §9: the refusal carries its limit, so a transport
+                                // answers 429 with it rather than reading this sentence.
+                                let refused = RateLimitExceeded::from_decision(&decision, &policy);
+                                return Err(refused.into());
                             }
                             Err(e) => {
                                 tracing::warn!(
@@ -1930,6 +1924,69 @@ mod tests {
         );
         assert_eq!(started_by(Some(&worker)).await, None);
         assert_eq!(started_by(None).await, None);
+    }
+
+    /// AEGIS ADR-072 §9 (aegis-architecture ITEM-83): a workflow run an
+    /// exhausted window refuses answers the typed refusal, so the REST answer
+    /// can be 429 with its headers; nothing is started.
+    #[tokio::test]
+    async fn a_rate_limited_workflow_run_answers_the_typed_refusal() {
+        use crate::domain::rate_limit::test_support::{refusal_in, Exhausted, TenAMinute};
+        use crate::domain::rate_limit::{RateLimitBucket, RateLimitResourceType};
+        let workflow = build_test_workflow("rate-limited");
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        workflow_repo
+            .save_for_tenant(&TenantId::consumer(), &workflow)
+            .await
+            .unwrap();
+        let engine = Arc::new(RecordingWorkflowEngine::new("temporal-run-429"));
+        let service = StandardStartWorkflowExecutionUseCase::new(
+            workflow_repo,
+            Arc::new(InMemoryWorkflowExecutionRepository::new()),
+            Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+            Arc::new(EventBus::new(32)),
+        )
+        .with_rate_limiting(Arc::new(Exhausted), Arc::new(TenAMinute));
+
+        let refused = service
+            .start_execution_for_tenant(
+                &TenantId::consumer(),
+                StartWorkflowExecutionRequest {
+                    workload_initiator: None,
+                    seal_attestation: None,
+                    workflow_id: workflow.metadata.name.clone(),
+                    input: json!({}),
+                    blackboard: None,
+                    version: None,
+                    tenant_id: Some(TenantId::consumer()),
+                    security_context_name: None,
+                    intent: None,
+                },
+                None,
+            )
+            .await
+            .expect_err("an exhausted window refuses the run");
+
+        let limit = refusal_in(&refused).unwrap_or_else(|| {
+            panic!("the refusal carries no rate limit, only the sentence: {refused}")
+        });
+        assert_eq!(
+            (
+                &limit.resource_type,
+                limit.bucket,
+                limit.limit,
+                limit.remaining,
+                limit.retry_after_seconds
+            ),
+            (
+                &RateLimitResourceType::WorkflowExecution,
+                Some(RateLimitBucket::PerMinute),
+                10,
+                0,
+                42
+            )
+        );
+        assert!(engine.calls().is_empty(), "a refused run started");
     }
 
     #[tokio::test]

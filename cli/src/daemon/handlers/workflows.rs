@@ -252,35 +252,49 @@ pub(crate) async fn execute_temporal_workflow_handler(
     {
         Ok(res) => Ok((StatusCode::OK, Json(res)).into_response()),
         Err(e) => {
-            // AEGIS ADR-148, A10: a run naming an archived version is
-            // refused 409 with the name's active version.
-            if let Some(archived) =
-                e.downcast_ref::<aegis_orchestrator_core::domain::repository::ArchivedTarget>()
-            {
-                return Ok((
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({
-                        "error": archived.to_string(),
-                        "active_version": archived.active_version,
-                    })),
-                )
-                    .into_response());
-            }
-            let error_str = e.to_string();
-            let status = if error_str.contains("InvalidExecutionInput") {
-                StatusCode::UNPROCESSABLE_ENTITY
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            Ok((
-                status,
-                Json(serde_json::json!({
-                    "error": format!("Failed to start workflow execution: {}", error_str)
-                })),
-            )
-                .into_response())
+            let (status, headers, body) = workflow_start_failure(&e);
+            Ok((status, headers, Json(body)).into_response())
         }
     }
+}
+
+/// The answer of `POST /v1/workflows/temporal/execute` (and the legacy
+/// `POST /v1/workflows/{name}/run`) when the run did not start: its status,
+/// its headers and its body.
+fn workflow_start_failure(
+    e: &anyhow::Error,
+) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+    // AEGIS ADR-072 §9: an exhausted rate limit is 429 with its headers.
+    if let Some(limited) = super::agents::rate_limit_refusal(e) {
+        return limited;
+    }
+    // AEGIS ADR-148, A10: a run naming an archived version is
+    // refused 409 with the name's active version.
+    if let Some(archived) =
+        e.downcast_ref::<aegis_orchestrator_core::domain::repository::ArchivedTarget>()
+    {
+        return (
+            StatusCode::CONFLICT,
+            axum::http::HeaderMap::new(),
+            serde_json::json!({
+                "error": archived.to_string(),
+                "active_version": archived.active_version,
+            }),
+        );
+    }
+    let error_str = e.to_string();
+    let status = if error_str.contains("InvalidExecutionInput") {
+        StatusCode::UNPROCESSABLE_ENTITY
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (
+        status,
+        axum::http::HeaderMap::new(),
+        serde_json::json!({
+            "error": format!("Failed to start workflow execution: {}", error_str)
+        }),
+    )
 }
 
 /// Resolve the executing tenant for `execute_temporal_workflow_handler`.
@@ -827,6 +841,49 @@ mod tests {
     use super::*;
     use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
     use aegis_orchestrator_core::domain::tenant::TenantId;
+
+    /// AEGIS ADR-072 §9 (aegis-architecture ITEM-83): a workflow run an
+    /// exhausted window refuses answers 429 with `Retry-After` and the
+    /// `X-RateLimit-*` headers, and a body naming the resource, the window
+    /// and the retry time, never a 400.
+    #[test]
+    fn a_rate_limited_workflow_run_answers_429_with_its_limit() {
+        let refused: anyhow::Error =         aegis_orchestrator_core::domain::rate_limit::RateLimitExceeded {
+            resource_type: aegis_orchestrator_core::domain::rate_limit::RateLimitResourceType::WorkflowExecution,
+            scope: aegis_orchestrator_core::domain::rate_limit::RateLimitScope::Tenant {
+                tenant_id: TenantId::consumer(),
+            },
+            bucket: Some(aegis_orchestrator_core::domain::rate_limit::RateLimitBucket::PerMinute),
+            limit: 10,
+            remaining: 0,
+            retry_after_seconds: 42,
+        }
+        .into();
+        let (status, headers, body) = workflow_start_failure(&refused);
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        for name in [
+            "retry-after",
+            "x-ratelimit-limit",
+            "x-ratelimit-remaining",
+            "x-ratelimit-reset",
+        ] {
+            assert!(headers.contains_key(name), "no {name}: {headers:?}");
+        }
+        assert_eq!(headers["retry-after"], "42");
+        assert_eq!(
+            (
+                &body["resource"],
+                &body["window"],
+                &body["retry_after_seconds"]
+            ),
+            (
+                &serde_json::json!("workflow_execution"),
+                &serde_json::json!("per_minute"),
+                &serde_json::json!(42)
+            ),
+            "{body}"
+        );
+    }
 
     fn run_naming_context(context: Option<&str>) -> StartWorkflowExecutionRequest {
         StartWorkflowExecutionRequest {
