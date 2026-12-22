@@ -16,7 +16,7 @@ use aegis_orchestrator_core::{
         StandardCompleteWorkflowExecutionUseCase,
     },
     domain::execution::{ExecutionId, ExecutionStatus},
-    domain::node_config::{resolve_env_value, NodeConfigManifest},
+    domain::node_config::NodeConfigManifest,
     domain::repository::WorkflowExecutionRepository,
     domain::tenant::TenantId,
     infrastructure::event_bus::EventBus,
@@ -44,6 +44,9 @@ pub(crate) struct DaemonWorkflowExecutionControl {
     /// The record a cancel ends when Temporal no longer runs the execution.
     pub(crate) workflow_execution_repo: Arc<dyn WorkflowExecutionRepository>,
     pub(crate) event_bus: Arc<EventBus>,
+    /// The daemon's own pool, the one its repositories use; `None` with no
+    /// database configured (ITEM-1461).
+    pub(crate) db_pool: Option<sqlx::PgPool>,
 }
 
 /// What Temporal holds for a workflow execution's run.
@@ -289,23 +292,17 @@ impl aegis_orchestrator_core::application::ports::WorkflowExecutionControlPort
             .await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
 
-        // Also clean up the database row if available
-        if let Some(database) = &self.config.spec.database {
-            if let Ok(database_url) = resolve_env_value(database.url.expose()) {
-                if let Ok(pool) = sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(1)
-                    .connect(&database_url)
-                    .await
-                {
-                    let _ = sqlx::query(
-                        "DELETE FROM workflow_executions WHERE id = $1 AND tenant_id = $2",
-                    )
-                    .bind(execution_id.0)
-                    .bind(tenant_id.as_str())
-                    .execute(&pool)
-                    .await;
-                }
-            }
+        // The row goes too, on the daemon's own pool (ITEM-1461), and only
+        // this tenant's.
+        if let Some(pool) = &self.db_pool {
+            sqlx::query("DELETE FROM workflow_executions WHERE id = $1 AND tenant_id = $2")
+                .bind(execution_id.0)
+                .bind(tenant_id.as_str())
+                .execute(pool)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                    e.to_string().into()
+                })?;
         }
         Ok(())
     }
@@ -615,6 +612,7 @@ mod tests {
             temporal_client_container: Arc::new(tokio::sync::RwLock::new(None)),
             workflow_execution_repo: repo.clone(),
             event_bus: Arc::new(EventBus::new(16)),
+            db_pool: None,
         };
 
         let err = aegis_orchestrator_core::application::ports::WorkflowExecutionControlPort::remove_workflow_execution(
@@ -634,6 +632,23 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "the owner's record is untouched"
+        );
+    }
+
+    /// ITEM-1461 (AEGIS ADR-025): removing a workflow execution's row runs on
+    /// the daemon's own pool, the one its repositories use. This module opens
+    /// no connection pool of its own: a pool per call holds a connection the
+    /// pool's limits never count and is never closed.
+    #[test]
+    fn the_remove_path_opens_no_pool_of_its_own() {
+        let source = include_str!("ports.rs");
+        assert!(
+            !source.contains(concat!("PgPool", "Options")),
+            "ports.rs opens a connection pool of its own"
+        );
+        assert!(
+            !source.contains(concat!(".connect(", "&database_url)")),
+            "ports.rs connects to the database URL itself"
         );
     }
 }
