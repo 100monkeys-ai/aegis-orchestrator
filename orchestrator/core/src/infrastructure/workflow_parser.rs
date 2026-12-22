@@ -1165,10 +1165,12 @@ fn refuse_retired_volumes(manifest: &serde_yaml::Value) -> Result<(), String> {
         return Ok(());
     };
     if spec.get("volumes").is_some() {
-        return Err("spec.volumes is retired: declare a workflow's volumes under \
+        return Err(
+            "spec.volumes is retired: declare a workflow's volumes under \
              spec.storage.shared_volumes, each with a storage_class, and mount them \
              from a state's volumes:"
-            .to_string());
+                .to_string(),
+        );
     }
     let Some(storage) = spec.get("storage") else {
         return Ok(());
@@ -1603,8 +1605,9 @@ spec:
             )),
         }
 
-        let persistent =
-            manifest("  storage:\n    shared_volumes:\n      - name: cache\n        persistent: true");
+        let persistent = manifest(
+            "  storage:\n    shared_volumes:\n      - name: cache\n        persistent: true",
+        );
         match WorkflowParser::parse_yaml(&persistent) {
             Err(e)
                 if e.to_string().contains("'cache'")

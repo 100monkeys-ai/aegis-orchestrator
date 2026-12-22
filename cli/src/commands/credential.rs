@@ -423,8 +423,25 @@ mod tests {
     #[test]
     fn a_stored_key_is_never_an_argument() {
         for args in [
-            vec!["x", "store", "--provider", "openai", "--label", "l", "--value", "sk-123"],
-            vec!["x", "store", "--provider", "openai", "--label", "l", "sk-123"],
+            vec![
+                "x",
+                "store",
+                "--provider",
+                "openai",
+                "--label",
+                "l",
+                "--value",
+                "sk-123",
+            ],
+            vec![
+                "x",
+                "store",
+                "--provider",
+                "openai",
+                "--label",
+                "l",
+                "sk-123",
+            ],
         ] {
             assert!(
                 Cli::try_parse_from(args.iter().copied()).is_err(),
@@ -433,7 +450,16 @@ mod tests {
         }
         let piped = ["x", "store", "--provider", "openai", "--label", "l"];
         assert!(Cli::try_parse_from(piped).is_ok());
-        let file = ["x", "store", "--provider", "openai", "--label", "l", "--from-file", "k"];
+        let file = [
+            "x",
+            "store",
+            "--provider",
+            "openai",
+            "--label",
+            "l",
+            "--from-file",
+            "k",
+        ];
         assert!(Cli::try_parse_from(file).is_ok());
     }
 
