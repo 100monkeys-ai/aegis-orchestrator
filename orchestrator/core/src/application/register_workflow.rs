@@ -308,6 +308,46 @@ impl StandardRegisterWorkflowUseCase {
             )
             .context("Failed to map workflow to Temporal definition")?;
 
+        // AEGIS ITEM-93 (ADR-076): a Subworkflow naming its child by a literal
+        // id names one the parent's scope sees: under a tenant parent the
+        // tenant's own workflow or a global one, under a global parent a
+        // global one only. A template is resolved at run time, where the
+        // worker loads the child within the run's tenant.
+        for (state_name, state) in temporal_definition.states.iter() {
+            if state.kind != "Subworkflow" {
+                continue;
+            }
+            let Some(child) = state.subworkflow_id.as_deref() else {
+                continue;
+            };
+            if child.contains("{{") {
+                continue;
+            }
+            let Ok(child_id) = WorkflowId::from_string(child) else {
+                continue;
+            };
+            let visible = if workflow.scope == WorkflowScope::Global {
+                self.workflow_repository
+                    .find_by_id_for_tenant(&TenantId::system(), child_id)
+                    .await
+            } else {
+                self.workflow_repository
+                    .find_by_id_visible(tenant_id, child_id)
+                    .await
+            }
+            .with_context(|| {
+                RegistryReadFailed(format!(
+                    "Failed to resolve subworkflow '{child}' in state '{state_name}'"
+                ))
+            })?;
+            if visible.is_none() {
+                anyhow::bail!(
+                    "Subworkflow '{child}' referenced in state '{state_name}' not found; \
+                     register the child workflow before this one"
+                );
+            }
+        }
+
         // Agent name references become UUIDs in all Agent states. Workflow
         // YAML references agents by human-readable name (e.g. `agent:
         // coder`); the Temporal worker and gRPC ExecuteAgent handler require
@@ -795,6 +835,43 @@ spec:
       transitions: []
 "#;
 
+    /// A parent whose Subworkflow names its child by the literal id
+    /// `CHILD_ID` (AEGIS ITEM-93).
+    const SUBWORKFLOW_PARENT_YAML: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: subworkflow-parent
+  version: "1.0.0"
+spec:
+  initial_state: CALL
+  states:
+    CALL:
+      kind: Subworkflow
+      workflow_id: "CHILD_ID"
+      mode: blocking
+      result_key: child_output
+      transitions:
+        - condition: on_success
+          target: END
+    END:
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo "done"
+      transitions: []
+"#;
+
+    /// Stores `VALID_WORKFLOW_YAML` as `owner`'s workflow and answers its id.
+    async fn stored_child(repo: &InMemoryWorkflowRepository, owner: &TenantId) -> String {
+        let mut child = WorkflowParser::parse_yaml(VALID_WORKFLOW_YAML).expect("child parses");
+        child.tenant_id = owner.clone();
+        repo.save_for_tenant(owner, &child)
+            .await
+            .expect("child is stored");
+        child.id.to_string()
+    }
+
     struct RecordingEngine {
         registered: Mutex<Vec<TemporalWorkflowDefinition>>,
     }
@@ -1016,6 +1093,69 @@ spec:
         assert_eq!(calls[0].tenant_id, tenant_id.to_string());
         assert_eq!(calls[0].version, "1.2.3");
         assert_eq!(calls[0].workflow_id.len(), 36);
+    }
+
+    /// AEGIS ITEM-93: a Subworkflow naming another tenant's workflow by its
+    /// id is refused at registration, and the worker is given nothing.
+    #[tokio::test]
+    async fn register_workflow_refuses_a_subworkflow_naming_another_tenants_workflow() {
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let tenant_b = TenantId::from_string("tenant-b").unwrap();
+        let foreign_id = stored_child(&repo, &tenant_b).await;
+        let engine = Arc::new(RecordingEngine::new());
+        let service = StandardRegisterWorkflowUseCase::new(
+            repo,
+            Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        );
+
+        let result = service
+            .register_workflow_for_tenant(
+                &TenantId::from_string("tenant-a").unwrap(),
+                &SUBWORKFLOW_PARENT_YAML.replace("CHILD_ID", &foreign_id),
+                false,
+                WorkflowScope::Tenant,
+                &RegistrationConsent::default(),
+            )
+            .await;
+
+        let err = result.expect_err("another tenant's child must be refused");
+        assert!(format!("{err:#}").contains("not found"), "{err:#}");
+        assert!(engine.calls().is_empty(), "the worker was given the parent");
+    }
+
+    /// The tenant's own child, named by its id, registers.
+    #[tokio::test]
+    async fn register_workflow_accepts_a_subworkflow_naming_the_tenants_own_workflow() {
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let tenant_a = TenantId::from_string("tenant-a").unwrap();
+        let own_id = stored_child(&repo, &tenant_a).await;
+        let engine = Arc::new(RecordingEngine::new());
+        let service = StandardRegisterWorkflowUseCase::new(
+            repo,
+            Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        );
+
+        service
+            .register_workflow_for_tenant(
+                &tenant_a,
+                &SUBWORKFLOW_PARENT_YAML.replace("CHILD_ID", &own_id),
+                false,
+                WorkflowScope::Tenant,
+                &RegistrationConsent::default(),
+            )
+            .await
+            .expect("the tenant's own child registers");
+
+        let calls = engine.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].states["CALL"].subworkflow_id.as_deref(),
+            Some(own_id.as_str())
+        );
     }
 
     #[tokio::test]
