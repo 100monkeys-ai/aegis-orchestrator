@@ -688,6 +688,13 @@ async fn handle_invoke_tool(
     if inv.tool_name == "ssh.edge.install" {
         return ssh_edge_install(cfg.ssh_hub, node_id_str, &args_json).await;
     }
+    // ADR-157 D4 (zaru ITEM-729 v14): files of a run's tree, sent by the
+    // orchestrator inside this sealed command; the host reads no source.
+    if inv.tool_name == aegis_orchestrator_core::domain::run_tree::HOST_CHECKOUT_TOOL {
+        let report = crate::daemon::edge_checkout::checkout(&args_json).await;
+        let ok = report.get("ok").and_then(|v| v.as_bool()) == Some(true);
+        return structured(report, ok);
+    }
     if inv.tool_name == "cmd.run" {
         return run_local_cmd(session, tx, node_id_str, stream_id, inv, &args_json).await;
     }

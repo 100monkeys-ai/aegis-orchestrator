@@ -1511,6 +1511,98 @@ impl ToolInvocationService {
         Ok((tree.tree.clone(), bytes))
     }
 
+    /// The arguments of a `host.checkout` of the run `run` (AEGIS ADR-157 D4,
+    /// zaru ITEM-729 v14): the files of the run's tree the step's `paths`
+    /// name, each read back from its volume and checked against the blob its
+    /// start verified, with their modes and the digest of the set, so the
+    /// host writes the cut without holding a source credential. `step` is
+    /// the step's own `args`: `paths`, `dest` and an optional `owner`; it
+    /// never carries files.
+    pub(super) async fn run_tree_checkout(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        step: &Value,
+    ) -> Result<Value, String> {
+        use crate::domain::run_tree::{
+            checkout_blobs, checkout_digest, Checkout, CheckoutFile, CHECKOUT_MAX_BYTES,
+        };
+        use base64::Engine as _;
+        let step = step
+            .as_object()
+            .ok_or("host.checkout's args must be a JSON object of paths, dest and owner")?;
+        if let Some(key) = step.keys().find(|k| !["paths", "dest", "owner"].contains(&k.as_str())) {
+            return Err(format!(
+                "host.checkout takes paths, dest and owner; '{key}' is not one: its files are the run's tree's, never a step's"
+            ));
+        }
+        let paths: Vec<String> = match step.get("paths") {
+            Some(Value::Array(paths)) => paths
+                .iter()
+                .map(|p| p.as_str().map(str::to_string))
+                .collect::<Option<_>>()
+                .ok_or("host.checkout's paths must be strings")?,
+            _ => return Err("host.checkout needs paths, a list of the tree's paths".to_string()),
+        };
+        let dest = step
+            .get("dest")
+            .and_then(Value::as_str)
+            .ok_or("host.checkout needs dest, the directory it writes")?
+            .to_string();
+        let owner = step.get("owner").and_then(Value::as_str).map(str::to_string);
+        let tree = match self.tree_of_run(tenant_id, run).await {
+            Ok(Ok(tree)) => tree,
+            Ok(Err(sentence)) => return Err(sentence),
+            Err(e) => return Err(format!("the run's tree could not be read: {e}")),
+        };
+        let volume_id = Self::volume_of(&tree).map_err(|e| e.to_string())?;
+        let volume = self
+            .fsal
+            .volume_repository()
+            .find_by_id(volume_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("the run's tree volume {volume_id} was not found"))?;
+        let root = volume_root(&volume)?;
+        let mut files = Vec::new();
+        let mut total = 0;
+        for blob in checkout_blobs(&tree.tree, &paths)? {
+            let at = format!("{root}/{}", blob.path);
+            let bytes = read_file(self.fsal.storage_provider().as_ref(), &at).await?;
+            crate::domain::run_tree::verify_tree_file(blob, &bytes)?;
+            total += bytes.len();
+            if total > CHECKOUT_MAX_BYTES {
+                return Err(format!(
+                    "the files host.checkout would send pass {CHECKOUT_MAX_BYTES} bytes: name fewer paths"
+                ));
+            }
+            files.push(CheckoutFile {
+                path: blob.path.clone(),
+                mode: blob.mode.clone(),
+                sha256: blob.sha256.clone(),
+                content_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            });
+        }
+        let files_sha256 = checkout_digest(
+            files
+                .iter()
+                .map(|f| (f.path.as_str(), f.mode.as_str(), f.sha256.as_str())),
+        );
+        let checkout = Checkout {
+            dest,
+            owner,
+            files,
+            files_sha256,
+            tree: Some(json!({
+                "workspace": tree.tree.workspace,
+                "path": tree.tree.path,
+                "revision": tree.tree.revision,
+                "lane": tree.tree.lane,
+            })),
+        };
+        serde_json::to_value(&checkout).map_err(|e| e.to_string())
+    }
+
     /// One of carbon-forge's own steps on the run's tree (AEGIS ADR-147 C3,
     /// C5): `tree_diff` (the run's change against the revision it started
     /// from), `tree_write` (the run's tree to a lane of its own, with

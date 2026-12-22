@@ -675,7 +675,16 @@ impl ToolInvocationService {
                 let Some(tool) = args.get("tool").and_then(Value::as_str) else {
                     return HostActionAnswer::refused("`tool` is required");
                 };
-                let tool_args = arg_json(args, "args").unwrap_or_else(|| json!({}));
+                let mut tool_args = arg_json(args, "args").unwrap_or_else(|| json!({}));
+                // ADR-157 D4 (zaru ITEM-729 v14): a checkout's files are read
+                // by the orchestrator from the run's verified tree, never by
+                // the host and never from the step.
+                if tool == crate::domain::run_tree::HOST_CHECKOUT_TOOL {
+                    tool_args = match self.run_tree_checkout(tenant, run, &tool_args).await {
+                        Ok(checkout) => checkout,
+                        Err(sentence) => return HostActionAnswer::refused(sentence),
+                    };
+                }
                 let context = args
                     .get("security_context")
                     .and_then(Value::as_str)
@@ -1632,6 +1641,20 @@ mod host_action_tests {
         assert_eq!(source["version"], 3);
         assert_eq!(source["manifest_sha256"], "m".repeat(64));
         assert_eq!(source["registered"], true);
+    }
+
+    /// zaru ITEM-729 v14 (AEGIS ADR-157 D4): an edge_fleet_invoke of
+    /// host.checkout needs the run's tree's files; any other tool does not.
+    #[test]
+    fn a_checkout_of_the_runs_tree_needs_its_files() {
+        let tool = |tool: &str| -> std::collections::HashMap<String, String> {
+            [("target", "All"), ("tool", tool)]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert!(ActionName::EdgeFleetInvoke.needs_tree_files(&tool("host.checkout")));
+        assert!(!ActionName::EdgeFleetInvoke.needs_tree_files(&tool("cmd.run")));
     }
 
     #[test]

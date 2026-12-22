@@ -437,12 +437,7 @@ pub fn verified_tree_files(
 /// ADR-157 Update `host-state-from-the-cut-2026-12-22`, H2), or the sentence
 /// refusing a path that leaves the tree or that its record does not name.
 pub fn tree_file_blob<'a>(tree: &'a RunTree, path: &str) -> Result<&'a TreeBlob, String> {
-    let inside = !path.is_empty()
-        && !path.starts_with('/')
-        && path
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..");
-    if !inside {
+    if !inside_tree(path) {
         return Err(format!(
             "'{path}' is not a path inside this run's tree {}: name a file relative to its root",
             tree.path
@@ -468,6 +463,170 @@ pub fn verify_tree_file(blob: &TreeBlob, bytes: &[u8]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// A path that stays inside its tree: relative, with no empty, `.` or `..`
+/// component.
+fn inside_tree(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// The edge daemon's built-in that writes files of a run's tree into a fresh
+/// directory on its host (AEGIS ADR-157 D4, zaru ITEM-729 v14): the
+/// orchestrator reads them from the run's verified tree and sends them
+/// inside the sealed command, so the host holds no source credential.
+pub const HOST_CHECKOUT_TOOL: &str = "host.checkout";
+
+/// The most bytes of file content one `host.checkout` carries, under the
+/// edge stream's 4 MiB message limit with room for its envelope.
+pub const CHECKOUT_MAX_BYTES: usize = 3 * 1024 * 1024;
+
+/// One file of a `host.checkout`: its path in the tree, its git mode, the
+/// SHA-256 of its bytes, and the bytes as base64.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckoutFile {
+    pub path: String,
+    pub mode: String,
+    pub sha256: String,
+    pub content_base64: String,
+}
+
+/// A `host.checkout`'s arguments, as the orchestrator builds them from the
+/// run's tree: where to write, the user to own it, the files, the digest of
+/// the set and the tree they came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Checkout {
+    pub dest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    pub files: Vec<CheckoutFile>,
+    pub files_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<Value>,
+}
+
+/// The digest of a checkout's file set: the SHA-256 of one line
+/// `<mode> <sha256> <path>` per file, in path order.
+pub fn checkout_digest<'a>(files: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) -> String {
+    let mut files: Vec<(&str, &str, &str)> = files.into_iter().collect();
+    files.sort();
+    let lines: String = files
+        .iter()
+        .map(|(path, mode, sha256)| format!("{mode} {sha256} {path}\n"))
+        .collect();
+    sha256_hex(lines.as_bytes())
+}
+
+/// The blobs of `tree` a checkout of `paths` sends: each file at a path
+/// `paths` names, or under a directory it names, in path order. Refused when
+/// a path leaves the tree or names no file its start verified.
+pub fn checkout_blobs<'a>(
+    tree: &'a RunTree,
+    paths: &[String],
+) -> Result<Vec<&'a TreeBlob>, String> {
+    if paths.is_empty() {
+        return Err("a checkout names at least one path of the run's tree".to_string());
+    }
+    let mut chosen: Vec<&TreeBlob> = Vec::new();
+    for path in paths {
+        let path = path.trim_end_matches('/');
+        if !inside_tree(path) {
+            return Err(format!(
+                "'{path}' is not a path inside this run's tree {}",
+                tree.path
+            ));
+        }
+        let under = format!("{path}/");
+        let named: Vec<&TreeBlob> = tree
+            .blobs
+            .iter()
+            .filter(|blob| blob.path == path || blob.path.starts_with(&under))
+            .collect();
+        if named.is_empty() {
+            return Err(format!(
+                "'{path}' names no file of this run's tree {} as its start verified it",
+                tree.path
+            ));
+        }
+        chosen.extend(named);
+    }
+    chosen.sort_by(|a, b| a.path.cmp(&b.path));
+    chosen.dedup_by(|a, b| a.path == b.path);
+    Ok(chosen)
+}
+
+impl Checkout {
+    /// Every file decoded and checked before anything is written: a path
+    /// inside the tree, mode `100644` or `100755`, bytes that hash to its
+    /// SHA-256, and a set whose digest is `files_sha256`; `dest` an absolute
+    /// path with no `.` or `..`, and `owner` a plain user name. Answers each
+    /// file's path, its file mode and its bytes.
+    pub fn verified(&self) -> Result<Vec<(String, u32, Vec<u8>)>, String> {
+        use base64::Engine as _;
+        let dest_ok = self.dest.starts_with('/')
+            && self.dest[1..]
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..");
+        if !dest_ok {
+            return Err(format!(
+                "dest '{}' must be an absolute path with no '.' or '..'",
+                self.dest
+            ));
+        }
+        if let Some(owner) = &self.owner {
+            let owner_ok = !owner.is_empty()
+                && owner
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+            if !owner_ok {
+                return Err(format!("owner {owner:?} is not a user name"));
+            }
+        }
+        if self.files.is_empty() {
+            return Err("a checkout carries at least one file".to_string());
+        }
+        let mut files = Vec::with_capacity(self.files.len());
+        for file in &self.files {
+            if !inside_tree(&file.path) {
+                return Err(format!("'{}' is not a path inside the tree", file.path));
+            }
+            if file.mode != "100644" && file.mode != "100755" {
+                return Err(format!(
+                    "'{}' has mode {}, not 100644 or 100755",
+                    file.path, file.mode
+                ));
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&file.content_base64)
+                .map_err(|e| format!("'{}' is not base64: {e}", file.path))?;
+            let actual = sha256_hex(&bytes);
+            if actual != file.sha256 {
+                return Err(format!(
+                    "'{}' does not hash to its SHA-256: it was sent as {}, its bytes hash to {actual}; nothing was written",
+                    file.path, file.sha256
+                ));
+            }
+            files.push((file.path.clone(), file_mode_of(&file.mode), bytes));
+        }
+        let digest = checkout_digest(
+            self.files
+                .iter()
+                .map(|f| (f.path.as_str(), f.mode.as_str(), f.sha256.as_str())),
+        );
+        if digest != self.files_sha256 {
+            return Err(format!(
+                "the files' digest is {digest}, not {}; nothing was written",
+                self.files_sha256
+            ));
+        }
+        Ok(files)
+    }
 }
 
 /// Why a run's tree could not be prepared or mounted.
@@ -1175,5 +1334,92 @@ spec:
             unnamed.contains("host-states/db-pod.yaml") && unnamed.contains("repos/deploy"),
             "{unnamed}"
         );
+    }
+
+    /// zaru ITEM-729 v14 (AEGIS ADR-157 D4): a checkout sends the files of
+    /// the paths it names, each a blob the run's start verified, and the
+    /// host refuses any file or set that does not hash to what was sent.
+    #[test]
+    fn a_checkout_sends_the_named_verified_files_and_refuses_any_other_bytes() {
+        use base64::Engine as _;
+        let blob = |path: &str, bytes: &[u8]| TreeBlob {
+            path: path.to_string(),
+            sha256: sha256_hex(bytes),
+            mode: "100644".to_string(),
+        };
+        let tree = RunTree {
+            workspace: "w".to_string(),
+            path: "repos/deploy".to_string(),
+            revision: Some(7),
+            lane: None,
+            composition_hash: None,
+            volume_id: Some("v".to_string()),
+            blobs: vec![
+                blob("Makefile", b"all:\n"),
+                blob("scripts/a.sh", b"a\n"),
+                blob("scripts/b.sh", b"b\n"),
+                blob("scriptsx/c.sh", b"c\n"),
+            ],
+        };
+        let paths = |p: &[&str]| p.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let named: Vec<&str> = checkout_blobs(&tree, &paths(&["scripts/", "Makefile"]))
+            .unwrap()
+            .into_iter()
+            .map(|b| b.path.as_str())
+            .collect();
+        assert_eq!(named, ["Makefile", "scripts/a.sh", "scripts/b.sh"]);
+        assert!(checkout_blobs(&tree, &paths(&["docs"])).unwrap_err().contains("docs"));
+        assert!(checkout_blobs(&tree, &paths(&["../x"])).is_err());
+        assert!(checkout_blobs(&tree, &paths(&[])).is_err());
+
+        let file = |path: &str, mode: &str, bytes: &[u8]| CheckoutFile {
+            path: path.to_string(),
+            mode: mode.to_string(),
+            sha256: sha256_hex(bytes),
+            content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        };
+        let digest = |files: &[CheckoutFile]| {
+            checkout_digest(
+                files
+                    .iter()
+                    .map(|f| (f.path.as_str(), f.mode.as_str(), f.sha256.as_str())),
+            )
+        };
+        let files = vec![
+            file("Makefile", "100644", b"all:\n"),
+            file("bin/x", "100755", b"x\n"),
+        ];
+        let checkout = Checkout {
+            dest: "/home/aegis/checkouts/cut-1".to_string(),
+            owner: Some("aegis".to_string()),
+            files_sha256: digest(&files),
+            files: files.clone(),
+            tree: None,
+        };
+        let written = checkout.verified().unwrap();
+        assert_eq!(written[1], ("bin/x".to_string(), 0o755, b"x\n".to_vec()));
+        assert_eq!(
+            digest(&files),
+            digest(&[files[1].clone(), files[0].clone()]),
+            "the digest is of the set, in path order"
+        );
+
+        let mut changed = checkout.clone();
+        changed.files[0].content_base64 = base64::engine::general_purpose::STANDARD.encode(b"rm\n");
+        assert!(changed.verified().unwrap_err().contains("Makefile"));
+        let mut moved = checkout.clone();
+        moved.files_sha256 = "0".repeat(64);
+        assert!(moved.verified().unwrap_err().contains("digest"));
+        for dest in ["relative", "/a/../b", "/"] {
+            let mut bad = checkout.clone();
+            bad.dest = dest.to_string();
+            assert!(bad.verified().is_err(), "{dest}");
+        }
+        let mut owner = checkout.clone();
+        owner.owner = Some("aegis; rm".to_string());
+        assert!(owner.verified().is_err());
+        let mut mode = checkout;
+        mode.files[0].mode = "120000".to_string();
+        assert!(mode.verified().is_err());
     }
 }

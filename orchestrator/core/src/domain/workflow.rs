@@ -2576,8 +2576,13 @@ impl ActionName {
     /// `host_state_apply` naming its HostState file by `path` (AEGIS ADR-157
     /// Update `host-state-from-the-cut-2026-12-22`, H1).
     pub fn needs_tree_files(&self, args: &HashMap<String, String>) -> bool {
+        // An edge_fleet_invoke of host.checkout sends files of the run's tree
+        // (AEGIS ADR-157 D4, zaru ITEM-729 v14).
+        let tool = args.get("tool").map(|tool| tool.trim());
+        let checkout = tool == Some(crate::domain::run_tree::HOST_CHECKOUT_TOOL);
         self.needs() == ActionNeed::RunTree
             || (*self == ActionName::HostStateApply && args.contains_key("path"))
+            || (*self == ActionName::EdgeFleetInvoke && checkout)
     }
 
     /// The tool this action waits at the approval gate as, when it is one
