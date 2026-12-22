@@ -2309,6 +2309,7 @@ spec:
                 workflow_id: None,
                 choice: ServerChoice::NotGiven,
                 has_execution_record: false,
+                approved: false,
             }
         }
 
@@ -2616,6 +2617,7 @@ spec:
                 workflow_id: None,
                 choice: ServerChoice::NotGiven,
                 has_execution_record: false,
+                approved: false,
             }
         }
 
@@ -3092,6 +3094,70 @@ spec:
                     wrong.push(format!("a 412 is answered as {answer:?}, not a conflict"));
                 }
             }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        /// ITEM-19 (AEGIS ADR-151 P3): an `etag` the model gives on a call no
+        /// person approved is held as the version it read. An event changed
+        /// since, or a `412` to that `etag`, is refused with the neutral
+        /// sentence, never "after you approved it", and nothing is written.
+        #[tokio::test]
+        async fn a_model_etag_on_an_unapproved_call_is_refused_without_the_approval_sentence() {
+            const CHANGED_SINCE_READ: &str =
+                "The event changed since it was read; nothing was changed.";
+            let standin = CalDavStandIn::start(write_config()).await;
+            let account = Account::new("Work account");
+            let tools = tools(&account, &standin);
+            let id = account.id.0.to_string();
+            let mut wrong = Vec::new();
+            for (tool, args, name) in [
+                (
+                    "calendar.update",
+                    json!({"account": id, "calendar_id": WORK, "event_id": "mine.ics", "title": "Changed", "etag": "\"etag-mine-0\""}),
+                    "mine.ics",
+                ),
+                (
+                    "calendar.delete",
+                    json!({"account": id, "calendar_id": WORK, "event_id": "mine.ics", "etag": "\"etag-mine-0\""}),
+                    "mine.ics",
+                ),
+                (
+                    "calendar.respond",
+                    json!({"account": id, "calendar_id": WORK, "event_id": "theirs.ics", "response": "declined", "etag": "\"etag-theirs-0\""}),
+                    "theirs.ics",
+                ),
+            ] {
+                let before = standin.event(WORK, name).map(|e| e.ics);
+                let result = tools.invoke(tool, &args, &conversation()).await;
+                if said(&result) != CHANGED_SINCE_READ {
+                    wrong.push(format!(
+                        "{tool} on a stale model etag answered: {}",
+                        said(&result)
+                    ));
+                }
+                if standin.event(WORK, name).map(|e| e.ics) != before {
+                    wrong.push(format!("{tool} changed the event"));
+                }
+            }
+            standin.refuse_writes_412(true);
+            let before = standin.event(WORK, "mine.ics").map(|e| e.ics);
+            let result = tools
+                .invoke(
+                    "calendar.update",
+                    &json!({"account": id, "calendar_id": WORK, "event_id": "mine.ics", "title": "Changed", "etag": "\"etag-mine-1\""}),
+                    &conversation(),
+                )
+                .await;
+            if said(&result) != CHANGED_SINCE_READ {
+                wrong.push(format!(
+                    "a 412 to the model's etag answered: {}",
+                    said(&result)
+                ));
+            }
+            if standin.event(WORK, "mine.ics").map(|e| e.ics) != before {
+                wrong.push("a refused update changed the event".to_string());
+            }
+            standin.refuse_writes_412(false);
             assert!(wrong.is_empty(), "{wrong:#?}");
         }
 
@@ -4256,6 +4322,7 @@ mod password_form {
             workflow_id: None,
             choice: ServerChoice::NotGiven,
             has_execution_record: false,
+            approved: false,
         };
         let account = binding.id.to_string();
         let mut wrong = Vec::new();

@@ -2911,17 +2911,23 @@ impl ToolInvocationService {
         // and grant (AEGIS ADR-138 K5a).
         let calendar_call =
             if crate::application::tools::builtin_calendar::is_calendar_tool(&tool_name) {
+                // A call of a tool that requires approval reaches here only
+                // past the gate: its `etag` is the version its person
+                // approved (AEGIS ADR-151 P3); any other call's is the
+                // model's (ITEM-19).
+                let mut acting = self
+                    .calendar_acting(
+                        *agent_id,
+                        execution_id,
+                        tenant_id,
+                        caller_identity,
+                        call_contexts,
+                    )
+                    .await;
+                acting.approved = self.tool_router.requires_approval(&tool_name);
                 Some(crate::application::tools::CalendarCall {
                     tools: self.calendar_tools.as_deref(),
-                    acting: self
-                        .calendar_acting(
-                            *agent_id,
-                            execution_id,
-                            tenant_id,
-                            caller_identity,
-                            call_contexts,
-                        )
-                        .await,
+                    acting,
                 })
             } else {
                 None
@@ -3141,6 +3147,7 @@ impl ToolInvocationService {
                 .contexts
                 .server(crate::application::tools::builtin_calendar::CalendarActing::choice_key()),
             has_execution_record,
+            approved: false,
         }
     }
 

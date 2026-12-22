@@ -38,7 +38,9 @@
 //! of that stored `ETag`, the version its person approved: an event whose
 //! `ETag` is another by then, or a `412` to it, is answered "What this call
 //! changes was changed after you approved it; nothing was changed." and
-//! nothing is written (AEGIS ADR-151 P3).
+//! nothing is written (AEGIS ADR-151 P3). An `etag` the model gives on a
+//! call no person approved is held the same way, and its refusal says only
+//! "The event changed since it was read; nothing was changed." (ITEM-19).
 //!
 //! **Who may use an account** (K5a, the mail tools' rules with "mailbox"
 //! read as "calendar account"). The tool acts as the call's person (none
@@ -177,6 +179,10 @@ pub const EVENT_CHANGED: &str =
 /// one the admission read, or the server answered `412` to that one.
 pub const CHANGED_SINCE_APPROVED: &str =
     "What this call changes was changed after you approved it; nothing was changed.";
+/// The answer to a write whose `etag` the model gave on a call no person
+/// approved, when the event is no longer that version or the server answered
+/// `412` to it (ITEM-19): the version was read, never approved.
+pub const CHANGED_SINCE_READ: &str = "The event changed since it was read; nothing was changed.";
 /// The refusal for an `etag` that is not text.
 pub const BAD_ETAG: &str = "'etag' must be the etag calendar.read answered.";
 /// The refusal for an event its server gave no `ETag` (K6e (b)).
@@ -228,6 +234,10 @@ pub struct CalendarActing {
     /// Whether the call's execution has a record (an agent's run), as
     /// opposed to a conversation's session.
     pub has_execution_record: bool,
+    /// Whether the call runs past the approval gate of a tool that requires
+    /// approval, so its `etag` is the version its person approved (AEGIS
+    /// ADR-151 P3); otherwise an `etag` is the model's (ITEM-19).
+    pub approved: bool,
 }
 
 impl CalendarActing {
@@ -340,12 +350,20 @@ impl CalendarTools {
         let account = self.account_for(args, acting).await?;
         let request = Request::parse(tool_name, args, Utc::now())?;
         let approved = approved_etag(tool_name, args)?;
+        let expected = approved.as_deref().map(|etag| Expected {
+            etag,
+            changed: if acting.approved {
+                CHANGED_SINCE_APPROVED
+            } else {
+                CHANGED_SINCE_READ
+            },
+        });
         let run = run(
             self.transport.as_ref(),
             &account,
             &self.known,
             request,
-            approved.as_deref(),
+            expected,
         );
         match tokio::time::timeout(CALL_TIMEOUT, run).await {
             Ok(result) => result,
@@ -743,8 +761,9 @@ fn required_string(args: &Value, name: &str, refusal: &str) -> Result<String, Se
 
 /// The `ETag` an update, delete or respond is conditioned on (AEGIS ADR-151
 /// P3): for a gated call, the one its admission read and wrote over the
-/// model's `etag`, which is the version its person approved. Absent, the
-/// run writes on the `ETag` it reads.
+/// model's `etag`, which is the version its person approved; for any other
+/// call, the model's own (ITEM-19). Absent, the run writes on the `ETag` it
+/// reads.
 fn approved_etag(tool_name: &str, args: &Value) -> Result<Option<String>, SealSessionError> {
     if !matches!(
         tool_name,
@@ -903,7 +922,7 @@ async fn run(
     account: &ToolCalendar,
     known: &KnownCalendars,
     mut request: Request,
-    approved: Option<&str>,
+    expected: Option<Expected<'_>>,
 ) -> Result<Value, SealSessionError> {
     let client = CalDavClient::new(transport, &account.settings, &account.auth)
         .map_err(|e| caldav_error(e, account))?;
@@ -1065,13 +1084,13 @@ async fn run(
             changes,
         } => {
             let read = read_for_change(&client, account, calendar_id, event_id).await?;
-            let condition = write_condition(&read, approved)?;
+            let condition = write_condition(&read, expected)?;
             refuse_change(&read, &account.settings.address)?;
             let calendar = updated(&read, changes, &account.settings.address, Utc::now())?;
             let etag = client
                 .put_existing(calendar_id, event_id, write_component(&calendar), condition)
                 .await
-                .map_err(|e| write_error(e, account, approved))?;
+                .map_err(|e| write_error(e, account, expected))?;
             Ok(json!({
                 "account": account_id,
                 "calendar_id": calendar_id,
@@ -1084,12 +1103,12 @@ async fn run(
             event_id,
         } => {
             let read = read_for_change(&client, account, calendar_id, event_id).await?;
-            let condition = write_condition(&read, approved)?;
+            let condition = write_condition(&read, expected)?;
             refuse_change(&read, &account.settings.address)?;
             client
                 .delete(calendar_id, event_id, condition)
                 .await
-                .map_err(|e| write_error(e, account, approved))?;
+                .map_err(|e| write_error(e, account, expected))?;
             Ok(json!({
                 "account": account_id,
                 "calendar_id": calendar_id,
@@ -1103,12 +1122,12 @@ async fn run(
             response,
         } => {
             let read = read_for_change(&client, account, calendar_id, event_id).await?;
-            let condition = write_condition(&read, approved)?;
+            let condition = write_condition(&read, expected)?;
             let calendar = responded(&read, &account.settings.address, response, Utc::now())?;
             let etag = client
                 .put_existing(calendar_id, event_id, write_component(&calendar), condition)
                 .await
-                .map_err(|e| write_error(e, account, approved))?;
+                .map_err(|e| write_error(e, account, expected))?;
             Ok(json!({
                 "account": account_id,
                 "calendar_id": calendar_id,
@@ -1361,32 +1380,41 @@ async fn read_for_change(
     Ok(ReadEvent { calendar, etag })
 }
 
-/// The `ETag` a write is conditioned on (AEGIS ADR-151 P3): the one its
-/// person approved, refused with [`CHANGED_SINCE_APPROVED`] before anything
-/// is written when the event read now carries another; with none approved,
-/// the one just read.
+/// The version a write must find, and what its caller is told when the event
+/// is no longer that version: [`CHANGED_SINCE_APPROVED`] for the version a
+/// person approved (AEGIS ADR-151 P3), [`CHANGED_SINCE_READ`] for one the
+/// model gave on a call no person approved (ITEM-19).
+#[derive(Debug, Clone, Copy)]
+struct Expected<'a> {
+    etag: &'a str,
+    changed: &'static str,
+}
+
+/// The `ETag` a write is conditioned on (AEGIS ADR-151 P3): the expected
+/// one, refused with its sentence before anything is written when the event
+/// read now carries another; with none expected, the one just read.
 fn write_condition<'a>(
     read: &'a ReadEvent,
-    approved: Option<&'a str>,
+    expected: Option<Expected<'a>>,
 ) -> Result<&'a str, SealSessionError> {
-    match approved {
-        Some(approved) if approved != read.etag => Err(conflict(CHANGED_SINCE_APPROVED)),
-        Some(approved) => Ok(approved),
+    match expected {
+        Some(expected) if expected.etag != read.etag => Err(conflict(expected.changed)),
+        Some(expected) => Ok(expected.etag),
         None => Ok(read.etag.as_str()),
     }
 }
 
-/// A write's failure as its caller is told it: a `412` on an approved
-/// write is [`CHANGED_SINCE_APPROVED`] (AEGIS ADR-151 P3), anything else
-/// as [`caldav_error`] answers it.
+/// A write's failure as its caller is told it: a `412` on a write that
+/// expected a version is that version's sentence (AEGIS ADR-151 P3,
+/// ITEM-19), anything else as [`caldav_error`] answers it.
 fn write_error(
     error: CalDavError,
     account: &ToolCalendar,
-    approved: Option<&str>,
+    expected: Option<Expected<'_>>,
 ) -> SealSessionError {
-    match error {
-        CalDavError::Changed if approved.is_some() => conflict(CHANGED_SINCE_APPROVED),
-        other => caldav_error(other, account),
+    match (error, expected) {
+        (CalDavError::Changed, Some(expected)) => conflict(expected.changed),
+        (other, _) => caldav_error(other, account),
     }
 }
 
