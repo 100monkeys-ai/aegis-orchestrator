@@ -128,17 +128,13 @@ const MAX_JWKS_STALENESS_SECS: u64 = 3600;
 const REALM_FAMILY_PREFIXES: &[&str] = &["tenant-", "team-"];
 
 /// The aegis-system realm clients whose tokens, carrying no `aegis_role`,
-/// stand as service accounts (ADR-100; ITEM-1471). These are the platform's
-/// own confidential clients with service accounts enabled
-/// (aegis-platform-deployment `scripts/bootstrap-keycloak.sh`). A token of
-/// any other client of the realm (`zaru-client-system`, `aegis-cli`, a
-/// third party) without `aegis_role` is refused rather than given a service
-/// account's power to name any tenant.
-const SERVICE_ACCOUNT_CLIENTS: &[&str] = &[
-    "aegis-orchestrator",
-    "aegis-temporal-worker",
-    "relay-coordinator",
-];
+/// stand as service accounts (ADR-100; ITEM-1471): the two that delegate,
+/// the orchestrator and the Temporal worker. A token of any other client of
+/// the realm (`relay-coordinator`, whose token no code path uses,
+/// `zaru-client-system`, `aegis-cli`, a third party) without `aegis_role`
+/// is refused rather than given a service account's power to name any
+/// tenant.
+const SERVICE_ACCOUNT_CLIENTS: &[&str] = &["aegis-orchestrator", "aegis-temporal-worker"];
 
 /// Every realm whose name is `prefix` followed by a tenant slug, on one
 /// Keycloak: a `spec.iam.realms` entry whose slug is `tenant-*` or `team-*`,
@@ -1487,14 +1483,27 @@ mod tests {
         }
     }
 
+    /// ITEM-1471: only the orchestrator and the Temporal worker delegate.
+    /// The relay-coordinator client's token is used by no code path (the
+    /// relay process makes no authenticated call and its pod carries no
+    /// client secret), so it must not stand as a service account able to
+    /// name any tenant by `X-Tenant-Id`.
+    #[test]
+    fn the_relay_coordinator_client_is_not_a_service_account() {
+        let service = make_test_service();
+        let kind =
+            service.resolve_identity_kind(&system_claims_from("relay-coordinator"), &system_realm());
+        assert!(
+            !matches!(kind, Ok(IdentityKind::ServiceAccount { .. })),
+            "relay-coordinator must not be classed a service account, got {kind:?}"
+        );
+        assert!(kind.is_err(), "relay-coordinator without aegis_role must be refused");
+    }
+
     #[test]
     fn platform_service_account_clients_are_still_service_accounts() {
         let service = make_test_service();
-        for azp in [
-            "aegis-orchestrator",
-            "aegis-temporal-worker",
-            "relay-coordinator",
-        ] {
+        for azp in ["aegis-orchestrator", "aegis-temporal-worker"] {
             match service.resolve_identity_kind(&system_claims_from(azp), &system_realm()) {
                 Ok(IdentityKind::ServiceAccount { client_id }) => assert_eq!(client_id, azp),
                 other => panic!("azp '{azp}' must stay a service account, got {other:?}"),
