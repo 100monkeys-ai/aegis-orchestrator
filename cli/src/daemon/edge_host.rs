@@ -10,7 +10,9 @@
 //! `failed`, with a short diff.
 //!
 //! Resource kinds: `file`, `directory`, `package`, `service`, `user`,
-//! `group`, `sysctl`, `firewall`, `command`, `pod`.
+//! `group`, `sysctl`, `firewall`, `command`, `pod`, `certificate`. A
+//! `service` or a `pod` with `watch: [ids]` is restarted or replaced when any
+//! of them changed earlier in the run.
 
 use std::collections::HashSet;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -529,7 +531,304 @@ async fn command(r: &Value, check: bool) -> Report {
 }
 
 /// A Podman kube play, applied as `user` when the rendered pod changed.
-async fn pod(r: &Value, check: bool) -> Report {
+/// How long before its end a leaf is issued again, unless the resource
+/// names `renew_before_hours`: a third of the 720h the PKI roles issue for.
+const RENEW_BEFORE_HOURS: u64 = 240;
+
+/// `<mount>/issue/<role>`: one PKI role's issue endpoint and nothing else,
+/// each segment letters, digits, `-`, `_` and `.`.
+fn pki_issue_path_ok(pki: &str) -> bool {
+    let segment_ok = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let parts: Vec<&str> = pki.split('/').collect();
+    parts.len() == 3 && parts[1] == "issue" && segment_ok(parts[0]) && segment_ok(parts[2])
+}
+
+fn strings(r: &Value, k: &str) -> Vec<String> {
+    r.get(k)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// `openssl ARGS`: (success, stdout). It reads files and prints public
+/// values only.
+async fn openssl(args: &[&str]) -> (bool, String) {
+    let argv: Vec<String> = std::iter::once("openssl")
+        .chain(args.iter().copied())
+        .map(str::to_string)
+        .collect();
+    let (okay, out, _) = run(&argv).await;
+    (okay, out)
+}
+
+/// The pair at `cert` and `key` is current: the key is the certificate's,
+/// the certificate names `cn`, every alt name and every IP, and it is good
+/// for more than `renew_hours`.
+async fn leaf_current(
+    cert: &Path,
+    key: &Path,
+    cn: &str,
+    names: &[String],
+    ips: &[String],
+    renew_hours: u64,
+) -> bool {
+    if !cert.is_file() || !key.is_file() {
+        return false;
+    }
+    let (c, k) = (cert.display().to_string(), key.display().to_string());
+    let secs = (renew_hours * 3600).to_string();
+    if !openssl(&["x509", "-in", &c, "-noout", "-checkend", &secs]).await.0 {
+        return false;
+    }
+    for name in std::iter::once(cn).chain(names.iter().map(String::as_str)) {
+        let (_, out) = openssl(&["x509", "-in", &c, "-noout", "-checkhost", name]).await;
+        if !out.contains("does match") {
+            return false;
+        }
+    }
+    for ip in ips {
+        let (_, out) = openssl(&["x509", "-in", &c, "-noout", "-checkip", ip]).await;
+        if !out.contains("does match") {
+            return false;
+        }
+    }
+    let (a, from_cert) = openssl(&["x509", "-in", &c, "-noout", "-pubkey"]).await;
+    let (b, from_key) = openssl(&["pkey", "-in", &k, "-pubout"]).await;
+    a && b && !from_cert.trim().is_empty() && from_cert.trim() == from_key.trim()
+}
+
+/// Write `content` to `path`: a new file made 0600 before any byte is in
+/// it, given to `owner` and `group`, then renamed into place.
+async fn write_private(
+    path: &Path,
+    content: &str,
+    owner: Option<&str>,
+    group: Option<&str>,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    }
+    let tmp = PathBuf::from(format!("{}.aegis-edge-tmp", path.display()));
+    let _ = std::fs::remove_file(&tmp);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(content.as_bytes()).and_then(|_| f.sync_all()));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", path.display()));
+    }
+    let uid = match owner {
+        Some(o) => Some(uid_of(o).await.ok_or_else(|| format!("no user {o}"))?),
+        None => None,
+    };
+    let gid = match group {
+        Some(g) => Some(gid_of(g).await.ok_or_else(|| format!("no group {g}"))?),
+        None => None,
+    };
+    if uid.is_some() || gid.is_some() {
+        if let Err(e) = std::os::unix::fs::chown(&tmp, uid, gid) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("chown {}: {e}", path.display()));
+        }
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+}
+
+/// What OpenBao's PKI engine answered for one leaf.
+struct Issued {
+    certificate: String,
+    private_key: String,
+    issuing_ca: String,
+    serial: String,
+    expiration: i64,
+}
+
+/// One leaf from `pki` (`<mount>/issue/<role>`) at `openbao`, asked for
+/// with the resource's own AppRole. An error names what failed and carries
+/// no credential, token, certificate or key.
+async fn pki_issue(
+    openbao: &str,
+    pki: &str,
+    role_id: &str,
+    secret_id: &str,
+    cn: &str,
+    names: &[String],
+    ips: &[String],
+) -> Result<Issued, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    let base = openbao.trim_end_matches('/');
+    let login = client
+        .post(format!("{base}/v1/auth/approle/login"))
+        .json(&json!({ "role_id": role_id, "secret_id": secret_id }))
+        .send()
+        .await
+        .map_err(|e| format!("OpenBao at {base}: {}; nothing was written", e.without_url()))?;
+    let status = login.status();
+    if !status.is_success() {
+        return Err(format!(
+            "OpenBao at {base} refused the AppRole login ({status}); nothing was written"
+        ));
+    }
+    let body: Value = login.json().await.unwrap_or(Value::Null);
+    let Some(token) = body.pointer("/auth/client_token").and_then(Value::as_str) else {
+        return Err(format!(
+            "OpenBao at {base} answered the login with no token; nothing was written"
+        ));
+    };
+    let answer = client
+        .post(format!("{base}/v1/{pki}"))
+        .header("X-Vault-Token", token)
+        .json(&json!({
+            "common_name": cn,
+            "alt_names": names.join(","),
+            "ip_sans": ips.join(","),
+            "format": "pem",
+            "private_key_format": "pem",
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("OpenBao at {base}: {}; nothing was written", e.without_url()))?;
+    let status = answer.status();
+    let body: Value = answer.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let why = body
+            .get("errors")
+            .and_then(Value::as_array)
+            .map(|e| e.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "))
+            .unwrap_or_default();
+        return Err(format!(
+            "OpenBao refused to issue {cn} from {pki} ({status}): {why}; nothing was written"
+        ));
+    }
+    let field = |k: &str| {
+        body.pointer(&format!("/data/{k}"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| format!("OpenBao's answer from {pki} has no {k}; nothing was written"))
+    };
+    Ok(Issued {
+        certificate: field("certificate")?,
+        private_key: field("private_key")?,
+        issuing_ca: field("issuing_ca")?,
+        serial: field("serial_number")?,
+        expiration: body
+            .pointer("/data/expiration")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+    })
+}
+
+/// A leaf certificate from OpenBao's PKI engine (zaru ITEM-1549 v3; ADR-157
+/// Update of 2026-12-22). The pair at `cert_path` and `key_path` is kept
+/// while it is current (`leaf_current`). Otherwise the edge logs in with the
+/// resource's AppRole (`role_id`, `secret_id`: declared secrets, able to
+/// issue from this one role and nothing else), asks `pki`, and writes the
+/// key, the certificate and, with `ca_path`, the issuing CA, each 0600 for
+/// `owner` and `group`. No certificate, key, credential or token is in the
+/// report, and nothing is logged.
+async fn certificate(r: &Value, check: bool) -> Report {
+    let (
+        Some(pki),
+        Some(openbao),
+        Some(role_id),
+        Some(secret_id),
+        Some(cn),
+        Some(cert_path),
+        Some(key_path),
+    ) = (
+        s(r, "pki"),
+        s(r, "openbao"),
+        s(r, "role_id"),
+        s(r, "secret_id"),
+        s(r, "common_name"),
+        s(r, "cert_path"),
+        s(r, "key_path"),
+    )
+    else {
+        return failed(
+            "certificate needs pki, openbao, role_id, secret_id, common_name, cert_path and key_path",
+        );
+    };
+    if !pki_issue_path_ok(pki) {
+        return failed(format!("pki {pki:?} must be <mount>/issue/<role>"));
+    }
+    let names = strings(r, "alt_names");
+    let ips = strings(r, "ip_sans");
+    let renew_hours = r
+        .get("renew_before_hours")
+        .and_then(Value::as_u64)
+        .unwrap_or(RENEW_BEFORE_HOURS);
+    let (cert_path, key_path) = (PathBuf::from(cert_path), PathBuf::from(key_path));
+    let ca_path = s(r, "ca_path").map(PathBuf::from);
+    let (owner, group) = (s(r, "owner"), s(r, "group"));
+
+    if leaf_current(&cert_path, &key_path, cn, &names, &ips, renew_hours).await
+        && ca_path.as_ref().is_none_or(|p| p.is_file())
+    {
+        let attrs = json!({ "mode": "0600", "owner": owner, "group": group });
+        let mut diffs = Vec::new();
+        for p in [Some(&cert_path), Some(&key_path), ca_path.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            match ensure_attrs(p, &attrs, check).await {
+                Ok(mut d) => diffs.append(&mut d),
+                Err(e) => return failed(e),
+            }
+        }
+        return if diffs.is_empty() {
+            ok("certificate current")
+        } else {
+            changed(diffs.join("; "))
+        };
+    }
+    if check {
+        return changed(format!("would issue {cn} from {pki}"));
+    }
+    let issued = match pki_issue(openbao, pki, role_id, secret_id, cn, &names, &ips).await {
+        Ok(issued) => issued,
+        Err(e) => return failed(e),
+    };
+    for (path, content) in [
+        (Some(&key_path), &issued.private_key),
+        (Some(&cert_path), &issued.certificate),
+        (ca_path.as_ref(), &issued.issuing_ca),
+    ] {
+        let Some(path) = path else { continue };
+        if let Err(e) = write_private(path, content, owner, group).await {
+            return failed(e);
+        }
+    }
+    changed(format!(
+        "issued {cn} from {pki}: serial {}, expires at {} (unix)",
+        issued.serial, issued.expiration
+    ))
+}
+
+/// A resource's `watch` names a resource that changed earlier in this run.
+fn watched(r: &Value, changed_ids: &HashSet<String>) -> bool {
+    r.get("watch").and_then(Value::as_array).is_some_and(|w| {
+        w.iter()
+            .filter_map(Value::as_str)
+            .any(|x| changed_ids.contains(x))
+    })
+}
+
+async fn pod(r: &Value, check: bool, restart: bool) -> Report {
     let (Some(name), Some(spec), Some(as_user)) = (s(r, "name"), s(r, "spec"), s(r, "user")) else {
         return failed("pod needs name, spec and user");
     };
@@ -572,14 +871,19 @@ async fn pod(r: &Value, check: bool) -> Report {
     ])
     .await
     .0;
-    if running && std::fs::read_to_string(&marker).ok().as_deref() == Some(fingerprint.as_str()) {
+    if running
+        && !restart
+        && std::fs::read_to_string(&marker).ok().as_deref() == Some(fingerprint.as_str())
+    {
         return ok("pod unchanged");
     }
     if check {
-        return changed(if running {
-            "would replace (spec changed)"
-        } else {
+        return changed(if !running {
             "would start"
+        } else if restart {
+            "would replace (a watched resource changed)"
+        } else {
+            "would replace (spec changed)"
         });
     }
     let spec_path = dir.join(format!("{name}.yaml"));
@@ -663,20 +967,14 @@ pub async fn apply(state: &Value, check: bool) -> Value {
                 "file" => file(r, check).await,
                 "directory" => directory(r, check).await,
                 "package" => package(r, check).await,
-                "service" => {
-                    let restart = r.get("watch").and_then(Value::as_array).is_some_and(|w| {
-                        w.iter()
-                            .filter_map(Value::as_str)
-                            .any(|x| changed_ids.contains(x))
-                    });
-                    service(r, check, restart).await
-                }
+                "service" => service(r, check, watched(r, &changed_ids)).await,
                 "user" => user(r, check).await,
                 "group" => group(r, check).await,
                 "sysctl" => sysctl(r, check).await,
                 "firewall" => firewall(r, check).await,
                 "command" => command(r, check).await,
-                "pod" => pod(r, check).await,
+                "pod" => pod(r, check, watched(r, &changed_ids)).await,
+                "certificate" => certificate(r, check).await,
                 other => failed(format!("unknown kind {other:?}")),
             }
         };
@@ -949,5 +1247,195 @@ mod tests {
         )
         .await;
         assert_eq!(r["failed"], 2, "{r}");
+    }
+
+    // ── A leaf certificate from OpenBao's PKI engine (zaru ITEM-1549 v3) ──
+
+    /// A self-signed pair for `cn`, made by openssl, standing in for what
+    /// OpenBao issues: a certificate and its EC P-256 key.
+    fn openssl_pair(dir: &Path, cn: &str) -> (String, String) {
+        let key = dir.join(format!("{cn}.key"));
+        let crt = dir.join(format!("{cn}.crt"));
+        let out = std::process::Command::new("openssl")
+            .args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"])
+            .args(["-nodes", "-days", "30", "-subj"])
+            .arg(format!("/CN={cn}"))
+            .arg("-addext")
+            .arg(format!("subjectAltName=DNS:{cn}"))
+            .arg("-keyout")
+            .arg(&key)
+            .arg("-out")
+            .arg(&crt)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        (
+            std::fs::read_to_string(crt).unwrap(),
+            std::fs::read_to_string(key).unwrap(),
+        )
+    }
+
+    fn certificate_state(dir: &Path, openbao: &str) -> Value {
+        json!({ "resources": [{
+            "id": "tls",
+            "kind": "certificate",
+            "pki": "pki-cluster/issue/seal-gateway",
+            "openbao": openbao,
+            "role_id": "role-7f1e",
+            "secret_id": "secret-0c4b-never-shown",
+            "common_name": "aegis-seal-gateway",
+            "cert_path": dir.join("tls/seal-gateway.crt"),
+            "key_path": dir.join("tls/seal-gateway.key"),
+            "ca_path": dir.join("tls/ca.crt"),
+        }]})
+    }
+
+    async fn login_mock(bao: &mut mockito::ServerGuard, status: usize) -> mockito::Mock {
+        bao.mock("POST", "/v1/auth/approle/login")
+            .match_body(mockito::Matcher::Json(
+                json!({ "role_id": "role-7f1e", "secret_id": "secret-0c4b-never-shown" }),
+            ))
+            .with_status(status)
+            .with_body(if status == 200 {
+                json!({ "auth": { "client_token": "tok-5a1d" } }).to_string()
+            } else {
+                json!({ "errors": ["invalid role or secret ID"] }).to_string()
+            })
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    async fn issue_mock(bao: &mut mockito::ServerGuard, cert: &str, key: &str) -> mockito::Mock {
+        bao.mock("POST", "/v1/pki-cluster/issue/seal-gateway")
+            .match_header("x-vault-token", "tok-5a1d")
+            .match_body(mockito::Matcher::PartialJson(
+                json!({ "common_name": "aegis-seal-gateway" }),
+            ))
+            .with_status(200)
+            .with_body(
+                json!({ "data": {
+                    "certificate": cert,
+                    "private_key": key,
+                    "issuing_ca": cert,
+                    "serial_number": "1a:2b:3c",
+                    "expiration": 1_767_225_600_i64,
+                }})
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    /// No line of a PEM block, the AppRole's secret ID or the token is in
+    /// `report`.
+    fn assert_nothing_secret_in(report: &Value, pems: &[&str]) {
+        let text = report.to_string();
+        for pem in pems {
+            for line in pem.lines().filter(|l| !l.starts_with("-----") && l.len() > 8) {
+                assert!(!text.contains(line), "a PEM line in the report: {text}");
+            }
+        }
+        for never in ["secret-0c4b-never-shown", "tok-5a1d", "role-7f1e"] {
+            assert!(!text.contains(never), "{never} in the report: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_certificate_is_issued_once_written_0600_and_never_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = openssl_pair(dir.path(), "aegis-seal-gateway");
+        let mut bao = mockito::Server::new_async().await;
+        let login = login_mock(&mut bao, 200).await;
+        let issue = issue_mock(&mut bao, &cert, &key).await;
+        let state = certificate_state(dir.path(), &bao.url());
+
+        let dry = apply(&state, true).await;
+        assert_eq!(dry["changed"], 1, "{dry}");
+        assert!(
+            !dir.path().join("tls").exists(),
+            "check mode wrote nothing"
+        );
+
+        let first = apply(&state, false).await;
+        assert_eq!(first["changed"], 1, "{first}");
+        assert_eq!(first["failed"], 0, "{first}");
+        for (name, want) in [
+            ("seal-gateway.crt", &cert),
+            ("seal-gateway.key", &key),
+            ("ca.crt", &cert),
+        ] {
+            let p = dir.path().join("tls").join(name);
+            assert_eq!(&std::fs::read_to_string(&p).unwrap(), want, "{name}");
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{name}'s mode"
+            );
+        }
+        assert_nothing_secret_in(&first, &[&cert, &key]);
+        assert!(
+            std::fs::read_dir(dir.path().join("tls"))
+                .unwrap()
+                .all(|e| !e.unwrap().file_name().to_string_lossy().contains("tmp")),
+            "no temporary file is left"
+        );
+
+        let second = apply(&state, false).await;
+        assert_eq!(
+            second["changed"], 0,
+            "a current certificate is kept: {second}"
+        );
+        assert_nothing_secret_in(&second, &[&cert, &key]);
+        login.assert_async().await;
+        issue.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_fails_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bao = mockito::Server::new_async().await;
+        let login = login_mock(&mut bao, 400).await;
+        let r = apply(&certificate_state(dir.path(), &bao.url()), false).await;
+        assert_eq!(r["failed"], 1, "{r}");
+        assert!(!dir.path().join("tls").exists(), "nothing written: {r}");
+        assert_nothing_secret_in(&r, &[]);
+        login.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_certificate_for_another_name_is_issued_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = openssl_pair(dir.path(), "aegis-seal-gateway");
+        let (stale_cert, stale_key) = openssl_pair(dir.path(), "some-other-host");
+        std::fs::create_dir_all(dir.path().join("tls")).unwrap();
+        std::fs::write(dir.path().join("tls/seal-gateway.crt"), &stale_cert).unwrap();
+        std::fs::write(dir.path().join("tls/seal-gateway.key"), &stale_key).unwrap();
+        std::fs::write(dir.path().join("tls/ca.crt"), &stale_cert).unwrap();
+        let mut bao = mockito::Server::new_async().await;
+        let _login = login_mock(&mut bao, 200).await;
+        let issue = issue_mock(&mut bao, &cert, &key).await;
+        let r = apply(&certificate_state(dir.path(), &bao.url()), false).await;
+        assert_eq!(r["changed"], 1, "{r}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tls/seal-gateway.crt")).unwrap(),
+            cert
+        );
+        issue.assert_async().await;
+    }
+
+    #[test]
+    fn only_a_pki_issue_endpoint_is_accepted() {
+        assert!(pki_issue_path_ok("pki-cluster/issue/seal-gateway"));
+        for bad in [
+            "pki-cluster/sign/seal-gateway",
+            "pki-cluster/issue",
+            "../issue/x",
+            "pki-cluster/issue/a/b",
+            "pki-cluster/issue/",
+        ] {
+            assert!(!pki_issue_path_ok(bad), "{bad}");
+        }
     }
 }

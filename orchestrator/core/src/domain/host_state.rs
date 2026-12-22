@@ -44,6 +44,7 @@ pub const RESOURCE_KINDS: &[&str] = &[
     "firewall",
     "command",
     "pod",
+    "certificate",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -145,6 +146,27 @@ fn ident_ok(name: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// `<mount>/issue/<role>`: one PKI role's issue endpoint and nothing else
+/// (zaru ITEM-1549 v3), each segment letters, digits, `-`, `_` and `.`.
+pub fn pki_issue_path_ok(pki: &str) -> bool {
+    let segment_ok = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let parts: Vec<&str> = pki.split('/').collect();
+    parts.len() == 3 && parts[1] == "issue" && segment_ok(parts[0]) && segment_ok(parts[2])
+}
+
+/// `s` is exactly one `((secret.NAME))`, so a credential is never written
+/// into a state as a literal.
+fn one_secret_placeholder(s: &str) -> bool {
+    let found = placeholders(s);
+    found.len() == 1 && found[0].0 == (0..s.len()) && found[0].1 == "secret"
 }
 
 fn each_string(v: &Value, f: &mut dyn FnMut(&str)) {
@@ -409,11 +431,49 @@ impl HostStateManifest {
                         ));
                     }
                 }
+                // A leaf from OpenBao's PKI engine (zaru ITEM-1549 v3): the
+                // edge asks the one role with its own AppRole and writes the
+                // pair 0600.
+                "certificate" => {
+                    need(
+                        &[
+                            "pki",
+                            "openbao",
+                            "role_id",
+                            "secret_id",
+                            "common_name",
+                            "cert_path",
+                            "key_path",
+                        ],
+                        &mut p,
+                    );
+                    if let Some(pki) = str_field(r, "pki") {
+                        if !pki_issue_path_ok(pki) {
+                            p.push(format!(
+                                "{at} (certificate): pki {pki:?} must be <mount>/issue/<role>"
+                            ));
+                        }
+                    }
+                    for k in ["role_id", "secret_id"] {
+                        if str_field(r, k).is_some_and(|v| !one_secret_placeholder(v)) {
+                            p.push(format!(
+                                "{at} (certificate): {k} must be one ((secret.NAME)), never a literal"
+                            ));
+                        }
+                    }
+                    if r.get("mode").is_some() {
+                        p.push(format!(
+                            "{at} (certificate): a certificate is always written 0600; it takes no mode"
+                        ));
+                    }
+                }
                 _ => {}
             }
             if let Some(w) = r.get("watch") {
-                if kind != "service" {
-                    p.push(format!("{at}: only a service may watch other resources"));
+                if kind != "service" && kind != "pod" {
+                    p.push(format!(
+                        "{at}: only a service or a pod may watch other resources"
+                    ));
                 } else if let Some(ids) = w.as_array() {
                     for id in ids.iter().filter_map(Value::as_str) {
                         if !seen.contains(id) {
@@ -636,5 +696,88 @@ spec:
         assert_eq!(m.spec.vars["port"], "9090");
         assert_eq!(m.spec.secrets["db"], "api/db#password");
         assert!(with_vars(&next, &tag).unwrap().is_none());
+    }
+
+    /// A pod's leaf certificate from OpenBao's PKI engine (zaru ITEM-1549
+    /// v3): a `certificate` names the one PKI role it issues from, where the
+    /// edge reaches OpenBao, its AppRole as declared secrets, and where the
+    /// pair is written. A pod may watch it, so a new leaf replaces the pod.
+    const WITH_CERTIFICATE: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: HostState
+metadata:
+  name: seal-gateway-pod
+spec:
+  target: All
+  secrets:
+    pki_role_id: "nuclear-vm-1/seal-gateway/pki-approle#role_id"
+    pki_secret_id: "nuclear-vm-1/seal-gateway/pki-approle#secret_id"
+  resources:
+    - id: tls
+      kind: certificate
+      pki: pki-cluster/issue/seal-gateway
+      openbao: "http://127.0.0.1:8200"
+      role_id: "((secret.pki_role_id))"
+      secret_id: "((secret.pki_secret_id))"
+      common_name: aegis-seal-gateway
+      cert_path: /srv/tls/seal-gateway.crt
+      key_path: /srv/tls/seal-gateway.key
+      owner: aegis
+    - id: pod
+      kind: pod
+      name: aegis-seal-gateway
+      user: aegis
+      spec: "kind: Pod"
+      watch: [tls]
+"#;
+
+    #[test]
+    fn a_certificate_from_a_pki_role_validates_and_a_pod_may_watch_it() {
+        assert!(RESOURCE_KINDS.contains(&"certificate"));
+        HostStateManifest::parse(WITH_CERTIFICATE).expect("valid");
+    }
+
+    #[test]
+    fn a_certificate_missing_a_field_naming_another_endpoint_or_a_literal_credential_is_refused() {
+        let missing =
+            WITH_CERTIFICATE.replace("      key_path: /srv/tls/seal-gateway.key\n", "");
+        let all = HostStateManifest::parse(&missing).unwrap_err().join("\n");
+        assert!(all.contains("(certificate) needs key_path"), "{all}");
+
+        let literal =
+            WITH_CERTIFICATE.replace("\"((secret.pki_secret_id))\"", "\"9d2c-literal\"");
+        let all = HostStateManifest::parse(&literal).unwrap_err().join("\n");
+        assert!(
+            all.contains("secret_id must be one ((secret.NAME))"),
+            "{all}"
+        );
+
+        for pki in [
+            "pki-cluster/sign/seal-gateway",
+            "pki-cluster/issue",
+            "../issue/x",
+            "pki-cluster/issue/a/b",
+        ] {
+            let bad = WITH_CERTIFICATE.replace("pki-cluster/issue/seal-gateway", pki);
+            let all = HostStateManifest::parse(&bad).unwrap_err().join("\n");
+            assert!(all.contains("must be <mount>/issue/<role>"), "{pki}: {all}");
+        }
+
+        let mode = WITH_CERTIFICATE.replace(
+            "      owner: aegis\n    - id: pod",
+            "      owner: aegis\n      mode: \"0644\"\n    - id: pod",
+        );
+        let all = HostStateManifest::parse(&mode).unwrap_err().join("\n");
+        assert!(all.contains("a certificate is always written 0600"), "{all}");
+    }
+
+    #[test]
+    fn only_a_service_or_a_pod_may_watch() {
+        let bad = WITH_CERTIFICATE.replace(
+            "      owner: aegis\n    - id: pod",
+            "      owner: aegis\n    - { id: d, kind: directory, path: /srv/x, watch: [tls] }\n    - id: pod",
+        );
+        let all = HostStateManifest::parse(&bad).unwrap_err().join("\n");
+        assert!(all.contains("only a service or a pod may watch"), "{all}");
     }
 }
