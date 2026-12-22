@@ -160,8 +160,14 @@ async fn a_member_cannot_put_a_team_workspace_secret() {
 
     for who in ["admin", "owner"] {
         let fields = json!({ "fields": { "url": format!("postgres://{who}@db.internal/aegis") } });
-        let (status, body) =
-            call(reqwest::Method::PUT, &served.base, Some(who), Some(&team), Some(fields)).await;
+        let (status, body) = call(
+            reqwest::Method::PUT,
+            &served.base,
+            Some(who),
+            Some(&team),
+            Some(fields),
+        )
+        .await;
         assert_eq!(status, 204, "{who}: {body}");
         assert_eq!(
             stored(&served).await,
@@ -183,7 +189,11 @@ async fn a_member_cannot_put_a_team_workspace_secret() {
     assert_eq!(
         seen,
         [
-            (VaultAction::SecretWritten, MEMBER, json!("workspace_secret_role")),
+            (
+                VaultAction::SecretWritten,
+                MEMBER,
+                json!("workspace_secret_role")
+            ),
             (VaultAction::SecretWritten, ADMIN, json!("answered")),
             (VaultAction::SecretWritten, OWNER, json!("answered")),
         ]
@@ -201,8 +211,14 @@ async fn a_member_may_list_a_team_secrets_field_names_but_never_a_value() {
     let served = serve().await;
     let team = served.team.tenant_id.as_str().to_string();
     for who in ["member", "admin", "owner"] {
-        let (status, body) =
-            call(reqwest::Method::GET, &served.base, Some(who), Some(&team), None).await;
+        let (status, body) = call(
+            reqwest::Method::GET,
+            &served.base,
+            Some(who),
+            Some(&team),
+            None,
+        )
+        .await;
         assert_eq!(status, 200, "{who}: {body}");
         let answer: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(answer["fields"], json!(["url"]), "{who}: {body}");

@@ -195,8 +195,14 @@ pub(crate) async fn put_workspace_secret_handler(
     let identity = match super::require_identity(identity.as_ref().map(|e| &e.0)) {
         Ok(identity) => identity.clone(),
         Err(refusal) => {
-            audit_write(&state, ANONYMOUS, tenant.as_ref(), &path, "authentication_required")
-                .await;
+            audit_write(
+                &state,
+                ANONYMOUS,
+                tenant.as_ref(),
+                &path,
+                "authentication_required",
+            )
+            .await;
             return Err(refusal);
         }
     };
@@ -237,7 +243,9 @@ async fn write(
         if SecretRef::parse(&format!("x#{name}")).is_none() {
             return Err((
                 "bad_request",
-                bad(format!("field {name:?} must be letters, digits, '-' or '_'")),
+                bad(format!(
+                    "field {name:?} must be letters, digits, '-' or '_'"
+                )),
             ));
         }
     }

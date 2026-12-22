@@ -505,7 +505,10 @@ mod tests {
             .allows("cmd.run", &json!({"command": "git status --short"}))
             .is_ok());
         assert!(cap
-            .allows("cmd.run", &json!({"command": "git", "args": ["log", "a;b|c"]}))
+            .allows(
+                "cmd.run",
+                &json!({"command": "git", "args": ["log", "a;b|c"]})
+            )
             .is_ok());
     }
 
