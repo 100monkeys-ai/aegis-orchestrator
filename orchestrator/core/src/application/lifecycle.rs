@@ -247,8 +247,11 @@ impl AgentLifecycleService for StandardAgentLifecycleService {
         scope: AgentScope,
         caller_identity: Option<&UserIdentity>,
     ) -> Result<AgentId> {
-        // Validate manifest before deploying
-        manifest.validate().map_err(|e| anyhow::anyhow!(e))?;
+        // Validate manifest before deploying; a refusal is the caller's, 422
+        // (ITEM-65).
+        manifest
+            .validate()
+            .map_err(crate::domain::agent::ManifestRefusal)?;
         // AEGIS ADR-005 O4 and O5: refuse an agent whose declarations cannot do its work.
         crate::domain::tool_requirement::check(&manifest)?;
         // AEGIS ADR-141, Update of 2026-10-21, clause 12: refuse an agent
@@ -396,6 +399,11 @@ impl AgentLifecycleService for StandardAgentLifecycleService {
         id: AgentId,
         manifest: AgentManifest,
     ) -> Result<()> {
+        // The update is held to the manifest's own rules, its runtime's
+        // shape among them, as a create is (ITEM-65).
+        manifest
+            .validate()
+            .map_err(crate::domain::agent::ManifestRefusal)?;
         // AEGIS ADR-005 O4 and O5: refuse an agent whose declarations cannot do its work.
         crate::domain::tool_requirement::check(&manifest)?;
         // AEGIS ADR-141, Update of 2026-10-21, clause 12.
@@ -877,6 +885,62 @@ spec:
         if timeout.as_deref() != Some("1605s") {
             complaints.push(format!(
                 "a refused update changed the deployed bound to {timeout:?}"
+            ));
+        }
+        assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+
+    /// ITEM-65 (AEGIS ADR-044 clause 2, ADR-045 clause 3): an invalid
+    /// runtime shape is refused on create and on update with the
+    /// RuntimeConfig sentence, and nothing is saved or changed.
+    #[tokio::test]
+    async fn deploy_and_update_refuse_an_invalid_runtime_shape() {
+        let (svc, _bus) = make_service();
+        let alice =
+            TenantId::for_consumer_user("alice").expect("valid per-user tenant id for alice");
+        let mut complaints = Vec::new();
+
+        let mut both = manifest("shape-agent", "1.0.0");
+        both.spec.runtime.image = Some("ghcr.io/org/agent:v1".to_string());
+        match svc
+            .deploy_agent_for_tenant(&alice, both, false, AgentScope::Tenant, None)
+            .await
+        {
+            Err(e) if e.to_string().starts_with("spec.runtime: cannot specify both") => {}
+            other => complaints.push(format!("create answered {other:?}")),
+        }
+        if svc
+            .lookup_agent_for_tenant(&alice, "shape-agent")
+            .await
+            .expect("lookup ok")
+            .is_some()
+        {
+            complaints.push("a refused agent was saved".to_string());
+        }
+
+        let id = svc
+            .deploy_agent_for_tenant(
+                &alice,
+                manifest("shape-agent", "1.0.0"),
+                true,
+                AgentScope::Tenant,
+                None,
+            )
+            .await
+            .expect("a standard runtime is accepted");
+        let mut unqualified = manifest("shape-agent", "1.0.1");
+        unqualified.spec.runtime.language = None;
+        unqualified.spec.runtime.version = None;
+        unqualified.spec.runtime.image = Some("myimage:latest".to_string());
+        match svc.update_agent_for_tenant(&alice, id, unqualified).await {
+            Err(e) if e.to_string().starts_with("spec.runtime: image must be fully-qualified") => {}
+            other => complaints.push(format!("update answered {other:?}")),
+        }
+        let kept = svc.get_agent_for_tenant(&alice, id).await.expect("get ok");
+        if kept.manifest.metadata.version != "1.0.0" || kept.manifest.spec.runtime.image.is_some() {
+            complaints.push(format!(
+                "a refused update changed the deployed manifest to {:?}",
+                kept.manifest.spec.runtime
             ));
         }
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));

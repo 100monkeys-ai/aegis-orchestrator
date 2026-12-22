@@ -240,10 +240,17 @@ pub(crate) async fn deploy_agent_handler(
 }
 
 /// The status an agent create or update answers when the lifecycle refuses
-/// it: 400 for a bound under two whole tries (AEGIS ADR-141, Update of
-/// 2026-10-21, clause 12), whose `error` is the refusal's sentence; 500
-/// otherwise.
+/// it: 422 for a manifest its own rules refuse, its runtime's shape among
+/// them (ITEM-65); 400 for a bound under two whole tries (AEGIS ADR-141,
+/// Update of 2026-10-21, clause 12); the `error` is the refusal's sentence;
+/// 500 otherwise.
 fn agent_write_refusal_status(error: &anyhow::Error) -> StatusCode {
+    if error
+        .downcast_ref::<aegis_orchestrator_core::domain::agent::ManifestRefusal>()
+        .is_some()
+    {
+        return StatusCode::UNPROCESSABLE_ENTITY;
+    }
     if error
         .downcast_ref::<aegis_orchestrator_core::domain::supervisor::TwoTriesRefusal>()
         .is_some()
@@ -1101,6 +1108,74 @@ mod tests {
         assert_eq!(
             kept.spec.default_schedule.map(|d| d.cron),
             Some("0 15 * * 1-5".to_string())
+        );
+    }
+
+    /// ITEM-65 (AEGIS ADR-044 clause 2, ADR-045 clause 3): a manifest the
+    /// lifecycle refuses for its runtime shape is answered 422, on create
+    /// and on update, never 500.
+    #[tokio::test]
+    async fn an_invalid_runtime_shape_is_answered_422() {
+        use aegis_orchestrator_core::application::lifecycle::StandardAgentLifecycleService;
+        let svc = StandardAgentLifecycleService::new(
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::InMemoryAgentRepository::new(),
+            ),
+            Arc::new(aegis_orchestrator_core::infrastructure::event_bus::EventBus::new(64)),
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::security_context::InMemorySecurityContextRepository::new(),
+            ),
+        );
+        let manifest = |runtime: serde_json::Value| {
+            manifest_refusing_spec_schedule(serde_json::json!({
+                "apiVersion": "100monkeys.ai/v1",
+                "kind": "Agent",
+                "metadata": { "name": "shape-agent", "version": "1.0.0" },
+                "spec": { "runtime": runtime, "task": { "instruction": "Say hello." } },
+            }))
+            .expect("the manifest deserializes")
+        };
+        let tenant = TenantId::consumer();
+        let refused = svc
+            .deploy_agent_for_tenant(
+                &tenant,
+                manifest(serde_json::json!({
+                    "language": "python", "version": "3.11", "image": "ghcr.io/org/agent:v1"
+                })),
+                false,
+                AgentScope::Tenant,
+                None,
+            )
+            .await
+            .expect_err("image with language+version is refused on create");
+        assert_eq!(
+            agent_write_refusal_status(&refused),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{refused}"
+        );
+
+        let id = svc
+            .deploy_agent_for_tenant(
+                &tenant,
+                manifest(serde_json::json!({ "language": "python", "version": "3.11" })),
+                true,
+                AgentScope::Tenant,
+                None,
+            )
+            .await
+            .expect("a standard runtime is accepted");
+        let refused = svc
+            .update_agent_for_tenant(
+                &tenant,
+                id,
+                manifest(serde_json::json!({ "image": "myimage:latest" })),
+            )
+            .await
+            .expect_err("an unqualified image is refused on update");
+        assert_eq!(
+            agent_write_refusal_status(&refused),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{refused}"
         );
     }
 

@@ -481,6 +481,20 @@ pub struct RuntimeConfig {
     pub temperature: Option<f32>,
 }
 
+/// A manifest [`AgentManifest::validate`] refuses: the caller's manifest is
+/// wrong, so a REST create or update answers it 422 with this sentence
+/// (ITEM-65).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestRefusal(pub String);
+
+impl std::fmt::Display for ManifestRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ManifestRefusal {}
+
 impl RuntimeConfig {
     /// Validate mutual exclusion: exactly one of (language+version) or (image) must be specified.
     pub fn validate(&self) -> Result<(), String> {
@@ -1311,6 +1325,13 @@ impl AgentManifest {
             ));
         }
 
+        // The runtime's shape: language with version, or a fully-qualified
+        // image alone (AEGIS ADR-044 clause 2, ADR-045 clause 3; ITEM-65).
+        self.spec
+            .runtime
+            .validate()
+            .map_err(|refusal| format!("spec.runtime: {refusal}"))?;
+
         // Execution strategy is optional and validated by its own invariants.
         // Its declared outputs are checked here (AEGIS ADR-005, Update of
         // 2026-10-06, O1).
@@ -1576,6 +1597,48 @@ mod tests {
         manifest.metadata.name = "agent-".to_string();
         let err = manifest.validate().unwrap_err();
         assert!(err.contains("hyphen"));
+    }
+
+    /// ITEM-65 (AEGIS ADR-044 clause 2, ADR-045 clause 3): the runtime's
+    /// shape is checked by `AgentManifest::validate()`, so every deploy and
+    /// update path refuses it with the RuntimeConfig sentence.
+    #[test]
+    fn test_manifest_invalid_runtime_shape_rejected() {
+        let mut both = make_manifest("my-agent");
+        both.spec.runtime.image = Some("ghcr.io/org/agent:v1".to_string());
+        assert_eq!(
+            both.validate().unwrap_err(),
+            "spec.runtime: cannot specify both image and language+version (mutually exclusive)"
+        );
+
+        let mut unqualified = make_manifest("my-agent");
+        unqualified.spec.runtime.language = None;
+        unqualified.spec.runtime.version = None;
+        unqualified.spec.runtime.image = Some("myimage:latest".to_string());
+        let err = unqualified.validate().unwrap_err();
+        assert!(
+            err.starts_with("spec.runtime: image must be fully-qualified"),
+            "{err}"
+        );
+
+        let mut neither = make_manifest("my-agent");
+        neither.spec.runtime.language = None;
+        neither.spec.runtime.version = None;
+        let err = neither.validate().unwrap_err();
+        assert!(err.starts_with("spec.runtime: must specify either"), "{err}");
+
+        let mut language_only = make_manifest("my-agent");
+        language_only.spec.runtime.version = None;
+        assert_eq!(
+            language_only.validate().unwrap_err(),
+            "spec.runtime: language requires version to be specified"
+        );
+
+        let mut custom = make_manifest("my-agent");
+        custom.spec.runtime.language = None;
+        custom.spec.runtime.version = None;
+        custom.spec.runtime.image = Some("ghcr.io/org/agent:v1".to_string());
+        assert!(custom.validate().is_ok(), "{:?}", custom.validate());
     }
 
     // ── ResourceLimits ────────────────────────────────────────────────────────
