@@ -4771,6 +4771,88 @@ mod tests {
         );
     }
 
+    /// A child's input for the security-context tests below.
+    fn child_input() -> ExecutionInput {
+        ExecutionInput {
+            intent: Some("child-task".to_string()),
+            input: serde_json::json!({ "task": "do-thing" }),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    /// AEGIS DEC-103 CLAUSE-859 (ADR-103 D4): an agent handler's child runs
+    /// in its manifest's security context, or else in its parent's, as
+    /// ADR-102 starts a root execution in its manifest's.
+    #[tokio::test]
+    async fn a_child_runs_in_its_manifests_security_context_else_its_parents() {
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let parent_agent = make_agent("parent-worker", None, None);
+        let parent_execution = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
+
+        let mut declaring = make_agent("declaring-handler", None, None);
+        declaring.manifest.spec.security_context = Some("aegis-system-agent-runtime".to_string());
+        let (service, execution_repo) =
+            build_child_spawn_service(&tenant, &parent_agent, &declaring, &parent_execution).await;
+        let child_id = service
+            .start_child_execution(declaring.id, child_input(), parent_execution.id)
+            .await
+            .expect("the child starts");
+        let child = execution_repo
+            .find_by_id_for_tenant(&tenant, child_id)
+            .await
+            .unwrap()
+            .expect("the child is recorded");
+        assert_eq!(
+            child.security_context_name, "aegis-system-agent-runtime",
+            "a child whose manifest names a context runs in it, not in its parent's"
+        );
+
+        let plain = make_agent("plain-handler", None, None);
+        let (service, execution_repo) =
+            build_child_spawn_service(&tenant, &parent_agent, &plain, &parent_execution).await;
+        let child_id = service
+            .start_child_execution(plain.id, child_input(), parent_execution.id)
+            .await
+            .expect("the child starts");
+        let child = execution_repo
+            .find_by_id_for_tenant(&tenant, child_id)
+            .await
+            .unwrap()
+            .expect("the child is recorded");
+        assert_eq!(
+            child.security_context_name, parent_execution.security_context_name,
+            "a child whose manifest names no context runs in its parent's"
+        );
+    }
+
+    /// A child's manifest naming an `aegis-tenant-*` context is refused
+    /// unless its parent's person is a tenant user, as at a root start
+    /// (AEGIS security-audits/014); nothing is started.
+    #[tokio::test]
+    async fn a_childs_tenant_context_is_refused_unless_its_parents_person_is_a_tenant_user() {
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let parent_agent = make_agent("parent-worker", None, None);
+        let parent_execution = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
+        let mut tenant_context = make_agent("tenant-context-handler", None, None);
+        tenant_context.manifest.spec.security_context = Some("aegis-tenant-user".to_string());
+        let (service, _repo) =
+            build_child_spawn_service(&tenant, &parent_agent, &tenant_context, &parent_execution)
+                .await;
+
+        let err = service
+            .start_child_execution(tenant_context.id, child_input(), parent_execution.id)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("reserved for tenant users"),
+            "expected the tenant-context refusal, got: {err}"
+        );
+    }
+
     // ── Executions an earlier process left running ─────────────────────────
 
     /// An execution an earlier orchestrator process started and was running
@@ -11843,6 +11925,18 @@ impl ExecutionService for StandardExecutionService {
         let agent = self.with_former_names(agent);
         // AEGIS ADR-005 O6: an agent O4 or O5 refuses is refused before anything starts.
         Self::refuse_at_start(&agent, &input)?;
+        // AEGIS ADR-103 D4 (DEC-103 CLAUSE-859): a child runs in its own
+        // manifest's security context when it names one (below), as ADR-102
+        // starts a root execution. A manifest's aegis-tenant-* context is
+        // refused unless the parent's person is a tenant user, as at a root
+        // start (security-audits/014).
+        if let Some(manifest_context) = agent.manifest.spec.security_context.as_deref() {
+            crate::domain::security_context::refuse_tenant_context_unless_tenant_user(
+                manifest_context,
+                parent.initiating_user_kind.as_ref(),
+            )
+            .map_err(|refusal| anyhow!("Forbidden: {refusal}"))?;
+        }
         // Carbon Forge ADR-0217 D2.4, Update of 2026-12-22: a child in a
         // proposed run acts, as the run's agent states do, with no person's
         // profile and no connections, so it names none and takes none from
@@ -11921,6 +12015,11 @@ impl ExecutionService for StandardExecutionService {
             &parent,
         )
         .map_err(|e| anyhow!("Failed to create child execution: {e}"))?;
+        // AEGIS ADR-103 D4 (DEC-103 CLAUSE-859): its manifest's security
+        // context, checked above, or else its parent's.
+        if let Some(manifest_context) = agent.manifest.spec.security_context.as_deref() {
+            child_execution.security_context_name = manifest_context.to_string();
+        }
         let child_execution_id = child_execution.id;
 
         self.event_bus
