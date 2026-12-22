@@ -568,7 +568,10 @@ async fn webhook_rejects_bad_signature() {
         provider: WebhookProvider::GitHub,
         signature: "sha256=deadbeef".to_string(),
     };
-    let res = fx.service.handle_webhook(&secret, &auth, b"").await;
+    let res = fx
+        .service
+        .handle_webhook(&secret, &auth, Some("push"), b"")
+        .await;
     assert!(matches!(res, Err(GitRepoError::WebhookRejected(_))));
 }
 
@@ -609,7 +612,10 @@ async fn webhook_accepts_valid_signature() {
     };
     // HMAC verification succeeds, refresh then fails because there's no
     // cloned tree — we only assert the authentication layer accepted it.
-    let res = fx.service.handle_webhook(&secret, &auth, body).await;
+    let res = fx
+        .service
+        .handle_webhook(&secret, &auth, Some("push"), body)
+        .await;
     if let Err(GitRepoError::WebhookRejected(m)) = res {
         panic!("valid sig must not be rejected: {m}")
     }
@@ -630,7 +636,7 @@ async fn webhook_rejects_unknown_secret() {
     };
     let res = fx
         .service
-        .handle_webhook("totally-unknown-secret-xyz", &auth, b"")
+        .handle_webhook("totally-unknown-secret-xyz", &auth, Some("push"), b"")
         .await;
     assert!(
         matches!(res, Err(GitRepoError::WebhookRejected(_))),

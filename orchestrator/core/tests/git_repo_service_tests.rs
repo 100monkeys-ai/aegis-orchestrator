@@ -495,6 +495,68 @@ async fn create_binding_rejects_over_tier_limit() {
     );
 }
 
+/// Free has no webhook refresh and no sparse checkout (ADR-081 SD6, DEC-81
+/// clause 5; aegis-architecture ITEM-98): a create asking for either is
+/// refused and makes nothing, and Pro has both.
+#[tokio::test]
+async fn a_free_binding_gets_neither_webhook_refresh_nor_sparse_checkout() {
+    let fx = build_fixture();
+    let mut webhook = CreateGitRepoCommand::new(
+        TenantId::consumer(),
+        "user-free",
+        ZaruTier::Free,
+        "https://github.com/a/b.git",
+        "hooked",
+    );
+    webhook.auto_refresh = true;
+    let refused = fx
+        .service
+        .create_binding(webhook.clone())
+        .await
+        .expect_err("a Free binding was given webhook refresh");
+    assert!(refused.to_string().contains("webhook refresh"), "{refused}");
+
+    let mut sparse = CreateGitRepoCommand::new(
+        TenantId::consumer(),
+        "user-free",
+        ZaruTier::Free,
+        "https://github.com/a/c.git",
+        "sparse",
+    );
+    sparse.sparse_paths = Some(vec!["src".to_string()]);
+    let refused = fx
+        .service
+        .create_binding(sparse.clone())
+        .await
+        .expect_err("a Free binding was given sparse checkout");
+    assert!(refused.to_string().contains("sparse checkout"), "{refused}");
+
+    // Nothing was made: the Free allowance of one binding is still unused.
+    fx.service
+        .create_binding(CreateGitRepoCommand::new(
+            TenantId::consumer(),
+            "user-free",
+            ZaruTier::Free,
+            "https://github.com/a/d.git",
+            "plain",
+        ))
+        .await
+        .expect("a plain Free binding");
+
+    webhook.zaru_tier = ZaruTier::Pro;
+    webhook.owner = "user-pro".to_string();
+    fx.service
+        .create_binding(webhook)
+        .await
+        .expect("Pro has webhook refresh");
+    sparse.zaru_tier = ZaruTier::Pro;
+    sparse.owner = "user-pro".to_string();
+    fx.service
+        .create_binding(sparse)
+        .await
+        .expect("Pro has sparse checkout");
+}
+
 #[tokio::test]
 async fn create_binding_rejects_invalid_url() {
     let fx = build_fixture();
@@ -750,7 +812,7 @@ async fn handle_webhook_rejects_unknown_secret() {
     };
     let res = fx
         .service
-        .handle_webhook("no-such-secret", &auth, b"")
+        .handle_webhook("no-such-secret", &auth, Some("push"), b"")
         .await;
     assert!(
         matches!(res, Err(GitRepoError::WebhookRejected(_))),
@@ -794,7 +856,10 @@ async fn handle_webhook_rejects_bad_signature() {
         provider: WebhookProvider::GitHub,
         signature: "sha256=deadbeef".to_string(),
     };
-    let res = fx.service.handle_webhook(&secret, &auth, b"payload").await;
+    let res = fx
+        .service
+        .handle_webhook(&secret, &auth, Some("push"), b"payload")
+        .await;
     assert!(
         matches!(res, Err(GitRepoError::WebhookRejected(_))),
         "bad sig should 401, got {res:?}"
@@ -840,7 +905,10 @@ async fn handle_webhook_accepts_valid_github_signature() {
     // Signature is valid; refresh will then fail because there's no
     // cloned working tree yet — we only assert that the error is NOT
     // WebhookRejected (i.e. authentication passed).
-    let res = fx.service.handle_webhook(&secret, &auth, body).await;
+    let res = fx
+        .service
+        .handle_webhook(&secret, &auth, Some("push"), body)
+        .await;
     match res {
         Err(GitRepoError::CloneFailed(_))
         | Err(GitRepoError::VolumeProvisioningFailed(_))
@@ -850,6 +918,65 @@ async fn handle_webhook_accepts_valid_github_signature() {
         }
         Err(other) => panic!("unexpected error variant: {other:?}"),
     }
+}
+
+/// A correctly signed event that is not a push is acknowledged and
+/// refreshes nothing (ADR-081 SD3; aegis-architecture ITEM-98).
+#[tokio::test]
+async fn a_signed_event_that_is_not_a_push_does_not_refresh() {
+    use aegis_orchestrator_core::application::git_repo_service::{WebhookAuth, WebhookProvider};
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let fx = build_fixture();
+    let binding = fx
+        .service
+        .create_binding(CreateGitRepoCommand {
+            tenant_id: TenantId::consumer(),
+            owner: "alice".to_string(),
+            zaru_tier: ZaruTier::Pro,
+            credential_binding_id: None,
+            repo_url: "https://github.com/a/two.git".into(),
+            git_ref: Default::default(),
+            sparse_paths: None,
+            label: "alice-two".to_string(),
+            auto_refresh: true,
+            shallow: true,
+            ssh_host_keys: Vec::new(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let secret = binding.webhook_secret.clone().unwrap().expose_owned();
+
+    let body = b"{\"action\":\"opened\"}";
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body);
+    let sig_hex = hex::encode(mac.finalize().into_bytes());
+    let auth = WebhookAuth {
+        provider: WebhookProvider::GitHub,
+        signature: format!("sha256={sig_hex}"),
+    };
+    let before = fx
+        .repo
+        .find_by_id(&binding.id)
+        .await
+        .unwrap()
+        .expect("the binding")
+        .status;
+
+    let res = fx
+        .service
+        .handle_webhook(&secret, &auth, Some("issues"), body)
+        .await;
+    assert!(res.is_ok(), "a signed issues event was refused: {res:?}");
+    let after = fx
+        .repo
+        .find_by_id(&binding.id)
+        .await
+        .unwrap()
+        .expect("the binding")
+        .status;
+    assert_eq!(after, before, "an issues event refreshed the binding");
 }
 
 /// Audit 002 §4.37.13 regression — `git_repo_bindings.webhook_secret` was
@@ -950,7 +1077,10 @@ async fn webhook_secret_is_persisted_as_ciphertext_plus_lookup_hash_only() {
         provider: WebhookProvider::GitHub,
         signature: format!("sha256={sig_hex}"),
     };
-    let res = fx.service.handle_webhook(&cleartext, &auth, body).await;
+    let res = fx
+        .service
+        .handle_webhook(&cleartext, &auth, Some("push"), body)
+        .await;
     // Authentication MUST pass; the binding has no working tree yet so
     // the refresh side may fail — that's not the concern of this test.
     assert!(
@@ -963,7 +1093,7 @@ async fn webhook_secret_is_persisted_as_ciphertext_plus_lookup_hash_only() {
     // hash will not match any binding.
     let res_bogus = fx
         .service
-        .handle_webhook("000000000000000000000000bogus000", &auth, body)
+        .handle_webhook("000000000000000000000000bogus000", &auth, Some("push"), body)
         .await;
     assert!(
         matches!(res_bogus, Err(GitRepoError::WebhookRejected(_))),

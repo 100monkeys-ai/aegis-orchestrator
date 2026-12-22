@@ -139,6 +139,9 @@ fn git_repo_error_response(e: GitRepoError) -> (StatusCode, Json<serde_json::Val
             (StatusCode::NOT_FOUND, e.to_string())
         }
         GitRepoError::TierLimitExceeded { .. } => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        GitRepoError::TierFeatureNotIncluded { .. } => {
+            (StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
+        }
         GitRepoError::UrlValidationFailed(_) | GitRepoError::SshHostKeys(_) => {
             (StatusCode::BAD_REQUEST, e.to_string())
         }
@@ -434,7 +437,32 @@ pub(crate) async fn webhook_git_repo(
     body: Bytes,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     let svc = git_repo_service(&state)?;
+    let request = webhook_request(&headers)?;
 
+    match svc
+        .handle_webhook(&request.secret, &request.auth, request.event.as_deref(), &body)
+        .await
+    {
+        Ok(()) => Ok((StatusCode::ACCEPTED, Json(json!({ "received": true })))),
+        Err(e) => Err(git_repo_error_response(e)),
+    }
+}
+
+/// What a webhook request presents: the binding's secret, the signature and
+/// the provider it names, and the event it reports (`X-GitHub-Event`,
+/// `X-Gitlab-Event`, `X-Event-Key`).
+pub(crate) struct WebhookRequest {
+    pub(crate) secret: String,
+    pub(crate) auth: WebhookAuth,
+    pub(crate) event: Option<String>,
+}
+
+/// The [`WebhookRequest`] `headers` carry. A request with no secret or no
+/// recognised signature header is answered 401 before any binding is
+/// looked up (ADR-081 SD3).
+fn webhook_request(
+    headers: &HeaderMap,
+) -> Result<WebhookRequest, (StatusCode, Json<serde_json::Value>)> {
     let secret = headers
         .get("x-aegis-webhook-secret")
         .and_then(|v| v.to_str().ok())
@@ -448,7 +476,7 @@ pub(crate) async fn webhook_git_repo(
             )
         })?;
 
-    let auth = match detect_webhook_auth(&headers) {
+    let auth = match detect_webhook_auth(headers) {
         Some(a) => a,
         None => {
             return Err((
@@ -460,10 +488,15 @@ pub(crate) async fn webhook_git_repo(
         }
     };
 
-    match svc.handle_webhook(&secret, &auth, &body).await {
-        Ok(()) => Ok((StatusCode::ACCEPTED, Json(json!({ "received": true })))),
-        Err(e) => Err(git_repo_error_response(e)),
-    }
+    let event = ["x-github-event", "x-gitlab-event", "x-event-key"]
+        .iter()
+        .find_map(|name| headers.get(*name).and_then(|v| v.to_str().ok()))
+        .map(str::to_string);
+    Ok(WebhookRequest {
+        secret,
+        auth,
+        event,
+    })
 }
 
 fn detect_webhook_auth(headers: &HeaderMap) -> Option<WebhookAuth> {
@@ -676,5 +709,25 @@ mod request_tests {
             ),
             "a credential not the caller's was not answered 422 with the sentence"
         );
+    }
+
+    /// A webhook with no signature header is answered 401 before any
+    /// binding is looked up (ADR-081 SD3; aegis-architecture ITEM-98), and
+    /// a signed one carries its provider and its event.
+    #[test]
+    fn a_webhook_without_a_signature_header_is_answered_401() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-aegis-webhook-secret", "s3cr3t".parse().unwrap());
+        headers.insert("x-github-event", "push".parse().unwrap());
+        let Err((status, Json(body))) = webhook_request(&headers) else {
+            panic!("an unsigned webhook was admitted");
+        };
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+        headers.insert("x-hub-signature-256", "sha256=00".parse().unwrap());
+        let request = webhook_request(&headers).expect("a signed webhook");
+        assert_eq!(request.auth.provider, WebhookProvider::GitHub);
+        assert_eq!(request.event.as_deref(), Some("push"));
+        assert_eq!(request.secret, "s3cr3t");
     }
 }

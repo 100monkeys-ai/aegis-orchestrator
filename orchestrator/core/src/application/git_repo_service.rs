@@ -101,6 +101,20 @@ fn compute_webhook_lookup_hash(cleartext: &str) -> String {
     hex::encode(digest)
 }
 
+/// Whether `event`, as `provider` names it (`X-GitHub-Event`,
+/// `X-Gitlab-Event`, `X-Event-Key`), is a push: the only event that
+/// refreshes a binding (ADR-081 SD3). An absent event is not a push.
+pub fn is_push_event(provider: WebhookProvider, event: Option<&str>) -> bool {
+    match (provider, event) {
+        (WebhookProvider::GitHub, Some(event)) => event == "push",
+        (WebhookProvider::GitLab, Some(event)) => event == "Push Hook",
+        (WebhookProvider::Bitbucket, Some(event)) => {
+            event == "repo:refs_changed" || event == "repo:push"
+        }
+        (_, None) => false,
+    }
+}
+
 /// Request to create a new [`GitRepoBinding`].
 ///
 /// Bundles all create-path inputs into a single struct so the service
@@ -163,6 +177,12 @@ impl CreateGitRepoCommand {
 pub enum GitRepoError {
     #[error("tier limit exceeded: {max} bindings allowed for this tier")]
     TierLimitExceeded { max: u32 },
+
+    /// A feature the person's tier does not include: webhook refresh or
+    /// sparse checkout on Free (ADR-081 SD6). Maps to HTTP `422` and the
+    /// tool path's QuotaExceeded.
+    #[error("{feature} is not included in this tier")]
+    TierFeatureNotIncluded { feature: &'static str },
 
     #[error("git repo binding not found")]
     BindingNotFound,
@@ -592,6 +612,19 @@ impl GitRepoService {
         }
 
         let limits = GitRepoTierLimits::for_tier(cmd.zaru_tier.clone());
+        // Webhook refresh and sparse checkout are features of a tier,
+        // refused before anything is counted or provisioned (ADR-081 SD6).
+        if cmd.auto_refresh && !limits.auto_refresh {
+            return Err(GitRepoError::TierFeatureNotIncluded {
+                feature: "webhook refresh",
+            });
+        }
+        let sparse = matches!(&cmd.sparse_paths, Some(paths) if !paths.is_empty());
+        if sparse && !limits.sparse_checkout {
+            return Err(GitRepoError::TierFeatureNotIncluded {
+                feature: "sparse checkout",
+            });
+        }
         if let Some(max) = limits.max_bindings {
             let current = self.repo.count_by_owner(&cmd.tenant_id, &cmd.owner).await?;
             if current >= max {
@@ -1645,7 +1678,9 @@ impl GitRepoService {
     // -----------------------------------------------------------------------
 
     /// Handle an inbound webhook. Validates the HMAC signature using the
-    /// binding's `webhook_secret` then triggers a refresh.
+    /// binding's `webhook_secret` then, when `event` is a push
+    /// ([`is_push_event`]), triggers a refresh; any other signed event is
+    /// acknowledged and changes nothing (ADR-081 SD3).
     ///
     /// Returns `Ok(())` on success, `WebhookRejected` on bad signature or
     /// unknown secret, `NotYetImplemented` when the binding is not
@@ -1655,6 +1690,7 @@ impl GitRepoService {
         &self,
         secret: &str,
         auth: &WebhookAuth,
+        event: Option<&str>,
         payload: &[u8],
     ) -> Result<(), GitRepoError> {
         use subtle::ConstantTimeEq;
@@ -1712,6 +1748,13 @@ impl GitRepoService {
         // The cleartext is not needed past this point: wipe it now rather
         // than at the end of the refresh below.
         drop(stored_secret_bytes);
+
+        // Only a push refreshes (ADR-081 SD3); any other signed event is
+        // acknowledged and changes nothing.
+        if !is_push_event(auth.provider, event) {
+            info!(binding_id = %binding.id, ?event, "webhook event is not a push; not refreshed");
+            return Ok(());
+        }
 
         // Emit WebhookReceived event.
         let source = match auth.provider {
@@ -3775,6 +3818,21 @@ mod tests {
             printed.contains("github.com"),
             "Debug lost the repository host: {printed}"
         );
+    }
+
+    /// Only a push refreshes a binding (ADR-081 SD3: a webhook "that
+    /// refreshes on push"); any other signed event changes nothing
+    /// (aegis-architecture ITEM-98).
+    #[test]
+    fn only_a_push_event_refreshes() {
+        assert!(is_push_event(WebhookProvider::GitHub, Some("push")));
+        assert!(!is_push_event(WebhookProvider::GitHub, Some("issues")));
+        assert!(!is_push_event(WebhookProvider::GitHub, None));
+        assert!(is_push_event(WebhookProvider::GitLab, Some("Push Hook")));
+        assert!(!is_push_event(WebhookProvider::GitLab, Some("Merge Request Hook")));
+        assert!(is_push_event(WebhookProvider::Bitbucket, Some("repo:refs_changed")));
+        assert!(is_push_event(WebhookProvider::Bitbucket, Some("repo:push")));
+        assert!(!is_push_event(WebhookProvider::Bitbucket, Some("pr:opened")));
     }
 
     fn gh_signature(secret: &[u8], body: &[u8]) -> String {

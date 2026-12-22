@@ -164,6 +164,9 @@ impl IntoRefusal for GitRepoError {
             GitRepoError::TierLimitExceeded { .. } => {
                 CallerAnswer::QuotaExceeded(format!("Quota exceeded: {self}."))
             }
+            GitRepoError::TierFeatureNotIncluded { .. } => {
+                CallerAnswer::QuotaExceeded(format!("Quota exceeded: {self}."))
+            }
             GitRepoError::BindingNotFound | GitRepoError::NotOwned => CallerAnswer::NotFound(
                 "Not found: the git repository binding you named.".to_string(),
             ),
