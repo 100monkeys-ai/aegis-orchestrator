@@ -163,13 +163,16 @@ pub struct WorkflowStateYaml {
     /// `{group, cancel_in_progress}`: a group held only while this state runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<crate::domain::workflow::ConcurrencyGroup>,
-    /// A container state's services (AEGIS ADR-169, Update of 2026-12-19).
+    // AEGIS ADR-169, Update of 2026-12-19.
+    /// A container state's services.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<crate::domain::workflow::ContainerService>,
-    /// A `ContainerRun` state's dependency cache (AEGIS ADR-050 E7).
+    // AEGIS ADR-050 E7.
+    /// A `ContainerRun` state's dependency cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<crate::domain::workflow::StepCache>,
-    /// A `ContainerRun` state's run artifacts (AEGIS ADR-050 E8).
+    // AEGIS ADR-050 E8.
+    /// A `ContainerRun` state's run artifacts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<crate::domain::workflow::StepArtifacts>,
 }

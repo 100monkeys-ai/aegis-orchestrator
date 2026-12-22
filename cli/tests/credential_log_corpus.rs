@@ -134,6 +134,7 @@ const SECRET_FIELD_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "Transit ciphertext of the webhook secret; reading it needs the Transit key, held in OpenBao",
     ),
     ("ContainerStepConfig", "registry_credentials", REGISTRY_REFERENCE),
+    ("ContainerService", "registry_credentials", REGISTRY_REFERENCE),
     ("ContainerRunConfig", "registry_credentials", REGISTRY_REFERENCE),
     ("StateKind::ContainerRun", "registry_credentials", REGISTRY_REFERENCE),
     ("StateKindYaml::ContainerRun", "registry_credentials", REGISTRY_REFERENCE),

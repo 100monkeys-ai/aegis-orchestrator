@@ -1688,7 +1688,8 @@ pub struct ContainerService {
     pub ports: Vec<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry_credentials: Option<String>,
-    /// The service's own egress policy; none when absent (ADR-169 D6).
+    // AEGIS ADR-169 D6.
+    /// The service's own egress policy; none when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::domain::network_policy::NetworkPolicy>,
 }
@@ -1969,7 +1970,8 @@ pub struct ContainerRunConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::domain::network_policy::NetworkPolicy>,
 
-    /// The step's dependency cache (AEGIS ADR-050, Update of 2026-12-21, E7).
+    // AEGIS ADR-050, Update of 2026-12-21, E7.
+    /// The step's dependency cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<StepCache>,
 
