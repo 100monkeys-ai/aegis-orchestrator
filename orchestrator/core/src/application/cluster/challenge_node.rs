@@ -157,6 +157,11 @@ impl ChallengeNodeUseCase {
                 Err(EnrollEdgeError::InvalidTenant(e)) => {
                     return Err(anyhow!("Enrollment token tenant invalid: {e}"));
                 }
+                Err(EnrollEdgeError::NodeEnrolledToAnotherTenant) => {
+                    return Err(anyhow!(
+                        "Node is already enrolled under another tenant; revoke it first"
+                    ));
+                }
                 Err(EnrollEdgeError::Other(e)) => {
                     return Err(anyhow!("Edge enrollment failed: {e}"));
                 }

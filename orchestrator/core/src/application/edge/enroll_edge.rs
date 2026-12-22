@@ -33,6 +33,10 @@ pub enum EnrollEdgeError {
     AlreadyRedeemed,
     #[error("invalid tenant id: {0}")]
     InvalidTenant(String),
+    /// ADR-117 clause 4 (ITEM-1474): the `node_id` is already enrolled under
+    /// another tenant. A node changes tenant only by being revoked first.
+    #[error("node already enrolled under another tenant")]
+    NodeEnrolledToAnotherTenant,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -93,6 +97,17 @@ impl EnrollEdgeService {
 
         let tenant_id = TenantId::new(claims.tid.clone())
             .map_err(|e| EnrollEdgeError::InvalidTenant(e.to_string()))?;
+
+        // A node_id bound to one tenant is never rebound to another by a
+        // fresh enrollment (ITEM-1474): the other tenant would receive the
+        // edge's tool calls. Checked before the token is redeemed, so a
+        // refused enrollment consumes nothing. Same-tenant re-enrollment
+        // (reinstall, key loss) stays allowed.
+        if let Some(existing) = self.edge_repo.get(&node_id).await? {
+            if existing.tenant_id.as_str() != tenant_id.as_str() {
+                return Err(EnrollEdgeError::NodeEnrolledToAnotherTenant);
+            }
+        }
 
         // One-time use: atomic INSERT.
         let exp_at: DateTime<Utc> = DateTime::from_timestamp(claims.exp, 0)
@@ -188,6 +203,8 @@ mod tests {
     #[derive(Default)]
     struct CapturingEdgeRepo {
         last: Mutex<Option<crate::domain::edge::EdgeDaemon>>,
+        /// The row `get` answers: an edge already enrolled before this call.
+        preexisting: Option<crate::domain::edge::EdgeDaemon>,
     }
 
     #[async_trait]
@@ -207,7 +224,7 @@ mod tests {
             &self,
             _node_id: &NodeId,
         ) -> anyhow::Result<Option<crate::domain::edge::EdgeDaemon>> {
-            Ok(None)
+            Ok(self.preexisting.clone())
         }
         async fn list_by_tenant(
             &self,
@@ -385,5 +402,110 @@ mod tests {
             "display_name must be populated from claims.sub at enrollment \
              — Zaru's hosts list and rename UX depend on this field"
         );
+    }
+
+    fn enrolled_edge(raw: uuid::Uuid, tenant: &str) -> crate::domain::edge::EdgeDaemon {
+        crate::domain::edge::EdgeDaemon {
+            node_id: NodeId(raw),
+            tenant_id: TenantId::new(tenant.to_string()).unwrap(),
+            public_key: vec![1u8; 32],
+            capabilities: EdgeCapabilities::default(),
+            status: NodePeerStatus::Active,
+            connection: EdgeConnectionState::Disconnected {
+                since: chrono::Utc::now(),
+            },
+            last_heartbeat_at: None,
+            enrolled_at: chrono::Utc::now(),
+            display_name: "victim-host".into(),
+        }
+    }
+
+    fn enrollment_jwt(tid: &str) -> String {
+        let now = chrono::Utc::now();
+        make_jwt(&serde_json::json!({
+            "tid": tid,
+            "sub": "attacker-host",
+            "jti": uuid::Uuid::new_v4(),
+            "exp": (now + chrono::Duration::minutes(5)).timestamp(),
+            "nbf": (now - chrono::Duration::minutes(1)).timestamp(),
+            "aud": "edge-enrollment",
+            "iss": "issuer.test",
+            "cep": "controller.test:443",
+        }))
+    }
+
+    /// Regression (ITEM-1474, ADR-117 clause 4): tenant B, holding its own
+    /// enrollment token and tenant A's edge `node_id`, must not rebind A's
+    /// edge. Before the fix `enroll` never read the existing row and the
+    /// upsert overwrote `tenant_id`, so B's tool calls ran on A's host.
+    #[tokio::test]
+    async fn enroll_refuses_node_id_enrolled_under_another_tenant() {
+        let raw = uuid::Uuid::new_v4();
+        let edge_repo = std::sync::Arc::new(CapturingEdgeRepo {
+            preexisting: Some(enrolled_edge(raw, "t-victim")),
+            ..Default::default()
+        });
+        let token_repo = std::sync::Arc::new(AcceptOnceTokenRepo {
+            called: StdMutex::new(false),
+        });
+        let svc = EnrollEdgeService::new(
+            edge_repo.clone(),
+            token_repo.clone(),
+            std::sync::Arc::new(AlwaysVerifyStore),
+            "transit/keys/test".into(),
+            "issuer.test".into(),
+        );
+
+        let result = svc
+            .enroll(
+                &enrollment_jwt("t-attacker"),
+                NodeId(raw),
+                vec![2u8; 32],
+                EdgeCapabilities::default(),
+            )
+            .await;
+
+        assert!(
+            result.is_err(),
+            "enrolling a node_id already bound to another tenant must be refused"
+        );
+        assert!(
+            edge_repo.last.lock().await.is_none(),
+            "a refused enrollment must not write the edge row (tenant and key unchanged)"
+        );
+        assert!(
+            !*token_repo.called.lock().unwrap(),
+            "the refusal comes before the enrollment token is redeemed"
+        );
+    }
+
+    /// Re-enrolling an edge under the tenant that already owns it stays allowed.
+    #[tokio::test]
+    async fn enroll_allows_reenrollment_under_same_tenant() {
+        let raw = uuid::Uuid::new_v4();
+        let edge_repo = std::sync::Arc::new(CapturingEdgeRepo {
+            preexisting: Some(enrolled_edge(raw, "t-owner")),
+            ..Default::default()
+        });
+        let svc = EnrollEdgeService::new(
+            edge_repo.clone(),
+            std::sync::Arc::new(AcceptOnceTokenRepo {
+                called: StdMutex::new(false),
+            }),
+            std::sync::Arc::new(AlwaysVerifyStore),
+            "transit/keys/test".into(),
+            "issuer.test".into(),
+        );
+        svc.enroll(
+            &enrollment_jwt("t-owner"),
+            NodeId(raw),
+            vec![2u8; 32],
+            EdgeCapabilities::default(),
+        )
+        .await
+        .map(|_| ())
+        .expect("same-tenant re-enrollment must succeed");
+        let stored = edge_repo.last.lock().await.clone().expect("row upserted");
+        assert_eq!(stored.tenant_id.as_str(), "t-owner");
     }
 }

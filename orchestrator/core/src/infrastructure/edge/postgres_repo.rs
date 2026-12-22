@@ -69,20 +69,20 @@ fn row_to_edge(row: &sqlx::postgres::PgRow) -> anyhow::Result<EdgeDaemon> {
 impl EdgeDaemonRepository for PgEdgeDaemonRepository {
     async fn upsert(&self, edge: &EdgeDaemon) -> anyhow::Result<()> {
         let caps_json = serde_json::to_value(&edge.capabilities)?;
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             INSERT INTO edge_daemons (
                 node_id, tenant_id, public_key, capabilities_json, tags, status,
                 enrolled_at, last_heartbeat_at, display_name
             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             ON CONFLICT (node_id) DO UPDATE SET
-                tenant_id = EXCLUDED.tenant_id,
                 public_key = EXCLUDED.public_key,
                 capabilities_json = EXCLUDED.capabilities_json,
                 tags = EXCLUDED.tags,
                 status = EXCLUDED.status,
                 last_heartbeat_at = EXCLUDED.last_heartbeat_at,
                 display_name = EXCLUDED.display_name
+            WHERE edge_daemons.tenant_id = EXCLUDED.tenant_id
             "#,
         )
         .bind(edge.node_id.0)
@@ -96,6 +96,14 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
         .bind(&edge.display_name)
         .execute(&self.pool)
         .await?;
+        // An edge's tenant is immutable (ITEM-1474): a conflicting row owned
+        // by another tenant is left untouched and the write is refused.
+        if result.rows_affected() == 0 {
+            anyhow::bail!(
+                "edge {} is enrolled under another tenant; refusing to rebind",
+                edge.node_id.0
+            );
+        }
         Ok(())
     }
 
