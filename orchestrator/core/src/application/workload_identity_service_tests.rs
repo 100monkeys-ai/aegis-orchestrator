@@ -225,13 +225,23 @@ async fn a_publish_binding_is_put_listed_and_deleted_by_its_person() {
     let args = publish_binding();
     assert_eq!(
         service
-            .admit(RegistryChangeKind::PublishBindingPut, &f.tenant, PERSON, &args)
+            .admit(
+                RegistryChangeKind::PublishBindingPut,
+                &f.tenant,
+                PERSON,
+                &args
+            )
             .await
             .unwrap(),
         Value::Null
     );
     let put = service
-        .apply(RegistryChangeKind::PublishBindingPut, &f.tenant, PERSON, &args)
+        .apply(
+            RegistryChangeKind::PublishBindingPut,
+            &f.tenant,
+            PERSON,
+            &args,
+        )
         .await
         .expect("put");
     assert_eq!(put["after"]["revision"], 1);
@@ -239,23 +249,47 @@ async fn a_publish_binding_is_put_listed_and_deleted_by_its_person() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].spec.destination_prefix, "nuclear-notes/");
     let current = service
-        .admit(RegistryChangeKind::PublishBindingPut, &f.tenant, PERSON, &args)
+        .admit(
+            RegistryChangeKind::PublishBindingPut,
+            &f.tenant,
+            PERSON,
+            &args,
+        )
         .await
         .unwrap();
     assert_eq!(current["name"], "nuclear-notes");
 
     let delete = json!({ "name": "nuclear-notes" });
     service
-        .admit(RegistryChangeKind::PublishBindingDelete, &f.tenant, PERSON, &delete)
+        .admit(
+            RegistryChangeKind::PublishBindingDelete,
+            &f.tenant,
+            PERSON,
+            &delete,
+        )
         .await
         .expect("the binding exists");
     service
-        .apply(RegistryChangeKind::PublishBindingDelete, &f.tenant, PERSON, &delete)
+        .apply(
+            RegistryChangeKind::PublishBindingDelete,
+            &f.tenant,
+            PERSON,
+            &delete,
+        )
         .await
         .expect("deleted");
-    assert!(service.publish_bindings(&f.tenant).await.unwrap().is_empty());
     assert!(service
-        .admit(RegistryChangeKind::PublishBindingDelete, &f.tenant, PERSON, &delete)
+        .publish_bindings(&f.tenant)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(service
+        .admit(
+            RegistryChangeKind::PublishBindingDelete,
+            &f.tenant,
+            PERSON,
+            &delete
+        )
         .await
         .is_err());
     assert_eq!(repo.audit_rows().len(), 2);
@@ -288,7 +322,12 @@ async fn a_publish_binding_change_is_refused_to_another_person_and_when_malforme
     for bad in [with_password, with_scheme, with_current] {
         assert!(
             service
-                .admit(RegistryChangeKind::PublishBindingPut, &f.tenant, PERSON, &bad)
+                .admit(
+                    RegistryChangeKind::PublishBindingPut,
+                    &f.tenant,
+                    PERSON,
+                    &bad
+                )
                 .await
                 .is_err(),
             "{bad}"
@@ -299,8 +338,16 @@ async fn a_publish_binding_change_is_refused_to_another_person_and_when_malforme
     let bare = fixture().await;
     let refused = bare
         .service
-        .apply(RegistryChangeKind::PublishBindingPut, &bare.tenant, PERSON, &args)
+        .apply(
+            RegistryChangeKind::PublishBindingPut,
+            &bare.tenant,
+            PERSON,
+            &args,
+        )
         .await
         .unwrap_err();
-    assert!(refused.contains("Publish bindings are not available"), "{refused}");
+    assert!(
+        refused.contains("Publish bindings are not available"),
+        "{refused}"
+    );
 }

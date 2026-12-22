@@ -838,7 +838,8 @@ impl StorageProvider for SeaweedFSAdapter {
         // of only these bytes, laid over the file at `offset`, holes reading
         // as zeros. Nothing of the file is read or written again.
         if offset > 0 {
-            self.put_at(&path, PutAt::Offset(offset), data.to_vec()).await?;
+            self.put_at(&path, PutAt::Offset(offset), data.to_vec())
+                .await?;
             return Ok(data.len());
         }
 

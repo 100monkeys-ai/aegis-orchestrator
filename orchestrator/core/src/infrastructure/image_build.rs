@@ -770,10 +770,8 @@ spec:
             let at = SecretRef::parse("ci/ghcr#username")
                 .unwrap()
                 .location(&tenant);
-            let mut fields = HashMap::from([(
-                "username".to_string(),
-                SensitiveString::new("ci-bot"),
-            )]);
+            let mut fields =
+                HashMap::from([("username".to_string(), SensitiveString::new("ci-bot"))]);
             if let Some(password) = password {
                 fields.insert("password".to_string(), SensitiveString::new(password));
             }

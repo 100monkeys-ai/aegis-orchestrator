@@ -223,7 +223,10 @@ async fn a_new_clients_first_call_is_refused_pending_and_after_a_choice_acts_the
     {
         let rows = store.rows.lock().unwrap();
         assert_eq!(rows.len(), 1, "recorded once");
-        assert!(rows[0].workspace_tenant_id.is_none(), "no row acts in Personal");
+        assert!(
+            rows[0].workspace_tenant_id.is_none(),
+            "no row acts in Personal"
+        );
         assert!(rows[0].profile_id.is_none());
         assert!(
             rows[0].last_used_at.is_some(),
@@ -249,7 +252,11 @@ async fn a_new_clients_first_call_is_refused_pending_and_after_a_choice_acts_the
         json!({"profile": null}),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "a profile before a workspace: {body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a profile before a workspace: {body}"
+    );
     assert_eq!(body["error"], WORKSPACE_FIRST);
 
     let (status, body) = update_answer(
@@ -400,7 +407,11 @@ async fn a_revoked_connection_refuses_older_tokens_and_a_new_sign_in_is_a_new_co
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"], "connection_workspace_not_chosen", "{body}");
-    assert_ne!(body["connection_id"], json!(id), "a new connection, pending");
+    assert_ne!(
+        body["connection_id"],
+        json!(id),
+        "a new connection, pending"
+    );
 }
 
 #[tokio::test]
@@ -633,7 +644,11 @@ async fn a_team_realms_connection_acts_in_its_team_and_is_recorded_in_its_realm(
     let c = ConnectionCaller::from_claims(&identity, &claims).expect("a connection's token");
     let k = realm_keycloak(&c.realm, "realm-person", Some(true));
     let (status, body) = resolve_answer(&store, Some(&k), &world.teams, Some(&c)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "chosen by no one yet: {body}");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "chosen by no one yet: {body}"
+    );
     assert_eq!(body["error"], "connection_workspace_not_chosen", "{body}");
     let id = {
         let rows = store.rows.lock().unwrap();
@@ -641,7 +656,10 @@ async fn a_team_realms_connection_acts_in_its_team_and_is_recorded_in_its_realm(
         assert!(rows[0].workspace_tenant_id.is_none());
         rows[0].id
     };
-    store.set_choice(id, "realm-person", team, None).await.unwrap();
+    store
+        .set_choice(id, "realm-person", team, None)
+        .await
+        .unwrap();
     let (status, body) = resolve_answer(&store, Some(&k), &world.teams, Some(&c)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["workspace"], team, "{body}");
@@ -704,8 +722,7 @@ async fn a_consumer_connection_asks_keycloak_for_no_user() {
     let (status, body) = resolve_answer(&store, Some(&k), &world.teams, Some(&c)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(
-        body["error"],
-        "connection_workspace_not_chosen",
+        body["error"], "connection_workspace_not_chosen",
         "answered pending, without asking Keycloak for a user: {body}"
     );
 }

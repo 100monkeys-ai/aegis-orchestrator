@@ -438,10 +438,7 @@ pub(crate) async fn connection_for_call(
         noticed_at: None,
         revoked_at: None,
     };
-    store
-        .record(&row)
-        .await
-        .map(lookup_of)
+    store.record(&row).await.map(lookup_of)
 }
 
 /// `POST /v1/mcp-connections/resolve`'s answer.

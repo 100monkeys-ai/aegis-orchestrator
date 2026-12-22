@@ -374,8 +374,12 @@ fn matches_but_for_status(
     claims: &Map<String, Value>,
     scope: Option<&str>,
 ) -> bool {
-    validate_claim_rules(kind, &binding.spec.claim_matches, binding.spec.allow_pull_request_refs)
-        .is_ok()
+    validate_claim_rules(
+        kind,
+        &binding.spec.claim_matches,
+        binding.spec.allow_pull_request_refs,
+    )
+    .is_ok()
         && scope.is_none_or(|name| binding.spec.name == name)
         && first_unmatched_claim(&binding.spec, claims).is_none()
 }
@@ -500,7 +504,10 @@ pub fn source_snapshot(
             src.insert(name.to_string(), Value::String(v));
         }
     }
-    if let Some(flag) = claims.get(DEPLOY_ENVIRONMENT_CLAIM).and_then(Value::as_bool) {
+    if let Some(flag) = claims
+        .get(DEPLOY_ENVIRONMENT_CLAIM)
+        .and_then(Value::as_bool)
+    {
         src.insert(DEPLOY_ENVIRONMENT_CLAIM.to_string(), Value::Bool(flag));
     }
     if let Some(url) = run_url {
@@ -593,7 +600,10 @@ impl WorkloadInitiator {
     /// D1.3, D1.6). A token that said `false`, or said nothing, gives the
     /// run no environment and no publish binding.
     pub fn deploy_environment(&self) -> bool {
-        self.src.get(DEPLOY_ENVIRONMENT_CLAIM).and_then(Value::as_bool) == Some(true)
+        self.src
+            .get(DEPLOY_ENVIRONMENT_CLAIM)
+            .and_then(Value::as_bool)
+            == Some(true)
     }
 
     /// A source claim as a string, when the token carried one.

@@ -1379,7 +1379,9 @@ impl ToolInvocationService {
             })?;
         let actual = sha256_hex(&bytes);
         if actual != expected {
-            return Err(RunTreeError::Refused(blob_mismatch(path, expected, &actual)));
+            return Err(RunTreeError::Refused(blob_mismatch(
+                path, expected, &actual,
+            )));
         }
         Ok(bytes)
     }

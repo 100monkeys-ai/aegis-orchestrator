@@ -303,7 +303,7 @@ impl aegis_orchestrator_core::application::ports::WorkflowExecutionControlPort
                     .bind(execution_id.0)
                     .bind(tenant_id.as_str())
                     .execute(&pool)
-                        .await;
+                    .await;
                 }
             }
         }

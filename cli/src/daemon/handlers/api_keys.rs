@@ -1021,7 +1021,12 @@ mod tests {
     /// `node:register`+, `stack:up`+ and `tenant:onboard`+ need `aegis:admin`.
     #[test]
     fn a_key_never_carries_admin_scopes_for_a_non_admin() {
-        for scope in ["node:register", "stack:up", "tenant:onboard", "tenant:provision"] {
+        for scope in [
+            "node:register",
+            "stack:up",
+            "tenant:onboard",
+            "tenant:provision",
+        ] {
             let scopes = vec!["agent:execute".to_string(), scope.to_string()];
             let (status, body) = checked_key_grant(&person(), in_30_days(), &scopes)
                 .expect_err("a person's key with an admin scope is refused");

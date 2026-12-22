@@ -204,8 +204,9 @@ impl WorkloadIdentityService {
 
     /// A publish binding as a put gives it, every rule checked.
     fn parse_publish_binding(&self, args: &Value) -> Result<PublishBindingSpec, String> {
-        let spec: PublishBindingSpec = serde_json::from_value(without(args, &[CURRENT_ARGUMENT]))
-            .map_err(|e| format!("The publish binding is malformed: {e}"))?;
+        let spec: PublishBindingSpec =
+            serde_json::from_value(without(args, &[CURRENT_ARGUMENT]))
+                .map_err(|e| format!("The publish binding is malformed: {e}"))?;
         validate_publish_binding(&spec)?;
         Ok(spec)
     }
@@ -443,9 +444,7 @@ impl WorkloadIdentityService {
                     .delete(tenant, name, user_sub)
                     .await
                     .map_err(store_failed)?
-                    .ok_or_else(|| {
-                        format!("The publish binding {name:?} was already deleted.")
-                    })?;
+                    .ok_or_else(|| format!("The publish binding {name:?} was already deleted."))?;
                 json!({ "deleted": true, "before": change.before })
             }
         };

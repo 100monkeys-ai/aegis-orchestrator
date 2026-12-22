@@ -96,7 +96,11 @@ async fn a_first_call_attests_nothing_until_a_workspace_is_chosen() {
     let id = {
         let rows = store.rows.lock().unwrap();
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].workspace_tenant_id.is_none(), "nothing acts in {}", own(MEMBER).as_str());
+        assert!(
+            rows[0].workspace_tenant_id.is_none(),
+            "nothing acts in {}",
+            own(MEMBER).as_str()
+        );
         rows[0].id
     };
     let team = "t-00000000-0000-4000-8000-0000000000aa";

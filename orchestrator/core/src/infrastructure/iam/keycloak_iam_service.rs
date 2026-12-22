@@ -1456,7 +1456,10 @@ mod tests {
     }
 
     fn system_claims_from(azp: &str) -> KeycloakClaims {
-        let mut claims = make_claims("4b7c3c1e-0000-4000-8000-000000000001", serde_json::json!({}));
+        let mut claims = make_claims(
+            "4b7c3c1e-0000-4000-8000-000000000001",
+            serde_json::json!({}),
+        );
         claims.iss = "https://auth.example.com/realms/aegis-system".to_string();
         claims.azp = Some(azp.to_string());
         claims
@@ -1477,14 +1480,21 @@ mod tests {
                 !matches!(kind, Ok(IdentityKind::ServiceAccount { .. })),
                 "azp '{azp}' without aegis_role must not be classed a service account, got {kind:?}"
             );
-            assert!(kind.is_err(), "azp '{azp}' without aegis_role must be refused");
+            assert!(
+                kind.is_err(),
+                "azp '{azp}' without aegis_role must be refused"
+            );
         }
     }
 
     #[test]
     fn platform_service_account_clients_are_still_service_accounts() {
         let service = make_test_service();
-        for azp in ["aegis-orchestrator", "aegis-temporal-worker", "relay-coordinator"] {
+        for azp in [
+            "aegis-orchestrator",
+            "aegis-temporal-worker",
+            "relay-coordinator",
+        ] {
             match service.resolve_identity_kind(&system_claims_from(azp), &system_realm()) {
                 Ok(IdentityKind::ServiceAccount { client_id }) => assert_eq!(client_id, azp),
                 other => panic!("azp '{azp}' must stay a service account, got {other:?}"),

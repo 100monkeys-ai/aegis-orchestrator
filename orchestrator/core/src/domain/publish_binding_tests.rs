@@ -28,7 +28,9 @@ fn spec() -> PublishBindingSpec {
 }
 
 fn sub(pipeline: &str) -> String {
-    format!("carbon-forge:instance:{INSTANCE}:workspace:{WORKSPACE}:tree:{TREE}:pipeline:{pipeline}")
+    format!(
+        "carbon-forge:instance:{INSTANCE}:workspace:{WORKSPACE}:tree:{TREE}:pipeline:{pipeline}"
+    )
 }
 
 fn record(spec: PublishBindingSpec) -> PublishBindingRecord {
@@ -118,7 +120,14 @@ fn a_destination_prefix_must_be_a_relative_path_ending_in_a_slash() {
 
 #[test]
 fn a_vault_path_leaving_the_workspaces_secrets_or_naming_a_field_is_refused() {
-    for path in ["/ci/ghcr", "../other/ghcr", "ci/../../x", "ci/ghcr#password", "", "ci//ghcr"] {
+    for path in [
+        "/ci/ghcr",
+        "../other/ghcr",
+        "ci/../../x",
+        "ci/ghcr#password",
+        "",
+        "ci//ghcr",
+    ] {
         let mut s = spec();
         s.vault_path = path.to_string();
         let refused = validate_publish_binding(&s);
@@ -164,7 +173,12 @@ fn a_binding_admits_only_destinations_under_its_prefix() {
     let spec = spec();
     assert!(spec.admits("nuclear-notes/app"));
     assert!(spec.admits("/nuclear-notes/embedder/"));
-    for other in ["nuclear-notes", "nuclear-notes/", "nuclear-notes-evil/app", "zaru/app"] {
+    for other in [
+        "nuclear-notes",
+        "nuclear-notes/",
+        "nuclear-notes-evil/app",
+        "zaru/app",
+    ] {
         assert!(!spec.admits(other), "{other}");
     }
 }
@@ -181,24 +195,27 @@ fn the_binding_chosen_for_a_run_is_its_trees_for_an_admitted_destination() {
             .map(|b| b.spec.name.as_str()),
         Some("nuclear-notes")
     );
-    assert!(choose_publish_binding(&bound, "repo:acme/app", "nuclear-notes/app")
-        .unwrap()
-        .is_none());
+    assert!(
+        choose_publish_binding(&bound, "repo:acme/app", "nuclear-notes/app")
+            .unwrap()
+            .is_none()
+    );
     let refused = choose_publish_binding(&bound, &sub("deploy"), "zaru/app").unwrap_err();
     assert!(refused.contains("zaru/app"), "{refused}");
     assert!(refused.contains("nuclear-notes/"), "{refused}");
 
     let mut disabled = spec();
     disabled.status = RegistryStatus::Disabled;
-    assert!(choose_publish_binding(&[record(disabled)], &sub("deploy"), "nuclear-notes/app")
-        .unwrap()
-        .is_none());
+    assert!(
+        choose_publish_binding(&[record(disabled)], &sub("deploy"), "nuclear-notes/app")
+            .unwrap()
+            .is_none()
+    );
 
     let mut twin = spec();
     twin.name = "twin".into();
     let both = vec![record(spec()), record(twin)];
-    let refused =
-        choose_publish_binding(&both, &sub("deploy"), "nuclear-notes/app").unwrap_err();
+    let refused = choose_publish_binding(&both, &sub("deploy"), "nuclear-notes/app").unwrap_err();
     assert!(refused.contains("twin"), "{refused}");
 }
 
@@ -208,7 +225,13 @@ fn a_source_tag_is_a_full_git_commit_id() {
     assert_eq!(source_tag(sha1).as_deref(), Some(sha1));
     let sha256 = "a".repeat(64);
     assert_eq!(source_tag(&sha256).as_deref(), Some(sha256.as_str()));
-    for bad in ["", "89abcdef", "89ABCDEF0123456789abcdef0123456789abcdef", "main", "v1.2.3"] {
+    for bad in [
+        "",
+        "89abcdef",
+        "89ABCDEF0123456789abcdef0123456789abcdef",
+        "main",
+        "v1.2.3",
+    ] {
         assert_eq!(source_tag(bad), None, "{bad}");
     }
 }
@@ -232,13 +255,23 @@ async fn each_change_is_audited_with_the_record_before_and_after() {
     assert!(repo.find(&other, "nuclear-notes").await.unwrap().is_none());
     let deleted = repo.delete(&t, "nuclear-notes", "alice").await.unwrap();
     assert!(deleted.is_some());
-    assert!(repo.delete(&t, "nuclear-notes", "alice").await.unwrap().is_none());
+    assert!(repo
+        .delete(&t, "nuclear-notes", "alice")
+        .await
+        .unwrap()
+        .is_none());
 
     let rows = repo.audit_rows();
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].action, PUBLISH_BINDING_PUT_ACTION);
-    assert_eq!(rows[1].before_state.as_ref().unwrap()["destination_prefix"], "nuclear-notes/");
-    assert_eq!(rows[1].after_state.as_ref().unwrap()["destination_prefix"], "nn/");
+    assert_eq!(
+        rows[1].before_state.as_ref().unwrap()["destination_prefix"],
+        "nuclear-notes/"
+    );
+    assert_eq!(
+        rows[1].after_state.as_ref().unwrap()["destination_prefix"],
+        "nn/"
+    );
     assert_eq!(rows[2].action, PUBLISH_BINDING_DELETED_ACTION);
     assert!(rows[2].after_state.is_none());
     assert!(rows[2].target_resource.starts_with("publish-binding:"));
@@ -259,7 +292,10 @@ async fn a_runs_archive_renders_are_kept_for_that_run() {
         .record(&t, run, "repos/nuclear-notes", "v1", commit)
         .await
         .unwrap();
-    assert_eq!(renders.commits(&t, run).await.unwrap(), vec![commit.to_string()]);
+    assert_eq!(
+        renders.commits(&t, run).await.unwrap(),
+        vec![commit.to_string()]
+    );
     assert!(renders
         .commits(&t, uuid::Uuid::new_v4())
         .await

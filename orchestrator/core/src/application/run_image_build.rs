@@ -1144,7 +1144,10 @@ mod tests {
     #[tokio::test]
     async fn a_checkout_is_written_from_the_runs_files_and_removed_when_dropped() {
         let files = BTreeMap::from([
-            ("docker/Dockerfile".to_string(), file(b"FROM scratch\n", 0o644)),
+            (
+                "docker/Dockerfile".to_string(),
+                file(b"FROM scratch\n", 0o644),
+            ),
             ("README.md".to_string(), file(b"app", 0o644)),
         ]);
         let checkout = SourceCheckout::written(uuid::Uuid::nil(), files)

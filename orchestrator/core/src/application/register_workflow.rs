@@ -2117,7 +2117,10 @@ spec:
             )
             .await
             .unwrap_err();
-        assert!(matches!(refused, EphemeralRefusal::Unavailable(_)), "{refused:?}");
+        assert!(
+            matches!(refused, EphemeralRefusal::Unavailable(_)),
+            "{refused:?}"
+        );
 
         let repo = Arc::new(InMemoryWorkflowRepository::new());
         let service = StandardRegisterWorkflowUseCase::new(
