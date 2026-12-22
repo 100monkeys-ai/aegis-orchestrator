@@ -83,6 +83,12 @@ spec:
         INTENT_INPUTS keys: {{{keys input.inputs}}}
         INTENT_INPUTS JSON: {{{input.inputs_json}}}
 
+        {{#if blackboard.EXECUTE_CODE}}
+        PREVIOUS RUNTIME ERROR (exit_code={{blackboard.EXECUTE_CODE.output.exit_code}}):
+        {{{blackboard.EXECUTE_CODE.output.stderr}}}
+        Fix the bug and rewrite the solution.
+        {{/if}}
+
         {{#if blackboard.VALIDATE_CODE}}
         PREVIOUS VALIDATION FAILURE:
         {{{blackboard.VALIDATE_CODE.output.summary}}}
@@ -158,7 +164,44 @@ spec:
         required: true
       transitions:
         - condition: exit_code_non_zero
+          target: RUNTIME_ERROR
+
+    # ADR-087 D2: a runtime error is written again, twice, with the error in
+    # WRITE_CODE's prompt, within the states' visit limits; the third ends the
+    # run in EXECUTION_FAILED. Each retry state's result on the blackboard
+    # counts it.
+    RUNTIME_ERROR:
+      kind: Action
+      action: update_blackboard
+      args:
+        runtime_exit_code: "{{blackboard.EXECUTE_CODE.output.exit_code}}"
+      transitions:
+        - condition: custom
+          expression: "blackboard.RETRY_AFTER_RUNTIME_ERROR_2"
           target: EXECUTION_FAILED
+        - condition: custom
+          expression: "blackboard.RETRY_AFTER_RUNTIME_ERROR_1"
+          target: RETRY_AFTER_RUNTIME_ERROR_2
+        - condition: always
+          target: RETRY_AFTER_RUNTIME_ERROR_1
+
+    RETRY_AFTER_RUNTIME_ERROR_1:
+      kind: Action
+      action: update_blackboard
+      args:
+        runtime_retries: "1"
+      transitions:
+        - condition: on_success
+          target: WRITE_CODE
+
+    RETRY_AFTER_RUNTIME_ERROR_2:
+      kind: Action
+      action: update_blackboard
+      args:
+        runtime_retries: "2"
+      transitions:
+        - condition: on_success
+          target: WRITE_CODE
 
     # ADR-087 D2: the two failure ends are terminal and end the run failed.
     WRITE_FAILED:

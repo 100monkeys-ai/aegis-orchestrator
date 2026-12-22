@@ -3151,7 +3151,11 @@ mod tests {
     /// EXECUTION_FAILED when the written code exits non-zero, and both end the
     /// run failed. Before this, WRITE_FAILED said no `outcome: failed`, so a
     /// write failure ended the run completed, and EXECUTION_FAILED looped back
-    /// to WRITE_CODE, so it was never an end at all.
+    /// to WRITE_CODE, so it was never an end at all. A runtime error is still
+    /// written again first: EXECUTE_CODE's non-zero exit goes to RUNTIME_ERROR,
+    /// which returns to WRITE_CODE, with the error in its prompt, through
+    /// RETRY_AFTER_RUNTIME_ERROR_1 and then _2, within the states' visit
+    /// limits, and ends the run in EXECUTION_FAILED on the third.
     #[test]
     fn intent_to_execution_ends_failed_in_write_failed_and_execution_failed() {
         use aegis_orchestrator_core::domain::workflow::{StateOutcome, TransitionCondition};
@@ -3197,10 +3201,26 @@ mod tests {
         assert!(
             state("EXECUTE_CODE").transitions.iter().any(|t| {
                 matches!(t.condition, TransitionCondition::ExitCodeNonZero)
-                    && t.target.as_str() == "EXECUTION_FAILED"
+                    && t.target.as_str() == "RUNTIME_ERROR"
             }),
-            "EXECUTE_CODE must route a non-zero exit to EXECUTION_FAILED: {:?}",
+            "EXECUTE_CODE must route a non-zero exit to RUNTIME_ERROR: {:?}",
             targets("EXECUTE_CODE")
+        );
+        assert_eq!(
+            targets("RUNTIME_ERROR"),
+            [
+                "EXECUTION_FAILED",
+                "RETRY_AFTER_RUNTIME_ERROR_2",
+                "RETRY_AFTER_RUNTIME_ERROR_1"
+            ],
+            "a runtime error is written again twice, then ends the run in EXECUTION_FAILED"
+        );
+        for retry in ["RETRY_AFTER_RUNTIME_ERROR_1", "RETRY_AFTER_RUNTIME_ERROR_2"] {
+            assert_eq!(targets(retry), ["WRITE_CODE"], "{retry}");
+        }
+        assert!(
+            yaml.contains("PREVIOUS RUNTIME ERROR"),
+            "WRITE_CODE's prompt must carry the runtime error it is written again for"
         );
         assert!(
             targets("WRITE_CODE").contains(&"WRITE_FAILED".to_string()),
