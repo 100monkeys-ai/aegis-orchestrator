@@ -86,6 +86,24 @@ impl ToolInvocationService {
             }
         };
 
+        // ITEM-1472 (ADR-102): the tool path deployed with no identity, which
+        // the lifecycle gate admits; hold the dispatch's identity to it here.
+        if let Some(ctx) = &manifest.spec.security_context {
+            if let Err(refusal) = crate::application::lifecycle::refuse_system_context_unless_platform(
+                ctx,
+                &_scope.identity_kind,
+            ) {
+                return Ok(ToolInvocationResult::Direct(serde_json::json!({
+                    "tool": "aegis.agent.create",
+                    "validated": false,
+                    "deployed": false,
+                    "name": manifest.metadata.name,
+                    "version": manifest.metadata.version,
+                    "errors": [refusal.to_string()]
+                })));
+            }
+        }
+
         match self
             .agent_lifecycle
             .deploy_agent_for_tenant(
