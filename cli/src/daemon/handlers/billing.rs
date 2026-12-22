@@ -683,6 +683,64 @@ fn validate_checkout_prices(
     Ok(tier_str)
 }
 
+/// The one change `POST /v1/billing/seats` makes to a subscription.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SeatUpdate {
+    /// Add a seat line at this price.
+    Add { price: String, quantity: u64 },
+    /// Set the seat line's quantity.
+    Set { item_id: String, quantity: u64 },
+    /// Delete the seat line.
+    Remove { item_id: String },
+    /// No seat line and no seats asked for.
+    Nothing,
+}
+
+/// Decide a seat update (aa ITEM-181). `seat_item_id` is the subscription's
+/// line whose price is a seat add-on (`metadata.kind == "seat"`), never any
+/// other line. `allowed_seat_price` is the seat price of the subscription's
+/// own base-plan tier and interval, resolved on the server; `None` when the
+/// plan sells no seats. The caller's `requested_seat_price` must be that
+/// price, so a caller can neither name the base price (deleting or
+/// re-quantifying the base item) nor attach another tier's or any other price.
+fn seat_update_for(
+    seat_item_id: Option<&str>,
+    requested_seat_price: &str,
+    allowed_seat_price: Option<&str>,
+    extra_seats: u32,
+) -> Result<SeatUpdate, &'static str> {
+    let allowed = allowed_seat_price.ok_or("the subscription's plan sells no seats")?;
+    if requested_seat_price != allowed {
+        return Err("seat_price_id is not the seat price of the subscription's plan");
+    }
+    Ok(match (seat_item_id, extra_seats) {
+        (None, 0) => SeatUpdate::Nothing,
+        (None, extra) => SeatUpdate::Add {
+            price: allowed.to_string(),
+            quantity: u64::from(extra),
+        },
+        (Some(item_id), 0) => SeatUpdate::Remove {
+            item_id: item_id.to_string(),
+        },
+        (Some(item_id), extra) => SeatUpdate::Set {
+            item_id: item_id.to_string(),
+            quantity: u64::from(extra),
+        },
+    })
+}
+
+/// The tier a `customer.subscription.updated` payload leaves the tenant on
+/// (aa ITEM-181): the base-plan price's tier; Free when the payload's items
+/// hold no base-plan price (a seat line alone sells nothing); the stored tier
+/// only when the payload carries no items at all.
+fn tier_after_subscription_update(obj: &serde_json::Value, stored: TenantTier) -> TenantTier {
+    match extract_tier_from_subscription(obj) {
+        Some(tier) => tier,
+        None if plan_lines_from_json(obj).is_empty() => stored,
+        None => TenantTier::Free,
+    }
+}
+
 // ── Seat price identification (via Stripe price metadata) ──────────────────
 //
 // The bootstrap script stamps every Stripe price with `metadata.kind` — `base`
@@ -911,23 +969,13 @@ struct CurrentSubItems {
 /// (which operates on a JSON blob) but avoids the Serialize-roundtrip since
 /// `stripe_billing::Subscription` doesn't derive Serialize.
 fn extract_tier_from_typed_subscription(sub: &stripe_billing::Subscription) -> Option<TenantTier> {
-    // Prefer the item explicitly flagged as the base plan.
-    let base_tier = sub.items.data.iter().find_map(|item| {
+    // Only the item flagged as the base plan: a seat add-on's `tier` names
+    // the plan it belongs to, not one the subscription pays for (aa ITEM-181).
+    sub.items.data.iter().find_map(|item| {
         let kind = item.price.metadata.get("kind").map(String::as_str)?;
         if kind != "base" {
             return None;
         }
-        item.price
-            .metadata
-            .get("tier")
-            .map(|s| str_to_tier(s.as_str()))
-    });
-    if let Some(t) = base_tier {
-        return Some(t);
-    }
-
-    // Fallback: first item with a `tier` in its price metadata.
-    sub.items.data.iter().find_map(|item| {
         item.price
             .metadata
             .get("tier")
@@ -1587,7 +1635,9 @@ pub(crate) async fn create_portal_handler(
 
 /// `POST /v1/billing/seats` — Update seat count on an existing subscription.
 ///
-/// Finds the seat line item on the Stripe subscription (matched by price ID),
+/// Finds the seat line item on the Stripe subscription (its price is a seat
+/// add-on) and bills seats only at the seat price of the subscription's own
+/// plan (aa ITEM-181),
 /// then adds, updates, or removes it depending on the requested `extra_seats`.
 pub(crate) async fn update_seats_handler(
     State(state): State<Arc<AppState>>,
@@ -1673,49 +1723,73 @@ pub(crate) async fn update_seats_handler(
         }
     };
 
-    // 3. Find the seat line item by matching price ID
-    // In the new API, price is Price (not Option<Price>)
-    let seat_item = stripe_sub
+    // 3. aa ITEM-181: the server decides which line is the seat line (the
+    // one whose price is a seat add-on) and which price seats are billed at
+    // (the seat price of the subscription's own base-plan tier and interval).
+    // The caller's `seat_price_id` must be that price.
+    let base_item = stripe_sub
         .items
         .data
         .iter()
-        .find(|item| item.price.id.as_str() == body.seat_price_id);
+        .find(|i| i.price.metadata.get("kind").map(String::as_str) == Some("base"));
+    let base_tier = base_item.and_then(|i| i.price.metadata.get("tier").cloned());
+    let base_interval = base_item
+        .and_then(|i| i.price.recurring.as_ref())
+        .map(|r| r.interval.as_str().to_string());
+    let allowed_seat_price = match (base_tier.as_deref(), base_interval.as_deref()) {
+        (Some(tier), Some(interval)) if included_seats_for_tier(tier) > 0 => {
+            find_seat_price_id(&stripe, tier, interval).await
+        }
+        _ => None,
+    };
+    let seat_item_id = stripe_sub
+        .items
+        .data
+        .iter()
+        .find(|i| i.price.metadata.get("kind").map(String::as_str) == Some("seat"))
+        .map(|i| i.id.to_string());
+
+    let update = match seat_update_for(
+        seat_item_id.as_deref(),
+        &body.seat_price_id,
+        allowed_seat_price.as_deref(),
+        body.extra_seats,
+    ) {
+        Ok(update) => update,
+        Err(reason) => {
+            warn!(reason, "Refused seat update");
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "Seat update does not match the subscription's plan"})),
+            )
+                .into_response();
+        }
+    };
 
     // 4. Build the update items list
-    let items = match (body.extra_seats, seat_item) {
-        // Add seats: no existing seat item → add a new line item
-        (extra, None) if extra > 0 => {
-            vec![UpdateSubscriptionItems {
-                price: Some(body.seat_price_id.clone()),
-                quantity: Some(extra as u64),
-                ..Default::default()
-            }]
-        }
-        // Update seats: existing seat item → update quantity
-        (extra, Some(item)) if extra > 0 => {
-            vec![UpdateSubscriptionItems {
-                id: Some(item.id.to_string()),
-                quantity: Some(extra as u64),
-                ..Default::default()
-            }]
-        }
-        // Remove seats: existing seat item → delete the line item
-        (0, Some(item)) => {
-            vec![UpdateSubscriptionItems {
-                id: Some(item.id.to_string()),
-                deleted: Some(true),
-                ..Default::default()
-            }]
-        }
-        // No-op: 0 extra seats and no existing item
-        (0, None) => {
+    let items = match update {
+        SeatUpdate::Add { price, quantity } => vec![UpdateSubscriptionItems {
+            price: Some(price),
+            quantity: Some(quantity),
+            ..Default::default()
+        }],
+        SeatUpdate::Set { item_id, quantity } => vec![UpdateSubscriptionItems {
+            id: Some(item_id),
+            quantity: Some(quantity),
+            ..Default::default()
+        }],
+        SeatUpdate::Remove { item_id } => vec![UpdateSubscriptionItems {
+            id: Some(item_id),
+            deleted: Some(true),
+            ..Default::default()
+        }],
+        SeatUpdate::Nothing => {
             return (
                 StatusCode::OK,
                 Json(json!({"success": true, "extra_seats": 0})),
             )
                 .into_response();
         }
-        _ => unreachable!(),
     };
 
     match UpdateSubscription::new(stripe_sub_id.clone())
@@ -3083,8 +3157,8 @@ async fn handle_subscription_updated(
         .and_then(|v| v.as_i64())
         .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0));
 
-    // Determine tier from price metadata or existing
-    let tier = extract_tier_from_subscription(obj).unwrap_or(sub.tier);
+    // Determine tier from the base-plan price (aa ITEM-181: Free without one)
+    let tier = tier_after_subscription_update(obj, sub.tier);
 
     if let Err(e) = billing_repo
         .update_tier(&sub.tenant_id, &tier, &status, period_end)
@@ -3609,10 +3683,9 @@ fn str_to_tier(s: &str) -> TenantTier {
 /// every upgrade/downgrade, and it is copied from the caller's checkout
 /// request, so it is never read (aa ITEM-180).
 ///
-/// Among the subscription's items, we look for the base plan (`metadata.kind
-/// == "base"`). If the kind marker isn't present (older data), we take the
-/// first item whose metadata carries a `tier` field, which excludes seat
-/// add-ons with a different tier label.
+/// Among the subscription's items, only the base plan (`metadata.kind ==
+/// "base"`) carries the tier. A subscription without one has no tier here,
+/// and `customer.subscription.updated` treats it as Free (aa ITEM-181).
 fn extract_tier_from_subscription(obj: &serde_json::Value) -> Option<TenantTier> {
     let items = obj
         .get("items")
@@ -3636,23 +3709,10 @@ fn extract_tier_from_subscription(obj: &serde_json::Value) -> Option<TenantTier>
         if let Some(t) = base_tier {
             return Some(t);
         }
-
-        // Fallback: first item with a tier in its price metadata.
-        let any_tier = items
-            .iter()
-            .filter_map(|item| {
-                item.get("price")
-                    .and_then(|p| p.get("metadata"))
-                    .and_then(|m| m.get("tier"))
-                    .and_then(|v| v.as_str())
-                    .map(str_to_tier)
-            })
-            .next();
-        if let Some(t) = any_tier {
-            return Some(t);
-        }
     }
 
+    // Never another line's tier: a seat add-on's `tier` names the plan it
+    // belongs to, not one the subscription pays for (aa ITEM-181).
     // Never the subscription-level metadata: it is copied from the caller's
     // checkout request (aa ITEM-180) and goes stale after portal upgrades.
     None
@@ -4177,7 +4237,7 @@ mod tests {
             "items": {
                 "data": [{
                     "price": {
-                        "metadata": {"tier": "pro"}
+                        "metadata": {"kind": "base", "tier": "pro"}
                     }
                 }]
             }
@@ -4311,6 +4371,103 @@ mod tests {
         assert_eq!(
             validate_checkout_prices(Some("business"), &business, Some(&business_seat), 3),
             Ok("business")
+        );
+    }
+
+    // ── aa ITEM-181: seats change only the seat line, at the plan's price ──
+
+    /// Naming the base plan's price as the seat price is refused, so the
+    /// base item can be neither deleted nor re-quantified.
+    #[test]
+    fn seat_update_refuses_the_base_price() {
+        assert!(seat_update_for(
+            Some("si_seat"),
+            "price_business_base",
+            Some("price_business_seat"),
+            0
+        )
+        .is_err());
+        assert!(
+            seat_update_for(None, "price_business_base", Some("price_business_seat"), 2).is_err()
+        );
+    }
+
+    /// A seat price of another tier is refused: it would bill seats of a
+    /// plan the subscription does not have.
+    #[test]
+    fn seat_update_refuses_a_seat_price_of_another_tier() {
+        assert!(seat_update_for(
+            None,
+            "price_enterprise_seat",
+            Some("price_business_seat"),
+            3
+        )
+        .is_err());
+    }
+
+    /// A plan without seats (Pro, or no base item) sells no seats.
+    #[test]
+    fn seat_update_refuses_a_plan_without_seats() {
+        assert!(seat_update_for(None, "price_business_seat", None, 1).is_err());
+    }
+
+    #[test]
+    fn seat_update_changes_only_the_seat_line() {
+        assert_eq!(
+            seat_update_for(None, "price_business_seat", Some("price_business_seat"), 3),
+            Ok(SeatUpdate::Add {
+                price: "price_business_seat".to_string(),
+                quantity: 3
+            })
+        );
+        assert_eq!(
+            seat_update_for(
+                Some("si_seat"),
+                "price_business_seat",
+                Some("price_business_seat"),
+                4
+            ),
+            Ok(SeatUpdate::Set {
+                item_id: "si_seat".to_string(),
+                quantity: 4
+            })
+        );
+        assert_eq!(
+            seat_update_for(
+                Some("si_seat"),
+                "price_business_seat",
+                Some("price_business_seat"),
+                0
+            ),
+            Ok(SeatUpdate::Remove {
+                item_id: "si_seat".to_string()
+            })
+        );
+        assert_eq!(
+            seat_update_for(None, "price_business_seat", Some("price_business_seat"), 0),
+            Ok(SeatUpdate::Nothing)
+        );
+    }
+
+    /// A `subscription.updated` payload holding only a Business seat item
+    /// (its base item deleted) yields Free, not Business.
+    #[test]
+    fn subscription_with_only_a_seat_item_is_free() {
+        let obj = make_items_payload(&[(ItemKind::Seat, "business", "month", 1)]);
+        assert_eq!(extract_tier_from_subscription(&obj), None);
+        assert_eq!(
+            tier_after_subscription_update(&obj, TenantTier::Business),
+            TenantTier::Free
+        );
+    }
+
+    /// A payload without items keeps the stored tier.
+    #[test]
+    fn subscription_update_without_items_keeps_the_stored_tier() {
+        let obj = serde_json::json!({"status": "active"});
+        assert_eq!(
+            tier_after_subscription_update(&obj, TenantTier::Business),
+            TenantTier::Business
         );
     }
 
