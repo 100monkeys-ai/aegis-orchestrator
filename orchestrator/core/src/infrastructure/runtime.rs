@@ -3252,6 +3252,216 @@ mod tests {
         );
     }
 
+    // ── aegis-architecture ITEM-70 (ADR-047 clause 2): an OpenDAL-backed
+    // volume reaches the agent container as the orchestrator's NFS export;
+    // the backend's credentials, read from OpenBao, stay in the orchestrator.
+
+    /// A Docker Engine API stand-in like [`fake_engine`] that also keeps the
+    /// body of every container create request.
+    async fn recording_engine(
+        socket: std::path::PathBuf,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        use axum::http::{Method, StatusCode, Uri};
+        let creates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = creates.clone();
+        let app = axum::Router::new().fallback(
+            move |method: Method, uri: Uri, body: axum::body::Bytes| {
+                let seen = seen.clone();
+                async move {
+                    let path = uri.path().to_string();
+                    if path.ends_with("/version") {
+                        (StatusCode::OK, "{}".to_string())
+                    } else if method == Method::GET && path.contains("/images/") {
+                        (
+                            StatusCode::OK,
+                            r#"{"Id":"sha256:0","Config":{"User":""}}"#.to_string(),
+                        )
+                    } else if path.ends_with("/containers/create") {
+                        seen.lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&body).into_owned());
+                        (
+                            StatusCode::CREATED,
+                            r#"{"Id":"fake-container","Warnings":[]}"#.to_string(),
+                        )
+                    } else {
+                        (
+                            StatusCode::NOT_FOUND,
+                            r#"{"message":"not in the stand-in"}"#.to_string(),
+                        )
+                    }
+                }
+            },
+        );
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        creates
+    }
+
+    /// Every file under `dir` whose bytes contain `needle`.
+    fn files_holding(dir: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.extend(files_holding(&path, needle));
+            } else if String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains(needle) {
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    /// ITEM-70 (ADR-047 clause 2): the OpenDAL backend is built through
+    /// [`create_storage_provider`](crate::infrastructure::storage::create_storage_provider)
+    /// with credentials read from OpenBao, and a volume on it is mounted
+    /// into the agent container as the orchestrator's NFS export (the proxy
+    /// pattern, ADR-036). The container create request (its environment,
+    /// its mounts and their driver options) and the backend's files carry
+    /// neither credential.
+    #[tokio::test]
+    async fn an_opendal_volume_reaches_the_container_without_its_backend_credentials() {
+        use crate::domain::secrets::{SecretStore, SensitiveString};
+        use crate::domain::volume::{AccessMode, FilerEndpoint, VolumeId, VolumeMount};
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        use crate::infrastructure::storage::{
+            create_storage_provider, resolve_opendal_options, StorageBackend,
+        };
+
+        const KEY_ID: &str = "item70-access-key-id";
+        const SECRET_KEY: &str = "item70-secret-access-key";
+        let store = std::sync::Arc::new(TestSecretStore::new());
+        store
+            .write(
+                "aegis-system",
+                "storage/s3",
+                HashMap::from([
+                    ("access_key_id".to_string(), SensitiveString::new(KEY_ID)),
+                    (
+                        "secret_access_key".to_string(),
+                        SensitiveString::new(SECRET_KEY),
+                    ),
+                ]),
+            )
+            .await
+            .expect("the test store takes the write");
+        let secrets = SecretsManager::from_store(
+            store,
+            std::sync::Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("backend");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_text = root.display().to_string();
+        let options = resolve_opendal_options(
+            &HashMap::from([
+                ("root".to_string(), SensitiveString::new(&root_text)),
+                (
+                    "access_key_id".to_string(),
+                    SensitiveString::new("secret:aegis-system/storage/s3"),
+                ),
+                (
+                    "secret_access_key".to_string(),
+                    SensitiveString::new("secret:aegis-system/storage/s3"),
+                ),
+            ]),
+            &secrets,
+        )
+        .await
+        .expect("the backend's credentials are read from OpenBao");
+        assert_eq!(options["access_key_id"], KEY_ID);
+        assert_eq!(options["secret_access_key"], SECRET_KEY);
+        let _provider = create_storage_provider(StorageBackend::OpenDal {
+            provider: "fs".to_string(),
+            options,
+        })
+        .expect("the OpenDAL backend is built with its credentials, in the orchestrator");
+
+        let socket = dir.path().join("engine.sock");
+        let creates = recording_engine(socket.clone()).await;
+        let bootstrap = dir.path().join("bootstrap.py");
+        std::fs::write(&bootstrap, "print('never run')\n").unwrap();
+        let runtime = ContainerRuntime::new(super::ContainerRuntimeConfig {
+            bootstrap_script: bootstrap.display().to_string(),
+            socket_path: Some(socket.display().to_string()),
+            network_mode: None,
+            orchestrator_url: "http://127.0.0.1:9".to_string(),
+            nfs_server_host: Some("10.0.0.5".to_string()),
+            nfs_port: 2049,
+            nfs_mountport: 2049,
+            event_bus: std::sync::Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+            credential_resolver: std::sync::Arc::new(
+                crate::infrastructure::image_manager::NodeConfigCredentialResolver::new(Vec::new()),
+            ),
+            fuse_daemon: None,
+            fuse_mount_prefix: "/tmp/aegis-fuse-mounts".to_string(),
+            fuse_mount_client: None,
+        })
+        .await
+        .unwrap();
+
+        // The remote path the execution service gives an OpenDAL volume.
+        let volume_id = VolumeId::new();
+        let remote_path = format!("/aegis/volumes/u-test/{volume_id}");
+        let mut config = sample_runtime_config();
+        config
+            .env
+            .insert("TASK".to_string(), "summarise the dataset".to_string());
+        config.volumes = vec![VolumeMount::new(
+            volume_id,
+            std::path::PathBuf::from("/data"),
+            AccessMode::ReadWrite,
+            FilerEndpoint::new("http://localhost:8888").unwrap(),
+            remote_path.clone(),
+        )];
+        let spawned = crate::domain::runtime::AgentRuntime::spawn(&runtime, config).await;
+
+        let creates = creates.lock().unwrap().clone();
+        assert_eq!(
+            creates.len(),
+            1,
+            "one container create request (spawn: {spawned:?})"
+        );
+        for credential in [KEY_ID, SECRET_KEY] {
+            assert!(
+                !creates[0].contains(credential),
+                "the container create request carries a backend credential: {}",
+                creates[0]
+            );
+            assert!(
+                files_holding(&root, credential).is_empty(),
+                "a backend file holds a credential"
+            );
+        }
+        let body: serde_json::Value = serde_json::from_str(&creates[0]).unwrap();
+        let env = body["Env"]
+            .as_array()
+            .expect("the request names its environment");
+        assert!(
+            env.iter()
+                .any(|v| v.as_str() == Some("TASK=summarise the dataset")),
+            "the agent's own environment is passed: {env:?}"
+        );
+        let mounts = body["HostConfig"]["Mounts"]
+            .as_array()
+            .expect("the request names its mounts");
+        assert_eq!(mounts.len(), 1, "{mounts:?}");
+        let mount = &mounts[0];
+        assert_eq!(mount["Target"], "/data", "{mount}");
+        assert_eq!(mount["Type"], "volume", "{mount}");
+        assert_eq!(mount["Source"], format!("aegis-vol-{volume_id}"), "{mount}");
+        let driver = &mount["VolumeOptions"]["DriverConfig"]["Options"];
+        assert_eq!(driver["type"], "nfs", "{mount}");
+        assert_eq!(driver["device"], format!(":{remote_path}"), "{mount}");
+        assert!(
+            driver["o"]
+                .as_str()
+                .is_some_and(|o| o.starts_with("addr=10.0.0.5,")),
+            "the volume is the orchestrator's NFS export: {mount}"
+        );
+    }
+
     fn sample_agent_container_body() -> bollard::models::ContainerCreateBody {
         super::agent_container_body(
             "python:3.11-slim".to_string(),
