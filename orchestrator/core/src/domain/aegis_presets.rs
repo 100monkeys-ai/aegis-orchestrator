@@ -178,6 +178,14 @@ pub fn platform_members() -> &'static [&'static str] {
         .unwrap_or(&[])
 }
 
+/// The tools Carbon Forge's pipeline client calls (ITEM-1268; ADR-140,
+/// Update of 2026-12-22): exactly what a profile enabled for Carbon
+/// pipelines (`@aegis:carbon-pipelines`) admits of the `aegis` family, read
+/// at each call, so changing the set is this one change and every enabled
+/// profile follows. The one place the set is written; a client shows it
+/// from `available-tools` and never restates it.
+pub const CARBON_PIPELINE_TOOLS: &[&str] = &["aegis.workflow.run", "aegis.workflow.status"];
+
 /// The presets a person with no `aegis` entry at all is offered together.
 pub const FIRST_TIME_PRESETS: &[&str] = &["platform", "run"];
 

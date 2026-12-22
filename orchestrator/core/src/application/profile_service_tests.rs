@@ -1717,6 +1717,79 @@ async fn available_tools_offers_the_live_plumbing_preset() {
     );
 }
 
+// ── "Use for Carbon pipelines": `@aegis:carbon-pipelines` (ITEM-1268) ──
+
+/// `available-tools` offers `@aegis:carbon-pipelines` with no binding chosen,
+/// its members the pipeline tools. A profile enabled for Carbon pipelines and
+/// holding nothing else saves without `confirm_none`, and at a call admits
+/// exactly `aegis.workflow.run` and `aegis.workflow.status` of the `aegis`
+/// family; a profile not enabled admits neither.
+#[tokio::test]
+async fn a_profile_enabled_for_carbon_pipelines_admits_exactly_the_pipeline_tools() {
+    use super::RunProfiles;
+    let h = aegis_harness().await;
+    let (owner, tenant) = (person(OWNER), tenant_of(OWNER));
+    let pipeline = ["aegis.workflow.run", "aegis.workflow.status"];
+    let tools = h
+        .service
+        .available_tools(&owner, &tenant, &json!([]))
+        .await
+        .expect("answered");
+    let offered = tools
+        .iter()
+        .find(|t| t.name == "@aegis:carbon-pipelines")
+        .map(|t| (t.family.clone(), t.members.clone()));
+    assert_eq!(
+        offered,
+        Some((
+            "aegis".to_string(),
+            Some(pipeline.iter().map(|t| t.to_string()).collect())
+        )),
+        "{tools:?}"
+    );
+    let enabled = h
+        .service
+        .create(
+            &owner,
+            &tenant,
+            serde_json::from_value(
+                json!({"name": "carbon-pipelines", "tools": ["@aegis:carbon-pipelines"]}),
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("a profile enabled for Carbon pipelines saves");
+    let disabled = h
+        .service
+        .create(
+            &owner,
+            &tenant,
+            draft(json!({"name": "Mail", "bindings": [id_of(&h.b.imap)], "tools": ["mail.*"]})),
+        )
+        .await
+        .expect("made");
+    let aegis_tools: Vec<String> =
+        crate::infrastructure::tool_router::ToolRouter::builtin_dispatchers()
+            .into_iter()
+            .map(|d| d.name)
+            .filter(|name| crate::domain::aegis_presets::is_aegis_tool(name))
+            .collect();
+    for (view, expected) in [(&enabled, pipeline.to_vec()), (&disabled, Vec::new())] {
+        let admission = h
+            .service
+            .admission_of(&tenant, Some(OWNER), view.profile.id.0)
+            .await
+            .expect("read");
+        let mut admitted: Vec<&str> = aegis_tools
+            .iter()
+            .map(String::as_str)
+            .filter(|tool| admission.admits(tool))
+            .collect();
+        admitted.sort_unstable();
+        assert_eq!(admitted, expected, "{}", view.profile.name);
+    }
+}
+
 /// [`HeldBindings`], counting the listings of an owner's bindings.
 struct CountedBindings {
     held: Arc<HeldBindings>,

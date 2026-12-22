@@ -75,15 +75,23 @@ pub const EVERY_TOOL_REFUSAL: &str =
 /// client tells this server from one where the empty list meant every tool.
 pub const EMPTY_MEANS: &str = "none";
 
-/// The one live preset a profile may hold: every aegis tool of the
-/// `platform` preset, now and later.
+/// A live preset a profile may hold: every aegis tool of the `platform`
+/// preset, now and later.
 pub const LIVE_PLUMBING: &str = "@aegis:plumbing";
 
-/// The refusal of an `@` entry other than [`LIVE_PLUMBING`].
+/// The live entry of a profile enabled for Carbon pipelines ("Use for
+/// Carbon pipelines", ITEM-1268): it admits exactly
+/// [`CARBON_PIPELINE_TOOLS`](crate::domain::aegis_presets::CARBON_PIPELINE_TOOLS),
+/// read at each call.
+pub const CARBON_PIPELINES: &str = "@aegis:carbon-pipelines";
+
+/// The refusal of an `@` entry other than [`LIVE_PLUMBING`] and
+/// [`CARBON_PIPELINES`].
 pub fn live_preset_refusal(raw: &str) -> String {
     let shown: String = raw.chars().filter(|c| !c.is_control()).take(64).collect();
     format!(
-        "'{shown}' is not something a profile can hold; the only live preset is @aegis:plumbing."
+        "'{shown}' is not something a profile can hold; the only live entries are \
+         @aegis:plumbing and @aegis:carbon-pipelines."
     )
 }
 
@@ -159,8 +167,11 @@ pub enum ToolPattern {
     /// Every tool whose name is `<family>.<something>`.
     Family(String),
     /// `@aegis:plumbing`: every member of the `platform` preset, now and
-    /// later (P1); the only live preset.
+    /// later (P1).
     LivePlumbing,
+    /// `@aegis:carbon-pipelines`: exactly the tools Carbon Forge's pipeline
+    /// client calls, as the orchestrator lists them now (ITEM-1268).
+    CarbonPipelines,
 }
 
 impl ToolPattern {
@@ -176,10 +187,10 @@ impl ToolPattern {
                 })
         };
         if raw.starts_with('@') {
-            return if raw == LIVE_PLUMBING {
-                Ok(Self::LivePlumbing)
-            } else {
-                Err(live_preset_refusal(raw))
+            return match raw {
+                LIVE_PLUMBING => Ok(Self::LivePlumbing),
+                CARBON_PIPELINES => Ok(Self::CarbonPipelines),
+                _ => Err(live_preset_refusal(raw)),
             };
         }
         match raw.strip_suffix(".*") {
@@ -196,6 +207,7 @@ impl ToolPattern {
             Self::Exact(name) => name.clone(),
             Self::Family(family) => format!("{family}.*"),
             Self::LivePlumbing => LIVE_PLUMBING.to_string(),
+            Self::CarbonPipelines => CARBON_PIPELINES.to_string(),
         }
     }
 
@@ -204,7 +216,9 @@ impl ToolPattern {
         match self {
             Self::Exact(name) => name.split('.').next().unwrap_or(name),
             Self::Family(family) => family.split('.').next().unwrap_or(family),
-            Self::LivePlumbing => crate::domain::aegis_presets::AEGIS_FAMILY,
+            Self::LivePlumbing | Self::CarbonPipelines => {
+                crate::domain::aegis_presets::AEGIS_FAMILY
+            }
         }
     }
 
@@ -222,6 +236,9 @@ impl ToolPattern {
         match self {
             Self::LivePlumbing => {
                 crate::domain::aegis_presets::platform_members().contains(&tool_name)
+            }
+            Self::CarbonPipelines => {
+                crate::domain::aegis_presets::CARBON_PIPELINE_TOOLS.contains(&tool_name)
             }
             Self::Exact(name) => name == tool_name,
             Self::Family(family) => tool_name
@@ -246,7 +263,7 @@ impl ToolAllowList {
         if crate::domain::aegis_presets::is_aegis_tool(tool_name) {
             return self.0.iter().any(|p| match p {
                 ToolPattern::Exact(name) => name == tool_name,
-                ToolPattern::LivePlumbing => p.matches(tool_name),
+                ToolPattern::LivePlumbing | ToolPattern::CarbonPipelines => p.matches(tool_name),
                 ToolPattern::Family(_) => false,
             });
         }
@@ -484,7 +501,48 @@ mod tests {
         assert!(!live.matches("aegis.new.read"));
     }
 
-    /// Any `@` entry but `@aegis:plumbing` is refused with its sentence.
+    /// ITEM-1268 (ADR-140, Update of 2026-12-22): `@aegis:carbon-pipelines`,
+    /// a profile's "Use for Carbon pipelines", admits exactly the tools
+    /// Carbon Forge's pipeline client calls, `aegis.workflow.run` and
+    /// `aegis.workflow.status`, and no other `aegis` tool; a list without it
+    /// admits neither.
+    #[test]
+    fn the_carbon_pipelines_entry_admits_exactly_the_pipeline_tools() {
+        let entry = ToolPattern::parse("@aegis:carbon-pipelines")
+            .expect("@aegis:carbon-pipelines parses");
+        assert_eq!(
+            (entry.as_string(), entry.family()),
+            ("@aegis:carbon-pipelines".to_string(), "aegis")
+        );
+        let builtin: Vec<String> =
+            crate::infrastructure::tool_router::ToolRouter::builtin_dispatchers()
+                .into_iter()
+                .map(|d| d.name)
+                .filter(|name| crate::domain::aegis_presets::is_aegis_tool(name))
+                .collect();
+        let pipeline = ["aegis.workflow.run", "aegis.workflow.status"];
+        assert!(
+            pipeline.iter().all(|tool| builtin.iter().any(|name| name == tool)),
+            "a pipeline tool is no built-in tool"
+        );
+        let admitted_by = |list: &ToolAllowList| {
+            let mut admitted: Vec<&str> = builtin
+                .iter()
+                .map(String::as_str)
+                .filter(|tool| list.admits(tool))
+                .collect();
+            admitted.sort_unstable();
+            admitted
+        };
+        let enabled = ToolAllowList(vec![entry]);
+        assert_eq!(admitted_by(&enabled), pipeline.to_vec());
+        assert!(!enabled.admits("mail.send"));
+        let disabled = ToolAllowList(vec![ToolPattern::parse("mail.*").unwrap()]);
+        assert!(admitted_by(&disabled).is_empty());
+        assert!(admitted_by(&ToolAllowList::default()).is_empty());
+    }
+
+    /// Any `@` entry but the live ones is refused with its sentence.
     #[test]
     fn another_at_entry_is_refused() {
         for raw in ["@aegis:run", "@aegis:all", "@mail:all", "@"] {

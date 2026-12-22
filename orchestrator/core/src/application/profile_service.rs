@@ -783,13 +783,21 @@ impl ProfileService {
                             context.is_some_and(|ctx| ctx.permits_tool_name(name))
                                 || runs.is_some_and(|ctx| ctx.permits_tool_name(name))
                         }),
+                    ToolPattern::CarbonPipelines => {
+                        crate::domain::aegis_presets::CARBON_PIPELINE_TOOLS
+                            .iter()
+                            .all(|name| {
+                                context.is_some_and(|ctx| ctx.permits_tool_name(name))
+                                    || runs.is_some_and(|ctx| ctx.permits_tool_name(name))
+                            })
+                    }
                 }
             } else {
                 families.iter().any(|f| f == pattern.family())
                     && context.is_some_and(|ctx| match pattern {
                         ToolPattern::Exact(name) => ctx.permits_tool_name(name),
                         ToolPattern::Family(family) => ctx.admits_some_tool_of(family),
-                        ToolPattern::LivePlumbing => false,
+                        ToolPattern::LivePlumbing | ToolPattern::CarbonPipelines => false,
                     })
             };
             if !admitted {
@@ -1264,6 +1272,28 @@ impl ProfileService {
                 preset: Some(crate::domain::aegis_presets::PLATFORM_PRESET),
                 runs_only: false,
                 members: Some(platform.iter().map(|name| name.to_string()).collect()),
+            });
+        }
+        // ITEM-1268: "Use for Carbon pipelines", one entry whatever the
+        // bindings, when every pipeline tool is admitted by the owner's
+        // context or their runs' (as a save checks).
+        let pipeline = crate::domain::aegis_presets::CARBON_PIPELINE_TOOLS;
+        let every_pipeline_tool = pipeline.iter().all(|name| {
+            context.permits_tool_name(name)
+                || runs.as_ref().is_some_and(|ctx| ctx.permits_tool_name(name))
+        });
+        if every_pipeline_tool {
+            answered.push(AvailableTool {
+                name: crate::domain::profile::CARBON_PIPELINES.to_string(),
+                description: "Use for Carbon pipelines: exactly the tools Carbon Forge's \
+                              pipelines call, kept current."
+                    .to_string(),
+                family: crate::domain::aegis_presets::AEGIS_FAMILY.to_string(),
+                gated: false,
+                unlisted: None,
+                preset: None,
+                runs_only: false,
+                members: Some(pipeline.iter().map(|name| name.to_string()).collect()),
             });
         }
         Ok(answered)
