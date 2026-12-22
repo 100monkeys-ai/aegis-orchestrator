@@ -570,9 +570,12 @@ impl SecretPath {
 
     /// Construct a `SecretPath` scoped to a specific tenant (ADR-056).
     ///
-    /// A team's tenant (`t-<id>`) keeps its secrets in its realm's mount,
-    /// as a person's does, under its own `teams/<tenant>/`: that prefix is
-    /// added here, so no caller can name another team's path.
+    /// A person's tenant (`u-<hex>`) and a team's tenant (`t-<id>`) keep
+    /// their secrets in the realm's shared mount, each under its own prefix,
+    /// `users/<tenant>/` or `teams/<tenant>/`. That prefix is added here, and
+    /// a `.` or `..` segment after it is encoded, so no caller can name a
+    /// path outside its own tenant's (zaru ITEM-1484; Jeshua's answer to
+    /// Q-46: keep the shared namespace and enforce the prefix).
     pub fn for_tenant(
         tenant_id: TenantId,
         mount_point: impl Into<String>,
@@ -584,13 +587,23 @@ impl SecretPath {
             tenant_namespace(&tenant_id)
         };
         let path: String = path.into();
-        // Idempotent: a stored path read back (the credential repository
-        // keeps `path` as written) already carries the prefix.
-        let own = format!("teams/{}/", tenant_id.as_str());
-        let path = if tenant_id.is_team() && !path.starts_with(&own) {
-            format!("{own}{path}")
+        let own = if tenant_id.is_team() {
+            Some(format!("teams/{}/", tenant_id.as_str()))
+        } else if tenant_id.as_str().starts_with("u-") {
+            Some(format!("users/{}/", tenant_id.as_str()))
         } else {
-            path
+            None
+        };
+        // Idempotent: a stored path read back (the credential repository
+        // keeps `path` as written) already carries the prefix, and every
+        // caller that names a person's path today names it under the prefix,
+        // so no stored path moves.
+        let path = match own {
+            Some(own) => {
+                let rest = path.strip_prefix(own.as_str()).unwrap_or(&path);
+                format!("{own}{}", confine_dot_segments(rest))
+            }
+            None => path,
         };
         Self {
             namespace: namespace.clone(),
@@ -621,6 +634,19 @@ impl SecretPath {
     pub fn full_path(&self) -> String {
         format!("{}/{}/{}", self.namespace, self.mount_point, self.path)
     }
+}
+
+/// `rest` with each `.` and `..` segment percent-encoded: it then names a key
+/// of that literal name and cannot climb out of the prefix it is put under.
+fn confine_dot_segments(rest: &str) -> String {
+    rest.split('/')
+        .map(|seg| match seg {
+            "." => "%2E",
+            ".." => "%2E%2E",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// The secret-store namespace a non-system tenant's secrets live in.
@@ -1363,6 +1389,67 @@ mod tests {
             let q =
                 SecretPath::for_tenant(person, "kv", "users/u-d7f8170035d349b6b237c391ccc19035/x");
             assert_eq!(q.path, "users/u-d7f8170035d349b6b237c391ccc19035/x");
+        }
+
+        /// A person's secrets live under their own `users/<tenant>/`, added
+        /// here as a team's `teams/<tenant>/` is (zaru ITEM-1484, Q-46): a
+        /// path that omits it, or names another person's, stays inside it.
+        #[test]
+        fn a_persons_path_cannot_leave_its_own_prefix() {
+            let alice = "u-d7f8170035d349b6b237c391ccc19035";
+            let bob = "u-0b6c2f4e9a1d4c7e8f3a2b1c0d9e8f7a";
+            let p = SecretPath::for_tenant(TenantId::new(alice).unwrap(), "kv", "secrets/x");
+            assert_eq!(p.effective_mount(), "tenant-zaru-consumer/kv");
+            assert_eq!(p.path, format!("users/{alice}/secrets/x"));
+            let cross = SecretPath::for_tenant(
+                TenantId::new(alice).unwrap(),
+                "kv",
+                format!("users/{bob}/credentials/c"),
+            );
+            assert!(
+                cross.path.starts_with(&format!("users/{alice}/")),
+                "a person's path named another person's: {}",
+                cross.path
+            );
+            assert_ne!(cross.path, format!("users/{bob}/credentials/c"));
+        }
+
+        /// A team's path that names another team's stays inside its own.
+        #[test]
+        fn a_teams_path_cannot_name_another_teams() {
+            let a = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+            let b = "t-0b6c2f4e-9a1d-4c7e-8f3a-2b1c0d9e8f7a";
+            let p = SecretPath::for_tenant(TenantId::new(a).unwrap(), "kv", format!("teams/{b}/x"));
+            assert!(p.path.starts_with(&format!("teams/{a}/")), "{}", p.path);
+        }
+
+        /// A `.` or `..` segment cannot climb out of the prefix, for a person
+        /// or a team (as `registry_secret_location` already refuses them).
+        #[test]
+        fn a_dot_segment_cannot_climb_out_of_the_prefix() {
+            let alice = "u-d7f8170035d349b6b237c391ccc19035";
+            let team = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+            for (tenant, own, rel) in [
+                (
+                    alice,
+                    format!("users/{alice}/"),
+                    format!("users/{alice}/../u-other/x"),
+                ),
+                (
+                    alice,
+                    format!("users/{alice}/"),
+                    "../../teams/t-other/x".to_string(),
+                ),
+                (team, format!("teams/{team}/"), "../t-other/./x".to_string()),
+            ] {
+                let p = SecretPath::for_tenant(TenantId::new(tenant).unwrap(), "kv", rel.clone());
+                assert!(p.path.starts_with(&own), "{rel} -> {}", p.path);
+                assert!(
+                    !p.path.split('/').any(|s| s == ".." || s == "."),
+                    "{rel} kept a dot segment: {}",
+                    p.path
+                );
+            }
         }
     }
 }
