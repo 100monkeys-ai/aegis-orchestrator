@@ -5,6 +5,11 @@
 //! Manages provider credential bindings (API keys and OAuth tokens) through the
 //! daemon API.
 //!
+//! A stored key is read from `--from-file` or piped standard input only:
+//! never from an argument, where the shell history and the process list
+//! would hold it, and never from a terminal, where it would be echoed
+//! (ITEM-100; the same rule as `aegis secret write`).
+//!
 //! # Architecture
 //!
 //! - **Layer:** Interface / Presentation Layer
@@ -14,7 +19,10 @@ use anyhow::Result;
 use clap::Subcommand;
 use colored::Colorize;
 use serde::Serialize;
-use std::path::PathBuf;
+use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
+
+use aegis_orchestrator_core::domain::secrets::SensitiveString;
 
 use crate::daemon::DaemonClient;
 use crate::output::{render_serialized, OutputFormat};
@@ -22,7 +30,9 @@ use crate::output::{render_serialized, OutputFormat};
 /// Top-level `aegis credential` subcommands.
 #[derive(Subcommand)]
 pub enum CredentialCommand {
-    /// Store a provider API key as a credential binding
+    /// Store a provider API key as a credential binding. The key is read
+    /// from --from-file, or from standard input when it is piped; never
+    /// from an argument or a terminal.
     Store {
         /// Provider name (e.g. openai, anthropic)
         #[arg(long, value_name = "NAME")]
@@ -36,9 +46,9 @@ pub enum CredentialCommand {
         #[arg(long, value_name = "SCOPE", default_value = "personal")]
         scope: String,
 
-        /// The raw API key value
-        #[arg(long, value_name = "KEY")]
-        value: String,
+        /// A file holding the API key (one trailing newline is dropped).
+        #[arg(long, value_name = "FILE")]
+        from_file: Option<PathBuf>,
     },
 
     /// Initiate an OAuth authorization flow for a provider
@@ -138,8 +148,13 @@ pub async fn handle_command(
             provider,
             label,
             scope,
-            value,
-        } => store_credential(&provider, &label, &scope, &value, &client, output_format).await,
+            from_file,
+        } => {
+            let stdin = std::io::stdin();
+            let terminal = stdin.is_terminal();
+            let value = read_key(from_file.as_deref(), &mut stdin.lock(), terminal)?;
+            store_credential(&provider, &label, &scope, &value, &client, output_format).await
+        }
 
         CredentialCommand::Connect {
             provider,
@@ -192,16 +207,32 @@ struct CredentialMutationOutput {
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
 
+/// The key `aegis credential store` stores: the file's contents (one trailing
+/// newline dropped), else standard input when it is not a terminal. Never an
+/// argument; a terminal is refused, since what is typed there is echoed.
+pub(crate) fn read_key(
+    from_file: Option<&Path>,
+    stdin: &mut dyn Read,
+    stdin_is_terminal: bool,
+) -> Result<SensitiveString> {
+    if from_file.is_none() && stdin_is_terminal {
+        anyhow::bail!(
+            "Give the key on standard input (e.g. `aegis credential store --provider P --label L < key.txt`) or with --from-file; it is never read from an argument or typed at a terminal, where it would be echoed."
+        );
+    }
+    crate::commands::secret::read_value(from_file, stdin, stdin_is_terminal)
+}
+
 async fn store_credential(
     provider: &str,
     label: &str,
     scope: &str,
-    value: &str,
+    value: &SensitiveString,
     client: &DaemonClient,
     output_format: OutputFormat,
 ) -> Result<()> {
     let body = client
-        .store_api_key(provider, label, Some(scope), value)
+        .store_api_key(provider, label, Some(scope), value.expose())
         .await?;
 
     if output_format.is_structured() {
@@ -373,4 +404,59 @@ async fn revoke_grant(
         format!("✓ Grant '{grant_id}' revoked from credential '{binding_id}'").green()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: CredentialCommand,
+    }
+
+    /// A stored key is never an argument, where the shell history and the
+    /// process list would keep it (ITEM-100; `aegis secret write` already
+    /// refuses one, DEC-78 D6).
+    #[test]
+    fn a_stored_key_is_never_an_argument() {
+        for args in [
+            vec!["x", "store", "--provider", "openai", "--label", "l", "--value", "sk-123"],
+            vec!["x", "store", "--provider", "openai", "--label", "l", "sk-123"],
+        ] {
+            assert!(
+                Cli::try_parse_from(args.iter().copied()).is_err(),
+                "a key was accepted as an argument: {args:?}"
+            );
+        }
+        let piped = ["x", "store", "--provider", "openai", "--label", "l"];
+        assert!(Cli::try_parse_from(piped).is_ok());
+        let file = ["x", "store", "--provider", "openai", "--label", "l", "--from-file", "k"];
+        assert!(Cli::try_parse_from(file).is_ok());
+    }
+
+    #[test]
+    fn the_key_comes_from_the_file_or_piped_standard_input_never_a_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("k");
+        std::fs::write(&file, "sk-from-file\n").unwrap();
+        let mut empty: &[u8] = b"";
+        assert_eq!(
+            read_key(Some(&file), &mut empty, true).unwrap().expose(),
+            "sk-from-file"
+        );
+        let mut piped: &[u8] = b"sk-from-stdin\n";
+        assert_eq!(
+            read_key(None, &mut piped, false).unwrap().expose(),
+            "sk-from-stdin"
+        );
+        let mut typed: &[u8] = b"sk-typed";
+        let refused = read_key(None, &mut typed, true).unwrap_err().to_string();
+        assert!(refused.contains("aegis credential store"), "{refused}");
+        assert!(refused.contains("--from-file"), "{refused}");
+        let mut nothing: &[u8] = b"\n";
+        assert!(read_key(None, &mut nothing, false).is_err());
+    }
 }
