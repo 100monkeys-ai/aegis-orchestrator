@@ -23,7 +23,7 @@
 
 use crate::application::agent::AgentLifecycleService;
 use crate::application::tenant_quota::TenantQuotaService;
-use crate::domain::agent::{Agent, AgentId, AgentManifest, AgentScope};
+use crate::domain::agent::{Agent, AgentId, AgentManifest, AgentScope, ContextRefusal};
 use crate::domain::events::AgentLifecycleEvent;
 use crate::domain::iam::{IdentityKind, UserIdentity};
 use crate::domain::repository::AgentRepository;
@@ -155,6 +155,69 @@ impl StandardAgentLifecycleService {
         let agents = self.list_all_agents().await?;
         Ok(agents.into_iter().find(|a| a.id == id))
     }
+
+    /// AEGIS ADR-102 D3 (ITEM-1472): a manifest's security context is
+    /// refused as unknown first (400) when the registry does not hold it,
+    /// then judged against the caller (403, [`refuse_context_for_caller`]).
+    async fn refuse_context(&self, ctx: &str, caller: Option<&IdentityKind>) -> Result<()> {
+        if self
+            .security_context_repo
+            .find_by_name(ctx)
+            .await?
+            .is_none()
+        {
+            return Err(ContextRefusal::Unknown(ctx.to_string()).into());
+        }
+        refuse_context_for_caller(ctx, caller)?;
+        Ok(())
+    }
+}
+
+/// The sentence of [`ContextRefusal::Forbidden`] for an `aegis-system-*`
+/// context (AEGIS ADR-102 D3).
+const SYSTEM_CONTEXT_REFUSAL: &str =
+    "only platform operators may register agents with an aegis-system-* security context";
+
+/// ADR-102 (ITEM-1472): an `aegis-system-*` security context is named only
+/// by an operator or a service account. Deploy, update and the
+/// `aegis.agent.*` tools reach it through [`refuse_context_for_caller`].
+pub(crate) fn refuse_system_context_unless_platform(
+    ctx: &str,
+    caller: &IdentityKind,
+) -> std::result::Result<(), ContextRefusal> {
+    if ctx.starts_with("aegis-system-")
+        && !matches!(
+            caller,
+            IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. }
+        )
+    {
+        return Err(ContextRefusal::Forbidden(
+            SYSTEM_CONTEXT_REFUSAL.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The caller's half of AEGIS ADR-102 D3 (ITEM-1472), judged once the
+/// context is known to exist: an `aegis-system-*` context is refused unless
+/// the caller is an operator or a service account, and a call with no caller
+/// identity is refused it; an `aegis-tenant-*` context is refused unless the
+/// caller is a tenant user (AEGIS security-audits/014).
+fn refuse_context_for_caller(
+    ctx: &str,
+    caller: Option<&IdentityKind>,
+) -> std::result::Result<(), ContextRefusal> {
+    match caller {
+        Some(kind) => refuse_system_context_unless_platform(ctx, kind)?,
+        None if ctx.starts_with("aegis-system-") => {
+            return Err(ContextRefusal::Forbidden(
+                SYSTEM_CONTEXT_REFUSAL.to_string(),
+            ));
+        }
+        None => {}
+    }
+    crate::domain::security_context::refuse_tenant_context_unless_tenant_user(ctx, caller)
+        .map_err(ContextRefusal::Forbidden)
 }
 
 /// Refuse a manifest whose `max_retries` is 2 or more and whose bound is
@@ -167,27 +230,6 @@ impl StandardAgentLifecycleService {
 /// its bound cannot hold a later try at all, the later try's clock being
 /// derived from the bound (CORRECTION hub-and-spoke-3-C9,
 /// [`LaterTryRefusal`](crate::domain::supervisor::LaterTryRefusal)).
-/// ADR-102 (ITEM-1472): an `aegis-system-*` security context is named only
-/// by an operator or a service account. The one gate for deploy, update and
-/// the `aegis.agent.create` tool.
-pub(crate) fn refuse_system_context_unless_platform(
-    ctx: &str,
-    caller: &IdentityKind,
-) -> Result<()> {
-    if ctx.starts_with("aegis-system-")
-        && !matches!(
-            caller,
-            IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. }
-        )
-    {
-        anyhow::bail!(
-            "Forbidden: only platform operators may register agents \
-             with an aegis-system-* security context"
-        );
-    }
-    Ok(())
-}
-
 fn refuse_a_bound_under_two_tries(tenant_id: &TenantId, manifest: &AgentManifest) -> Result<()> {
     if let Some(refusal) = crate::domain::supervisor::later_try_refusal(manifest) {
         return Err(refusal.into());
@@ -247,6 +289,24 @@ impl AgentLifecycleService for StandardAgentLifecycleService {
         scope: AgentScope,
         caller_identity: Option<&UserIdentity>,
     ) -> Result<AgentId> {
+        self.deploy_agent_as(
+            tenant_id,
+            manifest,
+            force,
+            scope,
+            caller_identity.map(|caller| &caller.identity_kind),
+        )
+        .await
+    }
+
+    async fn deploy_agent_as(
+        &self,
+        tenant_id: &TenantId,
+        manifest: AgentManifest,
+        force: bool,
+        scope: AgentScope,
+        caller: Option<&IdentityKind>,
+    ) -> Result<AgentId> {
         // Validate manifest before deploying; a refusal is the caller's, 422
         // (ITEM-65).
         manifest
@@ -258,29 +318,12 @@ impl AgentLifecycleService for StandardAgentLifecycleService {
         // that may retry whose bound does not fit two whole tries.
         refuse_a_bound_under_two_tries(tenant_id, &manifest)?;
 
-        // ADR-102: Only Operators and ServiceAccounts may register agents with aegis-system-* contexts.
+        // AEGIS ADR-102 D3 (ITEM-1472): a context the registry does not hold
+        // is refused first; then an aegis-system-* one is named only by an
+        // operator or a service account, never by a deploy with no caller,
+        // and an aegis-tenant-* one only by a tenant user (security-audits/014).
         if let Some(ctx) = &manifest.spec.security_context {
-            // `None` is the orchestrator's own deploy (built-ins at boot);
-            // every caller-facing path passes the caller's identity.
-            if let Some(caller) = caller_identity {
-                refuse_system_context_unless_platform(ctx, &caller.identity_kind)?;
-            }
-            // AEGIS security-audits/014: an aegis-tenant-* context is the
-            // tenant users' own, never named by anyone else's agent.
-            crate::domain::security_context::refuse_tenant_context_unless_tenant_user(
-                ctx,
-                caller_identity.map(|id| &id.identity_kind),
-            )
-            .map_err(|refusal| anyhow::anyhow!("Forbidden: {refusal}"))?;
-            // Validate the named security context exists.
-            if self
-                .security_context_repo
-                .find_by_name(ctx)
-                .await?
-                .is_none()
-            {
-                anyhow::bail!("Unknown security context: '{ctx}'");
-            }
+            self.refuse_context(ctx, caller).await?;
         }
 
         // Same name and the same version: only allowed when --force is set,
@@ -399,6 +442,16 @@ impl AgentLifecycleService for StandardAgentLifecycleService {
         id: AgentId,
         manifest: AgentManifest,
     ) -> Result<()> {
+        self.update_agent_as(tenant_id, id, manifest, None).await
+    }
+
+    async fn update_agent_as(
+        &self,
+        tenant_id: &TenantId,
+        id: AgentId,
+        manifest: AgentManifest,
+        caller: Option<&IdentityKind>,
+    ) -> Result<()> {
         // The update is held to the manifest's own rules, its runtime's
         // shape among them, as a create is (ITEM-65).
         manifest
@@ -409,26 +462,13 @@ impl AgentLifecycleService for StandardAgentLifecycleService {
         // AEGIS ADR-141, Update of 2026-10-21, clause 12.
         refuse_a_bound_under_two_tries(tenant_id, &manifest)?;
         let mut agent = self.get_agent_for_tenant(tenant_id, id).await?;
-        // ITEM-1472 (ADR-102): a context the update changes must exist, and
-        // an aegis-system-* one is set only within the system tenant. The
-        // update path carries no caller identity; a consumer or tenant user
-        // only ever updates agents of its own, non-system tenant.
+        // ITEM-1472 (AEGIS ADR-102 D3): a context the update changes is held
+        // to the deploy's gate: known first, then judged against the caller,
+        // never the tenant. An update with no caller names no aegis-system-*
+        // context.
         if let Some(ctx) = &manifest.spec.security_context {
             if agent.manifest.spec.security_context.as_deref() != Some(ctx.as_str()) {
-                if self
-                    .security_context_repo
-                    .find_by_name(ctx)
-                    .await?
-                    .is_none()
-                {
-                    anyhow::bail!("Unknown security context: '{ctx}'");
-                }
-                if ctx.starts_with("aegis-system-") && !tenant_id.is_system() {
-                    anyhow::bail!(
-                        "Forbidden: only platform operators may register agents \
-                         with an aegis-system-* security context"
-                    );
-                }
+                self.refuse_context(ctx, caller).await?;
             }
         }
         let old_version = agent.manifest.metadata.version.clone();
@@ -1353,6 +1393,59 @@ spec:
         assert!(
             err.to_string().contains("Unknown security context"),
             "refusal: {err}"
+        );
+    }
+
+    /// ITEM-1472 (AEGIS ADR-102 D3): a deploy with no caller identity is
+    /// refused an `aegis-system-*` context; a missing identity is never
+    /// admitted to one.
+    #[tokio::test]
+    async fn a_deploy_with_no_caller_identity_naming_a_system_context_is_refused() {
+        let svc = service_with_contexts(&["aegis-system-operator"]).await;
+        let alice = TenantId::for_consumer_user("alice").unwrap();
+        let err = svc
+            .deploy_agent_for_tenant(
+                &alice,
+                manifest_in("aegis-system-operator"),
+                false,
+                AgentScope::Tenant,
+                None,
+            )
+            .await
+            .expect_err("a deploy with no caller may not name a system context");
+        assert_eq!(
+            err.to_string(),
+            "Forbidden: only platform operators may register agents \
+             with an aegis-system-* security context"
+        );
+        assert_eq!(
+            svc.lookup_agent_for_tenant(&alice, "alpha").await.unwrap(),
+            None,
+            "a refused agent is not saved"
+        );
+    }
+
+    /// ITEM-1472 (AEGIS ADR-102 D3, "checked first"): a context the registry
+    /// does not hold is refused as unknown before the caller is judged, so a
+    /// consumer naming an unregistered `aegis-system-*` name is told it is
+    /// unknown, not forbidden.
+    #[tokio::test]
+    async fn an_unregistered_system_context_is_refused_as_unknown_first() {
+        let svc = service_with_contexts(&[]).await;
+        let alice = TenantId::for_consumer_user("alice").unwrap();
+        let err = svc
+            .deploy_agent_for_tenant(
+                &alice,
+                manifest_in("aegis-system-unregistered"),
+                false,
+                AgentScope::Tenant,
+                Some(&consumer()),
+            )
+            .await
+            .expect_err("an unregistered context is refused");
+        assert_eq!(
+            err.to_string(),
+            "Unknown security context: 'aegis-system-unregistered'"
         );
     }
 

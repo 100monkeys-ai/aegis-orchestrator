@@ -495,6 +495,28 @@ impl std::fmt::Display for ManifestRefusal {
 
 impl std::error::Error for ManifestRefusal {}
 
+/// A security context an agent manifest may not name (AEGIS ADR-102 D3,
+/// ITEM-1472): one the registry does not hold, checked first and answered
+/// 400, or one the caller may not give an agent, answered 403.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextRefusal {
+    /// The registry holds no context of this name.
+    Unknown(String),
+    /// The caller may not name the context; the sentence says why.
+    Forbidden(String),
+}
+
+impl std::fmt::Display for ContextRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unknown(name) => write!(f, "Unknown security context: '{name}'"),
+            Self::Forbidden(sentence) => write!(f, "Forbidden: {sentence}"),
+        }
+    }
+}
+
+impl std::error::Error for ContextRefusal {}
+
 impl RuntimeConfig {
     /// Validate mutual exclusion: exactly one of (language+version) or (image) must be specified.
     pub fn validate(&self) -> Result<(), String> {

@@ -86,34 +86,16 @@ impl ToolInvocationService {
             }
         };
 
-        // ITEM-1472 (ADR-102): the tool path deployed with no identity, which
-        // the lifecycle gate admits; hold the dispatch's identity to it here.
-        if let Some(ctx) = &manifest.spec.security_context {
-            if let Err(refusal) =
-                crate::application::lifecycle::refuse_system_context_unless_platform(
-                    ctx,
-                    &_scope.identity_kind,
-                )
-            {
-                return Ok(ToolInvocationResult::Direct(serde_json::json!({
-                    "tool": "aegis.agent.create",
-                    "validated": false,
-                    "deployed": false,
-                    "name": manifest.metadata.name,
-                    "version": manifest.metadata.version,
-                    "errors": [refusal.to_string()]
-                })));
-            }
-        }
-
+        // ITEM-1472 (AEGIS ADR-102 D3): the lifecycle judges the manifest's
+        // security context against the dispatch's identity.
         match self
             .agent_lifecycle
-            .deploy_agent_for_tenant(
+            .deploy_agent_as(
                 &tenant_id,
                 manifest.clone(),
                 force,
                 crate::domain::agent::AgentScope::Tenant,
-                None,
+                Some(&_scope.identity_kind),
             )
             .await
         {
@@ -147,6 +129,19 @@ impl ToolInvocationService {
                 Ok(ToolInvocationResult::Direct(answer))
             }
             Err(e) => {
+                // AEGIS ADR-102 D3 (ITEM-1472): a security context the caller
+                // may not name, or one not registered, is refused with its
+                // sentence as it is.
+                if let Some(refusal) = e.downcast_ref::<crate::domain::agent::ContextRefusal>() {
+                    return Ok(ToolInvocationResult::Direct(serde_json::json!({
+                        "tool": "aegis.agent.create",
+                        "validated": false,
+                        "deployed": false,
+                        "name": manifest.metadata.name,
+                        "version": manifest.metadata.version,
+                        "errors": [refusal.to_string()]
+                    })));
+                }
                 // AEGIS ADR-141, Update of 2026-10-21, clause 12: a bound
                 // under two whole tries is refused with its sentence as it is.
                 if let Some(refusal) =
@@ -459,7 +454,12 @@ impl ToolInvocationService {
 
         match self
             .agent_lifecycle
-            .update_agent_for_tenant(&tenant_id, agent_id, manifest.clone())
+            .update_agent_as(
+                &tenant_id,
+                agent_id,
+                manifest.clone(),
+                Some(&_scope.identity_kind),
+            )
             .await
         {
             Ok(_) => {
@@ -491,15 +491,23 @@ impl ToolInvocationService {
                 Ok(ToolInvocationResult::Direct(answer))
             }
             // AEGIS ADR-141, Update of 2026-10-21, clause 12: a bound under
-            // two whole tries is refused with its sentence as it is.
-            Err(e) => match e.downcast_ref::<crate::domain::supervisor::TwoTriesRefusal>() {
+            // two whole tries is refused with its sentence as it is, and so
+            // is a security context the caller may not name or that is not
+            // registered (AEGIS ADR-102 D3, ITEM-1472).
+            Err(e) => match e
+                .downcast_ref::<crate::domain::supervisor::TwoTriesRefusal>()
+                .map(ToString::to_string)
+                .or_else(|| {
+                    e.downcast_ref::<crate::domain::agent::ContextRefusal>()
+                        .map(ToString::to_string)
+                }) {
                 Some(refusal) => Ok(ToolInvocationResult::Direct(serde_json::json!({
                     "tool": "aegis.agent.update",
                     "validated": false,
                     "updated": false,
                     "name": manifest.metadata.name,
                     "version": manifest.metadata.version,
-                    "errors": [refusal.to_string()]
+                    "errors": [refusal]
                 }))),
                 None => Ok(ToolInvocationResult::Direct(serde_json::json!({
                     "tool": "aegis.agent.update",
@@ -2830,15 +2838,26 @@ spec:
     fn service_over_the_lifecycle_service_on(
         agents: Arc<InMemoryAgentRepository>,
     ) -> ToolInvocationService {
+        service_over_the_lifecycle_service_with(
+            agents,
+            Arc::new(
+                crate::infrastructure::security_context::InMemorySecurityContextRepository::new(),
+            ),
+        )
+    }
+
+    /// The same service, the lifecycle's security context registry being
+    /// `contexts` (ITEM-1472).
+    fn service_over_the_lifecycle_service_with(
+        agents: Arc<InMemoryAgentRepository>,
+        contexts: Arc<crate::infrastructure::security_context::InMemorySecurityContextRepository>,
+    ) -> ToolInvocationService {
         let event_bus = Arc::new(EventBus::new(256));
         let lifecycle = Arc::new(
             crate::application::lifecycle::StandardAgentLifecycleService::new(
                 agents.clone(),
                 event_bus.clone(),
-                Arc::new(
-                    crate::infrastructure::security_context::InMemorySecurityContextRepository::new(
-                    ),
-                ),
+                contexts,
             ),
         );
         let execution_service = Arc::new(StandardExecutionService::new(
@@ -3009,6 +3028,194 @@ spec:
             complaints.push(format!("update to the 900 s bound answered {answer}"));
         }
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+
+    /// ITEM-1472 (AEGIS ADR-102 D3): `aegis.agent.create` and
+    /// `aegis.agent.update` hold a manifest's security context to the
+    /// dispatch's identity. From a zaru context, a consumer naming
+    /// `aegis-system-operator` is refused on create and on update with the
+    /// gate's sentence and nothing is deployed or changed; an operator's
+    /// update naming it is admitted.
+    mod system_context_from_a_tool {
+        use super::*;
+        use crate::domain::security_context::SecurityContextRepository;
+
+        const REFUSAL: &str = "Forbidden: only platform operators may register agents \
+                               with an aegis-system-* security context";
+
+        /// The tool service over a lifecycle whose registry holds
+        /// `aegis-system-operator`.
+        async fn service() -> ToolInvocationService {
+            let contexts = Arc::new(
+                crate::infrastructure::security_context::InMemorySecurityContextRepository::new(),
+            );
+            let mut operator = security_context();
+            operator.name = "aegis-system-operator".to_string();
+            contexts.save(operator).await.expect("the context is saved");
+            service_over_the_lifecycle_service_with(
+                Arc::new(InMemoryAgentRepository::new()),
+                contexts,
+            )
+        }
+
+        fn in_the_operator_context(yaml: String) -> String {
+            yaml.replacen(
+                "spec:\n",
+                "spec:\n  security_context: aegis-system-operator\n",
+                1,
+            )
+        }
+
+        /// A zaru consumer's dispatch, as a `zaru-*` context's call carries it.
+        fn consumer_scope() -> TenantScope {
+            TenantScope::new(
+                tenant(),
+                IdentityKind::ConsumerUser {
+                    zaru_tier: ZaruTier::Free,
+                    tenant_id: tenant(),
+                },
+            )
+        }
+
+        fn operator_scope() -> TenantScope {
+            TenantScope::new(
+                tenant(),
+                IdentityKind::Operator {
+                    aegis_role: crate::domain::iam::AegisRole::Admin,
+                },
+            )
+        }
+
+        async fn create_as(
+            service: &ToolInvocationService,
+            yaml: &str,
+            scope: &TenantScope,
+        ) -> Value {
+            direct(
+                service
+                    .invoke_aegis_agent_create_tool(
+                        &mut json!({ "manifest_yaml": yaml }),
+                        scope,
+                        None,
+                    )
+                    .await
+                    .expect("aegis.agent.create answers"),
+            )
+        }
+
+        async fn update_as(
+            service: &ToolInvocationService,
+            yaml: &str,
+            scope: &TenantScope,
+        ) -> Value {
+            direct(
+                service
+                    .invoke_aegis_agent_update_tool(
+                        &mut json!({ "manifest_yaml": yaml }),
+                        scope,
+                        None,
+                    )
+                    .await
+                    .expect("aegis.agent.update answers"),
+            )
+        }
+
+        #[tokio::test]
+        async fn a_zaru_consumer_naming_a_system_context_is_refused_on_create_and_update() {
+            let service = service().await;
+            let mut complaints = Vec::new();
+
+            let answer = create_as(
+                &service,
+                &in_the_operator_context(mail_reply_drafter_yaml("1.0.0", "1605s")),
+                &consumer_scope(),
+            )
+            .await;
+            if errors(&answer) != vec![REFUSAL.to_string()]
+                || answer.get("validated") != Some(&Value::Bool(false))
+                || answer.get("deployed") != Some(&Value::Bool(false))
+            {
+                complaints.push(format!("create answered {answer}"));
+            }
+            if service
+                .agent_lifecycle
+                .lookup_agent_for_tenant(&tenant(), "mail-reply-drafter")
+                .await
+                .unwrap()
+                .is_some()
+            {
+                complaints.push("the refused agent was deployed".to_string());
+            }
+
+            let plain = create_as(
+                &service,
+                &mail_reply_drafter_yaml("1.0.0", "1605s"),
+                &consumer_scope(),
+            )
+            .await;
+            if plain.get("deployed") != Some(&Value::Bool(true)) {
+                complaints.push(format!("the plain create answered {plain}"));
+            }
+            let answer = update_as(
+                &service,
+                &in_the_operator_context(mail_reply_drafter_yaml("1.0.1", "1605s")),
+                &consumer_scope(),
+            )
+            .await;
+            if errors(&answer) != vec![REFUSAL.to_string()]
+                || answer.get("validated") != Some(&Value::Bool(false))
+                || answer.get("updated") != Some(&Value::Bool(false))
+            {
+                complaints.push(format!("update answered {answer}"));
+            }
+            if let Some(id) = service
+                .agent_lifecycle
+                .lookup_agent_for_tenant(&tenant(), "mail-reply-drafter")
+                .await
+                .unwrap()
+            {
+                let stored = service
+                    .agent_lifecycle
+                    .get_agent_for_tenant(&tenant(), id)
+                    .await
+                    .unwrap();
+                if stored.manifest.spec.security_context.is_some() {
+                    complaints.push("the refused update changed the agent's context".to_string());
+                }
+            }
+            assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+        }
+
+        /// The gate judges the caller, not the tenant: an operator's update
+        /// naming a system context is admitted in a tenant other than the
+        /// system's (AEGIS ADR-102 D3: "403 unless the caller is an operator
+        /// or service account").
+        #[tokio::test]
+        async fn an_operators_update_naming_a_system_context_is_admitted() {
+            let service = service().await;
+            let plain = create_as(
+                &service,
+                &mail_reply_drafter_yaml("1.0.0", "1605s"),
+                &operator_scope(),
+            )
+            .await;
+            assert_eq!(
+                plain.get("deployed"),
+                Some(&Value::Bool(true)),
+                "the plain create answered {plain}"
+            );
+            let answer = update_as(
+                &service,
+                &in_the_operator_context(mail_reply_drafter_yaml("1.0.1", "1605s")),
+                &operator_scope(),
+            )
+            .await;
+            assert_eq!(
+                answer.get("updated"),
+                Some(&Value::Bool(true)),
+                "the operator's update answered {answer}"
+            );
+        }
     }
 
     /// `aegis.agent.promote` and `aegis.agent.demote` (AEGIS ADR-148,

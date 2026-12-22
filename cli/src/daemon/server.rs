@@ -5709,13 +5709,22 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         // does not reject the same metadata.version with new
                         // content. This is the platform-side overwrite, not a
                         // user-driven one.
+                        //
+                        // The built-ins name aegis-system-* contexts, which a
+                        // deploy with no caller identity is refused (AEGIS
+                        // ADR-102 D3, ITEM-1472): the orchestrator deploys
+                        // them as its own service account.
+                        let deployer =
+                            aegis_orchestrator_core::domain::iam::UserIdentity::internal_service(
+                                "aegis-builtins",
+                            );
                         match agent_service
                             .deploy_agent_for_tenant(
                                 &system_tenant,
                                 manifest,
                                 true,
                                 aegis_orchestrator_core::domain::agent::AgentScope::Global,
-                                None,
+                                Some(&deployer),
                             )
                             .await
                         {

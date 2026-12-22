@@ -21,7 +21,7 @@
 
 use crate::domain::agent::{Agent, AgentId, AgentManifest, AgentScope};
 // AgentScope retained: used in `deploy_agent_for_tenant` signature.
-use crate::domain::iam::UserIdentity;
+use crate::domain::iam::{IdentityKind, UserIdentity};
 use crate::domain::repository::AgentVersion;
 use crate::domain::tenant::TenantId;
 use anyhow::Result;
@@ -46,6 +46,23 @@ pub trait AgentLifecycleService: Send + Sync {
         scope: AgentScope,
         caller_identity: Option<&UserIdentity>,
     ) -> Result<AgentId>;
+
+    /// [`Self::deploy_agent_for_tenant`] with the caller known by its
+    /// identity kind alone, as a tool dispatch knows it (ITEM-1472, AEGIS
+    /// ADR-102 D3). The default passes no identity; the lifecycle service
+    /// overrides it.
+    async fn deploy_agent_as(
+        &self,
+        tenant_id: &TenantId,
+        manifest: AgentManifest,
+        force: bool,
+        scope: AgentScope,
+        caller: Option<&IdentityKind>,
+    ) -> Result<AgentId> {
+        let _ = caller;
+        self.deploy_agent_for_tenant(tenant_id, manifest, force, scope, None)
+            .await
+    }
 
     async fn get_agent_for_tenant(&self, tenant_id: &TenantId, id: AgentId) -> Result<Agent>;
 
@@ -74,6 +91,21 @@ pub trait AgentLifecycleService: Send + Sync {
         id: AgentId,
         manifest: AgentManifest,
     ) -> Result<()>;
+
+    /// [`Self::update_agent_for_tenant`] with the caller's identity kind, so
+    /// a security context the update names is judged against the caller,
+    /// never the tenant (ITEM-1472, AEGIS ADR-102 D3). The default passes no
+    /// identity; the lifecycle service overrides it.
+    async fn update_agent_as(
+        &self,
+        tenant_id: &TenantId,
+        id: AgentId,
+        manifest: AgentManifest,
+        caller: Option<&IdentityKind>,
+    ) -> Result<()> {
+        let _ = caller;
+        self.update_agent_for_tenant(tenant_id, id, manifest).await
+    }
 
     async fn list_agents_for_tenant(&self, tenant_id: &TenantId) -> Result<Vec<Agent>>;
 

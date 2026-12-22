@@ -242,14 +242,24 @@ pub(crate) async fn deploy_agent_handler(
 /// The status an agent create or update answers when the lifecycle refuses
 /// it: 422 for a manifest its own rules refuse, its runtime's shape among
 /// them (ITEM-65); 400 for a bound under two whole tries (AEGIS ADR-141,
-/// Update of 2026-10-21, clause 12); the `error` is the refusal's sentence;
-/// 500 otherwise.
+/// Update of 2026-10-21, clause 12) and for a security context the registry
+/// does not hold, 403 for one the caller may not name (AEGIS ADR-102 D3,
+/// ITEM-1472); the `error` is the refusal's sentence; 500 otherwise.
 fn agent_write_refusal_status(error: &anyhow::Error) -> StatusCode {
     if error
         .downcast_ref::<aegis_orchestrator_core::domain::agent::ManifestRefusal>()
         .is_some()
     {
         return StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    match error.downcast_ref::<aegis_orchestrator_core::domain::agent::ContextRefusal>() {
+        Some(aegis_orchestrator_core::domain::agent::ContextRefusal::Unknown(_)) => {
+            return StatusCode::BAD_REQUEST;
+        }
+        Some(aegis_orchestrator_core::domain::agent::ContextRefusal::Forbidden(_)) => {
+            return StatusCode::FORBIDDEN;
+        }
+        None => {}
     }
     if error
         .downcast_ref::<aegis_orchestrator_core::domain::supervisor::TwoTriesRefusal>()
@@ -968,7 +978,12 @@ pub(crate) async fn update_agent_handler(
             );
             match state
                 .agent_service
-                .update_agent_for_tenant(&tenant_id, aid, manifest)
+                .update_agent_as(
+                    &tenant_id,
+                    aid,
+                    manifest,
+                    identity.as_ref().map(|e| &e.0.identity_kind),
+                )
                 .await
             {
                 Ok(_) => {
@@ -1319,6 +1334,120 @@ mod tests {
             StatusCode::UNPROCESSABLE_ENTITY,
             "{refused}"
         );
+    }
+
+    /// ITEM-1472 (AEGIS ADR-102 D3): a security context the registry does
+    /// not hold is answered 400, and an `aegis-system-*` one named by a
+    /// caller who is not an operator or a service account 403, on create
+    /// and on update, never 500.
+    #[tokio::test]
+    async fn a_refused_security_context_is_answered_400_or_403() {
+        use aegis_orchestrator_core::application::lifecycle::StandardAgentLifecycleService;
+        use aegis_orchestrator_core::domain::iam::{IdentityKind, ZaruTier};
+        use aegis_orchestrator_core::domain::security_context::{
+            SecurityContext, SecurityContextMetadata, SecurityContextRepository,
+        };
+        let contexts = Arc::new(
+            aegis_orchestrator_core::infrastructure::security_context::InMemorySecurityContextRepository::new(),
+        );
+        contexts
+            .save(SecurityContext {
+                name: "aegis-system-operator".to_string(),
+                description: String::new(),
+                capabilities: vec![],
+                deny_list: vec![],
+                metadata: SecurityContextMetadata {
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                    version: 1,
+                },
+            })
+            .await
+            .expect("the context is saved");
+        let svc = StandardAgentLifecycleService::new(
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::InMemoryAgentRepository::new(
+                ),
+            ),
+            Arc::new(aegis_orchestrator_core::infrastructure::event_bus::EventBus::new(64)),
+            contexts,
+        );
+        let tenant = TenantId::consumer();
+        let consumer = UserIdentity {
+            sub: "u-1".to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Free,
+                tenant_id: tenant.clone(),
+            },
+        };
+        let manifest = |context: Option<&str>, version: &str| {
+            let mut spec = serde_json::json!({
+                "runtime": { "language": "python", "version": "3.11" },
+                "task": { "instruction": "Say hello." },
+            });
+            if let Some(context) = context {
+                spec["security_context"] = serde_json::json!(context);
+            }
+            manifest_refusing_spec_schedule(serde_json::json!({
+                "apiVersion": "100monkeys.ai/v1",
+                "kind": "Agent",
+                "metadata": { "name": "context-agent", "version": version },
+                "spec": spec,
+            }))
+            .expect("the manifest deserializes")
+        };
+        let mut complaints = Vec::new();
+        for (context, status) in [
+            ("no-such-context", StatusCode::BAD_REQUEST),
+            ("aegis-system-operator", StatusCode::FORBIDDEN),
+        ] {
+            let refused = svc
+                .deploy_agent_for_tenant(
+                    &tenant,
+                    manifest(Some(context), "1.0.0"),
+                    false,
+                    AgentScope::Tenant,
+                    Some(&consumer),
+                )
+                .await
+                .expect_err("the context is refused on create");
+            if agent_write_refusal_status(&refused) != status {
+                complaints.push(format!(
+                    "create naming {context} answered {}: {refused}",
+                    agent_write_refusal_status(&refused)
+                ));
+            }
+        }
+        let id = svc
+            .deploy_agent_for_tenant(
+                &tenant,
+                manifest(None, "1.0.0"),
+                false,
+                AgentScope::Tenant,
+                Some(&consumer),
+            )
+            .await
+            .expect("a plain agent deploys");
+        for (context, status) in [
+            ("no-such-context", StatusCode::BAD_REQUEST),
+            ("aegis-system-operator", StatusCode::FORBIDDEN),
+        ] {
+            let refused = svc
+                .update_agent_for_tenant(&tenant, id, manifest(Some(context), "1.0.1"))
+                .await
+                .expect_err("the context is refused on update");
+            if agent_write_refusal_status(&refused) != status {
+                complaints.push(format!(
+                    "update naming {context} answered {}: {refused}",
+                    agent_write_refusal_status(&refused)
+                ));
+            }
+        }
+        assert!(complaints.is_empty(), "{}", complaints.join("\n"));
     }
 
     // ─── Audit 002 §4.37.7 and security-audits/020 — global agents ──────────
