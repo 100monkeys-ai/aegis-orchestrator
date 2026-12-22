@@ -545,6 +545,81 @@ mod tests {
         assert_eq!(super::relay_bind_address(&config), "127.0.0.1");
     }
 
+    /// The production relay manifest's shape (`aegis-platform-deployment`,
+    /// `podman/pods/relay-coordinator/aegis-config.yaml`) with `spec.network`
+    /// binding `bind_address`, and `allow_insecure_bind` when given.
+    fn relay_manifest_binding(
+        bind_address: &str,
+        allow_insecure_bind: Option<bool>,
+    ) -> NodeConfigManifest {
+        let allow_insecure_bind = allow_insecure_bind
+            .map(|allow| format!("\n    allow_insecure_bind: {allow}"))
+            .unwrap_or_default();
+        let yaml = format!(
+            r#"
+apiVersion: 100monkeys.ai/v1
+kind: NodeConfig
+metadata:
+  name: "aegis-relay-coordinator-1"
+  version: "1.0.0"
+spec:
+  node:
+    id: "aegis-relay-coordinator-1"
+    type: "orchestrator"
+  cluster:
+    role: "relay-coordinator"
+    cluster_grpc_port: 50056
+    ingress:
+      public_endpoint: "https://relay.myzaru.com"
+  network:
+    bind_address: "{bind_address}"{allow_insecure_bind}
+"#
+        );
+        serde_yaml::from_str(&yaml).expect("the relay manifest parses")
+    }
+
+    /// aegis-architecture ITEM-24 (ADR-059 CLAUSE-1033): a relay whose
+    /// `spec.network` binds a non-loopback address with neither `tls` nor
+    /// `allow_insecure_bind: true` does not start. `start_daemon` validates
+    /// the manifest before it dispatches to `run_relay_coordinator`, so this
+    /// refusal is the relay's startup error and its cluster gRPC listener is
+    /// never bound.
+    #[test]
+    fn the_relay_refuses_a_non_loopback_bind_without_tls_or_allow_insecure_bind() {
+        for allow_insecure_bind in [None, Some(false)] {
+            let config = relay_manifest_binding("0.0.0.0", allow_insecure_bind);
+            assert!(matches!(
+                config.spec.cluster.as_ref().map(|c| c.role),
+                Some(NodeRole::RelayCoordinator)
+            ));
+            let err = config.validate().expect_err(
+                "a relay bound to 0.0.0.0 without TLS or allow_insecure_bind must not start",
+            );
+            let message = format!("{err}");
+            assert!(
+                message.contains("spec.network.bind_address '0.0.0.0' is non-loopback"),
+                "allow_insecure_bind {allow_insecure_bind:?}: unexpected error: {message}"
+            );
+        }
+    }
+
+    /// The relay binds a non-loopback address only when the operator wrote it
+    /// and acknowledged it with `allow_insecure_bind: true` (TLS terminated
+    /// upstream, as the production relay pod declares); a loopback bind needs
+    /// no acknowledgement.
+    #[test]
+    fn the_relay_binds_a_non_loopback_address_only_when_acknowledged() {
+        let config = relay_manifest_binding("0.0.0.0", Some(true));
+        config
+            .validate()
+            .expect("an acknowledged non-loopback relay bind validates");
+        assert_eq!(super::relay_bind_address(&config), "0.0.0.0");
+
+        let config = relay_manifest_binding("127.0.0.1", None);
+        config.validate().expect("a loopback relay bind validates");
+        assert_eq!(super::relay_bind_address(&config), "127.0.0.1");
+    }
+
     /// A pool that never connects until used, to a host under the reserved
     /// `.invalid` domain: every query fails at once.
     fn unreachable_pool() -> PgPool {
