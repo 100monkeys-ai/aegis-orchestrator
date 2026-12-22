@@ -42,12 +42,24 @@
 //! `WorkflowRegistry::find_routes_by_source` and trying each candidate
 //! tenant's secret with constant-time comparison.
 //!
+//! ## Replays (aegis-architecture ITEM-14)
+//!
+//! A verified delivery is accepted once: [`WebhookHmacGuard::accept_once`]
+//! records its HMAC per `(tenant, source)` for [`WEBHOOK_REPLAY_WINDOW`], and
+//! the same signed body again inside it is refused 409 `replayed_delivery`.
+//! A source may also turn on signed timestamps
+//! ([`WebhookSecretProvider::requires_timestamp`]): it then signs
+//! `"<ts>.<body>"` and sends `X-Aegis-Timestamp: <ts>`, and a missing
+//! timestamp, or one more than [`WEBHOOK_TIMESTAMP_TOLERANCE_SECS`] from this
+//! node's clock, is refused. A source that does not keeps signing the body.
+//!
 //! Phase 1: [`EnvWebhookSecretProvider`] reads
 //! `AEGIS_WEBHOOK_SECRET_<TENANT>_<SOURCE>` environment variables.
 //! Phase 2 will swap to OpenBao KV at path
 //! `aegis-system/kv/webhooks/{tenant}/{source}/hmac_secret` (ADR-034).
 
 use crate::domain::tenant::TenantId;
+use crate::infrastructure::seal::nonce_store::{NonceOutcome, NonceStore};
 use async_trait::async_trait;
 use axum::{
     body::Bytes,
@@ -57,6 +69,7 @@ use axum::{
 };
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tracing::{debug, warn};
 
@@ -69,6 +82,17 @@ type HmacSha256 = Hmac<Sha256>;
 /// document maximum payload sizes well below this cap; the few sources
 /// that need higher caps must register their own per-source override.
 pub const MAX_WEBHOOK_BODY_BYTES: usize = 1_048_576;
+
+/// How long an accepted delivery's HMAC is remembered per `(tenant, source)`:
+/// the same signed body again inside it is a replay, answered 409 and
+/// starting nothing (aegis-architecture ITEM-14, security ruling of
+/// 2026-12-22).
+pub const WEBHOOK_REPLAY_WINDOW: Duration = Duration::from_secs(24 * 3600);
+
+/// The most a signed `X-Aegis-Timestamp` may differ from this node's clock,
+/// for a source that turned signed timestamps on (ITEM-14): five minutes,
+/// Stripe's tolerance.
+pub const WEBHOOK_TIMESTAMP_TOLERANCE_SECS: u64 = 300;
 
 // ──────────────────────────────────────────────────────────────────────────────
 // WebhookSecretProvider trait
@@ -84,6 +108,14 @@ pub trait WebhookSecretProvider: Send + Sync {
     ///
     /// Returns `None` when no secret is configured for that pair.
     async fn get_secret(&self, tenant_id: &TenantId, source_name: &str) -> Option<Vec<u8>>;
+
+    /// Whether the `(tenant, source)` turned signed timestamps on (ITEM-14):
+    /// its deliveries sign `"<ts>.<body>"` and carry `X-Aegis-Timestamp`.
+    /// Off unless the source opts in, so a sender that signs the body alone
+    /// keeps working.
+    async fn requires_timestamp(&self, _tenant_id: &TenantId, _source_name: &str) -> bool {
+        false
+    }
 }
 
 /// Phase 1: reads `AEGIS_WEBHOOK_SECRET_{UPPER_TENANT}_{UPPER_SOURCE}`
@@ -131,6 +163,17 @@ pub enum WebhookAuthError {
     InvalidSignature,
     /// Failed to read the request body.
     BodyReadError(String),
+    /// The source signs timestamps and the delivery carries no
+    /// `X-Aegis-Timestamp`.
+    MissingTimestamp,
+    /// The signed timestamp is not a Unix time within
+    /// [`WEBHOOK_TIMESTAMP_TOLERANCE_SECS`] of this node's clock.
+    StaleTimestamp,
+    /// This signed body was already accepted for this `(tenant, source)`
+    /// inside [`WEBHOOK_REPLAY_WINDOW`].
+    ReplayedDelivery,
+    /// The record of accepted deliveries could not decide.
+    DeliveryStoreUnavailable,
 }
 
 impl WebhookAuthError {
@@ -146,6 +189,12 @@ impl WebhookAuthError {
             }
             WebhookAuthError::InvalidSignature => (StatusCode::UNAUTHORIZED, "invalid_signature"),
             WebhookAuthError::BodyReadError(_) => (StatusCode::BAD_REQUEST, "body_read_error"),
+            WebhookAuthError::MissingTimestamp => (StatusCode::UNAUTHORIZED, "missing_timestamp"),
+            WebhookAuthError::StaleTimestamp => (StatusCode::UNAUTHORIZED, "stale_timestamp"),
+            WebhookAuthError::ReplayedDelivery => (StatusCode::CONFLICT, "replayed_delivery"),
+            WebhookAuthError::DeliveryStoreUnavailable => {
+                (StatusCode::SERVICE_UNAVAILABLE, "delivery_store_unavailable")
+            }
         }
     }
 }
@@ -181,6 +230,19 @@ impl std::fmt::Display for WebhookAuthError {
                 write!(f, "Webhook signature verification failed")
             }
             WebhookAuthError::BodyReadError(e) => write!(f, "Failed to read request body: {e}"),
+            WebhookAuthError::MissingTimestamp => {
+                write!(f, "X-Aegis-Timestamp header is required for this source")
+            }
+            WebhookAuthError::StaleTimestamp => write!(
+                f,
+                "X-Aegis-Timestamp is outside the {WEBHOOK_TIMESTAMP_TOLERANCE_SECS}-second window"
+            ),
+            WebhookAuthError::ReplayedDelivery => {
+                write!(f, "this delivery was already accepted")
+            }
+            WebhookAuthError::DeliveryStoreUnavailable => {
+                write!(f, "the record of accepted deliveries is unavailable")
+            }
         }
     }
 }
@@ -208,6 +270,9 @@ pub struct WebhookHmacGuard {
     /// secret matched. Caller-supplied tenant headers are NEVER trusted.
     pub tenant_id: TenantId,
     pub body: Bytes,
+    /// The verified HMAC, hex: what a replay of this delivery is known by
+    /// (ITEM-14). Unsigned headers play no part in it.
+    pub digest: String,
 }
 
 impl WebhookHmacGuard {
@@ -230,6 +295,21 @@ impl WebhookHmacGuard {
         req: Request,
         provider: &dyn WebhookSecretProvider,
         candidate_tenants: &[TenantId],
+    ) -> Result<Self, WebhookAuthError> {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Self::from_request_at(req, provider, candidate_tenants, now_unix).await
+    }
+
+    /// [`Self::from_request`] with this node's clock at `now_unix`, against
+    /// which a source's signed timestamp is checked (ITEM-14).
+    pub async fn from_request_at(
+        req: Request,
+        provider: &dyn WebhookSecretProvider,
+        candidate_tenants: &[TenantId],
+        now_unix: i64,
     ) -> Result<Self, WebhookAuthError> {
         // ── Extract source from the URI path (last segment) ───────────────────
         // Path: /v1/webhooks/{source}  → last segment = source
@@ -261,6 +341,13 @@ impl WebhookHmacGuard {
 
         let expected_bytes = hex::decode(hex_sig).map_err(|_| WebhookAuthError::InvalidHex)?;
 
+        // ── The signed timestamp, read for a source that turned it on ─────
+        let timestamp = req
+            .headers()
+            .get("X-Aegis-Timestamp")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().to_string());
+
         if candidate_tenants.is_empty() {
             warn!(
                 source = %source,
@@ -277,7 +364,10 @@ impl WebhookHmacGuard {
             .map_err(|e| WebhookAuthError::BodyReadError(e.to_string()))?;
 
         // ── Try every (tenant, source) secret with constant-time compare ─────
-        let mut matched: Option<TenantId> = None;
+        let mut matched: Option<(TenantId, Vec<u8>)> = None;
+        // Why a source that signs timestamps could not verify, answered when
+        // no candidate matched (ITEM-14).
+        let mut timestamp_refusal: Option<WebhookAuthError> = None;
         for tenant in candidate_tenants {
             let secret = match provider.get_secret(tenant, &source).await {
                 Some(s) => s,
@@ -285,22 +375,39 @@ impl WebhookHmacGuard {
             };
 
             let mut mac = HmacSha256::new_from_slice(&secret).expect("HMAC accepts any key length");
+            if provider.requires_timestamp(tenant, &source).await {
+                // This source signs "<ts>.<body>": a missing, malformed or
+                // old timestamp cannot verify.
+                let Some(ts) = timestamp.as_deref() else {
+                    timestamp_refusal.get_or_insert(WebhookAuthError::MissingTimestamp);
+                    continue;
+                };
+                match ts.parse::<i64>() {
+                    Ok(t) if now_unix.abs_diff(t) <= WEBHOOK_TIMESTAMP_TOLERANCE_SECS => {}
+                    _ => {
+                        timestamp_refusal.get_or_insert(WebhookAuthError::StaleTimestamp);
+                        continue;
+                    }
+                }
+                mac.update(ts.as_bytes());
+                mac.update(b".");
+            }
             mac.update(&body_bytes);
             let computed = mac.finalize().into_bytes();
 
             let ct_match = computed.ct_eq(expected_bytes.as_slice());
             if ct_match.unwrap_u8() == 1 && matched.is_none() {
-                matched = Some(tenant.clone());
+                matched = Some((tenant.clone(), computed.as_slice().to_vec()));
                 // Do not break: keep iteration count flat for timing.
             }
         }
 
-        let tenant_id = matched.ok_or_else(|| {
+        let (tenant_id, digest) = matched.ok_or_else(|| {
             warn!(
                 source = %source,
                 "Webhook HMAC signature verification failed for all candidate tenants"
             );
-            WebhookAuthError::InvalidSignature
+            timestamp_refusal.unwrap_or(WebhookAuthError::InvalidSignature)
         })?;
 
         debug!(
@@ -314,7 +421,31 @@ impl WebhookHmacGuard {
             source,
             tenant_id,
             body: body_bytes,
+            digest: hex::encode(digest),
         })
+    }
+
+    /// Accept this delivery once (aegis-architecture ITEM-14): its verified
+    /// HMAC is recorded per `(tenant, source)` in `store`, which keeps it for
+    /// [`WEBHOOK_REPLAY_WINDOW`]; the same signed body again inside it is
+    /// [`WebhookAuthError::ReplayedDelivery`] (409). Unsigned headers such
+    /// as X-GitHub-Delivery play no part, so stripping one makes no replay
+    /// new. A store that cannot decide refuses the delivery.
+    pub async fn accept_once(&self, store: &dyn NonceStore) -> Result<(), WebhookAuthError> {
+        let key = format!(
+            "webhook-body:{}:{}:{}",
+            self.tenant_id.as_str(),
+            self.source,
+            self.digest
+        );
+        match store.record(&key).await {
+            Ok(NonceOutcome::Fresh) => Ok(()),
+            Ok(NonceOutcome::Replay) => Err(WebhookAuthError::ReplayedDelivery),
+            Err(e) => {
+                warn!(error = %e, "could not record a webhook delivery; refusing it");
+                Err(WebhookAuthError::DeliveryStoreUnavailable)
+            }
+        }
     }
 }
 
@@ -330,6 +461,16 @@ pub fn compute_webhook_signature(body: &[u8], secret: &[u8]) -> String {
     mac.update(body);
     let result = mac.finalize().into_bytes();
     format!("sha256={}", hex::encode(result))
+}
+
+/// Compute the `sha256=<hex>` signature of `"<ts>.<body>"`, as a source that
+/// turned signed timestamps on sends it, with `X-Aegis-Timestamp: <ts>`.
+pub fn compute_webhook_signature_at(ts: i64, body: &[u8], secret: &[u8]) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(ts.to_string().as_bytes());
+    mac.update(b".");
+    mac.update(body);
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -648,5 +789,207 @@ mod tests {
             matches!(refused, Err(WebhookAuthError::MissingSignature)),
             "a delivery signed in neither header is refused"
         );
+    }
+
+    // ── aegis-architecture ITEM-14: replayed deliveries ──────────────────────
+
+    /// A provider with one secret for every (tenant, source), and the
+    /// source's signed-timestamp setting.
+    struct OneSecret {
+        secret: &'static [u8],
+        signed_timestamp: bool,
+    }
+
+    #[async_trait]
+    impl WebhookSecretProvider for OneSecret {
+        async fn get_secret(&self, _tenant_id: &TenantId, _source_name: &str) -> Option<Vec<u8>> {
+            Some(self.secret.to_vec())
+        }
+        async fn requires_timestamp(&self, _tenant_id: &TenantId, _source_name: &str) -> bool {
+            self.signed_timestamp
+        }
+    }
+
+    fn delivery(uri: &str, headers: &[(&str, String)], body: &[u8]) -> Request {
+        let mut builder = axum::http::Request::builder().uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, value.as_str());
+        }
+        builder.body(axum::body::Body::from(body.to_vec())).unwrap()
+    }
+
+    /// ITEM-14 (ruling of 2026-12-22, part 1): the same signed body sent
+    /// twice is accepted once; the second answers 409 `replayed_delivery`,
+    /// before anything it would start.
+    #[tokio::test]
+    async fn the_same_signed_body_sent_twice_is_accepted_once_then_409() {
+        use crate::infrastructure::seal::nonce_store::InMemoryNonceStore;
+        let provider = OneSecret {
+            secret: b"replay-secret",
+            signed_timestamp: false,
+        };
+        let store = InMemoryNonceStore::with_ttl(WEBHOOK_REPLAY_WINDOW);
+        let body = b"{\"event\":\"deploy\"}";
+        let sig = compute_webhook_signature(body, b"replay-secret");
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let req = delivery(
+                "/v1/webhooks/ci",
+                &[("X-Aegis-Signature", sig.clone())],
+                body,
+            );
+            let guard = WebhookHmacGuard::from_request(req, &provider, &[ten("u-replay")])
+                .await
+                .expect("the signature verifies both times");
+            answers.push(guard.accept_once(&store).await);
+        }
+        assert!(answers[0].is_ok(), "the first delivery is accepted: {:?}", answers[0]);
+        let refused = answers.remove(1).expect_err("the second is a replay");
+        assert!(matches!(refused, WebhookAuthError::ReplayedDelivery), "{refused:?}");
+        assert_eq!(refused.into_response().status(), StatusCode::CONFLICT);
+        assert_eq!(WEBHOOK_REPLAY_WINDOW.as_secs(), 24 * 3600);
+    }
+
+    /// ITEM-14: X-GitHub-Delivery is unsigned, so stripping it from a
+    /// captured GitHub delivery must not make the replay new.
+    #[tokio::test]
+    async fn a_github_delivery_replayed_without_its_delivery_id_is_refused() {
+        use crate::infrastructure::seal::nonce_store::InMemoryNonceStore;
+        let provider = OneSecret {
+            secret: b"gh-replay",
+            signed_timestamp: false,
+        };
+        let store = InMemoryNonceStore::with_ttl(WEBHOOK_REPLAY_WINDOW);
+        let body = b"{\"ref\":\"refs/heads/main\"}";
+        let sig = compute_webhook_signature(body, b"gh-replay");
+        let first = delivery(
+            "/v1/webhooks/github",
+            &[
+                ("X-Hub-Signature-256", sig.clone()),
+                ("X-GitHub-Delivery", "72d3162e-cc78-11e3-81ab-4c9367dc0958".into()),
+            ],
+            body,
+        );
+        let stripped = delivery("/v1/webhooks/github", &[("X-Hub-Signature-256", sig)], body);
+        let first = WebhookHmacGuard::from_request(first, &provider, &[ten("u-gh-replay")])
+            .await
+            .unwrap();
+        let stripped = WebhookHmacGuard::from_request(stripped, &provider, &[ten("u-gh-replay")])
+            .await
+            .unwrap();
+        assert!(first.accept_once(&store).await.is_ok());
+        assert!(matches!(
+            stripped.accept_once(&store).await,
+            Err(WebhookAuthError::ReplayedDelivery)
+        ));
+    }
+
+    /// ITEM-14: the record is per (tenant, source): the same body to
+    /// another source is not a replay.
+    #[tokio::test]
+    async fn the_same_body_to_another_source_is_not_a_replay() {
+        use crate::infrastructure::seal::nonce_store::InMemoryNonceStore;
+        let provider = OneSecret {
+            secret: b"two-sources",
+            signed_timestamp: false,
+        };
+        let store = InMemoryNonceStore::with_ttl(WEBHOOK_REPLAY_WINDOW);
+        let body = b"{}";
+        let sig = compute_webhook_signature(body, b"two-sources");
+        for uri in ["/v1/webhooks/one", "/v1/webhooks/two"] {
+            let req = delivery(uri, &[("X-Aegis-Signature", sig.clone())], body);
+            let guard = WebhookHmacGuard::from_request(req, &provider, &[ten("u-two")])
+                .await
+                .unwrap();
+            assert!(guard.accept_once(&store).await.is_ok(), "{uri}");
+        }
+    }
+
+    /// ITEM-14 (ruling, part 2): a source that turned signed timestamps on
+    /// verifies HMAC over "<ts>.<body>" with X-Aegis-Timestamp inside five
+    /// minutes; a missing or old timestamp, or a body-only signature, is
+    /// refused.
+    #[tokio::test]
+    async fn a_source_with_signed_timestamps_refuses_missing_old_and_unbound_ones() {
+        let provider = OneSecret {
+            secret: b"ts-secret",
+            signed_timestamp: true,
+        };
+        let now = 1_766_400_000_i64;
+        let body = b"{\"n\":1}";
+        let at = |ts: i64| compute_webhook_signature_at(ts, body, b"ts-secret");
+
+        let fresh = delivery(
+            "/v1/webhooks/ts",
+            &[
+                ("X-Aegis-Signature", at(now - 10)),
+                ("X-Aegis-Timestamp", (now - 10).to_string()),
+            ],
+            body,
+        );
+        let missing = delivery("/v1/webhooks/ts", &[("X-Aegis-Signature", at(now))], body);
+        let old = delivery(
+            "/v1/webhooks/ts",
+            &[
+                ("X-Aegis-Signature", at(now - 301)),
+                ("X-Aegis-Timestamp", (now - 301).to_string()),
+            ],
+            body,
+        );
+        let unbound = delivery(
+            "/v1/webhooks/ts",
+            &[
+                ("X-Aegis-Signature", compute_webhook_signature(body, b"ts-secret")),
+                ("X-Aegis-Timestamp", now.to_string()),
+            ],
+            body,
+        );
+        let tenants = [ten("u-ts")];
+        let fresh = WebhookHmacGuard::from_request_at(fresh, &provider, &tenants, now).await;
+        let missing = WebhookHmacGuard::from_request_at(missing, &provider, &tenants, now).await;
+        let old = WebhookHmacGuard::from_request_at(old, &provider, &tenants, now).await;
+        let unbound = WebhookHmacGuard::from_request_at(unbound, &provider, &tenants, now).await;
+
+        assert!(fresh.is_ok(), "a fresh signed timestamp verifies: {:?}", fresh.err());
+        assert!(
+            matches!(missing, Err(WebhookAuthError::MissingTimestamp)),
+            "{:?}",
+            missing.err()
+        );
+        assert!(
+            matches!(old, Err(WebhookAuthError::StaleTimestamp)),
+            "{:?}",
+            old.err()
+        );
+        assert!(
+            matches!(unbound, Err(WebhookAuthError::InvalidSignature)),
+            "{:?}",
+            unbound.err()
+        );
+        assert_eq!(
+            WebhookAuthError::StaleTimestamp.into_response().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    /// ITEM-14: a source that did not opt in keeps working as before, with
+    /// or without a timestamp header.
+    #[tokio::test]
+    async fn a_source_without_signed_timestamps_still_verifies_the_body_alone() {
+        let provider = OneSecret {
+            secret: b"plain",
+            signed_timestamp: false,
+        };
+        let body = b"payload";
+        let req = delivery(
+            "/v1/webhooks/plain",
+            &[
+                ("X-Aegis-Signature", compute_webhook_signature(body, b"plain")),
+                ("X-Aegis-Timestamp", "1".to_string()),
+            ],
+            body,
+        );
+        let guard = WebhookHmacGuard::from_request(req, &provider, &[ten("u-plain")]).await;
+        assert!(guard.is_ok(), "{:?}", guard.err());
     }
 }

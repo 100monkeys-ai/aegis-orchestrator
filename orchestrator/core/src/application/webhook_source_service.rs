@@ -177,6 +177,18 @@ impl WebhookSecretProvider for WebhookSourceService {
             .get(SECRET_FIELD)
             .map(|s| s.expose().as_bytes().to_vec())
     }
+
+    /// The source's own signed-timestamp setting (aegis-architecture
+    /// ITEM-14). A registry that cannot answer fails closed: a source that
+    /// turned timestamps on must not verify a body-only signature because
+    /// its setting could not be read.
+    async fn requires_timestamp(&self, tenant_id: &TenantId, source_name: &str) -> bool {
+        match self.repo.get(tenant_id, source_name).await {
+            Ok(Some(source)) => source.spec.signed_timestamp,
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    }
 }
 
 #[cfg(test)]

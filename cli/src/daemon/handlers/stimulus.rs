@@ -391,6 +391,12 @@ async fn registered_delivery(
         Ok(g) => g,
         Err(e) => return e.into_response(),
     };
+    // The same signed body is accepted once per (tenant, source) for 24
+    // hours, whatever unsigned headers it carries (aegis-architecture
+    // ITEM-14): a replay answers 409 and starts nothing.
+    if let Err(replayed) = guard.accept_once(state.webhook_digests.as_ref()).await {
+        return replayed.into_response();
+    }
     if let Some(refused) = accept_once(state, source, &guard.tenant_id, headers).await {
         return refused;
     }
@@ -733,6 +739,25 @@ mod unregistered_source_tests {
         assert!(
             tail.ends_with("unregistered_source(&source).into_response()"),
             "webhook_handler must end by refusing an unregistered source"
+        );
+    }
+
+    /// aegis-architecture ITEM-14: a registered delivery is checked against
+    /// the 24-hour record of the bodies already accepted for its (tenant,
+    /// source), keyed on the verified HMAC, before it can start anything;
+    /// a replay answers 409 and starts nothing.
+    #[test]
+    fn a_registered_delivery_is_accepted_once_by_its_body_before_it_starts_anything() {
+        let src = include_str!("stimulus.rs");
+        let start = src.find("async fn registered_delivery(").unwrap();
+        let body = &src[start..];
+        let once = body
+            .find("guard.accept_once(state.webhook_digests.as_ref())")
+            .expect("the record of accepted bodies is consulted");
+        let started = body.find(".start_execution_for_tenant(").unwrap();
+        assert!(
+            once < started,
+            "the replay check must come before the workflow starts"
         );
     }
 }

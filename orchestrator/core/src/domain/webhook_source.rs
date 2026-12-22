@@ -40,6 +40,12 @@ pub struct WebhookSourceSpec {
     /// `repositories: [{ url: "/repository/clone_url", ref: "/workflow_run/head_sha" }]`.
     #[serde(default)]
     pub inputs: BTreeMap<String, Value>,
+    /// The source signs `"<ts>.<body>"` and sends `X-Aegis-Timestamp: <ts>`;
+    /// a delivery with no timestamp, or one more than five minutes off, is
+    /// refused (aegis-architecture ITEM-14). Off unless the source turns it
+    /// on, so a sender that signs the body alone keeps working.
+    #[serde(default)]
+    pub signed_timestamp: bool,
     /// What the source is for, in its owner's words; its name is its
     /// label. Kept with surrounding space removed; a blank note is none.
     #[serde(
@@ -271,12 +277,30 @@ mod tests {
                 "image_tag".into(),
                 json!("/registry_package/package_version/container_metadata/tag/name"),
             )]),
+            signed_timestamp: false,
             note: None,
         }
     }
 
     fn headers(event: &str) -> BTreeMap<String, String> {
         BTreeMap::from([("x-github-event".into(), event.into())])
+    }
+
+    /// aegis-architecture ITEM-14: signed timestamps are a source's own
+    /// opt-in, off unless the source turns them on, so a sender that signs
+    /// the body alone keeps working.
+    #[test]
+    fn signed_timestamps_are_off_unless_a_source_turns_them_on() {
+        let plain: WebhookSourceSpec =
+            serde_json::from_value(json!({ "workflow": "w" })).unwrap();
+        assert!(!plain.signed_timestamp);
+        let on: WebhookSourceSpec =
+            serde_json::from_value(json!({ "workflow": "w", "signed_timestamp": true })).unwrap();
+        assert!(on.signed_timestamp);
+        assert_eq!(
+            serde_json::to_value(&on).unwrap()["signed_timestamp"],
+            json!(true)
+        );
     }
 
     /// ADR-157 D4: an image publish starts the deploy with its tag.

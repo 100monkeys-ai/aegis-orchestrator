@@ -4462,6 +4462,20 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 ),
             ),
         },
+        // aegis-architecture ITEM-14: the bodies accepted, for 24 hours.
+        webhook_digests: match db_pool.as_ref() {
+            Some(pool) => Arc::new(
+                aegis_orchestrator_core::infrastructure::seal::nonce_store::PostgresNonceStore::with_ttl(
+                    pool.clone(),
+                    aegis_orchestrator_core::presentation::webhook_guard::WEBHOOK_REPLAY_WINDOW,
+                ),
+            ),
+            None => Arc::new(
+                aegis_orchestrator_core::infrastructure::seal::nonce_store::InMemoryNonceStore::with_ttl(
+                    aegis_orchestrator_core::presentation::webhook_guard::WEBHOOK_REPLAY_WINDOW,
+                ),
+            ),
+        },
         user_volume_service,
         file_operations_service,
         git_repo_service,

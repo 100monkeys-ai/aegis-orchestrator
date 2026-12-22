@@ -138,6 +138,12 @@ pub(crate) struct AppState {
     /// replayed delivery starts no run. Remembered for 30 days.
     pub(crate) webhook_deliveries:
         Arc<dyn aegis_orchestrator_core::infrastructure::seal::nonce_store::NonceStore>,
+    /// aegis-architecture ITEM-14: the verified HMAC of every delivery
+    /// accepted per (tenant, source), so the same signed body again is
+    /// refused 409 whatever unsigned headers it carries. Remembered for
+    /// `WEBHOOK_REPLAY_WINDOW` (24 hours).
+    pub(crate) webhook_digests:
+        Arc<dyn aegis_orchestrator_core::infrastructure::seal::nonce_store::NonceStore>,
     pub(crate) user_volume_service: Arc<UserVolumeService>,
     pub(crate) file_operations_service: Arc<FileOperationsService>,
     /// BC-7 Git Repository Binding service (ADR-081). Optional until
