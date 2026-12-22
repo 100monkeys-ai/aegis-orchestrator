@@ -39,6 +39,10 @@ sha1 = "0.10"
 hmac = "0.12"
 hex = "0.4"
 subtle = "2.6"
+# Cleartext a Transit decrypt answers is held in `zeroize::Zeroizing` and
+# wiped on drop (ADR-034 amendment §4.37.13, DEC-34 clause 8). Already in
+# Cargo.lock as a transitive dependency; this names it directly.
+zeroize = "1.8"
 dashmap = "6"
 governor = { version = "0.10", features = ["std", "dashmap"] }
 bollard.workspace = true

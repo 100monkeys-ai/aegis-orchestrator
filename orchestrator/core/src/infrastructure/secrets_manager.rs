@@ -1358,8 +1358,21 @@ impl SecretsManager {
     }
 
     /// Decrypt data using OpenBao Transit Engine.
-    pub async fn decrypt(&self, key_name: &str, ciphertext: &str) -> Result<Vec<u8>, SecretsError> {
-        self.store.transit_decrypt(key_name, ciphertext).await
+    ///
+    /// The cleartext is answered in a [`zeroize::Zeroizing`] buffer, which
+    /// wipes it when the caller drops it. ADR-034 amendment §4.37.13
+    /// (DEC-34 clause 8) asks a git-repo webhook secret's cleartext to be
+    /// "zeroized after the constant-time match", and a plain `Vec<u8>` gives
+    /// its bytes back to the allocator unwiped (zaru ITEM-1479).
+    pub async fn decrypt(
+        &self,
+        key_name: &str,
+        ciphertext: &str,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, SecretsError> {
+        self.store
+            .transit_decrypt(key_name, ciphertext)
+            .await
+            .map(zeroize::Zeroizing::new)
     }
 
     /// Decrypt several ciphertexts sealed under one key, in their order, in
@@ -1861,7 +1874,29 @@ mod tests {
             .await
             .unwrap();
         let pt = manager.decrypt("workflow-state-key", &ct).await.unwrap();
-        assert_eq!(pt, plaintext);
+        assert_eq!(&pt[..], plaintext);
+    }
+
+    /// ADR-034 amendment §4.37.13 (DEC-34 clause 8): a git-repo webhook
+    /// secret's cleartext is "zeroized after the constant-time match". The
+    /// webhook path holds what [`SecretsManager::decrypt`] answers, so that
+    /// answer must be a buffer that wipes itself on drop: a plain `Vec<u8>`
+    /// frees its cleartext to the allocator as it was (zaru ITEM-1479).
+    ///
+    /// Type-level: `zeroizes_on_drop` accepts only a `ZeroizeOnDrop` value, so
+    /// a `decrypt` answering a plain `Vec<u8>` does not compile.
+    #[tokio::test]
+    async fn decrypt_answers_a_buffer_that_zeroizes_its_cleartext_on_drop() {
+        fn zeroizes_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
+        let manager = test_manager();
+        let ct = manager
+            .encrypt("workflow-state-key", b"whsec-zeroize-marker")
+            .await
+            .unwrap();
+        let pt = manager.decrypt("workflow-state-key", &ct).await.unwrap();
+        zeroizes_on_drop(&pt);
+        assert_eq!(&pt[..], b"whsec-zeroize-marker");
     }
 
     #[tokio::test]

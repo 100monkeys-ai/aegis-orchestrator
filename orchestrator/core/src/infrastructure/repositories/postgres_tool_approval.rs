@@ -300,7 +300,7 @@ impl PostgresToolApprovalRepository {
         tenant_id: &TenantId,
         name: &str,
         ciphertext: &str,
-    ) -> Result<Vec<u8>, RepositoryError> {
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, RepositoryError> {
         self.secrets
             .decrypt(&transit_key(tenant_id), ciphertext)
             .await

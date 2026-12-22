@@ -1676,10 +1676,13 @@ impl GitRepoService {
             ));
         };
 
-        // Decrypt the stored ciphertext via Transit. The cleartext is
-        // pulled into a local `Vec<u8>` only for the lifetime of the
-        // verification call.
-        let stored_secret_bytes = self
+        // Decrypt the stored ciphertext via Transit. The cleartext is held
+        // in a `Zeroizing` buffer, typed here so a `decrypt` that answered a
+        // plain `Vec<u8>` again would not compile, and it is dropped -- and
+        // so wiped -- as soon as the constant-time match and the HMAC check
+        // are done (ADR-034 amendment §4.37.13, DEC-34 clause 8; zaru
+        // ITEM-1479).
+        let stored_secret_bytes: zeroize::Zeroizing<Vec<u8>> = self
             .secret_manager
             .decrypt(WEBHOOK_TRANSIT_KEY, ciphertext)
             .await
@@ -1706,6 +1709,9 @@ impl GitRepoService {
                 "hmac signature verification failed".into(),
             ));
         }
+        // The cleartext is not needed past this point: wipe it now rather
+        // than at the end of the refresh below.
+        drop(stored_secret_bytes);
 
         // Emit WebhookReceived event.
         let source = match auth.provider {

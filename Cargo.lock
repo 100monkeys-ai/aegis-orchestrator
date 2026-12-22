@@ -181,6 +181,7 @@ dependencies = [
  "walkdir",
  "webpki-roots 1.0.10",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
