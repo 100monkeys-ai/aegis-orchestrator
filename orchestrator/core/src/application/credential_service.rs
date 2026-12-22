@@ -417,6 +417,11 @@ pub enum CredentialError {
         binding_id: String,
         provider: String,
     },
+    /// An OAuth callback or device poll whose caller is not the person, in
+    /// the tenant, that started the flow (ITEM-72; RFC 9700 §4.7). Nothing
+    /// was exchanged or stored, and the pending state was deleted.
+    #[error("OAuth flow was started by another person or in another tenant")]
+    OAuthStateNotOwned,
 }
 
 /// What a grounding answered without (AEGIS ADR-136 G14b).
@@ -787,12 +792,17 @@ pub trait CredentialManagementService: Send + Sync {
     ) -> anyhow::Result<OAuthInitiation>;
 
     /// Complete an OAuth2 PKCE flow using the `code` and `state` returned by the
-    /// provider's callback.
+    /// provider's callback, for the caller `caller_user_id` in `caller_tenant_id`.
     ///
-    /// Looks up the pending state, simulates token exchange, stores the token in
-    /// OpenBao, and transitions the binding to `Active`.
+    /// Looks up the pending state, exchanges the code, stores the token in
+    /// OpenBao, and transitions the binding to `Active`. A caller who is not
+    /// the binding's owner in the binding's tenant is refused with
+    /// [`CredentialError::OAuthStateNotOwned`] before the exchange: nothing
+    /// is stored and the pending state is deleted (ITEM-72).
     async fn complete_oauth_connection(
         &self,
+        caller_user_id: &str,
+        caller_tenant_id: &TenantId,
         state: &str,
         code: &str,
     ) -> anyhow::Result<CredentialBindingId>;
@@ -4193,6 +4203,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
 
     async fn complete_oauth_connection(
         &self,
+        caller_user_id: &str,
+        caller_tenant_id: &TenantId,
         state: &str,
         code: &str,
     ) -> anyhow::Result<CredentialBindingId> {
@@ -4214,6 +4226,17 @@ impl CredentialManagementService for StandardCredentialManagementService {
             .find_by_id(&pending.binding_id)
             .await?
             .ok_or_else(|| anyhow!("Credential binding not found for pending OAuth state"))?;
+
+        // ITEM-72: the state completes only the flow its own caller started.
+        // The pending binding records who started it and in which tenant;
+        // anyone else presenting the state (a person the authorization URL
+        // was sent to, RFC 9700 §4.7) is refused before the code is
+        // exchanged, so their token is never stored in the owner's binding.
+        // The state is deleted so it cannot be replayed.
+        if binding.owner_user_id != caller_user_id || &binding.tenant_id != caller_tenant_id {
+            self.repo.delete_oauth_state(state).await?;
+            return Err(CredentialError::OAuthStateNotOwned.into());
+        }
 
         // §4.18 (defence in depth): re-validate the persisted redirect_uri
         // against the current allowlist. If the operator has tightened the

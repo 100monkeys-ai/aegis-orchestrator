@@ -705,7 +705,7 @@ async fn connected_google_mailbox(
         .unwrap();
     let id = h
         .service
-        .complete_oauth_connection(&init.state, "auth-code")
+        .complete_oauth_connection(USER, &tenant(), &init.state, "auth-code")
         .await
         .expect("callback completes");
     exchange.assert_async().await;
@@ -943,7 +943,7 @@ async fn google_connect(
     let binding = h.repo.pending.read().await[&init.state].binding_id;
     let outcome = h
         .service
-        .complete_oauth_connection(&init.state, "auth-code")
+        .complete_oauth_connection(USER, &tenant(), &init.state, "auth-code")
         .await;
     GoogleConnect {
         h,

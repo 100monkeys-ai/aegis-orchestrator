@@ -23,7 +23,7 @@
 //! | `POST /v1/credentials/{id}/grants` | ConsumerUser \| TenantUser \| Operator | `CredentialGrant` |
 //! | `DELETE /v1/credentials/{id}/grants/{grant_id}` | ConsumerUser \| TenantUser \| Operator | `CredentialGrant` |
 //! | `POST /v1/credentials/oauth/initiate` | ConsumerUser \| TenantUser | `CredentialCreate` |
-//! | `GET /v1/credentials/oauth/callback` | — (state token) | — |
+//! | `GET /v1/credentials/oauth/callback` | ConsumerUser \| TenantUser, the flow's owner in its tenant (ITEM-72) | `CredentialCreate` |
 //! | `GET /v1/credentials/oauth/providers` | ConsumerUser \| TenantUser | `CredentialList` |
 //! | `POST /v1/credentials/oauth/device/poll` | ConsumerUser \| TenantUser | `CredentialCreate` |
 //! | `/v1/secrets/*` | Operator \| Admin | — |
@@ -2255,24 +2255,43 @@ pub(crate) async fn oauth_initiate_handler(
 ///
 /// The provider redirects here with `?state=...&code=...` query parameters.
 /// The state token links this request back to the pending binding created
-/// during `oauth/initiate`.
+/// during `oauth/initiate`. The request carries the caller's identity (the
+/// client's callback page forwards the person's session), and only the
+/// person who started the flow, in the tenant they started it in, completes
+/// it (ITEM-72).
 pub(crate) async fn oauth_callback_handler(
     State(state): State<Arc<AppState>>,
     Query(query): Query<OAuthCallbackQuery>,
+    request: axum::extract::Request,
 ) -> Response {
-    let svc = match &state.credential_service {
-        Some(s) => s.clone(),
-        None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "Credential service not configured"})),
-            )
-                .into_response();
-        }
+    let extensions = request.into_parts().0.extensions;
+    oauth_callback(state.credential_service.clone(), &extensions, &query).await
+}
+
+/// The callback over `credential_service` for the caller the authentication
+/// layers attached to `extensions`: 401 without an identity, and
+/// [`CredentialError::OAuthStateNotOwned`] (403) when the caller is not the
+/// flow's owner in its tenant, with nothing stored (ITEM-72).
+pub(crate) async fn oauth_callback(
+    credential_service: Option<Arc<dyn CredentialManagementService>>,
+    extensions: &axum::http::Extensions,
+    query: &OAuthCallbackQuery,
+) -> Response {
+    let (user_id, tenant_id) =
+        match require_credential_scope(extensions, ApiScope::CredentialCreate) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+    let Some(svc) = credential_service else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "Credential service not configured"})),
+        )
+            .into_response();
     };
 
     oauth_callback_answer(
-        svc.complete_oauth_connection(&query.state, &query.code)
+        svc.complete_oauth_connection(&user_id, &tenant_id, &query.state, &query.code)
             .await,
     )
 }
@@ -2293,6 +2312,15 @@ fn oauth_callback_answer(result: anyhow::Result<CredentialBindingId>) -> Respons
         )
             .into_response(),
         Err(e) => match e.downcast_ref::<CredentialError>() {
+            // ITEM-72: the caller did not start this flow; nothing stored.
+            Some(CredentialError::OAuthStateNotOwned) => (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "oauth_state_not_owned",
+                    "message": e.to_string(),
+                })),
+            )
+                .into_response(),
             // AEGIS ADR-125's Update of 2026-10-07 clause 10, 8a: a connect
             // granted Google's mail scope whose IMAP or SMTP check refused
             // its token stored nothing, answered as the mailbox route
@@ -2352,9 +2380,11 @@ pub(crate) async fn device_poll_handler(
     State(state): State<Arc<AppState>>,
     request: axum::extract::Request,
 ) -> Response {
-    if let Err(r) = require_credential_scope(request.extensions(), ApiScope::CredentialCreate) {
-        return r;
-    }
+    let (user_id, tenant_id) =
+        match require_credential_scope(request.extensions(), ApiScope::CredentialCreate) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
 
     let body = match axum::body::to_bytes(request.into_body(), 1024 * 64).await {
         Ok(b) => b,
@@ -2390,10 +2420,25 @@ pub(crate) async fn device_poll_handler(
     };
 
     // Use the device_code as the state token for the pending-flow lookup.
-    match svc
-        .complete_oauth_connection(&payload.device_code, "device_flow")
-        .await
-    {
+    // Only the person who started the flow, in its tenant, completes it
+    // (ITEM-72): a device code alone no longer completes another person's
+    // binding.
+    device_poll_answer(
+        svc.complete_oauth_connection(&user_id, &tenant_id, &payload.device_code, "device_flow")
+            .await,
+        &payload.provider,
+    )
+}
+
+/// The device poll's answer for what `complete_oauth_connection` returned:
+/// 200 complete, 403 `oauth_state_not_owned` for a flow another person (or
+/// tenant) started (ITEM-72), 202 pending while the provider has not
+/// completed it, else 500.
+pub(crate) fn device_poll_answer(
+    result: anyhow::Result<CredentialBindingId>,
+    provider: &str,
+) -> Response {
+    match result {
         Ok(binding_id) => (
             StatusCode::OK,
             Json(json!({
@@ -2403,12 +2448,22 @@ pub(crate) async fn device_poll_handler(
         )
             .into_response(),
         Err(e) => {
+            if let Some(CredentialError::OAuthStateNotOwned) = e.downcast_ref::<CredentialError>() {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "oauth_state_not_owned",
+                        "message": e.to_string(),
+                    })),
+                )
+                    .into_response();
+            }
             let msg = e.to_string();
             if msg.contains("invalid or expired") || msg.contains("not found") {
                 // Device flow is still pending — state row not yet populated by the provider.
                 (
                     StatusCode::ACCEPTED,
-                    Json(json!({"status": "pending", "provider": payload.provider})),
+                    Json(json!({"status": "pending", "provider": provider})),
                 )
                     .into_response()
             } else {
@@ -4448,6 +4503,52 @@ mod oauth_callback_answer_tests {
         .await;
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
         assert_eq!(body["error"], "binding_reach_unknown");
+    }
+
+    /// ITEM-72: a callback whose caller is not the person (and tenant) that
+    /// started the flow is refused 403 `oauth_state_not_owned`, never 400
+    /// or 500, and carries no binding id.
+    #[tokio::test]
+    async fn a_callback_by_someone_other_than_the_flows_owner_answers_403() {
+        let (status, body) = answered(CredentialError::OAuthStateNotOwned).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], "oauth_state_not_owned");
+        assert!(body.get("id").is_none(), "{body}");
+    }
+
+    /// ITEM-72: the callback takes the caller's identity. Without one it
+    /// answers 401 before the credential service is reached (here there is
+    /// none, which would otherwise answer 503).
+    #[tokio::test]
+    async fn the_callback_without_an_identity_answers_401() {
+        let query = super::OAuthCallbackQuery {
+            state: "a-state".to_string(),
+            code: "a-code".to_string(),
+        };
+        let response = super::oauth_callback(None, &axum::http::Extensions::new(), &query).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// ITEM-72: a device poll for a flow another person started is refused
+    /// 403 `oauth_state_not_owned`; a flow not yet completed by the
+    /// provider still answers 202 pending.
+    #[tokio::test]
+    async fn a_device_poll_for_another_persons_flow_answers_403() {
+        let response = super::device_poll_answer(
+            Err(CredentialError::OAuthStateNotOwned.into()),
+            "google",
+        );
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["error"], "oauth_state_not_owned");
+        let pending = super::device_poll_answer(
+            Err(anyhow::anyhow!("OAuth state invalid or expired")),
+            "google",
+        );
+        assert_eq!(pending.status(), StatusCode::ACCEPTED);
     }
 }
 

@@ -277,7 +277,7 @@ async fn connect(
         .unwrap();
     let binding = repo.pending.read().await[&init.state].binding_id;
     let outcome = service
-        .complete_oauth_connection(&init.state, "auth-code")
+        .complete_oauth_connection(USER, &tenant(), &init.state, "auth-code")
         .await;
     Connect {
         repo,

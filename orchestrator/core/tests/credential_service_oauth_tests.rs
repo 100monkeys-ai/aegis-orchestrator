@@ -255,7 +255,12 @@ async fn oauth_exchange_happy_path_stores_real_access_token() {
 
     let binding_id = harness
         .service
-        .complete_oauth_connection(&harness.state, "provider-auth-code-123")
+        .complete_oauth_connection(
+            OWNER,
+            &TenantId::consumer(),
+            &harness.state,
+            "provider-auth-code-123",
+        )
         .await
         .expect("exchange should succeed");
 
@@ -328,7 +333,7 @@ async fn oauth_exchange_error_returns_typed_error_and_writes_no_secret() {
 
     let err = harness
         .service
-        .complete_oauth_connection(&harness.state, "expired-code")
+        .complete_oauth_connection(OWNER, &TenantId::consumer(), &harness.state, "expired-code")
         .await
         .expect_err("exchange should fail");
 
@@ -390,7 +395,7 @@ async fn regression_pending_real_token_placeholder_is_never_stored() {
 
     harness
         .service
-        .complete_oauth_connection(&harness.state, "auth-code")
+        .complete_oauth_connection(OWNER, &TenantId::consumer(), &harness.state, "auth-code")
         .await
         .expect("exchange should succeed");
 
@@ -431,7 +436,7 @@ async fn oauth_exchange_rejects_insecure_non_localhost_token_url() {
 
     let err = harness
         .service
-        .complete_oauth_connection(&harness.state, "auth-code")
+        .complete_oauth_connection(OWNER, &TenantId::consumer(), &harness.state, "auth-code")
         .await
         .expect_err("insecure token_url must be rejected");
 
@@ -656,7 +661,12 @@ async fn oauth_exchange_posts_to_the_token_url_as_configured() {
 
     harness
         .service
-        .complete_oauth_connection(&harness.state, "provider-auth-code-123")
+        .complete_oauth_connection(
+            OWNER,
+            &TenantId::consumer(),
+            &harness.state,
+            "provider-auth-code-123",
+        )
         .await
         .expect("the exchange reaches the configured token URL");
 
@@ -690,4 +700,151 @@ async fn initiate_oauth_builds_the_redirect_from_the_authorization_url_as_config
         ),
         "the redirect was not built from the configured authorization URL: {url}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// ITEM-72 — the callback completes only the flow its own caller started.
+// ---------------------------------------------------------------------------
+
+/// The person the harness's pending flow belongs to, and their tenant.
+const OWNER: &str = "user-sub-abc";
+
+/// A callback whose caller is not the person who started the flow is
+/// refused before the code is exchanged: the provider's token endpoint is
+/// never called, the owner's binding stays pending with nothing stored at
+/// its path, and the pending state is gone, so the flow cannot be completed
+/// later with that state. Before ITEM-72 the callback took no identity and
+/// completed whichever binding the state named, storing the other person's
+/// token in the owner's binding (OAuth login CSRF, RFC 9700 §4.7).
+#[tokio::test]
+async fn a_callback_by_another_person_is_refused_and_stores_nothing_in_the_owners_binding() {
+    let mut server = mockito::Server::new_async().await;
+    let exchange = server
+        .mock("POST", "/token")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"access_token":"bobs-token","token_type":"Bearer","expires_in":3600}"#)
+        .expect(0)
+        .create_async()
+        .await;
+    let harness = setup_harness(format!("{}/token", server.url())).await;
+
+    let err = harness
+        .service
+        .complete_oauth_connection(
+            "user-sub-bob",
+            &TenantId::consumer(),
+            &harness.state,
+            "bobs-code",
+        )
+        .await
+        .expect_err("another person's callback must be refused");
+
+    match downcast_credential_error(&err) {
+        CredentialError::OAuthStateNotOwned => {}
+        other => panic!("expected OAuthStateNotOwned, got: {other:?}"),
+    }
+    exchange.assert_async().await;
+
+    let binding = harness
+        .repo
+        .find_by_id(&harness.binding_id)
+        .await
+        .unwrap()
+        .expect("the owner's binding is kept");
+    assert_eq!(binding.owner_user_id, OWNER);
+    assert_eq!(binding.status, CredentialStatus::PendingOAuth);
+    assert_eq!(binding.secret_path.path, "PENDING_OAUTH");
+    assert!(harness
+        .secrets
+        .read_secret(
+            &binding.secret_path.effective_mount(),
+            &binding.secret_path.path,
+            &AccessContext::system("test"),
+        )
+        .await
+        .is_err());
+    assert!(
+        harness
+            .repo
+            .find_oauth_state(&harness.state)
+            .await
+            .unwrap()
+            .is_none(),
+        "a refused state is deleted"
+    );
+}
+
+/// The owner calling back from a tenant other than the one the flow was
+/// started in is refused the same way: the state binds the person and the
+/// tenant together.
+#[tokio::test]
+async fn a_callback_by_the_owner_from_another_tenant_is_refused() {
+    let mut server = mockito::Server::new_async().await;
+    let exchange = server
+        .mock("POST", "/token")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"access_token":"at","token_type":"Bearer","expires_in":3600}"#)
+        .expect(0)
+        .create_async()
+        .await;
+    let harness = setup_harness(format!("{}/token", server.url())).await;
+
+    let err = harness
+        .service
+        .complete_oauth_connection(
+            OWNER,
+            &TenantId::from_realm_slug("acme-corp").unwrap(),
+            &harness.state,
+            "auth-code",
+        )
+        .await
+        .expect_err("a callback from another tenant must be refused");
+
+    match downcast_credential_error(&err) {
+        CredentialError::OAuthStateNotOwned => {}
+        other => panic!("expected OAuthStateNotOwned, got: {other:?}"),
+    }
+    exchange.assert_async().await;
+    let binding = harness
+        .repo
+        .find_by_id(&harness.binding_id)
+        .await
+        .unwrap()
+        .expect("binding present");
+    assert_eq!(binding.status, CredentialStatus::PendingOAuth);
+    assert_eq!(binding.secret_path.path, "PENDING_OAUTH");
+}
+
+/// The owner's own callback, from the tenant the flow was started in,
+/// completes it.
+#[tokio::test]
+async fn the_owners_callback_from_the_flows_tenant_completes_it() {
+    let mut server = mockito::Server::new_async().await;
+    let exchange = server
+        .mock("POST", "/token")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"access_token":"owners-token","token_type":"Bearer","expires_in":3600}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let harness = setup_harness(format!("{}/token", server.url())).await;
+
+    let id = harness
+        .service
+        .complete_oauth_connection(OWNER, &TenantId::consumer(), &harness.state, "auth-code")
+        .await
+        .expect("the owner's callback completes");
+
+    exchange.assert_async().await;
+    assert_eq!(id, harness.binding_id);
+    let binding = harness
+        .repo
+        .find_by_id(&id)
+        .await
+        .unwrap()
+        .expect("binding present");
+    assert_eq!(binding.status, CredentialStatus::Active);
 }

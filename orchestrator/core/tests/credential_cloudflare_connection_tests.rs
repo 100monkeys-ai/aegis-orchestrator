@@ -451,7 +451,7 @@ async fn cloudflares_authorization_request_names_the_client_document_and_the_res
     );
 
     v.service
-        .complete_oauth_connection(&state, "cf-code")
+        .complete_oauth_connection(OWNER, &v.tenant, &state, "cf-code")
         .await
         .expect("connected");
     ok.assert_async().await;
@@ -473,7 +473,7 @@ async fn a_cloudflare_connect_grounds_the_token_and_labels_the_binding_by_its_ac
     let (state, _) = v.initiate(CLOUDFLARE).await;
     let id = v
         .service
-        .complete_oauth_connection(&state, "cf-code")
+        .complete_oauth_connection(OWNER, &v.tenant, &state, "cf-code")
         .await
         .expect("connected");
 
@@ -516,7 +516,7 @@ async fn a_refused_grounding_at_the_callback_stores_nothing() {
     let (state, _) = v.initiate(CLOUDFLARE).await;
     let err = v
         .service
-        .complete_oauth_connection(&state, "cf-code")
+        .complete_oauth_connection(OWNER, &v.tenant, &state, "cf-code")
         .await
         .expect_err("refused");
     assert!(
@@ -550,7 +550,7 @@ async fn a_provider_that_is_no_remote_server_is_not_grounded_at_the_callback() {
     let v = vault(&format!("{}/token", server.url()), Ok(Value::Null));
     let (state, _) = v.initiate(GOOGLE).await;
     v.service
-        .complete_oauth_connection(&state, "g-code")
+        .complete_oauth_connection(OWNER, &v.tenant, &state, "g-code")
         .await
         .expect("connected");
     assert!(v.grounding.asked().is_empty(), "google was grounded");
