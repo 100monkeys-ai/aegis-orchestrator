@@ -2453,8 +2453,9 @@ use crate::infrastructure::aegis_runtime_proto::{
     FsalLookupRequest as ProtoLookupReq, FsalLookupResponse, FsalMutateRequest as ProtoMutateReq,
     FsalMutateResponse, FsalReadRequest as ProtoReadReq, FsalReadResponse,
     FsalReaddirRequest as ProtoReaddirReq, FsalReaddirResponse,
-    FsalRenameRequest as ProtoRenameReq, FsalSyncRequest as ProtoSyncReq,
-    FsalTruncateRequest as ProtoTruncateReq, FsalWriteRequest as ProtoWriteReq, FsalWriteResponse,
+    FsalRenameRequest as ProtoRenameReq, FsalSetModeRequest as ProtoSetModeReq,
+    FsalSyncRequest as ProtoSyncReq, FsalTruncateRequest as ProtoTruncateReq,
+    FsalWriteRequest as ProtoWriteReq, FsalWriteResponse,
 };
 
 /// gRPC implementation of `FsalService` that delegates to the shared `AegisFSAL`.
@@ -2562,6 +2563,12 @@ fn fsal_error_to_status(e: crate::domain::fsal::FsalError) -> Status {
             crate::domain::storage::StorageError::FileNotFound(_)
             | crate::domain::storage::StorageError::NotFound(_),
         ) => Status::not_found(e.to_string()),
+        // A mode a volume file does not keep (`chmod`): PERMISSION_DENIED,
+        // which the mount hears as EPERM (ADR-036 Update
+        // `file-modes-2026-12-22`, M5).
+        FsalError::Storage(crate::domain::storage::StorageError::PermissionDenied(_)) => {
+            Status::permission_denied(e.to_string())
+        }
         _ => Status::internal(e.to_string()),
     }
 }
@@ -2780,6 +2787,32 @@ impl FsalServiceTrait for FsalGrpcService {
         Ok(Response::new(FsalMutateResponse {}))
     }
 
+    async fn set_mode(
+        &self,
+        request: Request<ProtoSetModeReq>,
+    ) -> Result<Response<FsalMutateResponse>, Status> {
+        let req = request.into_inner();
+        let execution_id =
+            resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
+        let volume_id =
+            crate::domain::volume::VolumeId(parse_uuid_field(&req.volume_id, "volume_id")?);
+        let policy = proto_to_fsal_policy(req.policy);
+
+        let wf_id = parse_optional_wf_id(&req.workflow_execution_id)?;
+        let handle = if let Some(wf_uuid) = wf_id {
+            crate::domain::fsal::AegisFileHandle::new_for_workflow(wf_uuid, volume_id, &req.path)
+        } else {
+            crate::domain::fsal::AegisFileHandle::new(execution_id, volume_id, &req.path)
+        };
+
+        self.fsal
+            .set_mode(&handle, &req.path, &policy, req.mode)
+            .await
+            .map_err(fsal_error_to_status)?;
+
+        Ok(Response::new(FsalMutateResponse {}))
+    }
+
     async fn create_file(
         &self,
         request: Request<ProtoCreateFileReq>,
@@ -2799,7 +2832,7 @@ impl FsalServiceTrait for FsalGrpcService {
                 execution_id,
                 volume_id,
                 path: &req.path,
-                mode: crate::domain::storage::REGULAR_FILE_MODE,
+                mode: req.mode,
                 policy: &policy,
                 emit_event: true,
                 caller_node_id: None,
@@ -5892,6 +5925,22 @@ mod tests {
             )))
             .code(),
             tonic::Code::Internal
+        );
+    }
+
+    /// ITEM-1418: a mode the FSAL refuses (a `chmod` to a mode a volume file
+    /// does not keep) is PERMISSION_DENIED, which the FUSE mount answers
+    /// EPERM (ADR-036 Update `file-modes-2026-12-22`, M5).
+    #[test]
+    fn a_refused_mode_is_permission_denied() {
+        use crate::domain::fsal::FsalError;
+        use crate::domain::storage::StorageError;
+        assert_eq!(
+            fsal_error_to_status(FsalError::Storage(StorageError::PermissionDenied(
+                "mode 700 of /run.sh refused".into()
+            )))
+            .code(),
+            tonic::Code::PermissionDenied
         );
     }
 }

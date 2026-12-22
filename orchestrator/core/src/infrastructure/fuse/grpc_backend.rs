@@ -23,8 +23,8 @@ use crate::domain::volume::VolumeId;
 use crate::infrastructure::aegis_runtime_proto::{
     fsal_service_client::FsalServiceClient, FsalAccessPolicy as ProtoPolicy,
     FsalCreateFileRequest as ProtoCreateFile, FsalGetattrRequest, FsalLookupRequest,
-    FsalMutateRequest, FsalReadRequest, FsalReaddirRequest, FsalRenameRequest, FsalSyncRequest,
-    FsalTruncateRequest, FsalWriteRequest,
+    FsalMutateRequest, FsalReadRequest, FsalReaddirRequest, FsalRenameRequest, FsalSetModeRequest,
+    FsalSyncRequest, FsalTruncateRequest, FsalWriteRequest,
 };
 
 use super::fsal_backend::FsalBackend;
@@ -112,6 +112,18 @@ fn connection_lost(status: &tonic::Status) -> bool {
         source = error.source();
     }
     false
+}
+
+/// Map a refused `SetMode` to an FsalError: PERMISSION_DENIED, the
+/// orchestrator's answer for a mode a volume file does not keep, is a
+/// refusal the mount answers EPERM; any other status maps as every call's.
+fn set_mode_refusal(status: tonic::Status) -> FsalError {
+    match status.code() {
+        tonic::Code::PermissionDenied => {
+            FsalError::Storage(StorageError::PermissionDenied(status.message().to_string()))
+        }
+        _ => grpc_to_fsal_error(status),
+    }
 }
 
 /// Map a call timeout to an FsalError.
@@ -338,11 +350,40 @@ impl FsalBackend for GrpcFsalBackend {
         Ok(())
     }
 
+    async fn set_mode(
+        &self,
+        handle: &AegisFileHandle,
+        path: &str,
+        policy: &FsalAccessPolicy,
+        mode: u32,
+    ) -> Result<(), FsalError> {
+        tokio::time::timeout(
+            GRPC_CALL_TIMEOUT,
+            self.client.clone().set_mode(FsalSetModeRequest {
+                execution_id: handle
+                    .execution_id()
+                    .map(|id| id.0.to_string())
+                    .unwrap_or_default(),
+                volume_id: handle.volume_id.0.to_string(),
+                path: path.to_string(),
+                policy: policy_to_proto(policy),
+                mode,
+                workflow_execution_id: wf_id_to_proto(handle.workflow_execution_id()),
+            }),
+        )
+        .await
+        .map_err(timeout_to_fsal_error)?
+        .map_err(set_mode_refusal)?;
+
+        Ok(())
+    }
+
     async fn create_file(
         &self,
         execution_id: ExecutionId,
         volume_id: VolumeId,
         path: &str,
+        mode: u32,
         policy: &FsalAccessPolicy,
         workflow_execution_id: Option<uuid::Uuid>,
     ) -> Result<AegisFileHandle, FsalError> {
@@ -354,6 +395,7 @@ impl FsalBackend for GrpcFsalBackend {
                 path: path.to_string(),
                 policy: policy_to_proto(policy),
                 workflow_execution_id: wf_id_to_proto(workflow_execution_id),
+                mode,
             }),
         )
         .await
@@ -499,10 +541,13 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tonic::{Request, Response, Status};
 
-    /// An orchestrator that answers every write and keeps what it was sent.
+    /// An orchestrator that answers every write, create and chmod, and
+    /// keeps what it was sent.
     #[derive(Default)]
     struct Recording {
         writes: parking_lot::Mutex<Vec<(u64, Vec<u8>)>>,
+        creates: parking_lot::Mutex<Vec<(String, u32)>>,
+        modes: parking_lot::Mutex<Vec<(String, u32)>>,
     }
 
     /// The service the test serves, sharing its recording with the test.
@@ -547,9 +592,14 @@ mod tests {
         }
         async fn create_file(
             &self,
-            _: Request<ProtoCreateFile>,
+            request: Request<ProtoCreateFile>,
         ) -> Result<Response<FsalCreateFileResponse>, Status> {
-            Err(Status::unimplemented("create_file"))
+            let request = request.into_inner();
+            let handle = AegisFileHandle::new(ExecutionId::new(), VolumeId::new(), &request.path);
+            self.0.creates.lock().push((request.path, request.mode));
+            Ok(Response::new(FsalCreateFileResponse {
+                file_handle: handle.to_bytes().unwrap(),
+            }))
         }
         async fn create_directory(
             &self,
@@ -580,6 +630,17 @@ mod tests {
             _: Request<FsalTruncateRequest>,
         ) -> Result<Response<FsalMutateResponse>, Status> {
             Err(Status::unimplemented("truncate"))
+        }
+        async fn set_mode(
+            &self,
+            request: Request<FsalSetModeRequest>,
+        ) -> Result<Response<FsalMutateResponse>, Status> {
+            let request = request.into_inner();
+            self.0.modes.lock().push((request.path, request.mode));
+            match request.mode {
+                0o755 | 0o644 => Ok(Response::new(FsalMutateResponse {})),
+                _ => Err(Status::permission_denied("a volume keeps 0755 and 0644")),
+            }
         }
         async fn sync(
             &self,
@@ -675,6 +736,63 @@ mod tests {
             recording.writes.lock().clone(),
             vec![(4096, b"PACK-BYTES-AT-4096".to_vec())],
             "the orchestrator did not receive the write once, at its offset"
+        );
+    }
+
+    /// ITEM-1418: the mount's create carries the mode it asks for, and its
+    /// chmod reaches the orchestrator as `SetMode`; a mode the orchestrator
+    /// refuses is a refusal the mount answers EPERM, not an I/O error
+    /// (ADR-036 Update `file-modes-2026-12-22`, M5).
+    #[tokio::test]
+    async fn a_creates_mode_and_a_chmod_reach_the_orchestrator() {
+        let recording = Arc::new(Recording::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let service = FsalServiceServer::new(Recorder(recording.clone()));
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let backend = GrpcFsalBackend::connect(&format!("http://{address}"))
+            .await
+            .unwrap();
+        let policy = FsalAccessPolicy::default();
+        let path = "/run.sh";
+
+        let handle = backend
+            .create_file(
+                ExecutionId::new(),
+                VolumeId::new(),
+                "/run.sh",
+                0o755,
+                &policy,
+                None,
+            )
+            .await
+            .unwrap();
+        backend
+            .set_mode(&handle, path, &policy, 0o644)
+            .await
+            .expect("chmod 644");
+        let refused = backend.set_mode(&handle, path, &policy, 0o700).await;
+
+        assert_eq!(
+            recording.creates.lock().clone(),
+            vec![(path.to_string(), 0o755)]
+        );
+        assert_eq!(
+            recording.modes.lock().clone(),
+            vec![(path.to_string(), 0o644), (path.to_string(), 0o700)]
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(FsalError::Storage(StorageError::PermissionDenied(_)))
+            ),
+            "got {refused:?}"
         );
     }
 

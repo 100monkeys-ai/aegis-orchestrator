@@ -924,16 +924,25 @@ impl FuseFsal {
         attr
     }
 
-    /// SETATTR of the inode `ino`: a `size` sets the file's length through
+    /// SETATTR of the inode `ino`: a `mode` (`chmod`) is set through the
+    /// FSAL, 0755 or 0644 and any other refused EPERM (ADR-036 Update
+    /// `file-modes-2026-12-22`, M5); a `size` sets the file's length through
     /// the FSAL's truncate (an `O_TRUNC` open and `truncate(2)` arrive here
-    /// as a size), then the attributes are read back. Mode, owner and times
-    /// are not stored: UID/GID squashing makes chmod and chown no-ops.
-    fn set_attributes(&self, ino: u64, size: Option<u64>) -> Result<FileAttr, Errno> {
-        debug!(ino = ino, size = ?size, "FUSE SETATTR");
+    /// as a size); then the attributes are read back. Owner and times are
+    /// not stored: UID/GID squashing makes chown a no-op.
+    fn set_attributes(
+        &self,
+        ino: u64,
+        mode: Option<u32>,
+        size: Option<u64>,
+    ) -> Result<FileAttr, Errno> {
+        debug!(ino = ino, mode = ?mode, size = ?size, "FUSE SETATTR");
 
         if ino == ROOT_INODE {
             return if size.is_some() {
                 Err(Errno::EISDIR)
+            } else if mode.is_some_and(|mode| mode & 0o7777 != 0o755) {
+                Err(Errno::EPERM)
             } else {
                 Ok(self.root_attr())
             };
@@ -941,6 +950,20 @@ impl FuseFsal {
 
         let (handle, path) = self.resolve_inode(ino).ok_or(Errno::ENOENT)?;
         self.flush_file(ino)?;
+
+        if let Some(mode) = mode {
+            if let Err(e) =
+                self.block_on(
+                    self.backend
+                        .set_mode(&handle, &path, &self.context.policy, mode),
+                )
+            {
+                error!(error = %e, ino = ino, mode = mode, "FUSE chmod failed");
+                metrics::counter!("aegis_fuse_operations_total", "operation" => "chmod", "result" => "error").increment(1);
+                return Err(fsal_error_to_errno(&e));
+            }
+            metrics::counter!("aegis_fuse_operations_total", "operation" => "chmod", "result" => "success").increment(1);
+        }
 
         if let Some(size) = size {
             if let Err(e) =
@@ -969,10 +992,12 @@ impl FuseFsal {
         }
     }
 
-    /// CREATE of the file `name` under the inode `parent`: the file's inode
-    /// is allocated with the handle the FSAL returns, and its attributes read.
-    fn create_entry(&self, parent: u64, name: &str) -> Result<FileAttr, Errno> {
-        debug!(parent = parent, name = %name, "FUSE CREATE");
+    /// CREATE of the file `name` under the inode `parent`, with the `mode`
+    /// it asks for after the umask, which the FSAL keeps as one of git's two
+    /// (ADR-036 Update `file-modes-2026-12-22`, M5): the file's inode is
+    /// allocated with the handle the FSAL returns, and its attributes read.
+    fn create_entry(&self, parent: u64, name: &str, mode: u32) -> Result<FileAttr, Errno> {
+        debug!(parent = parent, name = %name, mode = mode, "FUSE CREATE");
 
         let (_parent_handle, parent_path) = self.resolve_inode(parent).ok_or(Errno::ENOENT)?;
 
@@ -982,6 +1007,7 @@ impl FuseFsal {
             self.context.execution_id,
             self.context.volume_id,
             &file_path,
+            mode,
             &self.context.policy,
             self.context.workflow_execution_id,
         )) {
@@ -1286,8 +1312,8 @@ impl Filesystem for FuseFsal {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
+        mode: u32,
+        umask: u32,
         _flags: i32,
         reply: fuser::ReplyCreate,
     ) {
@@ -1304,7 +1330,7 @@ impl Filesystem for FuseFsal {
             }
         };
 
-        match self.create_entry(parent.into(), name_str) {
+        match self.create_entry(parent.into(), name_str, mode & !umask) {
             Ok(attr) => reply.created(
                 &FUSE_TTL,
                 &attr,
@@ -1424,7 +1450,7 @@ impl Filesystem for FuseFsal {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _mode: Option<u32>,
+        mode: Option<u32>,
         _uid: Option<u32>,
         _gid: Option<u32>,
         size: Option<u64>,
@@ -1443,7 +1469,7 @@ impl Filesystem for FuseFsal {
             return;
         }
         let _guard = OpGuard::enter(self);
-        match self.set_attributes(ino.into(), size) {
+        match self.set_attributes(ino.into(), mode, size) {
             Ok(attr) => reply.attr(&FUSE_TTL, &attr),
             Err(errno) => reply.error(errno),
         }
@@ -1586,6 +1612,9 @@ fn fsal_error_to_errno(e: &crate::domain::fsal::FsalError) -> Errno {
         FsalError::Storage(StorageError::FileNotFound(_) | StorageError::NotFound(_)) => {
             Errno::ENOENT
         }
+        // A mode a volume file does not keep (`chmod`; ADR-036 Update
+        // `file-modes-2026-12-22`, M5).
+        FsalError::Storage(StorageError::PermissionDenied(_)) => Errno::EPERM,
         FsalError::Storage(_) => Errno::EIO,
         FsalError::PolicyViolation(_) => Errno::EACCES,
         FsalError::InvalidFileHandle => Errno::ESTALE,
@@ -1692,9 +1721,20 @@ mod tests {
             _: ExecutionId,
             _: VolumeId,
             _: &str,
+            _: u32,
             _: &FsalAccessPolicy,
             _: Option<uuid::Uuid>,
         ) -> Result<AegisFileHandle, FsalError> {
+            unimplemented!("stub")
+        }
+
+        async fn set_mode(
+            &self,
+            _: &AegisFileHandle,
+            _: &str,
+            _: &FsalAccessPolicy,
+            _: u32,
+        ) -> Result<(), FsalError> {
             unimplemented!("stub")
         }
 
@@ -2215,7 +2255,7 @@ mod tests {
             .ino
             .into();
         let set = mount
-            .set_attributes(ino, Some(0))
+            .set_attributes(ino, None, Some(0))
             .map(|_| ())
             .map_err(|errno| format!("{errno:?}"));
 
@@ -2513,6 +2553,8 @@ mod inode_tests {
     struct MemoryVolume {
         files: parking_lot::Mutex<BTreeMap<String, Vec<u8>>>,
         directories: parking_lot::Mutex<BTreeSet<String>>,
+        /// Each file's mode, as the FSAL keeps it; 0644 when none was set.
+        modes: parking_lot::Mutex<BTreeMap<String, u32>>,
     }
 
     fn missing(path: &str) -> FsalError {
@@ -2548,7 +2590,8 @@ mod inode_tests {
             } else {
                 let files = self.files.lock();
                 let data = files.get(path).ok_or_else(|| missing(path))?;
-                (FileType::File, data.len() as u64, 0o644, 1)
+                let mode = self.modes.lock().get(path).copied().unwrap_or(0o644);
+                (FileType::File, data.len() as u64, mode, 1)
             };
             Ok(FileAttributes {
                 file_type,
@@ -2669,11 +2712,34 @@ mod inode_tests {
             execution_id: ExecutionId,
             volume_id: VolumeId,
             path: &str,
+            mode: u32,
             _: &FsalAccessPolicy,
             _: Option<uuid::Uuid>,
         ) -> Result<AegisFileHandle, FsalError> {
             self.files.lock().insert(path.to_string(), Vec::new());
+            let mode = crate::domain::storage::volume_file_mode(mode);
+            self.modes.lock().insert(path.to_string(), mode);
             Ok(AegisFileHandle::new(execution_id, volume_id, path))
+        }
+
+        /// As the FSAL does: 0755 or 0644, any other mode refused.
+        async fn set_mode(
+            &self,
+            _: &AegisFileHandle,
+            path: &str,
+            _: &FsalAccessPolicy,
+            mode: u32,
+        ) -> Result<(), FsalError> {
+            if !self.files.lock().contains_key(path) {
+                return Err(missing(path));
+            }
+            let Some(mode) = crate::domain::storage::settable_file_mode(mode) else {
+                return Err(FsalError::Storage(StorageError::PermissionDenied(
+                    path.to_string(),
+                )));
+            };
+            self.modes.lock().insert(path.to_string(), mode);
+            Ok(())
         }
 
         async fn create_directory(
@@ -2793,6 +2859,46 @@ mod inode_tests {
         }
     }
 
+    /// ITEM-1418: a create through the mount keeps the mode it asks for,
+    /// and a SETATTR with a mode (`chmod`) sets it through the FSAL; a mode
+    /// the FSAL refuses is EPERM, never answered with success and left
+    /// undone (ADR-036 Update `file-modes-2026-12-22`, M5).
+    #[test]
+    fn a_creates_mode_is_kept_and_a_chmod_is_set_or_refused() {
+        let fixture = Fixture::new();
+        let mount = &fixture.mount;
+
+        let created = mount
+            .create_entry(ROOT_INODE, "run.sh", 0o100755)
+            .expect("create run.sh");
+        assert_eq!(created.perm, 0o755);
+        let ino: u64 = created.ino.into();
+
+        assert_eq!(
+            mount
+                .set_attributes(ino, Some(0o100644), None)
+                .map(|attr| attr.perm)
+                .map_err(|errno| format!("{errno:?}")),
+            Ok(0o644)
+        );
+        assert_eq!(
+            mount
+                .set_attributes(ino, Some(0o100700), None)
+                .map(|attr| attr.perm)
+                .map_err(|errno| format!("{errno:?}")),
+            Err(format!("{:?}", Errno::EPERM)),
+            "a chmod to a third mode answered success"
+        );
+        assert_eq!(
+            mount
+                .attributes(ino)
+                .map(|attr| attr.perm)
+                .map_err(|errno| format!("{errno:?}")),
+            Ok(0o644),
+            "a refused chmod changed the file"
+        );
+    }
+
     /// Regression (`clone-work-tree-io-error`, read on the box on
     /// 2026-10-11): git writes `.git/config` as `config.lock` and renames it
     /// over `config`. The kernel keeps the moved file's inode under its new
@@ -2806,7 +2912,7 @@ mod inode_tests {
         let mount = &fixture.mount;
 
         let lock: u64 = mount
-            .create_entry(ROOT_INODE, "a.lock")
+            .create_entry(ROOT_INODE, "a.lock", 0o644)
             .expect("create a.lock")
             .ino
             .into();
@@ -2832,7 +2938,7 @@ mod inode_tests {
         );
 
         let next_lock: u64 = mount
-            .create_entry(ROOT_INODE, "a.lock")
+            .create_entry(ROOT_INODE, "a.lock", 0o644)
             .expect("create a.lock again")
             .ino
             .into();
@@ -2855,7 +2961,7 @@ mod inode_tests {
             .ino
             .into();
         let file: u64 = mount
-            .create_entry(dir, "pack")
+            .create_entry(dir, "pack", 0o644)
             .expect("create tmp_pack/pack")
             .ino
             .into();
@@ -2881,7 +2987,7 @@ mod inode_tests {
         let mount = &fixture.mount;
 
         let first: u64 = mount
-            .create_entry(ROOT_INODE, "index.lock")
+            .create_entry(ROOT_INODE, "index.lock", 0o644)
             .expect("create index.lock")
             .ino
             .into();
@@ -2889,7 +2995,7 @@ mod inode_tests {
             .remove_file(ROOT_INODE, "index.lock")
             .expect("unlink index.lock");
         let second: u64 = mount
-            .create_entry(ROOT_INODE, "index.lock")
+            .create_entry(ROOT_INODE, "index.lock", 0o644)
             .expect("create index.lock again")
             .ino
             .into();
@@ -2918,7 +3024,7 @@ mod inode_tests {
             .ino
             .into();
         let kept: u64 = mount
-            .create_entry(data, "001.txt")
+            .create_entry(data, "001.txt", 0o644)
             .expect("create data/001.txt")
             .ino
             .into();
@@ -3132,6 +3238,7 @@ mod inode_tests {
                 execution_id: ExecutionId,
                 volume_id: VolumeId,
                 path: &str,
+                _: u32,
                 _: &FsalAccessPolicy,
                 _: Option<uuid::Uuid>,
             ) -> Result<AegisFileHandle, FsalError> {
@@ -3141,6 +3248,15 @@ mod inode_tests {
                     .unwrap()
                     .insert(path.to_string(), Vec::new());
                 Ok(AegisFileHandle::new(execution_id, volume_id, path))
+            }
+            async fn set_mode(
+                &self,
+                _: &AegisFileHandle,
+                _: &str,
+                _: &FsalAccessPolicy,
+                _: u32,
+            ) -> Result<(), FsalError> {
+                Ok(())
             }
             async fn create_directory(
                 &self,
@@ -3222,6 +3338,11 @@ mod inode_tests {
             }
         }
 
+        /// The inode of the file the mount creates as `name` in its root.
+        fn new_file(mount: &FuseFsal, name: &str) -> u64 {
+            mount.create_entry(ROOT_INODE, name, 0o644).unwrap().ino.0
+        }
+
         fn runtime() -> tokio::runtime::Runtime {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -3250,11 +3371,7 @@ mod inode_tests {
             let rt = runtime();
             let files = Arc::new(Files::default());
             let mount = mount_over(&files, &rt, WRITE_BUFFER_FLUSH_AT);
-            let ino = mount
-                .create_entry(ROOT_INODE, "catalog.json")
-                .unwrap()
-                .ino
-                .0;
+            let ino = new_file(&mount, "catalog.json");
             let mut want = Vec::new();
             for i in 0..759u64 {
                 let piece: Vec<u8> = (0..16 * 1024).map(|j| ((i * 31 + j) % 251) as u8).collect();
@@ -3284,14 +3401,14 @@ mod inode_tests {
             let rt = runtime();
             let files = Arc::new(Files::default());
             let mount = mount_over(&files, &rt, 4096);
-            let ino = mount.create_entry(ROOT_INODE, "random.bin").unwrap().ino.0;
+            let ino = new_file(&mount, "random.bin");
             let mut model: Vec<u8> = Vec::new();
             let mut rng = Lcg(0x5eed);
             for step in 0..2000u64 {
                 match rng.next(10) {
                     0 => {
                         let size = rng.next(20_000);
-                        mount.set_attributes(ino, Some(size)).unwrap();
+                        mount.set_attributes(ino, None, Some(size)).unwrap();
                         model.resize(size as usize, 0);
                     }
                     1 | 2 => {
@@ -3337,16 +3454,16 @@ mod inode_tests {
             let files = Arc::new(Files::default());
             let mount = mount_over(&files, &rt, 64 * 1024);
 
-            let closed = mount.create_entry(ROOT_INODE, "closed").unwrap().ino.0;
+            let closed = new_file(&mount, "closed");
             mount.write_data(closed, 0, &[1; 10_000]).unwrap();
             mount.write_data(closed, 10_000, &[2; 10_000]).unwrap();
             mount.flush_file(closed).unwrap();
 
-            let synced = mount.create_entry(ROOT_INODE, "synced").unwrap().ino.0;
+            let synced = new_file(&mount, "synced");
             mount.write_data(synced, 0, &[3; 5_000]).unwrap();
             mount.flush_file(synced).unwrap(); // fsync
 
-            let open = mount.create_entry(ROOT_INODE, "open").unwrap().ino.0;
+            let open = new_file(&mount, "open");
             for i in 0..5u64 {
                 mount
                     .write_data(open, i * 16 * 1024, &[4; 16 * 1024])
@@ -3372,7 +3489,7 @@ mod inode_tests {
             let rt = runtime();
             let files = Arc::new(Files::default());
             let mount = mount_over(&files, &rt, WRITE_BUFFER_FLUSH_AT);
-            let ino = mount.create_entry(ROOT_INODE, "full").unwrap().ino.0;
+            let ino = new_file(&mount, "full");
             files.refuse.store(true, Ordering::SeqCst);
             mount.write_data(ino, 0, b"no room").unwrap();
             assert_eq!(
@@ -3388,7 +3505,7 @@ mod inode_tests {
             let rt = runtime();
             let files = Arc::new(Files::default());
             let mount = mount_over(&files, &rt, WRITE_BUFFER_FLUSH_AT);
-            let ino = mount.create_entry(ROOT_INODE, "f").unwrap().ino.0;
+            let ino = new_file(&mount, "f");
             mount.write_data(ino, 0, b"hello ").unwrap();
             mount.write_data(ino, 6, b"world").unwrap();
             assert_eq!(mount.attributes(ino).unwrap().size, 11);
@@ -3403,7 +3520,7 @@ mod inode_tests {
             let rt = runtime();
             let files = Arc::new(Files::default());
             let mount = mount_over(&files, &rt, WRITE_BUFFER_FLUSH_AT);
-            let ino = mount.create_entry(ROOT_INODE, "index.lock").unwrap().ino.0;
+            let ino = new_file(&mount, "index.lock");
             mount.write_data(ino, 0, b"index bytes").unwrap();
             mount
                 .rename_entry(ROOT_INODE, "index.lock", ROOT_INODE, "index")
@@ -3412,7 +3529,7 @@ mod inode_tests {
             assert_eq!(files.of("/index").unwrap(), b"index bytes");
             assert!(files.of("/index.lock").is_none());
 
-            let gone = mount.create_entry(ROOT_INODE, "gone").unwrap().ino.0;
+            let gone = new_file(&mount, "gone");
             mount.write_data(gone, 0, b"never").unwrap();
             mount.remove_file(ROOT_INODE, "gone").unwrap();
             mount.flush_all_files().unwrap();
@@ -3426,8 +3543,8 @@ mod inode_tests {
             let rt = runtime();
             let files = Arc::new(Files::default());
             let mount = mount_over(&files, &rt, WRITE_BUFFER_FLUSH_AT);
-            let a = mount.create_entry(ROOT_INODE, "a").unwrap().ino.0;
-            let b = mount.create_entry(ROOT_INODE, "b").unwrap().ino.0;
+            let a = new_file(&mount, "a");
+            let b = new_file(&mount, "b");
             mount.write_data(a, 0, b"aaa").unwrap();
             mount.write_data(b, 0, b"bbb").unwrap();
             mount.flush_all_files().unwrap();
@@ -3558,9 +3675,20 @@ mod lookup_error_tests {
             _: ExecutionId,
             _: VolumeId,
             _: &str,
+            _: u32,
             _: &FsalAccessPolicy,
             _: Option<uuid::Uuid>,
         ) -> Result<AegisFileHandle, FsalError> {
+            unimplemented!("stub")
+        }
+
+        async fn set_mode(
+            &self,
+            _: &AegisFileHandle,
+            _: &str,
+            _: &FsalAccessPolicy,
+            _: u32,
+        ) -> Result<(), FsalError> {
             unimplemented!("stub")
         }
 

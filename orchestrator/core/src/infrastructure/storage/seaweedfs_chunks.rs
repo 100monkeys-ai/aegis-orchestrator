@@ -236,6 +236,30 @@ impl FilerChunks {
         ))))
     }
 
+    /// Keep `mode` as the mode of the file at `path`: the entry's
+    /// permission bits become `mode`, its type bits, chunks and every other
+    /// attribute stay as they were, and its content is not read (ADR-036
+    /// Update `file-modes-2026-12-22`, M5).
+    pub(crate) async fn set_mode(&self, path: &str, mode: u32) -> Result<(), ChunkStepError> {
+        let mut client = self.client().await?;
+        let mut last_refusal = String::new();
+        for _ in 0..ENTRY_CHANGED_ATTEMPTS {
+            let entry = self.lookup(&mut client, path).await?;
+            let updated = with_mode(&entry, mode)?;
+            match self
+                .update_if_unchanged(&mut client, path, entry, updated)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(UpdateRefused::Changed(reason)) => last_refusal = reason,
+                Err(UpdateRefused::Failed(e)) => return Err(e.into()),
+            }
+        }
+        Err(ChunkStepError::Storage(StorageError::Unknown(format!(
+            "mode {mode:o} of {path}: the entry kept changing under it: {last_refusal}"
+        ))))
+    }
+
     /// Store `data`, the bytes at `offset` of the file at `path`, as one
     /// chunk no entry holds yet (the write-back queue's upload).
     pub(crate) async fn upload(
@@ -459,6 +483,22 @@ fn newest_chunk_ts(entry: &Entry) -> i64 {
         .unwrap_or(0)
 }
 
+/// `entry` with `mode` as its permission bits, its type bits and every
+/// other attribute as they were; no setuid, setgid or sticky bit survives.
+/// A directory's mode is not set.
+fn with_mode(entry: &Entry, mode: u32) -> Result<Entry, ChunkStepError> {
+    if entry.is_directory {
+        return Err(ChunkStepError::Storage(StorageError::IsDirectory(
+            entry.name.clone(),
+        )));
+    }
+    let mut updated = entry.clone();
+    let attributes = updated.attributes.get_or_insert_with(Default::default);
+    attributes.file_mode = (attributes.file_mode & !0o7777) | (mode & 0o777);
+    attributes.ctime = unix_seconds();
+    Ok(updated)
+}
+
 /// Refuse an entry whose bytes are not plain chunks this module rewrites.
 fn refuse_unchunked(entry: &Entry, clipping: bool) -> Result<(), ChunkStepError> {
     if entry.is_directory {
@@ -541,5 +581,46 @@ mod tests {
     fn a_path_splits_into_its_directory_and_name() {
         assert_eq!(split_path("/v/a/pack").unwrap(), ("/v/a", "pack"));
         assert_eq!(split_path("/pack").unwrap(), ("/", "pack"));
+    }
+
+    /// ITEM-1418: a `chmod` sets the entry's permission bits and keeps its
+    /// type bits, its chunks and its size; no setuid bit survives it
+    /// (ADR-036 Update `file-modes-2026-12-22`, M5).
+    #[test]
+    fn an_entrys_mode_is_set_and_the_rest_of_it_kept() {
+        let entry = Entry {
+            name: "run.sh".to_string(),
+            chunks: vec![FileChunk {
+                file_id: "3,01637037d6".to_string(),
+                size: 9,
+                ..Default::default()
+            }],
+            attributes: Some(filer_pb::FuseAttributes {
+                file_size: 9,
+                file_mode: (1 << 23) | 0o4660,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let updated = with_mode(&entry, 0o755).unwrap();
+        let attributes = updated.attributes.clone().unwrap();
+        assert_eq!(attributes.file_mode, (1 << 23) | 0o755);
+        assert_eq!(attributes.file_size, 9);
+        assert_eq!(updated.chunks, entry.chunks);
+    }
+
+    /// A directory's mode is not set.
+    #[test]
+    fn a_directorys_mode_is_not_set() {
+        let directory = Entry {
+            name: "bin".to_string(),
+            is_directory: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            with_mode(&directory, 0o644),
+            Err(ChunkStepError::Storage(StorageError::IsDirectory(_)))
+        ));
     }
 }

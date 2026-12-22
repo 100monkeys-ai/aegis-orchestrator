@@ -292,6 +292,27 @@ impl StorageProvider for LocalHostStorageProvider {
         file.set_len(size)
             .map_err(|e| StorageError::IoError(e.to_string()))
     }
+
+    async fn set_mode(&self, path: &str, mode: u32) -> Result<(), StorageError> {
+        let fs_path = self.resolve_path(path);
+        let metadata =
+            std::fs::metadata(&fs_path).map_err(|e| StorageError::FileNotFound(e.to_string()))?;
+        if metadata.is_dir() {
+            return Err(StorageError::IsDirectory(path.to_string()));
+        }
+        // The file keeps its new mode as one of git's two (ADR-036 Update
+        // `file-modes-2026-12-22`, M5).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::Permissions::from_mode(volume_file_mode(mode));
+            std::fs::set_permissions(&fs_path, permissions)
+                .map_err(|e| StorageError::IoError(e.to_string()))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -351,5 +372,30 @@ mod tests {
         .unwrap();
         assert_eq!(provider.stat("/README").await.unwrap().mode, 0o644);
         assert_eq!(provider.stat("/").await.unwrap().mode, 0o755);
+    }
+
+    /// ITEM-1418: `set_mode` keeps a file's new mode on the host, held to
+    /// git's two, and `stat` reports it (ADR-036 Update
+    /// `file-modes-2026-12-22`, M5).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn set_mode_keeps_the_files_new_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("scratch root");
+        let provider = LocalHostStorageProvider::new(root.path()).expect("provider");
+        let path = "/run.sh";
+        provider.create_file(path, 0o644).await.expect("create");
+
+        provider.set_mode(path, 0o755).await.expect("chmod");
+        let host_mode = std::fs::metadata(root.path().join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(host_mode, 0o755);
+        assert_eq!(provider.stat(path).await.unwrap().mode, 0o755);
+
+        provider.set_mode(path, 0o644).await.expect("chmod");
+        assert_eq!(provider.stat(path).await.unwrap().mode, 0o644);
     }
 }

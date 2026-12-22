@@ -12,10 +12,16 @@
 //! - **Purpose:** Implements internal responsibilities for opendal
 
 use crate::domain::storage::{
-    DirEntry, FileAttributes, FileHandle, FileType, OpenMode, StorageError, StorageProvider,
+    volume_file_mode, DirEntry, FileAttributes, FileHandle, FileType, OpenMode, StorageError,
+    StorageProvider, EXECUTABLE_FILE_MODE, REGULAR_FILE_MODE,
 };
 use async_trait::async_trait;
 use opendal::Operator;
+
+/// The user metadata key an object keeps its mode under, one of git's two in
+/// octal: OpenDAL's side record of a POSIX mode (ADR-036 Update
+/// `file-modes-2026-12-22`, M2).
+const MODE_KEY: &str = "aegis-mode";
 
 pub struct OpenDalStorageProvider {
     operator: Operator,
@@ -25,6 +31,54 @@ impl OpenDalStorageProvider {
     /// Create a new OpenDalStorageProvider using an existing Operator
     pub fn new(operator: Operator) -> Self {
         Self { operator }
+    }
+
+    /// Write `content` as the whole object at `path`, keeping `mode`, as one
+    /// of git's two, in its user metadata. A service that keeps no user
+    /// metadata writes a regular file as before and refuses an executable
+    /// one rather than drop its mode (ADR-036 Update
+    /// `file-modes-2026-12-22`, M2).
+    async fn write_whole(
+        &self,
+        path: &str,
+        content: Vec<u8>,
+        mode: u32,
+    ) -> Result<(), StorageError> {
+        let mode = volume_file_mode(mode);
+        if self.operator.info().capability().write_with_user_metadata {
+            self.operator
+                .write_with(path, content)
+                .user_metadata([(MODE_KEY.to_string(), format!("{mode:o}"))])
+                .await?;
+            return Ok(());
+        }
+        if mode == EXECUTABLE_FILE_MODE {
+            return Err(StorageError::PermissionDenied(format!(
+                "{path} cannot be kept executable: this storage keeps no user metadata"
+            )));
+        }
+        self.operator.write(path, content).await?;
+        Ok(())
+    }
+
+    /// The mode the object at `path` keeps now; 0644 for one there is none
+    /// of yet.
+    async fn stored_mode(&self, path: &str) -> u32 {
+        match self.operator.stat(path).await {
+            Ok(meta) => kept_mode(&meta),
+            Err(_) => REGULAR_FILE_MODE,
+        }
+    }
+}
+
+/// The mode an object's user metadata keeps, as one of git's two; 0644 when
+/// it keeps none (an object written before, or by a service that keeps no
+/// user metadata).
+fn kept_mode(meta: &opendal::Metadata) -> u32 {
+    let kept = meta.user_metadata().and_then(|m| m.get(MODE_KEY));
+    match kept.and_then(|mode| u32::from_str_radix(mode, 8).ok()) {
+        Some(mode) => volume_file_mode(mode),
+        None => REGULAR_FILE_MODE,
     }
 }
 
@@ -128,7 +182,9 @@ impl StorageProvider for OpenDalStorageProvider {
         let path = String::from_utf8(handle.0.clone())
             .map_err(|_| StorageError::InvalidPath("Invalid handle".into()))?;
 
-        self.operator.write(&path, data.to_vec()).await?;
+        // The object is written whole, with the mode it keeps.
+        let mode = self.stored_mode(&path).await;
+        self.write_whole(&path, data.to_vec(), mode).await?;
         Ok(data.len())
     }
 
@@ -166,7 +222,7 @@ impl StorageProvider for OpenDalStorageProvider {
             mode: if file_type == FileType::Directory {
                 0o755
             } else {
-                0o644
+                kept_mode(&meta)
             },
             uid: 1000,
             gid: 1000,
@@ -191,8 +247,8 @@ impl StorageProvider for OpenDalStorageProvider {
         Ok(result)
     }
 
-    async fn create_file(&self, path: &str, _mode: u32) -> Result<FileHandle, StorageError> {
-        self.operator.write(path, Vec::<u8>::new()).await?;
+    async fn create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
+        self.write_whole(path, Vec::new(), mode).await?;
         let path_bytes = path.as_bytes().to_vec();
         Ok(FileHandle(path_bytes))
     }
@@ -213,8 +269,22 @@ impl StorageProvider for OpenDalStorageProvider {
             return Ok(());
         }
         content.resize(size as usize, 0);
-        self.operator.write(path, content).await?;
-        Ok(())
+        let mode = self.stored_mode(path).await;
+        self.write_whole(path, content, mode).await
+    }
+
+    async fn set_mode(&self, path: &str, mode: u32) -> Result<(), StorageError> {
+        // An object's user metadata is written with it: the object is
+        // written again whole, its bytes as they were, with the new mode.
+        let meta = self.operator.stat(path).await?;
+        if meta.is_dir() {
+            return Err(StorageError::IsDirectory(path.to_string()));
+        }
+        if kept_mode(&meta) == volume_file_mode(mode) {
+            return Ok(());
+        }
+        let content = self.operator.read(path).await?.to_vec();
+        self.write_whole(path, content, mode).await
     }
 }
 
@@ -469,5 +539,61 @@ mod tests {
 
         provider.truncate("v/f", 5).await.expect("truncate to 5");
         assert_eq!(std::fs::read(root.join("v/f")).unwrap(), b"012\0\0");
+    }
+
+    /// ITEM-1418: an object keeps its mode in its user metadata,
+    /// `aegis-mode` (ADR-036 Update `file-modes-2026-12-22`, M2, M3 and
+    /// M5): created 0755 it reads back 0755, a write and a truncate keep it,
+    /// and `set_mode` changes it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_objects_mode_is_kept_in_its_user_metadata() {
+        let (_tmp, provider) = scratch();
+        let path = "/bin/run.sh";
+        let handle = provider
+            .create_file(path, 0o100755)
+            .await
+            .expect("create_file");
+        assert_eq!(provider.stat(path).await.unwrap().mode, 0o755);
+
+        provider
+            .write_at(&handle, 0, b"#!/bin/sh\n")
+            .await
+            .expect("write_at");
+        provider.truncate(path, 4).await.expect("truncate");
+        assert_eq!(provider.stat(path).await.unwrap().mode, 0o755);
+
+        provider.set_mode(path, 0o644).await.expect("chmod");
+        assert_eq!(provider.stat(path).await.unwrap().mode, 0o644);
+        provider.set_mode(path, 0o755).await.expect("chmod");
+        assert_eq!(provider.stat(path).await.unwrap().mode, 0o755);
+    }
+
+    /// ITEM-1418: a service that keeps no user metadata (`memory`) refuses
+    /// to keep a file executable rather than drop its mode, and writes a
+    /// regular file as before (ADR-036 Update `file-modes-2026-12-22`, M2).
+    #[tokio::test]
+    async fn a_service_without_user_metadata_refuses_an_executable_file() {
+        let provider = create_storage_provider(StorageBackend::OpenDal {
+            provider: "memory".to_string(),
+            options: HashMap::new(),
+        })
+        .expect("the memory scheme is registered");
+
+        let refused = provider.create_file("/run.sh", 0o755).await;
+        assert!(
+            matches!(refused, Err(StorageError::PermissionDenied(_))),
+            "got {refused:?}"
+        );
+        provider
+            .create_file("/README", 0o644)
+            .await
+            .expect("a regular file");
+        assert_eq!(provider.stat("/README").await.unwrap().mode, 0o644);
+        let refused = provider.set_mode("/README", 0o755).await;
+        assert!(
+            matches!(refused, Err(StorageError::PermissionDenied(_))),
+            "got {refused:?}"
+        );
     }
 }

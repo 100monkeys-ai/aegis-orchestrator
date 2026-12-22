@@ -99,6 +99,18 @@ pub fn volume_file_mode(mode: u32) -> u32 {
     }
 }
 
+/// The mode a `chmod` of a volume file may set: [`EXECUTABLE_FILE_MODE`] or
+/// [`REGULAR_FILE_MODE`] exactly, its file type bits aside. Any other mode is
+/// `None`, and the change is refused, never answered with success and left
+/// undone (ADR-036 Update `file-modes-2026-12-22`, M5).
+pub fn settable_file_mode(mode: u32) -> Option<u32> {
+    match mode & 0o7777 {
+        EXECUTABLE_FILE_MODE => Some(EXECUTABLE_FILE_MODE),
+        REGULAR_FILE_MODE => Some(REGULAR_FILE_MODE),
+        _ => None,
+    }
+}
+
 /// Directory entry
 ///
 /// Represents a single entry in directory listing (readdir).
@@ -314,6 +326,26 @@ pub trait StorageProvider: Send + Sync {
         let _ = (path, size);
         Err(StorageError::Unknown(
             "truncate is not supported by this storage backend".to_string(),
+        ))
+    }
+
+    /// Set a file's mode (`chmod`)
+    ///
+    /// The file keeps `mode` as one of git's two ([`volume_file_mode`]), and
+    /// `stat` reports it after. AegisFSAL asks only for 0755 or 0644
+    /// ([`settable_file_mode`]; ADR-036 Update `file-modes-2026-12-22`, M5).
+    ///
+    /// # Arguments
+    /// * `path` - Remote file path
+    /// * `mode` - The file's new mode
+    ///
+    /// # Returns
+    /// * `Ok(())` if the file now keeps `mode`
+    /// * `Err(StorageError)` if the backend cannot keep it
+    async fn set_mode(&self, path: &str, mode: u32) -> Result<(), StorageError> {
+        let _ = (path, mode);
+        Err(StorageError::Unknown(
+            "setting a file's mode is not supported by this storage backend".to_string(),
         ))
     }
 }
@@ -559,6 +591,29 @@ mod tests {
             assert_eq!(volume_file_mode(asked), kept, "mode {asked:o}");
         }
         assert_eq!((EXECUTABLE_FILE_MODE, REGULAR_FILE_MODE), (0o755, 0o644));
+    }
+
+    /// ITEM-1418: a `chmod` of a volume file sets 0755 or 0644 exactly, its
+    /// file type bits aside, and no other mode (ADR-036 Update
+    /// `file-modes-2026-12-22`, M5).
+    #[test]
+    fn only_gits_two_modes_may_be_set() {
+        for (asked, set) in [
+            (0o755, Some(0o755)),
+            (0o644, Some(0o644)),
+            (0o100755, Some(0o755)),
+            (0o100644, Some(0o644)),
+            (0o700, None),
+            (0o777, None),
+            (0o775, None),
+            (0o600, None),
+            (0o664, None),
+            (0o4755, None),
+            (0o1644, None),
+            (0, None),
+        ] {
+            assert_eq!(settable_file_mode(asked), set, "mode {asked:o}");
+        }
     }
 
     #[tokio::test]

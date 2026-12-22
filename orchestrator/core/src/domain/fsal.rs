@@ -1237,6 +1237,78 @@ impl AegisFSAL {
         Ok(())
     }
 
+    /// Set a file's mode (`chmod`) to 0755 or 0644, the two modes a volume
+    /// file keeps. Any other mode is refused, never answered with success
+    /// and left undone; a directory keeps 0755. It is a write, under the
+    /// write policy as `truncate` is (ADR-036 Update
+    /// `file-modes-2026-12-22`, M5).
+    pub async fn set_mode(
+        &self,
+        handle: &AegisFileHandle,
+        path: &str,
+        policy: &FsalAccessPolicy,
+        mode: u32,
+    ) -> Result<(), FsalError> {
+        use crate::domain::storage::{settable_file_mode, FileType};
+
+        // 1. Authorize
+        let volume = self.authorize_handle(handle).await?;
+
+        // 2. Sanitize path and enforce the write policy
+        let canonical = self.path_sanitizer.canonicalize(path, Some("/"))?;
+        let path_string = canonical.to_str().unwrap().replace("\\", "/");
+        let path_str = path_string.as_str();
+        if let Err(e) = self.enforce_write_policy(policy, path_str) {
+            self.emit_policy_violation(
+                PolicyViolationContext {
+                    execution_id: handle.execution_id().copied(),
+                    workflow_execution_id: handle.workflow_execution_id(),
+                    volume_id: handle.volume_id,
+                    operation: "write",
+                    caller_node_id: None,
+                    host_node_id: None,
+                },
+                path_str,
+                &e,
+            )
+            .await;
+            return Err(e);
+        }
+        let full_path = self.routed_storage_path(&volume, path_str);
+
+        // 3. The file as the write-back queue or storage holds it
+        let mut gate = self.write_back_gate(&volume).await?;
+        let attrs = match gate.as_mut().and_then(|gate| gate.stat(&full_path)) {
+            Some(attrs) => attrs?,
+            None => self.storage_provider.stat(&full_path).await?,
+        };
+
+        // 4. Only git's two modes are set, and a directory keeps 0755
+        let directory = attrs.file_type == FileType::Directory;
+        let settable = settable_file_mode(mode).filter(|m| !directory || *m == 0o755);
+        let Some(mode) = settable else {
+            return Err(FsalError::Storage(StorageError::PermissionDenied(format!(
+                "mode {:o} of {path_str} refused: a file keeps 0755 or 0644",
+                mode & 0o7777
+            ))));
+        };
+        if attrs.mode == mode {
+            return Ok(());
+        }
+
+        // 5. Set it in the queue when the queue holds the file, else in storage
+        let queued = gate
+            .as_mut()
+            .is_some_and(|gate| gate.try_set_mode(&full_path, mode));
+        if !queued {
+            if let Some(gate) = gate.as_mut() {
+                gate.barrier().await?;
+            }
+            self.storage_provider.set_mode(&full_path, mode).await?;
+        }
+        Ok(())
+    }
+
     /// Create a file
     pub async fn create_file(
         &self,
@@ -2986,6 +3058,13 @@ mod tests {
                 .resize(size as usize, 0);
             Ok(())
         }
+        async fn set_mode(&self, path: &str, mode: u32) -> Result<(), StorageError> {
+            if !self.files.lock().contains_key(path) {
+                return Err(StorageError::FileNotFound(path.to_string()));
+            }
+            self.modes.lock().insert(path.to_string(), mode);
+            Ok(())
+        }
     }
 
     const VOLUME_ROOT: &str = "/aegis/volumes/test/v1";
@@ -3063,6 +3142,17 @@ mod tests {
                 .expect("create");
         }
 
+        async fn set_mode(&self, path: &str, mode: u32) -> Result<(), FsalError> {
+            self.fsal
+                .set_mode(
+                    &AegisFileHandle::new(self.execution_id, self.volume.id, path),
+                    path,
+                    &self.policy,
+                    mode,
+                )
+                .await
+        }
+
         async fn rename(&self, from: &str, to: &str) {
             self.fsal
                 .rename(RenameFsalRequest {
@@ -3133,6 +3223,48 @@ mod tests {
                 .unwrap();
             assert_eq!(attrs.mode, kept, "{path} as getattr answers it");
         }
+    }
+
+    /// ITEM-1418: a `chmod` through AegisFSAL sets 0755 or 0644 in storage,
+    /// and `getattr` answers it; any other mode is refused, and the file
+    /// keeps its own (ADR-036 Update `file-modes-2026-12-22`, M5).
+    #[tokio::test]
+    async fn a_files_mode_is_set_to_one_of_gits_two_and_any_other_refused() {
+        let counted = Counted::new(10_000_000, VolumeUsageLedger::default()).await;
+        let path = "/run.sh";
+        counted.create(path).await;
+        let stored = || {
+            counted
+                .storage
+                .modes
+                .lock()
+                .get(&format!("{VOLUME_ROOT}{path}"))
+                .copied()
+        };
+
+        counted.set_mode(path, 0o755).await.unwrap();
+        assert_eq!(stored(), Some(0o755));
+        let attrs = counted
+            .fsal
+            .getattr(counted.execution_id, counted.volume.id, path, 1, 1, None)
+            .await
+            .unwrap();
+        assert_eq!(attrs.mode, 0o755);
+
+        for refused in [0o700, 0o777, 0o600, 0o4755] {
+            let answer = counted.set_mode(path, refused).await;
+            assert!(
+                matches!(
+                    answer,
+                    Err(FsalError::Storage(StorageError::PermissionDenied(_)))
+                ),
+                "mode {refused:o}: {answer:?}"
+            );
+        }
+        assert_eq!(stored(), Some(0o755), "a refused chmod changed the file");
+
+        counted.set_mode(path, 0o100644).await.unwrap();
+        assert_eq!(stored(), Some(0o644));
     }
 
     /// The count is the truth after writes, overwrites, writes past the
@@ -3780,6 +3912,33 @@ mod tests {
                 .modes
                 .lock()
                 .get(&format!("{VOLUME_ROOT}/bin/run.sh"))
+                .copied();
+            assert_eq!(kept, Some(0o755), "in storage after the drain");
+        }
+
+        /// ITEM-1418: a `chmod` of a file the queue holds sets its mode in
+        /// the queue, and storage keeps that mode after the drain (ADR-036
+        /// Update `file-modes-2026-12-22`, M5).
+        #[tokio::test]
+        async fn a_queued_files_mode_is_set_in_the_queue() {
+            let (counted, _lease, _filer) = leased(Some(1)).await;
+            let path = "/bin/run.sh";
+            counted.create(path).await;
+            counted.set_mode(path, 0o755).await.unwrap();
+            assert_eq!(stored(&counted, path), None, "still queued");
+            let attrs = counted
+                .fsal
+                .getattr(counted.execution_id, counted.volume.id, path, 1, 1, None)
+                .await
+                .unwrap();
+            assert_eq!(attrs.mode, 0o755, "the queue's answer");
+
+            sync(&counted).await;
+            let kept = counted
+                .storage
+                .modes
+                .lock()
+                .get(&format!("{VOLUME_ROOT}{path}"))
                 .copied();
             assert_eq!(kept, Some(0o755), "in storage after the drain");
         }

@@ -34,7 +34,7 @@ use tonic::{Request, Response, Status};
 
 use crate::domain::cluster::{NodeClusterRepository, NodeId};
 use crate::domain::fsal::{
-    AegisFSAL, FsalAccessPolicy, FsalError, NodeStorageRequest, RenameFsalRequest,
+    AegisFSAL, AegisFileHandle, FsalAccessPolicy, FsalError, NodeStorageRequest, RenameFsalRequest,
 };
 use crate::domain::path_sanitizer::PathSanitizer;
 use crate::domain::shared_kernel::ExecutionId;
@@ -45,8 +45,8 @@ use crate::infrastructure::aegis_remote_storage_proto::{
     remote_storage_service_server::RemoteStorageService, CloseFileRequest, CreateFileRequest,
     DirEntryProto, GetUsageRequest, GetUsageResponse, HealthCheckRequest, OpenFileRequest,
     OpenFileResponse, ReadAtRequest, ReadAtResponse, ReaddirResponse, RemoteStorageRequest,
-    RemoteStorageResponse, RenameRequest, SetQuotaRequest, StatResponse, WriteAtRequest,
-    WriteAtResponse,
+    RemoteStorageResponse, RenameRequest, SetModeRequest, SetQuotaRequest, StatResponse,
+    WriteAtRequest, WriteAtResponse,
 };
 use crate::infrastructure::cluster::node_envelope::{
     ClusterNodeKeys, EnvelopeError, NodeEnvelopeVerifier,
@@ -620,6 +620,27 @@ impl RemoteStorageService for RemoteStorageServiceHandler {
                 host_node_id: Some(self.host_node_id),
                 workflow_execution_id: None,
             })
+            .await
+            .map_err(Self::fsal_err_to_status)?;
+
+        Ok(Response::new(Self::ok_response()))
+    }
+
+    /// `chmod` from another node: the mode is set through the host's
+    /// AegisFSAL, 0755 or 0644 only (ADR-036 Update `file-modes-2026-12-22`,
+    /// M5).
+    async fn set_mode(
+        &self,
+        request: Request<SetModeRequest>,
+    ) -> Result<Response<RemoteStorageResponse>, Status> {
+        let req = request.into_inner();
+        self.authenticate(req.envelope).await?;
+        let volume_id = Self::parse_volume_id(&req.volume_id)?;
+        let handle = AegisFileHandle::new(Self::sentinel_execution_id(), volume_id, &req.path);
+        let policy = Self::system_policy();
+
+        self.fsal
+            .set_mode(&handle, &req.path, &policy, req.mode)
             .await
             .map_err(Self::fsal_err_to_status)?;
 

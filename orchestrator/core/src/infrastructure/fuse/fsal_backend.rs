@@ -91,12 +91,24 @@ pub trait FsalBackend: Send + Sync + 'static {
         size: u64,
     ) -> Result<(), FsalError>;
 
-    /// Create a file and return its handle.
+    /// Set a file's mode (`chmod`): 0755 or 0644, any other refused
+    /// (ADR-036 Update `file-modes-2026-12-22`, M5).
+    async fn set_mode(
+        &self,
+        handle: &AegisFileHandle,
+        path: &str,
+        policy: &FsalAccessPolicy,
+        mode: u32,
+    ) -> Result<(), FsalError>;
+
+    /// Create a file with the mode it asks for (after the umask), kept as
+    /// one of git's two, and return its handle.
     async fn create_file(
         &self,
         execution_id: ExecutionId,
         volume_id: VolumeId,
         path: &str,
+        mode: u32,
         policy: &FsalAccessPolicy,
         workflow_execution_id: Option<uuid::Uuid>,
     ) -> Result<AegisFileHandle, FsalError>;
@@ -244,11 +256,22 @@ impl FsalBackend for DirectFsalBackend {
         self.0.truncate(handle, path, policy, size).await
     }
 
+    async fn set_mode(
+        &self,
+        handle: &AegisFileHandle,
+        path: &str,
+        policy: &FsalAccessPolicy,
+        mode: u32,
+    ) -> Result<(), FsalError> {
+        self.0.set_mode(handle, path, policy, mode).await
+    }
+
     async fn create_file(
         &self,
         execution_id: ExecutionId,
         volume_id: VolumeId,
         path: &str,
+        mode: u32,
         policy: &FsalAccessPolicy,
         workflow_execution_id: Option<uuid::Uuid>,
     ) -> Result<AegisFileHandle, FsalError> {
@@ -257,7 +280,7 @@ impl FsalBackend for DirectFsalBackend {
                 execution_id,
                 volume_id,
                 path,
-                mode: crate::domain::storage::REGULAR_FILE_MODE,
+                mode,
                 policy,
                 emit_event: true,
                 caller_node_id: None,

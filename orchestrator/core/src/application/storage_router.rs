@@ -137,6 +137,10 @@ impl StorageProvider for StorageRouter {
         self.provider_for_path(path)?.truncate(path, size).await
     }
 
+    async fn set_mode(&self, path: &str, mode: u32) -> Result<(), StorageError> {
+        self.provider_for_path(path)?.set_mode(path, mode).await
+    }
+
     async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
         self.provider_for_path(path)?.delete_file(path).await
     }
@@ -192,5 +196,22 @@ mod tests {
             &router.provider_for_path("/opt/data/some/path.txt").unwrap(),
             &(local_provider.clone() as Arc<dyn StorageProvider>)
         ));
+    }
+
+    /// ITEM-1418: a `chmod` reaches the provider that holds the path
+    /// (ADR-036 Update `file-modes-2026-12-22`, M5).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn set_mode_reaches_the_provider_that_holds_the_path() {
+        let root = tempfile::tempdir().expect("scratch root");
+        let router = StorageRouter::new(
+            Arc::new(TestStorageProvider::new()),
+            Arc::new(LocalHostStorageProvider::new(root.path()).unwrap()),
+            Arc::new(SealStorageProvider::new()),
+        );
+        router.create_file("/run.sh", 0o644).await.unwrap();
+
+        router.set_mode("/run.sh", 0o755).await.unwrap();
+        assert_eq!(router.stat("/run.sh").await.unwrap().mode, 0o755);
     }
 }

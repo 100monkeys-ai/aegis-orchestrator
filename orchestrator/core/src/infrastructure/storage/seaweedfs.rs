@@ -954,6 +954,20 @@ impl StorageProvider for SeaweedFSAdapter {
         let _changes = self.changes(vec![path], vec![]);
         self.filer_truncate(path, size).await
     }
+
+    async fn set_mode(&self, path: &str, mode: u32) -> Result<(), StorageError> {
+        // The entry's attributes, set over the filer's gRPC: its HTTP API
+        // takes a mode only with the file's whole content.
+        let _changes = self.changes(vec![path], vec![]);
+        match self.chunks()?.set_mode(path, volume_file_mode(mode)).await {
+            Ok(()) => Ok(()),
+            Err(ChunkStepError::NotFound) => Err(StorageError::FileNotFound(path.to_string())),
+            Err(ChunkStepError::NotChunked(held_as)) => Err(StorageError::Unknown(format!(
+                "mode of {path}: the entry is held as {held_as}"
+            ))),
+            Err(ChunkStepError::Storage(e)) => Err(e),
+        }
+    }
 }
 
 impl SeaweedFSAdapter {

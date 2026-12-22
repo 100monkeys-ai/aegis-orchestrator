@@ -1118,14 +1118,49 @@ impl NFSFileSystem for AegisFsalAdapter {
     async fn setattr(
         &self,
         id: fileid3,
-        _setattr: nfsserve::nfs::sattr3,
+        setattr: nfsserve::nfs::sattr3,
     ) -> Result<fattr3, nfsserve::nfs::nfsstat3> {
         debug!("NFS SETATTR: id={}", id);
 
-        // setattr is intentionally a no-op: UID/GID squashing (ADR-036) means
+        // A mode (`chmod`) is set through the FSAL: 0755 or 0644, any other
+        // refused NFS3ERR_PERM (ADR-036 Update `file-modes-2026-12-22`, M5).
+        // Owner and times are not stored: UID/GID squashing (ADR-036) means
         // the orchestrator controls file ownership, not the agent container.
-        // Return current attributes unchanged.
+        if let nfsserve::nfs::set_mode3::mode(mode) = setattr.mode {
+            let (handle, path) = self
+                .decode_handle(id)
+                .map_err(|_| nfsserve::nfs::nfsstat3::NFS3ERR_BADHANDLE)?;
+            let context = self.get_context(handle.volume_id)?;
+            self.fsal
+                .set_mode(&handle, &path, &context.policy, mode)
+                .await
+                .map_err(|e| {
+                    AegisFsalAdapter::record_fsal_security_metrics(&e);
+                    error!("FSAL set_mode failed: {e}");
+                    set_mode_status(&e)
+                })?;
+        }
         self.getattr(id).await
+    }
+}
+
+/// The NFS status a refused `chmod` answers: a mode a volume file does not
+/// keep is NFS3ERR_PERM, a policy's refusal NFS3ERR_ACCES, a file the volume
+/// does not hold NFS3ERR_NOENT, any other failure NFS3ERR_IO (ADR-036 Update
+/// `file-modes-2026-12-22`, M5).
+fn set_mode_status(e: &crate::domain::fsal::FsalError) -> nfsserve::nfs::nfsstat3 {
+    use crate::domain::fsal::FsalError;
+    use crate::domain::storage::StorageError;
+    use nfsserve::nfs::nfsstat3;
+    match e {
+        FsalError::Storage(StorageError::PermissionDenied(_)) => nfsstat3::NFS3ERR_PERM,
+        FsalError::PolicyViolation(_) | FsalError::UnauthorizedAccess { .. } => {
+            nfsstat3::NFS3ERR_ACCES
+        }
+        FsalError::Storage(StorageError::FileNotFound(_) | StorageError::NotFound(_)) => {
+            nfsstat3::NFS3ERR_NOENT
+        }
+        _ => nfsstat3::NFS3ERR_IO,
     }
 }
 
@@ -1234,5 +1269,25 @@ mod tests {
     fn test_nfs_server_creation() {
         let module_marker = "nfs_server_creation";
         assert_eq!(module_marker, "nfs_server_creation");
+    }
+
+    /// ITEM-1418: a SETATTR whose mode the FSAL refuses (a `chmod` to a mode
+    /// a volume file does not keep) is NFS3ERR_PERM, never success; a
+    /// policy's refusal stays NFS3ERR_ACCES, and a missing file NFS3ERR_NOENT
+    /// (ADR-036 Update `file-modes-2026-12-22`, M5).
+    #[test]
+    fn a_refused_mode_is_nfs3err_perm() {
+        use crate::domain::fsal::FsalError;
+        use crate::domain::storage::StorageError;
+        use nfsserve::nfs::nfsstat3;
+        let refused = FsalError::Storage(StorageError::PermissionDenied("mode 700".into()));
+        let status = super::set_mode_status(&refused);
+        assert!(matches!(status, nfsstat3::NFS3ERR_PERM), "{status:?}");
+        let policy = FsalError::PolicyViolation("/etc is not writable".into());
+        let status = super::set_mode_status(&policy);
+        assert!(matches!(status, nfsstat3::NFS3ERR_ACCES), "{status:?}");
+        let missing = FsalError::Storage(StorageError::FileNotFound("/run.sh".into()));
+        let status = super::set_mode_status(&missing);
+        assert!(matches!(status, nfsstat3::NFS3ERR_NOENT), "{status:?}");
     }
 }

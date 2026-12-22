@@ -27,7 +27,7 @@ use crate::domain::storage::{
 use crate::infrastructure::aegis_cluster_proto::SealNodeEnvelope as ProtoEnvelope;
 use crate::infrastructure::aegis_remote_storage_proto::{
     remote_storage_service_client::RemoteStorageServiceClient, CreateFileRequest, GetUsageRequest,
-    OpenFileRequest, RemoteStorageRequest, RenameRequest, SetQuotaRequest,
+    OpenFileRequest, RemoteStorageRequest, RenameRequest, SetModeRequest, SetQuotaRequest,
 };
 
 /// gRPC-backed storage provider for cross-node volume access.
@@ -487,6 +487,31 @@ impl StorageProvider for SealStorageProvider {
                 volume_id,
                 from_path: internal_from,
                 to_path: internal_to,
+            })
+            .await
+            .map_err(Self::status_to_storage_err)?
+            .into_inner();
+
+        if resp.success {
+            Ok(())
+        } else {
+            Err(StorageError::Unknown(resp.error_message))
+        }
+    }
+
+    /// The host node sets the mode through its AegisFSAL, 0755 or 0644 only
+    /// (ADR-036 Update `file-modes-2026-12-22`, M5).
+    async fn set_mode(&self, path: &str, mode: u32) -> Result<(), StorageError> {
+        let (node_id, volume_id, internal_path) = self.extract_remote_metadata(path)?;
+        let mut client = self.get_or_connect(&node_id).await?;
+        let envelope = self.make_envelope(b"").await?;
+
+        let resp = client
+            .set_mode(SetModeRequest {
+                envelope: Some(envelope),
+                volume_id,
+                path: internal_path,
+                mode,
             })
             .await
             .map_err(Self::status_to_storage_err)?

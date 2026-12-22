@@ -737,6 +737,21 @@ impl Gate<'_> {
         Some(size_before)
     }
 
+    /// Keep `mode` as the mode of the file at `path`, if the queue holds
+    /// it: the file reaches storage with it.
+    pub fn try_set_mode(&mut self, path: &str, mode: u32) -> bool {
+        if !self.writes_back() {
+            return false;
+        }
+        match self.q().files.get_mut(path) {
+            Some(file) => {
+                file.mode = mode;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Create the directory at `path`.
     pub fn try_create_directory(&mut self, path: &str) -> bool {
         if !self.writes_back() {
