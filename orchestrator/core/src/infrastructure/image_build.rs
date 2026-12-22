@@ -68,18 +68,31 @@ pub fn engine_mode(security_options: Option<&[String]>) -> EngineMode {
 
 /// The engine's build options for `build`, whose build file is `dockerfile`
 /// inside the archived context: tagged with the name the run owns, its
-/// `RUN` containers on no network (`none`) or on the run's step network,
-/// and never told to pull.
+/// `RUN` containers on no network (`none`) or on the run's step network
+/// through the network layer's proxy, and never told to pull.
 pub fn build_options(build: &EngineBuild, dockerfile: &str) -> BuildImageOptions {
     let network = match &build.network {
         BuildNetwork::None => "none".to_string(),
         BuildNetwork::Step(endpoint) => endpoint.network.clone(),
     };
-    let args: HashMap<String, String> = build
+    let mut args: HashMap<String, String> = build
         .build_args
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    // A networked build's `RUN` containers send through the network layer's
+    // proxy (AEGIS ADR-174 D5, ADR-169 D9), named in the proxy build args
+    // every engine gives `RUN` with no `ARG`, unless the state names its own.
+    if let BuildNetwork::Step(endpoint) = &build.network {
+        let proxy = format!(
+            "http://{}:{}",
+            endpoint.nal_address,
+            crate::infrastructure::network_layer::nal::PROXY_PORT
+        );
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            args.entry(key.to_string()).or_insert_with(|| proxy.clone());
+        }
+    }
     let mut options = BuildImageOptionsBuilder::new()
         .dockerfile(dockerfile)
         .t(&build.tag)
@@ -432,6 +445,40 @@ mod tests {
 
         let step = build_options(&build(BuildNetwork::Step(endpoint())), "Dockerfile");
         assert_eq!(step.networkmode.as_deref(), Some("aegis-run-net"));
+    }
+
+    #[test]
+    fn a_networked_builds_run_containers_are_sent_through_the_network_layers_proxy() {
+        let step = build_options(&build(BuildNetwork::Step(endpoint())), "Dockerfile");
+        let args = step.buildargs.unwrap_or_default();
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            assert_eq!(
+                args.get(key).map(String::as_str),
+                Some("http://10.9.0.1:3128"),
+                "{key}"
+            );
+        }
+        assert_eq!(args.get("VERSION").map(String::as_str), Some("1.23.1"));
+
+        let mut declared = build(BuildNetwork::Step(endpoint()));
+        declared
+            .build_args
+            .insert("HTTPS_PROXY".to_string(), "http://declared.example:8080".to_string());
+        let args = build_options(&declared, "Dockerfile")
+            .buildargs
+            .unwrap_or_default();
+        assert_eq!(
+            args.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://declared.example:8080"),
+            "a proxy the state names is its own"
+        );
+
+        let none = build_options(&build(BuildNetwork::None), "Dockerfile");
+        let args = none.buildargs.unwrap_or_default();
+        assert!(
+            args.keys().all(|key| !key.to_lowercase().contains("proxy")),
+            "{args:?}"
+        );
     }
 
     #[test]

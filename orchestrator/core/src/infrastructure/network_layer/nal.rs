@@ -24,6 +24,7 @@ use crate::domain::network_decision::{
     pin_address, ConnectTarget, Decision, DenyReason, Destination, InternalHosts, NetworkDecision,
 };
 use crate::domain::network_event::{NetworkEvent, NetworkEventContext, NetworkEventSink};
+use crate::domain::network_layer::Subnet;
 use crate::domain::network_policy::{NetworkPolicy, Protocol, TlsMode};
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
@@ -124,6 +125,9 @@ pub struct RunNal {
 struct Inner {
     nal_address: Ipv4Addr,
     containers: RwLock<HashMap<IpAddr, Arc<ContainerBinding>>>,
+    /// Ranges whose every address is bound: an image build's `RUN`
+    /// containers, which the engine addresses itself (AEGIS ADR-174 D5).
+    ranges: RwLock<Vec<(Subnet, Arc<ContainerBinding>)>>,
     /// The network layer's address on each bound container's own network,
     /// where it is not `nal_address`: a service's, on the service network.
     answers: RwLock<HashMap<IpAddr, Ipv4Addr>>,
@@ -147,6 +151,7 @@ impl RunNal {
             inner: Arc::new(Inner {
                 nal_address,
                 containers: RwLock::new(HashMap::new()),
+                ranges: RwLock::new(Vec::new()),
                 answers: RwLock::new(HashMap::new()),
                 resolver,
                 dialer,
@@ -202,6 +207,21 @@ impl RunNal {
         self.inner.answers.write().remove(&source);
     }
 
+    /// Bind every address of `range` to `binding`: an image build's `RUN`
+    /// containers, which the engine gives their addresses in the step
+    /// network's build range itself (AEGIS ADR-174 D5). A container bound by
+    /// its own address keeps its own binding.
+    pub fn bind_range(&self, range: Subnet, binding: ContainerBinding) {
+        let mut ranges = self.inner.ranges.write();
+        ranges.retain(|(bound, _)| *bound != range);
+        ranges.push((range, Arc::new(binding)));
+    }
+
+    /// Forget `range`, at its build's end.
+    pub fn unbind_range(&self, range: Subnet) {
+        self.inner.ranges.write().retain(|(bound, _)| *bound != range);
+    }
+
     /// The network layer's address as the container at `source` reaches it.
     fn nal_address_for(&self, source: IpAddr) -> Ipv4Addr {
         self.inner
@@ -213,7 +233,19 @@ impl RunNal {
     }
 
     fn binding(&self, source: IpAddr) -> Option<Arc<ContainerBinding>> {
-        self.inner.containers.read().get(&source).cloned()
+        let own = self.inner.containers.read().get(&source).cloned();
+        if own.is_some() {
+            return own;
+        }
+        let IpAddr::V4(address) = source else {
+            return None;
+        };
+        self.inner
+            .ranges
+            .read()
+            .iter()
+            .find(|(range, _)| range.contains(address))
+            .map(|(_, binding)| binding.clone())
     }
 
     fn record(&self, event: NetworkEvent) {
@@ -299,6 +331,11 @@ impl RunNal {
             Listen::Tcp(PROXY_PORT),
         ]);
         for binding in self.inner.containers.read().values() {
+            for port in policy_ports(&binding.policy) {
+                listens.insert(Listen::Tcp(port));
+            }
+        }
+        for (_, binding) in self.inner.ranges.read().iter() {
             for port in policy_ports(&binding.policy) {
                 listens.insert(Listen::Tcp(port));
             }

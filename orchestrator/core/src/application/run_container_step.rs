@@ -129,6 +129,23 @@ pub trait StepNetworks: Send + Sync {
     ) -> Result<crate::domain::runtime::RunEndpoint, String>;
     /// Unbind a step at its end.
     async fn release_step(&self, run: uuid::Uuid, endpoint: &crate::domain::runtime::RunEndpoint);
+    /// Place an image build of `state` on the run's step network, bound to
+    /// `declared` as a step is (AEGIS ADR-174 D5). The engine addresses the
+    /// build's `RUN` containers itself, so a layer that knows a container by
+    /// its address binds the range it gives them from. By default, as a step.
+    async fn place_build(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &crate::domain::tenant::TenantId,
+        state: &StateName,
+        declared: &crate::domain::network_policy::NetworkPolicy,
+    ) -> Result<crate::domain::runtime::RunEndpoint, String> {
+        self.place_step(run, tenant_id, state, declared).await
+    }
+    /// Unbind an image build at its end. By default, as a step.
+    async fn release_build(&self, run: uuid::Uuid, endpoint: &crate::domain::runtime::RunEndpoint) {
+        self.release_step(run, endpoint).await
+    }
 }
 
 /// Why a step was not run: a refusal before any container, in its own

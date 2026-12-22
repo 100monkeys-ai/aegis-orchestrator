@@ -138,6 +138,43 @@ impl StepNetworks for RunStepNetworks {
     async fn release_step(&self, run: uuid::Uuid, endpoint: &RunEndpoint) {
         self.layer.release(run, endpoint.address).await;
     }
+
+    async fn place_build(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        state: &StateName,
+        declared: &NetworkPolicy,
+    ) -> Result<RunEndpoint, String> {
+        // The state's policy, bounded by the run's context, as a step's
+        // (AEGIS ADR-174 D5); a build has no services, so no peers.
+        let policy = self.effective(tenant_id, run, declared).await?;
+        let binding = ContainerBinding {
+            policy,
+            context: NetworkEventContext {
+                tenant_id: tenant_id.as_str().to_string(),
+                execution_id: run,
+                state_name: Some(state.as_str().to_string()),
+                container_role: "image build".to_string(),
+                workload_identity: None,
+            },
+            peers: HashMap::new(),
+        };
+        let placement = self
+            .layer
+            .place_build(run, binding)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(RunEndpoint {
+            network: placement.network,
+            address: placement.address,
+            nal_address: placement.nal_address,
+        })
+    }
+
+    async fn release_build(&self, run: uuid::Uuid, _endpoint: &RunEndpoint) {
+        self.layer.release_build(run).await;
+    }
 }
 
 #[async_trait::async_trait]

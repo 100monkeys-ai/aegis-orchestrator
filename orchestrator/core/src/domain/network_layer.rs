@@ -121,9 +121,21 @@ impl Subnet {
         self.host(2)
     }
 
-    /// The addresses the run's containers are given.
+    /// The addresses the run's containers are given: every host past the
+    /// network layer's, short of the build range.
     pub fn container_addresses(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
-        (3..self.size() - 1).map(|offset| self.host(offset))
+        (3..self.size() - self.size() / 4).map(|offset| self.host(offset))
+    }
+
+    /// The build range: the subnet's last quarter. On a step network the
+    /// engine gives an image build's `RUN` containers their addresses here
+    /// itself (AEGIS ADR-174 D5), so no container the layer places is ever
+    /// given one of them.
+    pub fn build_range(&self) -> Subnet {
+        Subnet {
+            base: self.host(self.size() - self.size() / 4),
+            prefix: self.prefix + 2,
+        }
     }
 
     pub fn contains(&self, address: Ipv4Addr) -> bool {
@@ -247,4 +259,23 @@ pub trait RunNetworkProvider: Send + Sync {
         network: &RunNetwork,
         container: &str,
     ) -> Result<(), RunNetworkError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_subnets_build_range_is_its_last_quarter_and_no_container_is_given_an_address_in_it() {
+        let subnet = Subnet::parse("10.89.0.16/28").unwrap();
+        let range = subnet.build_range();
+        assert_eq!(range, Subnet::parse("10.89.0.28/30").unwrap());
+        assert_eq!(range.to_string(), "10.89.0.28/30");
+        let containers: Vec<Ipv4Addr> = subnet.container_addresses().collect();
+        assert_eq!(containers.first(), Some(&Ipv4Addr::new(10, 89, 0, 19)));
+        assert_eq!(containers.last(), Some(&Ipv4Addr::new(10, 89, 0, 27)));
+        assert!(containers.iter().all(|address| !range.contains(*address)));
+        assert!(!range.contains(subnet.gateway()));
+        assert!(!range.contains(subnet.nal_address()));
+    }
 }

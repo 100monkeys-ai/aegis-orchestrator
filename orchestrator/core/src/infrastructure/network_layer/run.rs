@@ -16,7 +16,10 @@
 //!   the core over the run directory's Unix sockets.
 //!
 //! Each container is then given an address on its network and bound to its
-//! policy before it starts, and unbound at its end. At the run's end the
+//! policy before it starts, and unbound at its end. An image build's `RUN`
+//! containers are addressed by the engine in the step network's build range
+//! instead, so the whole range is bound to the build's policy while it runs,
+//! one build of the run at a time (AEGIS ADR-174 D5). At the run's end the
 //! layer detaches, removes both networks and gives their subnets back.
 
 use super::forwarder::{self, Listen, CONN_SOCKET, CONTROL_SOCKET, DIAL_SOCKET};
@@ -121,6 +124,10 @@ struct Run {
     services: RunNetwork,
     nal: RunNal,
     in_use: Mutex<BTreeSet<Ipv4Addr>>,
+    /// The step network's build range, held by one image build at a time.
+    builds: Arc<tokio::sync::Semaphore>,
+    /// The hold of the build that has the range.
+    build: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     listening: tokio::sync::Mutex<BTreeSet<Listen>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     control: Option<tokio::sync::Mutex<UnixStream>>,
@@ -221,6 +228,46 @@ impl RunNetworkLayer {
             address,
             nal_address,
         })
+    }
+
+    /// Place an image build of `execution_id` on its step network (AEGIS
+    /// ADR-174 D5). The engine gives the build's `RUN` containers their
+    /// addresses in the network's build range, so the whole range is bound
+    /// to `binding` until [`Self::release_build`]. One build of a run holds
+    /// the range at a time; the next waits for it. The placement's address
+    /// is the range's first.
+    pub async fn place_build(
+        &self,
+        execution_id: uuid::Uuid,
+        binding: ContainerBinding,
+    ) -> Result<Placement, RunNetworkError> {
+        let run = self.run(execution_id).await?;
+        let hold = run.builds.clone().acquire_owned().await.map_err(|e| {
+            RunNetworkError::Runtime(format!("the run's build range is closed: {e}"))
+        })?;
+        let subnet = run.subnet(RunNetworkKind::Steps);
+        let range = subnet.build_range();
+        run.nal.bind_range(range, binding);
+        *run.build.lock() = Some(hold);
+        if let Err(e) = self.listen(&run).await {
+            self.release_build(execution_id).await;
+            return Err(e);
+        }
+        Ok(Placement {
+            network: run.steps.name.clone(),
+            address: range.base,
+            nal_address: subnet.nal_address(),
+        })
+    }
+
+    /// Unbind `execution_id`'s build range at its image build's end, and
+    /// let the run's next build have it.
+    pub async fn release_build(&self, execution_id: uuid::Uuid) {
+        let runs = self.runs.lock().await;
+        if let Some(run) = runs.get(&execution_id) {
+            run.nal.unbind_range(run.subnet(RunNetworkKind::Steps).build_range());
+            run.build.lock().take();
+        }
     }
 
     /// The address of the network layer on `execution_id`'s `kind` network,
@@ -394,6 +441,8 @@ impl RunNetworkLayer {
             services,
             nal,
             in_use: Mutex::new(BTreeSet::new()),
+            builds: Arc::new(tokio::sync::Semaphore::new(1)),
+            build: Mutex::new(None),
             listening: tokio::sync::Mutex::new(BTreeSet::new()),
             tasks: Mutex::new(Vec::new()),
             control: control.map(tokio::sync::Mutex::new),

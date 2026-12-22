@@ -14,7 +14,9 @@
 //! - the publish binding (D6).
 //!
 //! The build's `RUN` containers join the run's step network, bound to the
-//! state's policy, or no network at all (D5). The state's timeout bounds the
+//! state's policy wherever in the build range the engine addresses them and
+//! sent through the network layer's proxy, or no network at all (D5). The
+//! state's timeout bounds the
 //! build, and the build minutes are recorded on the run for its tenant (D7).
 
 use std::collections::BTreeMap;
@@ -497,7 +499,7 @@ impl RunImageBuildUseCase {
         } else {
             match self
                 .networks
-                .place_step(run, &input.tenant_id, &input.state_name, &input.network)
+                .place_build(run, &input.tenant_id, &input.state_name, &input.network)
                 .await
             {
                 Ok(endpoint) => BuildNetwork::Step(endpoint),
@@ -520,7 +522,7 @@ impl RunImageBuildUseCase {
             })
             .await;
         if let BuildNetwork::Step(endpoint) = &network {
-            self.networks.release_step(run, endpoint).await;
+            self.networks.release_build(run, endpoint).await;
         }
 
         let (outcome, log) = match built {
@@ -693,8 +695,11 @@ mod tests {
 
     #[derive(Default)]
     struct Networks {
+        /// The policies builds were placed under, as builds.
         placed: Mutex<Vec<NetworkPolicy>>,
         released: Mutex<Vec<RunEndpoint>>,
+        /// What was placed as a ContainerRun step: never a build.
+        steps: Mutex<Vec<NetworkPolicy>>,
     }
 
     fn endpoint() -> RunEndpoint {
@@ -714,10 +719,21 @@ mod tests {
             _state: &StateName,
             declared: &NetworkPolicy,
         ) -> Result<RunEndpoint, String> {
+            self.steps.lock().unwrap().push(declared.clone());
+            Ok(endpoint())
+        }
+        async fn release_step(&self, _run: uuid::Uuid, _endpoint: &RunEndpoint) {}
+        async fn place_build(
+            &self,
+            _run: uuid::Uuid,
+            _tenant_id: &TenantId,
+            _state: &StateName,
+            declared: &NetworkPolicy,
+        ) -> Result<RunEndpoint, String> {
             self.placed.lock().unwrap().push(declared.clone());
             Ok(endpoint())
         }
-        async fn release_step(&self, _run: uuid::Uuid, endpoint: &RunEndpoint) {
+        async fn release_build(&self, _run: uuid::Uuid, endpoint: &RunEndpoint) {
             self.released.lock().unwrap().push(endpoint.clone());
         }
     }
@@ -1018,6 +1034,10 @@ mod tests {
         assert_eq!(
             fixture.engine.builds.lock().unwrap()[0].network,
             BuildNetwork::Step(endpoint())
+        );
+        assert!(
+            fixture.networks.steps.lock().unwrap().is_empty(),
+            "a build is placed as a build, whose RUN containers the engine addresses"
         );
     }
 

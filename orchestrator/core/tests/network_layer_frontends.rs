@@ -21,6 +21,7 @@
 //! | D7 private answers | `a_name_resolving_to_a_private_address_is_refused` |
 //! | HTTP by Host | `plain_http_is_routed_by_host` |
 //! | D11 events | `an_admitted_connection_records_allowed_then_closed_with_its_bytes` |
+//! | ADR-174 D5 builds | `an_image_builds_run_containers_reach_an_allowed_host_and_are_refused_a_disallowed_one` |
 
 use std::collections::HashMap;
 use std::io;
@@ -31,6 +32,7 @@ use aegis_orchestrator_core::domain::network_decision::{DenyReason, InternalHost
 use aegis_orchestrator_core::domain::network_event::{
     NetworkEvent, NetworkEventContext, NetworkEventSink,
 };
+use aegis_orchestrator_core::domain::network_layer::Subnet;
 use aegis_orchestrator_core::domain::network_policy::NetworkPolicy;
 use aegis_orchestrator_core::infrastructure::network_layer::dns;
 use aegis_orchestrator_core::infrastructure::network_layer::nal::{
@@ -568,4 +570,74 @@ async fn an_admitted_connection_records_allowed_then_closed_with_its_bytes() {
     };
     assert_eq!(closed, connection_id);
     assert_eq!((*bytes_in, *bytes_out), (10, 5));
+}
+
+/// AEGIS ADR-174 D5: the engine gives an image build's `RUN` containers
+/// their addresses itself, anywhere in the step network's build range, and
+/// each is held to the build state's policy as a ContainerRun step is: run
+/// DNS and the proxy its build args name admit the declared host and refuse
+/// any other, and at the build's end the range reaches nothing.
+#[tokio::test]
+async fn an_image_builds_run_containers_reach_an_allowed_host_and_are_refused_a_disallowed_one() {
+    let run = run();
+    let range = Subnet::parse("10.89.0.12/30").unwrap();
+    let first = IpAddr::V4(Ipv4Addr::new(10, 89, 0, 13));
+    let second = IpAddr::V4(Ipv4Addr::new(10, 89, 0, 14));
+    run.nal.bind_range(
+        range,
+        ContainerBinding {
+            policy: policy(
+                "egress:\n  - host: carbonforge.dev\n    ports: [443]\n    protocol: tls\n",
+            ),
+            context: context("IMAGE"),
+            peers: HashMap::new(),
+        },
+    );
+
+    let ask = |source: IpAddr, id: u16, name: &str| {
+        dns::read_answer(
+            &run.nal
+                .dns_answer(source, &dns::query(id, name, dns::TYPE_A))
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(ask(first, 1, "carbonforge.dev"), (0, vec![NAL]));
+    assert_eq!(ask(second, 2, "example.org").0, 3);
+
+    let received = upstream(&run, 443, None).await;
+    let (mut client, task) = connect(&run, first, 3128, Frontend::Proxy);
+    client
+        .write_all(b"CONNECT carbonforge.dev:443 HTTP/1.1\r\nHost: carbonforge.dev:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut established = [0u8; 39];
+    client.read_exact(&mut established).await.unwrap();
+    assert!(established.starts_with(b"HTTP/1.1 200"));
+    let hello = client_hello_record(Some("carbonforge.dev"), false);
+    client.write_all(&hello).await.unwrap();
+    assert!(received.await.unwrap().starts_with(&hello));
+    drop(client);
+    task.await.unwrap();
+    assert_eq!(
+        *run.dialer.dialled.lock().unwrap(),
+        vec![SocketAddr::new(PUBLIC, 443)]
+    );
+
+    let (mut client, task) = connect(&run, second, 3128, Frontend::Proxy);
+    client
+        .write_all(b"CONNECT example.org:443 HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let answer = String::from_utf8(read_all(&mut client).await).unwrap();
+    task.await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 403 Forbidden"), "{answer}");
+    assert_eq!(
+        run.events.denials().last().unwrap().2,
+        DenyReason::NotInPolicy
+    );
+    assert_eq!(run.dialer.dialled.lock().unwrap().len(), 1);
+
+    run.nal.unbind_range(range);
+    assert_eq!(ask(first, 3, "carbonforge.dev").0, 3);
 }
