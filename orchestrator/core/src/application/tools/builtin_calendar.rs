@@ -32,9 +32,13 @@
 //! the account and the arguments, and for update, delete and respond reads
 //! the event and answers the values the person reads on the card
 //! (`current_title`, `current_start`; `title`, `start`, `end`, `attendees`;
-//! `title`, `start`, `organizer`, `repeats`), which the dispatch writes over
-//! the model's. A stored call run on its person's approval reads the event
-//! again and writes with the `ETag` it then reads.
+//! `title`, `start`, `organizer`, `repeats`) and the `ETag` it read as
+//! `etag`, which the dispatch writes over the model's. A stored call run on
+//! its person's approval reads the event again and writes with `If-Match`
+//! of that stored `ETag`, the version its person approved: an event whose
+//! `ETag` is another by then, or a `412` to it, is answered "What this call
+//! changes was changed after you approved it; nothing was changed." and
+//! nothing is written (AEGIS ADR-151 P3).
 //!
 //! **Who may use an account** (K5a, the mail tools' rules with "mailbox"
 //! read as "calendar account"). The tool acts as the call's person (none
@@ -168,6 +172,13 @@ pub const NOT_ATTENDEE: &str = "You are not an attendee of this event; nothing w
 /// The answer to a `412` on any write (K6a).
 pub const EVENT_CHANGED: &str =
     "The event changed since it was read; read it again; nothing was changed.";
+/// The answer to an approved write whose event is no longer the version its
+/// person approved (AEGIS ADR-151 P3, CLAUSE-194): its `ETag` is not the
+/// one the admission read, or the server answered `412` to that one.
+pub const CHANGED_SINCE_APPROVED: &str =
+    "What this call changes was changed after you approved it; nothing was changed.";
+/// The refusal for an `etag` that is not text.
+pub const BAD_ETAG: &str = "'etag' must be the etag calendar.read answered.";
 /// The refusal for an event its server gave no `ETag` (K6e (b)).
 pub const NO_ETAG: &str = "The calendar server gave this event no etag; nothing was changed.";
 /// The refusal for a date and a time given together (K6e (c)).
@@ -328,7 +339,14 @@ impl CalendarTools {
     ) -> Result<Value, SealSessionError> {
         let account = self.account_for(args, acting).await?;
         let request = Request::parse(tool_name, args, Utc::now())?;
-        let run = run(self.transport.as_ref(), &account, &self.known, request);
+        let approved = approved_etag(tool_name, args)?;
+        let run = run(
+            self.transport.as_ref(),
+            &account,
+            &self.known,
+            request,
+            approved.as_deref(),
+        );
         match tokio::time::timeout(CALL_TIMEOUT, run).await {
             Ok(result) => result,
             Err(_) => Err(timed_out()),
@@ -723,6 +741,24 @@ fn required_string(args: &Value, name: &str, refusal: &str) -> Result<String, Se
     }
 }
 
+/// The `ETag` an update, delete or respond is conditioned on (AEGIS ADR-151
+/// P3): for a gated call, the one its admission read and wrote over the
+/// model's `etag`, which is the version its person approved. Absent, the
+/// run writes on the `ETag` it reads.
+fn approved_etag(tool_name: &str, args: &Value) -> Result<Option<String>, SealSessionError> {
+    if !matches!(
+        tool_name,
+        "calendar.update" | "calendar.delete" | "calendar.respond"
+    ) {
+        return Ok(None);
+    }
+    match args.get("etag") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(etag)) if !etag.trim().is_empty() => Ok(Some(etag.clone())),
+        Some(_) => Err(invalid(BAD_ETAG)),
+    }
+}
+
 fn time_argument(args: &Value, name: &str) -> Result<Option<DateTime<Utc>>, SealSessionError> {
     match args.get(name) {
         None | Some(Value::Null) => Ok(None),
@@ -867,6 +903,7 @@ async fn run(
     account: &ToolCalendar,
     known: &KnownCalendars,
     mut request: Request,
+    approved: Option<&str>,
 ) -> Result<Value, SealSessionError> {
     let client = CalDavClient::new(transport, &account.settings, &account.auth)
         .map_err(|e| caldav_error(e, account))?;
@@ -1028,17 +1065,13 @@ async fn run(
             changes,
         } => {
             let read = read_for_change(&client, account, calendar_id, event_id).await?;
+            let condition = write_condition(&read, approved)?;
             refuse_change(&read, &account.settings.address)?;
             let calendar = updated(&read, changes, &account.settings.address, Utc::now())?;
             let etag = client
-                .put_existing(
-                    calendar_id,
-                    event_id,
-                    write_component(&calendar),
-                    &read.etag,
-                )
+                .put_existing(calendar_id, event_id, write_component(&calendar), condition)
                 .await
-                .map_err(|e| caldav_error(e, account))?;
+                .map_err(|e| write_error(e, account, approved))?;
             Ok(json!({
                 "account": account_id,
                 "calendar_id": calendar_id,
@@ -1051,11 +1084,12 @@ async fn run(
             event_id,
         } => {
             let read = read_for_change(&client, account, calendar_id, event_id).await?;
+            let condition = write_condition(&read, approved)?;
             refuse_change(&read, &account.settings.address)?;
             client
-                .delete(calendar_id, event_id, &read.etag)
+                .delete(calendar_id, event_id, condition)
                 .await
-                .map_err(|e| caldav_error(e, account))?;
+                .map_err(|e| write_error(e, account, approved))?;
             Ok(json!({
                 "account": account_id,
                 "calendar_id": calendar_id,
@@ -1069,16 +1103,12 @@ async fn run(
             response,
         } => {
             let read = read_for_change(&client, account, calendar_id, event_id).await?;
+            let condition = write_condition(&read, approved)?;
             let calendar = responded(&read, &account.settings.address, response, Utc::now())?;
             let etag = client
-                .put_existing(
-                    calendar_id,
-                    event_id,
-                    write_component(&calendar),
-                    &read.etag,
-                )
+                .put_existing(calendar_id, event_id, write_component(&calendar), condition)
                 .await
-                .map_err(|e| caldav_error(e, account))?;
+                .map_err(|e| write_error(e, account, approved))?;
             Ok(json!({
                 "account": account_id,
                 "calendar_id": calendar_id,
@@ -1134,6 +1164,7 @@ async fn admitted_event(
                     "current_start",
                     json!(event.start().as_ref().map(time_shown)),
                 ),
+                ("etag", json!(read.etag)),
             ])
         }
         Request::Delete {
@@ -1155,6 +1186,7 @@ async fn admitted_event(
                         .map(|a| clean(&a.address))
                         .collect::<Vec<_>>()),
                 ),
+                ("etag", json!(read.etag)),
             ])
         }
         Request::Respond {
@@ -1173,6 +1205,7 @@ async fn admitted_event(
                     json!(event.organizer().as_ref().map(party_shown)),
                 ),
                 ("repeats", json!(read.repeats())),
+                ("etag", json!(read.etag)),
             ])
         }
         Request::Calendars | Request::List { .. } | Request::Read { .. } => Ok(Vec::new()),
@@ -1326,6 +1359,35 @@ async fn read_for_change(
         .filter(|e| !e.trim().is_empty())
         .ok_or_else(|| conflict(NO_ETAG))?;
     Ok(ReadEvent { calendar, etag })
+}
+
+/// The `ETag` a write is conditioned on (AEGIS ADR-151 P3): the one its
+/// person approved, refused with [`CHANGED_SINCE_APPROVED`] before anything
+/// is written when the event read now carries another; with none approved,
+/// the one just read.
+fn write_condition<'a>(
+    read: &'a ReadEvent,
+    approved: Option<&'a str>,
+) -> Result<&'a str, SealSessionError> {
+    match approved {
+        Some(approved) if approved != read.etag => Err(conflict(CHANGED_SINCE_APPROVED)),
+        Some(approved) => Ok(approved),
+        None => Ok(read.etag.as_str()),
+    }
+}
+
+/// A write's failure as its caller is told it: a `412` on an approved
+/// write is [`CHANGED_SINCE_APPROVED`] (AEGIS ADR-151 P3), anything else
+/// as [`caldav_error`] answers it.
+fn write_error(
+    error: CalDavError,
+    account: &ToolCalendar,
+    approved: Option<&str>,
+) -> SealSessionError {
+    match error {
+        CalDavError::Changed if approved.is_some() => conflict(CHANGED_SINCE_APPROVED),
+        other => caldav_error(other, account),
+    }
 }
 
 /// K6a's refusals for `calendar.update` and `calendar.delete`: a repeating

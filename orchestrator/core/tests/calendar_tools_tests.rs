@@ -3627,8 +3627,105 @@ spec:
             assert!(wrong.is_empty(), "{wrong:#?}");
         }
 
+        /// AEGIS ADR-151 P3, CLAUSE-194: a held write acts only on the
+        /// version of the event its person approved. The admission stores
+        /// the `ETag` it read with the call; an event changed between the
+        /// gate and the run is refused with the decision's sentence, and
+        /// nothing is written.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn an_approved_update_reads_the_event_again_and_writes_with_the_etag_it_then_reads() {
+        async fn an_approved_write_whose_event_changed_after_the_gate_is_refused_and_writes_nothing(
+        ) {
+            const CHANGED_SINCE_APPROVED: &str =
+                "What this call changes was changed after you approved it; nothing was changed.";
+            let standin = CalDavStandIn::start(write_config()).await;
+            let work = Account::new("Work account");
+            let id = work.id.0.to_string();
+            let h = gated(
+                vec![work.clone()],
+                &standin,
+                &[Some(json!({"caldav": [id.clone()]}))],
+            )
+            .await;
+            let mut wrong = Vec::new();
+            for (tool, args, name, approved_etag, ics) in [
+                (
+                    "calendar.update",
+                    json!({"account": id, "calendar_id": WORK, "event_id": "mine.ics", "title": "Board review (moved)"}),
+                    "mine.ics",
+                    "\"etag-mine-1\"",
+                    MINE,
+                ),
+                (
+                    "calendar.delete",
+                    json!({"account": id, "calendar_id": WORK, "event_id": "mine.ics"}),
+                    "mine.ics",
+                    "\"etag-mine-1\"",
+                    MINE,
+                ),
+                (
+                    "calendar.respond",
+                    json!({"account": id, "calendar_id": WORK, "event_id": "theirs.ics", "response": "declined"}),
+                    "theirs.ics",
+                    "\"etag-theirs-1\"",
+                    THEIRS,
+                ),
+            ] {
+                standin.set_event(WORK, event(name, approved_etag, ics));
+                let result = h.call(0, tool, args).await;
+                let Some(approval_id) =
+                    pending(&result).and_then(|v| v["approval_id"].as_str().map(str::to_string))
+                else {
+                    wrong.push(format!("{tool} did not wait: {}", told_by(&result)));
+                    continue;
+                };
+                match h.rows().await.iter().find(|r| r.tool_name == tool) {
+                    Some(row) if row.arguments["etag"] == json!(approved_etag) => {}
+                    Some(row) => wrong.push(format!(
+                        "{tool}'s stored etag is {}, not the {approved_etag} its admission read",
+                        row.arguments["etag"]
+                    )),
+                    None => wrong.push(format!("{tool} wrote no row")),
+                }
+                // Someone else changes the event after the person was asked.
+                let changed = ics.replace("SUMMARY:", "SUMMARY:Moved: ");
+                standin.set_event(WORK, event(name, &format!("\"{name}-changed\""), &changed));
+                let writes_before = writes(&standin.requests()).len();
+                let decided = h
+                    .approvals
+                    .decide(
+                        ToolApprovalId::from_string(&approval_id).unwrap(),
+                        &TenantId::default(),
+                        PERSON,
+                        ToolApprovalDecision::Once,
+                        h.service.as_ref(),
+                    )
+                    .await
+                    .unwrap();
+                match decided.error.as_deref() {
+                    Some(error) if error.contains(CHANGED_SINCE_APPROVED) => {}
+                    other => wrong.push(format!(
+                        "{tool}'s approved run after a change answered {other:?}, result {:?}",
+                        decided.result
+                    )),
+                }
+                if writes(&standin.requests()).len() != writes_before {
+                    wrong.push(format!(
+                        "{tool}'s approved run wrote: {:?}",
+                        &writes(&standin.requests())[writes_before..]
+                    ));
+                }
+                if standin.event(WORK, name).map(|e| e.ics) != Some(changed) {
+                    wrong.push(format!("{tool}'s approved run changed the event"));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        /// An approved update of an event nobody changed writes with
+        /// `If-Match` of the `ETag` its admission read and its person
+        /// approved (AEGIS ADR-151 P3).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_approved_update_writes_with_the_etag_its_person_approved() {
             let standin = CalDavStandIn::start(write_config()).await;
             let work = Account::new("Work account");
             let id = work.id.0.to_string();
@@ -3648,15 +3745,6 @@ spec:
             let approval_id = pending(&result)
                 .and_then(|v| v["approval_id"].as_str().map(str::to_string))
                 .unwrap_or_else(|| panic!("calendar.update did not wait: {}", told_by(&result)));
-            // Someone else moves the room after the person was asked.
-            standin.set_event(
-                WORK,
-                event(
-                    "mine.ics",
-                    "\"etag-mine-2\"",
-                    &MINE.replace("LOCATION:Room 4", "LOCATION:Room 9"),
-                ),
-            );
             let decided = h
                 .approvals
                 .decide(
@@ -3669,35 +3757,22 @@ spec:
                 .await
                 .unwrap();
             let mut wrong = Vec::new();
-            if decided.status != ToolApprovalStatus::ApprovedOnce {
+            if decided.status != ToolApprovalStatus::ApprovedOnce || decided.error.is_some() {
                 wrong.push(format!(
                     "the request reads {:?} {:?}",
                     decided.status, decided.error
                 ));
             }
-            let requests = standin.requests();
-            let reads = requests
-                .iter()
-                .filter(|r| r.method == "GET" && r.path == path("mine.ics"))
-                .count();
-            if reads != 2 {
-                wrong.push(format!(
-                    "the event was read {reads} times, not at the admission and again at the run"
-                ));
-            }
-            match requests.iter().find(|r| r.method == "PUT") {
+            match standin.requests().iter().find(|r| r.method == "PUT") {
                 Some(put) => {
-                    if put.header("if-match") != Some("\"etag-mine-2\"") {
+                    if put.header("if-match") != Some("\"etag-mine-1\"") {
                         wrong.push(format!(
-                            "the run wrote with If-Match {:?}, not the etag it read",
+                            "the run wrote with If-Match {:?}, not the approved etag",
                             put.header("if-match")
                         ));
                     }
-                    let body = lines(&put.body);
-                    if !body.contains(&"LOCATION:Room 9".to_string())
-                        || !body.contains(&"SUMMARY:Board review (moved)".to_string())
-                    {
-                        wrong.push(format!("the run wrote {body:?}"));
+                    if !lines(&put.body).contains(&"SUMMARY:Board review (moved)".to_string()) {
+                        wrong.push(format!("the run wrote {:?}", lines(&put.body)));
                     }
                 }
                 None => wrong.push(format!(
