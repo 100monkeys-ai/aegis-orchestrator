@@ -81,11 +81,16 @@ pub(crate) fn workspace_choice(
 /// The workspace the CLI acts in: the one `--workspace` or
 /// `AEGIS_WORKSPACE` names for this invocation (`personal`, or a team's
 /// tenant id), else the active session's choice (`aegis workspace use`);
-/// `None` is the person's own workspace.
+/// `None` is the person's own workspace. With `AEGIS_KEY` set no stored
+/// session is read (DEC-93 CLAUSE-805; aegis-architecture ITEM-194), so
+/// only a named workspace counts.
 pub fn selected_workspace() -> Result<Option<String>> {
     let named = named_workspace();
     if named.as_deref().is_some_and(|v| !v.is_empty()) {
         return workspace_choice(named.as_deref(), None);
+    }
+    if env::aegis_key().is_some() {
+        return Ok(None);
     }
     workspace_choice(None, active_profile()?.and_then(|p| p.workspace))
 }
@@ -140,10 +145,14 @@ pub fn set_workspace(workspace: Option<String>) -> Result<()> {
 }
 
 /// A client of the API at `host`:`port`, presenting the session's key and,
-/// in a team workspace, its tenant as `X-Tenant-Id`.
+/// in a team workspace, its tenant as `X-Tenant-Id`. With `AEGIS_KEY` set no
+/// stored session is opened, for its login kind or anything else (DEC-93
+/// CLAUSE-805; aegis-architecture ITEM-194): the key is the credential.
 pub async fn api_client(host: &str, port: u16) -> Result<crate::daemon::DaemonClient> {
-    if let Some(refusal) = active_profile()?.and_then(|p| rest_refusal(p.login)) {
-        anyhow::bail!(refusal);
+    if env::aegis_key().is_none() {
+        if let Some(refusal) = active_profile()?.and_then(|p| rest_refusal(p.login)) {
+            anyhow::bail!(refusal);
+        }
     }
     let key = require_key().await?;
     Ok(crate::daemon::DaemonClient::new(host, port)?
@@ -585,16 +594,35 @@ mod tests {
     /// `require_key` presents it as it is before any stored session is read,
     /// so a host with no `~/.aegis/auth.json` (a CI runner) still
     /// authenticates, where without it the same call is told to run
-    /// `aegis auth login`; an empty `AEGIS_KEY` is no credential. This one
-    /// test sets `AEGIS_KEY`, reads it and restores it; no other test reads
-    /// the variable.
+    /// `aegis auth login`; an empty `AEGIS_KEY` is no credential.
+    ///
+    /// Nothing else opens the store either (aegis-architecture ITEM-194):
+    /// under a home whose `auth.json` cannot be opened, `api_client`,
+    /// `selected_workspace` and `api_target` still answer, where they used to
+    /// read the store first and fail. This one test sets `AEGIS_KEY` and
+    /// `HOME`, reads them and restores them; no other test reads either.
     #[tokio::test]
     async fn aegis_key_is_the_bearer_credential_and_bypasses_the_stored_session() {
         const KEY: &str = "aegis_dec93clause3bearerkeymarker0000000000";
         let previous = std::env::var_os("AEGIS_KEY");
+        let previous_home = std::env::var_os("HOME");
+        let home = tempfile::tempdir().expect("a temporary home");
+        std::fs::create_dir_all(home.path().join(".aegis")).expect("create ~/.aegis");
+        std::fs::write(
+            home.path().join(".aegis").join("auth.json"),
+            b"not a sealed session store",
+        )
+        .expect("write an auth.json nothing can open");
 
+        std::env::set_var("HOME", home.path());
         std::env::set_var("AEGIS_KEY", KEY);
         let presented = require_key().await;
+        let workspace = selected_workspace().map_err(|e| e.to_string());
+        let client = api_client(LOCAL_HOST, LOCAL_PORT)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        let target = api_target(None, None);
         let read = env::aegis_key();
         std::env::set_var("AEGIS_KEY", "");
         let empty = env::aegis_key();
@@ -603,8 +631,23 @@ mod tests {
             Some(value) => std::env::set_var("AEGIS_KEY", value),
             None => std::env::remove_var("AEGIS_KEY"),
         }
+        match previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
 
         assert_eq!(presented.expect("AEGIS_KEY is presented"), KEY);
+        assert_eq!(
+            workspace,
+            Ok(None),
+            "with AEGIS_KEY the workspace is not read from the stored session"
+        );
+        assert_eq!(
+            client,
+            Ok(()),
+            "with AEGIS_KEY the API client opens no stored session"
+        );
+        assert_eq!(target, (LOCAL_HOST.to_string(), LOCAL_PORT));
         assert_eq!(read.as_deref(), Some(KEY));
         assert!(
             empty.is_none(),
