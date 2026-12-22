@@ -89,9 +89,6 @@ pub enum FileOperationsError {
     /// the routed one.
     #[error("is a directory: {0}")]
     IsDirectory(String),
-    /// A storage failure. Its text is the storage error's own and may name a
-    /// storage root, a routed path or a filer URL: it is for the server's log,
-    /// never an answer.
     /// The write would take the volume past its quota (AEGIS ADR-079 SD2 and
     /// SD5; aegis-architecture ITEM-87): the caller's own limit, not a
     /// failure. Its text names byte counts only.
@@ -108,6 +105,9 @@ pub enum FileOperationsError {
     /// server's log, never an answer.
     #[error("{}", crate::domain::storage::USAGE_UNREADABLE)]
     UsageUnreadable(String),
+    /// A storage failure. Its text is the storage error's own and may name a
+    /// storage root, a routed path or a filer URL: it is for the server's log,
+    /// never an answer.
     #[error("fsal error: {0}")]
     Fsal(String),
     #[error("repository error: {0}")]
