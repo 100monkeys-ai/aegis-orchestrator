@@ -7620,6 +7620,196 @@ mod tests {
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
     }
 
+    /// Carbon Forge ADR-0217 D2.4, Update of 2026-12-22: save the workflow
+    /// execution of a proposed run whose input names a person's profile,
+    /// connections, repositories and conversation.
+    async fn save_proposed_workflow_execution(
+        workflows: &crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository,
+        tenant_id: &CoreTenantId,
+        workflow_execution_id: uuid::Uuid,
+    ) {
+        let now = Utc::now();
+        crate::domain::repository::WorkflowExecutionRepository::save_for_tenant(
+            workflows,
+            tenant_id,
+            &crate::domain::workflow::WorkflowExecution {
+                workload_initiator: None,
+                seal_attestation: None,
+                id: crate::domain::execution::ExecutionId(workflow_execution_id),
+                workflow_id: crate::domain::workflow::WorkflowId::new(),
+                tenant_id: tenant_id.clone(),
+                status: crate::domain::execution::ExecutionStatus::Running,
+                current_state: crate::domain::workflow::StateName::new("START").unwrap(),
+                blackboard: crate::domain::workflow::Blackboard::new(),
+                input: serde_json::json!({
+                    "topic": "units",
+                    "carbon_pipeline": { "proposed": true },
+                    "profile": uuid::Uuid::new_v4().to_string(),
+                    "contexts": { "nuclear-notes": CONTEXT_BINDING },
+                    "repositories": [],
+                    "conversation_id": RUN_CONVERSATION
+                }),
+                state_outputs: HashMap::new(),
+                final_output: None,
+                started_at: now,
+                last_transition_at: now,
+                initiating_user_sub: Some("u-starter".to_string()),
+                initiating_identity_kind: None,
+                security_context_name: "aegis-system-operator".to_string(),
+                running_states: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Carbon Forge ADR-0217 D2.4, Update of 2026-12-22: an agent state of
+    /// a proposed run takes none of its workflow execution's profile,
+    /// connections, repositories or conversation.
+    #[tokio::test]
+    async fn an_agent_state_of_a_proposed_run_takes_no_profile_and_no_connections() {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("state-worker", None, None);
+        let workflow_execution_id = uuid::Uuid::new_v4();
+        let workflows = Arc::new(
+            crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new(),
+        );
+        save_proposed_workflow_execution(workflows.as_ref(), &tenant_id, workflow_execution_id)
+            .await;
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let service = service.with_workflow_executions(workflows);
+
+        let id = service
+            .start_execution(
+                agent.id,
+                workflow_step_input(VolumeId::new(), workflow_execution_id),
+                "test-ctx".to_string(),
+                Some(&temporal_worker()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the state of a proposed run did not start: {e}"));
+        let execution = service.get_execution_unscoped(id).await.unwrap();
+        for key in crate::domain::proposed_run::PERSON_INPUT_KEYS {
+            assert!(
+                execution.input.input.get(*key).is_none(),
+                "the state of a proposed run took its workflow's {key}: {}",
+                execution.input.input
+            );
+        }
+    }
+
+    /// Update of 2026-12-22: an agent state of a proposed run whose agent's
+    /// definition names a profile is refused before it starts.
+    #[tokio::test]
+    async fn an_agent_state_of_a_proposed_run_whose_agent_names_a_profile_is_refused() {
+        let tenant_id = CoreTenantId::consumer();
+        let mut agent = make_agent("state-worker", None, None);
+        agent.manifest.spec.profile = Some(uuid::Uuid::new_v4());
+        let workflow_execution_id = uuid::Uuid::new_v4();
+        let workflows = Arc::new(
+            crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new(),
+        );
+        save_proposed_workflow_execution(workflows.as_ref(), &tenant_id, workflow_execution_id)
+            .await;
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let service = service.with_workflow_executions(workflows);
+
+        match service
+            .start_execution(
+                agent.id,
+                workflow_step_input(VolumeId::new(), workflow_execution_id),
+                "test-ctx".to_string(),
+                Some(&temporal_worker()),
+            )
+            .await
+        {
+            Ok(_) => panic!("the state of a proposed run started on its agent's profile"),
+            Err(e) => assert!(
+                e.to_string().contains("proposed run"),
+                "refused for another reason: {e}"
+            ),
+        }
+    }
+
+    /// Update of 2026-12-22: a child in a proposed run takes none of its
+    /// parent's connections.
+    #[tokio::test]
+    async fn a_child_in_a_proposed_run_takes_no_connections_from_its_parent() {
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let parent_agent = make_agent("parent-worker", None, None);
+        let child_agent = make_agent("child-worker", None, None);
+        let workflow_execution_id = uuid::Uuid::new_v4();
+        let workflows = Arc::new(
+            crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new(),
+        );
+        save_proposed_workflow_execution(workflows.as_ref(), &tenant, workflow_execution_id).await;
+        let mut parent_execution = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
+        parent_execution.input.workflow_execution_id = Some(workflow_execution_id);
+        parent_execution.input.input["contexts"] =
+            serde_json::json!({ "nuclear-notes": CONTEXT_BINDING });
+        let (service, execution_repo) =
+            build_child_spawn_service(&tenant, &parent_agent, &child_agent, &parent_execution)
+                .await;
+        let service = service.with_workflow_executions(workflows);
+
+        let child_id = service
+            .start_child_execution(
+                child_agent.id,
+                input_with(serde_json::json!({ "task": "read" })),
+                parent_execution.id,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the child in a proposed run did not start: {e}"));
+        let child = execution_repo
+            .find_by_id_for_tenant(&tenant, child_id)
+            .await
+            .unwrap()
+            .expect("the child was persisted");
+        assert!(
+            child.input.input.get("contexts").is_none(),
+            "the child in a proposed run took its parent's contexts: {}",
+            child.input.input
+        );
+    }
+
+    /// Update of 2026-12-22: a child in a proposed run whose agent's
+    /// definition names a profile is refused before it starts.
+    #[tokio::test]
+    async fn a_child_in_a_proposed_run_whose_agent_names_a_profile_is_refused() {
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let parent_agent = make_agent("parent-worker", None, None);
+        let mut child_agent = make_agent("child-worker", None, None);
+        child_agent.manifest.spec.profile = Some(uuid::Uuid::new_v4());
+        let workflow_execution_id = uuid::Uuid::new_v4();
+        let workflows = Arc::new(
+            crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new(),
+        );
+        save_proposed_workflow_execution(workflows.as_ref(), &tenant, workflow_execution_id).await;
+        let mut parent_execution = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
+        parent_execution.input.workflow_execution_id = Some(workflow_execution_id);
+        let (service, _execution_repo) =
+            build_child_spawn_service(&tenant, &parent_agent, &child_agent, &parent_execution)
+                .await;
+        let service = service.with_workflow_executions(workflows);
+
+        match service
+            .start_child_execution(
+                child_agent.id,
+                input_with(serde_json::json!({ "task": "read" })),
+                parent_execution.id,
+            )
+            .await
+        {
+            Ok(_) => panic!("the child in a proposed run started on its agent's profile"),
+            Err(e) => assert!(
+                e.to_string().contains("proposed run"),
+                "refused for another reason: {e}"
+            ),
+        }
+    }
+
     /// G3, G4a: an agent state with no repositories of its own takes its
     /// workflow execution's and mounts them under the workflow's run,
     /// without preparing them again.
@@ -9631,6 +9821,17 @@ impl StandardExecutionService {
         Ok(workflow_execution.map(|w| w.input))
     }
 
+    /// Whether `execution` belongs to a proposed run (Carbon Forge ADR-0217
+    /// D2.4): the workflow execution its run is marks it so.
+    async fn run_is_proposed(&self, tenant_id: &TenantId, execution: &Execution) -> Result<bool> {
+        let run = self.run_of(execution).await?;
+        Ok(self
+            .workflow_execution_input(tenant_id, Some(run))
+            .await?
+            .as_ref()
+            .is_some_and(crate::domain::proposed_run::is_proposed))
+    }
+
     /// Shared implementation for `start_execution` and `start_execution_with_id`.
     /// When `imported_id` is `Some`, the execution re-uses a pre-assigned identity
     /// (cluster forwarding). When `None`, a fresh ID is generated locally.
@@ -9869,6 +10070,23 @@ impl StandardExecutionService {
                 .workflow_execution_input(&tenant_id, input.workflow_execution_id)
                 .await?
                 .map(|from| self.with_former_contexts(from));
+            // Carbon Forge ADR-0217 D2.4, Update of 2026-12-22: an agent
+            // state of a proposed run acts with no person's profile and no
+            // connections, so it names none and takes none from its
+            // workflow execution.
+            let workflow_input = match workflow_input {
+                Some(from) if crate::domain::proposed_run::is_proposed(&from) => {
+                    if let Some(sentence) = crate::domain::proposed_run::agent_start_refusal(
+                        &agent.name,
+                        agent.manifest.spec.profile,
+                        &input.input,
+                    ) {
+                        return Err(ExecutionError::Refused(sentence).into());
+                    }
+                    Some(crate::domain::proposed_run::without_person(&from))
+                }
+                other => other,
+            };
             Self::inherit_contexts(&mut input, workflow_input.as_ref())?;
             Self::inherit_repositories(&mut input, workflow_input.as_ref());
             // AEGIS ADR-126, Update of 2026-10-07 (2), clause 3: and so does
@@ -11271,19 +11489,35 @@ impl ExecutionService for StandardExecutionService {
         let agent = self.with_former_names(agent);
         // AEGIS ADR-005 O6: an agent O4 or O5 refuses is refused before anything starts.
         Self::refuse_at_start(&agent, &input)?;
+        // Carbon Forge ADR-0217 D2.4, Update of 2026-12-22: a child in a
+        // proposed run acts, as the run's agent states do, with no person's
+        // profile and no connections, so it names none and takes none from
+        // its parent.
+        let parent_input = if self.run_is_proposed(&tenant_id, &parent).await? {
+            if let Some(sentence) = crate::domain::proposed_run::agent_start_refusal(
+                &agent.name,
+                agent.manifest.spec.profile,
+                &input.input,
+            ) {
+                return Err(ExecutionError::Refused(sentence).into());
+            }
+            crate::domain::proposed_run::without_person(&parent.input.input)
+        } else {
+            parent.input.input.clone()
+        };
         // Zaru ADR-0055 D14: a child with no binding choices of its own takes
         // its parent's; D16: a required context left unfilled refuses it.
         self.resolve_former_contexts(&mut input)?;
         Self::inherit_contexts(
             &mut input,
-            Some(&self.with_former_contexts(parent.input.input.clone())),
+            Some(&self.with_former_contexts(parent_input.clone())),
         )?;
         // AEGIS ADR-126, Update of 2026-10-07 (2), clause 3: and its
         // parent's conversation.
-        Self::inherit_conversation(&mut input, Some(&parent.input.input));
+        Self::inherit_conversation(&mut input, Some(&parent_input));
         // AEGIS ADR-140 D6: and its parent's profiles, bounded by its own
         // definition's (Updates, 2026-12-13, D-b revised item 4 (d)).
-        Self::inherit_profile(&mut input, Some(&parent.input.input));
+        Self::inherit_profile(&mut input, Some(&parent_input));
         let connections_dropped = self
             .resolve_profiles(
                 &tenant_id,
@@ -11301,7 +11535,7 @@ impl ExecutionService for StandardExecutionService {
             .await?;
         // AEGIS ADR-136 G3, G4: a child takes its parent's repositories and
         // mounts them under its run's hold, without checking out again.
-        Self::inherit_repositories(&mut input, Some(&parent.input.input));
+        Self::inherit_repositories(&mut input, Some(&parent_input));
         Self::refuse_malformed_repositories(&input)?;
         let run = self.run_of(&parent).await?;
         let repository_mounts = self

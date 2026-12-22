@@ -25,7 +25,11 @@
 
 use serde_json::Value;
 
+use crate::domain::execution::{
+    CONTEXTS_INPUT_KEY, CONVERSATION_INPUT_KEY, PROFILE_BOUNDS_INPUT_KEY, PROFILE_INPUT_KEY,
+};
 use crate::domain::execution_token::{declared_reach, CARBON_PIPELINE_INPUT_KEY};
+use crate::domain::git_repo::REPOSITORIES_INPUT_KEY;
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::Workflow;
 
@@ -70,6 +74,60 @@ pub fn mark_proposed(input: &mut Value) {
     if let Value::Object(pipeline) = pipeline {
         pipeline.insert(PROPOSED_INPUT_KEY.to_string(), Value::Bool(true));
     }
+}
+
+/// The reserved keys of a run's input that carry its person: the profile
+/// and its bounds (AEGIS ADR-140 D6), the connections chosen (`contexts`,
+/// Zaru ADR-0055 D14), the repositories reached through them (AEGIS
+/// ADR-136 G3) and the conversation the run was started from (AEGIS
+/// ADR-126). An agent of a proposed run carries none of them (Carbon Forge
+/// ADR-0217 D2.4, Update of 2026-12-22).
+pub const PERSON_INPUT_KEYS: &[&str] = &[
+    PROFILE_INPUT_KEY,
+    PROFILE_BOUNDS_INPUT_KEY,
+    CONTEXTS_INPUT_KEY,
+    REPOSITORIES_INPUT_KEY,
+    CONVERSATION_INPUT_KEY,
+];
+
+/// Why `agent`, an agent state or a child execution of a proposed run, is
+/// not started, or `None` when it names no person's profile and no
+/// connections: `definition_profile` is the profile its definition names,
+/// `input` its own input before anything is inherited.
+pub fn agent_start_refusal(
+    agent: &str,
+    definition_profile: Option<uuid::Uuid>,
+    input: &Value,
+) -> Option<String> {
+    if definition_profile.is_some() {
+        return Some(format!(
+            "This run is a proposed change, and a proposed run's agent acts with no person's profile: agent '{agent}' names a profile in its definition, so it was not started."
+        ));
+    }
+    let named: Vec<&str> = PERSON_INPUT_KEYS
+        .iter()
+        .copied()
+        .filter(|key| input.get(key).is_some())
+        .collect();
+    if named.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "This run is a proposed change, and a proposed run's agent acts with no person's profile and no connections: agent '{agent}' was given {}, so it was not started.",
+        named.join(", ")
+    ))
+}
+
+/// `input`, a run's or an agent's input, without its person (the keys of
+/// [`PERSON_INPUT_KEYS`]), for an agent of a proposed run to inherit from.
+pub fn without_person(input: &Value) -> Value {
+    let mut input = input.clone();
+    if let Value::Object(map) = &mut input {
+        for key in PERSON_INPUT_KEYS {
+            map.remove(*key);
+        }
+    }
+    input
 }
 
 /// Why a proposed run of `workflow` is not started, or `None` when its
@@ -243,5 +301,54 @@ spec:
         let refusal = start_refusal(&workflow(&registry), Some("carbon-forge"))
             .expect("a proposed run with registry credentials was started");
         assert!(refusal.contains("registry_credentials"), "{refusal}");
+    }
+
+    /// Update of 2026-12-22: an agent of a proposed run starts only when it
+    /// names no person's profile and no connections, and its definition
+    /// names no profile.
+    #[test]
+    fn an_agent_naming_a_profile_or_a_connection_is_refused() {
+        assert_eq!(
+            agent_start_refusal("reader", None, &json!({ "task": "read" })),
+            None
+        );
+        let refusal = agent_start_refusal("reader", Some(uuid::Uuid::new_v4()), &json!({}))
+            .expect("an agent whose definition names a profile was started");
+        assert!(refusal.contains("proposed run"), "{refusal}");
+        assert!(refusal.contains("profile"), "{refusal}");
+        assert!(refusal.contains("reader"), "{refusal}");
+        for key in [
+            "profile",
+            "profile_bounds",
+            "contexts",
+            "repositories",
+            "conversation_id",
+        ] {
+            let mut input = serde_json::Map::new();
+            input.insert(key.to_string(), json!("x"));
+            let refusal = agent_start_refusal("reader", None, &Value::Object(input))
+                .unwrap_or_else(|| panic!("an agent given {key} was started"));
+            assert!(refusal.contains("proposed run"), "{refusal}");
+            assert!(refusal.contains(key), "{key} not named: {refusal}");
+        }
+    }
+
+    /// Update of 2026-12-22: what an agent of a proposed run inherits keeps
+    /// everything but its person.
+    #[test]
+    fn a_proposed_runs_input_is_handed_on_without_its_person() {
+        let input = json!({
+            "topic": "units",
+            "carbon_pipeline": { "proposed": true },
+            "profile": "6c1f0b52-8a3e-4d7b-9f21-0e5d4c3b2a19",
+            "profile_bounds": ["6c1f0b52-8a3e-4d7b-9f21-0e5d4c3b2a19"],
+            "contexts": { "github": "4f6b1c1e-2d3a-4b5c-8d7e-9f0a1b2c3d4e" },
+            "repositories": [],
+            "conversation_id": "6c1f0b52-8a3e-4d7b-9f21-0e5d4c3b2a19"
+        });
+        assert_eq!(
+            without_person(&input),
+            json!({ "topic": "units", "carbon_pipeline": { "proposed": true } })
+        );
     }
 }
