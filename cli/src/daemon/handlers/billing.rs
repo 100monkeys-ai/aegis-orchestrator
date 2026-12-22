@@ -539,6 +539,150 @@ fn included_seats_for_tier(tier: &str) -> u32 {
     }
 }
 
+// ── Plan derivation from Stripe prices (aa ITEM-180) ───────────────────────
+//
+// What a subscription pays for is read only from the prices on its items:
+// the `kind` / `tier` metadata the bootstrap script stamps on every price is
+// the price-to-tier map, and only the platform's Stripe account writes it.
+// The checkout session's and the subscription's own metadata are copied from
+// the caller's checkout request, so they never decide a tier or a seat count.
+
+/// One subscription line as the plan derivation reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PlanLine {
+    /// `price.metadata.kind`: `base` or `seat`.
+    kind: Option<String>,
+    /// `price.metadata.tier`.
+    tier: Option<String>,
+    /// `price.recurring.interval`.
+    interval: Option<String>,
+    quantity: u64,
+}
+
+impl PlanLine {
+    /// From a subscription item in a webhook payload (`items.data[]`).
+    fn from_json_item(item: &serde_json::Value) -> Self {
+        let price = item.get("price");
+        let meta = |key: &str| {
+            price
+                .and_then(|p| p.get("metadata"))
+                .and_then(|m| m.get(key))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        Self {
+            kind: meta("kind"),
+            tier: meta("tier"),
+            interval: price
+                .and_then(|p| p.get("recurring"))
+                .and_then(|r| r.get("interval"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            quantity: item.get("quantity").and_then(|q| q.as_u64()).unwrap_or(0),
+        }
+    }
+}
+
+/// The lines of a subscription object in a webhook payload.
+fn plan_lines_from_json(obj: &serde_json::Value) -> Vec<PlanLine> {
+    obj.get("items")
+        .and_then(|i| i.get("data"))
+        .and_then(|d| d.as_array())
+        .map(|arr| arr.iter().map(PlanLine::from_json_item).collect())
+        .unwrap_or_default()
+}
+
+/// The lines of a subscription retrieved from Stripe.
+fn plan_lines_from_typed(sub: &stripe_billing::Subscription) -> Vec<PlanLine> {
+    sub.items
+        .data
+        .iter()
+        .map(|item| PlanLine {
+            kind: item.price.metadata.get("kind").cloned(),
+            tier: item.price.metadata.get("tier").cloned(),
+            interval: item
+                .price
+                .recurring
+                .as_ref()
+                .map(|r| r.interval.as_str().to_string()),
+            quantity: item.quantity.unwrap_or(0),
+        })
+        .collect()
+}
+
+/// A tier a price may sell. `free` and `system` are never sold.
+fn paid_tier_from_str(s: &str) -> Option<TenantTier> {
+    match s {
+        "pro" => Some(TenantTier::Pro),
+        "business" => Some(TenantTier::Business),
+        "enterprise" => Some(TenantTier::Enterprise),
+        _ => None,
+    }
+}
+
+/// The tier and total seat count a subscription pays for: the tier of its
+/// base-plan price, that tier's included seats, and the quantity of seat
+/// add-ons priced for that same tier. A tier without included seats (Pro)
+/// has no seats whatever else the subscription carries. `None` when no line
+/// is a base-plan price of a paid tier.
+fn plan_from_lines(lines: &[PlanLine]) -> Option<(TenantTier, u32)> {
+    let tier_str = lines
+        .iter()
+        .find(|l| l.kind.as_deref() == Some("base"))
+        .and_then(|l| l.tier.as_deref())?;
+    let tier = paid_tier_from_str(tier_str)?;
+    let included = included_seats_for_tier(tier_str);
+    if included == 0 {
+        return Some((tier, 0));
+    }
+    let extra: u64 = lines
+        .iter()
+        .filter(|l| l.kind.as_deref() == Some("seat") && l.tier.as_deref() == Some(tier_str))
+        .map(|l| l.quantity)
+        .sum();
+    let extra = extra.min(u64::from(u32::MAX)) as u32;
+    Some((tier, included.saturating_add(extra)))
+}
+
+/// Check a checkout request against its prices before a session is created.
+/// The base price must be a base-plan price of a paid tier, and a requested
+/// tier, when the request names one, must be that price's tier. Extra seats
+/// need a seat price of the same tier and interval, and a tier without
+/// included seats sells none. Answers the tier the prices sell, or why the
+/// request is refused.
+fn validate_checkout_prices(
+    requested_tier: Option<&str>,
+    base: &PlanLine,
+    seat: Option<&PlanLine>,
+    seats: u32,
+) -> Result<&'static str, &'static str> {
+    if base.kind.as_deref() != Some("base") {
+        return Err("price_id is not a base-plan price");
+    }
+    let tier = base
+        .tier
+        .as_deref()
+        .and_then(paid_tier_from_str)
+        .ok_or("price_id sells no paid tier")?;
+    let tier_str = tier_to_str(&tier);
+    if requested_tier.is_some_and(|t| t != tier_str) {
+        return Err("tier is not the tier price_id sells");
+    }
+    if seats > 0 {
+        let seat = seat.ok_or("seats need a seat_price_id")?;
+        if included_seats_for_tier(tier_str) == 0 {
+            return Err("tier sells no seats");
+        }
+        if seat.kind.as_deref() != Some("seat")
+            || seat.tier.as_deref() != Some(tier_str)
+            || seat.interval != base.interval
+        {
+            return Err("seat_price_id is not a seat price of the tier and interval");
+        }
+    }
+    Ok(tier_str)
+}
+
 // ── Seat price identification (via Stripe price metadata) ──────────────────
 //
 // The bootstrap script stamps every Stripe price with `metadata.kind` — `base`
@@ -1204,6 +1348,70 @@ pub(crate) async fn create_checkout_handler(
         }
     };
 
+    // aa ITEM-180: the prices decide what is bought, never the request's
+    // `tier`. Look both prices up and refuse a request they do not match.
+    let active_prices = match ListPrice::new().active(true).limit(100).send(&stripe).await {
+        Ok(list) => list.data,
+        Err(e) => {
+            warn!(error = %e, "Failed to list Stripe prices while validating checkout");
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": "Billing unavailable"})),
+            )
+                .into_response();
+        }
+    };
+    let line_for = |price_id: &str| {
+        active_prices
+            .iter()
+            .find(|p| p.id.as_str() == price_id)
+            .map(|p| PlanLine {
+                kind: p.metadata.get("kind").cloned(),
+                tier: p.metadata.get("tier").cloned(),
+                interval: p
+                    .recurring
+                    .as_ref()
+                    .map(|r| r.interval.as_str().to_string()),
+                quantity: 0,
+            })
+    };
+    let refused = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Checkout request does not match its prices"})),
+        )
+            .into_response()
+    };
+    let Some(base_line) = line_for(body.price_id.as_str()) else {
+        warn!("Refused checkout: price_id is not an active price");
+        return refused();
+    };
+    let seat_line = match body.seat_price_id.as_deref() {
+        Some(id) => match line_for(id) {
+            Some(line) => Some(line),
+            None => {
+                warn!("Refused checkout: seat_price_id is not an active price");
+                return refused();
+            }
+        },
+        None => None,
+    };
+    let checkout_tier = match validate_checkout_prices(
+        body.tier.as_deref(),
+        &base_line,
+        seat_line.as_ref(),
+        body.seats,
+    ) {
+        Ok(tier) => tier,
+        Err(reason) => {
+            warn!(
+                reason,
+                "Refused checkout: request does not match its prices"
+            );
+            return refused();
+        }
+    };
+
     // Build line items: base plan + optional seat add-on
     let mut line_items = vec![CreateCheckoutSessionLineItems {
         price: Some(body.price_id.clone()),
@@ -1227,9 +1435,8 @@ pub(crate) async fn create_checkout_handler(
     ]
     .into_iter()
     .collect();
-    if let Some(ref tier) = body.tier {
-        tenant_meta.insert("tier".to_string(), tier.clone());
-    }
+    // Informational only: the webhook reads the tier from the prices.
+    tenant_meta.insert("tier".to_string(), checkout_tier.to_string());
     if body.seats > 0 {
         tenant_meta.insert("extra_seats".to_string(), body.seats.to_string());
     }
@@ -2476,6 +2683,7 @@ pub(crate) async fn list_invoices_handler(
 ///
 /// Handles:
 /// - `checkout.session.completed` — link tenant to subscription, upgrade tier
+/// - `customer.subscription.created` — record it from its prices, as checkout does
 /// - `customer.subscription.updated` — sync tier/status/period_end
 /// - `customer.subscription.deleted` — downgrade to Free
 /// - `invoice.payment_failed` — mark subscription as past_due
@@ -2495,6 +2703,9 @@ pub(crate) async fn process_stripe_event(
     match event_type {
         "checkout.session.completed" => {
             handle_checkout_completed(state, &*billing_repo, payload).await;
+        }
+        "customer.subscription.created" => {
+            handle_subscription_created(state, &*billing_repo, payload).await;
         }
         "customer.subscription.updated" => {
             handle_subscription_updated(state, &*billing_repo, payload).await;
@@ -2518,14 +2729,135 @@ async fn handle_checkout_completed(
 ) {
     // payload is already event.data.object (the session object itself),
     // extracted by the stimulus handler before calling process_stripe_event.
-    let obj = payload;
-
-    let customer_id = obj
-        .get("customer")
+    // The session carries only the subscription's id, so its prices are read
+    // from Stripe (aa ITEM-180).
+    let subscription_id = payload
+        .get("subscription")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    let subscription_id = obj
-        .get("subscription")
+
+    let Some(lines) = checkout_subscription_lines(state, subscription_id).await else {
+        warn!(
+            "checkout.session.completed: subscription not readable from Stripe; \
+             customer.subscription.created records it"
+        );
+        return;
+    };
+
+    let Some((tenant_id, tier)) = record_subscription_from_prices(
+        billing_repo,
+        payload,
+        subscription_id,
+        SubscriptionStatus::Active,
+        &lines,
+    )
+    .await
+    else {
+        return;
+    };
+
+    // Sync tier to Keycloak via EffectiveTierService (ADR-111 Phase 3) —
+    // consumer tenants route through effective-tier computation; enterprise
+    // tenants fall back to the legacy direct path.
+    sync_tier(state, &tenant_id, &tier).await;
+
+    info!(
+        tenant_id = %tenant_id,
+        tier = tier_to_str(&tier),
+        "Checkout completed — subscription activated"
+    );
+}
+
+/// `customer.subscription.created` — record the subscription from its own
+/// prices, exactly as a completed checkout does (aa ITEM-180), so whichever
+/// of the two events arrives first stores the tier and seats the prices
+/// sell. A subscription that is not yet active or trialing is left to the
+/// checkout completion and to `customer.subscription.updated`.
+async fn handle_subscription_created(
+    state: &AppState,
+    billing_repo: &dyn BillingRepository,
+    payload: &serde_json::Value,
+) {
+    let subscription_id = payload
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let status_str = payload
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none");
+    let status = SubscriptionStatus::from_stripe(status_str);
+    if !matches!(
+        status,
+        SubscriptionStatus::Active | SubscriptionStatus::Trialing
+    ) {
+        info!(
+            status = status_str,
+            "customer.subscription.created: not active yet; not recorded"
+        );
+        return;
+    }
+
+    let lines = plan_lines_from_json(payload);
+    let Some((tenant_id, tier)) =
+        record_subscription_from_prices(billing_repo, payload, subscription_id, status, &lines)
+            .await
+    else {
+        return;
+    };
+
+    sync_tier(state, &tenant_id, &tier).await;
+
+    info!(
+        tenant_id = %tenant_id,
+        tier = tier_to_str(&tier),
+        "Subscription created — recorded from its prices"
+    );
+}
+
+/// The lines of the subscription a completed checkout created, read from
+/// Stripe. `None` when billing is not configured or Stripe does not answer.
+async fn checkout_subscription_lines(
+    state: &AppState,
+    subscription_id: &str,
+) -> Option<Vec<PlanLine>> {
+    if subscription_id.is_empty() {
+        return None;
+    }
+    let billing = state.billing_config.as_ref()?;
+    let stripe = stripe_client_from_config(billing)?;
+    let sid: SubscriptionId = subscription_id
+        .parse()
+        .expect("SubscriptionId parse is infallible");
+    match RetrieveSubscription::new(sid).send(&stripe).await {
+        Ok(sub) => Some(plan_lines_from_typed(&sub)),
+        Err(e) => {
+            warn!(error = %e, "Failed to retrieve the subscription of a completed checkout");
+            None
+        }
+    }
+}
+
+/// Upsert the subscription row of a new Stripe subscription (aa ITEM-180).
+///
+/// `obj` is the checkout session or the subscription object: it supplies the
+/// customer and the `user_sub` / `tenant_id` the orchestrator itself wrote
+/// into the metadata at checkout. Tier and seats come only from `lines`, the
+/// subscription's prices; the metadata's `tier` and `extra_seats` were copied
+/// from the caller's request and are never read. Answers the tenant and tier
+/// recorded, or `None` when nothing was stored.
+async fn record_subscription_from_prices(
+    billing_repo: &dyn BillingRepository,
+    obj: &serde_json::Value,
+    subscription_id: &str,
+    status: SubscriptionStatus,
+    lines: &[PlanLine],
+) -> Option<(
+    aegis_orchestrator_core::domain::tenant::TenantId,
+    TenantTier,
+)> {
+    let customer_id = obj
+        .get("customer")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
 
@@ -2551,8 +2883,8 @@ async fn handle_checkout_completed(
     let tenant_id_str = match tenant_id_hint.as_deref() {
         Some(s) => s,
         None => {
-            warn!("checkout.session.completed: no tenant_id in metadata");
-            return;
+            warn!("Stripe subscription event: no tenant_id in metadata");
+            return None;
         }
     };
 
@@ -2566,25 +2898,17 @@ async fn handle_checkout_completed(
                 // second log entry in the daemon's structured-log pipeline.
                 let safe = crate::daemon::log_sanitize::sanitize_for_log(tenant_id_str);
                 warn!(error = %e, tenant_id = %safe, "Invalid tenant_id in checkout metadata");
-                return;
+                return None;
             }
         };
 
-    let tier_str = obj
-        .get("metadata")
-        .and_then(|m| m.get("tier"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("pro");
-
-    let tier = str_to_tier(tier_str);
-    let included_seats = included_seats_for_tier(tier_str);
-    let extra_seats: u32 = obj
-        .get("metadata")
-        .and_then(|m| m.get("extra_seats"))
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let total_seats = included_seats + extra_seats;
+    let Some((tier, total_seats)) = plan_from_lines(lines) else {
+        warn!(
+            tenant_id = %tenant_id,
+            "Stripe subscription has no base-plan price of a paid tier; not recorded"
+        );
+        return None;
+    };
     let now = chrono::Utc::now();
 
     // Primary lookup by user_sub (anti-fragile); fall back to customer_id.
@@ -2609,7 +2933,7 @@ async fn handle_checkout_completed(
         stripe_customer_id: customer_id.to_string(),
         stripe_subscription_id: Some(subscription_id.to_string()),
         tier,
-        status: SubscriptionStatus::Active,
+        status,
         current_period_end: None,
         cancel_at_period_end: false,
         created_at,
@@ -2619,20 +2943,11 @@ async fn handle_checkout_completed(
     };
 
     if let Err(e) = billing_repo.upsert_subscription(&sub).await {
-        warn!(error = %e, "Failed to upsert subscription after checkout");
-        return;
+        warn!(error = %e, "Failed to upsert subscription from its prices");
+        return None;
     }
 
-    // Sync tier to Keycloak via EffectiveTierService (ADR-111 Phase 3) —
-    // consumer tenants route through effective-tier computation; enterprise
-    // tenants fall back to the legacy direct path.
-    sync_tier(state, &tenant_id, &tier).await;
-
-    info!(
-        tenant_id = %tenant_id,
-        tier = tier_str,
-        "Checkout completed — subscription activated"
-    );
+    Some((tenant_id, tier))
 }
 
 /// Self-healing lookup for webhook-driven subscription events.
@@ -3291,8 +3606,8 @@ fn str_to_tier(s: &str) -> TenantTier {
 /// actually being charged for right now. The subscription-level metadata is
 /// stamped at checkout creation and is **not updated by Stripe when the
 /// customer changes their plan via the billing portal**, so it goes stale on
-/// every upgrade/downgrade. We read the price metadata first and only fall
-/// back to the subscription metadata if no price metadata is found.
+/// every upgrade/downgrade, and it is copied from the caller's checkout
+/// request, so it is never read (aa ITEM-180).
 ///
 /// Among the subscription's items, we look for the base plan (`metadata.kind
 /// == "base"`). If the kind marker isn't present (older data), we take the
@@ -3338,11 +3653,9 @@ fn extract_tier_from_subscription(obj: &serde_json::Value) -> Option<TenantTier>
         }
     }
 
-    // Last resort: subscription-level metadata. Stale after portal upgrades.
-    obj.get("metadata")
-        .and_then(|m| m.get("tier"))
-        .and_then(|v| v.as_str())
-        .map(str_to_tier)
+    // Never the subscription-level metadata: it is copied from the caller's
+    // checkout request (aa ITEM-180) and goes stale after portal upgrades.
+    None
 }
 
 /// POST `/api/internal/invalidate-sessions` on the zaru-client for `user_id`.
@@ -3859,17 +4172,6 @@ mod tests {
     fn change_tier_releases_pending_schedule_before_applying() {}
 
     #[test]
-    fn extract_tier_from_metadata() {
-        let obj = serde_json::json!({
-            "metadata": {"tier": "business"}
-        });
-        assert_eq!(
-            extract_tier_from_subscription(&obj),
-            Some(TenantTier::Business)
-        );
-    }
-
-    #[test]
     fn extract_tier_from_price_metadata() {
         let obj = serde_json::json!({
             "items": {
@@ -3887,6 +4189,129 @@ mod tests {
     fn extract_tier_returns_none_when_absent() {
         let obj = serde_json::json!({});
         assert_eq!(extract_tier_from_subscription(&obj), None);
+    }
+
+    // ── aa ITEM-180: the prices decide tier and seats, never metadata ──────
+    //
+    // Session and subscription metadata are copied from the caller's
+    // checkout request, so only the prices on the subscription's items (the
+    // `kind` / `tier` metadata the bootstrap script stamps on every price)
+    // may decide what was bought.
+
+    /// A subscription whose prices carry no tier has no tier: the
+    /// caller-written subscription metadata must not stand in for one.
+    #[test]
+    fn extract_tier_ignores_subscription_metadata() {
+        let obj = serde_json::json!({
+            "metadata": {"tier": "enterprise"},
+            "items": {"data": [{"price": {"id": "price_untagged"}, "quantity": 1}]}
+        });
+        assert_eq!(extract_tier_from_subscription(&obj), None);
+    }
+
+    fn plan_line(kind: &str, tier: &str, interval: &str, quantity: u64) -> PlanLine {
+        PlanLine {
+            kind: Some(kind.to_string()),
+            tier: Some(tier.to_string()),
+            interval: Some(interval.to_string()),
+            quantity,
+        }
+    }
+
+    #[test]
+    fn plan_from_lines_reads_base_tier_and_matching_seat_addon() {
+        let lines = [
+            plan_line("base", "business", "month", 1),
+            plan_line("seat", "business", "month", 3),
+        ];
+        assert_eq!(plan_from_lines(&lines), Some((TenantTier::Business, 8)));
+    }
+
+    #[test]
+    fn plan_from_lines_pro_has_no_seats_even_with_a_seat_line() {
+        let lines = [
+            plan_line("base", "pro", "month", 1),
+            plan_line("seat", "enterprise", "month", 50),
+        ];
+        assert_eq!(plan_from_lines(&lines), Some((TenantTier::Pro, 0)));
+    }
+
+    #[test]
+    fn plan_from_lines_ignores_seat_addon_of_another_tier() {
+        let lines = [
+            plan_line("base", "business", "month", 1),
+            plan_line("seat", "enterprise", "month", 40),
+        ];
+        assert_eq!(plan_from_lines(&lines), Some((TenantTier::Business, 5)));
+    }
+
+    #[test]
+    fn plan_from_lines_without_a_paid_base_price_is_none() {
+        assert_eq!(plan_from_lines(&[]), None);
+        assert_eq!(
+            plan_from_lines(&[plan_line("seat", "business", "month", 2)]),
+            None
+        );
+        assert_eq!(
+            plan_from_lines(&[plan_line("base", "system", "month", 1)]),
+            None
+        );
+    }
+
+    #[test]
+    fn plan_lines_from_json_reads_price_metadata_and_quantity() {
+        let obj = make_items_payload(&[
+            (ItemKind::Base, "business", "year", 1),
+            (ItemKind::Seat, "business", "year", 2),
+        ]);
+        let lines = plan_lines_from_json(&obj);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].kind.as_deref(), Some("seat"));
+        assert_eq!(lines[1].interval.as_deref(), Some("year"));
+        assert_eq!(lines[1].quantity, 2);
+        assert_eq!(plan_from_lines(&lines), Some((TenantTier::Business, 7)));
+    }
+
+    #[test]
+    fn validate_checkout_refuses_a_tier_other_than_the_price_sells() {
+        let pro = plan_line("base", "pro", "month", 0);
+        assert!(validate_checkout_prices(Some("enterprise"), &pro, None, 0).is_err());
+        assert_eq!(
+            validate_checkout_prices(Some("pro"), &pro, None, 0),
+            Ok("pro")
+        );
+        assert_eq!(validate_checkout_prices(None, &pro, None, 0), Ok("pro"));
+    }
+
+    #[test]
+    fn validate_checkout_refuses_seats_the_prices_do_not_sell() {
+        let pro = plan_line("base", "pro", "month", 0);
+        let business = plan_line("base", "business", "month", 0);
+        let business_seat = plan_line("seat", "business", "month", 0);
+        let business_seat_year = plan_line("seat", "business", "year", 0);
+        let enterprise_seat = plan_line("seat", "enterprise", "month", 0);
+        // Pro sells no seats.
+        assert!(validate_checkout_prices(Some("pro"), &pro, Some(&business_seat), 50).is_err());
+        // A seat price of another tier or interval.
+        assert!(
+            validate_checkout_prices(Some("business"), &business, Some(&enterprise_seat), 3)
+                .is_err()
+        );
+        assert!(validate_checkout_prices(
+            Some("business"),
+            &business,
+            Some(&business_seat_year),
+            3
+        )
+        .is_err());
+        // Seats without a seat price.
+        assert!(validate_checkout_prices(Some("business"), &business, None, 3).is_err());
+        // A seat price named as the base plan.
+        assert!(validate_checkout_prices(Some("business"), &business_seat, None, 0).is_err());
+        assert_eq!(
+            validate_checkout_prices(Some("business"), &business, Some(&business_seat), 3),
+            Ok("business")
+        );
     }
 
     // ── tier_for_seat_item tests ───────────────────────────────────────────
@@ -4651,6 +5076,85 @@ mod tests {
                 seat_count: 1,
                 user_sub: None,
             }
+        }
+
+        /// aa ITEM-180: a completed checkout whose metadata says enterprise
+        /// with 50 seats, for a subscription whose only item is the Pro
+        /// price, stores Pro with Pro's included seats.
+        #[tokio::test]
+        async fn checkout_completed_stores_tier_and_seats_of_the_price_not_metadata() {
+            let repo = InMemoryBillingRepo::default();
+            let tenant = "u-0000000000000000000000000000c180";
+            let session = serde_json::json!({
+                "customer": "cus_item180",
+                "subscription": "sub_item180",
+                "metadata": {
+                    "tenant_id": tenant,
+                    "user_sub": "kc-item-180",
+                    "tier": "enterprise",
+                    "extra_seats": "50"
+                },
+                "subscription_data": {
+                    "metadata": {"tier": "enterprise", "extra_seats": "50"}
+                }
+            });
+            let lines = vec![PlanLine {
+                kind: Some("base".to_string()),
+                tier: Some("pro".to_string()),
+                interval: Some("month".to_string()),
+                quantity: 1,
+            }];
+
+            let recorded = record_subscription_from_prices(
+                &repo,
+                &session,
+                "sub_item180",
+                SubscriptionStatus::Active,
+                &lines,
+            )
+            .await;
+
+            let tenant_id = TenantId::from_string(tenant).unwrap();
+            assert_eq!(recorded, Some((tenant_id.clone(), TenantTier::Pro)));
+            let stored = repo
+                .get_subscription(&tenant_id)
+                .await
+                .unwrap()
+                .expect("subscription row stored");
+            assert_eq!(stored.tier, TenantTier::Pro);
+            assert_eq!(stored.seat_count, included_seats_for_tier("pro"));
+            assert_eq!(
+                stored.stripe_subscription_id.as_deref(),
+                Some("sub_item180")
+            );
+        }
+
+        /// aa ITEM-180: a subscription with no base-plan price of a paid
+        /// tier is not recorded at all, whatever its metadata says.
+        #[tokio::test]
+        async fn subscription_without_a_paid_base_price_is_not_recorded() {
+            let repo = InMemoryBillingRepo::default();
+            let tenant = "u-0000000000000000000000000000c181";
+            let subscription = serde_json::json!({
+                "id": "sub_item180_untagged",
+                "customer": "cus_item180_untagged",
+                "metadata": {"tenant_id": tenant, "tier": "enterprise", "extra_seats": "50"},
+                "items": {"data": [{"price": {"id": "price_untagged"}, "quantity": 1}]}
+            });
+            let lines = plan_lines_from_json(&subscription);
+
+            let recorded = record_subscription_from_prices(
+                &repo,
+                &subscription,
+                "sub_item180_untagged",
+                SubscriptionStatus::Active,
+                &lines,
+            )
+            .await;
+
+            assert_eq!(recorded, None);
+            let tenant_id = TenantId::from_string(tenant).unwrap();
+            assert!(repo.get_subscription(&tenant_id).await.unwrap().is_none());
         }
 
         /// When the cached `stripe_customer_id` has drifted away (Stripe
