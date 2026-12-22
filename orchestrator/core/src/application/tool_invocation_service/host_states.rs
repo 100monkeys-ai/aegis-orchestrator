@@ -7,6 +7,7 @@
 use super::gateway::GatewayActing;
 use super::*;
 use crate::application::host_state_service::{HostStatePrincipal, HostStateService};
+use crate::domain::host_state::{manifest_from_tree, HostStatePin};
 use crate::domain::iam::{TenantScope, UserIdentity};
 use crate::domain::provider_registration::{read_object, ProviderCall, ToolConverge, ToolStep};
 use serde_json::json;
@@ -371,7 +372,7 @@ impl ToolInvocationService {
         // so a person's "always allow" for it lets their deploys run alone.
         let Some(tool) = host_action_gate_tool(action) else {
             return self
-                .host_action_now(tenant, action, &args, &principal)
+                .host_action_now(tenant, run, action, &args, &principal)
                 .await;
         };
         self.host_action_at_gate(
@@ -449,9 +450,14 @@ impl ToolInvocationService {
             _ => None,
         };
         match outcome {
-            None => self.host_action_now(tenant, action, args, principal).await,
+            None => {
+                self.host_action_now(tenant, execution.0, action, args, principal)
+                    .await
+            }
             Some(GateOutcome::Proceed { approval_id }) => {
-                let answer = self.host_action_now(tenant, action, args, principal).await;
+                let answer = self
+                    .host_action_now(tenant, execution.0, action, args, principal)
+                    .await;
                 if let Some(approvals) = &self.tool_approval_service {
                     if let Err(e) = approvals
                         .record_outcome(approval_id, &Ok(answer.to_value()))
@@ -589,15 +595,23 @@ impl ToolInvocationService {
             reference: request.execution_id.0.to_string(),
         };
         let answer = self
-            .host_action_now(&request.tenant_id, action, &args, &principal)
+            .host_action_now(
+                &request.tenant_id,
+                request.execution_id.0,
+                action,
+                &args,
+                &principal,
+            )
             .await;
         Some(Ok(answer.to_value()))
     }
 
-    /// Run a host action at once: the gate, when it applies, has passed.
+    /// Run a host action of the run `run` at once: the gate, when it applies,
+    /// has passed.
     async fn host_action_now(
         &self,
         tenant: &crate::domain::shared_kernel::TenantId,
+        run: uuid::Uuid,
         action: &str,
         args: &serde_json::Map<String, Value>,
         principal: &HostStatePrincipal,
@@ -616,12 +630,16 @@ impl ToolInvocationService {
                     return HostActionAnswer::refused("`name` is required");
                 };
                 if action == "host_state_apply" {
+                    // ADR-157 Update `host-state-from-the-cut-2026-12-22`: a
+                    // deploy applies exactly the HostState file its run's tree
+                    // holds.
+                    if let Some(path) = args.get("path").and_then(Value::as_str) {
+                        return self
+                            .host_state_apply_from_tree(tenant, run, name, path, args, principal)
+                            .await;
+                    }
                     if let Some(vars) = arg_json(args, "vars") {
-                        let Some(vars) = vars.as_object().and_then(|o| {
-                            o.iter()
-                                .map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
-                                .collect::<Option<std::collections::BTreeMap<_, _>>>()
-                        }) else {
+                        let Some(vars) = string_vars(&vars) else {
                             return HostActionAnswer::refused(
                                 "`vars` must be a JSON object of strings",
                             );
@@ -715,6 +733,140 @@ impl ToolInvocationService {
             other => HostActionAnswer::refused(format!("unknown host action {other}")),
         }
     }
+}
+
+impl ToolInvocationService {
+    /// A deploy's apply of the HostState file `path` of its run's tree (AEGIS
+    /// ADR-157 Update `host-state-from-the-cut-2026-12-22`): the file as the
+    /// run's start verified it (H2), with the step's `vars` set, registered
+    /// as `name`'s next version unless that version is already active, under
+    /// `aegis.host_state.update`'s validation (H3), then exactly that version
+    /// applied by its digest (H4). The answer records the run's cut, its
+    /// tree, the file and the version applied (H5).
+    async fn host_state_apply_from_tree(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        run: uuid::Uuid,
+        name: &str,
+        path: &str,
+        args: &serde_json::Map<String, Value>,
+        principal: &HostStatePrincipal,
+    ) -> HostActionAnswer {
+        let Some(service) = self.host_state_service.as_ref() else {
+            return HostActionAnswer::refused(NO_HOST_STATES);
+        };
+        let vars = match arg_json(args, "vars").map(|vars| string_vars(&vars)) {
+            None => std::collections::BTreeMap::new(),
+            Some(Some(vars)) => vars,
+            Some(None) => {
+                return HostActionAnswer::refused("`vars` must be a JSON object of strings")
+            }
+        };
+        let (tree, bytes) = match self.verified_run_tree_file(tenant, run, path).await {
+            Ok(file) => file,
+            Err(sentence) => return HostActionAnswer::refused(sentence),
+        };
+        let yaml = match manifest_from_tree(name, path, &bytes, &vars) {
+            Ok(yaml) => yaml,
+            Err(sentence) => return HostActionAnswer::refused(sentence),
+        };
+        let HostStatePrincipal::Attested {
+            principal: actor, ..
+        } = principal;
+        let (state, registered) = match service
+            .register_unless_active(tenant, name, &yaml, actor)
+            .await
+        {
+            Ok(saved) => saved,
+            Err(e) => return HostActionAnswer::refused(e.to_string()),
+        };
+        let pin = HostStatePin::of(&state);
+        let source = tree_source(
+            &tree,
+            self.cut_of_run(tenant, run).await,
+            path,
+            &crate::domain::run_tree::sha256_hex(&bytes),
+            &pin,
+            registered,
+        );
+        match service
+            .run_pinned(tenant, name, false, principal, Some(&pin))
+            .await
+        {
+            Ok(r) => {
+                let mut result = serde_json::to_value(&r).unwrap_or(Value::Null);
+                if let Value::Object(fields) = &mut result {
+                    fields.insert("source".to_string(), source);
+                }
+                HostActionAnswer {
+                    ok: r.failed_hosts == 0,
+                    result,
+                    sentence: None,
+                }
+            }
+            Err(e) => HostActionAnswer {
+                ok: false,
+                result: json!({ "source": source }),
+                sentence: Some(e.to_string()),
+            },
+        }
+    }
+
+    /// The cut a Carbon pipeline's run was started on, as Carbon Forge
+    /// dispatched it (`carbon_pipeline.cut`); none for any other run.
+    async fn cut_of_run(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        run: uuid::Uuid,
+    ) -> Option<Value> {
+        let execution = self
+            .workflow_execution_repo
+            .as_ref()?
+            .find_by_id_for_tenant(tenant, crate::domain::execution::ExecutionId(run))
+            .await
+            .ok()??;
+        execution
+            .input
+            .get("carbon_pipeline")
+            .and_then(|pipeline| pipeline.get("cut"))
+            .cloned()
+    }
+}
+
+/// `vars` as a step gives them: a JSON object of strings, else none.
+fn string_vars(vars: &Value) -> Option<std::collections::BTreeMap<String, String>> {
+    vars.as_object()?
+        .iter()
+        .map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+        .collect()
+}
+
+/// What a deploy's apply records of the file it applied (AEGIS ADR-157
+/// Update `host-state-from-the-cut-2026-12-22`, H5): the run's cut, its tree,
+/// the file's path and SHA-256, and the version applied, by its digest.
+fn tree_source(
+    tree: &crate::domain::run_tree::RunTree,
+    cut: Option<Value>,
+    path: &str,
+    file_sha256: &str,
+    pin: &HostStatePin,
+    registered: bool,
+) -> Value {
+    json!({
+        "cut": cut,
+        "tree": {
+            "workspace": tree.workspace,
+            "path": tree.path,
+            "revision": tree.revision,
+            "lane": tree.lane,
+            "composition_hash": tree.composition_hash,
+        },
+        "path": path,
+        "sha256": file_sha256,
+        "version": pin.version,
+        "manifest_sha256": pin.manifest_sha256,
+        "registered": registered,
+    })
 }
 
 /// A rollout's health gate: `url` answering `expect_status`, tried
@@ -1426,6 +1578,60 @@ mod host_action_tests {
             assert_eq!(action.as_str(), name);
             assert_eq!(action.touches_the_world(), gated, "{name}");
         }
+    }
+
+    /// AEGIS ADR-157 Update `host-state-from-the-cut-2026-12-22`, H1: a
+    /// `host_state_apply` may name its HostState file in the run's tree, and
+    /// a state that does needs the tree's files; one that does not, or a
+    /// plan, needs none.
+    #[test]
+    fn a_host_state_apply_naming_a_file_of_the_runs_tree_needs_its_files() {
+        let args = |keys: &[&str]| -> std::collections::HashMap<String, String> {
+            keys.iter().map(|k| (k.to_string(), "x".to_string())).collect()
+        };
+        let apply = ActionName::HostStateApply;
+        assert_eq!(apply.check_args(&args(&["name", "path", "vars"])), Ok(()));
+        assert!(apply.needs_tree_files(&args(&["name", "path"])));
+        assert!(!apply.needs_tree_files(&args(&["name", "vars"])));
+        assert!(!ActionName::HostStatePlan.needs_tree_files(&args(&["name"])));
+        assert!(ActionName::HostStatePlan.check_args(&args(&["name", "path"])).is_err());
+        assert!(ActionName::TreeDiff.needs_tree_files(&args(&[])));
+    }
+
+    /// The same Update, H5: the step records the cut, the tree, the file
+    /// and the version it applied.
+    #[test]
+    fn a_deploy_records_the_cut_the_file_and_the_version_it_applied() {
+        let tree = crate::domain::run_tree::RunTree {
+            workspace: "w".to_string(),
+            path: "repos/deploy".to_string(),
+            revision: Some(7),
+            lane: None,
+            composition_hash: None,
+            volume_id: Some("v".to_string()),
+            blobs: Vec::new(),
+        };
+        let pin = crate::domain::host_state::HostStatePin {
+            version: 3,
+            manifest_sha256: "m".repeat(64),
+        };
+        let source = tree_source(
+            &tree,
+            Some(json!("cut-1")),
+            "host-states/web-pod.yaml",
+            "f",
+            &pin,
+            true,
+        );
+        assert_eq!(source["cut"], "cut-1");
+        assert_eq!(source["tree"]["workspace"], "w");
+        assert_eq!(source["tree"]["path"], "repos/deploy");
+        assert_eq!(source["tree"]["revision"], 7);
+        assert_eq!(source["path"], "host-states/web-pod.yaml");
+        assert_eq!(source["sha256"], "f");
+        assert_eq!(source["version"], 3);
+        assert_eq!(source["manifest_sha256"], "m".repeat(64));
+        assert_eq!(source["registered"], true);
     }
 
     #[test]

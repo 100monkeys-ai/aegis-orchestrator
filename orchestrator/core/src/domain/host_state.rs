@@ -221,6 +221,76 @@ pub fn with_vars(
         .map_err(|e| e.to_string())
 }
 
+/// The manifest a deploy registers from the HostState file `path` of its
+/// run's tree (AEGIS ADR-157 Update `host-state-from-the-cut-2026-12-22`,
+/// H3): the file as written, with the step's `vars` set, refused unless it
+/// is a valid HostState named `name`.
+pub fn manifest_from_tree(
+    name: &str,
+    path: &str,
+    bytes: &[u8],
+    vars: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let written = std::str::from_utf8(bytes)
+        .map_err(|_| format!("'{path}' of the run's tree is not UTF-8 text"))?;
+    let manifest = match HostStateManifest::parse(written) {
+        Ok(manifest) => manifest,
+        Err(problems) => {
+            return Err(format!(
+                "'{path}' of the run's tree is not a valid host state: {}",
+                problems.join("; ")
+            ))
+        }
+    };
+    if manifest.metadata.name != name {
+        return Err(format!(
+            "'{path}' of the run's tree names the host state {:?}, not {name:?}",
+            manifest.metadata.name
+        ));
+    }
+    match with_vars(written, vars) {
+        Ok(Some(yaml)) => Ok(yaml),
+        Ok(None) => Ok(written.to_string()),
+        Err(e) => Err(format!("'{path}' of the run's tree: {e}")),
+    }
+}
+
+/// The version of a host state a step applies, by its number and the
+/// SHA-256 of its manifest (AEGIS ADR-157 Update
+/// `host-state-from-the-cut-2026-12-22`, H4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostStatePin {
+    pub version: i32,
+    pub manifest_sha256: String,
+}
+
+impl HostStatePin {
+    /// The pin of `state`: its version and its manifest's digest.
+    pub fn of(state: &HostState) -> Self {
+        Self {
+            version: state.version,
+            manifest_sha256: manifest_sha256(&state.manifest_yaml),
+        }
+    }
+
+    /// Refuses, naming both, when `active` is not the pinned version.
+    pub fn check(&self, active: &HostState) -> Result<(), String> {
+        let now = Self::of(active);
+        if now == *self {
+            return Ok(());
+        }
+        Err(format!(
+            "host state {} moved: this step registered version {} (SHA-256 {}), and version {} (SHA-256 {}) is active now; nothing was applied",
+            active.name, self.version, self.manifest_sha256, now.version, now.manifest_sha256
+        ))
+    }
+}
+
+/// The SHA-256 of a stored manifest, lowercase hex: its version's digest.
+pub fn manifest_sha256(manifest_yaml: &str) -> String {
+    crate::domain::run_tree::sha256_hex(manifest_yaml.as_bytes())
+}
+
 /// Replace every occurrence of a secret's value in `v` with
 /// `[secret NAME]`, so a report that echoes content (a file's diff, an
 /// error) never carries it.
@@ -696,6 +766,60 @@ spec:
         assert_eq!(m.spec.vars["port"], "9090");
         assert_eq!(m.spec.secrets["db"], "api/db#password");
         assert!(with_vars(&next, &tag).unwrap().is_none());
+    }
+
+    /// AEGIS ADR-157 Update `host-state-from-the-cut-2026-12-22`, H3: the
+    /// file of the run's tree is registered as written, with the step's
+    /// `vars` set, and only when it is a valid state of the step's name.
+    #[test]
+    fn a_tree_file_is_registered_as_written_with_the_steps_vars() {
+        let path = "host-states/api.yaml";
+        let none = BTreeMap::new();
+        assert_eq!(
+            manifest_from_tree("api", path, WITH_SECRETS.as_bytes(), &none).unwrap(),
+            WITH_SECRETS
+        );
+        let mut port = BTreeMap::new();
+        port.insert("port".to_string(), "9090".to_string());
+        let set = manifest_from_tree("api", path, WITH_SECRETS.as_bytes(), &port).unwrap();
+        assert_eq!(HostStateManifest::parse(&set).unwrap().spec.vars["port"], "9090");
+
+        let other = manifest_from_tree("web", path, WITH_SECRETS.as_bytes(), &none).unwrap_err();
+        assert!(other.contains(path) && other.contains("\"web\""), "{other}");
+        let invalid = manifest_from_tree("api", path, b"kind: HostState\n", &none).unwrap_err();
+        assert!(invalid.contains(path), "{invalid}");
+        let binary = manifest_from_tree("api", path, &[0xff, 0xfe], &none).unwrap_err();
+        assert!(binary.contains("UTF-8"), "{binary}");
+    }
+
+    /// The same Update, H4: a step's pin holds the version it registered by
+    /// its number and digest; any other active version is refused, naming
+    /// both.
+    #[test]
+    fn a_pin_refuses_any_version_but_its_own() {
+        let state = |version: i32, yaml: &str| HostState {
+            id: uuid::Uuid::nil(),
+            tenant_id: TenantId::consumer(),
+            name: "api".to_string(),
+            version,
+            status: HostStateStatus::Active,
+            manifest_yaml: yaml.to_string(),
+            manifest: HostStateManifest::parse(yaml).unwrap(),
+            created_by: "user-1".to_string(),
+            created_at: chrono::Utc::now(),
+        };
+        let pin = HostStatePin::of(&state(2, WITH_SECRETS));
+        assert_eq!(pin.version, 2);
+        assert_eq!(pin.manifest_sha256, manifest_sha256(WITH_SECRETS));
+        assert_eq!(pin.check(&state(2, WITH_SECRETS)), Ok(()));
+        let next = WITH_SECRETS.replace("8080", "9090");
+        let moved = pin.check(&state(3, &next)).unwrap_err();
+        assert!(
+            moved.contains("version 2")
+                && moved.contains("version 3")
+                && moved.contains("nothing was applied"),
+            "{moved}"
+        );
     }
 
     /// A pod's leaf certificate from OpenBao's PKI engine (zaru ITEM-1549

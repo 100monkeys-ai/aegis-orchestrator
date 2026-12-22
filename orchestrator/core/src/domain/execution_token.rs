@@ -23,7 +23,7 @@ use crate::domain::run_tree::{
 };
 use crate::domain::secrets::SensitiveString;
 use crate::domain::tenant::TenantId;
-use crate::domain::workflow::{ActionName, ActionNeed, StateKind, Workflow};
+use crate::domain::workflow::{ActionName, StateKind, Workflow};
 
 /// The Carbon Forge tool that mints a run's execution token (X2).
 pub const MINT_EXECUTION_TOOL: &str = "tokens.mint_execution";
@@ -226,14 +226,16 @@ pub fn action_tools(action: ActionName) -> &'static [&'static str] {
 
 /// Whether a run of `workflow` materializes its tree at its start: some
 /// state is not an Action, or is an Action needing the tree's files (the
-/// predicate of `prepare_trees`, AEGIS ADR-149 C2).
+/// predicate of `prepare_trees`, AEGIS ADR-149 C2), a `host_state_apply`
+/// naming its file by `path` among them (ADR-157 Update
+/// `host-state-from-the-cut-2026-12-22`, H1).
 pub fn materializes(workflow: &Workflow) -> bool {
     workflow
         .spec
         .states
         .values()
         .any(|state| match &state.kind {
-            StateKind::Action { action, .. } => action.needs() == ActionNeed::RunTree,
+            StateKind::Action { action, args, .. } => action.needs_tree_files(args),
             _ => true,
         })
 }
@@ -473,6 +475,33 @@ mod tests {
         assert!(!scope.iter().any(|t| t == "trees.get"), "{scope:?}");
         let refused = issuer_grant_scope(&["lanes.approve"], true, false).unwrap_err();
         assert!(refused.contains("lanes.approve"), "{refused}");
+    }
+
+    /// AEGIS ADR-157 Update `host-state-from-the-cut-2026-12-22`, H1: a run
+    /// whose only state applies a HostState file of its tree materializes
+    /// the tree, and one applying a registered state by name does not.
+    #[test]
+    fn a_run_applying_a_file_of_its_tree_materializes_it() {
+        let workflow = |args: &str| {
+            let yaml = format!(
+                r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: deploy
+spec:
+  initial_state: APPLY
+  states:
+    APPLY:
+      kind: Action
+      action: host_state_apply
+      args: {args}
+      transitions: []
+"#
+            );
+            crate::infrastructure::workflow_parser::WorkflowParser::parse_yaml(&yaml).unwrap()
+        };
+        assert!(materializes(&workflow("{ name: web-pod, path: host-states/web-pod.yaml }")));
+        assert!(!materializes(&workflow("{ name: web-pod }")));
     }
 
     /// A cut.prepared run naming no candidate by a UUID is refused, not run

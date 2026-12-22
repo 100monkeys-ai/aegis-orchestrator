@@ -1479,6 +1479,38 @@ impl ToolInvocationService {
             .map_err(RepositoryActionError::Failed)
     }
 
+    /// The file `path` of the run `run`'s tree as its start materialized and
+    /// verified it (AEGIS ADR-157 Update `host-state-from-the-cut-2026-12-22`,
+    /// H2): read back from its volume and refused unless the run's record
+    /// names it and it still hashes to that blob. Answers the run's tree and
+    /// the file's bytes, or the refusal's sentence.
+    pub(super) async fn verified_run_tree_file(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        path: &str,
+    ) -> Result<(RunTree, Vec<u8>), String> {
+        let tree = match self.tree_of_run(tenant_id, run).await {
+            Ok(Ok(tree)) => tree,
+            Ok(Err(sentence)) => return Err(sentence),
+            Err(e) => return Err(format!("the run's tree could not be read: {e}")),
+        };
+        let volume_id = Self::volume_of(&tree).map_err(|e| e.to_string())?;
+        let blob = crate::domain::run_tree::tree_file_blob(&tree.tree, path)?;
+        let volume = self
+            .fsal
+            .volume_repository()
+            .find_by_id(volume_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("the run's tree volume {volume_id} was not found"))?;
+        let root = volume_root(&volume)?;
+        let at = format!("{root}/{path}");
+        let bytes = read_file(self.fsal.storage_provider().as_ref(), &at).await?;
+        crate::domain::run_tree::verify_tree_file(blob, &bytes)?;
+        Ok((tree.tree.clone(), bytes))
+    }
+
     /// One of carbon-forge's own steps on the run's tree (AEGIS ADR-147 C3,
     /// C5): `tree_diff` (the run's change against the revision it started
     /// from), `tree_write` (the run's tree to a lane of its own, with

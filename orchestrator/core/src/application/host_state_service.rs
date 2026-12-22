@@ -30,7 +30,7 @@ use crate::domain::shared_kernel::NodeId;
 use std::collections::BTreeMap;
 
 use crate::domain::host_state::{
-    redact_secrets, HostState, HostStateManifest, HostStateRepository,
+    redact_secrets, HostState, HostStateManifest, HostStatePin, HostStateRepository,
 };
 use crate::domain::repository::RepositoryError;
 use crate::domain::secrets::{AccessContext, SecretPath};
@@ -61,6 +61,11 @@ pub enum HostStateError {
     /// tool that replaces it.
     #[error("{0}")]
     Enrolled(String),
+    /// Another version of the state became active between a step's
+    /// registration and its apply (ADR-157 Update
+    /// `host-state-from-the-cut-2026-12-22`, H4). The sentence names both.
+    #[error("{0}")]
+    Moved(String),
 }
 
 /// A host whose edge daemon refuses an attested call: a daemon from before
@@ -356,6 +361,49 @@ impl HostStateService {
         self.register(tenant, &yaml, actor).await
     }
 
+    /// Register `yaml` as `name`'s next active version unless the active
+    /// version is already exactly it (ADR-157 Update
+    /// `host-state-from-the-cut-2026-12-22`, H3): by content, so a deploy of
+    /// an unchanged file registers nothing. Validated as
+    /// `aegis.host_state.update` validates: a valid manifest naming `name`,
+    /// whose state is already registered. Answers the version and whether it
+    /// was registered now.
+    pub async fn register_unless_active(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        yaml: &str,
+        actor: &str,
+    ) -> Result<(HostState, bool), HostStateError> {
+        let manifest = HostStateManifest::parse(yaml).map_err(HostStateError::Invalid)?;
+        if manifest.metadata.name != name {
+            return Err(HostStateError::Invalid(vec![format!(
+                "the manifest names {:?}, not {name:?}",
+                manifest.metadata.name
+            )]));
+        }
+        let active = self.get(tenant, name).await?;
+        if active.manifest_yaml == yaml {
+            return Ok((active, false));
+        }
+        Ok((self.register(tenant, yaml, actor).await?, true))
+    }
+
+    /// The active version of `name`, refused when `pin` names another
+    /// (ADR-157 Update `host-state-from-the-cut-2026-12-22`, H4).
+    async fn active(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        pin: Option<&HostStatePin>,
+    ) -> Result<HostState, HostStateError> {
+        let state = self.get(tenant, name).await?;
+        if let Some(pin) = pin {
+            pin.check(&state).map_err(HostStateError::Moved)?;
+        }
+        Ok(state)
+    }
+
     pub async fn get(&self, tenant: &TenantId, name: &str) -> Result<HostState, HostStateError> {
         self.repo
             .get_active(tenant, name)
@@ -389,10 +437,27 @@ impl HostStateService {
         check: bool,
         principal: &HostStatePrincipal,
     ) -> Result<HostStateRun, HostStateError> {
+        self.run_pinned(tenant, name, check, principal, None).await
+    }
+
+    /// [`HostStateService::run`], of exactly the version `pin` names when it
+    /// names one (ADR-157 Update `host-state-from-the-cut-2026-12-22`, H4):
+    /// refused, with nothing sent to a host, when another version of `name`
+    /// is active.
+    pub async fn run_pinned(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        check: bool,
+        principal: &HostStatePrincipal,
+        pin: Option<&HostStatePin>,
+    ) -> Result<HostStateRun, HostStateError> {
         if !check && self.handoff.is_some() {
-            return self.apply_split(tenant, name, principal, None).await;
+            return self
+                .apply_split_pinned(tenant, name, principal, None, pin)
+                .await;
         }
-        let state = self.get(tenant, name).await?;
+        let state = self.active(tenant, name, pin).await?;
         // A plan on a node that splits its applies reaches each host as an
         // apply may: attested, as a member the host is handed to reaches it.
         // A daemon that cannot take that is reported, and every host is
@@ -550,11 +615,26 @@ impl HostStateService {
         principal: &HostStatePrincipal,
         key: Option<&str>,
     ) -> Result<HostStateRun, HostStateError> {
+        self.apply_split_pinned(tenant, name, principal, key, None)
+            .await
+    }
+
+    /// [`HostStateService::apply_split`] of exactly the version `pin` names
+    /// when it names one (ADR-157 Update `host-state-from-the-cut-2026-12-22`,
+    /// H4).
+    async fn apply_split_pinned(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        principal: &HostStatePrincipal,
+        key: Option<&str>,
+        pin: Option<&HostStatePin>,
+    ) -> Result<HostStateRun, HostStateError> {
         let Some(h) = self.handoff.as_ref() else {
-            return Box::pin(self.run(tenant, name, false, principal)).await;
+            return Box::pin(self.run_pinned(tenant, name, false, principal, pin)).await;
         };
         let unavailable = |e: anyhow::Error| HostStateError::Unavailable(e.to_string());
-        let state = self.get(tenant, name).await?;
+        let state = self.active(tenant, name, pin).await?;
         let spec = &state.manifest.spec;
         let mut secrets = self.read_secrets(tenant, spec).await?;
         let targets = self
@@ -1655,18 +1735,24 @@ mod tests {
             manifest: &HostStateManifest,
             by: &str,
         ) -> Result<HostState, RepositoryError> {
+            let mut states = self.0.lock();
+            let name = manifest.metadata.name.clone();
+            let earlier = states
+                .iter()
+                .filter(|s| &s.tenant_id == tenant && s.name == name)
+                .count();
             let state = HostState {
                 id: uuid::Uuid::new_v4(),
                 tenant_id: tenant.clone(),
-                name: manifest.metadata.name.clone(),
-                version: 1,
+                name,
+                version: earlier as i32 + 1,
                 status: HostStateStatus::Active,
                 manifest_yaml: yaml.to_string(),
                 manifest: manifest.clone(),
                 created_by: by.to_string(),
                 created_at: chrono::Utc::now(),
             };
-            self.0.lock().push(state.clone());
+            states.push(state.clone());
             Ok(state)
         }
         async fn get_active(
@@ -1678,6 +1764,7 @@ mod tests {
                 .0
                 .lock()
                 .iter()
+                .rev()
                 .find(|s| &s.tenant_id == tenant && s.name == name)
                 .cloned())
         }
@@ -2919,5 +3006,88 @@ mod tests {
             drop(guard);
             assert_eq!(sent.await.unwrap(), 1);
         }
+    }
+
+    // ── ADR-157 Update `host-state-from-the-cut-2026-12-22`: a deploy
+    // registers the file its cut holds and applies exactly that version ──
+
+    /// H3: a file is registered as the state's next version only when it
+    /// differs from the active one, under the update tool's validation.
+    #[tokio::test]
+    async fn a_file_is_registered_by_content_and_validated_as_an_update() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let World { service, .. } = world();
+        let first = manifest("All");
+        let refused = service
+            .register_unless_active(&tenant, "motd", &first, "user-1")
+            .await
+            .expect_err("a state not yet registered is not created by a deploy");
+        assert!(matches!(refused, HostStateError::NotFound(_)), "{refused}");
+        service.register(&tenant, &first, "user-1").await.unwrap();
+
+        let (same, registered) = service
+            .register_unless_active(&tenant, "motd", &first, "workflow_run:r")
+            .await
+            .unwrap();
+        assert_eq!((same.version, registered), (1, false));
+
+        let changed = first.replace("hi\\n", "hello\\n");
+        let (next, registered) = service
+            .register_unless_active(&tenant, "motd", &changed, "workflow_run:r")
+            .await
+            .unwrap();
+        assert_eq!((next.version, registered), (2, true));
+        assert_eq!(next.created_by, "workflow_run:r");
+        assert_eq!(service.get(&tenant, "motd").await.unwrap().version, 2);
+
+        let other = service
+            .register_unless_active(&tenant, "web", &changed, "workflow_run:r")
+            .await
+            .expect_err("a manifest naming another state is refused");
+        assert!(other.to_string().contains("\"motd\""), "{other}");
+    }
+
+    /// H4: a step applies exactly the version it pinned; a version that
+    /// moved before the apply is refused and nothing reaches a host.
+    #[tokio::test]
+    async fn a_pinned_apply_runs_its_version_and_refuses_one_that_moved() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let World {
+            service,
+            registry,
+            edges,
+            ..
+        } = world();
+        let host = hub_edge(&tenant, &[]);
+        let host_id = host.node_id;
+        edges.upsert(&host).await.unwrap();
+        let (guard, sent) = applying_edge(&registry, host_id);
+        let target = format!("{{ Node: {host_id} }}");
+        let first = service
+            .register(&tenant, &manifest(&target), "user-1")
+            .await
+            .unwrap();
+        let pin = HostStatePin::of(&first);
+
+        let run = service
+            .run_pinned(&tenant, "motd", false, &principal(), Some(&pin))
+            .await
+            .expect("the pinned version applies");
+        assert_eq!((run.version, run.failed_hosts), (1, 0));
+
+        let moved = manifest(&target).replace("hi\\n", "moved\\n");
+        service.register(&tenant, &moved, "user-2").await.unwrap();
+        let refused = service
+            .run_pinned(&tenant, "motd", false, &principal(), Some(&pin))
+            .await
+            .expect_err("a version that moved is not applied");
+        assert!(matches!(refused, HostStateError::Moved(_)), "{refused}");
+        assert!(refused.to_string().contains("version 2"), "{refused}");
+        drop(guard);
+        assert_eq!(
+            sent.await.unwrap(),
+            vec!["host.apply".to_string()],
+            "only the pinned apply reached the host"
+        );
     }
 }

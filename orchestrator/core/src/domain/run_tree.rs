@@ -433,6 +433,43 @@ pub fn verified_tree_files(
     Ok(verified)
 }
 
+/// The blob the run's start verified for the file `path` of its tree (AEGIS
+/// ADR-157 Update `host-state-from-the-cut-2026-12-22`, H2), or the sentence
+/// refusing a path that leaves the tree or that its record does not name.
+pub fn tree_file_blob<'a>(tree: &'a RunTree, path: &str) -> Result<&'a TreeBlob, String> {
+    let inside = !path.is_empty()
+        && !path.starts_with('/')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..");
+    if !inside {
+        return Err(format!(
+            "'{path}' is not a path inside this run's tree {}: name a file relative to its root",
+            tree.path
+        ));
+    }
+    match tree.blobs.iter().find(|blob| blob.path == path) {
+        Some(blob) => Ok(blob),
+        None => Err(format!(
+            "'{path}' is not a file of this run's tree {} as its start verified it",
+            tree.path
+        )),
+    }
+}
+
+/// `bytes`, the file of `blob` read back from the run's volume, refused
+/// unless they still hash to the blob its start verified.
+pub fn verify_tree_file(blob: &TreeBlob, bytes: &[u8]) -> Result<(), String> {
+    let actual = sha256_hex(bytes);
+    if actual != blob.sha256 {
+        return Err(format!(
+            "'{}' of this run's tree changed after its start verified it: it was SHA-256 {}, it is {actual} now",
+            blob.path, blob.sha256
+        ));
+    }
+    Ok(())
+}
+
 /// Why a run's tree could not be prepared or mounted.
 #[derive(Debug, thiserror::Error)]
 pub enum RunTreeError {
@@ -1092,5 +1129,51 @@ spec:
             };
             assert_eq!(executable.file_mode(), 0o755);
         }
+    }
+
+    /// AEGIS ADR-157 Update `host-state-from-the-cut-2026-12-22`, H2: a
+    /// deploy reads the HostState file its run's start verified, and no
+    /// other: a path outside the tree or one the record does not name is
+    /// refused, and so is a file whose bytes changed since.
+    #[test]
+    fn a_tree_file_is_the_blob_its_runs_start_verified() {
+        let yaml = b"kind: HostState\n";
+        let tree = RunTree {
+            workspace: "w".to_string(),
+            path: "repos/deploy".to_string(),
+            revision: Some(7),
+            lane: None,
+            composition_hash: None,
+            volume_id: Some("v".to_string()),
+            blobs: vec![TreeBlob {
+                path: "host-states/web-pod.yaml".to_string(),
+                sha256: sha256_hex(yaml),
+                mode: "100644".to_string(),
+            }],
+        };
+        let blob = tree_file_blob(&tree, "host-states/web-pod.yaml").expect("a verified file");
+        assert_eq!(blob.sha256, sha256_hex(yaml));
+        assert_eq!(verify_tree_file(blob, yaml), Ok(()));
+
+        let changed = verify_tree_file(blob, b"kind: Other\n").expect_err("changed bytes");
+        assert!(
+            changed.contains("host-states/web-pod.yaml") && changed.contains(&sha256_hex(yaml)),
+            "{changed}"
+        );
+        for outside in [
+            "",
+            "/etc/passwd",
+            "../x.yaml",
+            "host-states/../x",
+            "./host-states/web-pod.yaml",
+        ] {
+            let refused = tree_file_blob(&tree, outside).expect_err(outside);
+            assert!(refused.contains("not a path inside"), "{outside}: {refused}");
+        }
+        let unnamed = tree_file_blob(&tree, "host-states/db-pod.yaml").expect_err("unnamed");
+        assert!(
+            unnamed.contains("host-states/db-pod.yaml") && unnamed.contains("repos/deploy"),
+            "{unnamed}"
+        );
     }
 }

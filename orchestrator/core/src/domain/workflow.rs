@@ -2316,7 +2316,10 @@ pub enum ActionName {
     /// ADR-157 D4).
     HostStatePlan,
     /// Applies the HostState named by the argument `name`: each target edge,
-    /// one at a time, converges to it; gated (AEGIS ADR-157 D4).
+    /// one at a time, converges to it; gated (AEGIS ADR-157 D4). With
+    /// `path`, the HostState file of the run's tree is first registered as
+    /// its next version, and exactly that version is applied (AEGIS ADR-157
+    /// Update `host-state-from-the-cut-2026-12-22`).
     HostStateApply,
     /// Runs the tool `tool` with `args` on the edges `target` names under
     /// `security_context`, sequentially or in parallel (`mode`); gated
@@ -2506,10 +2509,12 @@ impl ActionName {
             ActionName::AlertResolve => ActionArguments::Required(&["source", "dedupe_key"]),
             ActionName::HostStatePlan => ActionArguments::Required(&["name"]),
             // `vars`, a JSON object of strings, is set on the state as its next
-            // version before the apply: a deploy of a new image tag.
+            // version before the apply: a deploy of a new image tag. `path`
+            // names the HostState file of the run's tree the apply registers
+            // first (AEGIS ADR-157 Update `host-state-from-the-cut-2026-12-22`).
             ActionName::HostStateApply => ActionArguments::Declared {
                 required: &["name"],
-                optional: &["vars"],
+                optional: &["vars", "path"],
             },
             ActionName::EdgeFleetInvoke => ActionArguments::Declared {
                 required: &["target", "tool"],
@@ -2564,6 +2569,15 @@ impl ActionName {
             | ActionName::AgentCreate
             | ActionName::WorkflowCreate => ActionNeed::Nothing,
         }
+    }
+
+    /// Whether a state of this action with `args` needs its run's tree
+    /// materialized: an action needing the tree's files, or a
+    /// `host_state_apply` naming its HostState file by `path` (AEGIS ADR-157
+    /// Update `host-state-from-the-cut-2026-12-22`, H1).
+    pub fn needs_tree_files(&self, args: &HashMap<String, String>) -> bool {
+        self.needs() == ActionNeed::RunTree
+            || (*self == ActionName::HostStateApply && args.contains_key("path"))
     }
 
     /// The tool this action waits at the approval gate as, when it is one

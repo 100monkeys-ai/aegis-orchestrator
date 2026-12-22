@@ -464,7 +464,7 @@ impl StandardStartWorkflowExecutionUseCase {
     ) -> Result<()> {
         use crate::domain::execution::ExecutionError;
         use crate::domain::run_tree::{RunTreeError, NO_TREE_SERVICE, TREES_INPUT_KEY};
-        use crate::domain::workflow::{ActionNeed, StateKind};
+        use crate::domain::workflow::StateKind;
         if requested.is_empty() {
             return Ok(());
         }
@@ -473,7 +473,7 @@ impl StandardStartWorkflowExecutionUseCase {
             .states
             .values()
             .any(|state| match &state.kind {
-                StateKind::Action { action, .. } => action.needs() == ActionNeed::RunTree,
+                StateKind::Action { action, args, .. } => action.needs_tree_files(args),
                 _ => true,
             });
         if !materializes {
