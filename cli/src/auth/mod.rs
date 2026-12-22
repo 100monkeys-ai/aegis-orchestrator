@@ -579,4 +579,36 @@ mod tests {
         assert!(told.contains("aegis auth login"), "{told}");
         assert!(rest_refusal(LoginKind::Device).is_none());
     }
+
+    /// DEC-93 clause 3 (CLAUSE-805, aegis-architecture ITEM-9): `AEGIS_KEY`
+    /// bypasses profile storage as the bearer credential. With it set,
+    /// `require_key` presents it as it is before any stored session is read,
+    /// so a host with no `~/.aegis/auth.json` (a CI runner) still
+    /// authenticates, where without it the same call is told to run
+    /// `aegis auth login`; an empty `AEGIS_KEY` is no credential. This one
+    /// test sets `AEGIS_KEY`, reads it and restores it; no other test reads
+    /// the variable.
+    #[tokio::test]
+    async fn aegis_key_is_the_bearer_credential_and_bypasses_the_stored_session() {
+        const KEY: &str = "aegis_dec93clause3bearerkeymarker0000000000";
+        let previous = std::env::var_os("AEGIS_KEY");
+
+        std::env::set_var("AEGIS_KEY", KEY);
+        let presented = require_key().await;
+        let read = env::aegis_key();
+        std::env::set_var("AEGIS_KEY", "");
+        let empty = env::aegis_key();
+
+        match previous {
+            Some(value) => std::env::set_var("AEGIS_KEY", value),
+            None => std::env::remove_var("AEGIS_KEY"),
+        }
+
+        assert_eq!(presented.expect("AEGIS_KEY is presented"), KEY);
+        assert_eq!(read.as_deref(), Some(KEY));
+        assert!(
+            empty.is_none(),
+            "an empty AEGIS_KEY must not be a credential"
+        );
+    }
 }
