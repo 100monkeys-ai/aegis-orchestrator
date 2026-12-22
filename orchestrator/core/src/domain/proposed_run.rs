@@ -220,7 +220,9 @@ spec:
     /// Only `carbon_pipeline.proposed: true` marks a run proposed.
     #[test]
     fn a_run_is_proposed_only_when_its_carbon_pipeline_says_so() {
-        assert!(is_proposed(&json!({ "carbon_pipeline": { "proposed": true } })));
+        assert!(is_proposed(
+            &json!({ "carbon_pipeline": { "proposed": true } })
+        ));
         for input in [
             json!({ "carbon_pipeline": { "proposed": false } }),
             json!({ "carbon_pipeline": { "proposed": "true" } }),

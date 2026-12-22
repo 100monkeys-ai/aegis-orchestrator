@@ -522,7 +522,9 @@ mod tests {
                 .collect();
         let pipeline = ["aegis.workflow.run", "aegis.workflow.status"];
         assert!(
-            pipeline.iter().all(|tool| builtin.iter().any(|name| name == tool)),
+            pipeline
+                .iter()
+                .all(|tool| builtin.iter().any(|name| name == tool)),
             "a pipeline tool is no built-in tool"
         );
         let admitted_by = |list: &ToolAllowList| {
