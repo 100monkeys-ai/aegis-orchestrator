@@ -1253,6 +1253,16 @@ impl RunContainerStepUseCase {
                 input.command.clone()
             };
 
+            // A client that reads the proxy environment sends the rest
+            // through the network layer's proxy (AEGIS ADR-169 D9), which
+            // reaches neither the step's own loopback nor its state's
+            // services (D6). A state's own NO_PROXY is kept.
+            let mut env = input.env.clone();
+            for key in ["NO_PROXY", "no_proxy"] {
+                env.entry(key.to_string())
+                    .or_insert_with(|| input.network.no_proxy());
+            }
+
             let config = ContainerStepConfig {
                 name: input.name.clone(),
                 image: input.image.clone(),
@@ -1260,7 +1270,7 @@ impl RunContainerStepUseCase {
                 entrypoint: None,
                 command,
                 stdin: None,
-                env: input.env.clone(),
+                env,
                 workdir: input.workdir.clone(),
                 volumes: input.volumes.clone(),
                 resources: input.resources.clone(),
@@ -1732,6 +1742,53 @@ mod tests {
             placed(runner.clone()).run(shared).await,
             Err(RunContainerStepError::Refused(_))
         ));
+    }
+
+    /// zaru ITEM-1682: a step reaches its own loopback and its state's
+    /// services directly, so a client that reads the proxy environment
+    /// sends neither to the network layer's proxy, which carries neither
+    /// (AEGIS ADR-169 D6, D9). A state's own NO_PROXY is kept.
+    #[tokio::test]
+    async fn a_steps_no_proxy_names_its_loopback_and_its_states_services() {
+        let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+            "test".to_string(),
+            vec![
+                StubOutcome::Success(ok_result(0)),
+                StubOutcome::Success(ok_result(0)),
+            ],
+        )]));
+        let use_case = RunContainerStepUseCase::new(runner.clone());
+        let network = crate::domain::network_policy::NetworkPolicy {
+            egress: Vec::new(),
+            peers: [("postgres", 5432), ("keycloak", 8080)]
+                .into_iter()
+                .map(|(service, port)| crate::domain::network_policy::PeerRule {
+                    service: service.to_string(),
+                    ports: vec![port],
+                })
+                .collect(),
+        };
+        let mut input = make_input("test");
+        input.network = network.clone();
+        use_case.execute(input, endpoint()).await.unwrap();
+        let mut own = make_input("test");
+        own.network = network;
+        own.env.insert("NO_PROXY".into(), "internal.example".into());
+        use_case.execute(own, endpoint()).await.unwrap();
+
+        let recorded = runner.recorded_configs();
+        for key in ["NO_PROXY", "no_proxy"] {
+            assert_eq!(
+                recorded[0].env.get(key).map(String::as_str),
+                Some("localhost,127.0.0.1,::1,postgres,keycloak"),
+                "{key} of a step whose state runs postgres and keycloak"
+            );
+        }
+        assert_eq!(
+            recorded[1].env.get("NO_PROXY").map(String::as_str),
+            Some("internal.example"),
+            "a state's own NO_PROXY"
+        );
     }
 
     /// Whether a run is proposed, as the test says.

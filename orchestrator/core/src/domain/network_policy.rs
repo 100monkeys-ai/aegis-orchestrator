@@ -344,6 +344,20 @@ impl NetworkPolicy {
         self.egress.is_empty() && self.peers.is_empty()
     }
 
+    /// What a container's `NO_PROXY` names (D9): its own loopback, which the
+    /// network layer's proxy cannot reach, and each service its peer rules
+    /// name, which it reaches directly at the network layer's stream ports
+    /// and which the proxy does not carry (D6).
+    pub fn no_proxy(&self) -> String {
+        let mut hosts = vec!["localhost", "127.0.0.1", "::1"];
+        for peer in &self.peers {
+            if !hosts.contains(&peer.service.as_str()) {
+                hosts.push(&peer.service);
+            }
+        }
+        hosts.join(",")
+    }
+
     /// The refusals that span rules: one host per raw TCP port (D4) and
     /// peer rules that name a service and its ports (D6).
     fn validate(&self) -> Result<(), String> {
