@@ -94,6 +94,7 @@ pub mod profile;
 pub mod proposed_run;
 pub mod provider_registration;
 pub mod provider_state;
+pub mod publish_binding;
 pub mod rate_limit;
 pub mod repository;
 pub mod run_tree;

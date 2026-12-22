@@ -11,8 +11,13 @@
 //!   step network (D5), and pushes only what it is asked to (D6);
 //! - [`RecordedRunStates`]: the state the worker names, read against the
 //!   run's registered workflow;
-//! - [`NoPublishBindings`]: no run carries a publish binding yet, so
-//!   nothing is pushed and the output is the image's content address (D6);
+//! - [`RegisteredPublishBindings`]: the publish binding of the Carbon tree
+//!   whose pipeline run the build is, for a trunk or cut run a workload
+//!   started, with its push credential read from the workspace's secrets and
+//!   the run's archive commit as a source tag (D6, Update of 2026-12-22);
+//! - [`NoPublishBindings`]: a node with no database, where no run carries a
+//!   publish binding, so nothing is pushed and the output is the image's
+//!   content address (D6);
 //! - [`NoStepNetworks`]: a node with no network layer, where only a build
 //!   with no network runs (D5);
 //! - [`LoggedBuildMinutes`]: each build's minutes, logged for its tenant
@@ -34,6 +39,7 @@ use bollard::query_parameters::{
 };
 use bollard::Docker;
 use futures::StreamExt;
+use serde_json::Value;
 
 use crate::application::run_container_step::StepNetworks;
 use crate::application::run_image_build::{
@@ -41,12 +47,21 @@ use crate::application::run_image_build::{
     PublishBindings, RunStates,
 };
 use crate::domain::execution::ExecutionId;
+use crate::domain::execution_token::CARBON_PIPELINE_INPUT_KEY;
 use crate::domain::image_build::EngineMode;
 use crate::domain::network_policy::NetworkPolicy;
+use crate::domain::proposed_run::is_proposed;
+use crate::domain::publish_binding::{
+    choose_publish_binding, PublishBindingRepository, RunArchiveRenders, PASSWORD_FIELD,
+    USERNAME_FIELD,
+};
 use crate::domain::repository::{WorkflowExecutionRepository, WorkflowRepository};
 use crate::domain::runtime::RunEndpoint;
+use crate::domain::secrets::AccessContext;
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{StateKind, StateName, Workflow};
+use crate::domain::workspace_secrets::SecretRef;
+use crate::infrastructure::secrets_manager::SecretsManager;
 
 /// The name a build file outside its build context is sent under, inside
 /// the context the engine receives.
@@ -239,23 +254,47 @@ impl ImageEngine for NodeImageEngine {
         reference: &str,
         binding: &PublishBinding,
     ) -> Result<String, String> {
-        let tag = format!("sha256-{}", image_id.trim_start_matches("sha256:"));
-        let options = TagImageOptionsBuilder::new()
-            .repo(reference)
-            .tag(&tag)
-            .build();
-        let docker = &self.docker;
-        docker
-            .tag_image(image_id, Some(options))
-            .await
-            .map_err(|e| format!("{image_id} could not be named {reference}: {e}"))?;
-        let credentials = DockerCredentials {
+        let credentials = || DockerCredentials {
             username: Some(binding.username.clone()),
             password: Some(binding.password.clone()),
             serveraddress: Some(binding.registry.clone()),
             ..Default::default()
         };
-        let options = PushImageOptionsBuilder::new().tag(&tag).build();
+        let tag = format!("sha256-{}", image_id.trim_start_matches("sha256:"));
+        let digest = self
+            .push_tag(image_id, reference, &tag, credentials())
+            .await?;
+        // ADR-174 D6, Update of 2026-12-22: the run's archive commit, as
+        // GitHub's pushes tag the commit they built. The output stays named
+        // by the digest.
+        if let Some(source_tag) = &binding.source_tag {
+            self.push_tag(image_id, reference, source_tag, credentials())
+                .await?;
+        }
+        Ok(digest)
+    }
+}
+
+impl NodeImageEngine {
+    /// Name `image_id` `reference:tag` and push that tag with
+    /// `credentials`; answers the manifest digest the registry reported.
+    async fn push_tag(
+        &self,
+        image_id: &str,
+        reference: &str,
+        tag: &str,
+        credentials: DockerCredentials,
+    ) -> Result<String, String> {
+        let options = TagImageOptionsBuilder::new()
+            .repo(reference)
+            .tag(tag)
+            .build();
+        let docker = &self.docker;
+        docker
+            .tag_image(image_id, Some(options))
+            .await
+            .map_err(|e| format!("{image_id} could not be named {reference}:{tag}: {e}"))?;
+        let options = PushImageOptionsBuilder::new().tag(tag).build();
         let pushing = docker.push_image(reference, Some(options), Some(credentials));
         let mut stream = Box::pin(pushing);
         let mut digest = None;
@@ -268,7 +307,7 @@ impl ImageEngine for NodeImageEngine {
                 digest = Some(found);
             }
         }
-        digest.ok_or_else(|| format!("the push of {reference} answered no digest"))
+        digest.ok_or_else(|| format!("the push of {reference}:{tag} answered no digest"))
     }
 }
 
@@ -327,8 +366,8 @@ impl RunStates for RecordedRunStates {
     }
 }
 
-/// No run carries a publish binding yet: nothing is pushed, and the
-/// output is the image's content address on the build host (D6).
+/// A node with no database keeps no publish binding: nothing is pushed,
+/// and the output is the image's content address on the build host (D6).
 pub struct NoPublishBindings;
 
 #[async_trait]
@@ -340,6 +379,133 @@ impl PublishBindings for NoPublishBindings {
         _destination: &str,
     ) -> Result<Option<PublishBinding>, String> {
         Ok(None)
+    }
+}
+
+/// The lane a run's Carbon pipeline dispatch names, when it names one.
+fn dispatched_lane(input: &Value) -> Option<&str> {
+    input
+        .get(CARBON_PIPELINE_INPUT_KEY)
+        .and_then(|pipeline| pipeline.get("lane"))
+        .and_then(Value::as_str)
+        .filter(|lane| !lane.is_empty())
+}
+
+/// AEGIS ADR-174 D6, Update of 2026-12-22: the publish binding a person
+/// wrote for a Carbon tree at its cutover (Carbon Forge ADR-0229 D1.6),
+/// given to a run of that tree's pipelines:
+/// - only to a run a workload started, whose attested `sub` names the tree
+///   ([`choose_publish_binding`]) and whose token's `deploy_environment`
+///   says true (Carbon Forge ADR-0229 D1.3, D1.6: never an automatic run of
+///   a tree still shadowing; a manual run a person starts is no shadow);
+/// - never to a proposed run (Carbon Forge ADR-0217 D2.4), nor to a run on
+///   a lane, whose code nobody reviewed: trunk and cut runs push;
+/// - only for a destination under the binding's prefix; a destination
+///   outside it refuses the build.
+///
+/// The credential is read from the workspace's own `secrets/` at the
+/// binding's vault path, its `username` and `password`, when the build
+/// asks, and never written anywhere. The run's archive commit, when its
+/// render recorded one, is the push's source tag.
+pub struct RegisteredPublishBindings {
+    executions: Arc<dyn WorkflowExecutionRepository>,
+    bindings: Arc<dyn PublishBindingRepository>,
+    renders: Arc<dyn RunArchiveRenders>,
+    secrets: Arc<SecretsManager>,
+}
+
+impl RegisteredPublishBindings {
+    pub fn new(
+        executions: Arc<dyn WorkflowExecutionRepository>,
+        bindings: Arc<dyn PublishBindingRepository>,
+        renders: Arc<dyn RunArchiveRenders>,
+        secrets: Arc<SecretsManager>,
+    ) -> Self {
+        Self {
+            executions,
+            bindings,
+            renders,
+            secrets,
+        }
+    }
+}
+
+#[async_trait]
+impl PublishBindings for RegisteredPublishBindings {
+    async fn binding_for(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        destination: &str,
+    ) -> Result<Option<PublishBinding>, String> {
+        let execution = self
+            .executions
+            .find_by_id_for_tenant(tenant_id, ExecutionId(run))
+            .await
+            .map_err(|e| format!("workflow execution {run} could not be read: {e}"))?
+            .ok_or_else(|| format!("workflow execution {run} has no record"))?;
+        if is_proposed(&execution.input) || dispatched_lane(&execution.input).is_some() {
+            return Ok(None);
+        }
+        // Carbon Forge ADR-0229 D1.3, D1.6: only a run whose token says it
+        // may have its deploy environment is given a binding.
+        let Some(workload) = execution
+            .workload_initiator
+            .as_ref()
+            .filter(|workload| workload.deploy_environment())
+        else {
+            return Ok(None);
+        };
+        let Some(sub) = workload.src.get("sub").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let bindings = self.bindings.list(tenant_id).await.map_err(|e| {
+            tracing::error!(error = %e, "the workspace's publish bindings could not be read");
+            "the workspace's publish bindings could not be read, so nothing was built".to_string()
+        })?;
+        let Some(chosen) = choose_publish_binding(&bindings, sub, destination)? else {
+            return Ok(None);
+        };
+        let vault_path = chosen.spec.vault_path.clone();
+        let unreadable = || {
+            format!(
+                "the push credential of publish binding {:?}, the {USERNAME_FIELD} and {PASSWORD_FIELD} of {vault_path} in the workspace's secrets/, could not be read, so nothing was built",
+                chosen.spec.name
+            )
+        };
+        let at = SecretRef {
+            path: vault_path.clone(),
+            field: USERNAME_FIELD.to_string(),
+        }
+        .location(tenant_id);
+        let mut secret = self
+            .secrets
+            .read_secret(
+                &at.effective_mount(),
+                &at.path,
+                &AccessContext::system("aegis-image-publish"),
+            )
+            .await
+            .map_err(|_| unreadable())?;
+        let (Some(username), Some(password)) =
+            (secret.remove(USERNAME_FIELD), secret.remove(PASSWORD_FIELD))
+        else {
+            return Err(unreadable());
+        };
+        let commits = self.renders.commits(tenant_id, run).await.map_err(|e| {
+            tracing::error!(error = %e, workflow_execution_id = %run, "a run's archive renders could not be read");
+            "the run's archive renders could not be read, so nothing was built".to_string()
+        })?;
+        let source_tag = match commits.as_slice() {
+            [commit] => crate::domain::publish_binding::source_tag(commit),
+            _ => None,
+        };
+        Ok(Some(PublishBinding {
+            registry: chosen.spec.registry.clone(),
+            username: username.expose().to_string(),
+            password: password.expose().to_string(),
+            source_tag,
+        }))
     }
 }
 
@@ -534,5 +700,298 @@ mod tests {
             held.contains(&"Dockerfile.pgbouncer".to_string()),
             "{held:?}"
         );
+    }
+
+    /// AEGIS ADR-174 D6, Update of 2026-12-22: which runs a Carbon tree's
+    /// publish binding is given to, and what it carries.
+    mod registered_publish_bindings {
+        use super::*;
+        use crate::domain::publish_binding::{
+            InMemoryPublishBindingRepository, InMemoryRunArchiveRenders, PublishBindingSpec,
+        };
+        use crate::domain::secrets::SensitiveString;
+        use crate::domain::workflow::WorkflowExecution;
+        use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
+        use crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository;
+        use crate::infrastructure::secrets_manager::TestSecretStore;
+        use crate::infrastructure::workflow_parser::WorkflowParser;
+        use serde_json::json;
+
+        const INSTANCE: &str = "df0d384a-f539-45ae-b790-2bf477b472b0";
+        const WORKSPACE: &str = "845fa621-43df-4561-a9af-2fd85e7d4644";
+        const TREE: &str = "8c44e100-2bd2-4804-bace-6d5520584440";
+        const COMMIT: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+        const WORKFLOW: &str = r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: deploy
+  version: "1.0.0"
+spec:
+  initial_state: TEST
+  states:
+    TEST:
+      kind: ContainerRun
+      name: test
+      image: "alpine:3.20"
+      command: ["true"]
+      transitions: []
+"#;
+
+        fn sub(tree: &str) -> String {
+            format!("carbon-forge:instance:{INSTANCE}:workspace:{WORKSPACE}:tree:{tree}:pipeline:deploy")
+        }
+
+        struct Harness {
+            tenant: TenantId,
+            executions: Arc<InMemoryWorkflowExecutionRepository>,
+            renders: Arc<InMemoryRunArchiveRenders>,
+            source: RegisteredPublishBindings,
+        }
+
+        async fn harness(password: Option<&str>) -> Harness {
+            let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+            let bindings = Arc::new(InMemoryPublishBindingRepository::new());
+            let spec: PublishBindingSpec = serde_json::from_value(json!({
+                "name": "nuclear-notes",
+                "instance_id": INSTANCE,
+                "workspace_id": WORKSPACE,
+                "tree_id": TREE,
+                "registry": "ghcr.io/100monkeys-ai",
+                "destination_prefix": "nuclear-notes/",
+                "vault_path": "ci/ghcr",
+            }))
+            .unwrap();
+            bindings.put(&tenant, &spec, "person").await.unwrap();
+            let secrets = Arc::new(SecretsManager::from_store(
+                Arc::new(TestSecretStore::new()),
+                Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+            ));
+            let at = SecretRef::parse("ci/ghcr#username")
+                .unwrap()
+                .location(&tenant);
+            let mut fields = HashMap::from([(
+                "username".to_string(),
+                SensitiveString::new("ci-bot"),
+            )]);
+            if let Some(password) = password {
+                fields.insert("password".to_string(), SensitiveString::new(password));
+            }
+            secrets
+                .write_secret(
+                    &at.effective_mount(),
+                    &at.path,
+                    fields,
+                    &AccessContext::system("test"),
+                )
+                .await
+                .unwrap();
+            let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
+            let renders = Arc::new(InMemoryRunArchiveRenders::new());
+            let source = RegisteredPublishBindings::new(
+                executions.clone(),
+                bindings,
+                renders.clone(),
+                secrets,
+            );
+            Harness {
+                tenant,
+                executions,
+                renders,
+                source,
+            }
+        }
+
+        /// A run of the workflow, started by a workload of subject `sub`
+        /// (none for a person's run), dispatched with `pipeline`.
+        async fn run(h: &Harness, sub: Option<String>, pipeline: Value) -> uuid::Uuid {
+            run_deploying(h, sub, pipeline, Some(true)).await
+        }
+
+        /// As [`run`], its token's `deploy_environment` claim `deploy`.
+        async fn run_deploying(
+            h: &Harness,
+            sub: Option<String>,
+            pipeline: Value,
+            deploy: Option<bool>,
+        ) -> uuid::Uuid {
+            let workflow = WorkflowParser::parse_yaml(WORKFLOW).unwrap();
+            let id = uuid::Uuid::new_v4();
+            let mut execution = WorkflowExecution::new(
+                &workflow,
+                ExecutionId(id),
+                json!({ "carbon_pipeline": pipeline }),
+                "zaru-pro".to_string(),
+            );
+            execution.tenant_id = h.tenant.clone();
+            execution.workload_initiator = sub.map(|sub| WorkloadInitiator {
+                binding: MachineTokenBinding {
+                    id: uuid::Uuid::new_v4(),
+                    revision: 1,
+                },
+                issuer: uuid::Uuid::new_v4(),
+                src: match deploy {
+                    Some(flag) => json!({
+                        "iss": "https://carbonforge.dev",
+                        "sub": sub,
+                        "deploy_environment": flag,
+                    }),
+                    None => json!({ "iss": "https://carbonforge.dev", "sub": sub }),
+                },
+            });
+            h.executions
+                .save_for_tenant(&h.tenant, &execution)
+                .await
+                .unwrap();
+            id
+        }
+
+        fn trunk() -> Value {
+            json!({ "run_id": "r-1", "event": "cut.taken", "lane": null, "cut": "v1" })
+        }
+
+        #[tokio::test]
+        async fn a_trunk_run_of_the_bound_tree_gets_its_registry_and_credential() {
+            let h = harness(Some("ghp_not-shown")).await;
+            let run = run(&h, Some(sub(TREE)), trunk()).await;
+            let binding = h
+                .source
+                .binding_for(&h.tenant, run, "nuclear-notes/app")
+                .await
+                .unwrap()
+                .expect("a binding");
+            assert_eq!(binding.registry, "ghcr.io/100monkeys-ai");
+            assert_eq!(binding.username, "ci-bot");
+            assert_eq!(binding.password, "ghp_not-shown");
+            assert_eq!(binding.source_tag, None);
+            assert!(!format!("{binding:?}").contains("ghp_not-shown"));
+        }
+
+        #[tokio::test]
+        async fn a_run_that_rendered_its_cut_carries_the_archive_commit_as_its_source_tag() {
+            let h = harness(Some("ghp_not-shown")).await;
+            let run = run(&h, Some(sub(TREE)), trunk()).await;
+            h.renders
+                .record(&h.tenant, run, "repos/nuclear-notes", "v1", COMMIT)
+                .await
+                .unwrap();
+            let binding = h
+                .source
+                .binding_for(&h.tenant, run, "nuclear-notes/app")
+                .await
+                .unwrap()
+                .expect("a binding");
+            assert_eq!(binding.source_tag.as_deref(), Some(COMMIT));
+        }
+
+        /// No binding for a proposed run, a run on a lane, a run of another
+        /// tree, or a run no workload started: nothing is pushed.
+        #[tokio::test]
+        async fn proposed_lane_other_tree_and_person_runs_get_no_binding() {
+            let h = harness(Some("ghp_not-shown")).await;
+            let proposed = run(
+                &h,
+                Some(sub(TREE)),
+                json!({ "run_id": "r-2", "proposed": true, "lane": "feat/x" }),
+            )
+            .await;
+            let lane = run(
+                &h,
+                Some(sub(TREE)),
+                json!({ "run_id": "r-3", "lane": "feat/x", "composition_hash": "c" }),
+            )
+            .await;
+            let other = run(
+                &h,
+                Some(sub("11111111-1111-1111-1111-111111111111")),
+                trunk(),
+            )
+            .await;
+            let person = run(&h, None, trunk()).await;
+            for (what, run) in [
+                ("proposed", proposed),
+                ("lane", lane),
+                ("other tree", other),
+                ("person", person),
+            ] {
+                assert_eq!(
+                    h.source
+                        .binding_for(&h.tenant, run, "nuclear-notes/app")
+                        .await
+                        .unwrap(),
+                    None,
+                    "{what}"
+                );
+            }
+        }
+
+        /// zaru ITEM-1436 (Carbon Forge ADR-0229 D1.3, D1.6): a run whose
+        /// token says `deploy_environment: false`, an automatic run of a
+        /// tree still shadowing, or says nothing, gets no binding; a manual
+        /// run a person starts says true and gets it.
+        #[tokio::test]
+        async fn a_run_whose_claim_withholds_its_deploy_environment_gets_no_binding() {
+            let h = harness(Some("ghp_not-shown")).await;
+            let shadow = run_deploying(&h, Some(sub(TREE)), trunk(), Some(false)).await;
+            let silent = run_deploying(&h, Some(sub(TREE)), trunk(), None).await;
+            for (what, run) in [("shadow", shadow), ("no claim", silent)] {
+                assert_eq!(
+                    h.source
+                        .binding_for(&h.tenant, run, "nuclear-notes/app")
+                        .await
+                        .unwrap(),
+                    None,
+                    "{what}"
+                );
+            }
+            let manual = run_deploying(
+                &h,
+                Some(sub(TREE)),
+                json!({ "run_id": "r-9", "event": "manual", "lane": null }),
+                Some(true),
+            )
+            .await;
+            assert!(h
+                .source
+                .binding_for(&h.tenant, manual, "nuclear-notes/app")
+                .await
+                .unwrap()
+                .is_some());
+        }
+
+        #[tokio::test]
+        async fn a_destination_outside_the_prefix_refuses_the_build() {
+            let h = harness(Some("ghp_not-shown")).await;
+            let run = run(&h, Some(sub(TREE)), trunk()).await;
+            let refused = h
+                .source
+                .binding_for(&h.tenant, run, "zaru/app")
+                .await
+                .unwrap_err();
+            assert!(refused.contains("nuclear-notes/"), "{refused}");
+        }
+
+        #[tokio::test]
+        async fn a_credential_with_no_password_refuses_the_build_without_showing_a_value() {
+            let h = harness(None).await;
+            let run = run(&h, Some(sub(TREE)), trunk()).await;
+            let refused = h
+                .source
+                .binding_for(&h.tenant, run, "nuclear-notes/app")
+                .await
+                .unwrap_err();
+            assert!(refused.contains("ci/ghcr"), "{refused}");
+            assert!(!refused.contains("ci-bot"), "{refused}");
+        }
+
+        #[tokio::test]
+        async fn a_run_with_no_record_refuses_the_build() {
+            let h = harness(Some("ghp_not-shown")).await;
+            assert!(h
+                .source
+                .binding_for(&h.tenant, uuid::Uuid::new_v4(), "nuclear-notes/app")
+                .await
+                .is_err());
+        }
     }
 }

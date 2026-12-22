@@ -362,6 +362,29 @@ pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
         binding_argument: None,
         approval_summary: Some(&["issuer", "name", "current"]),
     },
+    // AEGIS ADR-174 D6, Update of 2026-12-22: a publish binding change
+    // shows the whole binding, as it is put and as it stands (`current`).
+    // It names the vault path of the push credential, never a value.
+    ApprovalDeclaration {
+        tool: "aegis.publish.binding.put",
+        binding_argument: None,
+        approval_summary: Some(&[
+            "name",
+            "instance_id",
+            "workspace_id",
+            "tree_id",
+            "registry",
+            "destination_prefix",
+            "vault_path",
+            "status",
+            "current",
+        ]),
+    },
+    ApprovalDeclaration {
+        tool: "aegis.publish.binding.delete",
+        binding_argument: None,
+        approval_summary: Some(&["name", "current"]),
+    },
     ApprovalDeclaration {
         tool: "mail.send",
         binding_argument: Some("mailbox"),
@@ -521,6 +544,16 @@ impl ToolInputContract {
                 "security_context",
             ],
             "aegis.identity.binding.delete" => &["issuer", "name"],
+            "aegis.publish.binding.put" => &[
+                "name",
+                "instance_id",
+                "workspace_id",
+                "tree_id",
+                "registry",
+                "destination_prefix",
+                "vault_path",
+            ],
+            "aegis.publish.binding.delete" => &["name"],
             "aegis.schedule.get"
             | "aegis.schedule.update"
             | "aegis.schedule.pause"

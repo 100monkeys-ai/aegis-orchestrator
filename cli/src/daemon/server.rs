@@ -3571,7 +3571,12 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         // W6, W9: every call of a workload's session, and every gated step
         // of a run it started, re-reads its binding and profile.
         tool_invocation_service_builder = tool_invocation_service_builder
-            .with_workload_sessions(workload_sessions(registry.clone(), pool));
+            .with_workload_sessions(workload_sessions(registry.clone(), pool))
+            // ADR-174 D6, Update of 2026-12-22: each run's archive commit,
+            // the source tag its pushed images carry.
+            .with_run_archive_renders(Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::postgres_publish_binding::PostgresRunArchiveRenders::new(pool.clone()),
+            ));
         tool_invocation_service_builder = tool_invocation_service_builder.with_workload_identity(
             Arc::new(
                 aegis_orchestrator_core::application::workload_identity_service::WorkloadIdentityService::new(
@@ -3593,7 +3598,12 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 )
                 // ADR-164 W1, Update of 2026-12-17: a binding's context is
                 // capped at the tier of the person putting it.
-                .with_person_tiers(daemon_person_tiers(pool)),
+                .with_person_tiers(daemon_person_tiers(pool))
+                // ADR-174 D6, Update of 2026-12-22: a Carbon tree's publish
+                // bindings, changed through the same gate.
+                .with_publish_bindings(Arc::new(
+                    aegis_orchestrator_core::infrastructure::repositories::postgres_publish_binding::PostgresPublishBindingRepository::new(pool.clone()),
+                )),
             ),
         );
     }
@@ -4654,6 +4664,25 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 workflow_execution_repo.clone(),
                 workflow_repo.clone(),
             ));
+            // ADR-174 D6, Update of 2026-12-22: a run pushes only under the
+            // publish binding a person wrote for its Carbon tree, kept in
+            // PostgreSQL; a node with no database pushes nothing.
+            let publish_bindings: Arc<
+                dyn aegis_orchestrator_core::application::run_image_build::PublishBindings,
+            > = match db_pool.as_ref() {
+                Some(pool) => {
+                    use aegis_orchestrator_core::infrastructure::repositories::postgres_publish_binding::{
+                        PostgresPublishBindingRepository, PostgresRunArchiveRenders,
+                    };
+                    Arc::new(image_build::RegisteredPublishBindings::new(
+                        workflow_execution_repo.clone(),
+                        Arc::new(PostgresPublishBindingRepository::new(pool.clone())),
+                        Arc::new(PostgresRunArchiveRenders::new(pool.clone())),
+                        secrets_manager.clone(),
+                    ))
+                }
+                None => Arc::new(image_build::NoPublishBindings),
+            };
             info!(tenant = %image_builds.tenant, "This node is a build host");
             Some(Arc::new(
                 aegis_orchestrator_core::application::run_image_build::RunImageBuildUseCase::new(
@@ -4662,7 +4691,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     states,
                     Arc::new(image_build::NodeImageEngine::new(docker)),
                     tool_invocation_service.clone(),
-                    Arc::new(image_build::NoPublishBindings),
+                    publish_bindings,
                     image_build_networks,
                     Arc::new(image_build::LoggedBuildMinutes),
                 ),

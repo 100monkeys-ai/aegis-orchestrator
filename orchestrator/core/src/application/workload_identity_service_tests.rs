@@ -200,3 +200,107 @@ async fn an_unreadable_tier_binds_nothing() {
         .is_err());
     assert!(f.service.bindings(&f.tenant).await.unwrap().is_empty());
 }
+
+fn publish_binding() -> Value {
+    json!({
+        "name": "nuclear-notes",
+        "instance_id": "df0d384a-f539-45ae-b790-2bf477b472b0",
+        "workspace_id": "845fa621-43df-4561-a9af-2fd85e7d4644",
+        "tree_id": "8c44e100-2bd2-4804-bace-6d5520584440",
+        "registry": "ghcr.io/100monkeys-ai",
+        "destination_prefix": "nuclear-notes/",
+        "vault_path": "ci/ghcr",
+    })
+}
+
+/// AEGIS ADR-174 D6, Update of 2026-12-22: a publish binding is put,
+/// listed and deleted by the workspace's person, checked as the call
+/// arrives (with the record as it stands for the card) and again when it
+/// is applied, and audited.
+#[tokio::test]
+async fn a_publish_binding_is_put_listed_and_deleted_by_its_person() {
+    let repo = Arc::new(crate::domain::publish_binding::InMemoryPublishBindingRepository::new());
+    let f = fixture().await;
+    let service = f.service.with_publish_bindings(repo.clone());
+    let args = publish_binding();
+    assert_eq!(
+        service
+            .admit(RegistryChangeKind::PublishBindingPut, &f.tenant, PERSON, &args)
+            .await
+            .unwrap(),
+        Value::Null
+    );
+    let put = service
+        .apply(RegistryChangeKind::PublishBindingPut, &f.tenant, PERSON, &args)
+        .await
+        .expect("put");
+    assert_eq!(put["after"]["revision"], 1);
+    let listed = service.publish_bindings(&f.tenant).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].spec.destination_prefix, "nuclear-notes/");
+    let current = service
+        .admit(RegistryChangeKind::PublishBindingPut, &f.tenant, PERSON, &args)
+        .await
+        .unwrap();
+    assert_eq!(current["name"], "nuclear-notes");
+
+    let delete = json!({ "name": "nuclear-notes" });
+    service
+        .admit(RegistryChangeKind::PublishBindingDelete, &f.tenant, PERSON, &delete)
+        .await
+        .expect("the binding exists");
+    service
+        .apply(RegistryChangeKind::PublishBindingDelete, &f.tenant, PERSON, &delete)
+        .await
+        .expect("deleted");
+    assert!(service.publish_bindings(&f.tenant).await.unwrap().is_empty());
+    assert!(service
+        .admit(RegistryChangeKind::PublishBindingDelete, &f.tenant, PERSON, &delete)
+        .await
+        .is_err());
+    assert_eq!(repo.audit_rows().len(), 2);
+}
+
+/// Only the workspace's person changes its publish bindings; a malformed
+/// binding, one carrying a credential, or a caller-given `current` is
+/// refused as the call arrives; a node with no store refuses every change.
+#[tokio::test]
+async fn a_publish_binding_change_is_refused_to_another_person_and_when_malformed() {
+    let repo = Arc::new(crate::domain::publish_binding::InMemoryPublishBindingRepository::new());
+    let f = fixture().await;
+    let service = f.service.with_publish_bindings(repo.clone());
+    let args = publish_binding();
+    assert!(service
+        .admit(
+            RegistryChangeKind::PublishBindingPut,
+            &f.tenant,
+            "someone-else",
+            &args
+        )
+        .await
+        .is_err());
+    let mut with_password = args.clone();
+    with_password["password"] = json!("ghp_x");
+    let mut with_scheme = args.clone();
+    with_scheme["registry"] = json!("https://ghcr.io/100monkeys-ai");
+    let mut with_current = args.clone();
+    with_current["current"] = json!(null);
+    for bad in [with_password, with_scheme, with_current] {
+        assert!(
+            service
+                .admit(RegistryChangeKind::PublishBindingPut, &f.tenant, PERSON, &bad)
+                .await
+                .is_err(),
+            "{bad}"
+        );
+    }
+    assert!(repo.audit_rows().is_empty());
+
+    let bare = fixture().await;
+    let refused = bare
+        .service
+        .apply(RegistryChangeKind::PublishBindingPut, &bare.tenant, PERSON, &args)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("Publish bindings are not available"), "{refused}");
+}

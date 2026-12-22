@@ -135,6 +135,10 @@ pub struct PublishBinding {
     pub registry: String,
     pub username: String,
     pub password: String,
+    /// The archive commit of the run's cut, when the run rendered one: the
+    /// push also tags the image with it (ADR-174 D6, Update of 2026-12-22).
+    /// The output stays named by its digest.
+    pub source_tag: Option<String>,
 }
 
 impl std::fmt::Debug for PublishBinding {
@@ -142,6 +146,7 @@ impl std::fmt::Debug for PublishBinding {
         f.debug_struct("PublishBinding")
             .field("registry", &self.registry)
             .field("username", &self.username)
+            .field("source_tag", &self.source_tag)
             .finish_non_exhaustive()
     }
 }
@@ -153,7 +158,8 @@ pub trait ImageEngine: Send + Sync {
     /// Whether the engine runs rootless.
     async fn mode(&self) -> Result<EngineMode, String>;
     async fn build(&self, build: EngineBuild) -> EngineBuildResult;
-    /// Push `image_id` as `reference`; answers the manifest digest.
+    /// Push `image_id` as `reference`, and as `reference:<source tag>` when
+    /// the binding names one; answers the manifest digest.
     async fn push(
         &self,
         image_id: &str,
@@ -607,6 +613,8 @@ mod tests {
         result: Mutex<Option<EngineBuildResult>>,
         builds: Mutex<Vec<EngineBuild>>,
         pushes: Mutex<Vec<(String, String, String)>>,
+        /// The source tag each push was asked to carry.
+        tags: Mutex<Vec<Option<String>>>,
     }
 
     impl Engine {
@@ -616,6 +624,7 @@ mod tests {
                 result: Mutex::new(Some(result)),
                 builds: Mutex::new(Vec::new()),
                 pushes: Mutex::new(Vec::new()),
+                tags: Mutex::new(Vec::new()),
             })
         }
         fn built() -> EngineBuildResult {
@@ -646,6 +655,7 @@ mod tests {
                 reference.to_string(),
                 binding.username.clone(),
             ));
+            self.tags.lock().unwrap().push(binding.source_tag.clone());
             Ok(PUSHED.to_string())
         }
     }
@@ -1000,6 +1010,7 @@ mod tests {
             registry: "registry.example.com/".to_string(),
             username: "ci".to_string(),
             password: "not-shown".to_string(),
+            source_tag: None,
         });
         let output = fixture.use_case().run(input()).await;
         match &output.outcome {
@@ -1017,7 +1028,43 @@ mod tests {
                 "ci".to_string()
             )]
         );
+        assert_eq!(fixture.engine.tags.lock().unwrap().as_slice(), [None]);
         let shown = format!("{:?}", fixture.binding);
+        assert!(!shown.contains("not-shown"), "{shown}");
+    }
+
+    /// AEGIS ADR-174 D6, Update of 2026-12-22: a binding that carries the
+    /// run's archive commit has the engine push that tag too; the output
+    /// stays named by its digest.
+    #[tokio::test]
+    async fn under_a_binding_with_a_source_tag_the_push_carries_it_and_the_output_its_digest() {
+        let mut fixture = Fixture::new(
+            &pinned(),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        let commit = "89abcdef0123456789abcdef0123456789abcdef";
+        fixture.binding = Some(PublishBinding {
+            registry: "ghcr.io/100monkeys-ai".to_string(),
+            username: "ci".to_string(),
+            password: "not-shown".to_string(),
+            source_tag: Some(commit.to_string()),
+        });
+        let mut nn = input();
+        nn.destination = "nuclear-notes/app".to_string();
+        let output = fixture.use_case().run(nn).await;
+        match &output.outcome {
+            ImageBuildOutcome::Built { output, .. } => assert_eq!(
+                output.reference(),
+                format!("ghcr.io/100monkeys-ai/nuclear-notes/app@{PUSHED}")
+            ),
+            other => panic!("expected a build, got {other:?}"),
+        }
+        assert_eq!(
+            fixture.engine.tags.lock().unwrap().as_slice(),
+            [Some(commit.to_string())]
+        );
+        let shown = format!("{:?}", fixture.binding);
+        assert!(shown.contains(commit), "{shown}");
         assert!(!shown.contains("not-shown"), "{shown}");
     }
 

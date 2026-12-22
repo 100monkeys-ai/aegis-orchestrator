@@ -21,6 +21,9 @@ use serde_json::{json, Map, Value};
 
 use crate::application::person_tier::PersonTiers;
 use crate::domain::profile::{ProfileId, ProfileRepository};
+use crate::domain::publish_binding::{
+    validate_publish_binding, PublishBindingRecord, PublishBindingRepository, PublishBindingSpec,
+};
 use crate::domain::shared_kernel::TenantId;
 use crate::domain::team::{MembershipRepository, MembershipStatus, TeamRepository};
 use crate::domain::workload_identity::{
@@ -38,6 +41,9 @@ pub const MANAGERS_ONLY: &str =
 
 const NOT_CONFIGURED: &str =
     "Workload identity is not configured on this node: it has no API origin to name a workspace by.";
+
+const NO_PUBLISH_BINDINGS: &str =
+    "Publish bindings are not available on this node: it has no database to keep them in.";
 
 /// Whether a person manages the team whose tenant is given.
 #[async_trait]
@@ -121,6 +127,10 @@ pub enum RegistryChangeKind {
     IssuerDelete,
     BindingPut,
     BindingDelete,
+    /// AEGIS ADR-174 D6, Update of 2026-12-22: a Carbon tree's publish
+    /// binding, put or deleted by the same people, through the same gate.
+    PublishBindingPut,
+    PublishBindingDelete,
 }
 
 /// The tenant's issuers and bindings, and every change to them.
@@ -135,6 +145,9 @@ pub struct WorkloadIdentityService {
     /// capped at the tier of the person putting it (ADR-164 W1, Update of
     /// 2026-12-17). The daemon always sets it; `None` caps nothing.
     tiers: Option<Arc<dyn PersonTiers>>,
+    /// The tenant's publish bindings (AEGIS ADR-174 D6, Update of
+    /// 2026-12-22); `None` refuses every publish binding change.
+    publish: Option<Arc<dyn PublishBindingRepository>>,
 }
 
 fn arg_str<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -171,7 +184,43 @@ impl WorkloadIdentityService {
             managers,
             api_origin: api_origin.map(|o| o.trim_end_matches('/').to_string()),
             tiers: None,
+            publish: None,
         }
+    }
+
+    /// Keep the tenant's publish bindings in `repo` (AEGIS ADR-174 D6,
+    /// Update of 2026-12-22), changed through the same gate as the
+    /// registry's bindings.
+    pub fn with_publish_bindings(mut self, repo: Arc<dyn PublishBindingRepository>) -> Self {
+        self.publish = Some(repo);
+        self
+    }
+
+    fn publish_repo(&self) -> Result<&Arc<dyn PublishBindingRepository>, String> {
+        self.publish
+            .as_ref()
+            .ok_or_else(|| NO_PUBLISH_BINDINGS.to_string())
+    }
+
+    /// A publish binding as a put gives it, every rule checked.
+    fn parse_publish_binding(&self, args: &Value) -> Result<PublishBindingSpec, String> {
+        let spec: PublishBindingSpec = serde_json::from_value(without(args, &[CURRENT_ARGUMENT]))
+            .map_err(|e| format!("The publish binding is malformed: {e}"))?;
+        validate_publish_binding(&spec)?;
+        Ok(spec)
+    }
+
+    async fn publish_binding_of(
+        &self,
+        tenant: &TenantId,
+        args: &Value,
+    ) -> Result<PublishBindingRecord, String> {
+        let name = arg_str(args, "name")?;
+        self.publish_repo()?
+            .find(tenant, name)
+            .await
+            .map_err(store_failed)?
+            .ok_or_else(|| format!("This workspace has no publish binding {name:?}."))
     }
 
     /// Read each person's tier from `tiers`, to cap the context of a binding
@@ -293,6 +342,17 @@ impl WorkloadIdentityService {
                     .ok_or_else(|| format!("The issuer has no binding {name:?}."))?;
                 Some(json!(binding))
             }
+            RegistryChangeKind::PublishBindingPut => {
+                let spec = self.parse_publish_binding(args)?;
+                self.publish_repo()?
+                    .find(tenant, &spec.name)
+                    .await
+                    .map_err(store_failed)?
+                    .map(|b| json!(b))
+            }
+            RegistryChangeKind::PublishBindingDelete => {
+                Some(json!(self.publish_binding_of(tenant, args).await?))
+            }
         };
         Ok(current.unwrap_or(Value::Null))
     }
@@ -367,8 +427,41 @@ impl WorkloadIdentityService {
                     .ok_or_else(|| format!("The binding {name:?} was already deleted."))?;
                 json!({ "deleted": true, "before": change.before })
             }
+            RegistryChangeKind::PublishBindingPut => {
+                let spec = self.parse_publish_binding(args)?;
+                let change = self
+                    .publish_repo()?
+                    .put(tenant, &spec, user_sub)
+                    .await
+                    .map_err(store_failed)?;
+                json!({ "before": change.before, "after": change.after })
+            }
+            RegistryChangeKind::PublishBindingDelete => {
+                let name = arg_str(args, "name")?;
+                let change = self
+                    .publish_repo()?
+                    .delete(tenant, name, user_sub)
+                    .await
+                    .map_err(store_failed)?
+                    .ok_or_else(|| {
+                        format!("The publish binding {name:?} was already deleted.")
+                    })?;
+                json!({ "deleted": true, "before": change.before })
+            }
         };
         Ok(answer)
+    }
+
+    /// The tenant's publish bindings (AEGIS ADR-174 D6, Update of
+    /// 2026-12-22).
+    pub async fn publish_bindings(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<PublishBindingRecord>, String> {
+        self.publish_repo()?
+            .list(tenant)
+            .await
+            .map_err(store_failed)
     }
 
     /// The tenant's issuers.

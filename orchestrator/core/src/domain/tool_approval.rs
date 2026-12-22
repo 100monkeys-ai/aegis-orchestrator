@@ -48,6 +48,13 @@ pub const IDENTITY_WARNED_TOOLS: [&str; 4] = [
     "aegis.identity.binding.delete",
 ];
 
+/// The tools whose standing allow lets a Carbon tree's publish binding
+/// change with no one asked: which tree's pipeline runs push images, to
+/// which registry, with which credential (AEGIS ADR-174 D6, Update of
+/// 2026-12-22).
+pub const PUBLISH_WARNED_TOOLS: [&str; 2] =
+    ["aegis.publish.binding.put", "aegis.publish.binding.delete"];
+
 /// The card an agent's registration of a manifest declaring `approval:
 /// unattended` raises to its person: approving it is the consent to that one
 /// manifest, and registers it (AEGIS ADR-164, Update of 2026-12-16, item 3).
@@ -99,6 +106,10 @@ pub fn standing_allow_warning(tool_name: &str, in_profile: bool) -> Option<Strin
     } else if IDENTITY_WARNED_TOOLS.contains(&tool_name) {
         Some(format!(
             "This lets every future {tool_name} call{scope} change which outside workloads may act in your workspace, and what they may read, without asking you. We strongly advise approving each call."
+        ))
+    } else if PUBLISH_WARNED_TOOLS.contains(&tool_name) {
+        Some(format!(
+            "This lets every future {tool_name} call{scope} change which of your Carbon trees' pipelines push images, to which registry and with which credential, without asking you. We strongly advise approving each call."
         ))
     } else {
         None

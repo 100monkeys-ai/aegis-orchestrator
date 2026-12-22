@@ -294,6 +294,10 @@ pub struct ToolInvocationService {
     /// the `aegis.identity.*` tools. `None` answers each as unavailable.
     workload_identity:
         Option<Arc<crate::application::workload_identity_service::WorkloadIdentityService>>,
+    /// AEGIS ADR-174 D6, Update of 2026-12-22: each run's archive commit,
+    /// kept when its `archive_render` step renders its cut. `None` keeps
+    /// none, and the run's images are pushed by digest alone.
+    run_archive_renders: Option<Arc<dyn crate::domain::publish_binding::RunArchiveRenders>>,
     /// ADR-157 D11: the provider states a workflow plans and applies.
     provider_state_service:
         Option<Arc<crate::application::provider_state_service::ProviderStateService>>,

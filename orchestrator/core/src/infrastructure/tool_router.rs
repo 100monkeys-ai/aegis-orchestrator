@@ -326,6 +326,9 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.identity.issuer.delete", "Stops trusting an OIDC issuer of your workspace, by its issuer URL, once it has no bindings. Waits for your approval on every change; a team's managers alone may make one.").requires_approval(),
     BuiltinToolDefinition::new("aegis.identity.binding.put", "Binds the claims of an issuer's tokens to a profile, a security context and the vault paths an identity carrying them may read, or replaces the binding of the same name. A GitHub binding matches the numeric repository_id and repository_owner_id and a ref or environment; any other issuer's matches sub. Waits for your approval on every change; a team's managers alone may make one.").requires_approval(),
     BuiltinToolDefinition::new("aegis.identity.binding.delete", "Removes a binding of one of your workspace's issuers, by the issuer URL and the binding's name. Waits for your approval on every change; a team's managers alone may make one.").requires_approval(),
+    BuiltinToolDefinition::new("aegis.publish.binding.list", "Lists your workspace's publish bindings: for each Carbon tree, the registry and the destination prefix its trunk and cut pipeline runs push images under, and the vault path of the push credential. No secret is shown.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.publish.binding.put", "Lets the image builds of one Carbon tree's trunk and cut pipeline runs push to a registry, or replaces the binding of the same name: the tree by its instance_id, workspace_id and tree_id, the registry (host[/namespace], e.g. ghcr.io/100monkeys-ai), the destination prefix its images are pushed under (ending in '/'), and the vault path in your workspace's secrets whose username and password fields are the push credential. Until a tree has one, nothing its runs build is pushed. Waits for your approval on every change; a team's managers alone may make one.").requires_approval(),
+    BuiltinToolDefinition::new("aegis.publish.binding.delete", "Removes one of your workspace's publish bindings by name: the tree's runs push nothing more. Waits for your approval on every change; a team's managers alone may make one.").requires_approval(),
     BuiltinToolDefinition::new("aegis.schedule.runs", "Lists a schedule's runs by schedule_id, newest first: each time it fired, its outcome and the execution it started.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.execute.intent", "Starts the intent-to-execution pipeline: discovers or generates an agent, writes code, executes in a container, and returns the formatted result."),
     BuiltinToolDefinition::new("aegis.execute.status", "Returns the current status of an intent-to-execution pipeline run.").read_only().skip_judge(),
@@ -779,6 +782,28 @@ impl ToolRouter {
                     "name": { "type": "string", "description": "The binding's name." }
                 },
                 "required": ["issuer", "name"]
+            }),
+            "aegis.publish.binding.list" => json!({ "type": "object", "properties": {} }),
+            "aegis.publish.binding.put" => json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The binding's name: letters, digits, '-', '_' or '.'." },
+                    "instance_id": { "type": "string", "description": "The id of the Carbon Forge instance of the tree." },
+                    "workspace_id": { "type": "string", "description": "The id of the Carbon Forge workspace of the tree." },
+                    "tree_id": { "type": "string", "description": "The id of the Carbon Forge tree whose pipeline runs may push." },
+                    "registry": { "type": "string", "description": "The registry: host[/namespace], with no scheme, e.g. ghcr.io/100monkeys-ai." },
+                    "destination_prefix": { "type": "string", "description": "The path an image.build state's destination must start with, ending in '/', e.g. nuclear-notes/." },
+                    "vault_path": { "type": "string", "description": "A path in your workspace's secrets whose username and password fields are the push credential." },
+                    "status": { "type": "string", "enum": ["active", "disabled"], "description": "Default active." }
+                },
+                "required": ["name", "instance_id", "workspace_id", "tree_id", "registry", "destination_prefix", "vault_path"]
+            }),
+            "aegis.publish.binding.delete" => json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The binding's name." }
+                },
+                "required": ["name"]
             }),
             "aegis.edge.daemon.release" => json!({
                 "type": "object",
@@ -3732,6 +3757,9 @@ mod tests {
         "aegis.secret.list",
         // AEGIS ADR-164 W2: a tenant's workload identities, read only.
         "aegis.identity.list",
+        // AEGIS ADR-174 D6, Update of 2026-12-22: a tenant's publish
+        // bindings, read only.
+        "aegis.publish.binding.list",
     ];
 
     /// Pre-consolidation `EDGE_EXECUTOR_TOOLS` membership (frozen).
@@ -4376,6 +4404,8 @@ mod tests {
                     | "aegis.identity.issuer.delete"
                     | "aegis.identity.binding.put"
                     | "aegis.identity.binding.delete"
+                    | "aegis.publish.binding.put"
+                    | "aegis.publish.binding.delete"
             );
             assert_eq!(
                 plain.requires_approval(def.name),

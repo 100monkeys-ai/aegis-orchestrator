@@ -3,7 +3,11 @@
 //! The workload identity tools (AEGIS ADR-164 W2): `aegis.identity.list`,
 //! and the four changes, `aegis.identity.issuer.put`,
 //! `aegis.identity.issuer.delete`, `aegis.identity.binding.put` and
-//! `aegis.identity.binding.delete`.
+//! `aegis.identity.binding.delete`; and a Carbon tree's publish bindings
+//! (AEGIS ADR-174 D6, Update of 2026-12-22), `aegis.publish.binding.list`
+//! and its two changes, `aegis.publish.binding.put` and
+//! `aegis.publish.binding.delete`, kept beside the registry and changed
+//! through the same gate by the same people.
 //!
 //! A change is a person's own call through their session. It is checked as
 //! it arrives (the caller's role, and every rule a record must meet), and
@@ -28,13 +32,19 @@ pub(super) const ISSUER_PUT_TOOL: &str = "aegis.identity.issuer.put";
 pub(super) const ISSUER_DELETE_TOOL: &str = "aegis.identity.issuer.delete";
 pub(super) const BINDING_PUT_TOOL: &str = "aegis.identity.binding.put";
 pub(super) const BINDING_DELETE_TOOL: &str = "aegis.identity.binding.delete";
+pub(super) const PUBLISH_BINDING_LIST_TOOL: &str = "aegis.publish.binding.list";
+pub(super) const PUBLISH_BINDING_PUT_TOOL: &str = "aegis.publish.binding.put";
+pub(super) const PUBLISH_BINDING_DELETE_TOOL: &str = "aegis.publish.binding.delete";
 
-pub(super) const IDENTITY_TOOLS: [&str; 5] = [
+pub(super) const IDENTITY_TOOLS: [&str; 8] = [
     IDENTITY_LIST_TOOL,
     ISSUER_PUT_TOOL,
     ISSUER_DELETE_TOOL,
     BINDING_PUT_TOOL,
     BINDING_DELETE_TOOL,
+    PUBLISH_BINDING_LIST_TOOL,
+    PUBLISH_BINDING_PUT_TOOL,
+    PUBLISH_BINDING_DELETE_TOOL,
 ];
 
 const NO_IDENTITY: &str = "Workload identity is not available on this node.";
@@ -46,6 +56,8 @@ pub(super) fn identity_change(tool_name: &str) -> Option<RegistryChangeKind> {
         ISSUER_DELETE_TOOL => Some(RegistryChangeKind::IssuerDelete),
         BINDING_PUT_TOOL => Some(RegistryChangeKind::BindingPut),
         BINDING_DELETE_TOOL => Some(RegistryChangeKind::BindingDelete),
+        PUBLISH_BINDING_PUT_TOOL => Some(RegistryChangeKind::PublishBindingPut),
+        PUBLISH_BINDING_DELETE_TOOL => Some(RegistryChangeKind::PublishBindingDelete),
         _ => None,
     }
 }
@@ -135,6 +147,14 @@ impl ToolInvocationService {
                     }
                     (Err(e), _) | (_, Err(e)) => Err(e),
                 }
+            }
+            (PUBLISH_BINDING_LIST_TOOL, Some(service)) => {
+                service.publish_bindings(tenant).await.map(|bindings| {
+                    json!({
+                        "tenant": tenant.as_str(),
+                        "publish_bindings": bindings,
+                    })
+                })
             }
             (_, Some(_)) => Err(format!(
                 "{tool_name} runs only on its person's answer to its approval request; nothing was changed"

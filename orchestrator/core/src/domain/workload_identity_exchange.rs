@@ -416,8 +416,23 @@ const GITHUB_CONTEXT_CLAIMS: [&str; 6] = [
     "event_name",
 ];
 
+/// The Carbon Forge pipeline run's context a session's attest row carries
+/// beside the claims matched (Carbon Forge ADR-0229, zaru ITEM-1458): the
+/// run's event and its tree's migration state. Any other generic issuer's
+/// token carries neither, and its `src` is unchanged.
+const CARBON_CONTEXT_CLAIMS: [&str; 2] = ["run_event", "migration_state"];
+
+/// The claim a Carbon Forge pipeline run's token carries saying whether the
+/// run may have its deploy environment (Carbon Forge ADR-0229 D1.3, D1.6):
+/// `false` for an automatic run of a tree that has not cut over, `true` for
+/// a manual run a person starts and for a run of a tree that cut over or
+/// never migrated. Kept in `src` as the boolean it is.
+pub const DEPLOY_ENVIRONMENT_CLAIM: &str = "deploy_environment";
+
 /// The `src` snapshot of a subject token: its `iss` and `sub`, the claims
-/// the binding matched, for GitHub the run's context, and the run's URL.
+/// the binding matched, for GitHub the run's context, for Carbon Forge the
+/// pipeline run's context, its `deploy_environment` when it carries one,
+/// and the run's URL.
 pub fn source_snapshot(
     kind: IssuerKind,
     claims: &Map<String, Value>,
@@ -432,7 +447,7 @@ pub fn source_snapshot(
     }
     let context: &[&str] = match kind {
         IssuerKind::Github => &GITHUB_CONTEXT_CLAIMS,
-        IssuerKind::Generic => &[],
+        IssuerKind::Generic => &CARBON_CONTEXT_CLAIMS,
     };
     for name in binding
         .claim_matches
@@ -443,6 +458,9 @@ pub fn source_snapshot(
         if let Some(v) = claims.get(name).and_then(claim_string) {
             src.insert(name.to_string(), Value::String(v));
         }
+    }
+    if let Some(flag) = claims.get(DEPLOY_ENVIRONMENT_CLAIM).and_then(Value::as_bool) {
+        src.insert(DEPLOY_ENVIRONMENT_CLAIM.to_string(), Value::Bool(flag));
     }
     if let Some(url) = run_url {
         src.insert("run_url".to_string(), Value::String(url));
@@ -527,6 +545,14 @@ impl WorkloadInitiator {
                 issuer: self.issuer,
             },
         }
+    }
+
+    /// Whether the workload's run may have its deploy environment: only
+    /// when its token said `deploy_environment: true` (Carbon Forge ADR-0229
+    /// D1.3, D1.6). A token that said `false`, or said nothing, gives the
+    /// run no environment and no publish binding.
+    pub fn deploy_environment(&self) -> bool {
+        self.src.get(DEPLOY_ENVIRONMENT_CLAIM).and_then(Value::as_bool) == Some(true)
     }
 
     /// A source claim as a string, when the token carried one.
@@ -838,5 +864,48 @@ mod tests {
             run_url("https://x.example/{attempt}", &claims).as_deref(),
             Some("https://x.example/3")
         );
+    }
+
+    /// zaru ITEM-1436 (Carbon Forge ADR-0229 D1.3, D1.6): a Carbon Forge
+    /// run's `deploy_environment` is kept in `src` as the boolean it is,
+    /// beside its run event and migration state, and its initiator has a
+    /// deploy environment only when the claim says true.
+    #[test]
+    fn a_carbon_runs_deploy_environment_claim_is_kept_in_its_source() {
+        let sub = "carbon-forge:instance:i:workspace:w:tree:t:pipeline:deploy";
+        let binding: BindingSpec = serde_json::from_value(json!({
+            "name": "pipelines",
+            "claim_matches": { "sub": sub },
+            "profile": Uuid::new_v4(),
+            "security_context": "zaru-pro",
+        }))
+        .unwrap();
+        let initiator = |flag: Option<bool>| {
+            let mut claims = Map::new();
+            claims.insert("iss".into(), json!("https://carbonforge.dev"));
+            claims.insert("sub".into(), json!(sub));
+            claims.insert("run_event".into(), json!("cut.taken"));
+            claims.insert("migration_state".into(), json!("shadowing"));
+            if let Some(flag) = flag {
+                claims.insert(DEPLOY_ENVIRONMENT_CLAIM.into(), json!(flag));
+            }
+            WorkloadInitiator {
+                binding: MachineTokenBinding {
+                    id: Uuid::new_v4(),
+                    revision: 1,
+                },
+                issuer: Uuid::new_v4(),
+                src: source_snapshot(IssuerKind::Generic, &claims, &binding, None),
+            }
+        };
+        let shadow = initiator(Some(false));
+        assert_eq!(shadow.src[DEPLOY_ENVIRONMENT_CLAIM], json!(false));
+        assert_eq!(shadow.src["run_event"], "cut.taken");
+        assert_eq!(shadow.src["migration_state"], "shadowing");
+        assert!(!shadow.deploy_environment());
+        assert!(initiator(Some(true)).deploy_environment());
+        let silent = initiator(None);
+        assert!(silent.src.get(DEPLOY_ENVIRONMENT_CLAIM).is_none());
+        assert!(!silent.deploy_environment());
     }
 }

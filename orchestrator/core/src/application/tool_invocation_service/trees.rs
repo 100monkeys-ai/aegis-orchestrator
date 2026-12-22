@@ -2131,7 +2131,35 @@ impl ToolInvocationService {
             commit_sha1 = %rendered.get("commit_sha1").cloned().unwrap_or_default(),
             "A run's cut was rendered into its tree's git archive"
         );
+        // AEGIS ADR-174 D6, Update of 2026-12-22: the archive commit is kept
+        // for the run, so a build host pushing the run's images tags them
+        // with it.
+        if let (Some(renders), Some(commit)) = (
+            self.run_archive_renders.as_ref(),
+            rendered.get("commit_sha1").and_then(Value::as_str),
+        ) {
+            if let Err(e) = renders
+                .record(tenant_id, tree.run, &tree.tree.path, cut, commit)
+                .await
+            {
+                tracing::warn!(
+                    workflow_execution_id = %tree.run,
+                    error = %e,
+                    "a run's archive commit was not recorded; its images are pushed by digest alone"
+                );
+            }
+        }
         Ok(rendered)
+    }
+
+    /// Keep each run's archive commit in `renders` when its `archive_render`
+    /// step renders its cut (AEGIS ADR-174 D6, Update of 2026-12-22).
+    pub fn with_run_archive_renders(
+        mut self,
+        renders: std::sync::Arc<dyn crate::domain::publish_binding::RunArchiveRenders>,
+    ) -> Self {
+        self.run_archive_renders = Some(renders);
+        self
     }
 
     /// The wait for the deploy runs on the remote of the pushed cut (AEGIS
