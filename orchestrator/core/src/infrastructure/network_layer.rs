@@ -326,7 +326,10 @@ mod tests {
         );
         assert_eq!(ranges(RunNetworkKind::Services), vec![None]);
         let request = network_request(uuid::Uuid::nil(), RunNetworkKind::Steps, Some(subnet));
-        assert_eq!(request.name, RunNetwork::name_of(RunNetworkKind::Steps, uuid::Uuid::nil()));
+        assert_eq!(
+            request.name,
+            RunNetwork::name_of(RunNetworkKind::Steps, uuid::Uuid::nil())
+        );
         assert_eq!(request.internal, Some(true));
     }
 }

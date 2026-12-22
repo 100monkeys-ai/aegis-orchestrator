@@ -265,7 +265,8 @@ impl RunNetworkLayer {
     pub async fn release_build(&self, execution_id: uuid::Uuid) {
         let runs = self.runs.lock().await;
         if let Some(run) = runs.get(&execution_id) {
-            run.nal.unbind_range(run.subnet(RunNetworkKind::Steps).build_range());
+            run.nal
+                .unbind_range(run.subnet(RunNetworkKind::Steps).build_range());
             run.build.lock().take();
         }
     }

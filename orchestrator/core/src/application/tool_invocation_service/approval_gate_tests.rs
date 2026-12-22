@@ -3186,7 +3186,11 @@ async fn identity_list_names_the_workspace_it_read() {
 async fn a_held_identity_change_names_the_workspace_it_will_act_in() {
     let h = harness().await;
     let held = h
-        .identity_call(&h.tenant.clone(), ISSUER_PUT, identity_issuer_args(&h.tenant))
+        .identity_call(
+            &h.tenant.clone(),
+            ISSUER_PUT,
+            identity_issuer_args(&h.tenant),
+        )
         .await
         .expect("the change answers");
     assert_eq!(held["status"], "approval_pending", "{held}");
@@ -3199,7 +3203,11 @@ async fn a_refused_identity_change_names_the_workspace_the_call_acted_in() {
     let profile = h.identity_profile(&h.tenant).await;
     // No issuer yet: refused, naming this call's workspace.
     let no_issuer = h
-        .identity_call(&h.tenant.clone(), BINDING_PUT, h.binding_args(profile, "b", json!([])))
+        .identity_call(
+            &h.tenant.clone(),
+            BINDING_PUT,
+            h.binding_args(profile, "b", json!([])),
+        )
         .await;
     assert!(
         matches!(&no_issuer, Err(SealSessionError::InvalidArguments(e))

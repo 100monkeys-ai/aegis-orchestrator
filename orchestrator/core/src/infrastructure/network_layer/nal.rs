@@ -219,7 +219,10 @@ impl RunNal {
 
     /// Forget `range`, at its build's end.
     pub fn unbind_range(&self, range: Subnet) {
-        self.inner.ranges.write().retain(|(bound, _)| *bound != range);
+        self.inner
+            .ranges
+            .write()
+            .retain(|(bound, _)| *bound != range);
     }
 
     /// The network layer's address as the container at `source` reaches it.

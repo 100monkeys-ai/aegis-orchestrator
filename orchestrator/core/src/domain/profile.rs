@@ -508,8 +508,8 @@ mod tests {
     /// admits neither.
     #[test]
     fn the_carbon_pipelines_entry_admits_exactly_the_pipeline_tools() {
-        let entry = ToolPattern::parse("@aegis:carbon-pipelines")
-            .expect("@aegis:carbon-pipelines parses");
+        let entry =
+            ToolPattern::parse("@aegis:carbon-pipelines").expect("@aegis:carbon-pipelines parses");
         assert_eq!(
             (entry.as_string(), entry.family()),
             ("@aegis:carbon-pipelines".to_string(), "aegis")

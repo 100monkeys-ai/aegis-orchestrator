@@ -3758,10 +3758,17 @@ mod tests {
                 .expect("a refusal is an answer")
                 .into_inner();
             let _ = tx.send(());
-            assert_eq!(answer.outcome, ImageBuildOutcome::Refused as i32, "{answer:?}");
+            assert_eq!(
+                answer.outcome,
+                ImageBuildOutcome::Refused as i32,
+                "{answer:?}"
+            );
             sentences.push(answer.sentence.unwrap_or_default());
         }
-        assert!(sentences[0].contains("not a full revision"), "{sentences:?}");
+        assert!(
+            sentences[0].contains("not a full revision"),
+            "{sentences:?}"
+        );
         assert!(sentences[1].contains("spec.image_builds"), "{sentences:?}");
     }
 

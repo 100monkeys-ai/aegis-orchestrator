@@ -985,7 +985,10 @@ spec:
         #[test]
         fn a_trunk_runs_build_reads_its_own_tree_at_its_own_revision() {
             let run = run_tree(Some(8390), None);
-            assert_eq!(build_source_refusal(&run, &source("repos/app", "8390")), None);
+            assert_eq!(
+                build_source_refusal(&run, &source("repos/app", "8390")),
+                None
+            );
             let other = build_source_refusal(&run, &source("repos/other", "8390"))
                 .expect("another tree is refused");
             assert!(other.contains("not this run's tree"), "{other}");
@@ -997,7 +1000,10 @@ spec:
         #[test]
         fn a_lane_runs_build_reads_the_lanes_composition_over_the_trunk_revision_it_names() {
             let run = run_tree(None, Some("app/w/fix"));
-            assert_eq!(build_source_refusal(&run, &source("repos/app", "8390")), None);
+            assert_eq!(
+                build_source_refusal(&run, &source("repos/app", "8390")),
+                None
+            );
             assert!(build_source_refusal(&run, &source("repos/other", "8390")).is_some());
         }
 

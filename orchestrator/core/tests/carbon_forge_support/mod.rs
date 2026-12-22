@@ -827,7 +827,9 @@ pub fn tool_service_with(
     approvals: Arc<ToolApprovalService>,
     binding: Arc<OneBinding>,
 ) -> Arc<ToolInvocationService> {
-    tool_service_at(url, ca, fsal, contexts, executions, approvals, binding, None)
+    tool_service_at(
+        url, ca, fsal, contexts, executions, approvals, binding, None,
+    )
 }
 
 /// [`tool_service_with`], the run tree server being the Carbon Forge

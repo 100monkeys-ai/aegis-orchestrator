@@ -40,8 +40,8 @@ use crate::application::nfs_gateway::VolumeRegistration;
 use crate::domain::execution::{ExecutionContexts, ExecutionId, CONTEXTS_INPUT_KEY};
 use crate::domain::execution_token::{
     issuer_grant_scope, ExecutionToken, ExecutionTokens, PipelineDispatch, RunWorkflow,
-    CANDIDATE_REVISION_TOOL, EXECUTION_TOKEN_LIFETIME_SECONDS, ISSUER_GRANT_PATH,
-    JWT_BEARER_GRANT, MINT_EXECUTION_TOOL, REVOKE_EXECUTION_TOOL,
+    CANDIDATE_REVISION_TOOL, EXECUTION_TOKEN_LIFETIME_SECONDS, ISSUER_GRANT_PATH, JWT_BEARER_GRANT,
+    MINT_EXECUTION_TOOL, REVOKE_EXECUTION_TOOL,
 };
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::run_tree::{
@@ -776,12 +776,7 @@ impl ToolInvocationService {
         let result = match carries {
             CallCredential::Binding => {
                 self.invoke_remote_tool_with_binding_for_run(
-                    run,
-                    tenant_id,
-                    acting,
-                    server,
-                    tool,
-                    args,
+                    run, tenant_id, acting, server, tool, args,
                 )
                 .await?
             }
@@ -2185,7 +2180,9 @@ impl ToolInvocationService {
             ("lifetime_seconds", lifetime.as_str()),
         ];
         let failed = |e: reqwest::Error| {
-            RunTreeError::Failed(format!("asking Carbon Forge for the run's token failed: {e}"))
+            RunTreeError::Failed(format!(
+                "asking Carbon Forge for the run's token failed: {e}"
+            ))
         };
         let response = reqwest::Client::new()
             .post(&endpoint)

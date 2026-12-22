@@ -461,9 +461,10 @@ mod tests {
         assert_eq!(args.get("VERSION").map(String::as_str), Some("1.23.1"));
 
         let mut declared = build(BuildNetwork::Step(endpoint()));
-        declared
-            .build_args
-            .insert("HTTPS_PROXY".to_string(), "http://declared.example:8080".to_string());
+        declared.build_args.insert(
+            "HTTPS_PROXY".to_string(),
+            "http://declared.example:8080".to_string(),
+        );
         let args = build_options(&declared, "Dockerfile")
             .buildargs
             .unwrap_or_default();
@@ -518,7 +519,10 @@ mod tests {
         let (archive, dockerfile) = context_archive(&context, &inside).unwrap();
         assert_eq!(dockerfile, "Dockerfile.pgbouncer");
         let held = names(&archive);
-        assert!(held.contains(&"Dockerfile.pgbouncer".to_string()), "{held:?}");
+        assert!(
+            held.contains(&"Dockerfile.pgbouncer".to_string()),
+            "{held:?}"
+        );
         assert!(held.contains(&"conf/pgbouncer.ini".to_string()), "{held:?}");
         assert!(!held.contains(&OUTSIDE_BUILD_FILE.to_string()), "{held:?}");
 
@@ -526,6 +530,9 @@ mod tests {
         assert_eq!(dockerfile, OUTSIDE_BUILD_FILE);
         let held = names(&archive);
         assert!(held.contains(&OUTSIDE_BUILD_FILE.to_string()), "{held:?}");
-        assert!(held.contains(&"Dockerfile.pgbouncer".to_string()), "{held:?}");
+        assert!(
+            held.contains(&"Dockerfile.pgbouncer".to_string()),
+            "{held:?}"
+        );
     }
 }
