@@ -2028,3 +2028,396 @@ async fn attest_node_rejects_unspecified_role() {
         err.message()
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// aegis-architecture ITEM-76 (ADR-059 §2.2, §8): a dedicated worker's token
+// refresh, driven through the worker's own client against the production
+// `NodeClusterServiceHandler`.
+//
+// The worker refreshes its `NodeSecurityToken` before it expires by attesting
+// again. It used to re-present its single-use enrolment token, which was
+// redeemed at admission, so the controller refused the refresh and the worker
+// dropped out of the cluster an hour after it joined. The worker now calls
+// `NodeClusterClient::refresh_token`, which presents no enrolment token and
+// signs the challenge with the node key the controller pinned on its peer
+// row at admission. These tests admit a worker the production way (AttestNode
+// redeems the token, ChallengeNode pins the key), then refresh it: the refresh
+// is accepted by the pinned key alone, redeems nothing, and a worker with no
+// peer row (deregistered, or never admitted) is refused for want of a token.
+// ─────────────────────────────────────────────────────────────────────────────
+
+mod worker_token_refresh {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use parking_lot::Mutex;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::Server;
+
+    use aegis_orchestrator_core::application::cluster::{
+        AttestNodeUseCase, ChallengeNodeUseCase, ForwardExecutionUseCase, HeartbeatUseCase,
+        PushConfigUseCase, RegisterNodeUseCase, RouteExecutionUseCase, SyncConfigUseCase,
+    };
+    use aegis_orchestrator_core::domain::cluster::{
+        ClusterEnrolmentTokenError, ClusterEnrolmentTokenRepository, NodeChallengeRepository,
+        NodeClusterRepository, NodePeer, NodePeerStatus, NodeRole, NodeSecurityToken,
+        ResourceSnapshot,
+    };
+    use aegis_orchestrator_core::domain::shared_kernel::NodeId;
+    use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
+        node_cluster_service_server::NodeClusterServiceServer,
+        NodeCapabilities as ProtoNodeCapabilities, NodeRole as ProtoNodeRole,
+    };
+    use aegis_orchestrator_core::infrastructure::cluster::{
+        NodeClusterClient, NodeClusterServiceHandler,
+    };
+
+    use super::node_role_mapping_stubs::InMemoryChallengeRepo;
+    use super::{envelope_verifier, keyed_transit, prod_handler_stubs, EDGE_TOKEN_KEY};
+
+    const ADMISSION_TOKEN: &str = "worker-admission-token";
+    const WORKER_ADDRESS: &str = "127.0.0.1:50057";
+
+    /// The controller's peer rows: `ChallengeNode` pins each admitted
+    /// node's key here and `AttestNode` reads it back on a refresh.
+    #[derive(Default)]
+    struct PeerRows {
+        peers: Mutex<Vec<NodePeer>>,
+    }
+
+    impl PeerRows {
+        fn pinned_key(&self, node_id: &NodeId) -> Option<Vec<u8>> {
+            self.peers
+                .lock()
+                .iter()
+                .find(|p| &p.node_id == node_id)
+                .map(|p| p.public_key.clone())
+        }
+    }
+
+    #[async_trait]
+    impl NodeClusterRepository for PeerRows {
+        async fn upsert_peer(&self, peer: &NodePeer) -> anyhow::Result<()> {
+            let mut peers = self.peers.lock();
+            peers.retain(|p| p.node_id != peer.node_id);
+            peers.push(peer.clone());
+            Ok(())
+        }
+        async fn find_peer(&self, node_id: &NodeId) -> anyhow::Result<Option<NodePeer>> {
+            Ok(self
+                .peers
+                .lock()
+                .iter()
+                .find(|p| &p.node_id == node_id)
+                .cloned())
+        }
+        async fn list_peers_by_status(
+            &self,
+            _status: NodePeerStatus,
+        ) -> anyhow::Result<Vec<NodePeer>> {
+            Ok(vec![])
+        }
+        async fn record_heartbeat(
+            &self,
+            _node_id: &NodeId,
+            _snapshot: ResourceSnapshot,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn mark_unhealthy(
+            &self,
+            _: &NodeId,
+            _: aegis_orchestrator_core::domain::cluster_membership::DutyFence,
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn start_drain(&self, _node_id: &NodeId) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn deregister(&self, node_id: &NodeId, _reason: &str) -> anyhow::Result<()> {
+            self.peers.lock().retain(|p| &p.node_id != node_id);
+            Ok(())
+        }
+        async fn get_config_version(&self, _node_id: &NodeId) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn record_config_version(
+            &self,
+            _node_id: &NodeId,
+            _hash: &str,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn list_all_peers(&self) -> anyhow::Result<Vec<NodePeer>> {
+            Ok(self.peers.lock().clone())
+        }
+        async fn count_by_status(&self) -> anyhow::Result<HashMap<NodePeerStatus, usize>> {
+            Ok(HashMap::new())
+        }
+    }
+
+    /// One single-use admission token bound to one node, recording every
+    /// token the controller tried to redeem.
+    struct SingleUseAdmissionToken {
+        bound_node: NodeId,
+        redeemed: Mutex<bool>,
+        presented: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ClusterEnrolmentTokenRepository for SingleUseAdmissionToken {
+        async fn redeem(
+            &self,
+            token: &str,
+            presented_node_id: &NodeId,
+        ) -> Result<NodeId, ClusterEnrolmentTokenError> {
+            self.presented.lock().push(token.to_string());
+            let mut redeemed = self.redeemed.lock();
+            if token != ADMISSION_TOKEN || *redeemed || presented_node_id != &self.bound_node {
+                return Err(ClusterEnrolmentTokenError::NotFound);
+            }
+            *redeemed = true;
+            Ok(self.bound_node)
+        }
+    }
+
+    struct Controller {
+        url: String,
+        peers: Arc<PeerRows>,
+        admission: Arc<SingleUseAdmissionToken>,
+        _shutdown: tokio::sync::oneshot::Sender<()>,
+    }
+
+    /// Serves the production handler with real `AttestNode` and
+    /// `ChallengeNode` use cases over the in-memory peer rows, a Transit
+    /// stand-in that signs, and one admission token bound to `worker`.
+    async fn spawn_controller(worker: NodeId) -> Controller {
+        let peers = Arc::new(PeerRows::default());
+        let admission = Arc::new(SingleUseAdmissionToken {
+            bound_node: worker,
+            redeemed: Mutex::new(false),
+            presented: Mutex::new(Vec::new()),
+        });
+        let cluster_repo: Arc<dyn NodeClusterRepository> = peers.clone();
+        let challenge_repo: Arc<dyn NodeChallengeRepository> =
+            Arc::new(InMemoryChallengeRepo::default());
+        let controller_node_id = NodeId::new();
+
+        let attest_uc = Arc::new(AttestNodeUseCase::new(
+            challenge_repo.clone(),
+            admission.clone(),
+            cluster_repo.clone(),
+        ));
+        let challenge_uc = Arc::new(ChallengeNodeUseCase::new(
+            challenge_repo,
+            cluster_repo.clone(),
+            Arc::new(keyed_transit::KeyedTransit),
+            EDGE_TOKEN_KEY.to_string(),
+        ));
+        let register_uc = Arc::new(RegisterNodeUseCase::new(
+            cluster_repo.clone(),
+            Arc::new(prod_handler_stubs::NoOpRegistryRepo),
+            controller_node_id,
+        ));
+        let heartbeat_uc = Arc::new(HeartbeatUseCase::new(cluster_repo.clone()));
+        let route_uc = Arc::new(RouteExecutionUseCase::new(
+            cluster_repo.clone(),
+            Arc::new(prod_handler_stubs::NoOpRouter),
+            controller_node_id,
+        ));
+        let forward_uc = Arc::new(ForwardExecutionUseCase::new(Arc::new(
+            prod_handler_stubs::NoOpExecutionService,
+        )));
+        let sync_config_uc = Arc::new(SyncConfigUseCase::new(
+            Arc::new(prod_handler_stubs::NoOpConfigRepo),
+            cluster_repo.clone(),
+        ));
+        let push_config_uc = Arc::new(PushConfigUseCase::new(Arc::new(
+            prod_handler_stubs::NoOpConfigRepo,
+        )));
+        let handler = NodeClusterServiceHandler::new(
+            attest_uc,
+            challenge_uc,
+            register_uc,
+            heartbeat_uc,
+            route_uc,
+            Some(forward_uc),
+            sync_config_uc,
+            push_config_uc,
+            cluster_repo,
+            envelope_verifier(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind 127.0.0.1:0");
+        let addr: SocketAddr = listener.local_addr().expect("local_addr");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(NodeClusterServiceServer::new(handler))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        Controller {
+            url: format!("http://{addr}"),
+            peers,
+            admission,
+            _shutdown: tx,
+        }
+    }
+
+    fn worker_key(seed: u8) -> Arc<ed25519_dalek::SigningKey> {
+        Arc::new(ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
+    }
+
+    async fn connected_client(
+        controller: &Controller,
+        key: Arc<ed25519_dalek::SigningKey>,
+        node_id: NodeId,
+    ) -> NodeClusterClient {
+        let mut client = NodeClusterClient::new(controller.url.clone(), key, node_id);
+        client.connect().await.expect("connect to the controller");
+        client
+    }
+
+    /// Admits `node_id` as a dedicated worker the way `WorkerLifecycle::run`
+    /// does on startup: AttestNode with the admission token, then
+    /// ChallengeNode, which pins `key` on the node's peer row.
+    async fn admit(client: &mut NodeClusterClient, key: &ed25519_dalek::SigningKey) {
+        client
+            .attest_and_challenge(
+                ProtoNodeRole::Worker as i32,
+                key.verifying_key().to_bytes().to_vec(),
+                ProtoNodeCapabilities::default(),
+                WORKER_ADDRESS.to_string(),
+                ADMISSION_TOKEN.to_string(),
+            )
+            .await
+            .expect("admission with the unredeemed token must succeed");
+    }
+
+    /// ITEM-76: an admitted worker's refresh presents no enrolment token,
+    /// is challenged against the key pinned at its admission, and is
+    /// accepted with a fresh `NodeSecurityToken` for the same node and role.
+    /// Nothing is redeemed: the admission token was spent once, at
+    /// admission. The same node id under another key is not refreshed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admitted_worker_refreshes_by_its_pinned_key_without_an_enrolment_token() {
+        let node_id = NodeId::new();
+        let controller = spawn_controller(node_id).await;
+        let key = worker_key(11);
+        let mut worker = connected_client(&controller, key.clone(), node_id).await;
+        admit(&mut worker, &key).await;
+        let pinned = key.verifying_key().to_bytes().to_vec();
+        assert_eq!(
+            controller.peers.pinned_key(&node_id),
+            Some(pinned.clone()),
+            "ChallengeNode must pin the worker's key at admission"
+        );
+
+        let refreshed = worker
+            .refresh_token(
+                ProtoNodeRole::Worker as i32,
+                ProtoNodeCapabilities::default(),
+                WORKER_ADDRESS.to_string(),
+            )
+            .await
+            .expect("an admitted worker's refresh must be accepted by its pinned key");
+
+        let claims = NodeSecurityToken(refreshed.as_str().into())
+            .claims()
+            .expect("the refreshed token must decode");
+        assert_eq!(claims.node_id, node_id, "refreshed token names the worker");
+        assert_eq!(
+            claims.role,
+            NodeRole::Worker,
+            "refreshed token keeps the role"
+        );
+        assert!(
+            worker.token_expires_at().await.is_some(),
+            "the worker must hold the refreshed token"
+        );
+        assert_eq!(
+            *controller.admission.presented.lock(),
+            vec![ADMISSION_TOKEN.to_string()],
+            "only the admission may present a token; the refresh must present none"
+        );
+        assert_eq!(
+            controller.peers.pinned_key(&node_id),
+            Some(pinned),
+            "a refresh must not change the pinned key"
+        );
+
+        let impostor_key = worker_key(12);
+        let mut impostor = connected_client(&controller, impostor_key, node_id).await;
+        let err = impostor
+            .refresh_token(
+                ProtoNodeRole::Worker as i32,
+                ProtoNodeCapabilities::default(),
+                WORKER_ADDRESS.to_string(),
+            )
+            .await
+            .expect_err("a refresh signed by a key other than the pinned one must be refused");
+        assert!(
+            format!("{err:#}").contains("missing enrolment_token"),
+            "another key is a new admission and needs a token, got: {err:#}"
+        );
+    }
+
+    /// ITEM-76: a worker with no peer row has no pinned key, so its refresh,
+    /// which presents no token, is refused as an admission without one. The
+    /// deregistered worker's refusal names the missing token, not the
+    /// redeemed one: the refresh does not re-present its spent token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_without_a_peer_row_is_refused_a_refresh_without_a_token() {
+        let node_id = NodeId::new();
+        let controller = spawn_controller(node_id).await;
+        let key = worker_key(21);
+        let mut worker = connected_client(&controller, key.clone(), node_id).await;
+        admit(&mut worker, &key).await;
+        controller
+            .peers
+            .deregister(&node_id, "test: worker left the cluster")
+            .await
+            .unwrap();
+
+        let err = worker
+            .refresh_token(
+                ProtoNodeRole::Worker as i32,
+                ProtoNodeCapabilities::default(),
+                WORKER_ADDRESS.to_string(),
+            )
+            .await
+            .expect_err("a deregistered worker's refresh must be refused");
+        assert!(
+            format!("{err:#}").contains("missing enrolment_token"),
+            "the refusal must name the missing token, got: {err:#}"
+        );
+
+        let stranger_id = NodeId::new();
+        let mut stranger = connected_client(&controller, worker_key(22), stranger_id).await;
+        let err = stranger
+            .refresh_token(
+                ProtoNodeRole::Worker as i32,
+                ProtoNodeCapabilities::default(),
+                WORKER_ADDRESS.to_string(),
+            )
+            .await
+            .expect_err("a never-admitted worker's refresh must be refused");
+        assert!(
+            format!("{err:#}").contains("missing enrolment_token"),
+            "the refusal must name the missing token, got: {err:#}"
+        );
+        assert_eq!(
+            *controller.admission.presented.lock(),
+            vec![ADMISSION_TOKEN.to_string()],
+            "no refresh may present a token for redemption"
+        );
+    }
+}

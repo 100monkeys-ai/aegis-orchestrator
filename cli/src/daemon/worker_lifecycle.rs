@@ -137,16 +137,13 @@ impl WorkerLifecycle {
                                 expires_at = %expires_at,
                                 "Token approaching expiry, re-attesting"
                             );
-                            let public_key = self.signing_key.verifying_key().to_bytes().to_vec();
                             // ITEM-76 (ADR-059 §2.2): the enrolment token was
                             // redeemed at admission; the controller proves this
                             // re-attestation by the pinned node key instead.
-                            match self.client.attest_and_challenge(
+                            match self.client.refresh_token(
                                 self.role,
-                                public_key,
                                 self.capabilities.clone(),
                                 self.grpc_address.clone(),
-                                String::new(),
                             ).await {
                                 Ok(_) => tracing::info!(node_id = %self.node_id, "Token refreshed successfully"),
                                 Err(e) => tracing::warn!(

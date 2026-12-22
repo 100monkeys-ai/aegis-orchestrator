@@ -126,6 +126,26 @@ impl NodeClusterClient {
         Ok(token)
     }
 
+    /// Refresh the `NodeSecurityToken` of a node the controller already
+    /// admitted (ADR-059 §2.2; aegis-architecture ITEM-76).
+    ///
+    /// The cluster enrolment token is single-use and was redeemed at
+    /// admission, so a refresh presents none: the controller challenges the
+    /// re-attestation against the Ed25519 key it pinned on this node's peer
+    /// row, and this client signs the nonce with its own key. A node with no
+    /// peer row, or whose key is not the pinned one, is refused as an
+    /// admission without a token.
+    pub async fn refresh_token(
+        &mut self,
+        role: i32,
+        capabilities: NodeCapabilities,
+        grpc_address: String,
+    ) -> Result<String> {
+        let public_key = self.signing_key.verifying_key().to_bytes().to_vec();
+        self.attest_and_challenge(role, public_key, capabilities, grpc_address, String::new())
+            .await
+    }
+
     /// Register this node's capabilities with the cluster controller.
     ///
     /// Must be called after a successful `attest_and_challenge`.
