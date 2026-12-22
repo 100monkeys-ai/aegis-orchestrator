@@ -1015,6 +1015,7 @@ impl World {
             workflow_execution_id: None,
             program_files: Vec::new(),
             program_input: None,
+            filesystem: None,
         };
         let max_retries = config.execution.max_retries;
         Supervisor::new(container)

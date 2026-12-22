@@ -163,6 +163,7 @@ fn config() -> RuntimeConfig {
         workflow_execution_id: None,
         program_files: Vec::new(),
         program_input: None,
+        filesystem: None,
     }
 }
 

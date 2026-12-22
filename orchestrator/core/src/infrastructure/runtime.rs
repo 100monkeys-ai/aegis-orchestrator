@@ -873,16 +873,21 @@ impl ContainerRuntime {
             volume_mount.access_mode,
             crate::domain::volume::AccessMode::ReadOnly
         );
+        // The manifest's declared paths in this volume; no filesystem
+        // section: no path (aegis-architecture ITEM-10, Q-34).
+        let mut policy = crate::domain::fsal::FsalAccessPolicy::from_manifest(
+            config.filesystem.as_ref(),
+            &volume_mount.mount_point,
+        );
+        if is_read_only {
+            policy.write.clear();
+        }
         crate::infrastructure::aegis_runtime_proto::FuseMountRequest {
             volume_id: volume_mount.volume_id.0.to_string(),
             execution_id: config.execution_id.0.to_string(),
             mount_point: String::new(),
-            read_paths: vec!["/*".to_string()],
-            write_paths: if is_read_only {
-                vec![]
-            } else {
-                vec!["/*".to_string()]
-            },
+            read_paths: policy.read,
+            write_paths: policy.write,
             container_uid: identity.0,
             container_gid: identity.1,
             workflow_execution_id: config
@@ -1531,14 +1536,13 @@ impl AgentRuntime for ContainerRuntime {
                                 volume_mount.access_mode,
                                 crate::domain::volume::AccessMode::ReadOnly
                             );
-                            let policy = crate::domain::fsal::FsalAccessPolicy {
-                                read: vec!["/*".to_string()],
-                                write: if is_read_only {
-                                    vec![]
-                                } else {
-                                    vec!["/*".to_string()]
-                                },
-                            };
+                            let mut policy = crate::domain::fsal::FsalAccessPolicy::from_manifest(
+                                config.filesystem.as_ref(),
+                                &volume_mount.mount_point,
+                            );
+                            if is_read_only {
+                                policy.write.clear();
+                            }
 
                             let mountpoint_path =
                                 format!("{}/{}", self.fuse_mount_prefix, volume_mount.volume_id);
@@ -2306,6 +2310,7 @@ mod tests {
             workflow_execution_id: None,
             program_files: Vec::new(),
             program_input: None,
+            filesystem: None,
         };
 
         let labels =
@@ -2546,6 +2551,11 @@ mod tests {
             workflow_execution_id: None,
             program_files: Vec::new(),
             program_input: None,
+            filesystem: Some(crate::domain::agent::FilesystemPolicy {
+                read: vec!["/workspace".to_string()],
+                write: vec!["/workspace".to_string()],
+                read_only: false,
+            }),
         }
     }
 
@@ -2580,7 +2590,7 @@ mod tests {
         assert_eq!(req.workflow_execution_id, workflow_execution_id.to_string());
         assert_eq!(req.volume_id, volume_id.0.to_string());
         assert_eq!(req.execution_id, config.execution_id.0.to_string());
-        assert_eq!(req.write_paths, vec!["/*".to_string()]);
+        assert_eq!(req.write_paths, vec!["/**".to_string()]);
     }
 
     /// Outside a workflow the request names none.
@@ -2616,13 +2626,38 @@ mod tests {
             identity,
         );
         assert_eq!((req.container_uid, req.container_gid), (0, 0));
-        assert_eq!(req.write_paths, vec!["/*".to_string()]);
+        assert_eq!(req.write_paths, vec!["/**".to_string()]);
 
         let mut read_only = workspace_mount(crate::domain::volume::VolumeId::new());
         read_only.access_mode = crate::domain::volume::AccessMode::ReadOnly;
         let req = ContainerRuntime::agent_fuse_mount_request(&config, &read_only, identity);
         assert_eq!((req.container_uid, req.container_gid), (0, 0));
         assert!(req.write_paths.is_empty());
+    }
+
+    /// aegis-architecture ITEM-10 (Jeshua's answer to Q-34, 2026-12-22:
+    /// Deny): the FUSE mount request carries the paths the manifest's
+    /// filesystem section declares, made volume-local for the mount, and no
+    /// path at all without one; never a literal `/*`.
+    #[test]
+    fn agent_fuse_mount_request_carries_the_manifests_paths_and_none_without_them() {
+        let mut config = sample_runtime_config();
+        config.filesystem = None;
+        let mount = workspace_mount(crate::domain::volume::VolumeId::new());
+        let req = ContainerRuntime::agent_fuse_mount_request(&config, &mount, (0, 0));
+        assert!(
+            req.read_paths.is_empty() && req.write_paths.is_empty(),
+            "no filesystem section must mean no path: {req:?}"
+        );
+
+        config.filesystem = Some(crate::domain::agent::FilesystemPolicy {
+            read: vec!["/workspace/**".to_string()],
+            write: vec!["/workspace/out/**".to_string()],
+            read_only: false,
+        });
+        let req = ContainerRuntime::agent_fuse_mount_request(&config, &mount, (0, 0));
+        assert_eq!(req.read_paths, vec!["/**".to_string()]);
+        assert_eq!(req.write_paths, vec!["/out/**".to_string()]);
     }
 
     /// The forms an engine's user string takes (`Config.User`, `--user`):

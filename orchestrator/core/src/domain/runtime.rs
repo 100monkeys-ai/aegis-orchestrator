@@ -121,6 +121,12 @@ pub struct RuntimeConfig {
     /// an agent that carries no program.
     #[serde(default)]
     pub program_input: Option<String>,
+    /// The agent manifest's `spec.security.filesystem` section, from which
+    /// each FUSE mount request takes its read and write paths
+    /// (aegis-architecture ITEM-10). `None`: the manifest has none, and the
+    /// agent gets no filesystem access (Jeshua's answer to Q-34, Deny).
+    #[serde(default)]
+    pub filesystem: Option<crate::domain::agent::FilesystemPolicy>,
 }
 
 /// One file placed in a container before it starts: an absolute path, its

@@ -11391,6 +11391,7 @@ impl StandardExecutionService {
             // ADR-005 O7b).
             program_files,
             program_input,
+            filesystem: agent.manifest.spec.security.as_ref().map(|s| s.filesystem.clone()),
             // Attach execution_id so ContainerRuntime can correlate image events (ADR-045).
             execution_id,
             workflow_execution_id,
@@ -12231,6 +12232,7 @@ impl ExecutionService for StandardExecutionService {
             // ADR-005 O7b).
             program_files,
             program_input,
+            filesystem: agent.manifest.spec.security.as_ref().map(|s| s.filesystem.clone()),
             execution_id: child_execution_id,
             workflow_execution_id: None,
         };
