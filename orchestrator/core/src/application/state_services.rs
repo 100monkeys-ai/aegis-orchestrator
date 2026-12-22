@@ -154,8 +154,8 @@ impl StateServicesUseCase {
     /// declared port of every one accepts a TCP connection from the network
     /// layer. Asked again while they run, answers the same and starts nothing.
     /// A service that does not start, exits or does not open its ports in
-    /// time fails the state with "service <name> of state <STATE> did not
-    /// start: <reason>", and every service of the state is removed.
+    /// time fails the state with `service <name> of state <STATE> did not
+    /// start: <reason>`, and every service of the state is removed.
     pub async fn start(
         &self,
         run: uuid::Uuid,
