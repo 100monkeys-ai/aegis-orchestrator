@@ -198,6 +198,43 @@ fn apt_fetches_over_https_as_the_apt_debian_preset_admits() {
     );
 }
 
+/// The programs the workspace's tests run that the rust image lacks, each
+/// with the Debian package that installs it. GitHub's runner had them all;
+/// `rust:1-slim-bookworm` has none, so a test that runs one panics there
+/// (zaru ITEM-1682).
+const TEST_PROGRAMS: &[(&str, &str)] = &[
+    ("git", "git"),
+    ("openssl", "openssl"),
+    ("python3", "python3"),
+    ("node", "nodejs"),
+    ("sshd and ssh-keygen", "openssh-server"),
+];
+
+#[test]
+fn test_installs_every_program_the_tests_run() {
+    let spec = spec();
+    let command: Vec<&str> = spec["spec"]["states"]["TEST"]["command"]
+        .as_sequence()
+        .map(|c| c.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let script = command.join("\n");
+    let installed: Vec<&str> = script
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("apt-get install"))
+        .flat_map(str::split_whitespace)
+        .filter(|word| !word.starts_with('-'))
+        .collect();
+    let missing: Vec<String> = TEST_PROGRAMS
+        .iter()
+        .filter(|(_, package)| !installed.contains(package))
+        .map(|(program, package)| format!("{program} ({package})"))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "TEST installs no package for: {missing:?}"
+    );
+}
+
 /// Every image a state or service pulls is ours or our mirror's
 /// (scripts/ci/base-images.sh), or a template naming a built image.
 #[test]

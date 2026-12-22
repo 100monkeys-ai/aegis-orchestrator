@@ -235,7 +235,10 @@ spec:
       # - the postgres service, Keycloak (`docker run … start-dev`) and
       #   PgBouncer (`docker run`) are this state's services, reached by name;
       # - the tests are built, then run, with the job's environment;
-      # - openssh-server is installed, so the sshd tests run (AEGIS_TEST_SSHD).
+      # - openssh-server is installed, so the sshd tests run (AEGIS_TEST_SSHD);
+      # - git, openssl, python3 and nodejs are installed: the tests run them,
+      #   GitHub's runner had them, and the rust image has none (zaru
+      #   ITEM-1682).
       # Translated with loss, each recorded on ITEM-726: a step has no
       # container engine, so the git step image's `docker build`, SeaweedFS's
       # two filers (scripts/ci/start-seaweedfs.sh, `docker run`) and rootless
@@ -255,7 +258,7 @@ spec:
             # deb.debian.org over https: the apt-debian preset admits 443 alone.
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
-            apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev openssh-server
+            apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev openssh-server git openssl python3 nodejs
             cp -a /workspace/. /src/ && cd /src
             # --keep-going: one run reports every target's compile errors.
             cargo build --workspace --tests --locked --keep-going
