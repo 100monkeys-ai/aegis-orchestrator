@@ -166,7 +166,9 @@ fn credential_actor(
 /// `binding_reach_unknown` with the gateway's code and the sentence when the
 /// grounding was refused or reported no reach; 502 with the code when the
 /// gateway could not be reached; 422 `not_a_remote_server_binding` for an
-/// introspection of a binding that is not to a remote server.
+/// introspection of a binding that is not to a remote server; 403
+/// `tier_limit` for a credential or connection the person's tier does not
+/// allow (ADR-078 SD5).
 fn reach_refusal(e: &anyhow::Error) -> Option<Response> {
     if let Some(refusal) =
         e.downcast_ref::<aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal>()
@@ -195,6 +197,10 @@ fn reach_refusal(e: &anyhow::Error) -> Option<Response> {
         CredentialError::NotARemoteServerBinding { .. } => (
             StatusCode::UNPROCESSABLE_ENTITY,
             json!({"error": "not_a_remote_server_binding", "message": message}),
+        ),
+        CredentialError::TierLimit(_) => (
+            StatusCode::FORBIDDEN,
+            json!({"error": "tier_limit", "message": message}),
         ),
         _ => return None,
     };
@@ -2243,11 +2249,13 @@ pub(crate) async fn oauth_initiate_handler(
             })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => reach_refusal(&e).unwrap_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }),
     }
 }
 

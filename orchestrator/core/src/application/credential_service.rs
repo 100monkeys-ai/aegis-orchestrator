@@ -24,6 +24,7 @@
 //!
 //! BC-11 Secrets & Identity Management (ADR-078).
 
+use crate::application::person_tier::{tier_of_personal_tenant, PersonTiers};
 use crate::domain::agent::AgentId;
 use crate::domain::credential::{
     BindingReach, CalendarSettings, CredentialBindingId, CredentialBindingRepository,
@@ -33,6 +34,7 @@ use crate::domain::credential::{
 };
 use crate::domain::events::CredentialEvent;
 use crate::domain::execution_token::ExecutionToken;
+use crate::domain::iam::ZaruTier;
 use crate::domain::node_config::{resolve_env_value, OAuthProviderEntry, RemoteServer};
 use crate::domain::secrets::{AccessContext, SecretPath, SensitiveString, SensitiveUrl};
 use crate::domain::team::{MembershipRepository, MembershipStatus, TeamId};
@@ -422,6 +424,84 @@ pub enum CredentialError {
     /// was exchanged or stored, and the pending state was deleted.
     #[error("OAuth flow was started by another person or in another tenant")]
     OAuthStateNotOwned,
+    /// A new credential or OAuth connection the person's tier does not
+    /// allow (ADR-078 SD5): past the tier's count, or, on Free, a connection
+    /// to a provider other than GitHub or Google. Nothing was stored or
+    /// started.
+    #[error("tier_limit: {0}")]
+    TierLimit(String),
+}
+
+/// What a person's tier lets them hold (ADR-078 SD5). `None` is unlimited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CredentialTierLimits {
+    /// Credentials other than OAuth connections.
+    pub credentials: Option<usize>,
+    /// OAuth connections.
+    pub connections: Option<usize>,
+    /// The only providers a connection may be to.
+    pub connection_providers: Option<&'static [&'static str]>,
+}
+
+/// ADR-078 SD5's table: Free 3 credentials and 1 connection, to GitHub or
+/// Google; Pro 25 and 5; Business 100 and 10; Enterprise unlimited. The
+/// record counts Business's 100 per team; a person's own credentials are
+/// held to the same number.
+pub fn credential_tier_limits(tier: &ZaruTier) -> CredentialTierLimits {
+    match tier {
+        ZaruTier::Free => CredentialTierLimits {
+            credentials: Some(3),
+            connections: Some(1),
+            connection_providers: Some(&["github", "google"]),
+        },
+        ZaruTier::Pro => CredentialTierLimits {
+            credentials: Some(25),
+            connections: Some(5),
+            connection_providers: None,
+        },
+        ZaruTier::Business => CredentialTierLimits {
+            credentials: Some(100),
+            connections: Some(10),
+            connection_providers: None,
+        },
+        ZaruTier::Enterprise => CredentialTierLimits {
+            credentials: None,
+            connections: None,
+            connection_providers: None,
+        },
+    }
+}
+
+/// Whether `binding` takes one of its person's credentials under ADR-078
+/// SD5: anything but an OAuth connection, until it is revoked.
+fn holds_a_credential(binding: &UserCredentialBinding) -> bool {
+    binding.credential_type != CredentialType::OAuth2 && binding.status != CredentialStatus::Revoked
+}
+
+/// Whether `binding` takes one of its person's OAuth connections: a
+/// completed one, live or expired. A flow started and never completed holds
+/// none.
+fn holds_a_connection(binding: &UserCredentialBinding) -> bool {
+    binding.credential_type == CredentialType::OAuth2
+        && matches!(
+            binding.status,
+            CredentialStatus::Active | CredentialStatus::Expired
+        )
+}
+
+/// Whether `limits` let a connection be made to `provider`.
+fn may_connect(limits: &CredentialTierLimits, provider: &CredentialProvider) -> bool {
+    match limits.connection_providers {
+        None => true,
+        Some(allowed) => allowed
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(provider.as_str())),
+    }
+}
+
+/// The refusal of a new credential or connection past the tier.
+fn tier_refusal(message: String) -> anyhow::Result<()> {
+    Err(CredentialError::TierLimit(message).into())
 }
 
 /// What a grounding answered without (AEGIS ADR-136 G14b).
@@ -2410,6 +2490,11 @@ pub struct StandardCredentialManagementService {
     /// leaves them, and says so in the operator's log.
     approval_policies:
         std::sync::OnceLock<Arc<dyn crate::domain::tool_approval::ToolApprovalRepository>>,
+    /// The person's tier, read when a credential or an OAuth connection is
+    /// created and held to ADR-078 SD5's limits; set by
+    /// [`Self::with_person_tiers`]. Unset (a node with no database), no
+    /// tier limit is applied.
+    person_tiers: Option<Arc<dyn PersonTiers>>,
 }
 
 impl StandardCredentialManagementService {
@@ -2446,6 +2531,7 @@ impl StandardCredentialManagementService {
             team_repo: None,
             own_mcp_listing: std::sync::OnceLock::new(),
             approval_policies: std::sync::OnceLock::new(),
+            person_tiers: None,
         }
     }
 
@@ -2474,6 +2560,7 @@ impl StandardCredentialManagementService {
             team_repo: None,
             own_mcp_listing: std::sync::OnceLock::new(),
             approval_policies: std::sync::OnceLock::new(),
+            person_tiers: None,
         }
     }
 
@@ -2518,6 +2605,57 @@ impl StandardCredentialManagementService {
     pub fn with_team_repo(mut self, repo: Arc<dyn crate::domain::team::TeamRepository>) -> Self {
         self.team_repo = Some(repo);
         self
+    }
+
+    /// Hold each new credential and OAuth connection to its person's tier
+    /// (ADR-078 SD5), read from `tiers` when it is created.
+    pub fn with_person_tiers(mut self, tiers: Arc<dyn PersonTiers>) -> Self {
+        self.person_tiers = Some(tiers);
+        self
+    }
+
+    /// ADR-078 SD5: refuse a new credential (`connection_to` `None`) or a
+    /// new OAuth connection to `connection_to` that the person's tier does
+    /// not allow, before anything is written. Only a person's own tenant
+    /// (`u-{hex}`) is held to a person's tier; any other tenant, and a node
+    /// with no tier source, is not limited here. A tier that cannot be read
+    /// refuses the request rather than guess one.
+    async fn hold_to_tier(
+        &self,
+        owner_user_id: &str,
+        tenant_id: &TenantId,
+        connection_to: Option<&CredentialProvider>,
+    ) -> anyhow::Result<()> {
+        let Some(tiers) = self.person_tiers.as_deref() else {
+            return Ok(());
+        };
+        let Some(tier) = tier_of_personal_tenant(tiers, tenant_id).await? else {
+            return Ok(());
+        };
+        let limits = credential_tier_limits(&tier);
+        let held = self.repo.find_by_owner(tenant_id, owner_user_id).await?;
+        let Some(provider) = connection_to else {
+            let count = held.iter().filter(|b| holds_a_credential(b)).count();
+            if let Some(limit) = limits.credentials.filter(|limit| count >= *limit) {
+                return tier_refusal(format!(
+                    "the {tier:?} plan holds at most {limit} credentials; revoke one or upgrade to store another"
+                ));
+            }
+            return Ok(());
+        };
+        if !may_connect(&limits, provider) {
+            let allowed = limits.connection_providers.unwrap_or_default().join(" or ");
+            return tier_refusal(format!(
+                "the {tier:?} plan connects only {allowed}; '{provider}' is not one of them"
+            ));
+        }
+        let count = held.iter().filter(|b| holds_a_connection(b)).count();
+        if let Some(limit) = limits.connections.filter(|limit| count >= *limit) {
+            return tier_refusal(format!(
+                "the {tier:?} plan holds at most {limit} OAuth connections; disconnect one or upgrade to connect another"
+            ));
+        }
+        Ok(())
     }
 
     /// AEGIS ADR-137 R10 (own-servers-antifragile (e)): the standing
@@ -3515,6 +3653,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
         // Carbon Forge ADR-0198, Update of 2026-10-21, R3 step 1: a binding
         // stored for a former name is stored for its server.
         let provider = self.current_provider(provider);
+        // ADR-078 SD5: the person's tier caps how many credentials they hold.
+        self.hold_to_tier(&owner_user_id, &tenant_id, None).await?;
         // A remote server's token is grounded before anything is written:
         // a token whose reach is unknown is never stored (ADR-132 (7a) S2).
         let reach = self
@@ -4101,6 +4241,11 @@ impl CredentialManagementService for StandardCredentialManagementService {
         {
             return Err(CredentialError::RedirectUriNotAllowlisted.into());
         }
+
+        // ADR-078 SD5: the person's tier caps their connections, and Free's
+        // providers, before a pending binding is written.
+        self.hold_to_tier(owner_user_id, tenant_id, Some(&provider))
+            .await?;
 
         // Generate a cryptographically random state token using two UUIDs concatenated.
         let state = format!(
@@ -5153,5 +5298,316 @@ mod execution_token_tests {
             .delete_execution_token(&tenant, "the-person", run)
             .await
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tier_limit_tests {
+    //! ADR-078 SD5 (DEC-78 clause 5, aegis-architecture ITEM-103): a
+    //! person's credentials and OAuth connections are held to their tier
+    //! when one is created. Free holds 3 credentials and 1 connection, to
+    //! GitHub or Google; Pro 25 and 5.
+    use super::*;
+    use crate::application::person_tier::{PersonTierError, PersonTiers};
+    use crate::domain::credential::{CredentialGrant, GrantTarget, OAuthPendingState};
+    use crate::domain::iam::ZaruTier;
+    use crate::domain::secrets::{DomainDynamicSecret, SecretStore, SecretsError};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    const PERSON: &str = "5a5a5a5a-0000-4000-8000-00000000000c";
+    const REDIRECT: &str = "https://myzaru.example.test/oauth/callback";
+
+    /// Every person is of this tier.
+    struct Tier(ZaruTier);
+
+    #[async_trait]
+    impl PersonTiers for Tier {
+        async fn tier_of(&self, _: &str) -> Result<ZaruTier, PersonTierError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// The bindings, kept in memory and found by owner.
+    #[derive(Default)]
+    struct Bindings(Mutex<Vec<UserCredentialBinding>>);
+
+    #[async_trait]
+    impl CredentialBindingRepository for Bindings {
+        async fn save(&self, binding: &UserCredentialBinding) -> anyhow::Result<()> {
+            let mut all = self.0.lock().unwrap();
+            all.retain(|b| b.id != binding.id);
+            all.push(binding.clone());
+            Ok(())
+        }
+        async fn find_by_id(
+            &self,
+            id: &CredentialBindingId,
+        ) -> anyhow::Result<Option<UserCredentialBinding>> {
+            Ok(self.0.lock().unwrap().iter().find(|b| &b.id == id).cloned())
+        }
+        async fn find_by_owner(
+            &self,
+            tenant_id: &TenantId,
+            owner_user_id: &str,
+        ) -> anyhow::Result<Vec<UserCredentialBinding>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|b| &b.tenant_id == tenant_id && b.owner_user_id == owner_user_id)
+                .cloned()
+                .collect())
+        }
+        async fn find_active_grants_for_target(
+            &self,
+            _: &TenantId,
+            _: &str,
+            _: &CredentialProvider,
+            _: &GrantTarget,
+        ) -> anyhow::Result<Vec<CredentialGrant>> {
+            Ok(Vec::new())
+        }
+        async fn delete(&self, id: &CredentialBindingId) -> anyhow::Result<()> {
+            self.0.lock().unwrap().retain(|b| &b.id != id);
+            Ok(())
+        }
+        async fn save_oauth_state(
+            &self,
+            _: &str,
+            _: &CredentialBindingId,
+            _: &str,
+            _: &str,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn find_oauth_state(&self, _: &str) -> anyhow::Result<Option<OAuthPendingState>> {
+            Ok(None)
+        }
+        async fn delete_oauth_state(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn delete_expired_oauth_states(
+            &self,
+            _: chrono::DateTime<Utc>,
+        ) -> anyhow::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    /// A KV store that keeps what is written.
+    #[derive(Default)]
+    struct Kv(Mutex<HashMap<String, HashMap<String, SensitiveString>>>);
+
+    #[async_trait]
+    impl SecretStore for Kv {
+        async fn read(
+            &self,
+            engine: &str,
+            path: &str,
+        ) -> Result<HashMap<String, SensitiveString>, SecretsError> {
+            let key = format!("{engine}/{path}");
+            self.0
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .ok_or(SecretsError::SecretNotFound { path: key })
+        }
+        async fn write(
+            &self,
+            engine: &str,
+            path: &str,
+            secret: HashMap<String, SensitiveString>,
+        ) -> Result<(), SecretsError> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(format!("{engine}/{path}"), secret);
+            Ok(())
+        }
+        async fn delete(&self, engine: &str, path: &str) -> Result<(), SecretsError> {
+            self.0.lock().unwrap().remove(&format!("{engine}/{path}"));
+            Ok(())
+        }
+        async fn generate_dynamic(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<DomainDynamicSecret, SecretsError> {
+            Err(SecretsError::DynamicSecretError("not kept".into()))
+        }
+        async fn renew_lease(&self, _: &str, _: Duration) -> Result<Duration, SecretsError> {
+            Err(SecretsError::DynamicSecretError("not kept".into()))
+        }
+        async fn revoke_lease(&self, _: &str) -> Result<(), SecretsError> {
+            Ok(())
+        }
+        async fn transit_sign(&self, _: &str, _: &[u8]) -> Result<String, SecretsError> {
+            Err(SecretsError::TransitError("not kept".into()))
+        }
+        async fn transit_verify(&self, _: &str, _: &[u8], _: &str) -> Result<bool, SecretsError> {
+            Err(SecretsError::TransitError("not kept".into()))
+        }
+        async fn transit_encrypt(&self, _: &str, _: &[u8]) -> Result<String, SecretsError> {
+            Err(SecretsError::TransitError("not kept".into()))
+        }
+        async fn transit_decrypt(&self, _: &str, _: &str) -> Result<Vec<u8>, SecretsError> {
+            Err(SecretsError::TransitError("not kept".into()))
+        }
+    }
+
+    fn tenant() -> TenantId {
+        TenantId::for_consumer_user(PERSON).expect("a person's own tenant")
+    }
+
+    /// The service over `bindings`, every person of `tier`, with GitHub,
+    /// Google and Slack configured for OAuth.
+    fn service(tier: ZaruTier, bindings: Arc<Bindings>) -> StandardCredentialManagementService {
+        let event_bus = Arc::new(EventBus::new(16));
+        let secrets = Arc::new(SecretsManager::from_store(
+            Arc::new(Kv::default()),
+            event_bus.clone(),
+        ));
+        let mut registry = OAuthProviderRegistry::new();
+        for name in ["github", "google", "slack"] {
+            registry.insert(
+                CredentialProvider::new(name),
+                OAuthProviderConfig {
+                    authorization_url: SensitiveUrl::new(format!(
+                        "https://{name}.example.test/authorize"
+                    )),
+                    token_url: SensitiveUrl::new(format!("https://{name}.example.test/token")),
+                    client_id: "the-client".to_string(),
+                    client_secret: None,
+                    redirect_uri_allowlist: vec![REDIRECT.to_string()],
+                    scopes: Vec::new(),
+                    extra_authorization_params: BTreeMap::new(),
+                    display_name: None,
+                },
+            );
+        }
+        StandardCredentialManagementService::new(bindings, secrets, event_bus, Arc::new(registry))
+            .with_person_tiers(Arc::new(Tier(tier)))
+    }
+
+    async fn store(
+        service: &StandardCredentialManagementService,
+        n: usize,
+    ) -> anyhow::Result<CredentialBindingId> {
+        service
+            .store_api_key(StoreApiKeyCommand {
+                owner_user_id: PERSON.to_string(),
+                tenant_id: tenant(),
+                provider: CredentialProvider::new("openai"),
+                label: format!("key {n}"),
+                scope: CredentialScope::Personal,
+                api_key_value: SensitiveString::new(format!("sk-test-{n}")),
+                credential_type: CredentialType::Secret,
+            })
+            .await
+    }
+
+    async fn connect(
+        service: &StandardCredentialManagementService,
+        provider: &str,
+    ) -> anyhow::Result<OAuthInitiation> {
+        service
+            .initiate_oauth_connection(
+                PERSON,
+                &tenant(),
+                CredentialProvider::new(provider),
+                REDIRECT.to_string(),
+            )
+            .await
+    }
+
+    /// A completed connection: every pending OAuth binding made active, as
+    /// the callback leaves it.
+    fn complete_pending(bindings: &Bindings) {
+        for b in bindings.0.lock().unwrap().iter_mut() {
+            if b.status == CredentialStatus::PendingOAuth {
+                b.status = CredentialStatus::Active;
+            }
+        }
+    }
+
+    fn is_tier_limit(e: &anyhow::Error) -> bool {
+        matches!(
+            e.downcast_ref::<CredentialError>(),
+            Some(CredentialError::TierLimit(_))
+        )
+    }
+
+    #[tokio::test]
+    async fn a_free_persons_fourth_credential_is_refused_and_nothing_is_stored() {
+        let bindings = Arc::new(Bindings::default());
+        let service = service(ZaruTier::Free, bindings.clone());
+        for n in 1..=3 {
+            store(&service, n)
+                .await
+                .expect("Free holds three credentials");
+        }
+        let fourth = store(&service, 4)
+            .await
+            .expect_err("a fourth credential on Free was stored");
+        assert!(is_tier_limit(&fourth), "not the tier refusal: {fourth}");
+        assert_eq!(bindings.0.lock().unwrap().len(), 3, "the fourth was stored");
+    }
+
+    #[tokio::test]
+    async fn a_pro_persons_fourth_credential_is_stored() {
+        let bindings = Arc::new(Bindings::default());
+        let service = service(ZaruTier::Pro, bindings.clone());
+        for n in 1..=4 {
+            store(&service, n)
+                .await
+                .expect("Pro holds a fourth credential");
+        }
+        assert_eq!(bindings.0.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_free_persons_second_connection_is_refused() {
+        let bindings = Arc::new(Bindings::default());
+        let service = service(ZaruTier::Free, bindings.clone());
+        connect(&service, "github")
+            .await
+            .expect("Free connects GitHub");
+        complete_pending(&bindings);
+        let second = connect(&service, "google")
+            .await
+            .expect_err("a second connection on Free was started");
+        assert!(is_tier_limit(&second), "not the tier refusal: {second}");
+        assert_eq!(bindings.0.lock().unwrap().len(), 1, "a second was started");
+    }
+
+    #[tokio::test]
+    async fn a_free_person_connects_only_github_or_google() {
+        let bindings = Arc::new(Bindings::default());
+        let service = service(ZaruTier::Free, bindings.clone());
+        let slack = connect(&service, "slack")
+            .await
+            .expect_err("Free connected Slack");
+        assert!(is_tier_limit(&slack), "not the tier refusal: {slack}");
+        assert!(
+            bindings.0.lock().unwrap().is_empty(),
+            "a Slack connection was started"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pro_persons_second_connection_is_started() {
+        let bindings = Arc::new(Bindings::default());
+        let service = service(ZaruTier::Pro, bindings.clone());
+        connect(&service, "github")
+            .await
+            .expect("Pro connects GitHub");
+        complete_pending(&bindings);
+        connect(&service, "slack")
+            .await
+            .expect("Pro connects a second provider");
+        assert_eq!(bindings.0.lock().unwrap().len(), 2);
     }
 }

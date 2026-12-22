@@ -2684,6 +2684,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     oauth_providers,
                 )
                 .with_membership_repo(memberships)
+                // ADR-078 SD5: each new credential and OAuth connection is
+                // held to its person's tier, read from the database.
+                .with_person_tiers(daemon_person_tiers(pool))
                 // A run's use of a binding's value is recorded in
                 // admin_audit_log (AEGIS ADR-150 V5, V7).
                 .with_vault_audit(Arc::new(
