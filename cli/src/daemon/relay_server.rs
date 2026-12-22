@@ -38,6 +38,9 @@ use std::future::Future;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tonic::transport::server::TcpIncoming;
+use tonic::transport::ServerTlsConfig;
+
+use aegis_orchestrator_core::infrastructure::cluster::cluster_tls::network_server_tls;
 
 /// Run the relay-coordinator boot path: initialize the cluster gRPC server
 /// (NodeClusterService with edge + IssueEnrollmentToken capabilities) and
@@ -131,14 +134,18 @@ pub async fn run_relay_coordinator(
         format!("Failed to bind the relay's cluster gRPC server to {cluster_addr}")
     })?;
     let readiness = relay_readiness(&pool);
+    let tls = relay_cluster_tls(&config)?;
+    let tls_enabled = tls.is_some();
     let server_handle = tokio::spawn(async move {
         info!(
             address = %cluster_addr,
+            tls = tls_enabled,
             "RelayCoordinator gRPC server listening on {cluster_grpc_port}"
         );
         if let Err(e) = serve_relay_cluster(
             listener,
             handler,
+            tls,
             readiness,
             RELAY_READINESS_INTERVAL,
             std::future::pending(),
@@ -485,19 +492,40 @@ pub(crate) fn relay_readiness(pool: &PgPool) -> Vec<ReadinessCheck> {
 /// runs every 10 s.
 const RELAY_READINESS_INTERVAL: Duration = Duration::from_secs(10);
 
+/// The TLS the relay's cluster listener serves under: `spec.network.tls`'s
+/// pair when it is set, so a relay bound beyond loopback on the strength of
+/// `tls` (ADR-059 CLAUSE-1033) is not plaintext (aegis-architecture
+/// ITEM-191); `None` without it.
+pub(crate) fn relay_cluster_tls(config: &NodeConfigManifest) -> Result<Option<ServerTlsConfig>> {
+    network_server_tls(
+        config
+            .spec
+            .network
+            .as_ref()
+            .and_then(|network| network.tls.as_ref()),
+    )
+    .context("loading the relay's spec.network.tls")
+}
+
 /// Serve the relay's cluster gRPC server on `listener` until `shutdown`,
-/// re-evaluating `readiness` every `readiness_interval`.
+/// under `tls` when given, re-evaluating `readiness` every
+/// `readiness_interval`.
 pub(crate) async fn serve_relay_cluster(
     listener: TcpListener,
     handler: NodeClusterServiceHandler,
+    tls: Option<ServerTlsConfig>,
     readiness: Vec<ReadinessCheck>,
     readiness_interval: Duration,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), tonic::transport::Error> {
+    let mut builder = tonic::transport::Server::builder();
+    if let Some(tls) = tls {
+        builder = builder.tls_config(tls)?;
+    }
     let cluster_server = NodeClusterServiceServer::new(handler);
     let (health, health_server) = GrpcHealth::new(&[service_name(&cluster_server)]).await;
     let monitor = health.spawn_monitor(readiness, readiness_interval);
-    let result = tonic::transport::Server::builder()
+    let result = builder
         .add_service(health_server)
         .add_service(cluster_server)
         .serve_with_incoming_shutdown(
@@ -526,7 +554,7 @@ mod tests {
     };
     use aegis_orchestrator_core::presentation::grpc::health::{readiness_check, ReadinessCheck};
     use sqlx::postgres::{PgPool, PgPoolOptions};
-    use tonic::transport::Channel;
+    use tonic::transport::{Certificate, Channel, ClientTlsConfig};
 
     use super::{build_relay_cluster, relay_readiness, serve_relay_cluster, RelayCluster};
 
@@ -620,6 +648,140 @@ spec:
         assert_eq!(super::relay_bind_address(&config), "127.0.0.1");
     }
 
+    /// A test CA and the leaf it signed for 127.0.0.1 (both valid to 2126),
+    /// standing in for an operator's `spec.network.tls` pair.
+    const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBpDCCAUmgAwIBAgIURwmkUZLvxNfZOHacuuKfVWlvjEIwCgYIKoZIzj0EAwIw
+HjEcMBoGA1UEAwwTYWVnaXMtcmVsYXktdGVzdC1jYTAgFw0yNjEyMjIxODU3NDVa
+GA8yMTI2MTEyODE4NTc0NVowHjEcMBoGA1UEAwwTYWVnaXMtcmVsYXktdGVzdC1j
+YTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABFoA03jjN3Xx+cowP675CNSKLPpm
+NF9c9H+bYjBfj8mPZNmKVFjTIKs2OpOHrJIT81GKQERFL73xmGesMiJsBZ6jYzBh
+MB0GA1UdDgQWBBQ9Rgrelztf5kD8nQsxPFjf3yrBITAfBgNVHSMEGDAWgBQ9Rgre
+lztf5kD8nQsxPFjf3yrBITAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIB
+BjAKBggqhkjOPQQDAgNJADBGAiEAoJ3kM1uUezzHUiv25VZ+p9O86pcZaWe5hA06
+Lgt2GZcCIQDIbLau7xmMhz3DZWzAy8rJhK4hJTeWBkfIUNiuatRLBw==
+-----END CERTIFICATE-----
+";
+    const TEST_LEAF_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBxDCCAWugAwIBAgIUXerC9vXbC1O5IyuIM/aRtdQvIZswCgYIKoZIzj0EAwIw
+HjEcMBoGA1UEAwwTYWVnaXMtcmVsYXktdGVzdC1jYTAgFw0yNjEyMjIxODU3NDVa
+GA8yMTI2MTEyODE4NTc0NVowGzEZMBcGA1UEAwwQYWVnaXMtcmVsYXktdGVzdDBZ
+MBMGByqGSM49AgEGCCqGSM49AwEHA0IABMn3HNWSz+3hqyoFWrqcfYBVsYpBXna9
+0PnLwDYohYzjL5E0XF4FK/jGQH19HzCsC2tDXN7bOXkoGjDzohiIXI+jgYcwgYQw
+DwYDVR0RBAgwBocEfwAAATAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDAT
+BgNVHSUEDDAKBggrBgEFBQcDATAdBgNVHQ4EFgQU7cvGBPuuOTtriUWL0P2NRSCa
+528wHwYDVR0jBBgwFoAUPUYK3pc7X+ZA/J0LMTxY398qwSEwCgYIKoZIzj0EAwID
+RwAwRAIgCW7Wu0v9FXPiW5m4OP8j0n6SqPg/U5h2PgG/2QVcomICIGhf05kU2ZM7
+wyuNPyJP8AU+FXS6uN9BM81Ds2lhhR8Y
+-----END CERTIFICATE-----
+";
+    const TEST_LEAF_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgytSfRdqJxLnFVisR
+RIm5Yx3QvimYUfZa3yaZJ+QThFihRANCAATJ9xzVks/t4asqBVq6nH2AVbGKQV52
+vdD5y8A2KIWM4y+RNFxeBSv4xkB9fR8wrAtrQ1ze2zl5KBow86IYiFyP
+-----END PRIVATE KEY-----
+";
+
+    /// aegis-architecture ITEM-191 (ADR-059 CLAUSE-1033): with
+    /// `spec.network.tls` set, the relay's cluster listener serves TLS with
+    /// that certificate. A client trusting its CA is served over https, and a
+    /// plaintext client is not. The listener used to serve plaintext
+    /// whatever `tls` said.
+    #[tokio::test]
+    async fn the_relays_cluster_listener_serves_tls_when_network_tls_is_set() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let cert_path = dir.path().join("relay.crt");
+        let key_path = dir.path().join("relay.key");
+        std::fs::write(&cert_path, TEST_LEAF_PEM).expect("write the certificate");
+        std::fs::write(&key_path, TEST_LEAF_KEY_PEM).expect("write the key");
+        let yaml = format!(
+            r#"
+apiVersion: 100monkeys.ai/v1
+kind: NodeConfig
+metadata:
+  name: "aegis-relay-coordinator-1"
+  version: "1.0.0"
+spec:
+  node:
+    id: "aegis-relay-coordinator-1"
+    type: "orchestrator"
+  cluster:
+    role: "relay-coordinator"
+    cluster_grpc_port: 50056
+    ingress:
+      public_endpoint: "https://relay.myzaru.com"
+  network:
+    bind_address: "0.0.0.0"
+    tls:
+      cert_path: "{}"
+      key_path: "{}"
+"#,
+            cert_path.display(),
+            key_path.display()
+        );
+        let config: NodeConfigManifest =
+            serde_yaml::from_str(&yaml).expect("the relay manifest parses");
+        let tls = super::relay_cluster_tls(&config)
+            .expect("the relay's spec.network.tls pair loads")
+            .expect("spec.network.tls is set, so the cluster listener serves TLS");
+
+        let pool = unreachable_pool();
+        let secrets_manager = SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(EventBus::new(16)),
+        );
+        let RelayCluster { handler, .. } =
+            build_relay_cluster(&config, &pool, &secrets_manager, &None, "127.0.0.1:0");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind an ephemeral loopback port");
+        let addr = listener.local_addr().expect("local_addr");
+        let (_shutdown, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(serve_relay_cluster(
+            listener,
+            handler,
+            Some(tls),
+            relay_readiness(&pool),
+            Duration::from_millis(25),
+            async {
+                let _ = rx.await;
+            },
+        ));
+
+        let channel = Channel::from_shared(format!("https://{addr}"))
+            .expect("valid URI")
+            .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(TEST_CA_PEM)))
+            .expect("client TLS")
+            .connect()
+            .await
+            .expect("a client trusting the relay's CA connects over TLS");
+        wait_for_status(
+            &mut HealthClient::new(channel),
+            OVERALL,
+            ServingStatus::Serving,
+        )
+        .await
+        .expect("the relay answers over TLS");
+
+        let plaintext_served = match Channel::from_shared(format!("http://{addr}"))
+            .expect("valid URI")
+            .connect()
+            .await
+        {
+            Err(_) => false,
+            Ok(channel) => HealthClient::new(channel)
+                .check(HealthCheckRequest {
+                    service: String::new(),
+                })
+                .await
+                .is_ok(),
+        };
+        assert!(
+            !plaintext_served,
+            "a relay with spec.network.tls must not serve a plaintext client"
+        );
+    }
+
     /// A pool that never connects until used, to a host under the reserved
     /// `.invalid` domain: every query fails at once.
     fn unreachable_pool() -> PgPool {
@@ -652,6 +814,7 @@ spec:
         tokio::spawn(serve_relay_cluster(
             listener,
             handler,
+            None,
             readiness,
             Duration::from_millis(25),
             async {

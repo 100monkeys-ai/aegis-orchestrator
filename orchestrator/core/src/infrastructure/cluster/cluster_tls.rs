@@ -66,6 +66,31 @@ impl ClusterTls {
     }
 }
 
+/// The server side of a node's own listener under `spec.network.tls`: present
+/// the configured certificate and key. No client certificate is asked for:
+/// the relay's edge daemons and callers authenticate with their own tokens
+/// on the channel (aegis-architecture ITEM-191). `None` when the block is
+/// absent; an unreadable pair is an error, so the listener never falls back
+/// to plaintext.
+pub fn network_server_tls(
+    config: Option<&crate::domain::node_config::TlsConfig>,
+) -> Result<Option<ServerTlsConfig>> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    // As in `ClusterTls::load`: two rustls providers are in the build, so one
+    // is installed for the process; losing the race to another installer is
+    // fine.
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let read = |path: &str, what: &str| {
+        std::fs::read(path).with_context(|| format!("reading spec.network.tls {what} at {path}"))
+    };
+    Ok(Some(ServerTlsConfig::new().identity(Identity::from_pem(
+        read(&config.cert_path, "certificate")?,
+        read(&config.key_path, "private key")?,
+    ))))
+}
+
 /// The URI to dial `address` (`host:port`, or a full URI) at: `https://`
 /// under TLS, `http://` without. A plaintext URI under TLS is refused rather
 /// than dialled in the clear.
