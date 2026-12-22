@@ -240,8 +240,9 @@ pub struct ExecutionInput {
     pub workspace_volume_id: Option<crate::domain::shared_kernel::VolumeId>,
     /// Mount path for the workspace volume. Defaults to /workspace.
     pub workspace_volume_mount_path: Option<std::path::PathBuf>,
-    /// NFS remote path for the workspace volume in SeaweedFS.
-    /// When set, used directly for NFS registration instead of constructing a path.
+    /// Storage path of the workspace volume: its volume record's own, which
+    /// the start resolves once it has checked the record as the run's
+    /// (AEGIS ITEM-176). A caller's value is never taken.
     pub workspace_remote_path: Option<String>,
     /// Workflow execution UUID that owns the workspace volume. When set,
     /// `persist_external_volume` uses `VolumeOwnership::WorkflowExecution` instead

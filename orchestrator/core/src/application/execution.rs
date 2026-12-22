@@ -1791,6 +1791,39 @@ mod tests {
         pub(super) volumes: HashMap<VolumeId, Volume>,
     }
 
+    /// The workspace volumes the worker provisioned (CreateWorkspaceVolume)
+    /// for the workflow executions `workflow_step_input` names, by id. Every
+    /// `TestVolumeService` answers them after its own volumes, as the volume
+    /// repository answers every replica: an agent state mounts only a
+    /// recorded workspace of its own run (AEGIS ITEM-176). Each id is fresh,
+    /// so tests running at once never share one.
+    static PROVISIONED_WORKSPACES: Mutex<Option<HashMap<VolumeId, Volume>>> = Mutex::new(None);
+
+    /// Record `volume_id` as the workspace the worker provisioned for
+    /// `workflow_execution_id` in the consumer tenant, at the storage path
+    /// CreateWorkspaceVolume answers for it.
+    fn provision_workspace(volume_id: VolumeId, workflow_execution_id: uuid::Uuid) {
+        let tenant_id = CoreTenantId::consumer();
+        let mut volume = Volume::new(
+            format!("workspace-{workflow_execution_id}"),
+            tenant_id.clone(),
+            StorageClass::ephemeral_hours(1),
+            VolumeBackend::SeaweedFS {
+                filer_endpoint: FilerEndpoint::new("http://localhost:8888").unwrap(),
+                remote_path: format!("/aegis/volumes/{tenant_id}/{volume_id}"),
+            },
+            256 * 1024 * 1024,
+            VolumeOwnership::workflow(workflow_execution_id),
+        )
+        .unwrap();
+        volume.id = volume_id;
+        PROVISIONED_WORKSPACES
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(volume_id, volume);
+    }
+
     #[async_trait]
     impl VolumeService for TestVolumeService {
         async fn create_volume(
@@ -1808,6 +1841,13 @@ mod tests {
             self.volumes
                 .get(&id)
                 .cloned()
+                .or_else(|| {
+                    PROVISIONED_WORKSPACES
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|provisioned| provisioned.get(&id).cloned())
+                })
                 .ok_or_else(|| anyhow!("volume {id} not found"))
         }
 
@@ -3259,10 +3299,14 @@ mod tests {
         (service, runtime, nfs_gateway)
     }
 
+    /// The input the worker sends for an Agent state of the workflow
+    /// execution `workflow_execution_id`, whose workspace it provisioned as
+    /// `workspace_volume_id`.
     fn workflow_step_input(
         workspace_volume_id: VolumeId,
         workflow_execution_id: uuid::Uuid,
     ) -> ExecutionInput {
+        provision_workspace(workspace_volume_id, workflow_execution_id);
         ExecutionInput {
             intent: Some("write the code".to_string()),
             input: serde_json::json!({
@@ -3311,6 +3355,144 @@ mod tests {
             format!("/aegis/volumes/zaru-consumer/{workspace}")
         );
         assert_eq!(spawned.workflow_execution_id, Some(workflow_execution_id));
+    }
+
+    /// AEGIS ITEM-176: an Agent state's workspace is mounted, and registered
+    /// with the gateway, at its volume record's own storage path; a path its
+    /// request names (the run's blackboard reaches it) is never taken.
+    #[tokio::test]
+    async fn a_workflow_workspace_is_mounted_at_its_records_path_never_the_requests() {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("executor", None, None);
+        let (service, runtime, gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+
+        let workspace = VolumeId::new();
+        let mut input = workflow_step_input(workspace, uuid::Uuid::new_v4());
+        input.workspace_remote_path = Some("/aegis/volumes".to_string());
+        service
+            .start_execution(agent.id, input, "test-ctx".to_string(), None)
+            .await
+            .unwrap();
+
+        let record_path = format!("/aegis/volumes/zaru-consumer/{workspace}");
+        let spawned = wait_for_spawn(runtime.as_ref()).await;
+        assert_eq!(spawned.volumes[0].remote_path, record_path);
+        assert_eq!(
+            gw.volume_registry()
+                .lookup(workspace)
+                .map(|context| context.remote_path),
+            Some(record_path)
+        );
+    }
+
+    /// A workspace volume record of the consumer tenant's or another's,
+    /// owned as `ownership`, at a storage path no run of the consumer
+    /// tenant may reach.
+    fn foreign_workspace(tenant_id: &CoreTenantId, ownership: VolumeOwnership) -> Volume {
+        Volume::new(
+            "workspace".to_string(),
+            tenant_id.clone(),
+            StorageClass::ephemeral_hours(1),
+            VolumeBackend::SeaweedFS {
+                filer_endpoint: FilerEndpoint::new("http://localhost:8888").unwrap(),
+                remote_path: "/aegis/volumes/other-tenant/theirs".to_string(),
+            },
+            1024 * 1024,
+            ownership,
+        )
+        .unwrap()
+    }
+
+    /// AEGIS ITEM-176: an Agent state of the consumer tenant's workflow
+    /// execution `workflow_execution_id`, started with the workspace volume
+    /// `workspace`, is refused before anything is registered with the
+    /// gateway or spawned.
+    async fn assert_workspace_refused(
+        volumes: HashMap<VolumeId, Volume>,
+        workspace: VolumeId,
+        workflow_execution_id: uuid::Uuid,
+    ) {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("executor", None, None);
+        let (service, runtime, gw) =
+            workspace_mount_service(&tenant_id, &[&agent], volumes, &[]).await;
+        let input = ExecutionInput {
+            intent: Some("write the code".to_string()),
+            input: serde_json::json!({
+                "tenant_id": "zaru-consumer",
+                "workflow_input": "Compute it",
+            }),
+            workspace_volume_id: Some(workspace),
+            workspace_volume_mount_path: Some(PathBuf::from("/workspace")),
+            workspace_remote_path: Some("/aegis/volumes".to_string()),
+            workflow_execution_id: Some(workflow_execution_id),
+            attachments: Vec::new(),
+        };
+
+        let refused = service
+            .start_execution(agent.id, input, "test-ctx".to_string(), None)
+            .await
+            .expect_err("a workspace volume that is not the run's is refused");
+
+        assert!(
+            refused.to_string().contains("is not this run's"),
+            "refusal: {refused}"
+        );
+        assert!(
+            gw.volume_registry().lookup(workspace).is_none(),
+            "the volume was registered with the gateway"
+        );
+        assert!(
+            runtime.spawned.lock().unwrap().is_empty(),
+            "an agent container was spawned"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_workspace_volume_of_another_tenant_is_refused() {
+        let workflow_execution_id = uuid::Uuid::new_v4();
+        let other = CoreTenantId::for_consumer_user("item-176-other").unwrap();
+        let theirs = foreign_workspace(&other, VolumeOwnership::workflow(workflow_execution_id));
+        assert_workspace_refused(
+            HashMap::from([(theirs.id, theirs.clone())]),
+            theirs.id,
+            workflow_execution_id,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_workspace_volume_of_another_run_is_refused() {
+        let theirs = foreign_workspace(
+            &CoreTenantId::consumer(),
+            VolumeOwnership::workflow(uuid::Uuid::new_v4()),
+        );
+        assert_workspace_refused(
+            HashMap::from([(theirs.id, theirs.clone())]),
+            theirs.id,
+            uuid::Uuid::new_v4(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_volume_of_one_execution_is_refused_as_a_workspace() {
+        let theirs = foreign_workspace(
+            &CoreTenantId::consumer(),
+            VolumeOwnership::execution(ExecutionId::new()),
+        );
+        assert_workspace_refused(
+            HashMap::from([(theirs.id, theirs.clone())]),
+            theirs.id,
+            uuid::Uuid::new_v4(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_unrecorded_workspace_volume_is_refused() {
+        assert_workspace_refused(HashMap::new(), VolumeId::new(), uuid::Uuid::new_v4()).await;
     }
 
     fn caller(sub: &str, identity_kind: crate::domain::iam::IdentityKind) -> UserIdentity {
@@ -3433,6 +3615,8 @@ mod tests {
 
         let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
         input.workflow_execution_id = None;
+        // A run started on its own has no workflow workspace (AEGIS ITEM-176).
+        input.workspace_volume_id = None;
         let err = service
             .start_execution(
                 agent.id,
@@ -3507,6 +3691,8 @@ mod tests {
         for identity in [Some(&worker), None] {
             let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
             input.workflow_execution_id = None;
+            // A run started on its own has no workflow workspace (AEGIS ITEM-176).
+            input.workspace_volume_id = None;
             let err = service
                 .start_execution(
                     agent.id,
@@ -3688,6 +3874,8 @@ mod tests {
             workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
         let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
         input.workflow_execution_id = None;
+        // A run started on its own has no workflow workspace (AEGIS ITEM-176).
+        input.workspace_volume_id = None;
         let tenant_user = caller(
             "u-tenant",
             crate::domain::iam::IdentityKind::TenantUser {
@@ -3719,6 +3907,8 @@ mod tests {
             workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
         let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
         input.workflow_execution_id = None;
+        // A run started on its own has no workflow workspace (AEGIS ITEM-176).
+        input.workspace_volume_id = None;
 
         let id = service
             .start_execution(
@@ -3809,6 +3999,8 @@ mod tests {
             workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
         let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
         input.workflow_execution_id = None;
+        // A run started on its own has no workflow workspace (AEGIS ITEM-176).
+        input.workspace_volume_id = None;
         let operator = operator_caller();
         let id = service
             .start_execution(
@@ -3845,6 +4037,8 @@ mod tests {
         let service = service.with_workflow_executions(workflows);
         let mut own = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
         own.workflow_execution_id = None;
+        // A run started on its own has no workflow workspace (AEGIS ITEM-176).
+        own.workspace_volume_id = None;
         for input in [
             own,
             workflow_step_input(VolumeId::new(), workflow_execution_id),
@@ -3880,6 +4074,8 @@ mod tests {
         );
         let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
         input.workflow_execution_id = None;
+        // A run started on its own has no workflow workspace (AEGIS ITEM-176).
+        input.workspace_volume_id = None;
         input.input = serde_json::json!({
             "tenant_id": "zaru-consumer",
             "identity_kind": { "Operator": { "aegis_role": "Admin" } },
@@ -10293,6 +10489,18 @@ impl StandardExecutionService {
             }
         }
 
+        // AEGIS ITEM-176: a workflow workspace is the volume record the
+        // request names, refused unless it is this tenant's and this run's,
+        // and mounted at the record's own storage path. A path the request
+        // carries is never taken: a run's blackboard reaches it.
+        input.workspace_remote_path = match input.workspace_volume_id {
+            Some(volume_id) => Some(
+                self.workspace_volume_path(&tenant_id, volume_id, input.workflow_execution_id)
+                    .await?,
+            ),
+            None => None,
+        };
+
         // Extract workspace volume fields before input is consumed by prepare_execution_input.
         let workspace_volume_id = input.workspace_volume_id;
         let workspace_volume_mount_path = input.workspace_volume_mount_path.clone();
@@ -10405,6 +10613,48 @@ impl StandardExecutionService {
             }
         });
         Ok(execution_id)
+    }
+
+    /// The storage path of the workflow workspace `volume_id` an agent state
+    /// is started with (AEGIS ITEM-176): its volume record's own, and only
+    /// when the record is `tenant_id`'s and is the run's, owned by its
+    /// workflow execution, or a persistent volume of the tenant (a
+    /// workflow's declared persistent workspace, ADR-087). Anything else is
+    /// refused before a volume is registered with the gateway or persisted.
+    async fn workspace_volume_path(
+        &self,
+        tenant_id: &TenantId,
+        volume_id: VolumeId,
+        workflow_execution_id: Option<uuid::Uuid>,
+    ) -> Result<String> {
+        let refused = || -> anyhow::Error {
+            ExecutionError::Refused(format!(
+                "the workspace volume {volume_id} is not this run's: an agent state mounts \
+                 only its own workflow execution's workspace or a persistent volume of its tenant"
+            ))
+            .into()
+        };
+        let Ok(volume) = self.volume_service.get_volume(volume_id).await else {
+            return Err(refused());
+        };
+        let the_runs = match &volume.ownership {
+            VolumeOwnership::WorkflowExecution {
+                workflow_execution_id: owner,
+            } => Some(*owner) == workflow_execution_id,
+            VolumeOwnership::Persistent { .. } => true,
+            VolumeOwnership::Execution { .. } => false,
+        };
+        if &volume.tenant_id != tenant_id || !the_runs {
+            return Err(refused());
+        }
+        use crate::domain::volume::VolumeBackend;
+        Ok(match &volume.backend {
+            VolumeBackend::SeaweedFS { remote_path, .. } => remote_path.clone(),
+            VolumeBackend::HostPath { path } => path.to_string_lossy().into_owned(),
+            VolumeBackend::OpenDal { .. } | VolumeBackend::Seal { .. } => {
+                format!("/aegis/volumes/{}/{}", volume.tenant_id, volume.id)
+            }
+        })
     }
 
     /// Ends an execution whose start failed after its record was saved (its
@@ -10767,20 +11017,20 @@ impl StandardExecutionService {
         // volume at the same path is not created for this execution; the
         // workflow's workspace takes its place, so every state of the workflow
         // and its ContainerRun steps see one volume.
-        let workflow_workspace = workspace_volume_id.map(|vol_id| {
+        let workflow_workspace = workspace_volume_id.and_then(|vol_id| {
             let mount_path = workspace_volume_mount_path
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("/workspace"));
-            let remote_path = workspace_remote_path
-                .clone()
-                .unwrap_or_else(|| format!("/aegis/volumes/{}/{}", tenant_id, vol_id));
-            VolumeMount::new(
+            // The volume record's own storage path, which the start resolved
+            // and checked as this run's (AEGIS ITEM-176).
+            let remote_path = workspace_remote_path.clone()?;
+            Some(VolumeMount::new(
                 vol_id,
                 mount_path,
                 AccessMode::ReadWrite,
                 FilerEndpoint::new(self.filer_url()).expect("valid fallback filer endpoint"),
                 remote_path,
-            )
+            ))
         });
         // AEGIS ADR-147 C4: a workflow run's tree, at /workspace in each of
         // its agent states, registered as the run's own volume; a manifest
@@ -10988,8 +11238,9 @@ impl StandardExecutionService {
             }
         }
 
-        // If a workspace volume was provisioned by the workflow orchestrator and passed
-        // in the request, register it with the NFS gateway so fs.* tools can access it.
+        // The workflow's workspace volume, which the start checked as this
+        // run's and whose path is its record's own (AEGIS ITEM-176), is
+        // registered with the NFS gateway so fs.* tools can access it.
         // This volume already exists — we only need to register it, not create it.
         // We also persist a Volume record to the DB so AegisFSAL::authorize() finds it
         // on any replica (HA correctness — the NFS registry is in-memory/node-local).

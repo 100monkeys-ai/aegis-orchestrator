@@ -709,6 +709,15 @@ impl StandardStartWorkflowExecutionUseCase {
         self
     }
 
+    /// Whether a blackboard key names a volume or a storage path a state
+    /// mounts (AEGIS ITEM-176): the run's workspace (`workspace_volume_id`
+    /// and `workspace_volume_id_remote_path`) and every `<name>_volume_id`
+    /// a ContainerRun volume entry resolves through, with its
+    /// `_remote_path`. Only the run itself writes them.
+    fn drives_a_mount(key: &str) -> bool {
+        key.ends_with("_volume_id") || key.ends_with("_remote_path")
+    }
+
     fn normalize_blackboard(
         blackboard: Option<serde_json::Value>,
     ) -> Result<Option<HashMap<String, serde_json::Value>>> {
@@ -719,6 +728,7 @@ impl StandardStartWorkflowExecutionUseCase {
                     Self::RESERVED_BLACKBOARD_KEYS
                         .iter()
                         .any(|reserved| reserved == key)
+                        || Self::drives_a_mount(key)
                 }) {
                     anyhow::bail!("Workflow blackboard overrides contain reserved key '{key}'");
                 }
@@ -2196,6 +2206,33 @@ mod tests {
             .unwrap_err();
 
         assert!(err.to_string().contains("reserved key 'input'"));
+    }
+
+    /// AEGIS ITEM-176: a caller's blackboard never names a volume or a
+    /// storage path a state mounts: the run's workspace keys, and every
+    /// `*_volume_id` and `*_remote_path` key the worker resolves a mount
+    /// from.
+    #[test]
+    fn blackboard_overrides_never_name_a_mount() {
+        for key in [
+            "workspace_volume_id",
+            "workspace_volume_id_remote_path",
+            "data_volume_id",
+            "scratch_remote_path",
+        ] {
+            let overrides = serde_json::Value::Object(serde_json::Map::from_iter([(
+                key.to_string(),
+                json!("/aegis/volumes"),
+            )]));
+            let err = StandardStartWorkflowExecutionUseCase::normalize_blackboard(Some(overrides))
+                .expect_err("a key that drives a mount is reserved");
+            assert!(
+                err.to_string().contains(&format!("reserved key '{key}'")),
+                "{key}: {err}"
+            );
+        }
+        let plain = json!({ "volume_note": "a key that names no mount" });
+        assert!(StandardStartWorkflowExecutionUseCase::normalize_blackboard(Some(plain)).is_ok());
     }
 
     #[tokio::test]

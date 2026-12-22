@@ -613,7 +613,10 @@ impl AegisRuntime for AegisRuntimeService {
                 .filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from)
                 .or_else(|| Some(std::path::PathBuf::from("/workspace"))),
-            workspace_remote_path: req.workspace_remote_path.filter(|s| !s.is_empty()),
+            // The workspace's storage path is its volume record's own, which
+            // the start resolves; the request's is never taken (AEGIS
+            // ITEM-176).
+            workspace_remote_path: None,
             workflow_execution_id: req
                 .workflow_execution_id
                 .as_deref()
