@@ -141,7 +141,9 @@ impl EphemeralRefusal {
                 StimulusRefusal::new(
                     503,
                     "registry_unavailable",
-                    "The stimulus was not accepted: its workflow version could not be registered. Send it again.",
+                    format!(
+                        "The stimulus was not accepted: its workflow version could not be registered: {e}"
+                    ),
                 )
             }
         }

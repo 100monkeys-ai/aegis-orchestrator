@@ -3702,6 +3702,17 @@ mod workflow_run_tests {
                 "The name 'repos/site/ci' belongs to a registered workflow; an inline spec cannot run under it."
                     .to_string(),
             ),
+            // ITEM-1495: the registry's failure is named, never "Send it
+            // again" alone.
+            (
+                EphemeralRefusal::Unavailable(
+                    "Failed to register workflow with Temporal worker: 500 Internal Server Error"
+                        .to_string(),
+                ),
+                "registry_unavailable",
+                "The stimulus was not accepted: its workflow version could not be registered: Failed to register workflow with Temporal worker: 500 Internal Server Error"
+                    .to_string(),
+            ),
         ];
         for (i, (refusal, code, sentence)) in cases.into_iter().enumerate() {
             *h.ephemeral.refuse.lock().unwrap() = Some(refusal);

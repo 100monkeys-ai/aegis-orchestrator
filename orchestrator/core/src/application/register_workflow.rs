@@ -558,12 +558,14 @@ impl EphemeralWorkflowVersions for StandardRegisterWorkflowUseCase {
             .temporal_definition(tenant_id, &workflow, &judge_ids)
             .await
             .map_err(refused)?;
-        self.engine()
-            .await
-            .map_err(|e| unavailable(&e))?
-            .register_workflow(&temporal_definition)
-            .await
-            .map_err(|e| unavailable(&format!("{e:#}")))?;
+        // Stored before the worker is given it (ITEM-1495). The worker keeps
+        // each definition it is given, one per tenant, name and version, even
+        // when the registration fails after it; given first, one failed
+        // attempt left a definition under an id no later attempt has, and the
+        // worker refused every retry. Stored first, a failed store gives the
+        // worker nothing, and the store's own definition row takes the place
+        // of one an earlier attempt left.
+        let engine = self.engine().await.map_err(|e| unavailable(&e))?;
         let stored = repository
             .save_ephemeral_for_tenant(
                 tenant_id,
@@ -578,6 +580,14 @@ impl EphemeralWorkflowVersions for StandardRegisterWorkflowUseCase {
             .map_err(|e| unavailable(&e))?;
         if stored.content_sha256 != content_sha256 {
             return Err(conflict());
+        }
+        // Another attempt stored these bytes first: its definition is the
+        // one held, and a second id for the version is never given out.
+        if stored.workflow.id.to_string() == temporal_definition.workflow_id {
+            engine
+                .register_workflow(&temporal_definition)
+                .await
+                .map_err(|e| unavailable(&format!("{e:#}")))?;
         }
         info!(workflow = %name, version = %version, "Registered an inline spec's ephemeral version");
         Ok(answer(stored.workflow.id))
@@ -2039,5 +2049,107 @@ spec:
             error,
             "The name 'deploy-site' belongs to an inline spec's ephemeral versions; a registered workflow cannot take it."
         );
+    }
+
+    /// The temporal worker's `workflow_definitions` as its unique index
+    /// holds them: one workflow id per tenant, name and version. A
+    /// definition it was given stays when the registration fails after it,
+    /// and a definition under another id for the same version is refused
+    /// with the worker's 500.
+    #[derive(Default)]
+    struct WorkerIndexEngine {
+        held: Mutex<HashMap<(String, String, String), String>>,
+    }
+
+    #[async_trait]
+    impl WorkflowEnginePort for WorkerIndexEngine {
+        async fn register_workflow(&self, definition: &TemporalWorkflowDefinition) -> Result<()> {
+            let key = (
+                definition.tenant_id.clone(),
+                definition.name.clone(),
+                definition.version.clone(),
+            );
+            let mut held = self.held.lock().unwrap();
+            if held
+                .get(&key)
+                .is_some_and(|id| *id != definition.workflow_id)
+            {
+                anyhow::bail!(
+                    "Failed to register workflow with Temporal worker: 500 Internal Server Error - duplicate key value violates unique constraint \"idx_workflow_definitions_scope_unique\""
+                );
+            }
+            held.insert(key, definition.workflow_id.clone());
+            Ok(())
+        }
+
+        async fn start_workflow(
+            &self,
+            _params: crate::application::ports::StartWorkflowParams<'_>,
+        ) -> Result<String> {
+            Ok("unused".to_string())
+        }
+    }
+
+    /// ITEM-1495: an attempt whose store fails leaves nothing with the
+    /// worker, so the same spec sent again registers. Given to the worker
+    /// before the store, a failed attempt left its definition there under
+    /// an id no later attempt has, and the worker refused every retry.
+    #[tokio::test]
+    async fn an_inline_spec_whose_store_failed_registers_when_sent_again() {
+        let engine = Arc::new(WorkerIndexEngine::default());
+        let tenant = TenantId::consumer();
+        let version = sha256_hex(VALID_WORKFLOW_YAML);
+        let failing = StandardRegisterWorkflowUseCase::new(
+            Arc::new(SaveFailRepo),
+            Arc::new(tokio::sync::RwLock::new(Some(
+                engine.clone() as Arc<dyn WorkflowEnginePort>
+            ))),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        );
+        let refused = failing
+            .register_ephemeral(
+                &tenant,
+                &sender("pipeline-run"),
+                VALID_WORKFLOW_YAML,
+                EPHEMERAL_NAME,
+                &version,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, EphemeralRefusal::Unavailable(_)), "{refused:?}");
+
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let service = StandardRegisterWorkflowUseCase::new(
+            repo.clone(),
+            Arc::new(tokio::sync::RwLock::new(Some(
+                engine.clone() as Arc<dyn WorkflowEnginePort>
+            ))),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        );
+        let registered = service
+            .register_ephemeral(
+                &tenant,
+                &sender("pipeline-run"),
+                VALID_WORKFLOW_YAML,
+                EPHEMERAL_NAME,
+                &version,
+            )
+            .await
+            .expect("the same spec sent again registers");
+        let held = engine.held.lock().unwrap().clone();
+        assert_eq!(held.len(), 1);
+        assert_eq!(
+            held.values().next().unwrap(),
+            &registered.workflow_id,
+            "the worker holds the version stored"
+        );
+        let stored = repo
+            .find_ephemeral_for_tenant(&tenant, EPHEMERAL_NAME, &version)
+            .await
+            .unwrap()
+            .expect("the ephemeral version is stored");
+        assert_eq!(stored.workflow.id.to_string(), registered.workflow_id);
     }
 }
