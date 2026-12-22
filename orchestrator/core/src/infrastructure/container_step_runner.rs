@@ -668,10 +668,18 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             // Register each volume with the ContainerRun's execution_id AND the
             // workflow_execution_id. FSAL authorize() matches WorkflowExecution
             // ownership via the volume context lookup — no DB writes needed.
+            // Only a registration of the step's own execution or of its own
+            // run is taken: a volume another run registered on this node,
+            // another tenant's among them, is never the step's (AEGIS
+            // ITEM-176).
             for vm in &config.volumes {
                 if let Ok(uuid) = uuid::Uuid::parse_str(&vm.name) {
                     let volume_id = VolumeId(uuid);
-                    if let Some(existing_ctx) = self.volume_registry.lookup(volume_id) {
+                    if let Some(existing_ctx) = self.volume_registry.registration_for_step(
+                        volume_id,
+                        config.execution_id,
+                        config.workflow_execution_id,
+                    ) {
                         let policy = FsalAccessPolicy {
                             read: vec!["/*".to_string()],
                             write: if vm.read_only {
@@ -766,7 +774,11 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                             }
                         };
 
-                        let existing_ctx = match self.volume_registry.lookup(volume_id) {
+                        let existing_ctx = match self.volume_registry.registration_for_step(
+                            volume_id,
+                            config.execution_id,
+                            config.workflow_execution_id,
+                        ) {
                             Some(ctx) => ctx,
                             None => {
                                 warn!(
@@ -876,7 +888,11 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                                 }
                             };
 
-                            let existing_ctx = self.volume_registry.lookup(volume_id)?;
+                            let existing_ctx = self.volume_registry.registration_for_step(
+                                volume_id,
+                                config.execution_id,
+                                config.workflow_execution_id,
+                            )?;
                             let policy = FsalAccessPolicy {
                                 read: vec!["/*".to_string()],
                                 write: if vm.read_only {

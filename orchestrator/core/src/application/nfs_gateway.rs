@@ -294,6 +294,29 @@ impl NfsVolumeRegistry {
         self.contexts.read().get(&volume_id).cloned()
     }
 
+    /// The newest registration of the volume a container step of
+    /// `execution_id`, in the workflow run `run`, may mount (AEGIS
+    /// ITEM-176): its own execution's, or one its run made. A volume only
+    /// another run registered on this node, another tenant's among them, is
+    /// never the step's.
+    pub fn registration_for_step(
+        &self,
+        volume_id: VolumeId,
+        execution_id: ExecutionId,
+        run: Option<uuid::Uuid>,
+    ) -> Option<NfsVolumeContext> {
+        self.registrations
+            .read()
+            .iter()
+            .filter(|((volume, execution), held)| {
+                *volume == volume_id
+                    && (*execution == execution_id
+                        || (run.is_some() && held.context.workflow_execution_id == run))
+            })
+            .max_by_key(|(_, held)| held.sequence)
+            .map(|(_, held)| held.context.clone())
+    }
+
     /// Whether the execution holds a registration of the volume.
     pub fn holds(&self, volume_id: VolumeId, execution_id: ExecutionId) -> bool {
         self.registrations
@@ -828,6 +851,52 @@ mod tests {
             registry.lookup(repository).map(|ctx| ctx.execution_id),
             Some(coder),
             "the gateway's view of the repository volume does not fall back to the coder after the judge's end"
+        );
+    }
+
+    /// AEGIS ITEM-176: a container step finds only a registration of its
+    /// own execution or of its own workflow run. A volume only another run
+    /// registered on this node, another tenant's among them, is never the
+    /// step's, even when that registration is the volume's newest.
+    #[test]
+    fn a_step_finds_only_its_own_or_its_runs_registration_of_a_volume() {
+        let registry = NfsVolumeRegistry::new();
+        let (theirs, ours) = (VolumeId::new(), VolumeId::new());
+        let (their_run, our_run) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let (their_state, our_state, step) =
+            (ExecutionId::new(), ExecutionId::new(), ExecutionId::new());
+        registry.register(VolumeRegistration {
+            workflow_execution_id: Some(their_run),
+            ..registration(theirs, their_state, "/workspace")
+        });
+        registry.register(VolumeRegistration {
+            workflow_execution_id: Some(our_run),
+            ..registration(ours, our_state, "/workspace")
+        });
+
+        assert!(
+            registry
+                .registration_for_step(theirs, step, Some(our_run))
+                .is_none(),
+            "another run's volume was the step's"
+        );
+        assert!(
+            registry.registration_for_step(theirs, step, None).is_none(),
+            "another run's volume was a step's of no run"
+        );
+        assert_eq!(
+            registry
+                .registration_for_step(ours, step, Some(our_run))
+                .map(|ctx| ctx.workflow_execution_id),
+            Some(Some(our_run))
+        );
+        registry.register(registration(theirs, step, "/mine"));
+        assert_eq!(
+            registry
+                .registration_for_step(theirs, step, Some(our_run))
+                .map(|ctx| ctx.execution_id),
+            Some(step),
+            "the step's own registration"
         );
     }
 
