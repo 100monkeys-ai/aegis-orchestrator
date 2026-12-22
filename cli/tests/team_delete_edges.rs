@@ -26,6 +26,7 @@ use aegis_orchestrator_core::domain::shared_kernel::{NodeId, TenantId};
 use aegis_orchestrator_core::domain::team::{TeamId, TeamRepository};
 use aegis_orchestrator_core::infrastructure::edge::PgEdgeDaemonRepository;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_team::PgTeamRepository;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::PostgresTenantRepository;
 use chrono::{DateTime, Utc};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
@@ -202,6 +203,54 @@ async fn an_enrolment_redeemed_after_its_team_was_deleted_enrols_nothing() {
         "no edge may be enrolled under a deleted tenant"
     );
     assert!(edges.get(&late.node_id).await.unwrap().is_none());
+
+    db.remove().await;
+}
+
+/// DEC-97 clause 7 (CLAUSE-1041): deleting a per-user tenant revokes its
+/// edges exactly as deleting a team does.
+#[tokio::test]
+async fn deleting_a_user_tenant_revokes_its_edges() {
+    use aegis_orchestrator_core::domain::repository::TenantRepository;
+    use aegis_orchestrator_core::domain::tenancy::TenantStatus;
+
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let gone_tenant = "u-d7f8170035d349b6b237c391ccc19035";
+    let kept_tenant = "u-0a1b2c3d4e5f40718293a4b5c6d7e8f9";
+    for t in [gone_tenant, kept_tenant] {
+        sqlx::query(
+            "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
+             VALUES ($1, 'User', 'zaru-consumer', 'tenant-zaru-consumer')",
+        )
+        .bind(t)
+        .execute(&db.pool)
+        .await
+        .expect("insert a user tenant");
+    }
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    let mine = edge_of(gone_tenant);
+    let other = edge_of(kept_tenant);
+    for e in [&mine, &other] {
+        edges.upsert(e).await.expect("enroll an edge");
+    }
+
+    PostgresTenantRepository::new(db.pool.clone())
+        .update_status(
+            &aegis_orchestrator_core::domain::tenant::TenantId::from_string(gone_tenant).unwrap(),
+            &TenantStatus::Deleted,
+        )
+        .await
+        .expect("delete the user tenant");
+
+    assert!(
+        edges.get(&mine.node_id).await.unwrap().is_none(),
+        "a deleted user tenant's edge must be revoked"
+    );
+    assert!(edges.get(&other.node_id).await.unwrap().is_some());
+    // And nothing enrols under it afterwards.
+    assert!(edges.upsert(&edge_of(gone_tenant)).await.is_err());
 
     db.remove().await;
 }

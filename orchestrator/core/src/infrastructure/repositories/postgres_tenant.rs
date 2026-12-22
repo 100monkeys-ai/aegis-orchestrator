@@ -159,6 +159,16 @@ impl TenantRepository for PostgresTenantRepository {
         // A deleted tenant's whole tree in the vault is owed in the same
         // transaction (migration 077).
         if matches!(status, TenantStatus::Deleted) {
+            // DEC-97 clause 7 (CLAUSE-1041; aegis-architecture ITEM-12): a
+            // deleted tenant's edges are revoked in the same transaction.
+            // Their envelopes are verified against these rows' keys and a
+            // held stream re-checks its row (ADR-117 §C), and the edge store
+            // enrols nothing under a deleted tenant.
+            sqlx::query("DELETE FROM edge_daemons WHERE tenant_id = $1")
+                .bind(slug.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
             if let Some((mount, path)) = crate::application::vault_delete_outbox::owned_tree(slug) {
                 super::postgres_vault_delete_queue::enqueue(&mut tx, &mount, &path, true)
                     .await
