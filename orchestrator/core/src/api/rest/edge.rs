@@ -1617,6 +1617,17 @@ mod tests {
             assert!(pipeline.calls.lock().unwrap().is_empty());
         }
     }
+
+    /// ADR-157 Update host-state-from-the-cut-2026-12-22, H4: a step whose
+    /// pinned version is no longer the active one is refused as a conflict,
+    /// and the sentence naming both versions reaches the caller.
+    #[test]
+    fn a_moved_host_state_is_a_conflict() {
+        use crate::application::host_state_service::HostStateError;
+        let e = host_state_error(HostStateError::Moved("v3 is active, not v2".into()));
+        assert_eq!(e.status, StatusCode::CONFLICT.as_u16());
+        assert_eq!(e.message, "v3 is active, not v2");
+    }
 }
 
 // ── Host state (ADR-157 D2) ────────────────────────────────────────────
@@ -1903,6 +1914,9 @@ fn host_state_error(e: crate::application::host_state_service::HostStateError) -
         // ADR-157 Updates, 2026-12-11: the spoke already runs an enrolled
         // daemon.
         E::Enrolled(_) => ApiError::conflict(e.to_string()),
+        // ADR-157 Update host-state-from-the-cut-2026-12-22, H4: another
+        // version became active between the step's registration and its apply.
+        E::Moved(_) => ApiError::conflict(e.to_string()),
     }
 }
 
