@@ -776,7 +776,10 @@ impl Schedule {
             target,
             target_version: draft.version.filter(|v| !v.trim().is_empty()),
             intent: draft.intent,
-            input: draft.input.unwrap_or_else(|| serde_json::json!({})),
+            input: draft
+                .input
+                .map(without_tenant)
+                .unwrap_or_else(|| serde_json::json!({})),
             attachments,
             repositories,
             contexts,
@@ -821,7 +824,7 @@ impl Schedule {
             next.intent = Some(intent).filter(|i| !i.is_empty());
         }
         if let Some(input) = patch.input {
-            next.input = input;
+            next.input = without_tenant(input);
         }
         if patch.attachments.is_some() {
             next.attachments = check_attachments(patch.attachments)?;
@@ -871,6 +874,9 @@ impl Schedule {
             map.remove(CONVERSATION_INPUT_KEY);
             map.remove(PROFILE_INPUT_KEY);
             map.remove(PROFILE_BOUNDS_INPUT_KEY);
+            for key in TENANT_INPUT_KEYS {
+                map.remove(key);
+            }
             if let Some(contexts) = &self.contexts {
                 map.insert(CONTEXTS_INPUT_KEY.to_string(), contexts.clone());
             }
@@ -890,6 +896,22 @@ impl Schedule {
     pub fn is_once(&self) -> bool {
         matches!(self.timing, Timing::Once { .. })
     }
+}
+
+/// The input keys a run's tenant is read from (`resolve_tenant_from_input`).
+/// A schedule's run starts in the schedule's own tenant, which the starter
+/// binds; the owner's input never names it (ITEM-150; ADR-097: the tenant
+/// comes only from authentication).
+const TENANT_INPUT_KEYS: [&str; 2] = ["tenant_id", "tenant"];
+
+/// A person's input as a schedule stores it: without the tenant keys.
+fn without_tenant(mut input: Value) -> Value {
+    if let Value::Object(map) = &mut input {
+        for key in TENANT_INPUT_KEYS {
+            map.remove(key);
+        }
+    }
+    input
 }
 
 // ── Fires (N6, N7) ───────────────────────────────────────────────────────────

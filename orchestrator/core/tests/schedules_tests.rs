@@ -1115,6 +1115,84 @@ async fn an_agent_run_starts_as_the_owner_with_the_schedules_choices() {
     );
 }
 
+/// ITEM-150 (ADR-097: the tenant comes only from authentication; ADR-139
+/// N7, N8: a run starts as the owner, in the schedule's tenant): a
+/// `tenant_id`, or a legacy `tenant`, the owner put inside a schedule's
+/// input never names the run's tenant. A create or a change stores the input
+/// without them, a row stored before that keeps neither in `start_input`, and
+/// an agent's run starts in the schedule's own tenant, as a workflow's does.
+#[tokio::test]
+async fn a_tenant_planted_in_a_schedules_input_never_names_the_runs_tenant() {
+    let other = tenant_of("someone-else");
+    let planted = json!({
+        "folder": "inbox",
+        "tenant_id": other.as_str(),
+        "tenant": other.as_str(),
+    });
+    let mut wrong = Vec::new();
+
+    let mut schedule = Schedule::create(
+        ScheduleDraft {
+            name: Some("run".into()),
+            target_kind: Some("agent".into()),
+            target: Some("mail-triage".into()),
+            input: Some(planted.clone()),
+            recurrence: Some(RecurrenceInput {
+                cron: Some("0 15 * * *".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        &consumer("owner"),
+        tenant_of("owner"),
+        Utc::now(),
+    )
+    .unwrap();
+    if schedule.input != json!({ "folder": "inbox" }) {
+        wrong.push(format!("a create stored the input {}", schedule.input));
+    }
+    schedule
+        .apply(
+            SchedulePatch {
+                input: Some(planted.clone()),
+                ..Default::default()
+            },
+            &consumer("owner"),
+            Utc::now(),
+        )
+        .unwrap();
+    if schedule.input != json!({ "folder": "inbox" }) {
+        wrong.push(format!("a change stored the input {}", schedule.input));
+    }
+
+    // A row stored before the fix still holds the planted keys.
+    schedule.input = planted;
+    let start_input = schedule.start_input();
+    if start_input.get("tenant_id").is_some() || start_input.get("tenant").is_some() {
+        wrong.push(format!("start_input kept a tenant: {start_input}"));
+    }
+    let executions = Arc::new(RecordingExecutions::default());
+    let starter = ServiceRunStarter::new(
+        executions.clone(),
+        Arc::new(OneAgent(AgentId::new())),
+        None,
+        None,
+    );
+    let owner = schedule
+        .owner
+        .to_identity(&schedule.tenant_id, ZaruTier::Pro)
+        .unwrap();
+    starter.start(&schedule, &owner).await.expect("started");
+    let started = executions.started.lock().unwrap();
+    let input = &started[0].1.input;
+    if input.get("tenant_id") != Some(&json!(tenant_of("owner").as_str()))
+        || input.get("tenant").is_some()
+    {
+        wrong.push(format!("the agent's run started with the input {input}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// N7: a target that does not exist refuses the start with the starting
 /// tool's sentence.
 #[tokio::test]

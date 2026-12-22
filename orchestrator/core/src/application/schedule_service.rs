@@ -800,12 +800,13 @@ impl ServiceRunStarter {
         owner: &UserIdentity,
     ) -> Result<ExecutionId, String> {
         let agent_id = self.resolve_agent(schedule).await?;
-        let tenant = &schedule.tenant_id;
+        // The run's tenant is the schedule's, written over the input: never
+        // `or_insert`, which keeps a tenant the owner typed (ITEM-150).
         let mut input = schedule.start_input();
-        if let Some(map) = input.as_object_mut() {
-            map.entry("tenant_id")
-                .or_insert_with(|| serde_json::Value::String(tenant.to_string()));
-        }
+        crate::application::tool_invocation_service::bind_input_tenant(
+            &mut input,
+            &schedule.tenant_id,
+        );
         self.start_agent_run(schedule, owner, agent_id, input).await
     }
 
