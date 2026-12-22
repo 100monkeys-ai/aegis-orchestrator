@@ -157,11 +157,26 @@ impl FileHandleTable {
     fn lookup(&self, id: fileid3) -> Option<(AegisFileHandle, String)> {
         self.forward.read().get(&id).cloned()
     }
+}
 
-    /// Get fileid from path hash (if previously registered)
-    fn get_fileid_by_hash(&self, path_hash: u64) -> Option<fileid3> {
-        self.reverse.read().get(&path_hash).copied()
-    }
+/// The stable fileid of `path` in `volume_id` for `execution`, the
+/// execution its volume is registered to (0 when it is registered to none).
+/// The handle is keyed by execution, volume and path together, never by the
+/// path alone, so another execution's or volume's handle for the same path
+/// is never answered (zaru ITEM-1481, ADR-036 FileHandle authorization).
+fn fileid_for_path(
+    table: &FileHandleTable,
+    execution: Option<ExecutionId>,
+    path: &str,
+    volume_id: VolumeId,
+) -> fileid3 {
+    let Some(execution) = execution else {
+        return 0;
+    };
+    table.register(
+        AegisFileHandle::new(execution, volume_id, path),
+        path.to_string(),
+    )
 }
 
 /// NFS File System Adapter for AegisFSAL
@@ -221,27 +236,8 @@ impl AegisFsalAdapter {
 
     /// Convert path to stable fileid3
     fn path_to_fileid(&self, path: &str, volume_id: VolumeId) -> fileid3 {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let mut hasher = DefaultHasher::new();
-        path.hash(&mut hasher);
-        let path_hash = hasher.finish();
-
-        // Check if already registered
-        if let Some(id) = self.handle_table.get_fileid_by_hash(path_hash) {
-            return id;
-        }
-
-        // Get context for this volume
-        let context = match self.get_context(volume_id) {
-            Ok(context) => context,
-            Err(_) => return 0,
-        };
-
-        // Register new handle
-        let handle = AegisFileHandle::new(context.execution_id, volume_id, path);
-        self.handle_table.register(handle, path.to_string())
+        let execution = self.get_context(volume_id).ok().map(|c| c.execution_id);
+        fileid_for_path(&self.handle_table, execution, path, volume_id)
     }
 
     /// Convert FSAL FileAttributes to NFS fattr3
@@ -1264,6 +1260,50 @@ impl NfsServer {
 #[cfg(test)]
 mod tests {
     // Future tests will use specific imports as needed
+
+    /// zaru ITEM-1481: a directory entry's fileid is the handle of that path
+    /// for this execution and volume (ADR-036 FileHandle authorization). It
+    /// was probed by a hash of the path alone, so a handle registered under
+    /// that value for another execution and volume answered instead.
+    #[test]
+    fn a_paths_fileid_is_its_own_executions_and_volumes_handle() {
+        use super::{fileid_for_path, FileHandleTable};
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::fsal::{AegisFileHandle, HandleExecutionContext};
+        use crate::domain::volume::VolumeId;
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let path = "/workspace/secret.txt";
+        let mut hasher = DefaultHasher::new();
+        path.hash(&mut hasher);
+        let path_only = hasher.finish();
+
+        let table = FileHandleTable::new();
+        let foreign = table.register(
+            AegisFileHandle {
+                execution_context: HandleExecutionContext::Agent(ExecutionId(uuid::Uuid::new_v4())),
+                volume_id: VolumeId::new(),
+                path_hash: path_only,
+            },
+            path.to_string(),
+        );
+        let (execution, volume) = (uuid::Uuid::new_v4(), VolumeId::new());
+        let id = fileid_for_path(&table, Some(ExecutionId(execution)), path, volume);
+        assert_ne!(id, foreign, "another execution's handle was answered");
+        let (handle, stored) = table.lookup(id).expect("the path's handle is registered");
+        assert_eq!(
+            handle,
+            AegisFileHandle::new(ExecutionId(execution), volume, path)
+        );
+        assert_eq!(stored, path);
+        assert_eq!(
+            fileid_for_path(&table, Some(ExecutionId(execution)), path, volume),
+            id,
+            "the same path keeps its fileid"
+        );
+        assert_eq!(fileid_for_path(&table, None, path, volume), 0);
+    }
 
     #[test]
     fn test_nfs_server_creation() {
