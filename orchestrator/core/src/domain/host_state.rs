@@ -536,6 +536,21 @@ impl HostStateManifest {
                             "{at} (certificate): a certificate is always written 0600; it takes no mode"
                         ));
                     }
+                    // A key for a rootless container's own user (zaru
+                    // ITEM-1549 v6): the edge maps the id through owner's
+                    // /etc/subuid range.
+                    if let Some(v) = r.get("container_uid") {
+                        if v.as_u64().and_then(|n| u32::try_from(n).ok()).is_none() {
+                            p.push(format!(
+                                "{at} (certificate): container_uid must be a uid, not {v}"
+                            ));
+                        }
+                        if str_field(r, "owner").is_none() {
+                            p.push(format!(
+                                "{at} (certificate): container_uid needs owner, the user whose rootless containers it is in"
+                            ));
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -903,5 +918,20 @@ spec:
         );
         let all = HostStateManifest::parse(&bad).unwrap_err().join("\n");
         assert!(all.contains("only a service or a pod may watch"), "{all}");
+    }
+
+    #[test]
+    fn a_certificates_container_uid_is_a_uid_and_needs_its_owner() {
+        let with = WITH_CERTIFICATE.replace(
+            "      owner: aegis\n    - id: pod",
+            "      owner: aegis\n      container_uid: 10000\n    - id: pod",
+        );
+        HostStateManifest::parse(&with).expect("a container uid with its owner is valid");
+        let no_owner = with.replace("      owner: aegis\n      container_uid", "      container_uid");
+        let all = HostStateManifest::parse(&no_owner).unwrap_err().join("\n");
+        assert!(all.contains("container_uid needs owner"), "{all}");
+        let bad = with.replace("container_uid: 10000", "container_uid: \"x\"");
+        let all = HostStateManifest::parse(&bad).unwrap_err().join("\n");
+        assert!(all.contains("container_uid must be a uid"), "{all}");
     }
 }

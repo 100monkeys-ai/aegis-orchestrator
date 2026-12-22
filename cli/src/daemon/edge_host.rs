@@ -604,12 +604,12 @@ async fn leaf_current(
 }
 
 /// Write `content` to `path`: a new file made 0600 before any byte is in
-/// it, given to `owner` and `group`, then renamed into place.
-async fn write_private(
+/// it, given to `uid` and `gid`, then renamed into place.
+fn write_private(
     path: &Path,
     content: &str,
-    owner: Option<&str>,
-    group: Option<&str>,
+    uid: Option<u32>,
+    gid: Option<u32>,
 ) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -628,14 +628,6 @@ async fn write_private(
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("write {}: {e}", path.display()));
     }
-    let uid = match owner {
-        Some(o) => Some(uid_of(o).await.ok_or_else(|| format!("no user {o}"))?),
-        None => None,
-    };
-    let gid = match group {
-        Some(g) => Some(gid_of(g).await.ok_or_else(|| format!("no group {g}"))?),
-        None => None,
-    };
     if uid.is_some() || gid.is_some() {
         if let Err(e) = std::os::unix::fs::chown(&tmp, uid, gid) {
             let _ = std::fs::remove_file(&tmp);
@@ -643,6 +635,95 @@ async fn write_private(
         }
     }
     std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+}
+
+/// The host uid that `container_uid` is inside a rootless container run by
+/// `user` (whose own uid is `user_uid`), read from `/etc/subuid`'s text:
+/// container uid 0 is the user itself, and container uid n (n >= 1) is the
+/// (n-1)th id of the user's first subordinate range, which a line names by
+/// the user's name or uid. None when no range holds it.
+fn subuid_host_uid(subuid: &str, user: &str, user_uid: u32, container_uid: u32) -> Option<u32> {
+    if container_uid == 0 {
+        return Some(user_uid);
+    }
+    let uid_text = user_uid.to_string();
+    subuid.lines().find_map(|line| {
+        let mut f = line.trim().split(':');
+        let (name, start, count) = (f.next()?, f.next()?, f.next()?);
+        if name != user && name != uid_text {
+            return None;
+        }
+        let (start, count) = (start.parse::<u32>().ok()?, count.parse::<u32>().ok()?);
+        if container_uid <= count {
+            start.checked_add(container_uid - 1)
+        } else {
+            None
+        }
+    })
+}
+
+/// The host uid and gid a certificate's files belong to: `owner`, or with
+/// `container_uid` the host uid that id is in `owner`'s rootless containers
+/// (zaru ITEM-1549 v6), so a key stays 0600 and the pod's own user reads it.
+async fn private_ids(r: &Value) -> Result<(Option<u32>, Option<u32>), String> {
+    let owner = s(r, "owner");
+    let owner_uid = match owner {
+        Some(o) => Some(uid_of(o).await.ok_or_else(|| format!("no user {o}"))?),
+        None => None,
+    };
+    let uid = match (r.get("container_uid"), owner, owner_uid) {
+        (None | Some(Value::Null), _, uid) => uid,
+        (Some(v), Some(o), Some(owner_uid)) => {
+            let Some(cuid) = v.as_u64().and_then(|n| u32::try_from(n).ok()) else {
+                return Err(format!("container_uid {v} is not a uid"));
+            };
+            let subuid = std::fs::read_to_string("/etc/subuid")
+                .map_err(|e| format!("read /etc/subuid: {e}"))?;
+            Some(subuid_host_uid(&subuid, o, owner_uid, cuid).ok_or_else(|| {
+                format!("no subordinate uid of {o} in /etc/subuid holds container uid {cuid}")
+            })?)
+        }
+        _ => return Err("container_uid needs owner, the user whose rootless containers it is in".into()),
+    };
+    let gid = match s(r, "group") {
+        Some(g) => Some(gid_of(g).await.ok_or_else(|| format!("no group {g}"))?),
+        None => None,
+    };
+    Ok((uid, gid))
+}
+
+/// `path` is 0600 and belongs to `uid` and `gid` where they are given; the
+/// changes needed, made unless `check`.
+fn ensure_private_attrs(
+    path: &Path,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    check: bool,
+) -> Result<Vec<String>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let mut diffs = Vec::new();
+    let mode = meta.permissions().mode() & 0o7777;
+    if mode != 0o600 {
+        diffs.push(format!("{}: mode {mode:o} -> 600", path.display()));
+        if !check {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod: {e}"))?;
+        }
+    }
+    if uid.is_some_and(|u| u != meta.uid()) || gid.is_some_and(|g| g != meta.gid()) {
+        diffs.push(format!(
+            "{}: owner {}:{} -> {}:{}",
+            path.display(),
+            meta.uid(),
+            meta.gid(),
+            uid.unwrap_or(meta.uid()),
+            gid.unwrap_or(meta.gid())
+        ));
+        if !check {
+            std::os::unix::fs::chown(path, uid, gid).map_err(|e| format!("chown: {e}"))?;
+        }
+    }
+    Ok(diffs)
 }
 
 /// What OpenBao's PKI engine answered for one leaf.
@@ -738,7 +819,8 @@ async fn pki_issue(
 /// resource's AppRole (`role_id`, `secret_id`: declared secrets, able to
 /// issue from this one role and nothing else), asks `pki`, and writes the
 /// key, the certificate and, with `ca_path`, the issuing CA, each 0600 for
-/// `owner` and `group`. No certificate, key, credential or token is in the
+/// `owner` and `group`, or with `container_uid` for the host uid that id is
+/// in `owner`'s rootless containers (`private_ids`). No certificate, key, credential or token is in the
 /// report, and nothing is logged.
 async fn certificate(r: &Value, check: bool) -> Report {
     let (
@@ -774,18 +856,20 @@ async fn certificate(r: &Value, check: bool) -> Report {
         .unwrap_or(RENEW_BEFORE_HOURS);
     let (cert_path, key_path) = (PathBuf::from(cert_path), PathBuf::from(key_path));
     let ca_path = s(r, "ca_path").map(PathBuf::from);
-    let (owner, group) = (s(r, "owner"), s(r, "group"));
+    let (uid, gid) = match private_ids(r).await {
+        Ok(ids) => ids,
+        Err(e) => return failed(e),
+    };
 
     if leaf_current(&cert_path, &key_path, cn, &names, &ips, renew_hours).await
         && ca_path.as_ref().is_none_or(|p| p.is_file())
     {
-        let attrs = json!({ "mode": "0600", "owner": owner, "group": group });
         let mut diffs = Vec::new();
         for p in [Some(&cert_path), Some(&key_path), ca_path.as_ref()]
             .into_iter()
             .flatten()
         {
-            match ensure_attrs(p, &attrs, check).await {
+            match ensure_private_attrs(p, uid, gid, check) {
                 Ok(mut d) => diffs.append(&mut d),
                 Err(e) => return failed(e),
             }
@@ -809,7 +893,7 @@ async fn certificate(r: &Value, check: bool) -> Report {
         (ca_path.as_ref(), &issued.issuing_ca),
     ] {
         let Some(path) = path else { continue };
-        if let Err(e) = write_private(path, content, owner, group).await {
+        if let Err(e) = write_private(path, content, uid, gid) {
             return failed(e);
         }
     }
@@ -1437,5 +1521,32 @@ mod tests {
         ] {
             assert!(!pki_issue_path_ok(bad), "{bad}");
         }
+    }
+
+    // ── A key for a rootless container's own user (zaru ITEM-1549 v6) ──
+
+    #[test]
+    fn a_container_uid_maps_through_the_owners_subordinate_range() {
+        let subuid = "nuclear:165536:65536\naegis:100000:65536\n1002:300000:65536\n";
+        assert_eq!(subuid_host_uid(subuid, "aegis", 1000, 0), Some(1000), "container root is the owner");
+        assert_eq!(subuid_host_uid(subuid, "aegis", 1000, 1), Some(100_000));
+        assert_eq!(subuid_host_uid(subuid, "aegis", 1000, 10000), Some(109_999));
+        assert_eq!(subuid_host_uid(subuid, "other", 1002, 10000), Some(309_999), "a line may name the uid");
+        assert_eq!(subuid_host_uid(subuid, "aegis", 1000, 65537), None, "past the range");
+        assert_eq!(subuid_host_uid(subuid, "nobody", 1003, 10000), None, "no range");
+    }
+
+    #[tokio::test]
+    async fn a_container_uid_without_an_owner_is_refused_and_nothing_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = certificate_state(dir.path(), "http://127.0.0.1:9");
+        state["resources"][0]["container_uid"] = json!(10000);
+        let r = apply(&state, false).await;
+        assert_eq!(r["failed"], 1, "{r}");
+        assert!(
+            r.to_string().contains("container_uid needs owner"),
+            "{r}"
+        );
+        assert!(!dir.path().join("tls").exists());
     }
 }
