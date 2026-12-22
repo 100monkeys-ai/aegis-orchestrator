@@ -20,7 +20,6 @@ use aegis_orchestrator_core::application::goal_service::{
 use aegis_orchestrator_core::domain::events::WorkflowEvent;
 use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
-use aegis_orchestrator_core::domain::node_config::{resolve_env_value, NodeConfigManifest};
 use aegis_orchestrator_core::domain::repository::WorkflowExecutionRepository;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::{WorkflowExecutionEventRecord, WorkflowId};
@@ -480,21 +479,16 @@ pub(crate) fn workflow_log_event_from_payload(
     }
 }
 
+/// The Temporal run a workflow execution is linked to, read on the daemon's
+/// core pool (`None` on a node with no database).
 pub(crate) async fn workflow_execution_temporal_linkage(
-    config: &NodeConfigManifest,
+    pool: Option<&sqlx::PgPool>,
     execution_id: Uuid,
 ) -> anyhow::Result<Option<WorkflowExecutionTemporalLinkage>> {
     use anyhow::Context;
-    let Some(database) = config.spec.database.as_ref() else {
+    let Some(pool) = pool else {
         return Ok(None);
     };
-    let database_url = resolve_env_value(database.url.expose())
-        .with_context(|| "Failed to resolve database URL for workflow execution linkage")?;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&database_url)
-        .await
-        .context("Failed to connect to PostgreSQL for workflow execution linkage")?;
 
     let row = sqlx::query(
         r#"
@@ -504,7 +498,7 @@ pub(crate) async fn workflow_execution_temporal_linkage(
         "#,
     )
     .bind(execution_id)
-    .fetch_optional(&pool)
+    .fetch_optional(pool)
     .await
     .context("Failed to query workflow execution linkage")?;
 
@@ -639,7 +633,7 @@ pub(crate) async fn get_workflow_execution_handler(
     };
 
     let temporal_linkage =
-        match workflow_execution_temporal_linkage(&state.config, execution_id).await {
+        match workflow_execution_temporal_linkage(state.db_pool.as_ref(), execution_id).await {
             Ok(linkage) => linkage,
             Err(error) => {
                 tracing::warn!(
@@ -1177,10 +1171,11 @@ pub(crate) async fn get_workflow_logs_handler(
         Ok(Some(workflow)) => Some(workflow.metadata.name),
         _ => None,
     };
-    let temporal_linkage = workflow_execution_temporal_linkage(&state.config, execution.id.0)
-        .await
-        .ok()
-        .flatten();
+    let temporal_linkage =
+        workflow_execution_temporal_linkage(state.db_pool.as_ref(), execution.id.0)
+            .await
+            .ok()
+            .flatten();
     match read_workflow_log_page(
         state.workflow_execution_repo.as_ref(),
         execution.id,
@@ -1576,10 +1571,11 @@ pub(crate) async fn stream_workflow_logs_handler(
         Ok(Some(workflow)) => Some(workflow.metadata.name),
         _ => None,
     };
-    let temporal_linkage = workflow_execution_temporal_linkage(&state.config, execution.id.0)
-        .await
-        .ok()
-        .flatten();
+    let temporal_linkage =
+        workflow_execution_temporal_linkage(state.db_pool.as_ref(), execution.id.0)
+            .await
+            .ok()
+            .flatten();
     let event_bus = state.event_bus.clone();
     let stream = async_stream::stream! {
         let mut receiver = event_bus.subscribe_workflow_execution(execution.id);
@@ -1794,32 +1790,15 @@ pub(crate) async fn remove_workflow_execution_handler(
             .into_response());
     }
 
-    let db_cleanup = if let Some(database) = &state.config.spec.database {
-        let database_url = match resolve_env_value(database.url.expose()) {
-            Ok(url) => url,
-            Err(error) => {
-                return Ok((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": error.to_string()})),
-                )
-                    .into_response());
-            }
-        };
-        match sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&database_url)
+    // On the daemon's core pool, never one opened for this request
+    // (zaru ITEM-1461).
+    let db_cleanup = if let Some(pool) = state.db_pool.as_ref() {
+        sqlx::query("DELETE FROM workflow_executions WHERE id = $1 AND tenant_id = $2")
+            .bind(execution_id)
+            .bind(tenant_id.as_str())
+            .execute(pool)
             .await
-        {
-            Ok(pool) => {
-                sqlx::query("DELETE FROM workflow_executions WHERE id = $1 AND tenant_id = $2")
-                    .bind(execution_id)
-                    .bind(tenant_id.as_str())
-                    .execute(&pool)
-                    .await
-                    .map(|_| ())
-            }
-            Err(error) => Err(error),
-        }
+            .map(|_| ())
     } else {
         Ok(())
     };
@@ -1938,5 +1917,25 @@ mod cancel_ends_goal_tests {
             "goal_not_open",
             "a following starting call is refused"
         );
+    }
+}
+
+/// zaru ITEM-1461 follow-up: the workflow execution handlers query on the
+/// daemon's core pool (`AppState::db_pool`) and never open a pool of their
+/// own per request.
+#[cfg(test)]
+mod core_pool_tests {
+    #[test]
+    fn the_workflow_execution_handlers_open_no_pool_of_their_own() {
+        let source = include_str!("workflow_executions.rs");
+        for needle in [
+            concat!("PgPool", "Options"),
+            concat!(".connect(&database", "_url)"),
+        ] {
+            assert!(
+                !source.contains(needle),
+                "workflow_executions.rs still opens its own pool: {needle}"
+            );
+        }
     }
 }

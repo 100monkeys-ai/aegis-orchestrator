@@ -4405,6 +4405,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     ));
     let app_state = AppState {
         step_files: Some(step_files.clone()),
+        db_pool: db_pool.clone(),
         token_exchange,
         workload_attestor,
         machine_read,

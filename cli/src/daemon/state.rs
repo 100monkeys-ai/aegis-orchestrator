@@ -234,6 +234,10 @@ pub(crate) struct AppState {
     /// on a node that keeps none, where every artifact route answers 503.
     pub(crate) step_files:
         Option<Arc<aegis_orchestrator_core::application::step_files::StepFilesUseCase>>,
+    /// The daemon's core Postgres pool, the one its repositories use; `None`
+    /// on a node with no database. A handler that queries directly uses it
+    /// and never opens a pool of its own (zaru ITEM-1461).
+    pub(crate) db_pool: Option<sqlx::PgPool>,
 }
 
 impl AppState {
