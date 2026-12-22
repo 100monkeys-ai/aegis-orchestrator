@@ -29,7 +29,7 @@ use super::seaweedfs_chunks::filer_pb::{
     FilerError, FuseAttributes, StreamMutateEntryRequest, StreamMutateEntryResponse,
     WriteCondition,
 };
-use crate::domain::storage::StorageError;
+use crate::domain::storage::{volume_file_mode, StorageError};
 use crate::domain::volume_lease::LeaseEpoch;
 use crate::domain::write_back::{
     Applied, Content, Mutation, UploadedChunk, EPOCH_KEY, FENCED_EPOCHS,
@@ -119,7 +119,7 @@ pub(crate) fn request(
                 file_size,
                 mtime: *mtime,
                 crtime: *mtime,
-                file_mode: *mode & 0o7777,
+                file_mode: volume_file_mode(*mode),
                 ..Default::default()
             });
         }
@@ -227,6 +227,25 @@ mod tests {
         assert_eq!(entry.chunks, vec![chunk]);
         assert!(entry.content.is_empty());
         assert_eq!(entry.attributes.unwrap().file_size, 5000);
+    }
+
+    /// ITEM-1418: a queued file's create entry keeps its mode as one of
+    /// git's two, never a setuid, setgid or sticky bit (ADR-036 Update
+    /// `file-modes-2026-12-22`, M4).
+    #[test]
+    fn a_files_create_entry_keeps_only_gits_two_modes() {
+        for (mode, kept) in [(0o100755, 0o755), (0o104755, 0o755), (0o100660, 0o644)] {
+            let mutation = Mutation::File {
+                path: "/v/run.sh".into(),
+                mode,
+                mtime: 1,
+                content: Content::Inline(Vec::new()),
+            };
+            let entry = create(request(0, LeaseEpoch(1), &mutation).unwrap())
+                .entry
+                .unwrap();
+            assert_eq!(entry.attributes.unwrap().file_mode, kept, "mode {mode:o}");
+        }
     }
 
     #[test]

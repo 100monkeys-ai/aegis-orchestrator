@@ -752,6 +752,7 @@ async fn invoke_write(
                 execution_id: vol_ctx.execution_id,
                 volume_id: vol_ctx.volume_id,
                 path: &path,
+                mode: crate::domain::storage::REGULAR_FILE_MODE,
                 policy: &vol_ctx.policy,
                 emit_event: false,
                 caller_node_id: None,
@@ -913,29 +914,17 @@ async fn invoke_multi_edit(
         }
     }
 
-    // Write out the changes completely replacing the old payload
-    // To ensure we don't leave trailing bytes, we must truncate or recreate.
-    // fs.write writes at offset 0, but if the new file is smaller, SeaweedFS/OpenDAL
-    // might not truncate by default. AegisFSAL create_file will truncate SeaweedFS (usually).
-    // Let's call create_file to truncate, then write
-    let _ = fsal
-        .create_file(CreateFsalFileRequest {
-            execution_id: vol_ctx.execution_id,
-            volume_id: vol_ctx.volume_id,
-            path: &path,
-            policy: &vol_ctx.policy,
-            emit_event: false,
-            caller_node_id: None,
-            host_node_id: None,
-            workflow_execution_id: None,
-        })
-        .await
-        .map_err(|e| fsal_refusal("fs.multi_edit", "Multi-edit error (truncate)", path_arg, e))?;
-
+    // The edited text is written over the file and the file is cut where it
+    // ends, as `fs.write` does over an existing file: the file is never
+    // created again, so it keeps its mode (ADR-036 Update
+    // `file-modes-2026-12-22`, M2).
     let _ = fsal
         .write(&handle, &path, &vol_ctx.policy, 0, content.as_bytes())
         .await
         .map_err(|e| fsal_refusal("fs.multi_edit", "Multi-edit error (write)", path_arg, e))?;
+    fsal.truncate(&handle, &path, &vol_ctx.policy, content.len() as u64)
+        .await
+        .map_err(|e| fsal_refusal("fs.multi_edit", "Multi-edit error (truncate)", path_arg, e))?;
 
     let mut answer = serde_json::json!({
         "status": "success",
@@ -1678,6 +1667,42 @@ mod tests {
         );
         let on_disk = std::fs::read(fixture.on_disk("notes.txt")).expect("the file");
         assert_eq!(on_disk, b"one\r\ntwo\r\nthree\r\n");
+    }
+
+    /// ITEM-1418: `fs.multi_edit` writes over the file and cuts it to the
+    /// new length, so a script it edits stays executable. It created the
+    /// file again, at 0644 once a create keeps its mode (ADR-036 Update
+    /// `file-modes-2026-12-22`, M2).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fs_multi_edit_of_an_executable_script_keeps_it_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = edit_fixture("run.sh", b"#!/bin/sh\necho one\n").await;
+        std::fs::set_permissions(
+            fixture.on_disk("run.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        invoke_multi_edit(
+            &json!({
+                "path": "/workspace/run.sh",
+                "edits": [{ "target_content": "one", "replacement_content": "1" }],
+            }),
+            fixture.context.execution_id,
+            &fixture.fsal,
+            fixture.context.clone(),
+        )
+        .await
+        .expect("the edit is applied");
+
+        let on_disk = fixture.on_disk("run.sh");
+        assert_eq!(std::fs::read(&on_disk).unwrap(), b"#!/bin/sh\necho 1\n");
+        assert_eq!(
+            std::fs::metadata(&on_disk).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "the edited script is no longer executable"
+        );
     }
 
     /// Run `53ae66ac`'s first edit: the target opens on the LF of a CRLF

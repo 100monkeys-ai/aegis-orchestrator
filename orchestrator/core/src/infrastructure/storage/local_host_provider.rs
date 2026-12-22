@@ -12,7 +12,8 @@
 //! - **Purpose:** Implements internal responsibilities for local_host
 
 use crate::domain::storage::{
-    DirEntry, FileAttributes, FileHandle, FileType, OpenMode, StorageError, StorageProvider,
+    volume_file_mode, DirEntry, FileAttributes, FileHandle, FileType, OpenMode, StorageError,
+    StorageProvider,
 };
 use async_trait::async_trait;
 use std::fs::File;
@@ -199,6 +200,13 @@ impl StorageProvider for LocalHostStorageProvider {
             1,
         );
 
+        // A file's mode is one of git's two and a directory's 0755, whatever
+        // the host holds (ADR-036 Update `file-modes-2026-12-22`, M3).
+        let mode = match file_type {
+            FileType::Directory => 0o755,
+            _ => volume_file_mode(mode),
+        };
+
         let mtime = metadata
             .modified()
             .ok()
@@ -244,12 +252,23 @@ impl StorageProvider for LocalHostStorageProvider {
         Ok(entries)
     }
 
-    async fn create_file(&self, path: &str, _mode: u32) -> Result<FileHandle, StorageError> {
+    async fn create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
         let fs_path = self.resolve_path(path);
         if let Some(p) = fs_path.parent() {
             std::fs::create_dir_all(p).map_err(|e| StorageError::IoError(e.to_string()))?;
         }
         File::create(&fs_path).map_err(|e| StorageError::IoError(e.to_string()))?;
+        // The file keeps the mode it is created with, as one of git's two,
+        // whatever the host's umask (ADR-036 Update `file-modes-2026-12-22`).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::Permissions::from_mode(volume_file_mode(mode));
+            std::fs::set_permissions(&fs_path, permissions)
+                .map_err(|e| StorageError::IoError(e.to_string()))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
         Ok(FileHandle(path.as_bytes().to_vec()))
     }
 
@@ -293,5 +312,44 @@ mod tests {
 
         provider.truncate("/f", 5).await.expect("truncate to 5");
         assert_eq!(std::fs::read(root.path().join("f")).unwrap(), b"012\0\0");
+    }
+
+    /// ITEM-1418: a file is created on the host with the mode it is created
+    /// with, held to git's two, and `stat` reports a file's mode as one of
+    /// the two and a directory's as 0755, whatever the host holds (ADR-036
+    /// Update `file-modes-2026-12-22`, M2 and M3).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_file_keeps_its_mode_and_stat_reports_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("scratch root");
+        let provider = LocalHostStorageProvider::new(root.path()).expect("provider");
+
+        provider
+            .create_file("/run.sh", 0o100755)
+            .await
+            .expect("create run.sh");
+        provider
+            .create_file("/README", 0o644)
+            .await
+            .expect("create README");
+        let host_mode = |name: &str| {
+            std::fs::metadata(root.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!((host_mode("run.sh"), host_mode("README")), (0o755, 0o644));
+        assert_eq!(provider.stat("/run.sh").await.unwrap().mode, 0o755);
+        assert_eq!(provider.stat("/README").await.unwrap().mode, 0o644);
+
+        std::fs::set_permissions(
+            root.path().join("README"),
+            std::fs::Permissions::from_mode(0o664),
+        )
+        .unwrap();
+        assert_eq!(provider.stat("/README").await.unwrap().mode, 0o644);
+        assert_eq!(provider.stat("/").await.unwrap().mode, 0o755);
     }
 }

@@ -3734,6 +3734,7 @@ impl ToolInvocationService {
                     execution_id: volume.execution_id,
                     volume_id: volume.volume_id,
                     path: &in_volume,
+                    mode: crate::domain::storage::REGULAR_FILE_MODE,
                     policy,
                     emit_event: false,
                     caller_node_id: None,

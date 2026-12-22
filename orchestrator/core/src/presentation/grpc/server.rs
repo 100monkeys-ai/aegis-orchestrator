@@ -2799,6 +2799,7 @@ impl FsalServiceTrait for FsalGrpcService {
                 execution_id,
                 volume_id,
                 path: &req.path,
+                mode: crate::domain::storage::REGULAR_FILE_MODE,
                 policy: &policy,
                 emit_event: true,
                 caller_node_id: None,

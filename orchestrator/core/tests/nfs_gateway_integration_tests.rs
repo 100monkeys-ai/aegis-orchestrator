@@ -531,6 +531,7 @@ async fn test_fsal_audit_events() {
                 execution_id,
                 volume_id,
                 path,
+                mode: 0o644,
                 policy: &policy,
                 emit_event: true,
                 caller_node_id: None,

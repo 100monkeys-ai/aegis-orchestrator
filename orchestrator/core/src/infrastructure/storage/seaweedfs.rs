@@ -21,7 +21,8 @@
 //! - `GET /` - Health check
 
 use crate::domain::storage::{
-    DirEntry, FileAttributes, FileHandle, FileType, OpenMode, StorageError, StorageProvider,
+    volume_file_mode, DirEntry, FileAttributes, FileHandle, FileType, OpenMode, StorageError,
+    StorageProvider, REGULAR_FILE_MODE,
 };
 use async_trait::async_trait;
 use chrono;
@@ -349,26 +350,24 @@ impl SeaweedFSAdapter {
         })
     }
 
-    /// `PUT` of `body` at `path`: at `offset` when given (the filer's offset
-    /// write, laying the bytes over the file there), else as the whole file.
-    /// The filer refuses an offset write that raced another change to the
-    /// entry and asks for it again; it is sent again, with the same bytes at
-    /// the same offset.
-    async fn put_at(
-        &self,
-        path: &str,
-        offset: Option<u64>,
-        body: Vec<u8>,
-    ) -> Result<(), StorageError> {
+    /// `PUT` of `body` at `path`: at an offset (the filer's offset write,
+    /// laying the bytes over the file there, the entry keeping its own
+    /// attributes), or as the whole file, which replaces the entry and so
+    /// carries the mode the file keeps (ADR-036 Update
+    /// `file-modes-2026-12-22`, M2). The filer refuses an offset write that
+    /// raced another change to the entry and asks for it again; it is sent
+    /// again, with the same bytes at the same offset.
+    async fn put_at(&self, path: &str, at: PutAt, body: Vec<u8>) -> Result<(), StorageError> {
         let url = self.build_url(path);
         let body = bytes::Bytes::from(body);
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let mut request = self.client.put(&url).body(body.clone());
-            if let Some(offset) = offset {
-                request = request.query(&[("offset", offset.to_string())]);
-            }
+            let request = self.client.put(&url).body(body.clone());
+            let request = match at {
+                PutAt::Offset(offset) => request.query(&[("offset", offset.to_string())]),
+                PutAt::Whole { mode } => request.query(&[("mode", format!("{mode:o}"))]),
+            };
             let response = request.send().await?;
             let status = response.status();
             if status.is_success() {
@@ -382,9 +381,12 @@ impl SeaweedFSAdapter {
                 tokio::time::sleep(Duration::from_millis(20 * attempt as u64)).await;
                 continue;
             }
-            let at = offset.map(|o| format!(" at {o}")).unwrap_or_default();
+            let place = match at {
+                PutAt::Offset(offset) => format!(" at {offset}"),
+                PutAt::Whole { .. } => String::new(),
+            };
             return Err(StorageError::Unknown(format!(
-                "Failed to write file {path}{at}: HTTP {status}: {answer}"
+                "Failed to write file {path}{place}: HTTP {status}: {answer}"
             )));
         }
     }
@@ -836,20 +838,22 @@ impl StorageProvider for SeaweedFSAdapter {
         // of only these bytes, laid over the file at `offset`, holes reading
         // as zeros. Nothing of the file is read or written again.
         if offset > 0 {
-            self.put_at(&path, Some(offset), data.to_vec()).await?;
+            self.put_at(&path, PutAt::Offset(offset), data.to_vec()).await?;
             return Ok(data.len());
         }
 
         // At offset 0 the filer's HTTP API replaces the whole file, which is
-        // right only when the write covers all of it.
-        let length = match self.filer_entry_metadata(&path).await {
+        // right only when the write covers all of it. Replacing the entry, it
+        // carries the file's mode, or a new file's.
+        let (length, mode) = match self.filer_entry_metadata(&path).await {
             Ok(entry) if entry.is_directory() => return Err(StorageError::IsDirectory(path)),
-            Ok(entry) => entry.file_size,
-            Err(StorageError::FileNotFound(_)) => 0,
+            Ok(entry) => (entry.file_size, volume_file_mode(entry.mode)),
+            Err(StorageError::FileNotFound(_)) => (0, REGULAR_FILE_MODE),
             Err(e) => return Err(e),
         };
+        let whole = PutAt::Whole { mode };
         if length <= data.len() as u64 {
-            self.put_at(&path, None, data.to_vec()).await?;
+            self.put_at(&path, whole, data.to_vec()).await?;
             return Ok(data.len());
         }
 
@@ -859,7 +863,7 @@ impl StorageProvider for SeaweedFSAdapter {
         match self.chunks()?.write_chunk(&path, 0, data).await {
             Ok(()) => Ok(data.len()),
             Err(ChunkStepError::NotFound) => {
-                self.put_at(&path, None, data.to_vec()).await?;
+                self.put_at(&path, whole, data.to_vec()).await?;
                 Ok(data.len())
             }
             Err(ChunkStepError::NotChunked(held_as)) => {
@@ -872,7 +876,7 @@ impl StorageProvider for SeaweedFSAdapter {
                     content.resize(data.len(), 0);
                 }
                 content[..data.len()].copy_from_slice(data);
-                self.put_at(&path, None, content).await?;
+                self.put_at(&path, whole, content).await?;
                 Ok(data.len())
             }
             Err(ChunkStepError::Storage(e)) => Err(e),
@@ -912,7 +916,7 @@ impl StorageProvider for SeaweedFSAdapter {
             mtime,
             atime: mtime,
             ctime: mtime,
-            mode: 0o644,
+            mode: volume_file_mode(entry.mode),
             uid: 1000,
             gid: 1000,
             nlink: 1,
@@ -930,9 +934,9 @@ impl StorageProvider for SeaweedFSAdapter {
         Ok(entries)
     }
 
-    async fn create_file(&self, path: &str, _mode: u32) -> Result<FileHandle, StorageError> {
+    async fn create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
         let _changes = self.changes(vec![path], vec![]);
-        self.filer_create_file(path).await
+        self.filer_create_file(path, volume_file_mode(mode)).await
     }
 
     async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
@@ -992,11 +996,18 @@ impl SeaweedFSAdapter {
         }
     }
 
-    async fn filer_create_file(&self, path: &str) -> Result<FileHandle, StorageError> {
+    async fn filer_create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
         let url = self.build_url(path);
 
-        // Create empty file
-        let response = self.client.put(&url).body(Vec::<u8>::new()).send().await?;
+        // An empty file, with the mode it keeps: the filer's `PUT` takes it
+        // as `mode=` in octal (ADR-036 Update `file-modes-2026-12-22`, M2).
+        let response = self
+            .client
+            .put(&url)
+            .query(&[("mode", format!("{mode:o}"))])
+            .body(Vec::<u8>::new())
+            .send()
+            .await?;
 
         if response.status().is_success() {
             let handle_data = path.as_bytes().to_vec();
@@ -1066,14 +1077,20 @@ impl SeaweedFSAdapter {
         if size == length {
             return Ok(());
         }
+        let whole = PutAt::Whole {
+            mode: volume_file_mode(entry.mode),
+        };
         if size == 0 {
-            return self.put_at(path, None, Vec::new()).await;
+            return self.put_at(path, whole, Vec::new()).await;
         }
         if size > length {
             // The filer reads the gap up to a chunk as zeros: one zero byte
             // at the new last offset extends the file.
-            let last = size - 1;
-            return self.put_at(path, (last > 0).then_some(last), vec![0]).await;
+            let at = match size - 1 {
+                0 => whole,
+                last => PutAt::Offset(last),
+            };
+            return self.put_at(path, at, vec![0]).await;
         }
 
         // A cut to a length above 0: the chunks past it are dropped and the
@@ -1086,7 +1103,7 @@ impl SeaweedFSAdapter {
                 // manifest: its first `size` bytes are written back whole.
                 tracing::debug!(%path, held_as, size, "truncate wrote the kept bytes back whole");
                 let kept = self.read_prefix(path, size).await?;
-                self.put_at(path, None, kept).await
+                self.put_at(path, whole, kept).await
             }
             Err(ChunkStepError::Storage(e)) => Err(e),
         }
@@ -1100,6 +1117,15 @@ fn is_missing_move_source(status: StatusCode, body: &str) -> bool {
     status == StatusCode::BAD_REQUEST
         && body.contains("failed to get src entry")
         && body.contains("no entry is found in filer store")
+}
+
+/// Where a `PUT` lays its bytes.
+#[derive(Debug, Clone, Copy)]
+enum PutAt {
+    /// Over the file from this offset; the entry keeps its attributes.
+    Offset(u64),
+    /// The whole file, replacing the entry, which keeps `mode`.
+    Whole { mode: u32 },
 }
 
 // ============================================================================
@@ -1720,6 +1746,58 @@ mod tests {
         );
     }
 
+    /// ITEM-1418: a file the filer stores 0755 is reported 0755, so the
+    /// FUSE view lets a step execute it; any other stored mode is reported
+    /// as one of git's two (ADR-036 Update `file-modes-2026-12-22`, M3).
+    #[tokio::test]
+    async fn stat_reports_the_files_stored_mode_as_one_of_gits_two() {
+        for (stored, reported) in [
+            (0o755, 0o755),
+            (0o4755, 0o755),
+            (0o660, 0o644),
+            (0o644, 0o644),
+        ] {
+            let metadata = format!(
+                r#"{{"FullPath":"/tenant/vol/run.sh","Mode":{stored},"FileSize":9,"chunks":[]}}"#
+            );
+            let server = filer_answering("/tenant/vol/run.sh", &metadata).await;
+
+            let attrs = SeaweedFSAdapter::new(server.url())
+                .stat("/tenant/vol/run.sh")
+                .await
+                .expect("stat of an existing file");
+
+            assert_eq!(
+                (attrs.file_type, attrs.mode),
+                (FileType::File, reported),
+                "a file stored with mode {stored:o}"
+            );
+        }
+    }
+
+    /// ITEM-1418: a file is created on the filer with the mode it is created
+    /// with, `mode=` in octal as the filer's `PUT` takes it (ADR-036 Update
+    /// `file-modes-2026-12-22`, M2).
+    #[tokio::test]
+    async fn create_file_puts_its_mode_on_the_filer() {
+        let mut server = mockito::Server::new_async().await;
+        let created = server
+            .mock("PUT", "/tenant/vol/run.sh")
+            .match_query(mockito::Matcher::Exact("mode=755".into()))
+            .match_body(mockito::Matcher::Exact(String::new()))
+            .with_status(201)
+            .expect(1)
+            .create_async()
+            .await;
+
+        SeaweedFSAdapter::new(server.url())
+            .create_file("/tenant/vol/run.sh", 0o100755)
+            .await
+            .expect("create run.sh");
+
+        created.assert_async().await;
+    }
+
     /// A path the filer does not hold is not found.
     #[tokio::test]
     async fn stat_of_a_missing_path_is_not_found() {
@@ -1977,6 +2055,7 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let lock_created = server
             .mock("PUT", "/tenant/vol/repo/.git/config.lock")
+            .match_query(mockito::Matcher::Exact("mode=644".into()))
             .match_body(mockito::Matcher::Exact(String::new()))
             .with_status(201)
             .expect(1)
@@ -1998,6 +2077,7 @@ mod tests {
             .await;
         let lock_written = server
             .mock("PUT", "/tenant/vol/repo/.git/config.lock")
+            .match_query(mockito::Matcher::Exact("mode=644".into()))
             .match_body(mockito::Matcher::Exact(
                 String::from_utf8(config.to_vec()).unwrap(),
             ))
@@ -2359,7 +2439,8 @@ mod tests {
     }
 
     /// The one PUT of exactly `body` at `path`, at `offset` when given and
-    /// as a whole-file PUT with no query otherwise.
+    /// otherwise as a whole-file PUT carrying the file's mode, 0644, and
+    /// nothing else.
     async fn filer_expecting_put(
         server: &mut mockito::ServerGuard,
         path: &str,
@@ -2368,7 +2449,7 @@ mod tests {
     ) -> mockito::Mock {
         let query = match offset {
             Some(offset) => mockito::Matcher::UrlEncoded("offset".into(), offset.to_string()),
-            None => mockito::Matcher::Missing,
+            None => mockito::Matcher::Exact("mode=644".into()),
         };
         server
             .mock("PUT", path)
@@ -2460,6 +2541,40 @@ mod tests {
         assert_eq!(written, Ok(4));
         put.assert_async().await;
         content.assert_async().await;
+    }
+
+    /// ITEM-1418: a whole-file `PUT` replaces the filer's entry, so a
+    /// rewrite of an executable file carries its mode again and the file
+    /// stays 0755 (ADR-036 Update `file-modes-2026-12-22`, M2).
+    #[tokio::test]
+    async fn a_whole_file_rewrite_keeps_an_executable_files_mode() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/v/run.sh")
+            .match_query(mockito::Matcher::UrlEncoded(
+                "metadata".into(),
+                "true".into(),
+            ))
+            .with_status(200)
+            .with_body(r#"{"FullPath":"/v/run.sh","Mode":493,"FileSize":3}"#)
+            .create_async()
+            .await;
+        let put = server
+            .mock("PUT", "/v/run.sh")
+            .match_query(mockito::Matcher::Exact("mode=755".into()))
+            .match_body(mockito::Matcher::from(b"echo".to_vec()))
+            .with_status(201)
+            .expect(1)
+            .create_async()
+            .await;
+        let adapter = SeaweedFSAdapter::new(server.url());
+
+        let written = adapter
+            .write_at(&FileHandle(b"/v/run.sh".to_vec()), 0, b"echo")
+            .await;
+
+        assert_eq!(written, Ok(4));
+        put.assert_async().await;
     }
 
     /// A write of no bytes asks the filer nothing.

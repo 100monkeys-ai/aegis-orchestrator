@@ -538,6 +538,7 @@ impl RemoteStorageService for RemoteStorageServiceHandler {
                 execution_id,
                 volume_id,
                 path: &req.path,
+                mode: req.mode,
                 policy: &policy,
                 emit_event: true,
                 caller_node_id: Some(caller_node_id),

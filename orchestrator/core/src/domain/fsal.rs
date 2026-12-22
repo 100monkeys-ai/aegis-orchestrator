@@ -271,6 +271,10 @@ pub struct CreateFsalFileRequest<'a> {
     pub execution_id: ExecutionId,
     pub volume_id: VolumeId,
     pub path: &'a str,
+    /// The mode the file is created with, kept as one of git's two
+    /// ([`crate::domain::storage::volume_file_mode`]; ADR-036 Update
+    /// `file-modes-2026-12-22`, M4).
+    pub mode: u32,
     pub policy: &'a FsalAccessPolicy,
     pub emit_event: bool,
     pub caller_node_id: Option<NodeId>,
@@ -1242,12 +1246,14 @@ impl AegisFSAL {
             execution_id,
             volume_id,
             path,
+            mode,
             policy,
             emit_event,
             caller_node_id,
             host_node_id,
             workflow_execution_id,
         } = req;
+        let mode = crate::domain::storage::volume_file_mode(mode);
 
         // 1. Authorize
         let volume = self
@@ -1301,7 +1307,7 @@ impl AegisFSAL {
                 Some(Err(_)) => Some(0),
                 None => None,
             };
-            queued = size_before.is_some() && gate.try_create_file(&full_path, 0o644);
+            queued = size_before.is_some() && gate.try_create_file(&full_path, mode);
             if queued {
                 self.usage
                     .record_size(&usage_path, &full_path, size_before, 0);
@@ -1316,6 +1322,7 @@ impl AegisFSAL {
                     execution_id,
                     volume_id,
                     path: path_str,
+                    mode,
                     policy,
                     emit_event,
                     caller_node_id,
@@ -1333,13 +1340,13 @@ impl AegisFSAL {
                 .map_err(FsalError::Storage)?;
         }
 
-        // 7. Create file via storage provider (using default mode 0o644),
-        // which leaves it empty
+        // 7. Create file via storage provider, with the mode it keeps (ADR-036
+        // Update `file-modes-2026-12-22`, M4), which leaves it empty
         let size_before = self
             .usage
             .size_before(&self.storage_provider, &usage_path, &full_path)
             .await;
-        let handle = self.storage_provider.create_file(&full_path, 0o644).await?;
+        let handle = self.storage_provider.create_file(&full_path, mode).await?;
         let _ = self.storage_provider.close_file(&handle).await; // Close immediately
         if let Some(gate) = gate.as_mut() {
             if let Some(parent) = parent.as_deref() {
@@ -1355,6 +1362,7 @@ impl AegisFSAL {
             execution_id,
             volume_id,
             path: path_str,
+            mode,
             policy,
             emit_event,
             caller_node_id,
@@ -2852,6 +2860,9 @@ mod tests {
     #[derive(Default)]
     struct CountedFiles {
         files: parking_lot::Mutex<HashMap<String, Vec<u8>>>,
+        /// The mode each file was created with, as storage was asked to
+        /// keep it.
+        modes: parking_lot::Mutex<HashMap<String, u32>>,
         usage_readings: std::sync::atomic::AtomicUsize,
         /// How long a full usage reading takes, so a change can race it.
         reading_millis: std::sync::atomic::AtomicU64,
@@ -2938,7 +2949,7 @@ mod tests {
                 mtime: 0,
                 atime: 0,
                 ctime: 0,
-                mode: 0o644,
+                mode: self.modes.lock().get(path).copied().unwrap_or(0o644),
                 uid: 0,
                 gid: 0,
                 nlink: 1,
@@ -2947,8 +2958,9 @@ mod tests {
         async fn readdir(&self, _: &str) -> Result<Vec<SDirEntry>, StorageError> {
             Ok(vec![])
         }
-        async fn create_file(&self, path: &str, _: u32) -> Result<FileHandle, StorageError> {
+        async fn create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
             self.files.lock().insert(path.to_string(), Vec::new());
+            self.modes.lock().insert(path.to_string(), mode);
             Ok(FileHandle(path.as_bytes().to_vec()))
         }
         async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
@@ -3031,11 +3043,16 @@ mod tests {
         }
 
         async fn create(&self, path: &str) {
+            self.create_with_mode(path, 0o644).await;
+        }
+
+        async fn create_with_mode(&self, path: &str, mode: u32) {
             self.fsal
                 .create_file(CreateFsalFileRequest {
                     execution_id: self.execution_id,
                     volume_id: self.volume.id,
                     path,
+                    mode,
                     policy: &self.policy,
                     emit_event: false,
                     caller_node_id: None,
@@ -3092,6 +3109,30 @@ mod tests {
             1,
             "the volume's usage was read more than once"
         );
+    }
+
+    /// ITEM-1418: a file AegisFSAL creates is stored with the mode it is
+    /// created with, held to git's two, and `getattr` answers that mode
+    /// (ADR-036 Update `file-modes-2026-12-22`, M4).
+    #[tokio::test]
+    async fn a_file_is_created_with_its_mode_and_getattr_answers_it() {
+        let counted = Counted::new(10_000_000, VolumeUsageLedger::default()).await;
+        for (path, asked, kept) in [("/run.sh", 0o100755, 0o755), ("/README", 0o664, 0o644)] {
+            counted.create_with_mode(path, asked).await;
+            let stored = counted
+                .storage
+                .modes
+                .lock()
+                .get(&format!("{VOLUME_ROOT}{path}"))
+                .copied();
+            assert_eq!(stored, Some(kept), "{path} as storage keeps it");
+            let attrs = counted
+                .fsal
+                .getattr(counted.execution_id, counted.volume.id, path, 1, 1, None)
+                .await
+                .unwrap();
+            assert_eq!(attrs.mode, kept, "{path} as getattr answers it");
+        }
     }
 
     /// The count is the truth after writes, overwrites, writes past the
@@ -3598,7 +3639,14 @@ mod tests {
                 self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut files = self.0.files.lock();
                 for m in &batch {
-                    if let Mutation::File { path, content, .. } = m {
+                    if let Mutation::File {
+                        path,
+                        content,
+                        mode,
+                        ..
+                    } = m
+                    {
+                        self.0.modes.lock().insert(path.clone(), *mode);
                         let data = match content {
                             Content::Inline(d) => d.clone(),
                             Content::Chunks { chunks, .. } => {
@@ -3702,6 +3750,38 @@ mod tests {
             sync(&counted).await;
             assert_eq!(filer.1.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert_eq!(stored(&counted, "/src/a.rs").unwrap(), b"fn main() {}");
+        }
+
+        /// ITEM-1418: a file queued under the lease keeps the mode it was
+        /// created with, in the queue's answer and in storage after the
+        /// drain (ADR-036 Update `file-modes-2026-12-22`, M4).
+        #[tokio::test]
+        async fn a_queued_file_keeps_its_mode() {
+            let (counted, _lease, _filer) = leased(Some(1)).await;
+            counted.create_with_mode("/bin/run.sh", 0o100755).await;
+            assert_eq!(stored(&counted, "/bin/run.sh"), None, "queued");
+            let attrs = counted
+                .fsal
+                .getattr(
+                    counted.execution_id,
+                    counted.volume.id,
+                    "/bin/run.sh",
+                    1,
+                    1,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(attrs.mode, 0o755, "the queue's answer");
+
+            sync(&counted).await;
+            let kept = counted
+                .storage
+                .modes
+                .lock()
+                .get(&format!("{VOLUME_ROOT}/bin/run.sh"))
+                .copied();
+            assert_eq!(kept, Some(0o755), "in storage after the drain");
         }
 
         #[tokio::test]

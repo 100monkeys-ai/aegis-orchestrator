@@ -812,7 +812,7 @@ impl NFSFileSystem for AegisFsalAdapter {
         &self,
         dirid: fileid3,
         filename: &filename3,
-        _attr: nfsserve::nfs::sattr3,
+        attr: nfsserve::nfs::sattr3,
     ) -> Result<(fileid3, fattr3), nfsserve::nfs::nfsstat3> {
         let start = std::time::Instant::now();
         debug!("NFS CREATE: dirid={}, filename={:?}", dirid, filename);
@@ -835,6 +835,14 @@ impl NFSFileSystem for AegisFsalAdapter {
             format!("{parent_path}/{name}")
         };
 
+        // The mode the client asks for, which the FSAL keeps as one of git's
+        // two; none asked is a regular file (ADR-036 Update
+        // `file-modes-2026-12-22`, M5).
+        let mode = match attr.mode {
+            nfsserve::nfs::set_mode3::mode(mode) => mode,
+            nfsserve::nfs::set_mode3::Void => crate::domain::storage::REGULAR_FILE_MODE,
+        };
+
         // Create file via FSAL
         let handle = self
             .fsal
@@ -842,6 +850,7 @@ impl NFSFileSystem for AegisFsalAdapter {
                 execution_id: context.execution_id,
                 volume_id: context.volume_id,
                 path: &file_path,
+                mode,
                 policy: &context.policy,
                 emit_event: true,
                 caller_node_id: None,

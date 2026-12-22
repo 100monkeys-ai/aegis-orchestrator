@@ -2142,12 +2142,13 @@ mod tests {
             .with_status(200)
             .with_header("content-length", "10")
             .create();
-        // A cut to 0 is one PUT of nothing; a cut above 0 clips the file's
+        // A cut to 0 is one PUT of nothing, carrying the file's mode (ADR-036
+        // Update `file-modes-2026-12-22`); a cut above 0 clips the file's
         // chunks over the filer's gRPC (`seaweedfs_chunks`), which the
         // SeaweedFS e2e harness covers.
         let put = filer
             .mock("PUT", file.as_str())
-            .match_query(mockito::Matcher::Missing)
+            .match_query(mockito::Matcher::Exact("mode=644".into()))
             .match_body(mockito::Matcher::Exact(String::new()))
             .with_status(201)
             .expect(1)
@@ -2375,6 +2376,7 @@ mod handle_tests {
                             execution_id,
                             volume_id: self.volume.id,
                             path,
+                            mode: crate::domain::storage::REGULAR_FILE_MODE,
                             policy: &policy,
                             emit_event: false,
                             caller_node_id: None,

@@ -65,7 +65,8 @@ pub struct FileAttributes {
     pub atime: i64,
     /// Creation time (Unix timestamp)
     pub ctime: i64,
-    /// POSIX permissions (e.g., 0o755)
+    /// POSIX permissions: a file's is one of git's two (see
+    /// [`volume_file_mode`]), a directory's 0o755
     /// Note: Overridden by UID/GID squashing in NFS gateway
     pub mode: u32,
     /// User ID (overridden by container UID in NFS gateway)
@@ -74,6 +75,28 @@ pub struct FileAttributes {
     pub gid: u32,
     /// Hard link count
     pub nlink: u32,
+}
+
+/// A volume file its owner may execute: git's 100755 (ADR-036 Update
+/// `file-modes-2026-12-22`, M1).
+pub const EXECUTABLE_FILE_MODE: u32 = 0o755;
+
+/// Every other volume file: git's 100644 (ADR-036 Update
+/// `file-modes-2026-12-22`, M1).
+pub const REGULAR_FILE_MODE: u32 = 0o644;
+
+/// The one of git's two file modes that `mode` stands for, as a volume file
+/// keeps it: [`EXECUTABLE_FILE_MODE`] when `mode` lets the owner execute,
+/// else [`REGULAR_FILE_MODE`]. No other bit is ever kept: no setuid, setgid
+/// or sticky bit, no type bits, and nothing group or other may write. A
+/// create's mode and a stored one both read through this (ADR-036 Update
+/// `file-modes-2026-12-22`, M1 to M3).
+pub fn volume_file_mode(mode: u32) -> u32 {
+    if mode & 0o100 != 0 {
+        EXECUTABLE_FILE_MODE
+    } else {
+        REGULAR_FILE_MODE
+    }
 }
 
 /// Directory entry
@@ -244,7 +267,9 @@ pub trait StorageProvider: Send + Sync {
     ///
     /// # Arguments
     /// * `path` - Remote file path
-    /// * `mode` - POSIX permissions (e.g., 0o644)
+    /// * `mode` - The mode asked for. The file keeps it as one of git's two
+    ///   ([`volume_file_mode`]) and `stat` reports it (ADR-036 Update
+    ///   `file-modes-2026-12-22`, M2)
     ///
     /// # Returns
     /// * `Ok(FileHandle)` - Handle to newly created file
@@ -508,6 +533,32 @@ mod tests {
         async fn delete_file(&self, _path: &str) -> Result<(), StorageError> {
             Ok(())
         }
+    }
+
+    /// ITEM-1418: a volume file keeps exactly git's two modes (ADR-036
+    /// Update `file-modes-2026-12-22`, M1): one its owner may execute is
+    /// 0755, any other 0644, with no setuid, setgid or sticky bit, no type
+    /// bits, and nothing group or other may write.
+    #[test]
+    fn a_volume_files_mode_is_one_of_gits_two() {
+        for (asked, kept) in [
+            (0o755, 0o755),
+            (0o644, 0o644),
+            (0o100755, 0o755),
+            (0o100644, 0o644),
+            (0o777, 0o755),
+            (0o775, 0o755),
+            (0o700, 0o755),
+            (0o4755, 0o755),
+            (0o666, 0o644),
+            (0o660, 0o644),
+            (0o600, 0o644),
+            (0o1644, 0o644),
+            (0, 0o644),
+        ] {
+            assert_eq!(volume_file_mode(asked), kept, "mode {asked:o}");
+        }
+        assert_eq!((EXECUTABLE_FILE_MODE, REGULAR_FILE_MODE), (0o755, 0o644));
     }
 
     #[tokio::test]

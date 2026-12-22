@@ -257,6 +257,7 @@ impl FsalBackend for DirectFsalBackend {
                 execution_id,
                 volume_id,
                 path,
+                mode: crate::domain::storage::REGULAR_FILE_MODE,
                 policy,
                 emit_event: true,
                 caller_node_id: None,
