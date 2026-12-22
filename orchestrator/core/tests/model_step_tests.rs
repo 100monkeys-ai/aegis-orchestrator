@@ -253,7 +253,14 @@ fn resolution_gives_the_step_the_pinned_image_and_the_models_resources() {
             assert_eq!(resources.cpu, Some(2000));
             assert_eq!(resources.memory.as_deref(), Some("1Gi"));
             assert_eq!(resources.timeout, Some(Duration::from_secs(600)));
-            assert_eq!(network, None);
+            // M5: the resolved step carries an explicit deny-all, so the
+            // workflow's spec.network never reaches it (aa ITEM-17).
+            assert_eq!(
+                network,
+                Some(Box::new(
+                    aegis_orchestrator_core::domain::network_policy::NetworkPolicy::deny_all()
+                ))
+            );
         }
         other => panic!("expected a ContainerRun, got {other:?}"),
     }
@@ -527,5 +534,38 @@ fn the_whisper_dockerfile_is_pinned_and_cpu_only() {
     assert!(
         dockerfile.matches("sha256sum -c").count() >= 2,
         "the engine source and the weights are not both checked"
+    );
+}
+
+/// M5 (aa ITEM-17): a model step runs with no network whatever the
+/// workflow's `spec.network` admits. A model step declares no `network`
+/// block of its own, so before this it inherited the workflow's policy
+/// (`NetworkPolicy::for_state`, `(Some(workflow), None)`) and ran with egress
+/// beside the person's attachments.
+#[test]
+fn a_model_step_runs_with_no_network_under_a_workflow_that_admits_egress() {
+    use aegis_orchestrator_core::application::temporal_mapper::TemporalWorkflowMapper;
+    use aegis_orchestrator_core::domain::tenant::TenantId;
+
+    let yaml = model_workflow("").replace(
+        "spec:\n  initial_state: TRANSCRIBE",
+        "spec:\n  network:\n    egress:\n      - host: api.example.com\n        protocol: tls\n        ports: [443]\n  initial_state: TRANSCRIBE",
+    );
+    let mut workflow = WorkflowParser::parse_yaml(&yaml)
+        .expect("a workflow with spec.network and a model step parses");
+    assert!(
+        workflow.spec.network.is_some(),
+        "the test's workflow declares spec.network"
+    );
+    workflow
+        .resolve_model_images(Some(&whisper_registry()))
+        .expect("the model step resolves");
+    let definition = TemporalWorkflowMapper::to_temporal_definition(&workflow, &TenantId::consumer())
+        .expect("the workflow maps");
+    let transcribe = &definition.states["TRANSCRIBE"];
+    assert_eq!(
+        transcribe.container_run_network, None,
+        "the model step was sent to the worker with the workflow's egress: {:?}",
+        transcribe.container_run_network
     );
 }

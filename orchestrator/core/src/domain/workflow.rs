@@ -827,6 +827,14 @@ impl Workflow {
     /// pinned image, and the entry's command and resources where the state
     /// sets none. With no registry, a model step is refused as an unknown
     /// model.
+    ///
+    /// The step also gets an explicit deny-all `network` (ADR-143 M5): once
+    /// its image is resolved nothing marks it as a model step, and a step
+    /// with no `network` block inherits the workflow's `spec.network` when
+    /// it runs (`NetworkPolicy::for_state`), so without this a workflow that
+    /// admits egress would run its model step with egress beside the
+    /// person's attachments (aa ITEM-17). Deny-all narrows any workflow
+    /// policy, so it is always admitted.
     pub fn resolve_model_images(
         &mut self,
         registry: Option<&StandardRuntimeRegistry>,
@@ -836,6 +844,7 @@ impl Workflow {
                 image,
                 command,
                 resources,
+                network,
                 ..
             } = &mut state.kind
             else {
@@ -876,6 +885,9 @@ impl Workflow {
                 *resources = entry.resources;
             }
             *image = entry.image;
+            *network = Some(Box::new(
+                crate::domain::network_policy::NetworkPolicy::deny_all(),
+            ));
         }
         Ok(())
     }
