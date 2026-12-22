@@ -797,7 +797,10 @@ spec:
         let mut port = BTreeMap::new();
         port.insert("port".to_string(), "9090".to_string());
         let set = manifest_from_tree("api", path, WITH_SECRETS.as_bytes(), &port).unwrap();
-        assert_eq!(HostStateManifest::parse(&set).unwrap().spec.vars["port"], "9090");
+        assert_eq!(
+            HostStateManifest::parse(&set).unwrap().spec.vars["port"],
+            "9090"
+        );
 
         let other = manifest_from_tree("web", path, WITH_SECRETS.as_bytes(), &none).unwrap_err();
         assert!(other.contains(path) && other.contains("\"web\""), "{other}");
@@ -878,13 +881,11 @@ spec:
 
     #[test]
     fn a_certificate_missing_a_field_naming_another_endpoint_or_a_literal_credential_is_refused() {
-        let missing =
-            WITH_CERTIFICATE.replace("      key_path: /srv/tls/seal-gateway.key\n", "");
+        let missing = WITH_CERTIFICATE.replace("      key_path: /srv/tls/seal-gateway.key\n", "");
         let all = HostStateManifest::parse(&missing).unwrap_err().join("\n");
         assert!(all.contains("(certificate) needs key_path"), "{all}");
 
-        let literal =
-            WITH_CERTIFICATE.replace("\"((secret.pki_secret_id))\"", "\"9d2c-literal\"");
+        let literal = WITH_CERTIFICATE.replace("\"((secret.pki_secret_id))\"", "\"9d2c-literal\"");
         let all = HostStateManifest::parse(&literal).unwrap_err().join("\n");
         assert!(
             all.contains("secret_id must be one ((secret.NAME))"),
@@ -907,7 +908,10 @@ spec:
             "      owner: aegis\n      mode: \"0644\"\n    - id: pod",
         );
         let all = HostStateManifest::parse(&mode).unwrap_err().join("\n");
-        assert!(all.contains("a certificate is always written 0600"), "{all}");
+        assert!(
+            all.contains("a certificate is always written 0600"),
+            "{all}"
+        );
     }
 
     #[test]
@@ -927,7 +931,10 @@ spec:
             "      owner: aegis\n      container_uid: 10000\n    - id: pod",
         );
         HostStateManifest::parse(&with).expect("a container uid with its owner is valid");
-        let no_owner = with.replace("      owner: aegis\n      container_uid", "      container_uid");
+        let no_owner = with.replace(
+            "      owner: aegis\n      container_uid",
+            "      container_uid",
+        );
         let all = HostStateManifest::parse(&no_owner).unwrap_err().join("\n");
         assert!(all.contains("container_uid needs owner"), "{all}");
         let bad = with.replace("container_uid: 10000", "container_uid: \"x\"");

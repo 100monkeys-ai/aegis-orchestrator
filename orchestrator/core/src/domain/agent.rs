@@ -1625,7 +1625,10 @@ mod tests {
         neither.spec.runtime.language = None;
         neither.spec.runtime.version = None;
         let err = neither.validate().unwrap_err();
-        assert!(err.starts_with("spec.runtime: must specify either"), "{err}");
+        assert!(
+            err.starts_with("spec.runtime: must specify either"),
+            "{err}"
+        );
 
         let mut language_only = make_manifest("my-agent");
         language_only.spec.runtime.version = None;
