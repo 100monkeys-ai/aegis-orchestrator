@@ -1785,4 +1785,51 @@ spec:
             "no network block is no egress: {json}"
         );
     }
+
+    // AEGIS ADR-087 D5 (ITEM-7): a ParallelContainerRun step's run_as_user
+    // and read-only root reach the worker with the step, as a ContainerRun
+    // state's reach it as container_run_run_as_user and
+    // container_run_read_only_root_filesystem.
+    #[test]
+    fn a_parallel_steps_run_as_user_and_read_only_root_are_sent_to_the_worker() {
+        let workflow = crate::infrastructure::workflow_parser::WorkflowParser::parse_yaml(
+            r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: sealed-checks
+  version: "1.0.0"
+spec:
+  initial_state: CHECKS
+  states:
+    CHECKS:
+      kind: ParallelContainerRun
+      completion: all_succeed
+      steps:
+        - name: sealed
+          image: "python:3.11-slim"
+          command: ["python", "/workspace/solution.py"]
+          run_as_user: "65534:65534"
+          read_only_root_filesystem: true
+        - name: open
+          image: "rust:1.88"
+          command: ["cargo", "test"]
+      transitions: []
+"#,
+        )
+        .expect("parses");
+        let definition =
+            TemporalWorkflowMapper::to_temporal_definition(&workflow, &TenantId::consumer())
+                .expect("maps");
+        let json = serde_json::to_value(&definition).expect("serialises");
+        let steps = &json["states"]["CHECKS"]["parallel_container_steps"];
+        assert_eq!(steps[0]["name"], "sealed", "{json}");
+        assert_eq!(steps[0]["run_as_user"], "65534:65534", "{json}");
+        assert_eq!(steps[0]["read_only_root_filesystem"], true, "{json}");
+        assert_eq!(steps[1]["name"], "open", "{json}");
+        assert_eq!(steps[1]["read_only_root_filesystem"], false, "{json}");
+        assert!(
+            steps[1].get("run_as_user").is_none(),
+            "a step without run_as_user sends none: {json}"
+        );
+    }
 }

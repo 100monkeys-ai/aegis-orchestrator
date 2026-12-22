@@ -2007,6 +2007,16 @@ pub struct ContainerRunConfig {
     #[serde(default)]
     pub shell: bool,
 
+    /// If true, the step's root filesystem is mounted read-only, as a
+    /// ContainerRun state's `read_only_root_filesystem` (ADR-087 D5).
+    #[serde(default)]
+    pub read_only_root_filesystem: bool,
+
+    /// User the step's process runs as, e.g. "65534:65534", as a
+    /// ContainerRun state's `run_as_user` (ADR-087 D5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as_user: Option<String>,
+
     // AEGIS ADR-169 D1.
     /// What the step's container may reach through the network layer:
     /// narrows the workflow's `spec.network`, never widens it. Absent: the
@@ -3878,6 +3888,8 @@ mod tests {
                             resources: None,
                             registry_credentials: None,
                             shell: false,
+                            read_only_root_filesystem: false,
+                            run_as_user: None,
                             network: None,
                             cache: None,
                             artifacts: None,
@@ -3892,6 +3904,8 @@ mod tests {
                             resources: None,
                             registry_credentials: None,
                             shell: false,
+                            read_only_root_filesystem: false,
+                            run_as_user: None,
                             network: None,
                             cache: None,
                             artifacts: None,

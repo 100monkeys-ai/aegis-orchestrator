@@ -1276,9 +1276,9 @@ impl RunParallelContainerStepsUseCase {
                         max_attempts: 1,
                         // shell is a plain bool (not Option) on ContainerRunConfig.
                         shell: step.shell,
-                        // ParallelContainerRun steps do not carry per-step security overrides.
-                        read_only_root_filesystem: false,
-                        run_as_user: None,
+                        // The step's own, as a ContainerRun state's (ADR-087 D5).
+                        read_only_root_filesystem: step.read_only_root_filesystem,
+                        run_as_user: step.run_as_user,
                         network: step
                             .network
                             .unwrap_or_else(crate::domain::network_policy::NetworkPolicy::deny_all),
@@ -1643,6 +1643,8 @@ mod tests {
             resources: None,
             registry_credentials: None,
             shell,
+            read_only_root_filesystem: false,
+            run_as_user: None,
             network: None,
             cache: None,
             artifacts: None,
@@ -1956,5 +1958,59 @@ mod tests {
         assert_eq!(output.failed, 1);
         assert_eq!(output.strategy, ParallelCompletionStrategy::BestEffort);
         assert!(output.results.iter().any(|result| result.outcome.is_err()));
+    }
+
+    // AEGIS ADR-087 D5 (ITEM-7): a ParallelContainerRun step's run_as_user
+    // and read-only root reach its container, as a ContainerRun state's do.
+    #[tokio::test]
+    async fn parallel_steps_carry_their_run_as_user_and_read_only_root() {
+        let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([
+            (
+                "sealed".to_string(),
+                vec![StubOutcome::Success(ok_result(0))],
+            ),
+            ("open".to_string(), vec![StubOutcome::Success(ok_result(0))]),
+        ]));
+        let single_use_case = Arc::new(placed(runner.clone()));
+        let parallel_use_case =
+            RunParallelContainerStepsUseCase::new(single_use_case, Arc::new(EventBus::new(8)));
+        let sealed: ContainerRunConfig = serde_json::from_value(serde_json::json!({
+            "name": "sealed",
+            "image": "rust:1.88",
+            "command": ["cargo", "run"],
+            "workdir": "/workspace",
+            "run_as_user": "65534:65534",
+            "read_only_root_filesystem": true,
+        }))
+        .expect("a step carrying the ADR-087 D5 fields deserialises");
+
+        let output = parallel_use_case
+            .execute(
+                ExecutionId::new(),
+                StateName::new("CI").unwrap(),
+                vec![sealed, make_step("open", &["cargo", "test"], false)],
+                ParallelCompletionStrategy::AllSucceed,
+                ImagePullPolicy::IfNotPresent,
+                ParallelStepsRun {
+                    workflow_execution_id: Some(uuid::Uuid::nil()),
+                    tenant_id: crate::domain::tenant::TenantId::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.succeeded, 2);
+
+        let recorded = runner.recorded_configs();
+        let config = |name: &str| {
+            recorded
+                .iter()
+                .find(|config| config.name == name)
+                .unwrap_or_else(|| panic!("no container config recorded for step '{name}'"))
+                .clone()
+        };
+        assert_eq!(config("sealed").run_as_user.as_deref(), Some("65534:65534"));
+        assert!(config("sealed").read_only_root_filesystem);
+        assert_eq!(config("open").run_as_user, None);
+        assert!(!config("open").read_only_root_filesystem);
     }
 }
