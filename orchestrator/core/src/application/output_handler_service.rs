@@ -75,7 +75,8 @@ pub trait OutputHandlerService: Send + Sync {
     /// Invoke the configured egress handler and return the handler's output, if any.
     ///
     /// - For `Agent` handlers the return value is the child execution's final output.
-    /// - For `Webhook` handlers the return value is the HTTP response body.
+    /// - For `Webhook` handlers it is `None`: the delivery's status is
+    ///   recorded and the reply's body is never returned (ADR-103 D2).
     /// - `None` is returned when the handler produces no meaningful output.
     ///
     /// # Errors
@@ -383,11 +384,31 @@ async fn invoke_webhook_handler(
     // connection is pinned to those answers, so a second DNS answer cannot
     // move it onto an internal address; redirects are not followed.
     let (url, host, addrs) = webhook_destination(url).await?;
+    let status = deliver_webhook(url, &host, &addrs, method, headers, body, timeout).await?;
 
+    // ADR-103 D2: the state's output is left unchanged and only the delivery
+    // is recorded. Returning the reply as the output let an agent author read
+    // back whatever the orchestrator could reach (ITEM-1473).
+    tracing::info!(host = %host, status = %status, "webhook delivered");
+    Ok(None)
+}
+
+/// Deliver `body` to a destination `webhook_destination` already checked,
+/// pinned to its resolved `addrs` with no redirect followed, and answer the
+/// reply's status (ADR-103 D2; ITEM-1473). The reply's body is never read.
+async fn deliver_webhook(
+    url: reqwest::Url,
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+    method: &str,
+    headers: &std::collections::HashMap<String, String>,
+    body: String,
+    timeout: Duration,
+) -> anyhow::Result<reqwest::StatusCode> {
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(&host, &addrs)
+        .resolve_to_addrs(host, addrs)
         .build()
         .map_err(|e| anyhow!("Failed to build HTTP client: {}", e))?;
 
@@ -421,11 +442,7 @@ async fn invoke_webhook_handler(
         ));
     }
 
-    // ADR-103 D2: the state's output is left unchanged and only the delivery
-    // is recorded. Returning the reply as the output let an agent author read
-    // back whatever the orchestrator could reach (ITEM-1473).
-    tracing::info!(host = %host, status = %response.status(), "webhook delivered");
-    Ok(None)
+    Ok(response.status())
 }
 
 /// Whether a webhook may not be delivered to `ip` (ADR-103 D2; ITEM-1473):
@@ -1306,5 +1323,44 @@ mod webhook_destination_tests {
                 .is_err(),
             "the orchestrator connected to the loopback webhook"
         );
+    }
+
+    /// ITEM-1473: a delivery to an allowed destination records the reply's
+    /// status and returns no output, the reply's body never becoming the
+    /// state's output. Loopback stands in for a public address here; the
+    /// destination check is `webhook_destination`'s, tested above.
+    #[tokio::test]
+    async fn an_allowed_webhook_answers_its_status_and_never_its_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 15\r\nConnection: close\r\n\r\ninternal secret",
+                )
+                .await
+                .unwrap();
+        });
+        let url =
+            reqwest::Url::parse(&format!("http://hooks.example:{}/hook", addr.port())).unwrap();
+
+        let status = deliver_webhook(
+            url,
+            "hooks.example",
+            &[addr],
+            "POST",
+            &HashMap::new(),
+            "the output".to_string(),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("a delivery to an allowed destination succeeds");
+
+        assert_eq!(status, reqwest::StatusCode::CREATED);
+        server.await.unwrap();
     }
 }
