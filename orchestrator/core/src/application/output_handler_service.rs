@@ -32,6 +32,7 @@ use crate::domain::events::ExecutionEvent;
 use crate::domain::execution::{ExecutionId, ExecutionInput, ExecutionStatus};
 use crate::domain::output_handler::OutputHandlerConfig;
 use crate::domain::shared_kernel::TenantId;
+use crate::infrastructure::log_sanitizer::sanitize_url;
 use anyhow::anyhow;
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -478,21 +479,24 @@ fn webhook_ip_is_forbidden(ip: std::net::IpAddr) -> bool {
 async fn webhook_destination(
     url: &str,
 ) -> anyhow::Result<(reqwest::Url, String, Vec<std::net::SocketAddr>)> {
+    // A refusal names the URL as sanitize_url shows it: a webhook URL can
+    // carry a credential in its user info or query (credential_log_corpus).
+    let shown = sanitize_url(url);
     let parsed =
-        reqwest::Url::parse(url).map_err(|e| anyhow!("Webhook URL '{url}' is not a URL: {e}"))?;
+        reqwest::Url::parse(url).map_err(|e| anyhow!("Webhook URL '{shown}' is not a URL: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(anyhow!(
-            "Webhook URL '{url}' refused: its scheme '{}' is not http or https",
+            "Webhook URL '{shown}' refused: its scheme '{}' is not http or https",
             parsed.scheme()
         ));
     }
     let host = parsed
         .host_str()
-        .ok_or_else(|| anyhow!("Webhook URL '{url}' refused: it names no host"))?
+        .ok_or_else(|| anyhow!("Webhook URL '{shown}' refused: it names no host"))?
         .to_string();
     let port = parsed
         .port_or_known_default()
-        .ok_or_else(|| anyhow!("Webhook URL '{url}' refused: it names no port"))?;
+        .ok_or_else(|| anyhow!("Webhook URL '{shown}' refused: it names no port"))?;
     let lookup = host.trim_start_matches('[').trim_end_matches(']');
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((lookup, port))
         .await
