@@ -620,10 +620,9 @@ impl GoalWorld for GoalCallWorld<'_> {
             .ok_or_else(|| {
                 format!("the built-in agent '{GOAL_JUDGE_AGENT_NAME}' is not deployed")
             })?;
-        if let Some(map) = input.as_object_mut() {
-            map.entry("tenant_id")
-                .or_insert_with(|| Value::String(goal.tenant_id.to_string()));
-        }
+        // The goal's tenant, written over any `tenant_id` already in the
+        // input (ITEM-116: the run's tenant is never taken from input text).
+        super::bind_input_tenant(&mut input, &goal.tenant_id);
         self.service
             .execution_service
             .start_execution(

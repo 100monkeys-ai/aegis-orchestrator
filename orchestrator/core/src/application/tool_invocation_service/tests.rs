@@ -5722,6 +5722,113 @@ async fn task_execute_seal_invoke_rejects_malformed_attachments() {
 }
 
 // =============================================================================
+// ITEM-116 (aegis-architecture; security review s06, 2026-12-22): a tenant the
+// caller planted inside `input` never becomes the run's tenant.
+//
+// `aegis.task.execute` and `aegis.agent.generate` bound the top-level
+// `tenant_id` with `enforce_tenant_arg`, then wrote it into the started
+// input with `entry("tenant_id").or_insert_with(..)`, which keeps a
+// `tenant_id` the caller already put inside `input`. `do_start_execution`
+// takes the run's tenant from that key, so a caller in tenant A could start a
+// run, and everything its agent's tools touch, in tenant B (ADR-097: the
+// tenant comes only from authentication, or from an ADR-100 delegation).
+// =============================================================================
+
+fn started_tenant(captured: &Arc<std::sync::Mutex<Option<ExecutionInput>>>) -> Value {
+    let started = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("start_execution must be called");
+    started.input.get("tenant_id").cloned().unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn task_execute_starts_in_the_callers_tenant_whatever_input_tenant_id_says() {
+    let (service, captured) = build_attachments_capturing_service("doc-summarizer", AgentId::new());
+    let tenant_a = TenantId::for_consumer_user("user-a-sub").unwrap();
+    let tenant_b = TenantId::for_consumer_user("user-b-sub").unwrap();
+    let mut args = serde_json::json!({
+        "agent_id": "doc-summarizer",
+        "input": { "tenant_id": tenant_b.to_string(), "topic": "units" },
+    });
+
+    service
+        .invoke_aegis_task_execute_tool(
+            &mut args,
+            &empty_security_context(),
+            None,
+            &consumer_tenant_scope(tenant_a.clone()),
+        )
+        .await
+        .expect("tool invocation should succeed");
+
+    assert_eq!(
+        started_tenant(&captured),
+        Value::String(tenant_a.to_string()),
+        "a caller in tenant A planted tenant B in input.tenant_id and the run was started in it"
+    );
+}
+
+#[tokio::test]
+async fn agent_generate_starts_in_the_callers_tenant_whatever_input_tenant_id_says() {
+    let (service, captured) =
+        build_attachments_capturing_service("agent-creator-agent", AgentId::new());
+    let tenant_a = TenantId::for_consumer_user("user-a-sub").unwrap();
+    let tenant_b = TenantId::for_consumer_user("user-b-sub").unwrap();
+    let mut args = serde_json::json!({
+        "input": { "tenant_id": tenant_b.to_string(), "input": "Create an agent named x" },
+    });
+
+    service
+        .invoke_aegis_agent_generate_tool(
+            &mut args,
+            &empty_security_context(),
+            None,
+            &consumer_tenant_scope(tenant_a.clone()),
+        )
+        .await
+        .expect("tool invocation should succeed");
+
+    assert_eq!(
+        started_tenant(&captured),
+        Value::String(tenant_a.to_string()),
+        "a caller in tenant A planted tenant B in input.tenant_id and the generation was started in it"
+    );
+}
+
+#[tokio::test]
+async fn task_execute_delegation_names_the_tenant_by_the_argument_never_by_input() {
+    // ADR-100: a service account delegates by the top-level `tenant_id`; a
+    // different tenant planted inside `input` is overwritten by it.
+    let (service, captured) = build_attachments_capturing_service("doc-summarizer", AgentId::new());
+    let home = TenantId::for_consumer_user("worker-home-sub").unwrap();
+    let delegated = TenantId::for_consumer_user("user-b-sub").unwrap();
+    let planted = TenantId::for_consumer_user("user-c-sub").unwrap();
+    let mut args = serde_json::json!({
+        "agent_id": "doc-summarizer",
+        "tenant_id": delegated.to_string(),
+        "input": { "tenant_id": planted.to_string() },
+    });
+
+    service
+        .invoke_aegis_task_execute_tool(
+            &mut args,
+            &empty_security_context(),
+            None,
+            &service_account_scope(home),
+        )
+        .await
+        .expect("tool invocation should succeed");
+
+    assert_eq!(
+        started_tenant(&captured),
+        Value::String(delegated.to_string()),
+        "the delegated tenant must be the one the run starts in, not the one planted in input"
+    );
+}
+
+// =============================================================================
 // Regression tests — ADR-097 tenant scope enforcement on aegis.* tool dispatch.
 //
 // Each test below corresponds to the leak documented in

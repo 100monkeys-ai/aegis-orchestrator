@@ -75,13 +75,12 @@ impl ToolInvocationService {
         // conversation the run was started from, only as the facade wrote it.
         super::context_args::carry_conversation(args, &mut input);
 
-        // Resolve and inject the caller's tenant_id into the payload so that
-        // start_execution (and any cluster forwarding) picks up the correct tenant.
+        // The run's tenant is the verified one (`enforce_tenant_arg`: the
+        // caller's, or an ADR-100 / ADR-129 D17 named one), written over any
+        // `tenant_id` the caller put inside `input`: `do_start_execution`
+        // takes the run's tenant from that key (ITEM-116).
         let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
-        if let Some(map) = input.as_object_mut() {
-            map.entry("tenant_id")
-                .or_insert_with(|| serde_json::Value::String(tenant_id.to_string()));
-        }
+        super::bind_input_tenant(&mut input, &tenant_id);
 
         let agent_id = if let Ok(uuid) = uuid::Uuid::parse_str(&agent_ref) {
             if version.is_some() {

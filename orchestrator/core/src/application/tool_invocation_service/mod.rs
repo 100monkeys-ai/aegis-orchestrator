@@ -398,6 +398,24 @@ pub(super) fn caller_tier(
     }
 }
 
+/// Bind the run's tenant on the input a handler starts an execution with:
+/// `tenant`, which the handler verified (`enforce_tenant_arg`, or a goal's
+/// own tenant), written over any `tenant_id` or legacy `tenant` the caller put
+/// inside the input. `do_start_execution` takes the run's tenant from
+/// `input.tenant_id`, so a value kept from the caller's text would start the
+/// run, and every tool its agent calls, in a tenant the caller never proved
+/// (ITEM-116; ADR-097: the tenant comes only from authentication or an
+/// ADR-100 delegation). Never `entry().or_insert_with`.
+pub(super) fn bind_input_tenant(input: &mut Value, tenant: &TenantId) {
+    if let Some(map) = input.as_object_mut() {
+        map.remove("tenant");
+        map.insert(
+            "tenant_id".to_string(),
+            Value::String(tenant.as_str().to_string()),
+        );
+    }
+}
+
 #[cfg(test)]
 mod caller_tier_tests {
     use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};

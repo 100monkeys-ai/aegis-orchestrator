@@ -256,7 +256,7 @@ impl ToolInvocationService {
         let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
 
         // Normalize: if the caller passed a plain string, wrap it as { "input": <str> }.
-        // Then inject tenant_id using the same pattern as invoke_aegis_task_execute_tool.
+        // Then bind the verified tenant as invoke_aegis_task_execute_tool does.
         let mut payload = if raw_input.is_object() {
             raw_input
         } else {
@@ -269,10 +269,8 @@ impl ToolInvocationService {
         // AEGIS ADR-126, Update of 2026-10-07 (2), clauses 3 and 3a: the
         // conversation the run was started from, only as the facade wrote it.
         super::context_args::carry_conversation(args, &mut payload);
-        if let Some(map) = payload.as_object_mut() {
-            map.entry("tenant_id")
-                .or_insert_with(|| serde_json::Value::String(tenant_id.to_string()));
-        }
+        // Over any `tenant_id` the caller put inside `input` (ITEM-116).
+        super::bind_input_tenant(&mut payload, &tenant_id);
 
         let agent_id = match self
             .agent_lifecycle
