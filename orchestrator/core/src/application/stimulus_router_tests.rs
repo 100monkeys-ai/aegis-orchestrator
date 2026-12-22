@@ -293,32 +293,44 @@ async fn a_key_still_starting_is_refused_in_flight() {
     assert!(f.workflows.started.lock().await.is_empty());
 }
 
-/// A proposed change is refused with the agreed reason, starts nothing and
-/// holds no key.
+/// Carbon Forge ADR-0217 D2.4: a proposed change starts its workflow with
+/// its input marked proposed, so core holds the run to a proposal's
+/// restrictions (no vault, no environment, a read-only token).
 #[tokio::test]
-async fn a_proposed_run_is_refused_and_holds_no_key() {
+async fn a_proposed_run_starts_its_workflow_marked_proposed() {
     let f = fixture();
     let mut s = stimulus("k1");
     s.content.proposed = true;
-    let refused = f
-        .router
-        .route(&tenant("acme"), &person(), s)
-        .await
-        .unwrap_err();
+    accepted(f.router.route(&tenant("acme"), &person(), s).await);
+    let started = f.workflows.started.lock().await;
+    assert_eq!(started.len(), 1);
     assert_eq!(
-        refused,
-        StimulusRefusal {
-            status: 422,
-            error: "proposed_run_not_supported",
-            reason: PROPOSED_RUN_REASON.to_string(),
-        }
+        started[0].1.input,
+        json!({
+            "event": {"kind": "cut", "cut": "c-1"},
+            "input": {"target": "production"},
+            "trees": {"site": "tree-1"},
+            "carbon_pipeline": {"proposed": true},
+        })
     );
-    assert!(f.workflows.started.lock().await.is_empty());
+    assert!(crate::domain::proposed_run::is_proposed(
+        &started[0].1.input
+    ));
+}
+
+/// A change that is not proposed starts with no mark.
+#[tokio::test]
+async fn a_run_that_is_not_proposed_is_not_marked() {
+    let f = fixture();
     accepted(
         f.router
             .route(&tenant("acme"), &person(), stimulus("k1"))
             .await,
     );
+    let started = f.workflows.started.lock().await;
+    assert!(!crate::domain::proposed_run::is_proposed(
+        &started[0].1.input
+    ));
 }
 
 /// A run that cannot start is refused 422 and lets its key go, so the same
@@ -622,20 +634,18 @@ async fn a_changed_version_and_a_taken_name_are_refused() {
     assert!(f.workflows.started.lock().await.is_empty());
 }
 
-/// D8: a proposed inline spec is refused before anything is registered.
+/// ADR-0217 D2.4: a proposed inline spec registers its version and starts
+/// it marked proposed.
 #[tokio::test]
-async fn a_proposed_inline_spec_is_refused_and_registers_nothing() {
+async fn a_proposed_inline_spec_starts_marked_proposed() {
     let f = fixture();
     let mut s = spec_stimulus("k1");
     s.content.proposed = true;
-    let refused = f
-        .router
-        .route(&tenant("acme"), &person(), s)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        (refused.status, refused.error),
-        (422, "proposed_run_not_supported")
-    );
-    assert!(f.ephemeral.registered.lock().await.is_empty());
+    accepted(f.router.route(&tenant("acme"), &person(), s).await);
+    assert_eq!(f.ephemeral.registered.lock().await.len(), 1);
+    let started = f.workflows.started.lock().await;
+    assert_eq!(started.len(), 1);
+    assert!(crate::domain::proposed_run::is_proposed(
+        &started[0].1.input
+    ));
 }

@@ -14,11 +14,12 @@
 //!   answers 200 with the first answer and starts nothing.
 //! - An accepted stimulus answers 202 `{stimulus_id, workflow_execution_id,
 //!   html_url}`. A refused one answers 4xx `{error, reason}`.
-//! - `proposed: true` is refused (422) until a proposal's restrictions are
-//!   enforced: no vault, no environment, read-only tree access.
+//! - `proposed: true` starts the run marked proposed (Carbon Forge ADR-0217
+//!   D2.4): core holds it to a proposal's restrictions, no vault, no
+//!   environment and a read-only token (`domain::proposed_run`).
 //!
 //! The workflow's input is the content without `proposed`: `{event, input,
-//! trees}`.
+//! trees}`, with `carbon_pipeline.proposed: true` when it is proposed.
 //!
 //! An inline spec (AEGIS ADR-173): `route` is exactly one of `{workflow}`
 //! or `{spec, name}`. `spec` is a manifest's text and `name` is `<tree
@@ -44,9 +45,6 @@ pub const RECEIPT_TTL_HOURS: i64 = 24;
 
 /// The longest idempotency key accepted.
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
-
-/// The refusal of a proposed run, verbatim as agreed.
-pub const PROPOSED_RUN_REASON: &str = "This run was not started: it is a proposed change, and AEGIS does not yet run proposed changes under their restrictions (no vault, no environment, read-only tree access).";
 
 /// `POST /v1/stimuli`'s body.
 #[derive(Debug, Clone, Deserialize)]
@@ -296,13 +294,6 @@ impl StimulusRouter {
         request: StimulusRequest,
     ) -> Result<StimulusAnswer, StimulusRefusal> {
         let route = validate(&request)?;
-        if request.content.proposed {
-            return Err(StimulusRefusal::new(
-                422,
-                "proposed_run_not_supported",
-                PROPOSED_RUN_REASON,
-            ));
-        }
         let key = ReceiptKey {
             tenant_id: tenant.clone(),
             source: request.source.clone(),
@@ -335,11 +326,16 @@ impl StimulusRouter {
             }
             Reservation::Fresh => {}
         }
-        let input = serde_json::json!({
+        let mut input = serde_json::json!({
             "event": request.content.event,
             "input": request.content.input,
             "trees": request.content.trees,
         });
+        // Carbon Forge ADR-0217 D2.4: core holds a proposed run to a
+        // proposal's restrictions.
+        if request.content.proposed {
+            crate::domain::proposed_run::mark_proposed(&mut input);
+        }
         let (start, shown, inline) = match route {
             Route::Named { name, version } => (
                 start_request(name, version, tenant, input),

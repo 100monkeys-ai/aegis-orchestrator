@@ -830,6 +830,21 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
             return Err(refusal.into());
         }
 
+        // Carbon Forge ADR-0217 D2.4: a proposed run reads no vault and its
+        // token writes nothing, so a workflow naming a vault path or a
+        // Carbon Forge tool that writes is refused before anything is held.
+        if crate::domain::proposed_run::is_proposed(&request.input) {
+            let tree_server = self
+                .execution_tokens
+                .get()
+                .and_then(|tokens| tokens.tree_server());
+            if let Some(sentence) =
+                crate::domain::proposed_run::start_refusal(&workflow, tree_server.as_deref())
+            {
+                return Err(crate::domain::execution::ExecutionError::Refused(sentence).into());
+            }
+        }
+
         // AEGIS ADR-141 F2: a workflow that works on a fixed number of
         // repositories refuses a run naming another number, before anything
         // is held. A `repositories` of another shape is refused by its own

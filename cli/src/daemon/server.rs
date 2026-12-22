@@ -2823,7 +2823,14 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         aegis_orchestrator_core::application::run_container_step::RunContainerStepUseCase::new(
             container_step_runner.clone(),
         )
-        .with_secrets(secrets_manager.clone())
+        .with_secrets(
+            secrets_manager.clone(),
+            Arc::new(
+                aegis_orchestrator_core::application::run_container_step::RecordedProposedRuns::new(
+                    workflow_execution_repo.clone(),
+                ),
+            ),
+        )
         .with_step_files(step_files.clone()),
     );
     // AEGIS ADR-169 D8: every step is placed on its run's step network.

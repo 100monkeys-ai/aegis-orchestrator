@@ -100,7 +100,10 @@ pub struct RunContainerStepUseCase {
     /// Where a step's `((secret.PATH#FIELD))` env references are read: the
     /// run's own workspace store (AEGIS ADR-157 D4). Unset: no step may name
     /// one.
-    secrets: std::sync::OnceLock<Arc<crate::infrastructure::secrets_manager::SecretsManager>>,
+    secrets: std::sync::OnceLock<(
+        Arc<crate::infrastructure::secrets_manager::SecretsManager>,
+        Arc<dyn crate::domain::proposed_run::ProposedRuns>,
+    )>,
     /// Where a step's cache and artifacts are kept (AEGIS ADR-050 E7, E8).
     /// Unset: a step runs without them, and that is logged.
     files: std::sync::OnceLock<Arc<crate::application::step_files::StepFilesUseCase>>,
@@ -149,6 +152,38 @@ pub trait StepRepositories: Send + Sync {
         tenant_id: &crate::domain::tenant::TenantId,
         run: uuid::Uuid,
     ) -> Result<Vec<RunMount>, RunRepositoryError>;
+}
+
+/// [`ProposedRuns`](crate::domain::proposed_run::ProposedRuns) read from the
+/// workflow execution's record: its input's `carbon_pipeline.proposed`
+/// (Carbon Forge ADR-0217 D2.4). A run with no record is an error.
+pub struct RecordedProposedRuns {
+    workflow_executions: Arc<dyn WorkflowExecutionRepository>,
+}
+
+impl RecordedProposedRuns {
+    pub fn new(workflow_executions: Arc<dyn WorkflowExecutionRepository>) -> Self {
+        Self {
+            workflow_executions,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::domain::proposed_run::ProposedRuns for RecordedProposedRuns {
+    async fn is_proposed(
+        &self,
+        tenant: &crate::domain::tenant::TenantId,
+        run: uuid::Uuid,
+    ) -> anyhow::Result<bool> {
+        let execution = self
+            .workflow_executions
+            .find_by_id_for_tenant(tenant, ExecutionId(run))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .ok_or_else(|| anyhow::anyhow!("workflow execution {run} has no record"))?;
+        Ok(crate::domain::proposed_run::is_proposed(&execution.input))
+    }
 }
 
 /// [`StepRepositories`] read from the workflow execution's record: its
@@ -505,12 +540,15 @@ impl RunContainerStepUseCase {
         let _ = self.trees.set(trees);
     }
 
-    /// The store a step's secret references are read from (AEGIS ADR-157 D4).
+    /// The store a step's secret references are read from (AEGIS ADR-157
+    /// D4), and where a run is read as proposed, whose steps read none
+    /// (Carbon Forge ADR-0217 D2.4).
     pub fn with_secrets(
         self,
         secrets: Arc<crate::infrastructure::secrets_manager::SecretsManager>,
+        proposed: Arc<dyn crate::domain::proposed_run::ProposedRuns>,
     ) -> Self {
-        let _ = self.secrets.set(secrets);
+        let _ = self.secrets.set((secrets, proposed));
         self
     }
 
@@ -539,17 +577,39 @@ impl RunContainerStepUseCase {
         if wanted.is_empty() {
             return Ok(values);
         }
+        let Some((store, proposed)) = self.secrets.get() else {
+            return Err(RunContainerStepError::Refused(
+                "this node has no secret store for a step's ((secret.…))".into(),
+            ));
+        };
+        // Carbon Forge ADR-0217 D2.4: a proposed run reads no vault, and a
+        // run whose record cannot be read is not taken for one that is not
+        // proposed.
+        let Some(run) = input.workflow_execution_id else {
+            return Err(RunContainerStepError::Refused(
+                "a step that names no workflow run reads no ((secret.…))".into(),
+            ));
+        };
+        match proposed.is_proposed(&input.tenant_id, run).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(RunContainerStepError::Refused(
+                    crate::domain::proposed_run::PROPOSED_RUN_READS_NO_VAULT.to_string(),
+                ));
+            }
+            Err(e) => {
+                warn!(error = %e, "a step's run could not be read as proposed or not");
+                return Err(RunContainerStepError::Refused(
+                    "the step's run could not be read, so its ((secret.…)) is not read".into(),
+                ));
+            }
+        }
         let tenant = &input.tenant_id;
         if tenant.is_system() || !(tenant.is_team() || tenant.as_str().starts_with("u-")) {
             return Err(RunContainerStepError::Refused(
                 "only a workspace's own run may name ((secret.…)) in a step's env".into(),
             ));
         }
-        let Some(store) = self.secrets.get() else {
-            return Err(RunContainerStepError::Refused(
-                "this node has no secret store for a step's ((secret.…))".into(),
-            ));
-        };
         for r in wanted {
             if values.contains_key(&r) {
                 continue;
@@ -1480,7 +1540,7 @@ mod tests {
             "deploy".to_string(),
             vec![StubOutcome::Success(echo)],
         )]));
-        let uc = placed(runner.clone()).with_secrets(store);
+        let uc = placed(runner.clone()).with_secrets(store, Arc::new(Proposed(false)));
         let mut input = make_input("deploy");
         input.tenant_id = team;
         input.env.insert(
@@ -1505,6 +1565,54 @@ mod tests {
             placed(runner.clone()).run(shared).await,
             Err(RunContainerStepError::Refused(_))
         ));
+    }
+
+    /// Whether a run is proposed, as the test says.
+    struct Proposed(bool);
+
+    #[async_trait::async_trait]
+    impl crate::domain::proposed_run::ProposedRuns for Proposed {
+        async fn is_proposed(
+            &self,
+            _tenant: &crate::domain::tenant::TenantId,
+            _run: uuid::Uuid,
+        ) -> anyhow::Result<bool> {
+            Ok(self.0)
+        }
+    }
+
+    /// Carbon Forge ADR-0217 D2.4: a proposed run reads no vault. Its step
+    /// naming a `((secret.…))`, as a template may render one at run time,
+    /// is refused before any value is read, and no container runs.
+    #[tokio::test]
+    async fn a_proposed_runs_step_reads_no_secret() {
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        let team =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let store = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+        ));
+        let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+            "deploy".to_string(),
+            vec![StubOutcome::Success(ok_result(0))],
+        )]));
+        let uc = placed(runner.clone()).with_secrets(store, Arc::new(Proposed(true)));
+        let mut input = make_input("deploy");
+        input.tenant_id = team;
+        input
+            .env
+            .insert("T".into(), "((secret.cloudflare/zaru#api_token))".into());
+        let refused = uc.run(input).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(RunContainerStepError::Refused(sentence))
+                    if sentence.as_str() == crate::domain::proposed_run::PROPOSED_RUN_READS_NO_VAULT
+            ),
+            "a proposed run's step was not refused for naming a secret"
+        );
+        assert!(runner.recorded_configs().is_empty());
     }
 
     fn make_step(name: &str, command: &[&str], shell: bool) -> ContainerRunConfig {
