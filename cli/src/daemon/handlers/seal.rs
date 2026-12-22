@@ -318,12 +318,15 @@ where
 /// header. Accepts both JWTs (validated against the configured IAM
 /// service) and `aegis_*` API keys (validated against `api_key_repo`).
 ///
-/// Returns `None` if the header is missing/malformed or if validation
-/// fails — the handler maps this to `AttestTenantError::Unauthenticated`.
+/// Refuses [`AttestAuthRefusal::Unauthenticated`] if the header is
+/// missing/malformed or if validation fails — the handler maps this to
+/// `AttestTenantError::Unauthenticated` — and
+/// [`AttestAuthRefusal::WorkspaceNotChosen`] for a connection whose person
+/// has chosen no workspace for it yet (Zaru ADR-0088, Update of 2026-12-22).
 async fn authenticate_attest_request(
     state: &AppState,
     headers: &HeaderMap,
-) -> Option<(AttestCaller, AttestingCredential)> {
+) -> Result<(AttestCaller, AttestingCredential), AttestAuthRefusal> {
     let raw_header = match headers.get("authorization").and_then(|v| v.to_str().ok()) {
         Some(v) => v,
         None => {
@@ -331,7 +334,7 @@ async fn authenticate_attest_request(
                 target: "aegis::seal::attest",
                 "no Authorization header on attestation request"
             );
-            return None;
+            return Err(AttestAuthRefusal::Unauthenticated);
         }
     };
     let raw = match raw_header.strip_prefix("Bearer ") {
@@ -341,7 +344,7 @@ async fn authenticate_attest_request(
                 target: "aegis::seal::attest",
                 "Authorization header lacks Bearer prefix"
             );
-            return None;
+            return Err(AttestAuthRefusal::Unauthenticated);
         }
     };
     if raw.is_empty() {
@@ -349,7 +352,7 @@ async fn authenticate_attest_request(
             target: "aegis::seal::attest",
             "Authorization Bearer value empty"
         );
-        return None;
+        return Err(AttestAuthRefusal::Unauthenticated);
     }
     if raw.starts_with("aegis_") {
         tracing::info!(
@@ -367,9 +370,10 @@ async fn authenticate_attest_request(
             .as_deref(),
             raw,
         )
-        .await?;
+        .await
+        .ok_or(AttestAuthRefusal::Unauthenticated)?;
         let credential = key_credential(&resolved);
-        return Some((
+        return Ok((
             AttestCaller {
                 identity: resolved.identity,
                 escalation: resolved
@@ -392,7 +396,7 @@ async fn authenticate_attest_request(
                 target: "aegis::seal::attest",
                 "iam_service not configured; cannot validate JWT"
             );
-            return None;
+            return Err(AttestAuthRefusal::Unauthenticated);
         }
     };
     let mut validated = match iam.validate_token(raw).await {
@@ -403,7 +407,7 @@ async fn authenticate_attest_request(
                 error = %e,
                 "JWT validation failed"
             );
-            return None;
+            return Err(AttestAuthRefusal::Unauthenticated);
         }
     };
     // The person's tier, not the token's claim (AEGIS ADR-081, Update of
@@ -420,7 +424,7 @@ async fn authenticate_attest_request(
                 error = %e,
                 "the caller's tier could not be read; refusing the attestation"
             );
-            return None;
+            return Err(AttestAuthRefusal::Unauthenticated);
         }
     }
     tracing::info!(
@@ -441,10 +445,13 @@ async fn authenticate_attest_request(
     .await
     {
         ConnectionAttest::NotAConnection => {}
-        ConnectionAttest::Refused => return None,
-        ConnectionAttest::Caller(caller, credential) => return Some((*caller, credential)),
+        ConnectionAttest::Refused => return Err(AttestAuthRefusal::Unauthenticated),
+        ConnectionAttest::Pending(sentence) => {
+            return Err(AttestAuthRefusal::WorkspaceNotChosen(sentence))
+        }
+        ConnectionAttest::Caller(caller, credential) => return Ok((*caller, credential)),
     }
-    Some((
+    Ok((
         AttestCaller {
             identity: validated.identity,
             escalation: None,
@@ -462,6 +469,10 @@ pub(crate) enum ConnectionAttest {
     /// A connection's token that may not attest: revoked in Zaru after it
     /// was issued, or no store to resolve it in.
     Refused,
+    /// A connection's token whose connection has no workspace chosen yet:
+    /// refused with the sentence naming the client, attesting nothing (Zaru
+    /// ADR-0088, Update of 2026-12-22).
+    Pending(String),
     /// A connection's token: the session acts in the connection's
     /// workspace, as an API key's does, with its profile. Boxed: the
     /// caller is far larger than the other variants.
@@ -477,7 +488,7 @@ pub(crate) async fn connection_attest(
     claims: &serde_json::Value,
 ) -> ConnectionAttest {
     use crate::daemon::handlers::mcp_connections::{
-        connection_for_call, ConnectionCaller, ConnectionLookup,
+        connection_for_call, pending_sentence, ConnectionCaller, ConnectionLookup,
     };
     let Some(caller) = ConnectionCaller::from_claims(identity, claims) else {
         // An aegis-cli sign-in revoked in Zaru attests nothing from the
@@ -511,15 +522,20 @@ pub(crate) async fn connection_attest(
                 Box::new(AttestCaller {
                     identity: identity.clone(),
                     escalation: None,
-                    key_workspace: Some(
-                        row.workspace_tenant_id
-                            .unwrap_or_else(|| caller.personal.as_str().to_string()),
-                    ),
+                    // An active connection holds the workspace its person
+                    // chose.
+                    key_workspace: row.workspace_tenant_id,
                 }),
                 AttestingCredential::ApiKey {
                     profile: row.profile_id,
                 },
             )
+        }
+        Ok(ConnectionLookup::Pending(row)) => {
+            if let Err(e) = store.touch(row.id).await {
+                tracing::warn!(error = %e, "a connection's last use could not be noted");
+            }
+            ConnectionAttest::Pending(pending_sentence(&row.client_name))
         }
         Ok(ConnectionLookup::Revoked | ConnectionLookup::NotAMember) => ConnectionAttest::Refused,
         Err(e) => {
@@ -527,6 +543,49 @@ pub(crate) async fn connection_attest(
             ConnectionAttest::Refused
         }
     }
+}
+
+/// Why `/v1/seal/attest` or `/v1/seal/tools` authenticated no caller.
+pub(crate) enum AttestAuthRefusal {
+    /// No credential, or one that does not verify or may not attest.
+    Unauthenticated,
+    /// A connection with no workspace chosen yet: the sentence naming its
+    /// client (Zaru ADR-0088, Update of 2026-12-22).
+    WorkspaceNotChosen(String),
+}
+
+/// The answer to a call through a connection with no workspace chosen yet
+/// (Zaru ADR-0088, Update of 2026-12-22): 403 with the sentence naming the
+/// client. Nothing is attested, and nothing acts in the person's own
+/// workspace.
+pub(crate) fn workspace_not_chosen_response(sentence: &str) -> axum::response::Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": "connection_workspace_not_chosen",
+            "message": sentence,
+        })),
+    )
+        .into_response()
+}
+
+/// `/v1/seal/attest`'s answer: the session, and the tenant it acts in, so
+/// every attest names where its calls will act (SEAT-1's ruling on Zaru
+/// ITEM-1306, 2026-12-22).
+pub(crate) fn attest_answer(
+    status: impl serde::Serialize,
+    security_token: impl serde::Serialize,
+    expires_at: impl serde::Serialize,
+    session_id: impl serde::Serialize,
+    tenant: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "status": status,
+        "security_token": security_token,
+        "expires_at": expires_at,
+        "session_id": session_id,
+        "tenant": tenant,
+    })
 }
 
 /// The credential an `aegis_*` key attests a session as (Zaru ADR-0071
@@ -768,8 +827,15 @@ pub(crate) async fn attest_seal_handler(
     // global middleware only knows JWTs, so we authenticate in-handler
     // and derive a `UserIdentity` from whichever credential was supplied.
     let (caller, credential) = match authenticate_attest_request(&state, &headers).await {
-        Some((caller, credential)) => (Some(caller), credential),
-        None => (None, AttestingCredential::ApiKey { profile: None }),
+        Ok((caller, credential)) => (Some(caller), credential),
+        // Zaru ADR-0088, Update of 2026-12-22: a connection with no
+        // workspace chosen attests nothing, anywhere.
+        Err(AttestAuthRefusal::WorkspaceNotChosen(sentence)) => {
+            return workspace_not_chosen_response(&sentence)
+        }
+        Err(AttestAuthRefusal::Unauthenticated) => {
+            (None, AttestingCredential::ApiKey { profile: None })
+        }
     };
 
     let acting = match attest_team_tenant(
@@ -827,12 +893,13 @@ pub(crate) async fn attest_seal_handler(
             );
             (
                 StatusCode::OK,
-                Json(serde_json::json!({
-                    "status": res.status,
-                    "security_token": res.security_token,
-                    "expires_at": res.expires_at,
-                    "session_id": res.session_id,
-                })),
+                Json(attest_answer(
+                    &res.status,
+                    &res.security_token,
+                    &res.expires_at,
+                    &res.session_id,
+                    &tenant_for_log,
+                )),
             )
                 .into_response()
         }
@@ -961,12 +1028,13 @@ async fn attest_workload(
     }
     (
         StatusCode::OK,
-        Json(serde_json::json!({
-            "status": res.status,
-            "security_token": res.security_token,
-            "expires_at": res.expires_at,
-            "session_id": res.session_id,
-        })),
+        Json(attest_answer(
+            &res.status,
+            &res.security_token,
+            &res.expires_at,
+            &res.session_id,
+            &tenant_for_log,
+        )),
     )
         .into_response()
 }
@@ -1277,15 +1345,20 @@ pub(crate) async fn list_seal_tools_handler(
 
     let tools_result = match (&security_context, headers.contains_key("authorization")) {
         (Some(security_context), true) => {
-            let Some((caller, attested)) = authenticate_attest_request(&state, &headers).await
-            else {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({
-                        "error": "The credential presented could not be authenticated.",
-                    })),
-                )
-                    .into_response();
+            let (caller, attested) = match authenticate_attest_request(&state, &headers).await {
+                Ok(authenticated) => authenticated,
+                Err(AttestAuthRefusal::WorkspaceNotChosen(sentence)) => {
+                    return workspace_not_chosen_response(&sentence)
+                }
+                Err(AttestAuthRefusal::Unauthenticated) => {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({
+                            "error": "The credential presented could not be authenticated.",
+                        })),
+                    )
+                        .into_response();
+                }
             };
             // Zaru ADR-0071 D3: a key's listing naming no profile is for the
             // one chosen for the key.

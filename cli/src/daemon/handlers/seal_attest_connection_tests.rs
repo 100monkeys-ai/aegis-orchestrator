@@ -1,7 +1,9 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! Zaru ADR-0088 O6: a connection's token attests a SEAL session in the
-//! connection's workspace with its profile, as an API key does; a revoked
+//! connection's workspace with its profile, as an API key does; a new
+//! connection attests nothing until its person chooses a workspace (the
+//! Update of 2026-12-22); a revoked
 //! connection's older token does not attest; Zaru Web's token attests as the
 //! person's own session.
 
@@ -14,8 +16,8 @@ use aegis_orchestrator_core::infrastructure::repositories::postgres_mcp_connecti
     ConnectionKind, McpConnectionRow,
 };
 
-use super::{connection_attest, ConnectionAttest};
-use crate::daemon::handlers::mcp_connections::McpConnectionStore;
+use super::{attest_answer, connection_attest, ConnectionAttest};
+use crate::daemon::handlers::mcp_connections::{pending_sentence, McpConnectionStore};
 use crate::daemon::handlers::test_key_workspaces::{own, MEMBER};
 use crate::daemon::handlers::test_mcp_connections::Connections;
 use crate::daemon::handlers::test_support::{consumer, tenant_user};
@@ -73,8 +75,11 @@ async fn a_connection_token_attests_in_the_connections_workspace_with_its_profil
     }
 }
 
+/// Zaru ADR-0088, Update of 2026-12-22: a new client's first call attests
+/// nothing, anywhere: it is recorded pending and refused with the sentence
+/// naming the client. Once its person chooses a workspace, it attests there.
 #[tokio::test]
-async fn a_first_call_attests_in_personal_with_no_profile() {
+async fn a_first_call_attests_nothing_until_a_workspace_is_chosen() {
     let store = Connections::default();
     let identity = consumer(MEMBER);
     match connection_attest(
@@ -85,12 +90,48 @@ async fn a_first_call_attests_in_personal_with_no_profile() {
     )
     .await
     {
+        ConnectionAttest::Pending(sentence) => assert_eq!(sentence, pending_sentence(CLIENT)),
+        _ => panic!("a pending connection attests nothing"),
+    }
+    let id = {
+        let rows = store.rows.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].workspace_tenant_id.is_none(), "nothing acts in {}", own(MEMBER).as_str());
+        rows[0].id
+    };
+    let team = "t-00000000-0000-4000-8000-0000000000aa";
+    store.set_choice(id, MEMBER, team, None).await.unwrap();
+    match connection_attest(
+        Some(&store),
+        None,
+        &identity,
+        &claims(Utc::now().timestamp()),
+    )
+    .await
+    {
         ConnectionAttest::Caller(caller, credential) => {
-            assert_eq!(caller.key_workspace.as_deref(), Some(own(MEMBER).as_str()));
+            assert_eq!(caller.key_workspace.as_deref(), Some(team));
             assert_eq!(credential, AttestingCredential::ApiKey { profile: None });
         }
-        _ => panic!("recorded and attested"),
+        _ => panic!("attests where its person chose"),
     }
+}
+
+/// Every attest names the tenant its session acts in (SEAT-1's ruling on
+/// Zaru ITEM-1306, 2026-12-22).
+#[test]
+fn the_attest_answer_names_its_tenant() {
+    let answer = attest_answer(
+        "attested",
+        "token",
+        "2026-12-22T12:00:00Z",
+        "session-1",
+        "t-00000000-0000-4000-8000-0000000000aa",
+    );
+    assert_eq!(answer["tenant"], "t-00000000-0000-4000-8000-0000000000aa");
+    assert_eq!(answer["session_id"], "session-1");
+    assert_eq!(answer["security_token"], "token");
+    assert_eq!(answer["status"], "attested");
 }
 
 #[tokio::test]
@@ -98,10 +139,10 @@ async fn a_revoked_connections_older_token_does_not_attest() {
     let store = Connections::default();
     let identity = consumer(MEMBER);
     let issued = Utc::now() - Duration::minutes(10);
-    let ConnectionAttest::Caller(..) =
+    let ConnectionAttest::Pending(_) =
         connection_attest(Some(&store), None, &identity, &claims(issued.timestamp())).await
     else {
-        panic!("recorded");
+        panic!("recorded pending");
     };
     let id = store.rows.lock().unwrap()[0].id;
     store.revoke(id, MEMBER).await.unwrap();

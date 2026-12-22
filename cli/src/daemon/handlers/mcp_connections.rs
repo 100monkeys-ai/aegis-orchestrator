@@ -20,9 +20,11 @@
 //!
 //! A connection is a person (`sub`) and a client (`azp`) that registered
 //! itself with Keycloak and was consented to there. Its first call records
-//! it in the person's own workspace with no profile, so it reaches none of
-//! their connections until they choose a workspace and a profile under
-//! Settings › Connected clients. Every call is resolved again: the person
+//! it pending, with no workspace and no profile: every call through it is
+//! refused with [`pending_sentence`], naming the client, until the person
+//! chooses a workspace under Settings › Connected clients, so nothing runs
+//! in their own workspace by default (Zaru ADR-0088, Update of 2026-12-22,
+//! amending O5). Every call is resolved again: the person
 //! must still be an active member of a team workspace (refused, never moved
 //! to another), and a revoked connection is refused even while its access
 //! token lives. Revoking also deletes the person's Keycloak consent for the
@@ -101,6 +103,20 @@ pub(crate) fn not_member_sentence(team: &str) -> String {
         "This connection acts in the team workspace {team}, which you are no longer a member of. Choose another workspace for it on the Connected clients page in Zaru."
     )
 }
+
+/// The sentence every call through a pending connection is refused with,
+/// naming its client: a client acts only in a workspace its person chose for
+/// it (Zaru ADR-0088, Update of 2026-12-22, amending O5).
+pub(crate) fn pending_sentence(client_name: &str) -> String {
+    format!(
+        "This client has no workspace yet: choose one in Zaru Web › Settings › Connected clients ({client_name})."
+    )
+}
+
+/// The refusal of a profile chosen for a pending connection before its
+/// workspace.
+pub(crate) const WORKSPACE_FIRST: &str =
+    "This client has no workspace yet: choose its workspace before its profile.";
 
 // ── The caller of a connection ───────────────────────────────────────────────
 
@@ -350,11 +366,28 @@ pub(crate) enum ConnectionLookup {
     /// A tenant's or team's realm user the realm no longer holds, or holds
     /// disabled.
     NotAMember,
+    /// Recorded, with no workspace chosen for it yet: every call through it
+    /// is refused with [`pending_sentence`], and nothing acts in the person's
+    /// own workspace (Zaru ADR-0088, Update of 2026-12-22). Boxed, as
+    /// `Active` is.
+    Pending(Box<McpConnectionRow>),
 }
 
-/// The connection `caller` is on: the active one, or a new one recorded in
-/// the person's own workspace with no profile when there is none or the
-/// last was revoked before this token was issued.
+/// An unrevoked connection: active once its person chose a workspace for it,
+/// pending until then.
+fn lookup_of(row: McpConnectionRow) -> ConnectionLookup {
+    if row.workspace_tenant_id.is_some() {
+        ConnectionLookup::Active(Box::new(row))
+    } else {
+        ConnectionLookup::Pending(Box::new(row))
+    }
+}
+
+/// The connection `caller` is on: its unrevoked one, active once its person
+/// chose a workspace for it and pending until then, or a new one recorded
+/// pending, with no workspace and no profile, when there is none or the last
+/// was revoked before this token was issued (Zaru ADR-0088, Update of
+/// 2026-12-22).
 pub(crate) async fn connection_for_call(
     store: &dyn McpConnectionStore,
     keycloak: Option<&dyn ConnectionKeycloak>,
@@ -370,9 +403,7 @@ pub(crate) async fn connection_for_call(
         }
     }
     match store.latest(&caller.sub, &caller.client_id).await? {
-        Some(row) if row.revoked_at.is_none() => {
-            return Ok(ConnectionLookup::Active(Box::new(row)))
-        }
+        Some(row) if row.revoked_at.is_none() => return Ok(lookup_of(row)),
         Some(row) if row.revoked_at.is_some_and(|at| caller.issued_at <= at) => {
             return Ok(ConnectionLookup::Revoked)
         }
@@ -399,7 +430,8 @@ pub(crate) async fn connection_for_call(
         client_name,
         kind: ConnectionKind::Mcp,
         session_id: None,
-        workspace_tenant_id: Some(caller.personal.as_str().to_string()),
+        // Pending: no workspace until its person chooses one.
+        workspace_tenant_id: None,
         profile_id: None,
         created_at,
         last_used_at: None,
@@ -409,7 +441,7 @@ pub(crate) async fn connection_for_call(
     store
         .record(&row)
         .await
-        .map(|row| ConnectionLookup::Active(Box::new(row)))
+        .map(lookup_of)
 }
 
 /// `POST /v1/mcp-connections/resolve`'s answer.
@@ -448,12 +480,26 @@ pub(crate) async fn resolve_answer(
                 }),
             )
         }
+        Ok(ConnectionLookup::Pending(row)) => {
+            if let Err(e) = store.touch(row.id).await {
+                tracing::warn!(error = %e, "a connection's last use could not be noted");
+            }
+            return (
+                StatusCode::FORBIDDEN,
+                serde_json::json!({
+                    "error": "connection_workspace_not_chosen",
+                    "message": pending_sentence(&row.client_name),
+                    "connection_id": row.id,
+                    "client_name": row.client_name,
+                }),
+            );
+        }
         Err(e) => return internal(e),
     };
-    let workspace = row
-        .workspace_tenant_id
-        .clone()
-        .unwrap_or_else(|| caller.personal.as_str().to_string());
+    // An active connection holds the workspace its person chose.
+    let Some(workspace) = row.workspace_tenant_id.clone() else {
+        return internal("an active connection holds no workspace".to_string());
+    };
     match key_workspace_team(teams, &caller.sub, &caller.personal, &workspace).await {
         Ok(_) => {}
         Err(KeyWorkspaceRefusal::Internal) => return internal("internal".into()),
@@ -536,6 +582,7 @@ fn connection_view(row: &McpConnectionRow, names: &HashMap<Uuid, String>) -> ser
         "kind": row.kind.as_str(),
         "note": row.note,
         "workspace": row.workspace_tenant_id,
+        "pending": row.kind == ConnectionKind::Mcp && row.workspace_tenant_id.is_none(),
         "profile": row.profile_id,
         "profile_name": row.profile_id.and_then(|id| names.get(&id).cloned()),
         "created_at": row.created_at,
@@ -613,12 +660,11 @@ pub(crate) async fn update_answer(
             return refused(CLI_HAS_NO_WORKSPACE);
         }
         let own = resolve_effective_tenant(Some(identity), None);
-        let current = before
-            .workspace_tenant_id
-            .clone()
-            .unwrap_or_else(|| own.as_str().to_string());
-        let target = match workspace {
-            Some(workspace) => {
+        // A pending connection has no workspace: one is chosen before, or
+        // with, its profile (Zaru ADR-0088, Update of 2026-12-22).
+        let current = before.workspace_tenant_id.clone();
+        let target = match (workspace, &current) {
+            (Some(workspace), _) => {
                 if let Err(refusal) =
                     key_workspace_team(teams, &identity.sub, &own, &workspace).await
                 {
@@ -626,7 +672,8 @@ pub(crate) async fn update_answer(
                 }
                 workspace
             }
-            None => current.clone(),
+            (None, Some(current)) => current.clone(),
+            (None, None) => return refused(WORKSPACE_FIRST),
         };
         names = match profile_names(profiles, identity, &target).await {
             Ok(names) => names,
@@ -636,7 +683,7 @@ pub(crate) async fn update_answer(
         // profile alone keeps the workspace.
         let chosen = match profile {
             Some(chosen) => chosen,
-            None if target == current => before.profile_id,
+            None if Some(&target) == current.as_ref() => before.profile_id,
             None => None,
         };
         let chosen = match checked_profile(chosen, &names) {
@@ -650,7 +697,7 @@ pub(crate) async fn update_answer(
         }
         after.workspace_tenant_id = Some(target.clone());
         after.profile_id = chosen;
-        if (&current, before.profile_id) != (&target, chosen) {
+        if (current.as_deref(), before.profile_id) != (Some(target.as_str()), chosen) {
             teams
                 .event_bus
                 .publish_iam_event(IamEvent::McpConnectionChanged {

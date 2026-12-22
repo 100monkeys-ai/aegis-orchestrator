@@ -117,7 +117,8 @@ async fn an_mcp_connection_is_recorded_with_its_client_and_date_as_its_note() {
     let kc = Keycloak::default();
     let (status, body) =
         resolve_answer(&store, Some(&kc), &world.teams, Some(&caller(MEMBER))).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "pending until a workspace is chosen: {body}");
+    assert_eq!(body["error"], "connection_workspace_not_chosen", "{body}");
     let rows = store.rows.lock().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].kind, ConnectionKind::Mcp);

@@ -1,8 +1,10 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! MCP clients connected by OAuth (Zaru ADR-0088 O5, O6, O7). A
-//! connection's first call records it in its person's own workspace with no
-//! profile; each call checks the person still belongs to a team workspace,
+//! connection's first call records it pending, with no workspace and no
+//! profile, and every call through it is refused with the sentence naming
+//! the client until its person chooses a workspace (the Update of
+//! 2026-12-22, amending O5); each call checks the person still belongs to a team workspace,
 //! refusing with the connection's sentence and never moving it; the person
 //! lists, changes and revokes it; a change is published; a revoke refuses
 //! the next call on an older token, deletes the Keycloak consent, and a new
@@ -24,9 +26,9 @@ use aegis_orchestrator_core::infrastructure::repositories::postgres_mcp_connecti
 };
 
 use super::{
-    connection_for_call, list_answer, not_member_sentence, purge_unused_clients, resolve_answer,
-    revoke_answer, update_answer, ConnectionCaller, ConnectionKeycloak, ConnectionLookup,
-    McpConnectionStore,
+    connection_for_call, list_answer, not_member_sentence, pending_sentence, purge_unused_clients,
+    resolve_answer, revoke_answer, update_answer, ConnectionCaller, ConnectionKeycloak,
+    ConnectionLookup, McpConnectionStore, WORKSPACE_FIRST,
 };
 use crate::daemon::handlers::api_keys::{PROFILE_REFUSAL, WORKSPACE_REFUSAL};
 use crate::daemon::handlers::test_key_workspaces::{
@@ -187,28 +189,99 @@ fn a_connection_token_is_one_whose_scope_holds_zaru_mcp() {
     assert!(ConnectionCaller::from_claims(&identity, &no_azp).is_none());
 }
 
+/// Zaru ADR-0088, Update of 2026-12-22 (amending O5): a client acts only in
+/// a workspace its person chose for it. A new client's first call records it
+/// pending, with no workspace, and is refused with the sentence naming the
+/// client; nothing acts in Personal. Once a workspace is chosen, the next
+/// call acts there.
 #[tokio::test]
-async fn the_first_call_records_the_connection_in_personal_with_no_profile() {
+async fn a_new_clients_first_call_is_refused_pending_and_after_a_choice_acts_there() {
     let world = team_world();
     let store = Connections::default();
     let kc = keycloak();
+    let (profiles, _, _) = profiles(&world);
     let c = caller(MEMBER, Utc::now());
 
     let (status, body) = resolve_answer(&store, Some(&kc), &world.teams, Some(&c)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["workspace"], own(MEMBER).as_str(), "{body}");
-    assert!(body["profile"].is_null(), "{body}");
-    assert_eq!(body["client_id"], CLIENT, "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "connection_workspace_not_chosen", "{body}");
+    assert_eq!(body["message"], pending_sentence("Gemini"), "{body}");
+    assert_eq!(
+        body["message"],
+        "This client has no workspace yet: choose one in Zaru Web › Settings › Connected clients (Gemini)."
+    );
     assert_eq!(body["client_name"], "Gemini", "{body}");
-    assert_eq!(body["user_id"], MEMBER, "{body}");
-    let first = body["connection_id"].clone();
+    let id = body["connection_id"].clone();
 
     let (status, again) = resolve_answer(&store, Some(&kc), &world.teams, Some(&c)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(again["connection_id"], first, "the same connection");
-    let rows = store.rows.lock().unwrap();
-    assert_eq!(rows.len(), 1, "recorded once");
-    assert!(rows[0].last_used_at.is_some(), "a call is noted");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{again}");
+    assert_eq!(again["connection_id"], id, "the same pending connection");
+    assert!(matches!(
+        connection_for_call(&store, Some(&kc), &c).await,
+        Ok(ConnectionLookup::Pending(_))
+    ));
+    {
+        let rows = store.rows.lock().unwrap();
+        assert_eq!(rows.len(), 1, "recorded once");
+        assert!(rows[0].workspace_tenant_id.is_none(), "no row acts in Personal");
+        assert!(rows[0].profile_id.is_none());
+        assert!(
+            rows[0].last_used_at.is_some(),
+            "a refused call is noted, so its person can tell the row apart"
+        );
+    }
+
+    let identity = consumer(MEMBER);
+    let (status, body) = list_answer(&store, Some(&profiles), &identity).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["mcp_connections"][0]["pending"], true, "{body}");
+    assert!(body["mcp_connections"][0]["workspace"].is_null(), "{body}");
+
+    let connection: Uuid = serde_json::from_value(id.clone()).unwrap();
+    let team = world.platform.tenant_id.as_str().to_string();
+    let mut events = world.bus.subscribe();
+    let (status, body) = update_answer(
+        &store,
+        Some(&profiles),
+        &world.teams,
+        &identity,
+        connection,
+        json!({"profile": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a profile before a workspace: {body}");
+    assert_eq!(body["error"], WORKSPACE_FIRST);
+
+    let (status, body) = update_answer(
+        &store,
+        Some(&profiles),
+        &world.teams,
+        &identity,
+        connection,
+        json!({"workspace": team}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pending"], false, "{body}");
+    match events.try_recv() {
+        Ok(DomainEvent::Iam(IamEvent::McpConnectionChanged {
+            from_workspace,
+            to_workspace,
+            ..
+        })) => {
+            assert_eq!(from_workspace, None, "chosen for the first time");
+            assert_eq!(to_workspace, team);
+        }
+        other => panic!("expected McpConnectionChanged, got {other:?}"),
+    }
+
+    let (status, body) = resolve_answer(&store, Some(&kc), &world.teams, Some(&c)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["connection_id"], id, "{body}");
+    assert_eq!(body["workspace"], team, "acts where chosen: {body}");
+    assert!(body["profile"].is_null(), "{body}");
+    assert_eq!(body["client_id"], CLIENT, "{body}");
+    assert_eq!(body["user_id"], MEMBER, "{body}");
 }
 
 #[tokio::test]
@@ -325,10 +398,9 @@ async fn a_revoked_connection_refuses_older_tokens_and_a_new_sign_in_is_a_new_co
         Some(&caller(MEMBER, later)),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_ne!(body["connection_id"], json!(id), "a new connection");
-    assert_eq!(body["workspace"], own(MEMBER).as_str());
-    assert!(body["profile"].is_null());
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "connection_workspace_not_chosen", "{body}");
+    assert_ne!(body["connection_id"], json!(id), "a new connection, pending");
 }
 
 #[tokio::test]
@@ -402,7 +474,7 @@ async fn changing_the_workspace_clears_the_profile_checks_membership_and_is_publ
             assert_eq!(connection_id, mine.id);
             assert_eq!(user_id, MEMBER);
             assert_eq!(client_id, CLIENT);
-            assert_eq!(from_workspace, own(MEMBER).as_str());
+            assert_eq!(from_workspace.as_deref(), Some(own(MEMBER).as_str()));
             assert_eq!(to_workspace, team);
             assert_eq!(from_profile, Some(personal));
             assert_eq!(to_profile, None);
@@ -547,7 +619,9 @@ async fn clients_registered_and_never_used_are_purged_after_a_day() {
 }
 
 /// A person of an Enterprise team's realm (Zaru ADR-0088 Q4): the connection
-/// is recorded in that realm and acts in the team's tenant, their own.
+/// is recorded in that realm, pending like any other until its person
+/// chooses the team's tenant, their own (the Update of 2026-12-22); then it
+/// acts there.
 #[tokio::test]
 async fn a_team_realms_connection_acts_in_its_team_and_is_recorded_in_its_realm() {
     let world = team_world();
@@ -559,10 +633,18 @@ async fn a_team_realms_connection_acts_in_its_team_and_is_recorded_in_its_realm(
     let c = ConnectionCaller::from_claims(&identity, &claims).expect("a connection's token");
     let k = realm_keycloak(&c.realm, "realm-person", Some(true));
     let (status, body) = resolve_answer(&store, Some(&k), &world.teams, Some(&c)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "chosen by no one yet: {body}");
+    assert_eq!(body["error"], "connection_workspace_not_chosen", "{body}");
+    let id = {
+        let rows = store.rows.lock().unwrap();
+        assert_eq!(rows[0].realm, format!("tenant-{team}"));
+        assert!(rows[0].workspace_tenant_id.is_none());
+        rows[0].id
+    };
+    store.set_choice(id, "realm-person", team, None).await.unwrap();
+    let (status, body) = resolve_answer(&store, Some(&k), &world.teams, Some(&c)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["workspace"], team, "{body}");
-    let rows = store.rows.lock().unwrap();
-    assert_eq!(rows[0].realm, format!("tenant-{team}"));
 }
 
 // ── A tenant's or team's realm user is a member while the realm holds them ──
@@ -620,5 +702,10 @@ async fn a_consumer_connection_asks_keycloak_for_no_user() {
     let c = caller(MEMBER, Utc::now());
     let k = keycloak();
     let (status, body) = resolve_answer(&store, Some(&k), &world.teams, Some(&c)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["error"],
+        "connection_workspace_not_chosen",
+        "answered pending, without asking Keycloak for a user: {body}"
+    );
 }
