@@ -31,8 +31,8 @@ use crate::domain::repository::{RepositoryError, TenantRepository};
 use crate::domain::secrets::{SensitiveBytes, SensitiveString};
 use crate::domain::team::{
     InvitationStatus, InvitationTokenDigest, Membership, MembershipRepository, MembershipRole,
-    Team, TeamEvent, TeamId, TeamInvitation, TeamInvitationId, TeamInvitationRepository,
-    TeamRepository,
+    MembershipStatus, Team, TeamEvent, TeamId, TeamInvitation, TeamInvitationId,
+    TeamInvitationRepository, TeamRepository,
 };
 use crate::domain::tenancy::{Tenant, TenantTier};
 use crate::infrastructure::event_bus::EventBus;
@@ -404,10 +404,16 @@ impl StandardTeamService {
         team_id: TeamId,
         actor_user_id: &str,
     ) -> Result<Membership, TeamServiceError> {
+        // aa ITEM-182: `find_by_team` answers revoked rows too, and a revoked
+        // row keeps its role, so only an active membership may manage.
         let memberships = self.membership_repo.find_by_team(&team_id).await?;
         memberships
             .into_iter()
-            .find(|m| m.user_id == actor_user_id && m.role.can_manage_membership())
+            .find(|m| {
+                m.user_id == actor_user_id
+                    && m.status == MembershipStatus::Active
+                    && m.role.can_manage_membership()
+            })
             .ok_or(TeamServiceError::Unauthorized)
     }
 
@@ -1643,6 +1649,98 @@ mod tests {
             None,
             None,
         )
+    }
+
+    /// aa ITEM-182: a revoked Admin keeps no manager rights. The revoked
+    /// row still names the Admin role, so a check on role alone passes it.
+    #[tokio::test]
+    async fn a_revoked_admin_cannot_manage_the_team() {
+        let invitations = Arc::new(StatefulInvitationRepo::default());
+        let svc = build_service_with_invitations(invitations.clone());
+        let team = svc
+            .provision_team(cmd(TenantTier::Business))
+            .await
+            .expect("provision must succeed");
+        let issued = svc
+            .invite_member(InviteMemberCommand {
+                team_id: team.id,
+                invitee_email: "admin@example.com".to_string(),
+                invited_by_user_id: "user-1".to_string(),
+            })
+            .await
+            .expect("invite must succeed");
+        svc.accept_invitation(AcceptInvitationCommand {
+            token: issued.raw_token,
+            authenticated_email: "admin@example.com".to_string(),
+            authenticated_email_verified: true,
+            authenticated_user_id: "user-2".to_string(),
+        })
+        .await
+        .expect("accept must succeed");
+        svc.update_role(
+            team.id,
+            "user-2".to_string(),
+            MembershipRole::Admin,
+            "user-1".to_string(),
+        )
+        .await
+        .expect("promote must succeed");
+        let pending = svc
+            .invite_member(InviteMemberCommand {
+                team_id: team.id,
+                invitee_email: "pending@example.com".to_string(),
+                invited_by_user_id: "user-2".to_string(),
+            })
+            .await
+            .expect("an active admin invites");
+        svc.revoke_membership(team.id, "user-2".to_string(), "user-1".to_string())
+            .await
+            .expect("revoke must succeed");
+
+        let cancelled = svc
+            .cancel_invitation(pending.invitation_id, "user-2".to_string())
+            .await;
+        assert!(
+            matches!(cancelled, Err(TeamServiceError::Unauthorized)),
+            "a revoked admin cancelled an invitation: {cancelled:?}"
+        );
+        let invited = svc
+            .invite_member(InviteMemberCommand {
+                team_id: team.id,
+                invitee_email: "other@example.com".to_string(),
+                invited_by_user_id: "user-2".to_string(),
+            })
+            .await;
+        assert!(
+            matches!(invited, Err(TeamServiceError::Unauthorized)),
+            "a revoked admin invited a member"
+        );
+        let role_changed = svc
+            .update_role(
+                team.id,
+                "user-2".to_string(),
+                MembershipRole::Admin,
+                "user-2".to_string(),
+            )
+            .await;
+        assert!(
+            matches!(role_changed, Err(TeamServiceError::Unauthorized)),
+            "a revoked admin changed a role: {role_changed:?}"
+        );
+        let removed = svc
+            .revoke_membership(team.id, "user-2".to_string(), "user-2".to_string())
+            .await;
+        assert!(
+            matches!(removed, Err(TeamServiceError::Unauthorized)),
+            "a revoked admin revoked a membership: {removed:?}"
+        );
+        let still_pending = invitations
+            .items
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|i| i.id == pending.invitation_id && i.status == InvitationStatus::Pending);
+        assert!(still_pending, "the invitation is no longer pending");
     }
 
     /// The invitation keeps the digest of the token it issued, never the
