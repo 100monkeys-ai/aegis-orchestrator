@@ -225,7 +225,7 @@ impl WorkloadIdentityService {
     }
 
     /// Read each person's tier from `tiers`, to cap the context of a binding
-    /// they put at their own tier (ADR-164 W1, Update of 2026-12-17).
+    /// they put at their own tier (ADR-164 W1 and Trigger clause 11).
     pub fn with_person_tiers(mut self, tiers: Arc<dyn PersonTiers>) -> Self {
         self.tiers = Some(tiers);
         self

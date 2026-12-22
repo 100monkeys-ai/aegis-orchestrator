@@ -63,7 +63,7 @@ pub enum WorkloadAttestRefusal {
     /// The registry, the profiles or Transit could not be read.
     Unavailable(String),
     /// The binding's context carries a Zaru tier above its owner's tier as
-    /// it stands now (ADR-164 W1, Update of 2026-12-17): the owner moved to
+    /// it stands now (ADR-164 W1 and Trigger clause 11): the owner moved to
     /// a lower tier after putting it. The sentence says so.
     TierExceeded(String),
 }
@@ -144,7 +144,7 @@ pub struct WorkloadAttestor {
     sessions: Arc<dyn WorkloadSessions>,
     audit: Arc<dyn WorkloadAuditLog>,
     /// Each person's tier, read at every attestation: the binding's context
-    /// is capped at its owner's tier now (ADR-164 W1, Update of 2026-12-17).
+    /// is capped at its owner's tier now (ADR-164 W1 and Trigger clause 11).
     /// The daemon always sets it; `None` caps nothing.
     tiers: Option<Arc<dyn PersonTiers>>,
 }

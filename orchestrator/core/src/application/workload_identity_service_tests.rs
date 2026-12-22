@@ -1,6 +1,6 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! AEGIS ADR-164 W1, Update of 2026-12-17: a binding's context is capped at
+//! AEGIS ADR-164 W1 and Trigger clause 11: a binding's context is capped at
 //! the tier of the person putting it.
 
 use std::collections::HashMap;

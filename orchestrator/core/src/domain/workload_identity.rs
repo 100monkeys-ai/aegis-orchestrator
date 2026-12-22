@@ -460,7 +460,7 @@ pub fn validate_binding(spec: &BindingSpec, kind: IssuerKind) -> Result<(), Stri
     Ok(())
 }
 
-/// AEGIS ADR-164 W1, Update of 2026-12-17: a binding's `security_context`
+/// AEGIS ADR-164 W1 and Trigger clause 11: a binding's `security_context`
 /// may carry no Zaru tier above `owner`'s, the tier of the person whose
 /// binding it is. A workload's session is held to its context's tier (its
 /// tools, its rate limits), so a context above the owner's would run their

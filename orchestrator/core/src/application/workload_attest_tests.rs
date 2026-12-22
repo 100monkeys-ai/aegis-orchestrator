@@ -393,7 +393,7 @@ impl crate::application::person_tier::PersonTiers for Tiers {
     }
 }
 
-/// ADR-164 W1, Update of 2026-12-17: the binding's zaru-pro context is
+/// ADR-164 W1 and Trigger clause 11: the binding's zaru-pro context is
 /// held to its owner's tier at every attestation. A Pro owner's workload
 /// attests; once the owner is Free it attests nothing; an unreadable tier
 /// is unavailable, not admitted.
