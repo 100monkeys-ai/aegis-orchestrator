@@ -4831,6 +4831,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 aegis_orchestrator_core::application::cluster::AttestNodeUseCase::new(
                     challenge_repo.clone(),
                     cluster_enrolment_repo.clone(),
+                    cluster_repo.clone(),
                 ),
             );
             // ADR-117: edge enrollment service — verifies the bootstrap JWT,

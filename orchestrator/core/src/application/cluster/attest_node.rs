@@ -3,7 +3,7 @@
 
 use crate::domain::cluster::{
     ClusterEnrolmentTokenError, ClusterEnrolmentTokenRepository, NodeCapabilityAdvertisement,
-    NodeChallenge, NodeChallengeRepository, NodeId, NodeRole,
+    NodeChallenge, NodeChallengeRepository, NodeClusterRepository, NodeId, NodeRole,
 };
 use anyhow::{anyhow, Result};
 use std::sync::Arc;
@@ -33,25 +33,46 @@ pub struct AttestNodeResponse {
 pub struct AttestNodeUseCase {
     challenge_repo: Arc<dyn NodeChallengeRepository>,
     enrolment_token_repo: Arc<dyn ClusterEnrolmentTokenRepository>,
+    /// The peers `ChallengeNode` admitted, each with the Ed25519 key pinned
+    /// at its admission (ITEM-76).
+    cluster_repo: Arc<dyn NodeClusterRepository>,
 }
 
 impl AttestNodeUseCase {
     pub fn new(
         challenge_repo: Arc<dyn NodeChallengeRepository>,
         enrolment_token_repo: Arc<dyn ClusterEnrolmentTokenRepository>,
+        cluster_repo: Arc<dyn NodeClusterRepository>,
     ) -> Self {
         Self {
             challenge_repo,
             enrolment_token_repo,
+            cluster_repo,
         }
     }
 
     pub async fn execute(&self, req: AttestNodeRequest) -> Result<AttestNodeResponse> {
+        // ITEM-76 (ADR-059 §2.2, §8): a node `ChallengeNode` already admitted
+        // re-attests to refresh its `NodeSecurityToken`. The enrolment token
+        // is single-use and was redeemed at admission, so the re-attestation
+        // is proven instead by the key pinned on the node's peer row: the
+        // challenge below carries that key, and `ChallengeNode` issues a
+        // token only for a signature it verifies. Another key or another
+        // role is a new admission and redeems an unredeemed token. A
+        // deregistered node has no peer row and is admitted anew.
+        let pinned_reattestation = req.role != NodeRole::Edge
+            && self
+                .cluster_repo
+                .find_peer(&req.node_id)
+                .await?
+                .is_some_and(|peer| peer.role == req.role && peer.public_key == req.public_key);
+
         // Edge nodes use a different bootstrap surface — they present a
         // short-lived enrollment JWT on `ChallengeNode` (ADR-117 §C). Cluster
         // worker / controller / hybrid roles MUST present a single-use cluster
-        // enrolment token on `AttestNode` (security audit 002 §4.9).
-        if req.role != NodeRole::Edge {
+        // enrolment token on `AttestNode` to be admitted (security audit 002
+        // §4.9).
+        if req.role != NodeRole::Edge && !pinned_reattestation {
             if req.enrolment_token.trim().is_empty() {
                 return Err(anyhow!("Cluster admission denied: missing enrolment_token"));
             }
@@ -88,9 +109,11 @@ impl AttestNodeUseCase {
         // ITEM-23 (ADR-059 §2.2): expired challenges were deleted only when
         // `ChallengeNode` read one, so a caller who never redeems left every
         // row behind. Sweep them, then bound what an unauthenticated Edge
-        // caller can make the controller store.
+        // caller can make the controller store. A pinned-key re-attestation
+        // is unauthenticated until `ChallengeNode` too (anyone may present a
+        // peer's public key), so it is held to the same caps (ITEM-76).
         self.challenge_repo.delete_expired_challenges().await?;
-        if req.role == NodeRole::Edge {
+        if req.role == NodeRole::Edge || pinned_reattestation {
             use crate::domain::cluster::{
                 MAX_PENDING_CHALLENGES_TOTAL, MAX_PENDING_EDGE_CHALLENGES_PER_NODE,
             };
@@ -246,7 +269,11 @@ mod tests {
             bound_node: bound,
             redeemed_tokens: Mutex::new(Default::default()),
         });
-        let uc = AttestNodeUseCase::new(challenge_repo.clone(), enrolment_repo);
+        let uc = AttestNodeUseCase::new(
+            challenge_repo.clone(),
+            enrolment_repo,
+            Arc::new(AdmittedPeers::default()),
+        );
 
         let attacker_node = NodeId(Uuid::new_v4());
         let attacker_pubkey = vec![0u8; 32];
@@ -289,7 +316,11 @@ mod tests {
             bound_node: bound,
             redeemed_tokens: Mutex::new(Default::default()),
         });
-        let uc = AttestNodeUseCase::new(challenge_repo, enrolment_repo);
+        let uc = AttestNodeUseCase::new(
+            challenge_repo,
+            enrolment_repo,
+            Arc::new(AdmittedPeers::default()),
+        );
 
         let err = uc
             .execute(AttestNodeRequest {
@@ -318,7 +349,11 @@ mod tests {
             bound_node: bound,
             redeemed_tokens: Mutex::new(Default::default()),
         });
-        let uc = AttestNodeUseCase::new(challenge_repo, enrolment_repo);
+        let uc = AttestNodeUseCase::new(
+            challenge_repo,
+            enrolment_repo,
+            Arc::new(AdmittedPeers::default()),
+        );
 
         let make_req = |tok: &str| AttestNodeRequest {
             node_id: bound,
@@ -358,7 +393,11 @@ mod tests {
             bound_node: NodeId(Uuid::new_v4()),
             redeemed_tokens: Mutex::new(Default::default()),
         });
-        let uc = AttestNodeUseCase::new(challenge_repo.clone(), enrolment_repo);
+        let uc = AttestNodeUseCase::new(
+            challenge_repo.clone(),
+            enrolment_repo,
+            Arc::new(AdmittedPeers::default()),
+        );
         (challenge_repo, uc)
     }
 
@@ -456,5 +495,231 @@ mod tests {
         let saved = repo.saved.lock();
         assert_eq!(saved.len(), 1, "expired challenges must be swept");
         assert!(saved.values().all(|c| !c.is_expired()));
+    }
+
+    // ─── aegis-architecture ITEM-76 (ADR-059 §2.2, §8): token refresh ──────
+    //
+    // A worker refreshes its `NodeSecurityToken` by attesting again before
+    // it expires. It re-presented its single-use enrolment token, already
+    // redeemed at admission, so the refresh was refused and the worker
+    // dropped out of the cluster an hour after it joined. A node that
+    // `ChallengeNode` admitted is proven by the Ed25519 key pinned on its
+    // peer row: its re-attestation is challenged against that key and
+    // redeems no enrolment token. A different key or a different role is a
+    // new admission and still needs an unredeemed token.
+
+    use crate::domain::cluster::{NodeClusterRepository, NodePeer, NodePeerStatus};
+
+    /// The peers `ChallengeNode` admitted; `AttestNode` reads `find_peer`.
+    #[derive(Default)]
+    struct AdmittedPeers {
+        peers: Mutex<Vec<NodePeer>>,
+    }
+
+    #[async_trait]
+    impl NodeClusterRepository for AdmittedPeers {
+        async fn upsert_peer(&self, peer: &NodePeer) -> anyhow::Result<()> {
+            let mut peers = self.peers.lock();
+            peers.retain(|p| p.node_id != peer.node_id);
+            peers.push(peer.clone());
+            Ok(())
+        }
+        async fn find_peer(&self, node_id: &NodeId) -> anyhow::Result<Option<NodePeer>> {
+            Ok(self
+                .peers
+                .lock()
+                .iter()
+                .find(|p| &p.node_id == node_id)
+                .cloned())
+        }
+        async fn list_peers_by_status(&self, _: NodePeerStatus) -> anyhow::Result<Vec<NodePeer>> {
+            Ok(vec![])
+        }
+        async fn record_heartbeat(
+            &self,
+            _: &NodeId,
+            _: crate::domain::cluster::ResourceSnapshot,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn mark_unhealthy(
+            &self,
+            _: &NodeId,
+            _: crate::domain::cluster_membership::DutyFence,
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn start_drain(&self, _: &NodeId) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn deregister(&self, node_id: &NodeId, _: &str) -> anyhow::Result<()> {
+            self.peers.lock().retain(|p| &p.node_id != node_id);
+            Ok(())
+        }
+        async fn get_config_version(&self, _: &NodeId) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn record_config_version(&self, _: &NodeId, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn list_all_peers(&self) -> anyhow::Result<Vec<NodePeer>> {
+            Ok(self.peers.lock().clone())
+        }
+        async fn count_by_status(&self) -> anyhow::Result<HashMap<NodePeerStatus, usize>> {
+            Ok(HashMap::new())
+        }
+    }
+
+    const PINNED_KEY: [u8; 32] = [1u8; 32];
+
+    fn worker_req(node_id: NodeId, role: NodeRole, key: [u8; 32], tok: &str) -> AttestNodeRequest {
+        AttestNodeRequest {
+            node_id,
+            role,
+            public_key: key.to_vec(),
+            capabilities: caps(),
+            grpc_address: "10.0.0.1:50056".to_string(),
+            enrolment_token: tok.to_string(),
+        }
+    }
+
+    /// Admits `node` the way production does: `AttestNode` redeems the
+    /// token, then `ChallengeNode` pins the key on the node's peer row.
+    async fn admitted_worker() -> (
+        NodeId,
+        Arc<InMemoryChallengeRepo>,
+        Arc<AdmittedPeers>,
+        AttestNodeUseCase,
+    ) {
+        let node = NodeId(Uuid::new_v4());
+        let challenge_repo = Arc::new(InMemoryChallengeRepo {
+            saved: Mutex::new(HashMap::new()),
+        });
+        let enrolment_repo = Arc::new(InMemoryEnrolmentRepo {
+            bound_node: node,
+            redeemed_tokens: Mutex::new(Default::default()),
+        });
+        let peers = Arc::new(AdmittedPeers::default());
+        let uc = AttestNodeUseCase::new(challenge_repo.clone(), enrolment_repo, peers.clone());
+        uc.execute(worker_req(node, NodeRole::Worker, PINNED_KEY, "token-A"))
+            .await
+            .expect("admission with an unredeemed token must succeed");
+        let now = chrono::Utc::now();
+        peers
+            .upsert_peer(&NodePeer {
+                node_id: node,
+                role: NodeRole::Worker,
+                public_key: PINNED_KEY.to_vec(),
+                capabilities: caps(),
+                grpc_address: "10.0.0.1:50056".to_string(),
+                status: NodePeerStatus::Active,
+                last_heartbeat_at: now,
+                registered_at: now,
+            })
+            .await
+            .unwrap();
+        challenge_repo.saved.lock().clear();
+        (node, challenge_repo, peers, uc)
+    }
+
+    /// ITEM-76: the refresh of an admitted worker, which re-presents its
+    /// redeemed token or presents none, is challenged against its pinned key
+    /// instead of being refused.
+    #[tokio::test]
+    async fn admitted_worker_reattests_with_its_pinned_key_after_its_token_was_redeemed() {
+        let (node, challenge_repo, _peers, uc) = admitted_worker().await;
+
+        uc.execute(worker_req(node, NodeRole::Worker, PINNED_KEY, "token-A"))
+            .await
+            .expect("a refresh re-presenting the redeemed token must be challenged");
+        uc.execute(worker_req(node, NodeRole::Worker, PINNED_KEY, ""))
+            .await
+            .expect("a refresh presenting no token must be challenged");
+
+        let saved = challenge_repo.saved.lock();
+        assert_eq!(saved.len(), 2, "each refresh must persist one challenge");
+        assert!(
+            saved
+                .values()
+                .all(|c| c.node_id == node && c.public_key == PINNED_KEY),
+            "a refresh must be challenged against the pinned key"
+        );
+    }
+
+    /// ITEM-76: a caller presenting an admitted node's id with another key is
+    /// a new admission; with the redeemed token or none it is refused and
+    /// stores no challenge.
+    #[tokio::test]
+    async fn reattestation_with_another_key_still_needs_an_unredeemed_token() {
+        let (node, challenge_repo, _peers, uc) = admitted_worker().await;
+        let other_key = [9u8; 32];
+
+        let err = uc
+            .execute(worker_req(node, NodeRole::Worker, other_key, "token-A"))
+            .await
+            .expect_err("another key with the redeemed token must be refused");
+        assert!(format!("{err}").contains("already redeemed"), "{err}");
+        let err = uc
+            .execute(worker_req(node, NodeRole::Worker, other_key, ""))
+            .await
+            .expect_err("another key with no token must be refused");
+        assert!(
+            format!("{err}").contains("missing enrolment_token"),
+            "{err}"
+        );
+        assert!(challenge_repo.saved.lock().is_empty());
+    }
+
+    /// ITEM-76: the pinned key re-attests only the role it was admitted
+    /// with; claiming another role is a new admission.
+    #[tokio::test]
+    async fn reattestation_under_another_role_still_needs_an_unredeemed_token() {
+        let (node, challenge_repo, _peers, uc) = admitted_worker().await;
+
+        let err = uc
+            .execute(worker_req(node, NodeRole::Controller, PINNED_KEY, ""))
+            .await
+            .expect_err("the pinned key under another role must be refused");
+        assert!(
+            format!("{err}").contains("missing enrolment_token"),
+            "{err}"
+        );
+        assert!(challenge_repo.saved.lock().is_empty());
+    }
+
+    /// ITEM-76: a deregistered node has no pinned key, so attesting again
+    /// is a new admission.
+    #[tokio::test]
+    async fn deregistered_node_needs_a_new_admission() {
+        let (node, challenge_repo, peers, uc) = admitted_worker().await;
+        peers.deregister(&node, "graceful shutdown").await.unwrap();
+
+        let err = uc
+            .execute(worker_req(node, NodeRole::Worker, PINNED_KEY, "token-A"))
+            .await
+            .expect_err("a deregistered node re-presenting its redeemed token must be refused");
+        assert!(format!("{err}").contains("already redeemed"), "{err}");
+        assert!(challenge_repo.saved.lock().is_empty());
+    }
+
+    /// ITEM-76: the pinned-key path is unauthenticated until `ChallengeNode`,
+    /// so it is held to the same caps on unredeemed challenges as Edge.
+    #[tokio::test]
+    async fn pinned_key_reattestation_is_capped_like_edge() {
+        let (node, challenge_repo, _peers, uc) = admitted_worker().await;
+        for i in 0..5 {
+            uc.execute(worker_req(node, NodeRole::Worker, PINNED_KEY, ""))
+                .await
+                .unwrap_or_else(|e| panic!("re-attest {} within the cap must succeed: {e}", i + 1));
+        }
+        let err = uc
+            .execute(worker_req(node, NodeRole::Worker, PINNED_KEY, ""))
+            .await
+            .expect_err("a sixth unredeemed re-attestation challenge must be refused");
+        assert!(
+            format!("{err}").contains("too many unredeemed challenges"),
+            "{err}"
+        );
+        assert_eq!(challenge_repo.saved.lock().len(), 5);
     }
 }

@@ -49,8 +49,9 @@ pub struct WorkerLifecycle {
     token_refresh_margin: Duration,
     signing_key: Arc<ed25519_dalek::SigningKey>,
     /// Audit 002 §4.9: cluster admission token presented on the initial
-    /// `AttestNode` call (and on every re-attestation). Sourced from
-    /// `spec.cluster.controller.token` in the node config.
+    /// `AttestNode` call only. It is single-use; a token refresh re-attests
+    /// with the node key pinned at admission and presents none (ITEM-76).
+    /// Sourced from `spec.cluster.controller.token` in the node config.
     enrolment_token: String,
 }
 
@@ -137,12 +138,15 @@ impl WorkerLifecycle {
                                 "Token approaching expiry, re-attesting"
                             );
                             let public_key = self.signing_key.verifying_key().to_bytes().to_vec();
+                            // ITEM-76 (ADR-059 §2.2): the enrolment token was
+                            // redeemed at admission; the controller proves this
+                            // re-attestation by the pinned node key instead.
                             match self.client.attest_and_challenge(
                                 self.role,
                                 public_key,
                                 self.capabilities.clone(),
                                 self.grpc_address.clone(),
-                                self.enrolment_token.clone(),
+                                String::new(),
                             ).await {
                                 Ok(_) => tracing::info!(node_id = %self.node_id, "Token refreshed successfully"),
                                 Err(e) => tracing::warn!(

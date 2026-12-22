@@ -831,7 +831,9 @@ mod prod_handler_stubs {
             unimplemented!("test stub")
         }
         async fn find_peer(&self, _node_id: &NodeId) -> anyhow::Result<Option<NodePeer>> {
-            unimplemented!("test stub")
+            // AttestNode reads it for every non-Edge role (ITEM-76): no
+            // node has been admitted.
+            Ok(None)
         }
         async fn list_peers_by_status(
             &self,
@@ -1090,6 +1092,7 @@ mod prod_handler_stubs {
         let attest_uc = Arc::new(AttestNodeUseCase::new(
             challenge_repo.clone(),
             enrolment_token_repo,
+            cluster_repo.clone(),
         ));
         let challenge_uc = Arc::new(ChallengeNodeUseCase::new(
             challenge_repo,
@@ -1764,6 +1767,7 @@ mod node_role_mapping_stubs {
         let attest_uc = Arc::new(AttestNodeUseCase::new(
             challenge_repo.clone(),
             enrolment_token_repo,
+            cluster_repo.clone(),
         ));
         let challenge_uc = Arc::new(ChallengeNodeUseCase::new(
             challenge_repo,

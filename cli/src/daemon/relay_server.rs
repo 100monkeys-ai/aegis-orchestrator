@@ -259,6 +259,7 @@ pub(crate) fn build_relay_cluster(
     let attest_uc = Arc::new(AttestNodeUseCase::new(
         challenge_repo.clone(),
         cluster_enrolment_repo.clone(),
+        cluster_repo.clone(),
     ));
 
     // ADR-117: the relay holds the OpenBao policy
