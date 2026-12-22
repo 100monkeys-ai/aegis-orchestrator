@@ -153,6 +153,9 @@ struct EdgeCredentials {
     /// The node's bearer token. Prints redacted.
     node_security_token: SensitiveString,
     node_id_str: String,
+    /// The tenant the node token binds this edge to (its `tid` claim). A
+    /// command for any other tenant is refused (zaru ITEM-1474).
+    tenant_id: Option<String>,
 }
 
 /// Per-connect view of the lifecycle config plus the credentials freshly
@@ -177,10 +180,12 @@ fn load_credentials_from_disk(state_dir: &Path) -> Result<EdgeCredentials> {
         .with_context(|| format!("reload NodeSecurityToken from {}", state_dir.display()))?;
     let node_id_str = grpc::node_id_from_token(&node_security_token)
         .context("derive node_id from reloaded NodeSecurityToken")?;
+    let tenant_id = grpc::tenant_id_from_token(&node_security_token);
     Ok(EdgeCredentials {
         signing_key,
         node_security_token: node_security_token.into(),
         node_id_str,
+        tenant_id,
     })
 }
 
@@ -464,6 +469,32 @@ fn attested_principal(envelope: &ProtoSealEnvelope) -> Option<String> {
     text("principal")
 }
 
+/// The command must be for the tenant this daemon's node token binds it to
+/// (zaru ITEM-1474): the orchestrator's dispatch check alone let a command
+/// for another tenant run here. A daemon whose token names no tenant runs
+/// nothing until `aegis edge token refresh` gives it one.
+fn check_own_tenant(
+    envelope: &ProtoSealEnvelope,
+    own_tenant: Option<&str>,
+) -> Result<(), Box<EdgeResult>> {
+    let Some(own) = own_tenant.filter(|t| !t.trim().is_empty()) else {
+        return Err(Box::new(error_result(
+            "envelope_invalid",
+            "this edge's node token names no tenant; refresh it before it runs commands",
+        )));
+    };
+    if envelope.tenant_id != own {
+        return Err(Box::new(error_result(
+            "envelope_invalid",
+            format!(
+                "inner SealEnvelope tenant_id '{}' is not this edge's tenant",
+                envelope.tenant_id
+            ),
+        )));
+    }
+    Ok(())
+}
+
 fn check_context_and_tenant(
     envelope: &ProtoSealEnvelope,
     outer_scn: &str,
@@ -493,14 +524,17 @@ fn check_context_and_tenant(
 ///   segments). Full RS256 signature verification requires fetching the
 ///   originating realm's JWKS, which the edge daemon does not have a path
 ///   to in v1 — see TODO below.
-/// * `tenant_id` is non-empty.
+/// * `tenant_id` is non-empty and is `own_tenant`, the tenant this edge's
+///   node token binds it to (zaru ITEM-1474).
 /// * `security_context_name` matches the value on the outer
 ///   `InvokeToolCommand` (consistency check — protects against a server-side
 ///   bug substituting contexts in the inner envelope).
 fn verify_inner_envelope(
     envelope: &ProtoSealEnvelope,
     outer_scn: &str,
+    own_tenant: Option<&str>,
 ) -> Result<(), Box<EdgeResult>> {
+    check_own_tenant(envelope, own_tenant)?;
     // ADR-157 D12: a run an MCP call or a workflow started carries no user
     // token. The orchestrator attests its principal in the payload, under
     // the controller-signed outer envelope this daemon has already verified.
@@ -605,7 +639,11 @@ async fn handle_invoke_tool(
             );
         }
     };
-    if let Err(e) = verify_inner_envelope(envelope, &inv.security_context_name) {
+    if let Err(e) = verify_inner_envelope(
+        envelope,
+        &inv.security_context_name,
+        session.creds.tenant_id.as_deref(),
+    ) {
         return *e;
     }
 
@@ -1050,6 +1088,7 @@ mod tests {
             signing_key: Arc::new(SigningKey::from_bytes(&[9u8; 32])),
             node_security_token: "Mk7-edge-credentials-token-marker".into(),
             node_id_str: "node-1".to_string(),
+            tenant_id: Some("t-1".to_string()),
         };
         let printed = format!("{creds:?}");
         assert!(
@@ -1192,7 +1231,7 @@ mod tests {
             payload: None,
             signature: vec![],
         };
-        let err = verify_inner_envelope(&env, "ctx").unwrap_err();
+        let err = verify_inner_envelope(&env, "ctx", Some("t")).unwrap_err();
         assert_eq!(err.error_kind, "envelope_invalid");
     }
 
@@ -1207,7 +1246,7 @@ mod tests {
             payload: None,
             signature: vec![],
         };
-        let err = verify_inner_envelope(&env, "expected").unwrap_err();
+        let err = verify_inner_envelope(&env, "expected", Some("t")).unwrap_err();
         assert_eq!(err.error_kind, "envelope_invalid");
         assert!(err.error_message.contains("security_context_name"));
     }
@@ -1221,7 +1260,88 @@ mod tests {
             payload: None,
             signature: vec![],
         };
-        verify_inner_envelope(&env, "ctx").expect("accept consistent envelope");
+        verify_inner_envelope(&env, "ctx", Some("t")).expect("accept consistent envelope");
+    }
+
+    // Regression for zaru ITEM-1474: the daemon checked only that the inner
+    // envelope's tenant was non-empty, so a command for another tenant ran
+    // on this host. It must be the tenant this daemon's node token binds.
+
+    fn envelope_for(tenant: &str) -> ProtoSealEnvelope {
+        ProtoSealEnvelope {
+            user_security_token: "a.b.c".into(),
+            tenant_id: tenant.into(),
+            security_context_name: "ctx".into(),
+            payload: None,
+            signature: vec![],
+        }
+    }
+
+    #[test]
+    fn verify_inner_envelope_refuses_another_tenants_command() {
+        let err = verify_inner_envelope(&envelope_for("t-other"), "ctx", Some("t-mine"))
+            .unwrap_err();
+        assert_eq!(err.error_kind, "envelope_invalid");
+        assert!(err.error_message.contains("tenant"), "{}", err.error_message);
+    }
+
+    #[test]
+    fn verify_inner_envelope_refuses_an_attested_command_for_another_tenant() {
+        use prost_types::{value::Kind, Struct, Value};
+        let text = |s: &str| Value {
+            kind: Some(Kind::StringValue(s.into())),
+        };
+        let attestation = Struct {
+            fields: [
+                ("via".to_string(), text("mcp")),
+                ("principal".to_string(), text("u-someone")),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let env = ProtoSealEnvelope {
+            user_security_token: String::new(),
+            tenant_id: "t-other".into(),
+            security_context_name: "ctx".into(),
+            payload: Some(Struct {
+                fields: [(
+                    "attestation".to_string(),
+                    Value {
+                        kind: Some(Kind::StructValue(attestation)),
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            }),
+            signature: vec![],
+        };
+        assert!(verify_inner_envelope(&env, "ctx", Some("t-other")).is_ok());
+        let err = verify_inner_envelope(&env, "ctx", Some("t-mine")).unwrap_err();
+        assert!(err.error_message.contains("tenant"), "{}", err.error_message);
+    }
+
+    #[test]
+    fn verify_inner_envelope_refuses_when_the_daemon_knows_no_tenant() {
+        let err = verify_inner_envelope(&envelope_for("t-mine"), "ctx", None).unwrap_err();
+        assert_eq!(err.error_kind, "envelope_invalid");
+    }
+
+    #[test]
+    fn load_credentials_reads_the_tenant_the_node_token_binds() {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let sub = uuid::Uuid::new_v4().to_string();
+        let token = format!(
+            "{}.{}.{}",
+            b64.encode(b"{}"),
+            b64.encode(format!("{{\"sub\":\"{sub}\",\"tid\":\"t-mine\"}}").as_bytes()),
+            b64.encode(b"sig")
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("node.key"), [11u8; 32]).unwrap();
+        std::fs::write(tmp.path().join("node.token"), &token).unwrap();
+        let creds = load_credentials_from_disk(tmp.path()).expect("load");
+        assert_eq!(creds.tenant_id.as_deref(), Some("t-mine"));
     }
 
     #[test]
@@ -1648,21 +1768,37 @@ mod attestation_tests {
         let att = serde_json::json!({ "via": "seal_session", "principal": "user-1", "reference": "exec-1" });
         assert!(verify_inner_envelope(
             &envelope("", Some(att.clone()), "host-admin"),
-            "host-admin"
+            "host-admin",
+            Some("t-1")
         )
         .is_ok());
         assert!(
-            verify_inner_envelope(&envelope("", Some(att), "host-admin"), "zaru-free").is_err(),
+            verify_inner_envelope(
+                &envelope("", Some(att), "host-admin"),
+                "zaru-free",
+                Some("t-1")
+            )
+            .is_err(),
             "the attested envelope's context must still match the command's"
         );
     }
 
     #[test]
     fn no_token_and_no_attestation_is_refused() {
-        assert!(verify_inner_envelope(&envelope("", None, "host-admin"), "host-admin").is_err());
+        assert!(verify_inner_envelope(
+            &envelope("", None, "host-admin"),
+            "host-admin",
+            Some("t-1")
+        )
+        .is_err());
         let hollow = serde_json::json!({ "via": "seal_session", "principal": "" });
         assert!(
-            verify_inner_envelope(&envelope("", Some(hollow), "host-admin"), "host-admin").is_err()
+            verify_inner_envelope(
+                &envelope("", Some(hollow), "host-admin"),
+                "host-admin",
+                Some("t-1")
+            )
+            .is_err()
         );
     }
 }

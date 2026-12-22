@@ -88,6 +88,22 @@ pub fn node_id_from_token(jwt: &str) -> Result<String> {
     Ok(c.sub)
 }
 
+/// The tenant a NodeSecurityToken binds its edge to: its `tid` claim, when
+/// the token is a well-formed JWT carrying a non-empty one (zaru ITEM-1474).
+pub fn tenant_id_from_token(jwt: &str) -> Option<String> {
+    let claims = jwt.trim().split('.').nth(1)?;
+    let claims_b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(claims)
+        .ok()?;
+    #[derive(serde::Deserialize)]
+    struct C {
+        #[serde(default)]
+        tid: Option<String>,
+    }
+    let c: C = serde_json::from_slice(&claims_b).ok()?;
+    c.tid.filter(|t| !t.trim().is_empty())
+}
+
 /// Read the daemon's persisted `node_id` (UUID) from
 /// `aegis-config.yaml` `spec.node.id`. The CLI mints this UUID at bootstrap
 /// time and writes it into the config; subsequent enrollments and the
