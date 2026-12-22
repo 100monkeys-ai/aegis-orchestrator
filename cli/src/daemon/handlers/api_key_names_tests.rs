@@ -14,8 +14,15 @@ use crate::daemon::api_key_identity::test_keys::key_row;
 use crate::daemon::handlers::test_key_workspaces::{own, team_world, Keys, MEMBER};
 use crate::daemon::handlers::test_support::consumer;
 
+/// A key request with an expiry: a key without one is an `aegis:admin`'s
+/// alone, and these tests are about the name.
 fn request(name: &str) -> CreateApiKeyRequest {
-    serde_json::from_value(json!({"name": name, "scopes": []})).unwrap()
+    serde_json::from_value(json!({
+        "name": name,
+        "scopes": [],
+        "expires_at": "2099-01-01T00:00:00Z",
+    }))
+    .unwrap()
 }
 
 fn stored(keys: &Keys) -> Uuid {

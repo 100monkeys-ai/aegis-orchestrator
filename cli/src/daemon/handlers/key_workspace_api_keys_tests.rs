@@ -57,8 +57,14 @@ fn profiles(world: &TeamWorld) -> Profiles {
     }
 }
 
+/// A key request with an expiry: a key without one is an `aegis:admin`'s
+/// alone, and these tests are about the workspace.
 fn request(body: Value) -> CreateApiKeyRequest {
-    let mut base = json!({"name": "ci", "scopes": []});
+    let mut base = json!({
+        "name": "ci",
+        "scopes": [],
+        "expires_at": "2099-01-01T00:00:00Z",
+    });
     base.as_object_mut()
         .unwrap()
         .extend(body.as_object().unwrap().clone());

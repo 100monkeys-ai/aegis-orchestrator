@@ -2990,7 +2990,7 @@ mod tests {
             Some(vec!["no-new-privileges".to_string()])
         );
         assert_eq!(host_config.pids_limit, Some(super::AGENT_PIDS_LIMIT));
-        assert!(super::AGENT_PIDS_LIMIT > 0);
+        const { assert!(super::AGENT_PIDS_LIMIT > 0) };
         assert_ne!(host_config.privileged, Some(true));
     }
 

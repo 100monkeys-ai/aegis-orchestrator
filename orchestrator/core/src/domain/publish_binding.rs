@@ -520,10 +520,13 @@ pub trait RunArchiveRenders: Send + Sync {
     async fn commits(&self, tenant: &TenantId, run: Uuid) -> Result<Vec<String>, RepositoryError>;
 }
 
+/// One render held in process: its tenant, run, tree, cut and commit.
+type HeldRender = (TenantId, Uuid, String, String, String);
+
 /// A run's renders in process: for tests and for a node with no database.
 #[derive(Default)]
 pub struct InMemoryRunArchiveRenders {
-    renders: parking_lot::Mutex<Vec<(TenantId, Uuid, String, String, String)>>,
+    renders: parking_lot::Mutex<Vec<HeldRender>>,
 }
 
 impl InMemoryRunArchiveRenders {

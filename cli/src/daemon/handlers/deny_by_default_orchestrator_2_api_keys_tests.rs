@@ -171,10 +171,13 @@ fn tenant(sub: &str) -> TenantId {
     TenantId::for_consumer_user(sub).unwrap()
 }
 
+/// A key request with an expiry: a key without one is an `aegis:admin`'s
+/// alone, and these tests are about the profile.
 fn request(profile: Option<Uuid>) -> CreateApiKeyRequest {
     serde_json::from_value(json!({
         "name": "mcp",
         "scopes": [],
+        "expires_at": "2099-01-01T00:00:00Z",
         "profile": profile,
     }))
     .unwrap()
