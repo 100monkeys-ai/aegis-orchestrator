@@ -1,0 +1,247 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 100monkeys.ai
+#
+# aegis-orchestrator's ci pipeline (zaru ITEM-726; Carbon Forge ADR-0216,
+# ADR-0217 D2.2 and D4): the checks of .github/workflows/pipeline.yml
+# translated onto AEGIS. Its parity with pipeline.yml, job by job, is recorded
+# on ITEM-726. orchestrator/core/tests/carbon_pipelines_tests.rs reads this
+# file as Carbon Forge and the orchestrator's parser read it.
+#
+# Until the cutover this pipeline only shadows GitHub (ADR-0229 D1.3): its
+# runs never gate and never publish, and are compared with GitHub's Pipeline
+# run on the same commit, job by job (ADR-0229 D2).
+#
+# Translated so far: fmt, clippy and test. doc, shell, build, build-deploy and
+# deploy come in later steps of ITEM-726 (the test names each in NOT_YET).
+#
+# The run's tree is materialized by the start into the volume `tree`
+# (AEGIS ADR-147 C4); each step mounts it read-only at /workspace and works
+# on a copy, so no step's writes reach another's. That is GitHub's
+# actions/checkout. pipeline.yml checks out with `submodules: true`: the run's
+# tree must hold vendor/aegis-proto, the Carbon submodule tree, which it does
+# not yet (ITEM-1112). Each cargo step says so and fails, rather than failing
+# on a path dependency it cannot load.
+#
+# The toolchain is rust-toolchain.toml's (1.98.1, clippy and rustfmt): rustup
+# in the image installs it on the first cargo call, as dtolnay/rust-toolchain
+# installed it on GitHub. The registry, the toolchain and the target are
+# cached per job, as Swatinem/rust-cache cached them.
+#
+# Images: every image is pinned by digest through ghcr.io/100monkeys-ai/mirror
+# (scripts/ci/base-images.sh):
+#   rust      docker/library/rust 1-slim-bookworm sha256:e7e97f5b…
+#   postgres  docker/library/postgres 15-alpine   sha256:f7d23353…  (production's major)
+#   keycloak  quay.io/keycloak/keycloak 26.8.0    sha256:d79bc4bf…  (AEGIS ADR-128)
+name: ci
+
+# push to main is lane.landed, a version tag is cut.taken, a pull request is
+# lane.updated: the definition is always the trunk's (ADR-0217 D2.3). Every
+# lane runs: no paths_ignore on lane.updated (the zaru-fleet coordinator,
+# 2026-12-22, on zaru ITEM-1089). merge_group is the ordered landing of lanes
+# (ITEM-223): lane.landed runs on what landed.
+on:
+  lane.updated: {}
+  lane.landed: {}
+  cut.taken: {}
+
+# A trunk run's group is its revision, which no other run shares, so
+# cancel_in_progress cancels only a lane's earlier run (ADR-0217 D3.10).
+concurrency:
+  group: 'ci-{{#if input.carbon_pipeline.lane}}lane-{{input.carbon_pipeline.lane}}{{else}}rev-{{input.carbon_pipeline.revision_id}}{{/if}}'
+  cancel_in_progress: true
+
+spec:
+  apiVersion: 100monkeys.ai/v1
+  kind: Workflow
+  metadata:
+    name: aegis-orchestrator-ci
+    version: '1.0.0'
+    description: The aegis-orchestrator ci pipeline, translated from .github/workflows/pipeline.yml.
+    labels:
+      pipeline: ci
+  spec:
+    initial_state: START
+    states:
+      # Every job needs START, as every GitHub job starts from the event: the
+      # initial state cannot declare needs (AEGIS ADR-015, Update of
+      # 2026-12-19), and a needs state starts once START has ended.
+      START:
+        kind: Action
+        action: update_blackboard
+        args:
+          pipeline: ci
+          revision: '{{input.carbon_pipeline.revision_id}}'
+        transitions: []
+
+      # ---- fmt: Format ----------------------------------------------------
+      FMT:
+        kind: ContainerRun
+        name: Format
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            cp -a /workspace/. /src/ && cd /src
+            test -f vendor/aegis-proto/Cargo.toml || {
+              echo "vendor/aegis-proto is not in the run's tree: the run materializes no submodule link (ITEM-1112)"
+              exit 1
+            }
+            cargo fmt --all -- --check
+        env:
+          CARGO_TERM_COLOR: always
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 2000, memory: 4Gi, timeout: 20m }
+        cache:
+          key: rustup-aegis-orchestrator
+          restore_keys: [rustup-]
+          paths: [/usr/local/rustup]
+        network:
+          egress:
+            - { host: static.rust-lang.org, ports: [443], protocol: tls }
+        transitions: []
+
+      # ---- clippy: Clippy -------------------------------------------------
+      CLIPPY:
+        kind: ContainerRun
+        name: Clippy
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            apt-get update
+            apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev
+            cp -a /workspace/. /src/ && cd /src
+            test -f vendor/aegis-proto/Cargo.toml || {
+              echo "vendor/aegis-proto is not in the run's tree: the run materializes no submodule link (ITEM-1112)"
+              exit 1
+            }
+            cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: /cache/target
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 8000, memory: 16Gi, timeout: 60m }
+        cache:
+          key: cargo-aegis-orchestrator-clippy
+          restore_keys: [cargo-aegis-orchestrator-]
+          paths: [/usr/local/rustup, /usr/local/cargo/registry, /cache/target]
+        network:
+          egress:
+            - preset: crates
+            - preset: apt-debian
+            - { host: static.rust-lang.org, ports: [443], protocol: tls }
+        transitions: []
+
+      # ---- test: Test -----------------------------------------------------
+      # PgBouncer in transaction pooling mode with one server connection, for
+      # the tests of two processes migrating at once: the image the
+      # deployment's database pod runs (docker/Dockerfile.pgbouncer). GitHub
+      # built it with `docker build`; here it is an image.build, run below as
+      # a service.
+      PGBOUNCER_IMAGE:
+        kind: image.build
+        name: The tests' PgBouncer (docker/Dockerfile.pgbouncer)
+        needs: [START]
+        source: { tree: '{{input.carbon_pipeline.tree}}', revision: '{{input.carbon_pipeline.revision_id}}' }
+        context: docker
+        file: docker/Dockerfile.pgbouncer
+        platforms: [linux/amd64]
+        destination: aegis-orchestrator/ci/pgbouncer
+        network:
+          egress:
+            - preset: apk-alpine
+            # The Dockerfile fetches PgBouncer's release tarball, checked by sha256.
+            - { host: www.pgbouncer.org, ports: [443], protocol: tls }
+        transitions: []
+
+      # GitHub's job, step by step:
+      # - the postgres service, Keycloak (`docker run … start-dev`) and
+      #   PgBouncer (`docker run`) are this state's services, reached by name;
+      # - the tests are built, then run, with the job's environment;
+      # - openssh-server is installed, so the sshd tests run (AEGIS_TEST_SSHD).
+      # Translated with loss, each recorded on ITEM-726: a step has no
+      # container engine, so the git step image's `docker build`, SeaweedFS's
+      # two filers (scripts/ci/start-seaweedfs.sh, `docker run`) and rootless
+      # Podman's socket have no translation yet, and AEGIS_TEST_DOCKER,
+      # AEGIS_TEST_PODMAN and AEGIS_SEAWEEDFS_WRITE_BACK_E2E are unset, so
+      # those tests skip rather than fail. The "Disk" steps measured
+      # GitHub's runner and have no counterpart.
+      TEST:
+        kind: ContainerRun
+        name: Test
+        needs: [PGBOUNCER_IMAGE]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            apt-get update
+            apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev openssh-server
+            cp -a /workspace/. /src/ && cd /src
+            test -f vendor/aegis-proto/Cargo.toml || {
+              echo "vendor/aegis-proto is not in the run's tree: the run materializes no submodule link (ITEM-1112)"
+              exit 1
+            }
+            # --keep-going: one run reports every target's compile errors.
+            cargo build --workspace --tests --locked --keep-going
+            # --no-fail-fast: a red run reports every failing test.
+            cargo test --workspace --locked --no-fail-fast
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: /cache/target
+          # Line tables only in the test build's debug info: the test
+          # binaries each link the whole workspace.
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+          # With these set, the tests that need Keycloak, PostgreSQL,
+          # PgBouncer or sshd fail when they cannot reach them, instead of
+          # skipping.
+          AEGIS_TEST_KEYCLOAK: '1'
+          AEGIS_TEST_KEYCLOAK_URL: http://keycloak:8080
+          AEGIS_TEST_POSTGRES_URL: postgres://postgres@postgres:5432/postgres
+          AEGIS_TEST_PGBOUNCER_URL: postgres://postgres@pgbouncer:6432/postgres
+          AEGIS_TEST_SSHD: '1'
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 8000, memory: 16Gi, timeout: 120m }
+        services:
+          - name: postgres
+            image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/postgres@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81
+            env: { POSTGRES_HOST_AUTH_METHOD: trust }
+            ports: [5432]
+          - name: keycloak
+            image: ghcr.io/100monkeys-ai/mirror/quay.io/keycloak/keycloak@sha256:d79bc4bf1c54e802735ef91926b5c003de1fbb50b1a93382611972277219c9ad
+            command: [start-dev]
+            env: { KC_BOOTSTRAP_ADMIN_USERNAME: admin, KC_BOOTSTRAP_ADMIN_PASSWORD: admin }
+            ports: [8080]
+          - name: pgbouncer
+            image: '{{{PGBOUNCER_IMAGE.output.image}}}'
+            env:
+              DB_HOST: postgres
+              DB_USER: postgres
+              DB_PASSWORD: unused
+              AUTH_TYPE: trust
+              POOL_MODE: transaction
+              DEFAULT_POOL_SIZE: '1'
+              LISTEN_ADDR: '*'
+              LISTEN_PORT: '6432'
+            ports: [6432]
+        cache:
+          key: cargo-aegis-orchestrator-test
+          restore_keys: [cargo-aegis-orchestrator-]
+          paths: [/usr/local/rustup, /usr/local/cargo/registry, /cache/target]
+        network:
+          egress:
+            - preset: crates
+            - preset: apt-debian
+            - { host: static.rust-lang.org, ports: [443], protocol: tls }
+          peers:
+            - { service: postgres, ports: [5432] }
+            - { service: keycloak, ports: [8080] }
+            - { service: pgbouncer, ports: [6432] }
+        transitions: []
