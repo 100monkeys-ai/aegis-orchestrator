@@ -171,6 +171,33 @@ impl StandardAgentLifecycleService {
         refuse_context_for_caller(ctx, caller)?;
         Ok(())
     }
+
+    /// ITEM-178: a tenant's agent may not take a built-in's name, the name
+    /// of a global row of the system tenant in any status. A by-name lookup
+    /// in a tenant resolves the tenant's row before the global one (AEGIS
+    /// ADR-148), so a tenant row of a built-in's name would replace the
+    /// built-in for every person in that tenant: in a team, a Member's
+    /// `goal-judge` would judge another member's goals and run as them.
+    /// Refused 422, as a manifest the caller may not register.
+    async fn refuse_built_in_name(&self, tenant_id: &TenantId, name: &str) -> Result<()> {
+        if tenant_id.is_system() {
+            return Ok(());
+        }
+        let built_in = self
+            .repository
+            .list_by_name_for_tenant(&TenantId::system(), name)
+            .await?
+            .iter()
+            .any(|a| a.scope == AgentScope::Global);
+        if built_in {
+            return Err(crate::domain::agent::ManifestRefusal(format!(
+                "Agent name '{name}' is the name of a built-in agent; a tenant's agent may \
+                 not take it. Choose another name."
+            ))
+            .into());
+        }
+        Ok(())
+    }
 }
 
 /// The sentence of [`ContextRefusal::Forbidden`] for an `aegis-system-*`
@@ -325,6 +352,9 @@ impl AgentLifecycleService for StandardAgentLifecycleService {
         if let Some(ctx) = &manifest.spec.security_context {
             self.refuse_context(ctx, caller).await?;
         }
+        // ITEM-178: never under a built-in's name, in a tenant.
+        self.refuse_built_in_name(tenant_id, &manifest.metadata.name)
+            .await?;
 
         // Same name and the same version: only allowed when --force is set,
         // and then the row is overwritten in place, keeping its AgentId so
@@ -462,6 +492,12 @@ impl AgentLifecycleService for StandardAgentLifecycleService {
         // AEGIS ADR-141, Update of 2026-10-21, clause 12.
         refuse_a_bound_under_two_tries(tenant_id, &manifest)?;
         let mut agent = self.get_agent_for_tenant(tenant_id, id).await?;
+        // ITEM-178: an update that renames the agent is held to the
+        // deploy's name rule.
+        if agent.name != manifest.metadata.name {
+            self.refuse_built_in_name(tenant_id, &manifest.metadata.name)
+                .await?;
+        }
         // ITEM-1472 (AEGIS ADR-102 D3): a context the update changes is held
         // to the deploy's gate: known first, then judged against the caller,
         // never the tenant. An update with no caller names no aegis-system-*
@@ -1478,5 +1514,86 @@ spec:
             refuse_system_context_unless_platform("aegis-system-operator", &kind)
                 .expect("operators and service accounts may");
         }
+    }
+
+    /// ITEM-178: a tenant may not register an agent under a built-in's name
+    /// (a global row of the system tenant), by a deploy or by an update that
+    /// renames, so no by-name lookup of a built-in in a tenant can be
+    /// shadowed by a tenant's row: in a team, a Member's `goal-judge` would
+    /// judge another member's goals and run as them. The system tenant still
+    /// deploys the built-in's new version, and other names deploy.
+    #[tokio::test]
+    async fn a_tenant_may_not_register_an_agent_under_a_built_in_name() {
+        const SENTENCE: &str = "'goal-judge' is the name of a built-in agent";
+        let (svc, _bus) = make_service();
+        let builtin = svc
+            .deploy_agent_for_tenant(
+                &TenantId::system(),
+                manifest("goal-judge", "1.0.0"),
+                false,
+                AgentScope::Global,
+                None,
+            )
+            .await
+            .expect("the system tenant deploys the built-in");
+        let team = TenantId::new("acme".to_string()).unwrap();
+
+        let err = svc
+            .deploy_agent_for_tenant(
+                &team,
+                manifest("goal-judge", "9.9.9"),
+                false,
+                AgentScope::Tenant,
+                None,
+            )
+            .await
+            .expect_err("a tenant agent named goal-judge is refused");
+        println!("ITEM-178 deploy refusal: {err}");
+        assert!(
+            err.downcast_ref::<crate::domain::agent::ManifestRefusal>()
+                .is_some(),
+            "refused as a manifest the caller may not register (422): {err}"
+        );
+        assert!(err.to_string().contains(SENTENCE), "{err}");
+        assert_eq!(
+            svc.lookup_agent_for_tenant(&team, "goal-judge")
+                .await
+                .unwrap(),
+            None,
+            "no tenant row was saved"
+        );
+        assert_eq!(
+            svc.lookup_agent_visible_for_tenant(&team, "goal-judge")
+                .await
+                .unwrap(),
+            Some(builtin),
+            "the tenant still sees the built-in"
+        );
+
+        let own = svc
+            .deploy_agent_for_tenant(
+                &team,
+                manifest("alpha", "1.0.0"),
+                false,
+                AgentScope::Tenant,
+                None,
+            )
+            .await
+            .expect("another name deploys");
+        let err = svc
+            .update_agent_for_tenant(&team, own, manifest("goal-judge", "1.0.1"))
+            .await
+            .expect_err("renaming a tenant's agent to goal-judge is refused");
+        assert!(err.to_string().contains(SENTENCE), "{err}");
+
+        svc.deploy_agent_for_tenant(
+            &TenantId::system(),
+            manifest("goal-judge", "1.1.0"),
+            false,
+            AgentScope::Global,
+            None,
+        )
+        .await
+        .expect("the built-in's new version deploys in the system tenant");
     }
 }

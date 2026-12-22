@@ -611,10 +611,18 @@ impl GoalWorld for GoalCallWorld<'_> {
     }
 
     async fn start_judge(&self, goal: &Goal, mut input: Value) -> Result<ExecutionId, String> {
+        // ITEM-178: the judge is the platform's own row in the system
+        // tenant, never looked up in the goal's tenant: a tenant row of the
+        // name resolves first there, and in a team any Member could have
+        // deployed one, which would then read the person's goal, answer and
+        // execution facts, run as the person, and decide the verdict.
         let agent_id = self
             .service
             .agent_lifecycle
-            .lookup_agent_visible_for_tenant(&goal.tenant_id, GOAL_JUDGE_AGENT_NAME)
+            .lookup_agent_for_tenant(
+                &crate::domain::tenant::TenantId::system(),
+                GOAL_JUDGE_AGENT_NAME,
+            )
             .await
             .map_err(|e| format!("{GOAL_JUDGE_AGENT_NAME} lookup failed: {e}"))?
             .ok_or_else(|| {
@@ -1932,6 +1940,11 @@ mod cancel_path_tests {
     }
 
     fn harness() -> Harness {
+        harness_over(Arc::new(OneAgent(AgentId::new())))
+    }
+
+    /// The harness over `agents` as the agent lifecycle service.
+    fn harness_over(agents: Arc<dyn AgentLifecycleService>) -> Harness {
         let router = Arc::new(ToolRouter::new(ToolRouter::builtin_dispatchers()));
         let storage_root =
             std::env::temp_dir().join(format!("aegis-goal-cancel-{}", uuid::Uuid::new_v4()));
@@ -1960,7 +1973,7 @@ mod cancel_path_tests {
             router,
             fsal,
             NfsVolumeRegistry::new(),
-            Arc::new(OneAgent(AgentId::new())),
+            agents,
             executions.clone(),
             Arc::new(crate::infrastructure::web_tools::ReqwestWebToolAdapter::unconfigured()),
             event_bus,
@@ -2332,5 +2345,85 @@ mod cancel_path_tests {
         );
         assert_closed("aegis.execute.intent", &answer);
         assert_eq!(h.workflows.cancels.lock().unwrap().len(), 1);
+    }
+
+    // ── ITEM-178: the judge is the platform's goal-judge, never a tenant's ──
+
+    /// The real lifecycle service over the in-memory store, holding the
+    /// built-in `goal-judge` as the system tenant's global row and a
+    /// `goal-judge` of `tenant` as a tenant row, as a Member of a team could
+    /// deploy one into the team before deploys refused built-in names.
+    /// Answers the service, the global row's id and the planted row's id.
+    async fn judges_global_and_planted(
+        tenant: &TenantId,
+    ) -> (Arc<dyn AgentLifecycleService>, AgentId, AgentId) {
+        use crate::domain::agent::AgentScope;
+        use crate::domain::repository::AgentRepository;
+        let manifest =
+            crate::infrastructure::agent_manifest_parser::AgentManifestParser::parse_yaml(
+                "apiVersion: 100monkeys.ai/v1\nkind: Agent\nmetadata:\n  name: goal-judge\n  \
+                 version: \"1.0.0\"\nspec:\n  runtime:\n    language: python\n    \
+                 version: \"3.11\"\n  task:\n    instruction: Judge the goal.\n",
+            )
+            .expect("the judge manifest parses");
+        let repo = Arc::new(crate::infrastructure::repositories::InMemoryAgentRepository::new());
+        let mut global = Agent::new(manifest.clone());
+        global.scope = AgentScope::Global;
+        global.tenant_id = TenantId::system();
+        repo.save_for_tenant(&TenantId::system(), &global)
+            .await
+            .unwrap();
+        let mut planted = Agent::new(manifest);
+        planted.scope = AgentScope::Tenant;
+        planted.tenant_id = tenant.clone();
+        repo.save_for_tenant(tenant, &planted).await.unwrap();
+        let lifecycle = crate::application::lifecycle::StandardAgentLifecycleService::new(
+            repo,
+            Arc::new(EventBus::new(16)),
+            Arc::new(
+                crate::infrastructure::security_context::InMemorySecurityContextRepository::new(),
+            ),
+        );
+        (Arc::new(lifecycle), global.id, planted.id)
+    }
+
+    /// ITEM-178: a tenant agent named `goal-judge` is never the judge. The
+    /// goal's tenant holds one (in a team, any Member could have deployed
+    /// it); the judge started for the goal's user is the system tenant's
+    /// global row, so the person's goal, answer and execution facts never
+    /// reach an agent another member wrote, run as the person.
+    #[tokio::test]
+    async fn a_tenant_agent_named_goal_judge_is_never_the_judge() {
+        let tenant = TenantId::for_consumer_user(OWNER).unwrap();
+        let (agents, global, planted) = judges_global_and_planted(&tenant).await;
+        let h = harness_over(agents);
+        let goal_id = h.create().await;
+        let goal = h.goals.find_goal(goal_id).await.unwrap().unwrap();
+        assert_eq!(
+            goal.tenant_id, tenant,
+            "the goal is in the tenant holding the planted row"
+        );
+        let world = GoalCallWorld {
+            service: &h.service,
+            identity: Some(identity(OWNER)),
+            security_context_name: "zaru-free".to_string(),
+        };
+        let judge = world
+            .start_judge(&goal, json!({"goal": "Solve the routing problem."}))
+            .await
+            .expect("the judge starts");
+        let started = h.executions.started.lock().unwrap()[&judge].agent_id;
+        println!(
+            "ITEM-178: the judge ran agent {started:?}; the global row is {global:?}, \
+             the planted row {planted:?}"
+        );
+        assert_ne!(
+            started, planted,
+            "the tenant's goal-judge ran as the goal's user"
+        );
+        assert_eq!(
+            started, global,
+            "the judge is the system tenant's global goal-judge"
+        );
     }
 }
