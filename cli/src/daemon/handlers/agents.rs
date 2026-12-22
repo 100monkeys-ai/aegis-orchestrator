@@ -299,30 +299,15 @@ pub(crate) async fn execute_agent_handler(
 
     // If a version query parameter is provided, verify the agent's manifest version matches
     if let Some(ref requested_version) = query.version {
-        match state
-            .agent_service
-            .get_agent_for_tenant(&tenant_id, AgentId(agent_id))
-            .await
+        if let Some((status, body)) = pinned_version_refusal(
+            state.agent_service.as_ref(),
+            &tenant_id,
+            AgentId(agent_id),
+            requested_version,
+        )
+        .await
         {
-            Ok(agent) => {
-                if agent.manifest.metadata.version != *requested_version {
-                    return Ok((
-                        StatusCode::CONFLICT,
-                        Json(serde_json::json!({
-                            "error": format!(
-                                "Version mismatch: requested '{}' but agent has '{}'",
-                                requested_version, agent.manifest.metadata.version
-                            )
-                        })),
-                    ));
-                }
-            }
-            Err(e) => {
-                return Ok((
-                    StatusCode::NOT_FOUND,
-                    Json(serde_json::json!({"error": e.to_string()})),
-                ));
-            }
+            return Ok((status, Json(body)));
         }
     }
 
@@ -373,6 +358,38 @@ pub(crate) async fn execute_agent_handler(
             let (status, body) = execute_start_failure(&e);
             Ok((status, Json(body)))
         }
+    }
+}
+
+/// The refusal of `POST /v1/agents/{agent_id}/execute?version=<v>` before the
+/// execution starts: 404 when the caller cannot see the agent, 409 when its
+/// manifest version is not the one requested; `None` when the run may start.
+/// The agent is found with the visible lookup (the caller's tenant, then the
+/// global agents of `aegis-system`), the scope the unpinned run resolves in
+/// (AEGIS DEC-95 clause 2/3, DEC-96 clause 3: no tenant-only lookup on an
+/// execution path), so pinning a version neither hides a global agent nor
+/// reveals another tenant's.
+async fn pinned_version_refusal(
+    agents: &dyn AgentLifecycleService,
+    tenant_id: &TenantId,
+    agent_id: AgentId,
+    requested_version: &str,
+) -> Option<(StatusCode, serde_json::Value)> {
+    match agents.get_agent_visible(tenant_id, agent_id).await {
+        Ok(agent) if agent.manifest.metadata.version != requested_version => Some((
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": format!(
+                    "Version mismatch: requested '{}' but agent has '{}'",
+                    requested_version, agent.manifest.metadata.version
+                )
+            }),
+        )),
+        Ok(_) => None,
+        Err(e) => Some((
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"error": e.to_string()}),
+        )),
     }
 }
 
@@ -1068,6 +1085,73 @@ mod tests {
     use crate::daemon::handlers::global_scope_identities::{
         assert_refused, consumer, non_operators, operator,
     };
+
+    /// A manifest for the `?version=` tests: `name` at `version`.
+    fn pinned_manifest(name: &str, version: &str) -> aegis_orchestrator_sdk::AgentManifest {
+        manifest_refusing_spec_schedule(serde_json::json!({
+            "apiVersion": "100monkeys.ai/v1",
+            "kind": "Agent",
+            "metadata": { "name": name, "version": version },
+            "spec": {
+                "runtime": { "language": "python", "version": "3.11" },
+                "task": { "instruction": "Say hello." },
+            },
+        }))
+        .expect("the manifest deserializes")
+    }
+
+    /// ITEM-107 (AEGIS DEC-95 clause 2/3, DEC-96 clause 3): `POST
+    /// /v1/agents/{id}/execute?version=` checks the version with the visible
+    /// lookup the unpinned run uses, so a tenant runs a global agent at its
+    /// version; a wrong version is still refused 409, and another tenant's
+    /// agent is still not found, so nothing is widened beyond the unpinned run.
+    #[tokio::test]
+    async fn a_pinned_version_of_a_global_agent_runs_from_any_tenant() {
+        use aegis_orchestrator_core::infrastructure::repositories::InMemoryAgentRepository;
+        let agents = InMemoryAgentRepository::new();
+        let global = agents
+            .deploy_agent_for_tenant(
+                &TenantId::system(),
+                pinned_manifest("global-helper", "1.2.0"),
+                false,
+                AgentScope::Global,
+                None,
+            )
+            .await
+            .expect("the global agent deploys");
+        let other_tenant = TenantId::from_realm_slug("acme-corp").unwrap();
+        let foreign = agents
+            .deploy_agent_for_tenant(
+                &other_tenant,
+                pinned_manifest("acme-helper", "1.0.0"),
+                false,
+                AgentScope::Tenant,
+                None,
+            )
+            .await
+            .expect("the other tenant's agent deploys");
+        let caller = TenantId::consumer();
+
+        let started = pinned_version_refusal(&agents, &caller, global, "1.2.0").await;
+        assert!(
+            started.is_none(),
+            "a tenant's run of the global agent at its own version was refused: {started:?}"
+        );
+
+        let mismatch = pinned_version_refusal(&agents, &caller, global, "9.9.9")
+            .await
+            .map(|(status, _)| status);
+        assert_eq!(mismatch, Some(StatusCode::CONFLICT), "a wrong version of the global agent");
+
+        let hidden = pinned_version_refusal(&agents, &caller, foreign, "1.0.0")
+            .await
+            .map(|(status, _)| status);
+        assert_eq!(
+            hidden,
+            Some(StatusCode::NOT_FOUND),
+            "another tenant's agent must stay invisible to a pinned run"
+        );
+    }
 
     /// AEGIS ADR-139 N12: a manifest deployed or updated as JSON that still
     /// carries `spec.schedule` is refused with its sentence, never dropped
