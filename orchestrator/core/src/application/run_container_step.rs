@@ -237,7 +237,9 @@ impl StepVolumes for WorkflowRunVolumes {
 
 /// [`ProposedRuns`](crate::domain::proposed_run::ProposedRuns) read from the
 /// workflow execution's record: its input's `carbon_pipeline.proposed`
-/// (Carbon Forge ADR-0217 D2.4). A run with no record is an error.
+/// (Carbon Forge ADR-0217 D2.4), then its workload's token, which says
+/// whether it is a shadow run (ADR-0229 D1.3). A run with no record is an
+/// error.
 pub struct RecordedProposedRuns {
     workflow_executions: Arc<dyn WorkflowExecutionRepository>,
 }
@@ -252,18 +254,28 @@ impl RecordedProposedRuns {
 
 #[async_trait::async_trait]
 impl crate::domain::proposed_run::ProposedRuns for RecordedProposedRuns {
-    async fn is_proposed(
+    async fn vault_refusal(
         &self,
         tenant: &crate::domain::tenant::TenantId,
         run: uuid::Uuid,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<&'static str>> {
+        use crate::domain::proposed_run::{
+            is_proposed, PROPOSED_RUN_READS_NO_VAULT, SHADOW_RUN_READS_NO_VAULT,
+        };
         let execution = self
             .workflow_executions
             .find_by_id_for_tenant(tenant, ExecutionId(run))
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .ok_or_else(|| anyhow::anyhow!("workflow execution {run} has no record"))?;
-        Ok(crate::domain::proposed_run::is_proposed(&execution.input))
+        if is_proposed(&execution.input) {
+            return Ok(Some(PROPOSED_RUN_READS_NO_VAULT));
+        }
+        let shadow = execution
+            .workload_initiator
+            .as_ref()
+            .is_some_and(|workload| workload.shadows());
+        Ok(shadow.then_some(SHADOW_RUN_READS_NO_VAULT))
     }
 }
 
@@ -630,8 +642,8 @@ impl RunContainerStepUseCase {
     }
 
     /// The store a step's secret references are read from (AEGIS ADR-157
-    /// D4), and where a run is read as proposed, whose steps read none
-    /// (Carbon Forge ADR-0217 D2.4).
+    /// D4), and where a run is read as proposed or as a shadow run, whose
+    /// steps read none (Carbon Forge ADR-0217 D2.4, ADR-0229 D1.3).
     pub fn with_secrets(
         self,
         secrets: Arc<crate::infrastructure::secrets_manager::SecretsManager>,
@@ -671,20 +683,18 @@ impl RunContainerStepUseCase {
                 "this node has no secret store for a step's ((secret.…))".into(),
             ));
         };
-        // Carbon Forge ADR-0217 D2.4: a proposed run reads no vault, and a
-        // run whose record cannot be read is not taken for one that is not
-        // proposed.
+        // Carbon Forge ADR-0217 D2.4 and ADR-0229 D1.3: a proposed run and a
+        // shadow run read no vault, and a run whose record cannot be read is
+        // not taken for one that may.
         let Some(run) = input.workflow_execution_id else {
             return Err(RunContainerStepError::Refused(
                 "a step that names no workflow run reads no ((secret.…))".into(),
             ));
         };
-        match proposed.is_proposed(&input.tenant_id, run).await {
-            Ok(false) => {}
-            Ok(true) => {
-                return Err(RunContainerStepError::Refused(
-                    crate::domain::proposed_run::PROPOSED_RUN_READS_NO_VAULT.to_string(),
-                ));
+        match proposed.vault_refusal(&input.tenant_id, run).await {
+            Ok(None) => {}
+            Ok(Some(refusal)) => {
+                return Err(RunContainerStepError::Refused(refusal.to_string()));
             }
             Err(e) => {
                 warn!(error = %e, "a step's run could not be read as proposed or not");
@@ -1796,12 +1806,15 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::domain::proposed_run::ProposedRuns for Proposed {
-        async fn is_proposed(
+        async fn vault_refusal(
             &self,
             _tenant: &crate::domain::tenant::TenantId,
             _run: uuid::Uuid,
-        ) -> anyhow::Result<bool> {
-            Ok(self.0)
+        ) -> anyhow::Result<Option<&'static str>> {
+            if self.0 {
+                return Ok(Some(crate::domain::proposed_run::PROPOSED_RUN_READS_NO_VAULT));
+            }
+            Ok(None)
         }
     }
 
@@ -1837,6 +1850,119 @@ mod tests {
             "a proposed run's step was not refused for naming a secret"
         );
         assert!(runner.recorded_configs().is_empty());
+    }
+
+    const SHADOW_RUN_WORKFLOW: &str = r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: carbon-scm-site-ci
+  version: "1.0.0"
+spec:
+  initial_state: DRIFT
+  states:
+    DRIFT:
+      kind: ContainerRun
+      name: drift
+      image: "alpine:3.20"
+      command: ["true"]
+      transitions: []
+"#;
+
+    /// Carbon Forge ADR-0229 D1.3: a shadow run, an automatic run of a tree
+    /// that has not cut over, is held to a proposed run's restrictions
+    /// (ADR-0217 D2.4), so its step naming a `((secret.…))` is refused before
+    /// any value is read and no container runs. A run whose token says it may
+    /// have its deploy environment reads its secret.
+    #[tokio::test]
+    async fn a_shadow_runs_step_reads_no_secret() {
+        use crate::domain::secrets::{AccessContext, SensitiveString};
+        use crate::domain::workflow::WorkflowExecution;
+        use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
+        use crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository;
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        use crate::infrastructure::workflow_parser::WorkflowParser;
+        let team =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let store = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+        ));
+        let at = crate::domain::workspace_secrets::SecretRef::parse(
+            "carbon-scm-site/carbon#read_token",
+        )
+        .unwrap()
+        .location(&team);
+        store
+            .write_secret(
+                &at.effective_mount(),
+                &at.path,
+                HashMap::from([(
+                    "read_token".to_string(),
+                    SensitiveString::new("carbon-R34D-value"),
+                )]),
+                &AccessContext::system("test"),
+            )
+            .await
+            .unwrap();
+        let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        let workflow = WorkflowParser::parse_yaml(SHADOW_RUN_WORKFLOW).unwrap();
+        for (migration_state, deploy_environment) in [("shadowing", false), ("cut_over", true)] {
+            let run = uuid::Uuid::new_v4();
+            let mut execution = WorkflowExecution::new(
+                &workflow,
+                ExecutionId(run),
+                serde_json::json!({
+                    "carbon_pipeline": { "run_id": "r-1", "event": "lane.landed", "lane": null }
+                }),
+                "zaru-pro".to_string(),
+            );
+            execution.tenant_id = team.clone();
+            execution.workload_initiator = Some(WorkloadInitiator {
+                binding: MachineTokenBinding {
+                    id: uuid::Uuid::new_v4(),
+                    revision: 1,
+                },
+                issuer: uuid::Uuid::new_v4(),
+                src: serde_json::json!({
+                    "iss": "https://carbonforge.dev",
+                    "sub": "carbon-forge:instance:i:workspace:w:tree:t:pipeline:carbon-scm-site-ci",
+                    "run_event": "lane.landed",
+                    "migration_state": migration_state,
+                    "deploy_environment": deploy_environment,
+                }),
+            });
+            executions.save_for_tenant(&team, &execution).await.unwrap();
+            let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+                "drift".to_string(),
+                vec![StubOutcome::Success(ok_result(0))],
+            )]));
+            let uc = placed(runner.clone()).with_secrets(
+                store.clone(),
+                Arc::new(RecordedProposedRuns::new(executions.clone())),
+            );
+            let mut input = make_input("drift");
+            input.tenant_id = team.clone();
+            input.workflow_execution_id = Some(run);
+            input.env.insert(
+                "CARBON_TOKEN".into(),
+                "((secret.carbon-scm-site/carbon#read_token))".into(),
+            );
+            let out = uc.run(input).await;
+            if deploy_environment {
+                assert!(out.is_ok(), "a cut-over run's step was not run");
+                assert_eq!(runner.recorded_configs()[0].env["CARBON_TOKEN"], "carbon-R34D-value");
+            } else {
+                assert!(
+                    matches!(
+                        &out,
+                        Err(RunContainerStepError::Refused(sentence))
+                            if sentence.contains("shadow run reads no vault")
+                    ),
+                    "a shadow run's step was not refused for naming a secret"
+                );
+                assert!(runner.recorded_configs().is_empty());
+            }
+        }
     }
 
     fn make_step(name: &str, command: &[&str], shell: bool) -> ContainerRunConfig {

@@ -48,6 +48,11 @@ pub const PROPOSED_RUN_TOOLS: &[&str] = &[
 /// The refusal of a proposed run's step that names a `((secret.…))`.
 pub const PROPOSED_RUN_READS_NO_VAULT: &str = "This run is a proposed change, and a proposed run reads no vault: its step names a ((secret.…)), so the step was not run.";
 
+/// The refusal of a shadow run's step that names a `((secret.…))`: an
+/// automatic run of a tree that has not cut over is held to a proposed run's
+/// restrictions (Carbon Forge ADR-0229 D1.3), so it reads no vault.
+pub const SHADOW_RUN_READS_NO_VAULT: &str = "This run shadows its tree's old CI, and a shadow run reads no vault: its step names a ((secret.…)), so the step was not run.";
+
 /// Whether `input`, a run's input, marks the run proposed.
 pub fn is_proposed(input: &Value) -> bool {
     input
@@ -181,12 +186,18 @@ fn vault_path(value: &Value, at: &str) -> Option<String> {
     }
 }
 
-/// Whether a workflow run is proposed, read from its record.
+/// Whether a workflow run reads no vault, read from its record: a proposed
+/// run (Carbon Forge ADR-0217 D2.4) and a shadow run (ADR-0229 D1.3).
 #[async_trait::async_trait]
 pub trait ProposedRuns: Send + Sync {
-    /// Whether the run `run` in `tenant` is proposed. A run whose record
-    /// cannot be read is an error, never a run that is not proposed.
-    async fn is_proposed(&self, tenant: &TenantId, run: uuid::Uuid) -> anyhow::Result<bool>;
+    /// Why the run `run` in `tenant` reads no vault, [`PROPOSED_RUN_READS_NO_VAULT`]
+    /// or [`SHADOW_RUN_READS_NO_VAULT`], or `None` when it may read it. A
+    /// run whose record cannot be read is an error, never a run that may.
+    async fn vault_refusal(
+        &self,
+        tenant: &TenantId,
+        run: uuid::Uuid,
+    ) -> anyhow::Result<Option<&'static str>>;
 }
 
 #[cfg(test)]

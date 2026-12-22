@@ -606,6 +606,17 @@ impl WorkloadInitiator {
             == Some(true)
     }
 
+    /// Whether the workload's run shadows its tree's old CI: its token said
+    /// `deploy_environment: false`, an automatic run of a tree that has not
+    /// cut over (Carbon Forge ADR-0229 D1.3). Such a run is held to a
+    /// proposed run's restrictions. A token that said nothing is no shadow.
+    pub fn shadows(&self) -> bool {
+        self.src
+            .get(DEPLOY_ENVIRONMENT_CLAIM)
+            .and_then(Value::as_bool)
+            == Some(false)
+    }
+
     /// A source claim as a string, when the token carried one.
     fn src_str(&self, name: &str) -> Option<&str> {
         self.src.get(name).and_then(Value::as_str)
