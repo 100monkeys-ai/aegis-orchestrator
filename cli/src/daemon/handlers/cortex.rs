@@ -22,6 +22,19 @@ fn cortex_request_tenant_id(identity: Option<&UserIdentity>) -> String {
     tenant_id_from_identity(identity).as_str().to_string()
 }
 
+/// The most patterns `GET /v1/cortex/patterns` asks Cortex for, and what it
+/// asks for when the caller names no limit (zaru ITEM-1687). A caller's
+/// `?limit=` above it is answered with this many.
+const PATTERN_PAGE_LIMIT: usize = 100;
+
+/// The `QueryPatternsRequest.limit` for the caller's `?limit=`: at most
+/// [`PATTERN_PAGE_LIMIT`], never a truncated cast of a larger value.
+fn pattern_query_limit(requested: Option<usize>) -> u32 {
+    requested
+        .unwrap_or(PATTERN_PAGE_LIMIT)
+        .min(PATTERN_PAGE_LIMIT) as u32
+}
+
 pub(crate) async fn list_cortex_patterns_handler(
     State(state): State<Arc<AppState>>,
     identity: Option<Extension<UserIdentity>>,
@@ -47,7 +60,7 @@ pub(crate) async fn list_cortex_patterns_handler(
         aegis_orchestrator_core::infrastructure::aegis_cortex_proto::QueryPatternsRequest {
             error_signature: params.q.clone().unwrap_or_default(),
             error_type: None,
-            limit: Some(params.limit.unwrap_or(100) as u32),
+            limit: Some(pattern_query_limit(params.limit)),
             min_success_score: None,
             tenant_id: caller_tenant,
         };
@@ -260,6 +273,18 @@ mod tests {
     /// equal the JWT-derived per-user tenant — never the empty string. The
     /// previous implementation passed `String::new()`, returning every
     /// tenant's patterns to the caller.
+    /// zaru ITEM-1687: `GET /v1/cortex/patterns` asks Cortex for at most
+    /// its page limit, whatever `?limit=` says; no limit asks for the page.
+    #[test]
+    fn the_patterns_route_forwards_at_most_its_page_limit() {
+        assert_eq!(pattern_query_limit(None), 100);
+        assert_eq!(pattern_query_limit(Some(5)), 5);
+        assert_eq!(pattern_query_limit(Some(100)), 100);
+        assert_eq!(pattern_query_limit(Some(100_000)), 100);
+        assert_eq!(pattern_query_limit(Some(4_294_967_295)), 100);
+        assert_eq!(pattern_query_limit(Some(usize::MAX)), 100);
+    }
+
     #[test]
     fn list_cortex_patterns_uses_caller_tenant() {
         let sub = "user-abc-123";
