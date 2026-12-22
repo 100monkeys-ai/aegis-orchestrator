@@ -369,6 +369,69 @@ pub(crate) async fn list_answer(
     )
 }
 
+/// The refusal of a key without an expiry from anyone but an `aegis:admin`
+/// operator (AEGIS DEC-93 SD7; ITEM-8).
+pub(crate) const NO_EXPIRY_REFUSAL: &str =
+    "A key without an expiry may be made only by an aegis:admin operator";
+
+/// The refusal of a key whose scopes exceed its creator's role; the answer
+/// names the scopes in `scopes` (AEGIS DEC-93 SD8; ITEM-8).
+pub(crate) const SCOPES_REFUSAL: &str = "A key may not carry scopes beyond its creator's role";
+
+/// The scopes only an `aegis:admin` may put on a key (DEC-93 SD8's catalog:
+/// `node:register` and above, `stack:up` and above, `tenant:onboard` and
+/// above).
+const ADMIN_ONLY_SCOPES: &[&str] = &[
+    "node:register",
+    "node:deregister",
+    "node:drain",
+    "node:shutdown",
+    "stack:up",
+    "stack:down",
+    "stack:restart",
+    "stack:update",
+    "stack:uninstall",
+    "tenant:onboard",
+    "tenant:provision",
+];
+
+/// Whether `identity` may mint a key with this expiry and these scopes: a
+/// key without an expiry, or with an admin-only scope, is an `aegis:admin`
+/// operator's alone. Refused with 400 and a named error otherwise.
+pub(crate) fn checked_key_grant(
+    identity: &UserIdentity,
+    expires_at: Option<DateTime<Utc>>,
+    scopes: &[String],
+) -> Result<(), (StatusCode, serde_json::Value)> {
+    let admin = matches!(
+        identity.identity_kind,
+        IdentityKind::Operator {
+            aegis_role: aegis_orchestrator_core::domain::iam::AegisRole::Admin
+        }
+    );
+    if admin {
+        return Ok(());
+    }
+    if expires_at.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": NO_EXPIRY_REFUSAL }),
+        ));
+    }
+    let beyond: Vec<&str> = scopes
+        .iter()
+        .map(String::as_str)
+        .filter(|scope| ADMIN_ONLY_SCOPES.contains(scope))
+        .collect();
+    if !beyond.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": SCOPES_REFUSAL, "scopes": beyond }),
+        ));
+    }
+    Ok(())
+}
+
 /// `POST /v1/api-keys`'s answer: the key made, its value answered this once
 /// and never stored, carrying the `profile` chosen for it (Zaru ADR-0071
 /// D3), which must be one of the caller's own.
@@ -384,6 +447,9 @@ pub(crate) async fn create_answer(
         Ok(name) => name,
         Err(answer) => return answer,
     };
+    if let Err(answer) = checked_key_grant(identity, payload.expires_at, &payload.scopes) {
+        return answer;
+    }
     // Capture identity context at creation time so the validate endpoint
     // can return it without hitting the IAM provider.
     let tenant_id = resolve_effective_tenant(Some(identity), None);
@@ -910,6 +976,67 @@ mod tests {
             });
             assert_eq!(parsed, role);
         }
+    }
+
+    fn person() -> UserIdentity {
+        UserIdentity {
+            sub: "u-1".to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: IdentityKind::ConsumerUser {
+                zaru_tier: aegis_orchestrator_core::domain::iam::ZaruTier::Pro,
+                tenant_id: TenantId::for_consumer_user("alice").unwrap(),
+            },
+        }
+    }
+
+    fn in_30_days() -> Option<DateTime<Utc>> {
+        Some(Utc::now() + chrono::Duration::days(30))
+    }
+
+    /// Regression (ITEM-8, AEGIS DEC-93 SD7): `create_answer` saved
+    /// `expires_at: null` for anyone. A key without an expiry is an
+    /// `aegis:admin`'s alone.
+    #[test]
+    fn only_an_admin_may_make_a_key_without_expiry() {
+        for identity in [
+            person(),
+            operator(AegisRole::Operator),
+            operator(AegisRole::Readonly),
+        ] {
+            let (status, body) = checked_key_grant(&identity, None, &[])
+                .expect_err("a non-admin's key without expiry is refused");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"], NO_EXPIRY_REFUSAL);
+        }
+        checked_key_grant(&operator(AegisRole::Admin), None, &[])
+            .expect("an admin's key without expiry is made");
+        checked_key_grant(&person(), in_30_days(), &[])
+            .expect("a person's key with an expiry is made");
+    }
+
+    /// Regression (ITEM-8, AEGIS DEC-93 SD8): scopes were stored as given.
+    /// `node:register`+, `stack:up`+ and `tenant:onboard`+ need `aegis:admin`.
+    #[test]
+    fn a_key_never_carries_admin_scopes_for_a_non_admin() {
+        for scope in ["node:register", "stack:up", "tenant:onboard", "tenant:provision"] {
+            let scopes = vec!["agent:execute".to_string(), scope.to_string()];
+            let (status, body) = checked_key_grant(&person(), in_30_days(), &scopes)
+                .expect_err("a person's key with an admin scope is refused");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"], SCOPES_REFUSAL);
+            assert_eq!(body["scopes"], serde_json::json!([scope]));
+            checked_key_grant(&operator(AegisRole::Admin), in_30_days(), &scopes)
+                .expect("an admin may grant it");
+        }
+        checked_key_grant(
+            &person(),
+            in_30_days(),
+            &["agent:execute".to_string(), "node:read".to_string()],
+        )
+        .expect("scopes within the person's role are kept");
     }
 
     #[test]
