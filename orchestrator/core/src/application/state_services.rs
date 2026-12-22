@@ -111,6 +111,9 @@ struct RunningService {
     name: String,
     container_id: Option<String>,
     endpoint: RunEndpoint,
+    /// The tenant the state's services were started in; only a stop in
+    /// that tenant removes them (ITEM-73).
+    tenant_id: TenantId,
 }
 
 /// Starts and removes container states' services.
@@ -192,6 +195,7 @@ impl StateServicesUseCase {
                     name: service.name.clone(),
                     container_id: None,
                     endpoint: endpoint.clone(),
+                    tenant_id: tenant_id.clone(),
                 });
                 let id = self
                     .containers
@@ -284,14 +288,33 @@ impl StateServicesUseCase {
         }
     }
 
-    /// Remove the services of `state` in run `run`; how many were removed.
-    /// A state with none running is a no-op.
-    pub async fn stop(&self, run: uuid::Uuid, state: &StateName) -> usize {
-        let started = self
-            .running
-            .lock()
-            .await
-            .remove(&(run, state.as_str().to_string()));
+    /// Remove the services of `state` in run `run`, acting in `tenant_id`;
+    /// how many were removed. A state with none running is a no-op, and so
+    /// is one whose services were started in another tenant: they, their
+    /// addresses and their peers are kept (ITEM-73).
+    pub async fn stop(&self, run: uuid::Uuid, tenant_id: &TenantId, state: &StateName) -> usize {
+        self.remove_state(run, Some(tenant_id), state).await
+    }
+
+    /// Remove the services of `state` in run `run`; with `owner`, only when
+    /// every one of them was started in that tenant.
+    async fn remove_state(
+        &self,
+        run: uuid::Uuid,
+        owner: Option<&TenantId>,
+        state: &StateName,
+    ) -> usize {
+        let started = {
+            let mut running = self.running.lock().await;
+            let key = (run, state.as_str().to_string());
+            if let (Some(owner), Some(started)) = (owner, running.get(&key)) {
+                if started.iter().any(|s| &s.tenant_id != owner) {
+                    warn!(execution_id = %run, state = %state, "a stop in a tenant other than the state's removed nothing");
+                    return 0;
+                }
+            }
+            running.remove(&key)
+        };
         self.peers.clear(run, state);
         let Some(started) = started else {
             return 0;
@@ -325,7 +348,7 @@ impl StateServicesUseCase {
         let mut removed = 0;
         for state in states {
             if let Ok(state) = StateName::new(&state) {
-                removed += self.stop(run, &state).await;
+                removed += self.remove_state(run, None, &state).await;
             }
         }
         removed
@@ -553,7 +576,7 @@ mod tests {
             .await
             .expect("the services start");
 
-        assert_eq!(services.stop(run, &test_state()).await, 2);
+        assert_eq!(services.stop(run, &TenantId::consumer(), &test_state()).await, 2);
 
         assert_eq!(
             *containers.removed.lock(),
@@ -562,10 +585,35 @@ mod tests {
         assert_eq!(networks.released.lock().len(), 2);
         assert!(services.peers().of(run, &test_state()).is_empty());
         assert_eq!(
-            services.stop(run, &test_state()).await,
+            services.stop(run, &TenantId::consumer(), &test_state()).await,
             0,
             "a second stop is a no-op"
         );
+    }
+
+    /// ITEM-73: a stop names the tenant it acts in, and a state started in
+    /// another tenant keeps its services: nothing is removed or released,
+    /// its peers stay, and its own tenant's stop still removes them.
+    #[tokio::test]
+    async fn a_stop_in_another_tenant_removes_nothing() {
+        let containers = Arc::new(FakeContainers::default());
+        let networks = Arc::new(FakeNetworks::new(vec![], vec![]));
+        let services = use_case(containers.clone(), networks.clone());
+        let run = uuid::Uuid::new_v4();
+        let owner = TenantId::from_realm_slug("tenant-b").expect("tenant slug");
+        services
+            .start(run, &owner, &test_state(), &[postgres(), redis()])
+            .await
+            .expect("the services start");
+
+        let other = TenantId::from_realm_slug("tenant-a").expect("tenant slug");
+        assert_eq!(services.stop(run, &other, &test_state()).await, 0);
+        assert!(containers.removed.lock().is_empty());
+        assert!(networks.released.lock().is_empty());
+        assert!(!services.peers().of(run, &test_state()).is_empty());
+
+        assert_eq!(services.stop(run, &owner, &test_state()).await, 2);
+        assert!(services.peers().of(run, &test_state()).is_empty());
     }
 
     #[tokio::test]

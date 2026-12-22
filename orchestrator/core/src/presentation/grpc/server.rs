@@ -203,6 +203,27 @@ impl AegisRuntimeService {
         }
     }
 
+    /// Refuse an authenticated caller other than a service account: `method`
+    /// acts on a tenant or resource its request names, which only the
+    /// workflow worker's service account may do (ITEM-73), as
+    /// `InvokeOutputHandler` refuses. With gRPC authentication off there is
+    /// no identity to refuse.
+    fn service_account_only(
+        auth: &Option<(UserIdentity, TenantId, ScopeGuard)>,
+        method: &str,
+    ) -> Result<(), Status> {
+        match auth {
+            Some((identity, _, _))
+                if !matches!(identity.identity_kind, IdentityKind::ServiceAccount { .. }) =>
+            {
+                Err(Status::permission_denied(format!(
+                    "{method} is callable only by a service account"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn zaru_tier_from_identity(identity: Option<&UserIdentity>) -> ZaruTier {
         match identity.map(|id| &id.identity_kind) {
             Some(IdentityKind::ConsumerUser { zaru_tier, .. }) => zaru_tier.clone(),
@@ -1114,14 +1135,19 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<StopStateServicesRequest>,
     ) -> Result<Response<StopStateServicesResponse>, Status> {
-        self.authorize(&request, "StopStateServices").await?;
+        let auth = self.authorize(&request, "StopStateServices").await?;
+        Self::service_account_only(&auth, "StopStateServices")?;
+        // The tenant the services are removed in, resolved as
+        // `StartStateServices` resolved the one they were started in: a
+        // state started in another tenant keeps its services (ITEM-73).
+        let tenant_id = Self::step_tenant(auth, &request, &request.get_ref().tenant_id);
         let req = request.into_inner();
         let use_case = self
             .state_services_use_case
             .as_ref()
             .ok_or_else(|| Status::unavailable("services are not configured on this node"))?;
         let (run, state) = state_of(&req.execution_id, &req.state_name)?;
-        let removed = use_case.stop(run, &state).await;
+        let removed = use_case.stop(run, &tenant_id, &state).await;
         Ok(Response::new(StopStateServicesResponse {
             removed: removed as u32,
         }))
@@ -1637,7 +1663,10 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<CreateWorkspaceVolumeRequest>,
     ) -> Result<Response<CreateWorkspaceVolumeResponse>, Status> {
-        let _identity = self.authorize(&request, "CreateWorkspaceVolume").await?;
+        let auth = self.authorize(&request, "CreateWorkspaceVolume").await?;
+        // Only the workflow worker's service account creates a workspace
+        // volume in the tenant its request names (ITEM-73).
+        Self::service_account_only(&auth, "CreateWorkspaceVolume")?;
         let req = request.into_inner();
 
         let execution_id =
@@ -1724,7 +1753,8 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<DestroyWorkspaceVolumeRequest>,
     ) -> Result<Response<DestroyWorkspaceVolumeResponse>, Status> {
-        let _identity = self.authorize(&request, "DestroyWorkspaceVolume").await?;
+        let auth = self.authorize(&request, "DestroyWorkspaceVolume").await?;
+        Self::service_account_only(&auth, "DestroyWorkspaceVolume")?;
         let req = request.into_inner();
 
         if req.volume_id.is_empty() {
@@ -1733,6 +1763,35 @@ impl AegisRuntime for AegisRuntimeService {
         if req.workflow_execution_id.is_empty() {
             return Err(Status::invalid_argument(
                 "workflow_execution_id is required for ownership verification",
+            ));
+        }
+
+        // ITEM-73: the volume is torn down only for the workflow execution
+        // that owns it. Its mounts are unmounted by volume id across every
+        // execution, so a volume that cannot be read, or that another
+        // execution owns, is refused before anything is unmounted.
+        let Some(ref volume_service) = self.volume_service else {
+            return Err(Status::unimplemented(
+                "Volume service is not configured on this node",
+            ));
+        };
+        let volume_id = crate::domain::volume::VolumeId::from_string(&req.volume_id)
+            .map_err(|e| Status::invalid_argument(format!("Invalid volume_id: {e}")))?;
+        let workflow_execution_id = uuid::Uuid::parse_str(&req.workflow_execution_id)
+            .map_err(|e| {
+                Status::invalid_argument(format!("Invalid workflow_execution_id UUID: {e}"))
+            })?;
+        let volume = volume_service
+            .get_volume(volume_id)
+            .await
+            .map_err(|e| Status::not_found(format!("Workspace volume not found: {e}")))?;
+        if volume.ownership
+            != (VolumeOwnership::WorkflowExecution {
+                workflow_execution_id,
+            })
+        {
+            return Err(Status::permission_denied(
+                "the volume is not owned by this workflow execution",
             ));
         }
 
@@ -4913,6 +4972,253 @@ mod tests {
                 vec!["tenant-a".to_string()],
                 "the handler must run in the delegated tenant"
             );
+        }
+    }
+
+    /// ITEM-73: `CreateWorkspaceVolume`, `DestroyWorkspaceVolume` and
+    /// `StopStateServices` acted on the tenant or volume a request named for
+    /// any authenticated caller. Only the workflow worker's service account
+    /// calls them; any other identity is refused before anything is created,
+    /// unmounted or removed, and a workspace volume is torn down only for the
+    /// workflow execution that owns it.
+    mod workspace_volume_and_state_services_auth {
+        use super::cortex_proxy_tenant_isolation::StaticIdentityProvider;
+        use super::*;
+        use crate::application::volume_manager::VolumeService;
+        use crate::domain::agent::VolumeSpec;
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+        use crate::domain::runtime::InstanceId;
+        use crate::domain::volume::{
+            AccessMode, FilerEndpoint, StorageClass, Volume, VolumeBackend, VolumeId, VolumeMount,
+            VolumeOwnership,
+        };
+        use std::path::PathBuf;
+
+        fn worker_service_account() -> UserIdentity {
+            UserIdentity {
+                sub: "service-account-aegis-temporal-worker".to_string(),
+                realm_slug: "aegis-system".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ServiceAccount {
+                    client_id: "aegis-temporal-worker".to_string(),
+                },
+            }
+        }
+
+        fn consumer_user() -> UserIdentity {
+            UserIdentity {
+                sub: "user-a-sub".to_string(),
+                realm_slug: "zaru-consumer".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ConsumerUser {
+                    zaru_tier: ZaruTier::Free,
+                    tenant_id: TenantId::for_consumer_user("user-a-sub").expect("consumer tenant"),
+                },
+            }
+        }
+
+        /// One workspace volume, owned by `owner`; nothing else is served.
+        struct OneVolume {
+            volume: Volume,
+        }
+
+        #[async_trait]
+        impl VolumeService for OneVolume {
+            async fn create_volume(
+                &self,
+                _: String,
+                _: TenantId,
+                _: StorageClass,
+                _: u64,
+                _: VolumeOwnership,
+            ) -> anyhow::Result<VolumeId> {
+                anyhow::bail!("not in this test")
+            }
+            async fn get_volume(&self, id: VolumeId) -> anyhow::Result<Volume> {
+                if self.volume.id == id {
+                    Ok(self.volume.clone())
+                } else {
+                    anyhow::bail!("volume {id} not found")
+                }
+            }
+            async fn list_volumes_by_tenant(&self, _: TenantId) -> anyhow::Result<Vec<Volume>> {
+                Ok(vec![])
+            }
+            async fn list_volumes_by_ownership(
+                &self,
+                _: &VolumeOwnership,
+            ) -> anyhow::Result<Vec<Volume>> {
+                Ok(vec![])
+            }
+            async fn attach_volume(
+                &self,
+                _: VolumeId,
+                _: InstanceId,
+                _: PathBuf,
+                _: AccessMode,
+            ) -> anyhow::Result<VolumeMount> {
+                anyhow::bail!("not in this test")
+            }
+            async fn detach_volume(&self, _: VolumeId, _: InstanceId) -> anyhow::Result<()> {
+                anyhow::bail!("not in this test")
+            }
+            async fn delete_volume(&self, _: VolumeId) -> anyhow::Result<()> {
+                anyhow::bail!("not in this test")
+            }
+            async fn get_volume_usage(&self, _: VolumeId) -> anyhow::Result<u64> {
+                anyhow::bail!("not in this test")
+            }
+            async fn cleanup_expired_volumes(&self) -> anyhow::Result<usize> {
+                Ok(0)
+            }
+            async fn create_volumes_for_execution(
+                &self,
+                _: ExecutionId,
+                _: TenantId,
+                _: &[VolumeSpec],
+                _: &str,
+            ) -> anyhow::Result<Vec<Volume>> {
+                anyhow::bail!("not in this test")
+            }
+            async fn persist_external_volume(
+                &self,
+                _: VolumeId,
+                _: String,
+                _: TenantId,
+                _: String,
+                _: u64,
+                _: VolumeOwnership,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn workspace_volume(owner: uuid::Uuid) -> Volume {
+            Volume::new(
+                format!("workspace-{owner}"),
+                TenantId::from_realm_slug("tenant-b").expect("tenant slug"),
+                StorageClass::ephemeral_hours(1),
+                VolumeBackend::SeaweedFS {
+                    filer_endpoint: FilerEndpoint::new("http://filer:8888").unwrap(),
+                    remote_path: "/aegis/volumes/tenant-b/v".to_string(),
+                },
+                256 * 1024 * 1024,
+                VolumeOwnership::WorkflowExecution {
+                    workflow_execution_id: owner,
+                },
+            )
+            .unwrap()
+        }
+
+        fn service(caller: UserIdentity, volume: Option<Volume>) -> AegisRuntimeService {
+            let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+                execution_id: ExecutionId::new(),
+                stream_events: Vec::new(),
+                persisted_execution: None,
+                tenant_lookups: Mutex::new(Vec::new()),
+            });
+            let validation_service = test_validation_service(execution_service.clone());
+            let auth = GrpcIamAuthInterceptor::new(
+                Arc::new(StaticIdentityProvider { identity: caller }),
+                &crate::domain::node_config::GrpcAuthConfig {
+                    enabled: true,
+                    exempt_methods: vec![],
+                },
+            );
+            let service = AegisRuntimeService::new(execution_service, validation_service)
+                .with_grpc_auth(auth);
+            match volume {
+                Some(volume) => service.with_volume_service(Arc::new(OneVolume { volume })),
+                None => service,
+            }
+        }
+
+        fn with_token<T>(body: T) -> Request<T> {
+            let mut request = Request::new(body);
+            request
+                .metadata_mut()
+                .insert("authorization", "Bearer test-token".parse().unwrap());
+            request
+        }
+
+        fn code<T>(result: &std::result::Result<Response<T>, Status>) -> Option<tonic::Code> {
+            result.as_ref().err().map(|status| status.code())
+        }
+
+        #[tokio::test]
+        async fn a_user_creating_a_workspace_volume_in_another_tenant_is_refused() {
+            let service = service(consumer_user(), None);
+            let result = service
+                .create_workspace_volume(with_token(CreateWorkspaceVolumeRequest {
+                    workflow_execution_id: uuid::Uuid::new_v4().to_string(),
+                    tenant_id: "tenant-b".to_string(),
+                    ..Default::default()
+                }))
+                .await;
+            assert_eq!(code(&result), Some(tonic::Code::PermissionDenied));
+        }
+
+        #[tokio::test]
+        async fn a_user_destroying_a_workspace_volume_is_refused() {
+            let owner = uuid::Uuid::new_v4();
+            let volume = workspace_volume(owner);
+            let volume_id = volume.id.0.to_string();
+            let service = service(consumer_user(), Some(volume));
+            let result = service
+                .destroy_workspace_volume(with_token(DestroyWorkspaceVolumeRequest {
+                    volume_id,
+                    workflow_execution_id: owner.to_string(),
+                }))
+                .await;
+            assert_eq!(code(&result), Some(tonic::Code::PermissionDenied));
+        }
+
+        #[tokio::test]
+        async fn a_workspace_volume_is_not_destroyed_for_an_execution_that_does_not_own_it() {
+            let volume = workspace_volume(uuid::Uuid::new_v4());
+            let volume_id = volume.id.0.to_string();
+            let service = service(worker_service_account(), Some(volume));
+            let result = service
+                .destroy_workspace_volume(with_token(DestroyWorkspaceVolumeRequest {
+                    volume_id,
+                    workflow_execution_id: uuid::Uuid::new_v4().to_string(),
+                }))
+                .await;
+            assert_eq!(code(&result), Some(tonic::Code::PermissionDenied));
+        }
+
+        #[tokio::test]
+        async fn the_worker_destroys_the_workspace_volume_of_the_execution_that_owns_it() {
+            let owner = uuid::Uuid::new_v4();
+            let volume = workspace_volume(owner);
+            let volume_id = volume.id.0.to_string();
+            let service = service(worker_service_account(), Some(volume));
+            let response = service
+                .destroy_workspace_volume(with_token(DestroyWorkspaceVolumeRequest {
+                    volume_id,
+                    workflow_execution_id: owner.to_string(),
+                }))
+                .await
+                .expect("the owner's destroy is served");
+            assert!(response.get_ref().destroyed);
+        }
+
+        #[tokio::test]
+        async fn a_user_stopping_state_services_is_refused() {
+            let service = service(consumer_user(), None);
+            let result = service
+                .stop_state_services(with_token(StopStateServicesRequest {
+                    execution_id: uuid::Uuid::new_v4().to_string(),
+                    state_name: "TEST".to_string(),
+                    tenant_id: "tenant-b".to_string(),
+                }))
+                .await;
+            assert_eq!(code(&result), Some(tonic::Code::PermissionDenied));
         }
     }
 
