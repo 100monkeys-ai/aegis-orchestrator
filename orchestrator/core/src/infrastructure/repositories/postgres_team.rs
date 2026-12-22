@@ -216,6 +216,29 @@ impl TeamRepository for PgTeamRepository {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(db)?;
+        if let Some(tenant) = gone.as_deref() {
+            // ADR-111 Addendum (aegis-architecture ITEM-12): the team's edges
+            // are revoked in the same transaction. An edge's envelopes are
+            // verified against its row's key and a held stream re-checks its
+            // row (ADR-117 §C), so deleting the rows refuses them all.
+            sqlx::query("DELETE FROM edge_daemons WHERE tenant_id = $1")
+                .bind(tenant)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+            // The tenant row is kept and marked deleted; the edge store
+            // refuses to enrol under it, so an enrolment token issued to the
+            // team before now enrols nothing.
+            sqlx::query(
+                "UPDATE tenants SET status = 'deleted', \
+                 deleted_at = COALESCE(deleted_at, NOW()), updated_at = NOW() \
+                 WHERE slug = $1",
+            )
+            .bind(tenant)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
         if let Some(tree) = gone
             .and_then(|t| TenantId::from_string(&t).ok())
             .as_ref()

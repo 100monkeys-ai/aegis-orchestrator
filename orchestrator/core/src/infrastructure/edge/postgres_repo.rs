@@ -74,7 +74,12 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
             INSERT INTO edge_daemons (
                 node_id, tenant_id, public_key, capabilities_json, tags, status,
                 enrolled_at, last_heartbeat_at, display_name
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            )
+            SELECT $1::uuid, $2::text, $3::bytea, $4::jsonb, $5::text[], $6::text,
+                   $7::timestamptz, $8::timestamptz, $9::text
+            WHERE NOT EXISTS (
+                SELECT 1 FROM tenants WHERE slug = $2::text AND status = 'deleted'
+            )
             ON CONFLICT (node_id) DO UPDATE SET
                 public_key = EXCLUDED.public_key,
                 capabilities_json = EXCLUDED.capabilities_json,
@@ -97,10 +102,12 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
         .execute(&self.pool)
         .await?;
         // An edge's tenant is immutable (ITEM-1474): a conflicting row owned
-        // by another tenant is left untouched and the write is refused.
+        // by another tenant is left untouched and the write is refused. No
+        // edge is written under a deleted tenant (ITEM-12: a deleted team's
+        // enrolment tokens enrol nothing).
         if result.rows_affected() == 0 {
             anyhow::bail!(
-                "edge {} is enrolled under another tenant; refusing to rebind",
+                "edge {} is enrolled under another tenant, or its tenant is deleted; refusing",
                 edge.node_id.0
             );
         }

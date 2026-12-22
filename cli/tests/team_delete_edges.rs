@@ -1,0 +1,207 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! Deleting a team revokes its edges (ADR-111 Addendum, DEC-111 clause 8;
+//! aegis-architecture ITEM-12), against a real PostgreSQL:
+//!
+//! - every `edge_daemons` row of the team's tenant is deleted in the team's
+//!   delete transaction, so each edge's next envelope (Hello, RotateEdgeKey)
+//!   finds no key and is refused, and a stream it holds ends at its next
+//!   re-check (ADR-117 §C, zaru ITEM-1475);
+//! - the team's tenant is marked deleted (`tenants.status`, `deleted_at`),
+//!   losing nothing else;
+//! - an enrolment token issued to the team before the delete, and redeemed
+//!   after it, enrols nothing: no edge is written under a deleted tenant;
+//! - another tenant's edges are untouched.
+//!
+//! CI sets `AEGIS_TEST_POSTGRES_URL`; elsewhere the tests say they were
+//! skipped and pass.
+
+use std::collections::HashMap;
+
+use aegis_orchestrator_core::domain::cluster::NodePeerStatus;
+use aegis_orchestrator_core::domain::edge::{
+    EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository,
+};
+use aegis_orchestrator_core::domain::shared_kernel::{NodeId, TenantId};
+use aegis_orchestrator_core::domain::team::{TeamId, TeamRepository};
+use aegis_orchestrator_core::infrastructure::edge::PgEdgeDaemonRepository;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_team::PgTeamRepository;
+use chrono::{DateTime, Utc};
+use sqlx::migrate::Migrator;
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use uuid::Uuid;
+
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+fn postgres_url() -> Option<String> {
+    match std::env::var("AEGIS_TEST_POSTGRES_URL") {
+        Ok(url) if !url.is_empty() => Some(url),
+        _ if std::env::var_os("CI").is_some() => {
+            panic!("AEGIS_TEST_POSTGRES_URL is not set; in CI these tests must reach PostgreSQL")
+        }
+        _ => {
+            eprintln!("skipped: AEGIS_TEST_POSTGRES_URL is not set");
+            None
+        }
+    }
+}
+
+struct TestDb {
+    server: PgPool,
+    name: String,
+    pool: PgPool,
+}
+
+impl TestDb {
+    async fn create() -> Option<Self> {
+        let url = postgres_url()?;
+        let server = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("connect to the test PostgreSQL");
+        let name = format!("aegis_team_delete_edges_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&server)
+            .await
+            .expect("create the test database");
+        let options: PgConnectOptions = url.parse::<PgConnectOptions>().unwrap().database(&name);
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await
+            .expect("connect to the test database");
+        MIGRATOR.run(&pool).await.expect("apply every migration");
+        Some(Self { server, name, pool })
+    }
+
+    async fn remove(self) {
+        self.pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
+            .execute(&self.server)
+            .await
+            .expect("drop the test database");
+    }
+}
+
+fn edge_of(tenant: &str) -> EdgeDaemon {
+    let node_id = NodeId::new();
+    EdgeDaemon {
+        node_id,
+        tenant_id: TenantId::new(tenant.to_string()).unwrap(),
+        public_key: vec![7; 32],
+        capabilities: EdgeCapabilities {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            local_tools: Vec::new(),
+            mount_points: Vec::new(),
+            custom_labels: HashMap::new(),
+            tags: Vec::new(),
+        },
+        status: NodePeerStatus::Active,
+        connection: EdgeConnectionState::Disconnected { since: Utc::now() },
+        last_heartbeat_at: None,
+        enrolled_at: Utc::now(),
+        display_name: format!("edge-{node_id}"),
+    }
+}
+
+/// A team whose tenant row exists, as `TeamService` provisions it.
+async fn team(pool: &PgPool, tenant: &str, slug: &str) -> TeamId {
+    sqlx::query(
+        "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
+         VALUES ($1, 'Team', 'zaru-consumer', 'tenant-zaru-consumer')",
+    )
+    .bind(tenant)
+    .execute(pool)
+    .await
+    .expect("insert the team's tenant");
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO teams (id, slug, display_name, owner_user_id, tier, tenant_id) \
+         VALUES ($1, $2, 'Team', 'sub-1', 'business', $3)",
+    )
+    .bind(id)
+    .bind(slug)
+    .bind(tenant)
+    .execute(pool)
+    .await
+    .expect("insert a team");
+    TeamId(id)
+}
+
+#[tokio::test]
+async fn deleting_a_team_revokes_its_edges_and_marks_its_tenant_deleted() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let gone_tenant = "t-5b1f0a52-8f5e-4c1d-9a37-2f3d6f1c0e11";
+    let kept_tenant = "t-0c9a7e43-1d2b-4f6a-8e5c-7b4a3d2e1f00";
+    let gone = team(&db.pool, gone_tenant, "infra").await;
+    let _kept = team(&db.pool, kept_tenant, "ops").await;
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    let a = edge_of(gone_tenant);
+    let b = edge_of(gone_tenant);
+    let other = edge_of(kept_tenant);
+    for e in [&a, &b, &other] {
+        edges.upsert(e).await.expect("enroll an edge");
+    }
+
+    PgTeamRepository::new(db.pool.clone())
+        .delete(&gone)
+        .await
+        .expect("delete the team");
+
+    // The key every envelope of these edges is verified against is gone.
+    assert!(edges.get(&a.node_id).await.unwrap().is_none());
+    assert!(edges.get(&b.node_id).await.unwrap().is_none());
+    assert!(edges
+        .list_by_tenant(&TenantId::new(gone_tenant.to_string()).unwrap())
+        .await
+        .unwrap()
+        .is_empty());
+    // Another tenant's edge stays enrolled.
+    assert!(edges.get(&other.node_id).await.unwrap().is_some());
+
+    let (status, deleted_at): (String, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT status, deleted_at FROM tenants WHERE slug = $1")
+            .bind(gone_tenant)
+            .fetch_one(&db.pool)
+            .await
+            .expect("the tenant row is kept");
+    assert_eq!(status, "deleted");
+    assert!(deleted_at.is_some());
+    let (kept_status,): (String,) = sqlx::query_as("SELECT status FROM tenants WHERE slug = $1")
+        .bind(kept_tenant)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept_status, "active");
+
+    db.remove().await;
+}
+
+#[tokio::test]
+async fn an_enrolment_redeemed_after_its_team_was_deleted_enrols_nothing() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let tenant = "t-9e8d7c6b-5a49-4382-a1b0-c9d8e7f6a5b4";
+    let id = team(&db.pool, tenant, "infra").await;
+    PgTeamRepository::new(db.pool.clone())
+        .delete(&id)
+        .await
+        .expect("delete the team");
+
+    // The enrolment token was issued to the team before the delete; its
+    // redemption reaches the store with the team's tenant.
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    let late = edge_of(tenant);
+    assert!(
+        edges.upsert(&late).await.is_err(),
+        "no edge may be enrolled under a deleted tenant"
+    );
+    assert!(edges.get(&late.node_id).await.unwrap().is_none());
+
+    db.remove().await;
+}
