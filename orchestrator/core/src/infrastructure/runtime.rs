@@ -200,6 +200,37 @@ pub(crate) fn apply_resource_limits(
     }
 }
 
+/// The most processes an agent container may hold at once (ITEM-1464): a
+/// bound against a fork bomb that still leaves parallel builds room.
+pub(crate) const AGENT_PIDS_LIMIT: i64 = 4096;
+
+/// The capabilities an agent container keeps after dropping all (ITEM-1464):
+/// what package managers and builds running as the image's root need (file
+/// ownership and permission changes, dropping to an unprivileged user,
+/// signalling their own children, binding a low port). Docker's other
+/// defaults (NET_RAW, MKNOD, AUDIT_WRITE, SETFCAP, SETPCAP, SYS_CHROOT) are
+/// not granted.
+const AGENT_CAPABILITIES: &[&str] = &[
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "SETGID",
+    "SETUID",
+    "NET_BIND_SERVICE",
+];
+
+/// Harden an agent container's host config (ITEM-1464): drop every
+/// capability but [`AGENT_CAPABILITIES`], forbid gaining privileges through
+/// setuid binaries, and bound its process count.
+pub(crate) fn apply_container_hardening(host_config: &mut bollard::models::HostConfig) {
+    host_config.cap_drop = Some(vec!["ALL".to_string()]);
+    host_config.cap_add = Some(AGENT_CAPABILITIES.iter().map(|c| c.to_string()).collect());
+    host_config.security_opt = Some(vec!["no-new-privileges".to_string()]);
+    host_config.pids_limit = Some(AGENT_PIDS_LIMIT);
+}
+
 /// The agent container's main process. It only keeps the container alive: the
 /// agent itself runs through `execute()`'s exec of the bootstrap script.
 ///
@@ -1253,6 +1284,7 @@ impl AgentRuntime for ContainerRuntime {
             &config.resources,
             &self.agent_resource_defaults,
         );
+        apply_container_hardening(&mut host_config);
 
         // ─── Volume mounts: gRPC FUSE (ADR-107) → local FUSE (ADR-107) → NFS (ADR-036) ──
         // FUSE mount handles must outlive the container. We collect them here and
@@ -2924,6 +2956,42 @@ mod tests {
 
         assert_eq!(host_config.memory, None);
         assert_eq!(host_config.nano_cpus, None);
+    }
+
+    // ITEM-1464: an agent container runs with every capability dropped but
+    // the few package installs need, cannot gain privileges through setuid
+    // binaries, and has a bounded process count.
+    #[test]
+    fn agent_containers_drop_risky_capabilities_and_cannot_gain_privileges() {
+        let mut host_config = bollard::models::HostConfig::default();
+
+        super::apply_container_hardening(&mut host_config);
+
+        assert_eq!(host_config.cap_drop, Some(vec!["ALL".to_string()]));
+        let kept = host_config.cap_add.clone().unwrap_or_default();
+        for risky in [
+            "NET_RAW",
+            "MKNOD",
+            "AUDIT_WRITE",
+            "SETFCAP",
+            "SETPCAP",
+            "SYS_CHROOT",
+            "SYS_ADMIN",
+            "NET_ADMIN",
+            "SYS_PTRACE",
+        ] {
+            assert!(
+                !kept.iter().any(|cap| cap == risky),
+                "{risky} must not be granted"
+            );
+        }
+        assert_eq!(
+            host_config.security_opt,
+            Some(vec!["no-new-privileges".to_string()])
+        );
+        assert_eq!(host_config.pids_limit, Some(super::AGENT_PIDS_LIMIT));
+        assert!(super::AGENT_PIDS_LIMIT > 0);
+        assert_ne!(host_config.privileged, Some(true));
     }
 
     fn lookup_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
