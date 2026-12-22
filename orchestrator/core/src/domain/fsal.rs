@@ -66,6 +66,74 @@ impl From<FilesystemPolicy> for FsalAccessPolicy {
         }
     }
 }
+
+impl FsalAccessPolicy {
+    /// The policy an agent's volume mounted at `mount_point` is registered
+    /// with (ADR-036): the paths the agent's manifest declares in
+    /// `spec.security.filesystem` that fall in that volume, made
+    /// volume-local, since the FSAL checks a path from the volume's root.
+    /// A manifest with no filesystem section, or one that declares no path,
+    /// gets no filesystem access (Jeshua's answer to Q-34, 2026-12-22:
+    /// Deny), and `read_only` drops every write path.
+    pub fn from_manifest(
+        filesystem: Option<&crate::domain::agent::FilesystemPolicy>,
+        mount_point: &std::path::Path,
+    ) -> Self {
+        let Some(filesystem) = filesystem else {
+            return Self {
+                read: Vec::new(),
+                write: Vec::new(),
+            };
+        };
+        let mount = mount_point.to_string_lossy();
+        let mount = mount.trim_end_matches('/');
+        let local = |patterns: &[String]| -> Vec<String> {
+            let mut out: Vec<String> = patterns
+                .iter()
+                .filter_map(|pattern| volume_local_pattern(pattern, mount))
+                .collect();
+            out.sort();
+            out.dedup();
+            out
+        };
+        Self {
+            read: local(filesystem.read.as_slice()),
+            write: if filesystem.read_only {
+                Vec::new()
+            } else {
+                local(filesystem.write.as_slice())
+            },
+        }
+    }
+}
+
+/// `pattern`, a container path as a manifest declares it, as the pattern
+/// the FSAL checks inside a volume mounted at `mount` (no trailing `/`), or
+/// `None` when it names nothing in that volume. `/a/**` and `/a/*` keep their
+/// glob; a bare `/a` names `/a` and everything under it, as a security
+/// context's path allowlist does (`PathBuf::starts_with`). A relative path,
+/// or one with a `.` or `..` segment, names nothing.
+fn volume_local_pattern(pattern: &str, mount: &str) -> Option<String> {
+    if !pattern.starts_with('/') || pattern.split('/').any(|seg| seg == "." || seg == "..") {
+        return None;
+    }
+    let (base, glob) = if let Some(base) = pattern.strip_suffix("/**") {
+        (base, "/**")
+    } else if let Some(base) = pattern.strip_suffix("/*") {
+        (base, "/*")
+    } else {
+        (pattern.trim_end_matches('/'), "/**")
+    };
+    if base == mount {
+        return Some(glob.to_string());
+    }
+    if glob == "/**" && (base.is_empty() || mount.starts_with(&format!("{base}/"))) {
+        return Some("/**".to_string());
+    }
+    base.strip_prefix(mount)
+        .filter(|rest| rest.starts_with('/'))
+        .map(|rest| format!("{rest}{glob}"))
+}
 use async_trait::async_trait;
 use chrono::Utc;
 use parking_lot::RwLock;
@@ -4081,5 +4149,89 @@ mod tests {
                 "and the next goes through"
             );
         }
+    }
+}
+
+/// The policy a volume is registered with comes from the agent manifest's
+/// declared filesystem paths (aegis-architecture ITEM-6; Jeshua's answer to
+/// Q-34, 2026-12-22: a manifest with no filesystem section gets no
+/// filesystem access, and the literal `/*` policy goes away).
+#[cfg(test)]
+mod manifest_policy_tests {
+    use super::FsalAccessPolicy;
+    use crate::domain::agent::FilesystemPolicy;
+    use std::path::Path;
+
+    fn declared(read: &[&str], write: &[&str], read_only: bool) -> FilesystemPolicy {
+        FilesystemPolicy {
+            read: read.iter().map(|p| p.to_string()).collect(),
+            write: write.iter().map(|p| p.to_string()).collect(),
+            read_only,
+        }
+    }
+
+    fn strings(patterns: &[&str]) -> Vec<String> {
+        patterns.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn no_filesystem_section_means_no_access() {
+        let none = FsalAccessPolicy::from_manifest(None, Path::new("/workspace"));
+        assert!(none.read.is_empty() && none.write.is_empty(), "{none:?}");
+        let empty = FilesystemPolicy::default();
+        let empty = FsalAccessPolicy::from_manifest(Some(&empty), Path::new("/workspace"));
+        assert!(empty.read.is_empty() && empty.write.is_empty(), "{empty:?}");
+    }
+
+    #[test]
+    fn declared_paths_mean_only_those_paths() {
+        let fs = declared(&["/workspace/**"], &["/workspace/out/**"], false);
+        let at_root = FsalAccessPolicy::from_manifest(Some(&fs), Path::new("/workspace"));
+        assert_eq!(at_root.read, strings(&["/**"]));
+        assert_eq!(at_root.write, strings(&["/out/**"]));
+        let nested = FsalAccessPolicy::from_manifest(Some(&fs), Path::new("/workspace/data"));
+        assert_eq!(nested.read, strings(&["/**"]));
+        assert!(nested.write.is_empty(), "{nested:?}");
+        let lookalike = declared(&["/workspacefoo/**"], &["/etc/**"], false);
+        let other = FsalAccessPolicy::from_manifest(Some(&lookalike), Path::new("/workspace"));
+        assert!(other.read.is_empty() && other.write.is_empty(), "{other:?}");
+    }
+
+    /// A bare directory names it and everything under it, as a security
+    /// context's path allowlist does (`PathBuf::starts_with`); `read_only`
+    /// drops every write path.
+    #[test]
+    fn a_bare_directory_names_its_subtree_and_read_only_drops_writes() {
+        let fs = declared(&["/workspace"], &["/workspace"], false);
+        let p = FsalAccessPolicy::from_manifest(Some(&fs), Path::new("/workspace"));
+        assert_eq!((p.read, p.write), (strings(&["/**"]), strings(&["/**"])));
+        let fs = declared(&["/workspace"], &["/workspace"], true);
+        let p = FsalAccessPolicy::from_manifest(Some(&fs), Path::new("/workspace"));
+        assert_eq!((p.read, p.write), (strings(&["/**"]), Vec::new()));
+    }
+
+    #[test]
+    fn a_dot_segment_names_nothing() {
+        let fs = declared(&["/workspace/../etc/**"], &["/workspace/./x/**"], false);
+        let p = FsalAccessPolicy::from_manifest(Some(&fs), Path::new("/workspace"));
+        assert!(p.read.is_empty() && p.write.is_empty(), "{p:?}");
+    }
+
+    /// No volume registration in the execution service grants a literal
+    /// wildcard write any more.
+    #[test]
+    fn the_execution_service_registers_no_wildcard_write_policy() {
+        let source = include_str!("../application/execution.rs");
+        let needle = concat!("write: vec![\"/", "*\".to_string()]");
+        let lines: Vec<usize> = source
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.contains(needle))
+            .map(|(number, _)| number + 1)
+            .collect();
+        assert!(
+            lines.is_empty(),
+            "execution.rs registers a `/*` write policy at lines {lines:?}"
+        );
     }
 }

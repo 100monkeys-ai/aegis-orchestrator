@@ -783,6 +783,7 @@ impl StandardExecutionService {
         tenant_id: &TenantId,
         parent_execution_id: ExecutionId,
         child_execution_id: ExecutionId,
+        filesystem: Option<&crate::domain::agent::FilesystemPolicy>,
     ) -> Result<Vec<VolumeMount>> {
         // Look up actually-provisioned volumes for the parent execution (not the
         // agent manifest declarations, which may be absent for dynamically created
@@ -881,16 +882,17 @@ impl StandardExecutionService {
             return Ok(Vec::new());
         }
 
-        let read_policy = FsalAccessPolicy {
-            read: vec!["/*".to_string()],
-            write: vec![],
-        };
         let mut mounts = Vec::with_capacity(borrowed.len());
         let filer_url = self.filer_url();
         for (alias_volume_id, source_volume, mount_point) in borrowed {
             gateway.register_borrowed_volume(alias_volume_id, child_execution_id, source_volume);
             let mount =
                 Self::build_borrowed_mount(tenant_id, alias_volume_id, mount_point, &filer_url);
+            // The judge reads its worker's volume as its own manifest's
+            // filesystem section allows (none: no access, Q-34), and never
+            // writes it.
+            let mut read_policy = FsalAccessPolicy::from_manifest(filesystem, &mount.mount_point);
+            read_policy.write.clear();
             gateway.register_volume(VolumeRegistration {
                 volume_id: alias_volume_id,
                 execution_id: child_execution_id,
@@ -898,7 +900,7 @@ impl StandardExecutionService {
                 run_repository: None,
                 container_uid: 1000,
                 container_gid: 1000,
-                policy: read_policy.clone(),
+                policy: read_policy,
                 mount_point: mount.mount_point.clone(),
                 remote_path: mount.remote_path.clone(),
             });
@@ -2353,8 +2355,8 @@ mod tests {
             container_uid: 1000,
             container_gid: 1000,
             policy: FsalAccessPolicy {
-                read: vec!["/*".to_string()],
-                write: vec!["/*".to_string()],
+                read: vec!["/**".to_string()],
+                write: vec!["/**".to_string()],
             },
             mount_point: PathBuf::from("/workspace/project"),
             remote_path: String::new(),
@@ -4332,8 +4334,8 @@ mod tests {
             container_uid: 1000,
             container_gid: 1000,
             policy: FsalAccessPolicy {
-                read: vec!["/*".to_string()],
-                write: vec!["/*".to_string()],
+                read: vec!["/**".to_string()],
+                write: vec!["/**".to_string()],
             },
             mount_point: PathBuf::from("/workspace"),
             remote_path: String::new(),
@@ -11215,10 +11217,12 @@ impl StandardExecutionService {
                 .iter()
                 .filter(|mount| Some(mount.volume_id) != tree_volume)
             {
-                let policy = FsalAccessPolicy {
-                    read: vec!["/*".to_string()],
-                    write: vec!["/*".to_string()],
-                };
+                // The manifest's declared paths in this volume; none: no
+                // access (aegis-architecture ITEM-6, Q-34).
+                let policy = FsalAccessPolicy::from_manifest(
+                    agent.manifest.spec.security.as_ref().map(|s| &s.filesystem),
+                    &mount.mount_point,
+                );
                 gw.register_volume(VolumeRegistration {
                     volume_id: mount.volume_id,
                     execution_id,
@@ -11250,10 +11254,10 @@ impl StandardExecutionService {
             let remote_path = workspace.remote_path.clone();
 
             if let Some(ref gw) = self.nfs_gateway {
-                let policy = FsalAccessPolicy {
-                    read: vec!["/*".to_string()],
-                    write: vec!["/*".to_string()],
-                };
+                let policy = FsalAccessPolicy::from_manifest(
+                    agent.manifest.spec.security.as_ref().map(|s| &s.filesystem),
+                    &mount_path,
+                );
                 gw.register_volume(VolumeRegistration {
                     volume_id: vol_id,
                     execution_id,
@@ -12026,6 +12030,7 @@ impl ExecutionService for StandardExecutionService {
                     &tenant_id,
                     parent_execution_id,
                     child_execution_id,
+                    agent.manifest.spec.security.as_ref().map(|s| &s.filesystem),
                 )
                 .await?
             } else {
@@ -12157,10 +12162,10 @@ impl ExecutionService for StandardExecutionService {
         // Register own volumes with the NFS gateway (ADR-036).
         if let Some(ref gw) = self.nfs_gateway {
             for mount in &own_volume_mounts {
-                let policy = FsalAccessPolicy {
-                    read: vec!["/*".to_string()],
-                    write: vec!["/*".to_string()],
-                };
+                let policy = FsalAccessPolicy::from_manifest(
+                    agent.manifest.spec.security.as_ref().map(|s| &s.filesystem),
+                    &mount.mount_point,
+                );
                 gw.register_volume(VolumeRegistration {
                     volume_id: mount.volume_id,
                     execution_id: child_execution_id,
