@@ -4065,6 +4065,16 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         ),
         nfs_gateway.volume_registry().clone(),
     );
+    // A step mounts the shared volumes its run owns (AEGIS ADR-050,
+    // spec.storage.shared_volumes), by the id the run's worker created them with.
+    run_container_step_use_case.set_run_volumes(
+        Arc::new(
+            aegis_orchestrator_core::application::run_container_step::WorkflowRunVolumes::new(
+                volume_service.clone(),
+            ),
+        ),
+        nfs_gateway.volume_registry().clone(),
+    );
 
     // Initialize the Script persistence service (ADR-110 §D7). Enabled
     // when a Postgres pool is configured and migration 021 has been

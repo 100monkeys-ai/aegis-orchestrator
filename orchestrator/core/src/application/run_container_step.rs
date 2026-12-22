@@ -94,6 +94,10 @@ pub struct RunContainerStepUseCase {
     /// The runs' Carbon Forge trees a step may mount (AEGIS ADR-147 C4).
     /// Unset: no step may.
     trees: std::sync::OnceLock<Arc<dyn crate::domain::run_tree::RunTrees>>,
+    /// The shared volumes their runs own that a step may mount (AEGIS
+    /// ADR-050), and the gateway's registry it mounts them through. Unset:
+    /// a step's volume entries are left as named.
+    volumes: std::sync::OnceLock<(Arc<dyn StepVolumes>, NfsVolumeRegistry)>,
     /// Where the run's steps are placed on its step network and bound to
     /// their policy (AEGIS ADR-169 D8). Unset: no step runs.
     networks: std::sync::OnceLock<Arc<dyn StepNetworks>>,
@@ -169,6 +173,66 @@ pub trait StepRepositories: Send + Sync {
         tenant_id: &crate::domain::tenant::TenantId,
         run: uuid::Uuid,
     ) -> Result<Vec<RunMount>, RunRepositoryError>;
+}
+
+/// The volumes a workflow run owns (AEGIS ADR-050,
+/// `spec.storage.shared_volumes`), as a ContainerRun step of it mounts them
+/// by the id the run's worker created them with.
+#[async_trait::async_trait]
+pub trait StepVolumes: Send + Sync {
+    /// Where the volume `volume` lives, when the workflow execution `run`
+    /// of `tenant_id` owns it; `None` when it is not the run's.
+    async fn remote_path_of_run_volume(
+        &self,
+        tenant_id: &crate::domain::tenant::TenantId,
+        run: uuid::Uuid,
+        volume: VolumeId,
+    ) -> anyhow::Result<Option<String>>;
+}
+
+/// Whether `volume` is one of the run `run`'s own: owned by that workflow
+/// execution, in the run's tenant (AEGIS ADR-050).
+pub fn run_owns_volume(
+    volume: &crate::domain::volume::Volume,
+    tenant_id: &crate::domain::tenant::TenantId,
+    run: uuid::Uuid,
+) -> bool {
+    let owner = crate::domain::volume::VolumeOwnership::WorkflowExecution {
+        workflow_execution_id: run,
+    };
+    volume.tenant_id == *tenant_id && volume.ownership == owner
+}
+
+/// [`StepVolumes`] read from the volume service: a volume is the run's when
+/// [`run_owns_volume`] holds.
+pub struct WorkflowRunVolumes {
+    volumes: Arc<dyn crate::application::volume_manager::VolumeService>,
+}
+
+impl WorkflowRunVolumes {
+    pub fn new(volumes: Arc<dyn crate::application::volume_manager::VolumeService>) -> Self {
+        Self { volumes }
+    }
+}
+
+#[async_trait::async_trait]
+impl StepVolumes for WorkflowRunVolumes {
+    async fn remote_path_of_run_volume(
+        &self,
+        tenant_id: &crate::domain::tenant::TenantId,
+        run: uuid::Uuid,
+        volume: VolumeId,
+    ) -> anyhow::Result<Option<String>> {
+        let volume = self.volumes.get_volume(volume).await?;
+        if !run_owns_volume(&volume, tenant_id, run) {
+            return Ok(None);
+        }
+        let mount = volume.to_mount(
+            std::path::PathBuf::new(),
+            crate::domain::volume::AccessMode::ReadOnly,
+        );
+        Ok(Some(mount.remote_path))
+    }
 }
 
 /// [`ProposedRuns`](crate::domain::proposed_run::ProposedRuns) read from the
@@ -521,6 +585,7 @@ impl RunContainerStepUseCase {
             repositories: std::sync::OnceLock::new(),
             attachments: std::sync::OnceLock::new(),
             trees: std::sync::OnceLock::new(),
+            volumes: std::sync::OnceLock::new(),
             secrets: std::sync::OnceLock::new(),
             files: std::sync::OnceLock::new(),
             networks: std::sync::OnceLock::new(),
@@ -555,6 +620,13 @@ impl RunContainerStepUseCase {
     /// startup; a second call is ignored.
     pub fn set_run_trees(&self, trees: Arc<dyn crate::domain::run_tree::RunTrees>) {
         let _ = self.trees.set(trees);
+    }
+
+    /// Let a step mount the shared volumes its run owns (AEGIS ADR-050),
+    /// registered with `registry`, the gateway agent states mount through.
+    /// Wired once at startup; a second call is ignored.
+    pub fn set_run_volumes(&self, volumes: Arc<dyn StepVolumes>, registry: NfsVolumeRegistry) {
+        let _ = self.volumes.set((volumes, registry));
     }
 
     /// The store a step's secret references are read from (AEGIS ADR-157
@@ -701,7 +773,11 @@ impl RunContainerStepUseCase {
         endpoint: crate::domain::runtime::RunEndpoint,
     ) -> Result<RunContainerStepOutput, RunContainerStepError> {
         let step = input.execution_id;
-        self.mount_run_repositories(&mut input).await?;
+        self.mount_run_volumes(&input).await?;
+        if let Err(refused) = self.mount_run_repositories(&mut input).await {
+            self.put_back(step);
+            return Err(refused);
+        }
         if let Err(refused) = self.mount_run_tree(&mut input).await {
             self.put_back(step);
             return Err(refused);
@@ -803,10 +879,84 @@ impl RunContainerStepUseCase {
         if let Some(trees) = self.trees.get() {
             trees.release_execution(step);
         }
+        if let Some((_, registry)) = self.volumes.get() {
+            registry.deregister_execution(step);
+        }
         let Some((_, registry)) = self.repositories.get() else {
             return;
         };
         registry.deregister_execution(step);
+    }
+
+    /// Each volume entry naming, by its id, a volume its run owns (AEGIS
+    /// ADR-050, `spec.storage.shared_volumes`, created by the run's worker)
+    /// is registered as the run's with the gateway agent states mount
+    /// through at the entry's `mount_path`, for the step's length. Every
+    /// entry is read before any is registered. An entry naming a volume the
+    /// run does not own is left as named and never registered here.
+    async fn mount_run_volumes(
+        &self,
+        input: &RunContainerStepInput,
+    ) -> Result<(), RunContainerStepError> {
+        let Some((volumes, registry)) = self.volumes.get() else {
+            return Ok(());
+        };
+        let Some(run) = input.workflow_execution_id else {
+            return Ok(());
+        };
+        let named: Vec<(usize, VolumeId)> = input
+            .volumes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, volume)| {
+                let id = uuid::Uuid::parse_str(&volume.name).ok()?;
+                Some((index, VolumeId(id)))
+            })
+            .collect();
+        let mut owned = Vec::new();
+        for (index, volume_id) in named {
+            let remote_path = volumes
+                .remote_path_of_run_volume(&input.tenant_id, run, volume_id)
+                .await
+                .map_err(|e| {
+                    RunContainerStepError::Step(ContainerStepError::VolumeMountFailed {
+                        volume: volume_id.to_string(),
+                        error: e.to_string(),
+                    })
+                })?;
+            if let Some(remote_path) = remote_path {
+                owned.push((index, volume_id, remote_path));
+            }
+        }
+        for (index, volume_id, remote_path) in owned {
+            let volume = &input.volumes[index];
+            registry.register(VolumeRegistration {
+                volume_id,
+                execution_id: input.execution_id,
+                workflow_execution_id: Some(run),
+                run_repository: None,
+                container_uid: 1000,
+                container_gid: 1000,
+                policy: FsalAccessPolicy {
+                    read: vec!["/*".to_string()],
+                    write: if volume.read_only {
+                        Vec::new()
+                    } else {
+                        vec!["/*".to_string()]
+                    },
+                },
+                mount_point: std::path::PathBuf::from(&volume.mount_path),
+                remote_path,
+            });
+            info!(
+                execution_id = %input.execution_id,
+                step_name = %input.name,
+                volume_id = %volume_id,
+                mount_path = %volume.mount_path,
+                "A step mounts its run's shared volume"
+            );
+        }
+        Ok(())
     }
 
     /// Each volume entry named `tree` (AEGIS ADR-147 C4) becomes its run's
@@ -2012,5 +2162,145 @@ mod tests {
         assert!(config("sealed").read_only_root_filesystem);
         assert_eq!(config("open").run_as_user, None);
         assert!(!config("open").read_only_root_filesystem);
+    }
+
+    /// The run's volumes: `owned` is the run `run`'s, kept at
+    /// `/aegis/volumes/run-out`; no other volume is.
+    struct RunVolumes {
+        run: uuid::Uuid,
+        owned: VolumeId,
+    }
+
+    #[async_trait]
+    impl StepVolumes for RunVolumes {
+        async fn remote_path_of_run_volume(
+            &self,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            run: uuid::Uuid,
+            volume: VolumeId,
+        ) -> anyhow::Result<Option<String>> {
+            let owned = run == self.run && volume == self.owned;
+            Ok(owned.then(|| "/aegis/volumes/run-out".to_string()))
+        }
+    }
+
+    /// A runner that sees, as its step starts, whether the step holds a
+    /// registration of each of `volumes` and where that volume lives.
+    struct SeesRegistrations {
+        registry: NfsVolumeRegistry,
+        volumes: Vec<VolumeId>,
+        seen: Mutex<Vec<(VolumeId, bool, Option<String>)>>,
+    }
+
+    #[async_trait]
+    impl ContainerStepRunner for SeesRegistrations {
+        async fn run_step(
+            &self,
+            config: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            let mut seen = self.seen.lock().unwrap();
+            for volume in &self.volumes {
+                seen.push((
+                    *volume,
+                    self.registry.holds(*volume, config.execution_id),
+                    self.registry.lookup(*volume).map(|context| context.remote_path),
+                ));
+            }
+            Ok(ok_result(0))
+        }
+    }
+
+    /// AEGIS ADR-050 (`spec.storage.shared_volumes`): a step naming a volume
+    /// its run owns, by the id the run's worker created it with, holds a
+    /// registration of it while it runs and none after; a volume the run
+    /// does not own is never registered for the step.
+    #[tokio::test]
+    async fn a_step_mounts_the_shared_volumes_its_run_owns_and_no_other() {
+        let registry = NfsVolumeRegistry::new();
+        let run = uuid::Uuid::new_v4();
+        let owned = VolumeId(uuid::Uuid::new_v4());
+        let other = VolumeId(uuid::Uuid::new_v4());
+        let runner = Arc::new(SeesRegistrations {
+            registry: registry.clone(),
+            volumes: vec![owned, other],
+            seen: Mutex::new(Vec::new()),
+        });
+        let use_case = RunContainerStepUseCase::new(runner.clone());
+        use_case.set_step_networks(Arc::new(OneNetwork));
+        use_case.set_run_volumes(Arc::new(RunVolumes { run, owned }), registry.clone());
+        let mut input = make_input("smoke");
+        input.workflow_execution_id = Some(run);
+        input.volumes = vec![
+            crate::domain::workflow::ContainerVolumeMount {
+                name: owned.0.to_string(),
+                mount_path: "/out".to_string(),
+                read_only: false,
+            },
+            crate::domain::workflow::ContainerVolumeMount {
+                name: other.0.to_string(),
+                mount_path: "/deps".to_string(),
+                read_only: true,
+            },
+        ];
+        let step = input.execution_id;
+
+        use_case
+            .run(input)
+            .await
+            .unwrap_or_else(|e| panic!("the step was not run: {e}"));
+
+        assert_eq!(
+            *runner.seen.lock().unwrap(),
+            vec![
+                (owned, true, Some("/aegis/volumes/run-out".to_string())),
+                (other, false, None),
+            ],
+            "the step held its run's shared volume, and only it, while it ran"
+        );
+        assert!(
+            !registry.holds(owned, step),
+            "the step's registration of its run's shared volume outlived the step"
+        );
+    }
+
+    /// A step's run volume is the run's only when the run owns it, in the
+    /// run's own tenant.
+    #[test]
+    fn a_volume_is_the_runs_only_when_the_run_owns_it_in_its_tenant() {
+        use crate::domain::volume::{StorageClass, Volume, VolumeBackend, VolumeOwnership};
+        let run = uuid::Uuid::new_v4();
+        let tenant = crate::domain::tenant::TenantId::default();
+        let volume = |tenant: crate::domain::tenant::TenantId, ownership: VolumeOwnership| {
+            Volume::new(
+                "run-out".to_string(),
+                tenant,
+                StorageClass::ephemeral_hours(24),
+                VolumeBackend::HostPath {
+                    path: std::path::PathBuf::from("/tmp/run-out"),
+                },
+                1024,
+                ownership,
+            )
+            .unwrap()
+        };
+        let owned_by = |run: uuid::Uuid| VolumeOwnership::WorkflowExecution {
+            workflow_execution_id: run,
+        };
+        let someones = VolumeOwnership::Persistent {
+            owner: "someone".to_string(),
+        };
+
+        assert!(run_owns_volume(&volume(tenant.clone(), owned_by(run)), &tenant, run));
+        assert!(!run_owns_volume(
+            &volume(tenant.clone(), owned_by(uuid::Uuid::new_v4())),
+            &tenant,
+            run
+        ));
+        assert!(!run_owns_volume(
+            &volume(crate::domain::tenant::TenantId::system(), owned_by(run)),
+            &tenant,
+            run
+        ));
+        assert!(!run_owns_volume(&volume(tenant.clone(), someones), &tenant, run));
     }
 }
