@@ -878,7 +878,10 @@ pub trait CredentialManagementService: Send + Sync {
     /// OpenBao, and transitions the binding to `Active`. A caller who is not
     /// the binding's owner in the binding's tenant is refused with
     /// [`CredentialError::OAuthStateNotOwned`] before the exchange: nothing
-    /// is stored and the pending state is deleted (ITEM-72).
+    /// is stored and the pending state is deleted (ITEM-72). A connection
+    /// the person's tier no longer allows, because another flow completed
+    /// first, is refused the same way with [`CredentialError::TierLimit`]
+    /// (ADR-078 SD5).
     async fn complete_oauth_connection(
         &self,
         caller_user_id: &str,
@@ -4398,6 +4401,26 @@ impl CredentialManagementService for StandardCredentialManagementService {
             }
         }
 
+        // ADR-078 SD5 (ITEM-103): the person's tier is held again at
+        // completion, before the code is exchanged. A connection is counted
+        // once it is completed, so flows started together would otherwise
+        // all complete past the cap. A refusal exchanges and stores nothing,
+        // deletes the state, and leaves the binding pending, holding no
+        // connection.
+        if binding.credential_type == CredentialType::OAuth2 {
+            if let Err(refusal) = self
+                .hold_to_tier(
+                    &binding.owner_user_id,
+                    &binding.tenant_id,
+                    Some(&binding.provider),
+                )
+                .await
+            {
+                self.repo.delete_oauth_state(state).await?;
+                return Err(refusal);
+            }
+        }
+
         // RFC 6749 §4.1.3 + RFC 7636: exchange the authorization code + PKCE
         // verifier for an access token at the provider's token endpoint. A
         // single attempt only — authorization codes are single-use, so retries
@@ -5328,9 +5351,13 @@ mod tier_limit_tests {
         }
     }
 
-    /// The bindings, kept in memory and found by owner.
+    /// The bindings, kept in memory and found by owner, and the pending
+    /// OAuth states, by state token.
     #[derive(Default)]
-    struct Bindings(Mutex<Vec<UserCredentialBinding>>);
+    struct Bindings(
+        Mutex<Vec<UserCredentialBinding>>,
+        Mutex<HashMap<String, OAuthPendingState>>,
+    );
 
     #[async_trait]
     impl CredentialBindingRepository for Bindings {
@@ -5375,17 +5402,28 @@ mod tier_limit_tests {
         }
         async fn save_oauth_state(
             &self,
-            _: &str,
-            _: &CredentialBindingId,
-            _: &str,
-            _: &str,
+            state: &str,
+            binding_id: &CredentialBindingId,
+            pkce_verifier: &str,
+            redirect_uri: &str,
         ) -> anyhow::Result<()> {
+            self.1.lock().unwrap().insert(
+                state.to_string(),
+                OAuthPendingState {
+                    state: state.to_string(),
+                    binding_id: *binding_id,
+                    pkce_verifier: pkce_verifier.to_string(),
+                    redirect_uri: redirect_uri.to_string(),
+                    created_at: Utc::now(),
+                },
+            );
             Ok(())
         }
-        async fn find_oauth_state(&self, _: &str) -> anyhow::Result<Option<OAuthPendingState>> {
-            Ok(None)
+        async fn find_oauth_state(&self, state: &str) -> anyhow::Result<Option<OAuthPendingState>> {
+            Ok(self.1.lock().unwrap().get(state).cloned())
         }
-        async fn delete_oauth_state(&self, _: &str) -> anyhow::Result<()> {
+        async fn delete_oauth_state(&self, state: &str) -> anyhow::Result<()> {
+            self.1.lock().unwrap().remove(state);
             Ok(())
         }
         async fn delete_expired_oauth_states(
@@ -5533,6 +5571,24 @@ mod tier_limit_tests {
         }
     }
 
+    /// The flow started with `state` completed, as its callback leaves it:
+    /// its state spent and its binding active. Every other flow stays
+    /// pending.
+    fn complete_flow(bindings: &Bindings, state: &str) {
+        let id = bindings
+            .1
+            .lock()
+            .unwrap()
+            .remove(state)
+            .expect("a flow that was started")
+            .binding_id;
+        for b in bindings.0.lock().unwrap().iter_mut() {
+            if b.id == id {
+                b.status = CredentialStatus::Active;
+            }
+        }
+    }
+
     fn is_tier_limit(e: &anyhow::Error) -> bool {
         matches!(
             e.downcast_ref::<CredentialError>(),
@@ -5594,6 +5650,36 @@ mod tier_limit_tests {
         assert!(
             bindings.0.lock().unwrap().is_empty(),
             "a Slack connection was started"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_free_persons_second_of_two_flows_started_together_is_refused_at_completion() {
+        let bindings = Arc::new(Bindings::default());
+        let service = service(ZaruTier::Free, bindings.clone());
+        let first = connect(&service, "github")
+            .await
+            .expect("Free starts a GitHub connection");
+        let second = connect(&service, "google")
+            .await
+            .expect("with nothing completed yet, Free starts a second flow");
+        complete_flow(&bindings, &first.state);
+        let refused = service
+            .complete_oauth_connection(PERSON, &tenant(), &second.state, "the-code")
+            .await
+            .expect_err("a second connection on Free was completed");
+        assert!(is_tier_limit(&refused), "not the tier refusal: {refused}");
+        let connections = bindings
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| holds_a_connection(b))
+            .count();
+        assert_eq!(connections, 1, "a second connection is held");
+        assert!(
+            !bindings.1.lock().unwrap().contains_key(&second.state),
+            "the refused flow can still be completed"
         );
     }
 
