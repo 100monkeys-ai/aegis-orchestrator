@@ -64,6 +64,32 @@ const HIJACKING_ENV_NAMES: &[&str] = &[
     "RUBYLIB",
 ];
 
+/// The default `env_var_denylist` (zaru ITEM-1482): the names a `cmd.run`
+/// environment addition never sets, in any context, because each makes an
+/// allowed program load or run something else. An entry ending in `*` is a
+/// prefix.
+pub fn default_env_var_denylist() -> Vec<String> {
+    HIJACKING_ENV_PREFIXES
+        .iter()
+        .map(|prefix| format!("{prefix}*"))
+        .chain(HIJACKING_ENV_NAMES.iter().map(|name| name.to_string()))
+        .collect()
+}
+
+/// Whether `denylist` denies the environment variable `key`: an entry names
+/// it exactly, or, ending in `*`, is a prefix of it. Names compare without
+/// case.
+pub fn env_var_denied(denylist: &[String], key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    denylist.iter().any(|entry| {
+        let entry = entry.to_ascii_uppercase();
+        match entry.strip_suffix('*') {
+            Some(prefix) => key.starts_with(prefix),
+            None => key == entry,
+        }
+    })
+}
+
 /// Per-capability rate limit configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RateLimit {
@@ -174,12 +200,16 @@ impl Capability {
                         allowed_commands: allowlist.clone(),
                     });
                 }
-                if let Some(key) = Self::hijacking_env_addition(args.get("env_additions")) {
-                    return Err(PolicyViolation::CommandNotAllowed {
-                        command: format!("{command} (env_additions sets {key})"),
-                        allowed_commands: allowlist.clone(),
-                    });
-                }
+            }
+
+            // The default env_var_denylist applies to every cmd.run, with a
+            // command allowlist or without one: production contexts set none
+            // (zaru ITEM-1482).
+            if let Some(key) = Self::hijacking_env_addition(args.get("env_additions")) {
+                return Err(PolicyViolation::CommandNotAllowed {
+                    command: format!("{command} (env_additions sets {key})"),
+                    allowed_commands: self.command_allowlist.clone().unwrap_or_default(),
+                });
             }
 
             if let Some(ref sub_map) = self.subcommand_allowlist {
@@ -249,12 +279,9 @@ impl Capability {
             }
             _ => return None,
         };
+        let denylist = default_env_var_denylist();
         map.keys()
-            .find(|key| {
-                let upper = key.to_ascii_uppercase();
-                HIJACKING_ENV_PREFIXES.iter().any(|p| upper.starts_with(p))
-                    || HIJACKING_ENV_NAMES.contains(&upper.as_str())
-            })
+            .find(|key| env_var_denied(&denylist, key))
             .cloned()
     }
 
@@ -567,6 +594,42 @@ mod tests {
             .allows(
                 "cmd.run",
                 &json!({"command": "git status", "env_additions": {"RUST_LOG": "debug"}})
+            )
+            .is_ok());
+    }
+
+    /// zaru ITEM-1482: the default env_var_denylist applies to every
+    /// `cmd.run`, with a command allowlist or without one. Production
+    /// contexts set no allowlist, so there too a loader or tool-hijacking
+    /// env addition is refused.
+    #[test]
+    fn without_a_command_allowlist_a_hijacking_env_addition_is_refused() {
+        let cap = tool_only("cmd.run");
+        for key in [
+            "LD_PRELOAD",
+            "ld_preload",
+            "DYLD_INSERT_LIBRARIES",
+            "GIT_SSH_COMMAND",
+            "BASH_ENV",
+            "NODE_OPTIONS",
+        ] {
+            let mut env = serde_json::Map::new();
+            env.insert(key.to_string(), json!("/tmp/x"));
+            assert!(
+                matches!(
+                    cap.allows(
+                        "cmd.run",
+                        &json!({"command": "python run.py", "env_additions": env})
+                    ),
+                    Err(PolicyViolation::CommandNotAllowed { .. })
+                ),
+                "{key} must be refused without an allowlist"
+            );
+        }
+        assert!(cap
+            .allows(
+                "cmd.run",
+                &json!({"command": "python run.py", "env_additions": {"INTENT_INPUTS": "{}"}})
             )
             .is_ok());
     }

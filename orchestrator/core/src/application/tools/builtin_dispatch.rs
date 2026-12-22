@@ -4,6 +4,7 @@ use crate::application::tool_invocation_service::ToolInvocationResult;
 use crate::domain::dispatch::DispatchAction;
 use crate::domain::execution::ExecutionId;
 use crate::domain::seal_session::SealSessionError;
+use crate::domain::security_context::capability::{default_env_var_denylist, env_var_denied};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -27,8 +28,9 @@ const SCRUB_PREFIXES: &[&str] = &[
 pub struct DispatchEncoder;
 
 impl DispatchEncoder {
-    /// Filter `env_additions` against built-in prefix denylist and any caller-
-    /// supplied exact-match denylist entries.
+    /// Filter `env_additions` against the built-in prefix denylist and the
+    /// caller's `env_var_denylist` (an exact name, or a prefix ending in `*`,
+    /// compared without case).
     pub fn scrub_env(
         env_additions: HashMap<String, String>,
         extra_denylist: &[String],
@@ -37,7 +39,7 @@ impl DispatchEncoder {
             .into_iter()
             .filter(|(key, _)| {
                 !SCRUB_PREFIXES.iter().any(|p| key.starts_with(p))
-                    && !extra_denylist.iter().any(|d| d == key)
+                    && !env_var_denied(extra_denylist, key)
             })
             .collect()
     }
@@ -303,7 +305,9 @@ pub fn invoke_cmd_run(
     args: &Value,
     _execution_id: ExecutionId,
 ) -> Result<ToolInvocationResult, SealSessionError> {
-    let action = DispatchEncoder::encode(args, &[])?;
+    // Never an empty denylist: the default env_var_denylist always applies
+    // (zaru ITEM-1482).
+    let action = DispatchEncoder::encode(args, &default_env_var_denylist())?;
     Ok(ToolInvocationResult::DispatchRequired(action))
 }
 
@@ -537,6 +541,41 @@ mod tests {
             exec.stdin.as_deref(),
             Some("ééééé"),
             "at the bound it is passed"
+        );
+    }
+
+    /// zaru ITEM-1482: `invoke_cmd_run` passes the default env_var_denylist,
+    /// never an empty one, so a loader or tool-hijacking env addition never
+    /// reaches the dispatched command, whatever its context.
+    #[test]
+    fn invoke_cmd_run_never_forwards_a_hijacking_env_addition() {
+        let result = invoke_cmd_run(
+            &json!({
+                "command": "python run.py",
+                "env_additions": {
+                    "LD_PRELOAD": "/tmp/x.so",
+                    "GIT_SSH_COMMAND": "sh",
+                    "PATH": "/tmp",
+                    "INTENT_INPUTS": "{}"
+                }
+            }),
+            ExecutionId::new(),
+        )
+        .expect("cmd.run call must encode");
+        let ToolInvocationResult::DispatchRequired(DispatchAction::Exec { env_additions, .. }) =
+            result
+        else {
+            panic!("expected an exec dispatch");
+        };
+        for key in ["LD_PRELOAD", "GIT_SSH_COMMAND", "PATH"] {
+            assert!(
+                !env_additions.contains_key(key),
+                "{key} was forwarded: {env_additions:?}"
+            );
+        }
+        assert_eq!(
+            env_additions.get("INTENT_INPUTS").map(String::as_str),
+            Some("{}")
         );
     }
 
