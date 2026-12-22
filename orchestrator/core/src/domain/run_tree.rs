@@ -437,6 +437,28 @@ pub trait RunTrees: Send + Sync {
         requested: Vec<RunTree>,
     ) -> Result<Vec<RunTree>, RunTreeError>;
 
+    /// [`RunTrees::materialize_for_run`] for a run the workload `workload`
+    /// started, whose token Carbon Forge granted to the issuer (AEGIS
+    /// ADR-147 Update `issuer-mint-2026-12-22`): no binding is chosen for
+    /// it, and every Carbon Forge read, the lane's recheck after the tree
+    /// included, carries that token.
+    async fn materialize_for_issued_run(
+        &self,
+        tenant_id: &TenantId,
+        workload: &str,
+        run: uuid::Uuid,
+        requested: Vec<RunTree>,
+    ) -> Result<Vec<RunTree>, RunTreeError> {
+        self.materialize_for_run(
+            tenant_id,
+            Some(workload),
+            run,
+            &ExecutionContexts::default(),
+            requested,
+        )
+        .await
+    }
+
     /// The mount of the workflow execution `run`'s tree at `mount_point`,
     /// registered for `execution` (an agent state or a step of the run) so
     /// its container reaches the volume as the run's; `None` when the run

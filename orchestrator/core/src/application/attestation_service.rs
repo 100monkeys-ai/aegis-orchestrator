@@ -689,6 +689,7 @@ mod tests {
             lane: Some("feature/x".to_string()),
             composition_hash: Some("a".repeat(64)),
             candidate: None,
+            pipeline_run: None,
         };
         let jws = SecurityTokenIssuerPort::sign_mint_attestation(&issuer, &mut claims)
             .expect("the attestation");

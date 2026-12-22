@@ -668,18 +668,32 @@ impl TemporalEventListener {
             self.execution_tokens.get(),
             current.input.get(crate::domain::run_tree::TREES_INPUT_KEY),
         ) {
-            tokens
-                .release_for_run(
-                    &tenant_id,
-                    current.initiating_user_sub.as_deref(),
-                    execution_id.0,
-                    &crate::domain::execution::ExecutionContexts::from_value(
-                        current
-                            .input
-                            .get(crate::domain::execution::CONTEXTS_INPUT_KEY),
-                    ),
-                )
-                .await;
+            // AEGIS ADR-147 Update `issuer-mint-2026-12-22`: a token Carbon
+            // Forge granted to the issuer for a workload's run revokes itself.
+            match (
+                &current.initiating_identity_kind,
+                current.initiating_user_sub.as_deref(),
+            ) {
+                (Some(crate::domain::iam::IdentityKind::Workload { .. }), Some(workload)) => {
+                    tokens
+                        .release_issued_for_run(&tenant_id, workload, execution_id.0)
+                        .await;
+                }
+                (_, person) => {
+                    tokens
+                        .release_for_run(
+                            &tenant_id,
+                            person,
+                            execution_id.0,
+                            &crate::domain::execution::ExecutionContexts::from_value(
+                                current
+                                    .input
+                                    .get(crate::domain::execution::CONTEXTS_INPUT_KEY),
+                            ),
+                        )
+                        .await;
+                }
+            }
         }
         if matches!(
             current.status,

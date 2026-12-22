@@ -310,6 +310,19 @@ impl StandardStartWorkflowExecutionUseCase {
         if requested.iter().all(|tree| tree.lane.is_none()) {
             return Ok(requested);
         }
+        // AEGIS ADR-147 Update `issuer-mint-2026-12-22`: a run a workload
+        // started has no binding to read its lane with before its token
+        // exists. Its lane is pinned at the composition Carbon Forge
+        // dispatched it at, which Carbon Forge checks against its own record
+        // at the grant, and the granted token reads the lane again.
+        if workload_started(identity) {
+            let dispatch = crate::domain::execution_token::PipelineDispatch::of_input(input)
+                .map_err(refused)?;
+            return requested
+                .into_iter()
+                .map(|tree| dispatch.pin(tree).map_err(refused))
+                .collect();
+        }
         let Some(trees) = self.run_trees.get() else {
             return Err(refused(NO_TREE_SERVICE.to_string()));
         };
@@ -374,24 +387,51 @@ impl StandardStartWorkflowExecutionUseCase {
         // for the candidate it checks.
         let candidate = crate::domain::execution_token::checked_candidate(input)
             .map_err(|sentence| anyhow::Error::new(ExecutionError::Refused(sentence)))?;
-        tokens
-            .mint_for_run(
-                tenant_id,
-                person.as_deref(),
-                run.0,
-                &crate::domain::execution_token::RunWorkflow::of(workflow),
-                &contexts,
-                tree,
-                candidate.as_deref(),
-                &reach,
-            )
-            .await
-            .map_err(|e| match e {
-                RunTreeError::Refused(sentence) => {
-                    anyhow::Error::new(ExecutionError::Refused(sentence))
-                }
-                RunTreeError::Failed(e) => anyhow::anyhow!("{e}"),
-            })?;
+        let run_workflow = crate::domain::execution_token::RunWorkflow::of(workflow);
+        // AEGIS ADR-147 Update `issuer-mint-2026-12-22`: a run a workload
+        // started acts as the workload, with no person mapped (ADR-164
+        // Updates, 2026-12-17), so no binding mints its token: Carbon Forge
+        // grants it to the issuer, on the attestation of the pipeline run it
+        // dispatched.
+        let issued = workload_started(identity);
+        let minted = match (issued, person.as_deref()) {
+            (true, Some(workload)) => {
+                let dispatch = crate::domain::execution_token::PipelineDispatch::of_input(input)
+                    .map_err(|sentence| anyhow::Error::new(ExecutionError::Refused(sentence)))?;
+                tokens
+                    .grant_for_workload_run(
+                        tenant_id,
+                        workload,
+                        run.0,
+                        &run_workflow,
+                        &dispatch,
+                        tree,
+                        candidate.as_deref(),
+                        &reach,
+                    )
+                    .await
+            }
+            (_, person) => {
+                tokens
+                    .mint_for_run(
+                        tenant_id,
+                        person,
+                        run.0,
+                        &run_workflow,
+                        &contexts,
+                        tree,
+                        candidate.as_deref(),
+                        &reach,
+                    )
+                    .await
+            }
+        };
+        minted.map_err(|e| match e {
+            RunTreeError::Refused(sentence) => {
+                anyhow::Error::new(ExecutionError::Refused(sentence))
+            }
+            RunTreeError::Failed(e) => anyhow::anyhow!("{e}"),
+        })?;
         Ok(ExecutionTokenGuard {
             armed: Some(ArmedExecutionToken {
                 tokens: tokens.clone(),
@@ -399,6 +439,7 @@ impl StandardStartWorkflowExecutionUseCase {
                 person,
                 run: run.0,
                 contexts,
+                issued,
             }),
         })
     }
@@ -451,15 +492,26 @@ impl StandardStartWorkflowExecutionUseCase {
         let contexts = crate::domain::execution::ExecutionContexts::from_value(
             input.get(crate::domain::execution::CONTEXTS_INPUT_KEY),
         );
-        let filled = trees
-            .materialize_for_run(tenant_id, person.as_deref(), run.0, &contexts, requested)
-            .await
-            .map_err(|e| match e {
-                RunTreeError::Refused(sentence) => {
-                    anyhow::Error::new(ExecutionError::Refused(sentence))
-                }
-                RunTreeError::Failed(e) => anyhow::anyhow!("{e}"),
-            })?;
+        // AEGIS ADR-147 Update `issuer-mint-2026-12-22`: a workload's run
+        // reads its tree with the token granted to the issuer alone.
+        let filled = match (workload_started(identity), person.as_deref()) {
+            (true, Some(workload)) => {
+                trees
+                    .materialize_for_issued_run(tenant_id, workload, run.0, requested)
+                    .await
+            }
+            (_, person) => {
+                trees
+                    .materialize_for_run(tenant_id, person, run.0, &contexts, requested)
+                    .await
+            }
+        };
+        let filled = filled.map_err(|e| match e {
+            RunTreeError::Refused(sentence) => {
+                anyhow::Error::new(ExecutionError::Refused(sentence))
+            }
+            RunTreeError::Failed(e) => anyhow::anyhow!("{e}"),
+        })?;
         if let serde_json::Value::Object(map) = input {
             map.insert(TREES_INPUT_KEY.to_string(), serde_json::to_value(&filled)?);
         }
@@ -1139,6 +1191,19 @@ struct ArmedExecutionToken {
     person: Option<String>,
     run: uuid::Uuid,
     contexts: crate::domain::execution::ExecutionContexts,
+    /// Whether Carbon Forge granted the token to the issuer, for a run a
+    /// workload started (AEGIS ADR-147 Update `issuer-mint-2026-12-22`).
+    issued: bool,
+}
+
+/// Whether `identity` is a workload's (AEGIS ADR-164 W6), read from the
+/// authenticated caller only, never from the input: its run's Carbon Forge
+/// token is granted to the issuer (ADR-147 Update `issuer-mint-2026-12-22`).
+fn workload_started(identity: Option<&UserIdentity>) -> bool {
+    matches!(
+        identity.map(|identity| &identity.identity_kind),
+        Some(crate::domain::iam::IdentityKind::Workload { .. })
+    )
 }
 
 impl ExecutionTokenGuard {
@@ -1155,15 +1220,20 @@ impl Drop for ExecutionTokenGuard {
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                armed
-                    .tokens
-                    .release_for_run(
-                        &armed.tenant_id,
-                        armed.person.as_deref(),
-                        armed.run,
-                        &armed.contexts,
-                    )
-                    .await;
+                match (armed.issued, armed.person.as_deref()) {
+                    (true, Some(workload)) => {
+                        armed
+                            .tokens
+                            .release_issued_for_run(&armed.tenant_id, workload, armed.run)
+                            .await
+                    }
+                    (_, person) => {
+                        armed
+                            .tokens
+                            .release_for_run(&armed.tenant_id, person, armed.run, &armed.contexts)
+                            .await
+                    }
+                }
             });
         }
     }

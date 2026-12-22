@@ -204,6 +204,10 @@ pub struct ToolInvocationService {
     /// The remote server a run's tree lives on (AEGIS ADR-147), as
     /// `spec.trees.server` and `seal_gateway.remote_servers` resolve it.
     run_tree_server: crate::domain::run_tree::RunTreeServer,
+    /// The origin of the Carbon Forge deployment the run tree server is,
+    /// as `spec.trees.origin` names it (AEGIS ADR-147 Update
+    /// `issuer-mint-2026-12-22`). `None`: `https://carbonforge.dev`.
+    tree_origin: Option<String>,
     /// The mail tools (AEGIS ADR-125 D4): the acting person's mailbox and
     /// the connector their sessions open over. `None`: every mail tool is
     /// answered as not configured.
@@ -349,6 +353,17 @@ impl ToolInvocationService {
         issuer: Arc<dyn crate::application::ports::SecurityTokenIssuerPort>,
     ) -> Self {
         self.mint_attestation_issuer = Some(issuer);
+        self
+    }
+
+    /// The origin of the Carbon Forge deployment the run tree server is,
+    /// where a run a workload starts is granted its token (AEGIS ADR-147
+    /// Update `issuer-mint-2026-12-22`). `None` keeps the origin already
+    /// set, by default `https://carbonforge.dev`.
+    pub fn with_tree_origin(mut self, origin: Option<String>) -> Self {
+        if let Some(origin) = origin {
+            self.tree_origin = Some(origin);
+        }
         self
     }
 

@@ -827,6 +827,24 @@ pub fn tool_service_with(
     approvals: Arc<ToolApprovalService>,
     binding: Arc<OneBinding>,
 ) -> Arc<ToolInvocationService> {
+    tool_service_at(url, ca, fsal, contexts, executions, approvals, binding, None)
+}
+
+/// [`tool_service_with`], the run tree server being the Carbon Forge
+/// deployment at `origin` when one is given (AEGIS ADR-147 Update
+/// `issuer-mint-2026-12-22`): a workload-started run's token is granted at
+/// its token endpoint, and its attestation is addressed to it.
+#[allow(clippy::too_many_arguments)]
+pub fn tool_service_at(
+    url: String,
+    ca: &std::path::Path,
+    fsal: Arc<AegisFSAL>,
+    contexts: Arc<dyn SecurityContextRepository>,
+    executions: Arc<dyn WorkflowExecutionRepository>,
+    approvals: Arc<ToolApprovalService>,
+    binding: Arc<OneBinding>,
+    origin: Option<String>,
+) -> Arc<ToolInvocationService> {
     let url_for_config = url.as_str().into();
     let event_bus = Arc::new(EventBus::new(256));
     let volume_service =
@@ -888,7 +906,8 @@ pub fn tool_service_with(
                 &Default::default(),
             )
             .expect("the node's SEAL key"),
-        )),
+        ))
+        .with_tree_origin(origin),
     )
 }
 

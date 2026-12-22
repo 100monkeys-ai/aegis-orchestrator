@@ -292,6 +292,7 @@ impl ToolInvocationService {
             remote_tool_former_names: Default::default(),
             remote_tool_display_names: Default::default(),
             run_tree_server: Default::default(),
+            tree_origin: None,
             mail_tools: None,
             calendar_tools: None,
             schema_registry: Arc::new(SchemaRegistry::build()),
@@ -714,6 +715,7 @@ impl ToolInvocationService {
             None => Vec::new(),
         };
         let configured = trees.and_then(|trees| trees.server.as_deref());
+        self.tree_origin = trees.and_then(|trees| trees.origin.clone());
         self.run_tree_server =
             crate::domain::run_tree::RunTreeServer::resolve(configured, &servers)
                 .map_err(anyhow::Error::msg)?;

@@ -203,6 +203,13 @@ pub struct MintAttestationClaims {
     /// names in place of a tree path and lane; absent for any other run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<String>,
+    /// The Carbon pipeline run Carbon Forge dispatched the run as, its
+    /// `carbon_pipeline.run_id`: named only when the attestation is the
+    /// assertion of a workload-started run's grant (Carbon Forge ADR-0222
+    /// Update `issuer-mint-2026-12-22`; AEGIS ADR-147 Update of the same
+    /// name), which Carbon Forge finds the run by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_run: Option<String>,
 }
 
 pub trait SecurityTokenIssuerPort: Send + Sync {

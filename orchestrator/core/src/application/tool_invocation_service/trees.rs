@@ -18,6 +18,13 @@
 //! `contexts` chose for it (AEGIS ADR-132 H1 to H8); never by direct HTTP,
 //! so a materialized entry's presigned `url` is never fetched and every
 //! blob is read with `blobs.get`.
+//!
+//! One request goes to Carbon Forge directly, and it is no tool call: a run
+//! a workload started has no person, so its token is granted to the issuer
+//! at Carbon Forge's token endpoint, the run's SEAL mint attestation the
+//! grant's only credential (AEGIS ADR-147 Update `issuer-mint-2026-12-22`).
+//! Every tool call the run then makes goes through the gateway carrying
+//! that token.
 
 use std::collections::BTreeMap;
 
@@ -25,15 +32,16 @@ use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::gateway::GatewayActing;
+use super::gateway::{CallCredential, GatewayActing};
 use super::storage::GatedLanding;
 use super::ToolInvocationService;
 use crate::application::git_repo_service::{RepositoryActionAnswer, RepositoryActionError};
 use crate::application::nfs_gateway::VolumeRegistration;
 use crate::domain::execution::{ExecutionContexts, ExecutionId, CONTEXTS_INPUT_KEY};
 use crate::domain::execution_token::{
-    ExecutionToken, ExecutionTokens, RunWorkflow, CANDIDATE_REVISION_TOOL,
-    EXECUTION_TOKEN_LIFETIME_SECONDS, MINT_EXECUTION_TOOL, REVOKE_EXECUTION_TOOL,
+    issuer_grant_scope, ExecutionToken, ExecutionTokens, PipelineDispatch, RunWorkflow,
+    CANDIDATE_REVISION_TOOL, EXECUTION_TOKEN_LIFETIME_SECONDS, ISSUER_GRANT_PATH,
+    JWT_BEARER_GRANT, MINT_EXECUTION_TOOL, REVOKE_EXECUTION_TOOL,
 };
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::run_tree::{
@@ -54,6 +62,14 @@ const PART: usize = 4 * 1024 * 1024;
 
 /// The entries `trees.materialize` is asked for per page.
 const MATERIALIZE_PAGE: u64 = 1000;
+
+/// How long a workload-started run's grant at Carbon Forge's token endpoint
+/// may take (AEGIS ADR-147 Update `issuer-mint-2026-12-22`).
+const ISSUER_GRANT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The refusal of a workload-started run on a node holding no SEAL key to
+/// attest it with: its attestation is its grant's only credential.
+const NO_ISSUER_KEY: &str = "This node holds no SEAL key to attest a run a workload started, so Carbon Forge cannot grant the run its token.";
 
 /// How long a run's tree volume is kept: a landing may wait days for its
 /// person's approval.
@@ -743,6 +759,40 @@ impl ToolInvocationService {
         tool_answer(result)
     }
 
+    /// Call `tool` of Carbon Forge for the run `run` carrying `carries`: the
+    /// binding its `contexts` chose, or the run's own token where Carbon
+    /// Forge granted it to the issuer for a run a workload started, which
+    /// has no binding (AEGIS ADR-147 Update `issuer-mint-2026-12-22`).
+    async fn carbon_forge_carrying(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        acting: &GatewayActing,
+        tool: &str,
+        args: Value,
+        carries: CallCredential,
+    ) -> Result<Value, SealSessionError> {
+        let server = self.run_tree_server_or_refusal()?;
+        let result = match carries {
+            CallCredential::Binding => {
+                self.invoke_remote_tool_with_binding_for_run(
+                    run,
+                    tenant_id,
+                    acting,
+                    server,
+                    tool,
+                    args,
+                )
+                .await?
+            }
+            CallCredential::ExecutionToken => {
+                self.invoke_remote_tool_for_run(run, tenant_id, acting, server, tool, args)
+                    .await?
+            }
+        };
+        tool_answer(result)
+    }
+
     /// Revoke the execution token `token_id` of the run `run` with its
     /// binding (X4): a child holds only its declared tools, and
     /// `tokens.revoke_execution` is not one of them.
@@ -844,8 +894,10 @@ impl ToolInvocationService {
     }
 
     /// The composition hash of the lane `lane` as `lanes.export` answers it,
-    /// read with the person's binding (AEGIS ADR-149 C2). Each read is timed
-    /// in the run's start span: an export composes the lane's whole diff.
+    /// read carrying `carries`: the person's binding (AEGIS ADR-149 C2), or
+    /// the token Carbon Forge granted the issuer for a workload's run (AEGIS
+    /// ADR-147 Update `issuer-mint-2026-12-22`). Each read is timed in the
+    /// run's start span: an export composes the lane's whole diff.
     async fn lane_composition(
         &self,
         run: uuid::Uuid,
@@ -853,15 +905,17 @@ impl ToolInvocationService {
         acting: &GatewayActing,
         workspace: &str,
         lane: &str,
+        carries: CallCredential,
     ) -> Result<String, RunTreeError> {
         let started = std::time::Instant::now();
         let exported = self
-            .carbon_forge_with_binding(
+            .carbon_forge_carrying(
                 run,
                 tenant_id,
                 acting,
                 "lanes.export",
                 json!({ "workspace": workspace, "lane": lane }),
+                carries,
             )
             .await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1012,6 +1066,7 @@ impl ToolInvocationService {
         run: uuid::Uuid,
         acting: &GatewayActing,
         tree: RunTree,
+        carries: CallCredential,
     ) -> Result<RunTree, RunTreeError> {
         let volumes = &self
             .user_volume_service
@@ -1099,7 +1154,7 @@ impl ToolInvocationService {
             // before the mint, or the start is refused.
             if let (Some(lane), Some(before)) = (&tree.lane, &tree.composition_hash) {
                 let after = self
-                    .lane_composition(run, tenant_id, acting, &tree.workspace, lane)
+                    .lane_composition(run, tenant_id, acting, &tree.workspace, lane, carries)
                     .await?;
                 if &after != before {
                     return Err(RunTreeError::Refused(lane_moved(lane, before, &after)));
@@ -2029,6 +2084,7 @@ impl ToolInvocationService {
             lane,
             composition_hash,
             candidate: candidate.map(str::to_string),
+            pipeline_run: None,
         };
         issuer
             .sign_mint_attestation(&mut claims)
@@ -2038,12 +2094,218 @@ impl ToolInvocationService {
             })
     }
 
+    /// The origin of the Carbon Forge deployment the run tree server is
+    /// (`spec.trees.origin`, by default `https://carbonforge.dev`): where a
+    /// workload-started run's token is granted, and the audience of its
+    /// attestation (AEGIS ADR-147 Update `issuer-mint-2026-12-22`). Only an
+    /// `https` origin, or `http` to this host, is used: the attestation is
+    /// the grant's only credential.
+    fn tree_origin(&self) -> Result<String, RunTreeError> {
+        let configured = self
+            .tree_origin
+            .as_deref()
+            .unwrap_or(crate::domain::workload_identity::CARBON_FORGE_ISSUER);
+        let refused = || {
+            RunTreeError::Refused(format!(
+                "spec.trees.origin is '{configured}', which is not the https origin of a Carbon Forge deployment."
+            ))
+        };
+        let url = url::Url::parse(configured).map_err(|_| refused())?;
+        let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        let secure = url.scheme() == "https" || (url.scheme() == "http" && loopback);
+        if !secure || url.path() != "/" || url.query().is_some() {
+            return Err(refused());
+        }
+        Ok(url.origin().ascii_serialization())
+    }
+
+    /// The SEAL mint attestation a workload-started run's grant asserts
+    /// (Carbon Forge ADR-0222 D3 and its Update `issuer-mint-2026-12-22`):
+    /// addressed to the tree server's origin, naming the pipeline run Carbon
+    /// Forge dispatched, and naming a lane run by the lane and composition
+    /// it was dispatched at, a candidate run by its candidate, and any other
+    /// run by its own lane with no composition.
+    fn issuer_assertion(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        workflow: &RunWorkflow,
+        dispatch: &PipelineDispatch,
+        tree: &RunTree,
+        candidate: Option<&str>,
+    ) -> Result<String, RunTreeError> {
+        let Some(issuer) = &self.mint_attestation_issuer else {
+            return Err(RunTreeError::Refused(NO_ISSUER_KEY.to_string()));
+        };
+        let (lane, composition_hash) = match (candidate, &tree.lane) {
+            (Some(_), _) => (None, None),
+            (None, Some(lane)) => (Some(lane.clone()), tree.composition_hash.clone()),
+            (None, None) => (Some(tree.lane_of_run(run)), None),
+        };
+        let mut claims = crate::application::ports::MintAttestationClaims {
+            iss: None,
+            aud: self.tree_origin()?,
+            iat: None,
+            exp: None,
+            jti: uuid::Uuid::new_v4().to_string(),
+            tenant_id: tenant_id.as_str().to_string(),
+            exec_id: run.to_string(),
+            workflow_id: workflow.id.clone(),
+            workflow_version: workflow.version.clone(),
+            tree: tree.path.clone(),
+            lane,
+            composition_hash,
+            candidate: candidate.map(str::to_string),
+            pipeline_run: Some(dispatch.run_id.clone()),
+        };
+        let signed = issuer.sign_mint_attestation(&mut claims);
+        signed.map_err(|e| {
+            RunTreeError::Failed(format!("signing the run's mint attestation failed: {e}"))
+        })
+    }
+
+    /// Ask Carbon Forge's token endpoint for a workload-started run's token
+    /// (Carbon Forge ADR-0222 Update `issuer-mint-2026-12-22`): RFC 7523's
+    /// JWT bearer grant, `assertion` its only credential, for `workspace`,
+    /// `scope` and a day. A refusal is Carbon Forge's own sentence.
+    async fn issuer_grant(
+        &self,
+        workspace: &str,
+        assertion: &str,
+        scope: &[String],
+    ) -> Result<Value, RunTreeError> {
+        let endpoint = format!("{}{ISSUER_GRANT_PATH}", self.tree_origin()?);
+        let lifetime = EXECUTION_TOKEN_LIFETIME_SECONDS.to_string();
+        let scope = scope.join(" ");
+        let form = [
+            ("grant_type", JWT_BEARER_GRANT),
+            ("assertion", assertion),
+            ("workspace_id", workspace),
+            ("scope", scope.as_str()),
+            ("lifetime_seconds", lifetime.as_str()),
+        ];
+        let failed = |e: reqwest::Error| {
+            RunTreeError::Failed(format!("asking Carbon Forge for the run's token failed: {e}"))
+        };
+        let response = reqwest::Client::new()
+            .post(&endpoint)
+            .timeout(ISSUER_GRANT_TIMEOUT)
+            .form(&form)
+            .send()
+            .await
+            .map_err(failed)?;
+        let status = response.status();
+        let answer: Value = response.json().await.map_err(failed)?;
+        if status.is_success() {
+            return Ok(answer);
+        }
+        let sentence = answer
+            .get("error_description")
+            .and_then(Value::as_str)
+            .filter(|sentence| !sentence.is_empty());
+        match sentence {
+            Some(sentence) if status.is_client_error() => {
+                Err(RunTreeError::Refused(sentence.to_string()))
+            }
+            _ => Err(RunTreeError::Failed(format!(
+                "Carbon Forge answered the run's token grant with {status}"
+            ))),
+        }
+    }
+
+    /// A workload-started run's lane read again with the token granted to
+    /// the issuer (AEGIS ADR-147 Update `issuer-mint-2026-12-22`): refused
+    /// unless it is open and composed as Carbon Forge dispatched the run,
+    /// the composition its start was pinned to (ADR-149 C2).
+    async fn repin_lane(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        acting: &GatewayActing,
+        tree: &RunTree,
+        lane: &str,
+    ) -> Result<(), RunTreeError> {
+        let got = self
+            .carbon_forge_carrying(
+                run,
+                tenant_id,
+                acting,
+                "lanes.get",
+                json!({ "workspace": tree.workspace, "label": lane }),
+                CallCredential::ExecutionToken,
+            )
+            .await
+            .map_err(|e| match step_refusal(&e) {
+                Some(sentence) => RunTreeError::Refused(sentence),
+                None => RunTreeError::Failed(format!("reading the run's lane failed: {e}")),
+            })?;
+        let status = got
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if status != "open" {
+            return Err(RunTreeError::Refused(lane_not_open(lane, status)));
+        }
+        let composition = self
+            .lane_composition(
+                run,
+                tenant_id,
+                acting,
+                &tree.workspace,
+                lane,
+                CallCredential::ExecutionToken,
+            )
+            .await?;
+        let Some(pinned) = &tree.composition_hash else {
+            return Err(RunTreeError::Failed(format!(
+                "the run's lane '{lane}' was pinned to no composition"
+            )));
+        };
+        if pinned != &composition {
+            let moved = lane_moved(lane, pinned, &composition);
+            return Err(RunTreeError::Refused(moved));
+        }
+        Ok(())
+    }
+
+    /// Each of `requested` materialized for the run `run` as `acting`, the
+    /// lane's recheck after the tree carrying `carries`.
+    async fn materialize_each(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        acting: &GatewayActing,
+        requested: Vec<RunTree>,
+        carries: CallCredential,
+    ) -> Result<Vec<RunTree>, RunTreeError> {
+        let mut filled = Vec::with_capacity(requested.len());
+        for tree in requested {
+            let tree = self
+                .materialize_tree(tenant_id, run, acting, tree, carries)
+                .await?;
+            tracing::info!(
+                workflow_execution_id = %run,
+                tree = %tree.path,
+                revision = ?tree.revision,
+                lane = ?tree.lane,
+                composition_hash = ?tree.composition_hash,
+                volume_id = ?tree.volume_id,
+                blobs = %serde_json::to_string(&tree.blobs).unwrap_or_default(),
+                "A run's tree was materialized"
+            );
+            filled.push(tree);
+        }
+        Ok(filled)
+    }
+
     /// ADR-167 D12, Update of 2026-12-21: the attestation says what ran. A
     /// run checking `candidate` is minted for it only when its tree is a
     /// revision, the one Carbon Forge answers the candidate holds of the
     /// run's tree (`trees.get` with `snapshot_id`, read with the person's
     /// binding). Otherwise it is refused, naming both revisions: it would
-    /// approve a candidate it never checked.
+    /// approve a candidate it never checked. A workload's run reads it
+    /// carrying the token granted to the issuer, after the grant (AEGIS
+    /// ADR-147 Update `issuer-mint-2026-12-22`).
     async fn confirm_candidate_revision(
         &self,
         run: uuid::Uuid,
@@ -2051,6 +2313,7 @@ impl ToolInvocationService {
         acting: &GatewayActing,
         tree: &RunTree,
         candidate: &str,
+        carries: CallCredential,
     ) -> Result<(), RunTreeError> {
         let (Some(revision), None) = (tree.revision, &tree.lane) else {
             return Err(RunTreeError::Refused(format!(
@@ -2059,7 +2322,7 @@ impl ToolInvocationService {
             )));
         };
         let read = self
-            .carbon_forge_with_binding(
+            .carbon_forge_carrying(
                 run,
                 tenant_id,
                 acting,
@@ -2070,6 +2333,7 @@ impl ToolInvocationService {
                     "snapshot_id": candidate,
                     "limit": 1,
                 }),
+                carries,
             )
             .await
             .map_err(|e| match step_refusal(&e) {
@@ -2172,8 +2436,15 @@ impl ExecutionTokens for ToolInvocationService {
         // revision the candidate holds; any other run for its tree and lane.
         match candidate {
             Some(candidate) => {
-                self.confirm_candidate_revision(run, tenant_id, &acting, tree, candidate)
-                    .await?;
+                self.confirm_candidate_revision(
+                    run,
+                    tenant_id,
+                    &acting,
+                    tree,
+                    candidate,
+                    CallCredential::Binding,
+                )
+                .await?;
                 arguments["candidate"] = Value::String(candidate.to_string());
             }
             None => {
@@ -2266,6 +2537,145 @@ impl ExecutionTokens for ToolInvocationService {
             );
         }
     }
+
+    /// AEGIS ADR-147 Update `issuer-mint-2026-12-22`: a run a workload
+    /// started has no person, so no binding mints its token. The run's SEAL
+    /// mint attestation, naming the pipeline run Carbon Forge dispatched, is
+    /// the assertion of an RFC 7523 grant at Carbon Forge's token endpoint,
+    /// and the token granted to the issuer is kept as a minted one is. With
+    /// it, a lane run's lane is read again, refused unless still open at
+    /// the composition Carbon Forge dispatched it at, and a candidate run's
+    /// tree is shown to be the candidate's revision. A refusal after the
+    /// grant revokes the token.
+    async fn grant_for_workload_run(
+        &self,
+        tenant_id: &TenantId,
+        workload: &str,
+        run: uuid::Uuid,
+        workflow: &RunWorkflow,
+        dispatch: &PipelineDispatch,
+        tree: &RunTree,
+        candidate: Option<&str>,
+        tools: &[&str],
+    ) -> Result<(), RunTreeError> {
+        if let crate::domain::run_tree::RunTreeServer::Unresolved(sentence) = &self.run_tree_server
+        {
+            return Err(RunTreeError::Refused(sentence.clone()));
+        }
+        let source = self.tool_credentials.as_ref().ok_or_else(|| {
+            RunTreeError::Failed(
+                "this node has no credential source to keep a run's execution token".to_string(),
+            )
+        })?;
+        let scope = issuer_grant_scope(tools, tree.lane.is_some(), candidate.is_some())
+            .map_err(RunTreeError::Refused)?;
+        let signed = self.issuer_assertion(tenant_id, run, workflow, dispatch, tree, candidate)?;
+        let granted = self.issuer_grant(&tree.workspace, &signed, &scope).await?;
+        let (Some(token_id), Some(secret), Some(user_id)) = (
+            granted.get("token_id").and_then(Value::as_str),
+            granted.get("access_token").and_then(Value::as_str),
+            granted.get("user_id").and_then(Value::as_str),
+        ) else {
+            return Err(RunTreeError::Failed(
+                "Carbon Forge's grant answered no token id, access token or user id".to_string(),
+            ));
+        };
+        let token = ExecutionToken {
+            token_id: token_id.to_string(),
+            secret: SensitiveString::new(secret),
+            user_id: user_id.to_string(),
+        };
+        drop(granted);
+        if let Err(e) = source
+            .store_execution_token(tenant_id, workload, run, &token)
+            .await
+        {
+            return Err(RunTreeError::Failed(format!(
+                "keeping the run's execution token failed, so its expiry ends it: {e}"
+            )));
+        }
+        let acting = Self::run_acting(Some(workload), None, ExecutionContexts::default());
+        let checked = match (candidate, &tree.lane) {
+            (Some(candidate), _) => {
+                self.confirm_candidate_revision(
+                    run,
+                    tenant_id,
+                    &acting,
+                    tree,
+                    candidate,
+                    CallCredential::ExecutionToken,
+                )
+                .await
+            }
+            (None, Some(lane)) => self.repin_lane(run, tenant_id, &acting, tree, lane).await,
+            (None, None) => Ok(()),
+        };
+        if let Err(refusal) = checked {
+            self.release_issued_for_run(tenant_id, workload, run).await;
+            return Err(refusal);
+        }
+        tracing::info!(
+            workflow_execution_id = %run,
+            token_id = %token.token_id,
+            tools = scope.len(),
+            "A workload-started run's execution token was granted to the issuer"
+        );
+        Ok(())
+    }
+
+    /// X4 for a token Carbon Forge granted to the issuer: no binding minted
+    /// it, so it revokes itself (`tokens.revoke_execution` is in its grant),
+    /// and its secret is deleted. Its expiry bounds a revoke that does not
+    /// arrive.
+    async fn release_issued_for_run(&self, tenant_id: &TenantId, workload: &str, run: uuid::Uuid) {
+        let Some(source) = self.tool_credentials.as_ref() else {
+            return;
+        };
+        let token = match source.execution_token(tenant_id, workload, run).await {
+            Ok(Some(token)) => token,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(
+                    workflow_execution_id = %run,
+                    error = %e,
+                    "A run's execution token could not be read to release it; its expiry ends it"
+                );
+                return;
+            }
+        };
+        let acting = Self::run_acting(Some(workload), None, ExecutionContexts::default());
+        match self
+            .carbon_forge_carrying(
+                run,
+                tenant_id,
+                &acting,
+                REVOKE_EXECUTION_TOOL,
+                json!({ "token_id": token.token_id }),
+                CallCredential::ExecutionToken,
+            )
+            .await
+        {
+            Ok(_) => tracing::info!(
+                workflow_execution_id = %run,
+                "A workload-started run's execution token revoked itself"
+            ),
+            Err(e) => tracing::warn!(
+                workflow_execution_id = %run,
+                error = %e,
+                "A workload-started run's token could not revoke itself; its expiry ends it"
+            ),
+        }
+        if let Err(e) = source
+            .delete_execution_token(tenant_id, workload, run)
+            .await
+        {
+            tracing::warn!(
+                workflow_execution_id = %run,
+                error = %e,
+                "A run's execution token's secret could not be deleted"
+            );
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -2312,7 +2722,14 @@ impl RunTrees for ToolInvocationService {
             return Err(RunTreeError::Refused(lane_not_open(&lane, status)));
         }
         let composition = self
-            .lane_composition(run, tenant_id, &acting, &tree.workspace, &lane)
+            .lane_composition(
+                run,
+                tenant_id,
+                &acting,
+                &tree.workspace,
+                &lane,
+                CallCredential::Binding,
+            )
             .await?;
         tracing::info!(
             workflow_execution_id = %run,
@@ -2340,22 +2757,26 @@ impl RunTrees for ToolInvocationService {
             self.remote_tool_former_names
                 .execution_contexts(contexts.clone()),
         );
-        let mut filled = Vec::with_capacity(requested.len());
-        for tree in requested {
-            let tree = self.materialize_tree(tenant_id, run, &acting, tree).await?;
-            tracing::info!(
-                workflow_execution_id = %run,
-                tree = %tree.path,
-                revision = ?tree.revision,
-                lane = ?tree.lane,
-                composition_hash = ?tree.composition_hash,
-                volume_id = ?tree.volume_id,
-                blobs = %serde_json::to_string(&tree.blobs).unwrap_or_default(),
-                "A run's tree was materialized"
-            );
-            filled.push(tree);
-        }
-        Ok(filled)
+        self.materialize_each(tenant_id, run, &acting, requested, CallCredential::Binding)
+            .await
+    }
+
+    async fn materialize_for_issued_run(
+        &self,
+        tenant_id: &TenantId,
+        workload: &str,
+        run: uuid::Uuid,
+        requested: Vec<RunTree>,
+    ) -> Result<Vec<RunTree>, RunTreeError> {
+        let acting = Self::run_acting(Some(workload), None, ExecutionContexts::default());
+        self.materialize_each(
+            tenant_id,
+            run,
+            &acting,
+            requested,
+            CallCredential::ExecutionToken,
+        )
+        .await
     }
 
     async fn mount_for_execution(

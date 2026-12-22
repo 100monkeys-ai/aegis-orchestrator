@@ -66,6 +66,128 @@ pub fn checked_candidate(input: &serde_json::Value) -> Result<Option<String>, St
 /// The Carbon Forge tool that revokes it (X4).
 pub const REVOKE_EXECUTION_TOOL: &str = "tokens.revoke_execution";
 
+/// Where under the tree server's origin a run a workload started is
+/// granted its token (AEGIS ADR-147 Update `issuer-mint-2026-12-22`;
+/// Carbon Forge ADR-0222 Update of the same name): Carbon Forge's OAuth
+/// token endpoint.
+pub const ISSUER_GRANT_PATH: &str = "/api/oauth/token";
+
+/// The grant that token is asked for: RFC 7523's JWT bearer, whose
+/// assertion is the run's SEAL mint attestation and its only credential.
+pub const JWT_BEARER_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+
+/// The tools Carbon Forge grants the issuer's own token, and no other: it
+/// grounds, reads, materializes, reports drift and revokes itself, and it
+/// never writes or approves.
+pub const ISSUER_GRANTABLE_TOOLS: [&str; 8] = [
+    "cortex.ground",
+    "trees.materialize",
+    "blobs.get",
+    "symbols.drift",
+    "lanes.get",
+    "lanes.export",
+    "trees.get",
+    "tokens.revoke_execution",
+];
+
+/// The refusal of a workload-started run on a node that cannot ask Carbon
+/// Forge for its token.
+pub const NO_ISSUER_GRANT: &str = "This node cannot ask Carbon Forge for the token of a run a workload started, so the run cannot reach its tree.";
+
+/// The refusal of a workload-started run whose input names no pipeline
+/// run Carbon Forge dispatched.
+pub const NO_DISPATCHED_PIPELINE_RUN: &str = "A run a workload starts reaches Carbon Forge only as the Carbon pipeline run Carbon Forge dispatched, and this run's input names none: it has no carbon_pipeline.run_id.";
+
+/// The tools a workload-started run's grant asks for: the run's declared
+/// reach `tools`, the lane's re-read with the granted token for a run on a
+/// lane (`lanes.get`, `lanes.export`), the candidate's revision for a run
+/// checking one (`trees.get`), and the token's own revoke at the run's end.
+/// A reach naming a tool Carbon Forge never grants the issuer is refused
+/// with the sentence returned, before anything is asked for.
+pub fn issuer_grant_scope(
+    tools: &[&str],
+    lane: bool,
+    candidate: bool,
+) -> Result<Vec<String>, String> {
+    if let Some(tool) = tools
+        .iter()
+        .find(|tool| !ISSUER_GRANTABLE_TOOLS.contains(*tool))
+    {
+        return Err(format!(
+            "A run a workload starts reaches Carbon Forge only with the tools Carbon Forge grants its issuer, which never write or approve, and this workflow calls {tool}."
+        ));
+    }
+    let mut scope: BTreeSet<String> = tools.iter().map(|tool| tool.to_string()).collect();
+    if lane {
+        scope.insert("lanes.get".to_string());
+        scope.insert("lanes.export".to_string());
+    }
+    if candidate {
+        scope.insert(CANDIDATE_REVISION_TOOL.to_string());
+    }
+    scope.insert(REVOKE_EXECUTION_TOOL.to_string());
+    Ok(scope.into_iter().collect())
+}
+
+/// The Carbon pipeline run a run a workload started was dispatched as, read
+/// from its input's `carbon_pipeline` (Carbon Forge ADR-0217 D2.5): Carbon
+/// Forge's run id, and the lane and composition it dispatched the run on.
+/// The run's grant names the run id, and Carbon Forge checks every other
+/// claim against its own record of that run (AEGIS ADR-147 Update
+/// `issuer-mint-2026-12-22`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineDispatch {
+    pub run_id: String,
+    pub lane: Option<String>,
+    pub composition_hash: Option<String>,
+}
+
+impl PipelineDispatch {
+    /// The dispatch `input` names, or the refusal of a run that names no
+    /// pipeline run.
+    pub fn of_input(input: &serde_json::Value) -> Result<Self, String> {
+        let pipeline = input.get(CARBON_PIPELINE_INPUT_KEY);
+        let text = |key: &str| {
+            pipeline
+                .and_then(|pipeline| pipeline.get(key))
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let run_id = text("run_id").ok_or_else(|| NO_DISPATCHED_PIPELINE_RUN.to_string())?;
+        Ok(Self {
+            run_id,
+            lane: text("lane"),
+            composition_hash: text("composition_hash"),
+        })
+    }
+
+    /// `tree` as its start pins it: on a lane, at the composition Carbon
+    /// Forge dispatched the run at, since no binding reads the lane before
+    /// the run's token exists. The granted token reads it again before the
+    /// tree (ADR-149 C2). A tree on a lane Carbon Forge did not dispatch the
+    /// run on is refused with the sentence returned.
+    pub fn pin(&self, tree: RunTree) -> Result<RunTree, String> {
+        let Some(lane) = &tree.lane else {
+            return Ok(tree);
+        };
+        if self.lane.as_deref() != Some(lane.as_str()) {
+            return Err(format!(
+                "This run's tree is on the lane '{lane}', and Carbon Forge did not dispatch the run on it."
+            ));
+        }
+        let Some(composition_hash) = self.composition_hash.clone() else {
+            return Err(format!(
+                "Carbon Forge dispatched this run on the lane '{lane}' at no composition_hash, so the run has no composition to be granted for."
+            ));
+        };
+        Ok(RunTree {
+            composition_hash: Some(composition_hash),
+            ..tree
+        })
+    }
+}
+
 /// The life of a run's execution token: NN ADR-0197 E6's ceiling.
 pub const EXECUTION_TOKEN_LIFETIME_SECONDS: u64 = 86_400;
 
@@ -256,6 +378,39 @@ pub trait ExecutionTokens: Send + Sync {
         run: uuid::Uuid,
         contexts: &ExecutionContexts,
     );
+
+    /// AEGIS ADR-147 Update `issuer-mint-2026-12-22`: give the run `run`
+    /// that the workload `workload` started its execution token with no
+    /// binding, since the run acts as the workload with no person mapped
+    /// (ADR-164 Updates, 2026-12-17). Carbon Forge grants it to the issuer
+    /// on the run's SEAL mint attestation naming `dispatch`, for `tree`,
+    /// `candidate` and `tools` ([`issuer_grant_scope`]), and its secret is
+    /// kept keyed by `run` as a minted token's is. A refusal is Carbon
+    /// Forge's own sentence.
+    #[allow(clippy::too_many_arguments)]
+    async fn grant_for_workload_run(
+        &self,
+        _tenant_id: &TenantId,
+        _workload: &str,
+        _run: uuid::Uuid,
+        _workflow: &RunWorkflow,
+        _dispatch: &PipelineDispatch,
+        _tree: &RunTree,
+        _candidate: Option<&str>,
+        _tools: &[&str],
+    ) -> Result<(), RunTreeError> {
+        Err(RunTreeError::Refused(NO_ISSUER_GRANT.to_string()))
+    }
+
+    /// X4 for a token granted to the issuer: revoke it through itself, since
+    /// no binding minted it, and delete its secret. Never fails the caller.
+    async fn release_issued_for_run(
+        &self,
+        _tenant_id: &TenantId,
+        _workload: &str,
+        _run: uuid::Uuid,
+    ) {
+    }
 }
 
 #[cfg(test)]
@@ -277,6 +432,47 @@ mod tests {
             assert_eq!(checked_candidate(&run(event)), Ok(None), "{event}");
         }
         assert_eq!(checked_candidate(&json!({ "task": "x" })), Ok(None));
+    }
+
+    /// ADR-147 Update `issuer-mint-2026-12-22`: a workload-started run's
+    /// lane is pinned at the composition Carbon Forge dispatched it at, and
+    /// a run naming no dispatched pipeline run, or another lane, is refused.
+    #[test]
+    fn a_workload_started_runs_lane_is_pinned_where_carbon_forge_dispatched_it() {
+        let tree = |lane: Option<&str>| RunTree {
+            workspace: "w".to_string(),
+            path: "repos/x".to_string(),
+            revision: None,
+            lane: lane.map(str::to_string),
+            composition_hash: None,
+            volume_id: None,
+            blobs: Vec::new(),
+        };
+        let input = json!({
+            "carbon_pipeline": { "run_id": "r-1", "lane": "feat/x", "composition_hash": "c" }
+        });
+        let dispatch = PipelineDispatch::of_input(&input).unwrap();
+        assert_eq!(dispatch.run_id, "r-1");
+        let pinned = dispatch.pin(tree(Some("feat/x"))).unwrap();
+        assert_eq!(pinned.composition_hash.as_deref(), Some("c"));
+        assert!(dispatch.pin(tree(Some("feat/y"))).is_err());
+        assert_eq!(dispatch.pin(tree(None)).unwrap().composition_hash, None);
+        let refused = PipelineDispatch::of_input(&json!({ "carbon_pipeline": {} })).unwrap_err();
+        assert!(refused.contains("carbon_pipeline.run_id"), "{refused}");
+    }
+
+    /// The grant asks for the run's reach and what its start reads with the
+    /// token, and never for a tool Carbon Forge does not grant the issuer.
+    #[test]
+    fn a_workload_started_runs_grant_asks_only_for_what_the_issuer_is_granted() {
+        let reach = ["blobs.get", "cortex.ground", "trees.materialize"];
+        let scope = issuer_grant_scope(&reach, true, false).unwrap();
+        for tool in ["lanes.get", "lanes.export", "tokens.revoke_execution"] {
+            assert!(scope.iter().any(|t| t == tool), "{tool}: {scope:?}");
+        }
+        assert!(!scope.iter().any(|t| t == "trees.get"), "{scope:?}");
+        let refused = issuer_grant_scope(&["lanes.approve"], true, false).unwrap_err();
+        assert!(refused.contains("lanes.approve"), "{refused}");
     }
 
     /// A cut.prepared run naming no candidate by a UUID is refused, not run

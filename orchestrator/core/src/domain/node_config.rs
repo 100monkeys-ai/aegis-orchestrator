@@ -2271,6 +2271,13 @@ pub struct TreesConfig {
     /// `cortex.ground`, when exactly one is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    /// The origin of the Carbon Forge deployment that server is, such as
+    /// `https://carbonforge.dev` (AEGIS ADR-147 Update
+    /// `issuer-mint-2026-12-22`): a run a workload starts is granted its
+    /// token at `<origin>/api/oauth/token`, and its SEAL mint attestation is
+    /// addressed to it. `None`: `https://carbonforge.dev`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// One remote server as `seal_gateway.remote_servers` names it (AEGIS

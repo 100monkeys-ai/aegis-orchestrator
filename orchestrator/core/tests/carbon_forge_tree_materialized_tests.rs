@@ -32,6 +32,10 @@
 //! | the same: no other event's run names a candidate | `a_run_of_any_other_event_is_minted_for_no_candidate` |
 //! | the same: a run not on its candidate's revision is refused before the mint | `a_cut_prepared_run_on_a_revision_its_candidate_does_not_hold_is_refused_before_any_mint` |
 //! | C4 with Carbon SCM R3.32 (ITEM-1112): each submodule link's files, at the commit the tree pins | `a_runs_tree_holds_each_submodules_files_at_the_commit_its_tree_pins` |
+//! | ADR-147 Update `issuer-mint-2026-12-22`: a workload-started run's token is granted to the issuer, and the run materializes its tree | `a_workload_started_run_mints_and_materializes_its_tree` |
+//! | the same: a refused grant refuses the run with Carbon Forge's sentence | `a_refused_grant_refuses_the_workload_started_run_with_carbon_forges_sentence` |
+//! | the same: a run naming no dispatched pipeline run is refused before any grant | `a_workload_started_run_naming_no_dispatched_pipeline_run_is_refused_before_any_grant` |
+//! | the same, X4: the granted token revokes itself at the run's end | `a_workload_started_runs_token_revokes_itself_at_the_end` |
 
 mod carbon_forge_support;
 
@@ -199,6 +203,30 @@ async fn start_naming_with(
     bytes: &str,
     answers: impl FnOnce(&mut HashMap<String, Answer>),
 ) -> Started {
+    start_naming_as(workflow, tree, input, bytes, answers, Starter::Person).await
+}
+
+/// Who starts a run in these tests.
+enum Starter {
+    /// The run's person, `PERSON`, the run's `contexts` choosing their
+    /// Carbon Forge binding `BINDING`.
+    Person,
+    /// A workload (AEGIS ADR-164 W6), `WORKLOAD`: no person, and a run
+    /// whose profile names no Carbon Forge connection, so its `contexts`
+    /// choose none. The node's tree server is the Carbon Forge deployment
+    /// at `origin`.
+    Workload { origin: String },
+}
+
+/// [`start_naming_with`], the run started by `starter`.
+async fn start_naming_as(
+    workflow: aegis_orchestrator_core::domain::workflow::Workflow,
+    tree: Value,
+    input: Value,
+    bytes: &str,
+    answers: impl FnOnce(&mut HashMap<String, Answer>),
+    starter: Starter,
+) -> Started {
     let dirs = tempfile::tempdir().unwrap();
     let mut stub = nuclear_notes(uuid::Uuid::nil());
     stub.answers.insert(
@@ -233,7 +261,7 @@ async fn start_naming_with(
     ));
     let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
     let binding = Arc::new(OneBinding::default());
-    let service = tool_service_with(
+    let service = tool_service_at(
         url,
         &ca,
         fsal,
@@ -244,6 +272,10 @@ async fn start_naming_with(
             event_bus.clone(),
         )),
         binding.clone(),
+        match &starter {
+            Starter::Person => None,
+            Starter::Workload { origin } => Some(origin.clone()),
+        },
     );
 
     let workflows = Arc::new(InMemoryWorkflowRepository::new());
@@ -261,16 +293,32 @@ async fn start_naming_with(
     // AEGIS ADR-147 C4: the start is given its tree service.
     use_case.set_trees(service.clone());
 
-    // The run's person starts it: the gateway acts for them alone.
-    let person = aegis_orchestrator_core::domain::iam::UserIdentity {
-        sub: PERSON.to_string(),
-        realm_slug: "zaru-consumer".to_string(),
-        email: None,
-        email_verified: false,
-        name: None,
-        identity_kind: aegis_orchestrator_core::domain::iam::IdentityKind::ConsumerUser {
-            zaru_tier: aegis_orchestrator_core::domain::iam::ZaruTier::Free,
-            tenant_id: tenant.clone(),
+    // The run's person starts it: the gateway acts for them alone. A
+    // workload starts it as itself, with no person mapped (AEGIS ADR-164
+    // Updates, 2026-12-17).
+    let starter_identity = match &starter {
+        Starter::Person => aegis_orchestrator_core::domain::iam::UserIdentity {
+            sub: PERSON.to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: aegis_orchestrator_core::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: aegis_orchestrator_core::domain::iam::ZaruTier::Free,
+                tenant_id: tenant.clone(),
+            },
+        },
+        Starter::Workload { .. } => aegis_orchestrator_core::domain::iam::UserIdentity {
+            sub: WORKLOAD.to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: aegis_orchestrator_core::domain::iam::IdentityKind::Workload {
+                tenant_id: tenant.clone(),
+                binding: uuid::Uuid::from_u128(0xb1),
+                issuer: uuid::Uuid::from_u128(0x15),
+            },
         },
     };
     let answer = use_case
@@ -283,7 +331,9 @@ async fn start_naming_with(
                 input: {
                     let mut input = input;
                     input["trees"] = json!([tree]);
-                    input["contexts"] = json!({ SERVER: BINDING });
+                    if let Starter::Person = starter {
+                        input["contexts"] = json!({ SERVER: BINDING });
+                    }
                     input
                 },
                 blackboard: None,
@@ -292,7 +342,7 @@ async fn start_naming_with(
                 security_context_name: None,
                 intent: None,
             },
-            Some(&person),
+            Some(&starter_identity),
         )
         .await
         .map(|s| s.execution_id);
@@ -1549,4 +1599,379 @@ impl aegis_orchestrator_core::application::run_context::TenantRunContexts for Te
     ) -> Result<String, String> {
         Ok("zaru-pro".to_string())
     }
+}
+
+// ===========================================================================
+// AEGIS ADR-147 Update `issuer-mint-2026-12-22` (zaru ITEM-1342 D1, ruling
+// (b)): a workload-started run's token, granted to the issuer itself
+// ===========================================================================
+
+/// The workload that starts a Carbon pipeline's run (AEGIS ADR-164 W6):
+/// Carbon Forge's own session, which no person holds.
+const WORKLOAD: &str = "workload-carbon-forge-pipelines";
+
+/// The Carbon Forge user a token granted to the issuer itself acts as: the
+/// linked issuer's principal (Carbon Forge ADR-0222 Update
+/// `issuer-mint-2026-12-22`).
+const ISSUER_PRINCIPAL: &str = "9e9e9e9e-0000-4000-8000-0000000000e1";
+
+/// Carbon Forge's id of the pipeline run it dispatched the run for.
+const PIPELINE_RUN: &str = "0d0d0d0d-0000-4000-8000-0000000000d3";
+
+/// The grant a workload-started run's token is asked for: RFC 7523's JWT
+/// bearer, the assertion being the run's SEAL mint attestation.
+const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+
+/// The tools Carbon Forge grants the issuer's own token, and no other: it
+/// never writes or approves.
+const ISSUER_GRANTABLE: [&str; 8] = [
+    "cortex.ground",
+    "trees.materialize",
+    "blobs.get",
+    "symbols.drift",
+    "lanes.get",
+    "lanes.export",
+    "trees.get",
+    "tokens.revoke_execution",
+];
+
+/// Carbon Forge's token endpoint, `POST /api/oauth/token`, answering every
+/// grant with one status and body and recording each request's form.
+struct TokenEndpoint {
+    server: mockito::ServerGuard,
+    _grant: mockito::Mock,
+    forms: Arc<Mutex<Vec<HashMap<String, String>>>>,
+}
+
+impl TokenEndpoint {
+    async fn answering(status: usize, body: Value) -> Self {
+        let mut server = mockito::Server::new_async().await;
+        let forms: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::default();
+        let seen = forms.clone();
+        let grant = server
+            .mock("POST", "/api/oauth/token")
+            .with_status(status)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |request| {
+                let bytes = request.body().cloned().unwrap_or_default();
+                let form = url::form_urlencoded::parse(&bytes).into_owned().collect();
+                seen.lock().unwrap().push(form);
+                body.to_string().into_bytes()
+            })
+            .create_async()
+            .await;
+        Self {
+            server,
+            _grant: grant,
+            forms,
+        }
+    }
+
+    /// The deployment's origin, the attestation's audience.
+    fn origin(&self) -> String {
+        self.server.url()
+    }
+
+    fn forms(&self) -> Vec<HashMap<String, String>> {
+        self.forms.lock().unwrap().clone()
+    }
+}
+
+/// The token Carbon Forge grants the issuer for a lane run, as the wire
+/// shape on zaru ITEM-1342 (w-mcf, 2026-12-22) answers it.
+fn granted() -> Value {
+    json!({
+        "access_token": CHILD_TOKEN,
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "scope": "cortex.ground trees.materialize blobs.get lanes.get lanes.export tokens.revoke_execution",
+        "token_id": CHILD_TOKEN_ID,
+        "instance_id": INSTANCE_ID,
+        "workspace_id": WORKSPACE,
+        "user_id": ISSUER_PRINCIPAL,
+        "tree_path": TREE_PATH,
+        "lane_label": LANE,
+        "attested": {
+            "issuer": SEAL_ISSUER,
+            "tenant": "consumer",
+            "workflow_id": format!("{TREE_PATH}/ci"),
+            "workflow_version": "c".repeat(64)
+        },
+        "tools": ["cortex.ground", "trees.materialize", "blobs.get", "lanes.get", "lanes.export", "tokens.revoke_execution"],
+        "expires_at": "2026-12-23T00:00:00.000Z"
+    })
+}
+
+/// `carbon_pipeline` as Carbon Forge dispatches a `lane.updated` run of
+/// the pipeline `ci` on `LANE` at its composition.
+fn dispatched_lane_run() -> Value {
+    json!({
+        "carbon_pipeline": {
+            "run_id": PIPELINE_RUN,
+            "pipeline": "ci",
+            "event": "lane.updated",
+            "tree": TREE_PATH,
+            "lane": LANE,
+            "revision_id": null,
+            "composition_hash": LANE_COMPOSITION,
+            "seal_hash": "f".repeat(64),
+        }
+    })
+}
+
+/// The pipeline `ci` of `TREE_PATH` started by the workload with `input`,
+/// on `LANE`, the node's tree server being the deployment `forge` serves.
+async fn start_workload_run(forge: &TokenEndpoint, input: Value) -> Started {
+    start_naming_as(
+        pipeline_workflow("ci", &"c".repeat(64)),
+        json!({ "workspace": WORKSPACE, "path": TREE_PATH, "lane": LANE }),
+        input,
+        README_BEFORE,
+        |_| {},
+        Starter::Workload {
+            origin: forge.origin(),
+        },
+    )
+    .await
+}
+
+/// ADR-147 Update `issuer-mint-2026-12-22`: a run a workload starts acts as
+/// the workload, with no person mapped (ADR-164 Updates, 2026-12-17), so no
+/// binding reaches Carbon Forge for it. Its token is granted to the issuer
+/// itself: the run's SEAL mint attestation, naming the pipeline run Carbon
+/// Forge dispatched and the lane and composition it dispatched it on, is the
+/// assertion of an RFC 7523 grant at Carbon Forge's token endpoint. Every
+/// Carbon Forge call of the run, the lane's re-pin included, then carries
+/// that token, and the run materializes its tree.
+#[tokio::test]
+async fn a_workload_started_run_mints_and_materializes_its_tree() {
+    let forge = TokenEndpoint::answering(200, granted()).await;
+    let started = start_workload_run(&forge, dispatched_lane_run()).await;
+    let run = run_of(&started);
+
+    let forms = forge.forms();
+    assert_eq!(
+        forms.len(),
+        1,
+        "the run's token was not granted once: {forms:?}"
+    );
+    let form = &forms[0];
+    let field = |name: &str| form.get(name).map(String::as_str);
+    assert_eq!(field("grant_type"), Some(JWT_BEARER));
+    assert_eq!(field("workspace_id"), Some(WORKSPACE));
+    assert_eq!(field("lifetime_seconds"), Some("86400"));
+    let scope: Vec<&str> = field("scope").unwrap_or_default().split(' ').collect();
+    for tool in [
+        "cortex.ground",
+        "trees.materialize",
+        "blobs.get",
+        "lanes.get",
+        "lanes.export",
+        "tokens.revoke_execution",
+    ] {
+        assert!(
+            scope.contains(&tool),
+            "the grant's scope does not name {tool}: {scope:?}"
+        );
+    }
+    assert!(
+        scope.iter().all(|tool| ISSUER_GRANTABLE.contains(tool)),
+        "the grant asks for a tool Carbon Forge never grants the issuer: {scope:?}"
+    );
+
+    let Some(assertion) = field("assertion") else {
+        panic!("the grant carries no assertion: {form:?}");
+    };
+    let header = jsonwebtoken::decode_header(assertion).expect("the assertion is a compact JWS");
+    assert_eq!(header.typ.as_deref(), Some("seal-mint+jwt"));
+    let origin = forge.origin();
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.set_issuer(&[SEAL_ISSUER]);
+    validation.set_audience(&[origin.as_str()]);
+    let claims: Value = jsonwebtoken::decode::<Value>(
+        assertion,
+        &jsonwebtoken::DecodingKey::from_rsa_pem(SEAL_PUBLIC_PEM.as_bytes()).unwrap(),
+        &validation,
+    )
+    .expect("the assertion does not verify with the SEAL key, from the SEAL issuer to the deployment's origin")
+    .claims;
+    assert_eq!(claims["tenant_id"].as_str(), Some(started.tenant.as_str()));
+    assert_eq!(claims["exec_id"].as_str(), Some(run.to_string().as_str()));
+    let dispatched = format!("{TREE_PATH}/ci");
+    assert_eq!(claims["workflow_id"].as_str(), Some(dispatched.as_str()));
+    assert_eq!(
+        claims["workflow_version"].as_str(),
+        Some("c".repeat(64).as_str())
+    );
+    assert_eq!(claims["tree"].as_str(), Some(TREE_PATH));
+    assert_eq!(claims["lane"].as_str(), Some(LANE));
+    assert_eq!(
+        claims["composition_hash"].as_str(),
+        Some(LANE_COMPOSITION),
+        "the assertion does not name the composition Carbon Forge dispatched the run at: {claims}"
+    );
+    assert_eq!(
+        claims["pipeline_run"].as_str(),
+        Some(PIPELINE_RUN),
+        "the assertion does not name the pipeline run Carbon Forge dispatched: {claims}"
+    );
+
+    let calls = started.calls.lock().unwrap().clone();
+    let tools: Vec<&str> = calls.iter().map(|c| c.tool.as_str()).collect();
+    assert!(
+        !tools.contains(&"tokens.mint_execution"),
+        "a workload-started run was minted for with a person's binding: {tools:?}"
+    );
+    for call in &calls {
+        assert_eq!(
+            call.credential.as_ref().map(|c| c.value.as_str()),
+            Some(CHILD_TOKEN),
+            "{} did not carry the token granted to the issuer",
+            call.tool
+        );
+    }
+    let at = |tool: &str| tools.iter().position(|t| *t == tool);
+    let last = |tool: &str| tools.iter().rposition(|t| *t == tool);
+    let (Some(open), Some(composed), Some(materialize), Some(recomposed)) = (
+        at("lanes.get"),
+        at("lanes.export"),
+        at("trees.materialize"),
+        last("lanes.export"),
+    ) else {
+        panic!("the lane was not re-pinned with the run's token, materialized and checked again: {tools:?}");
+    };
+    assert!(
+        open < materialize && composed < materialize && materialize < recomposed,
+        "AEGIS ADR-149 C2: the lane's composition was not read before the tree and again after it: {tools:?}"
+    );
+    assert!(
+        started
+            .binding
+            .children
+            .lock()
+            .unwrap()
+            .contains_key(&(WORKLOAD.to_string(), run)),
+        "X3: the granted token was not kept for the run"
+    );
+
+    let persisted = started
+        .executions
+        .find_by_id_for_tenant(&started.tenant, ExecutionId(run))
+        .await
+        .unwrap()
+        .expect("the run was persisted");
+    let tree = &persisted.input["trees"][0];
+    assert_eq!(tree["lane"].as_str(), Some(LANE));
+    assert_eq!(tree["composition_hash"].as_str(), Some(LANE_COMPOSITION));
+    assert!(
+        tree["volume_id"].is_string(),
+        "the run's tree names no volume: {tree}"
+    );
+}
+
+/// A grant Carbon Forge refuses refuses the run at its start with Carbon
+/// Forge's own sentence, before anything is persisted or materialized.
+#[tokio::test]
+async fn a_refused_grant_refuses_the_workload_started_run_with_carbon_forges_sentence() {
+    const REFUSAL: &str =
+        "The pipeline run this attestation names is not queued, dispatched or running.";
+    let forge = TokenEndpoint::answering(
+        400,
+        json!({ "error": "invalid_grant", "error_description": REFUSAL }),
+    )
+    .await;
+    let started = start_workload_run(&forge, dispatched_lane_run()).await;
+    let Err(refusal) = &started.answer else {
+        panic!("a run whose grant was refused started");
+    };
+    assert!(
+        format!("{refusal:#}").contains(REFUSAL),
+        "the run was not refused with Carbon Forge's sentence: {refusal:#}"
+    );
+    assert!(
+        started
+            .executions
+            .find_active_for_tenant(&started.tenant)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a run whose grant was refused was persisted"
+    );
+    assert!(
+        started.temporal.is_empty(),
+        "a refused run reached Temporal"
+    );
+    assert!(
+        calls_of(&started.calls).is_empty(),
+        "a run whose grant was refused reached Carbon Forge's tools"
+    );
+}
+
+/// A workload starts a run that reaches its tree only as the Carbon
+/// pipeline run Carbon Forge dispatched: one naming no
+/// `carbon_pipeline.run_id` is refused before any grant is asked for.
+#[tokio::test]
+async fn a_workload_started_run_naming_no_dispatched_pipeline_run_is_refused_before_any_grant() {
+    let forge = TokenEndpoint::answering(200, granted()).await;
+    let started = start_workload_run(
+        &forge,
+        json!({
+            "carbon_pipeline": {
+                "event": "lane.updated",
+                "tree": TREE_PATH,
+                "lane": LANE,
+                "composition_hash": LANE_COMPOSITION,
+            }
+        }),
+    )
+    .await;
+    let Err(refusal) = &started.answer else {
+        panic!("a workload-started run naming no dispatched pipeline run started");
+    };
+    assert!(
+        format!("{refusal:#}").contains("carbon_pipeline.run_id"),
+        "the refusal does not name what the run lacks: {refusal:#}"
+    );
+    assert!(forge.forms().is_empty(), "a grant was asked for");
+    assert!(
+        calls_of(&started.calls).is_empty(),
+        "the run reached Carbon Forge's tools"
+    );
+}
+
+/// The run's end revokes the granted token through the token itself, since
+/// no binding minted it, and deletes its secret (X4).
+#[tokio::test]
+async fn a_workload_started_runs_token_revokes_itself_at_the_end() {
+    let forge = TokenEndpoint::answering(200, granted()).await;
+    let started = start_workload_run(&forge, dispatched_lane_run()).await;
+    let run = run_of(&started);
+    let before = started.calls.lock().unwrap().len();
+    complete(&started, run).await;
+    let calls = started.calls.lock().unwrap().clone();
+    let revokes: Vec<_> = calls[before..]
+        .iter()
+        .filter(|call| call.tool == "tokens.revoke_execution")
+        .collect();
+    assert_eq!(
+        revokes.len(),
+        1,
+        "X4: the granted token was not revoked once"
+    );
+    assert_eq!(
+        revokes[0].credential.as_ref().map(|c| c.value.as_str()),
+        Some(CHILD_TOKEN),
+        "X4: the granted token was not revoked through itself"
+    );
+    let revoked: Value = serde_json::from_str(&revokes[0].arguments_json).unwrap();
+    assert_eq!(revoked["token_id"].as_str(), Some(CHILD_TOKEN_ID));
+    assert!(
+        !started
+            .binding
+            .children
+            .lock()
+            .unwrap()
+            .contains_key(&(WORKLOAD.to_string(), run)),
+        "X4: the granted token's secret was not deleted"
+    );
 }
