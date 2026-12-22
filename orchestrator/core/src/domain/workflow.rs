@@ -80,6 +80,26 @@ impl std::fmt::Display for StateName {
     }
 }
 
+/// The blackboard keys a run's interpreter sets itself (AEGIS ADR-015 D3,
+/// ADR-019): the caller's `input` and `intent`, `tenant_id`, `attachments`,
+/// the `workflow`'s own description, `repository` when the run has one,
+/// `human` once a Human state answers, and `blackboard`, the name templates
+/// read the store by. The interpreter stores each state's output under the
+/// state's name, so a state named one of these would replace the caller's
+/// immutable input or intent for every later state; registration refuses it
+/// ([`WorkflowError::ReservedStateName`]). Names are matched exactly, as
+/// blackboard keys are.
+pub const RESERVED_STATE_NAMES: [&str; 8] = [
+    "input",
+    "intent",
+    "tenant_id",
+    "attachments",
+    "workflow",
+    "blackboard",
+    "human",
+    "repository",
+];
+
 /// Visibility scope for a workflow definition (ADR-076 / ADR-097).
 ///
 /// Scope determines which principals can discover and execute a workflow.
@@ -457,6 +477,18 @@ impl Workflow {
             return Err(WorkflowError::InitialStateNotFound(
                 spec.initial_state.clone(),
             ));
+        }
+
+        // Validate: no state is named after a key the interpreter sets on the
+        // blackboard (AEGIS ADR-015 D3). States are checked in name order, so
+        // the same manifest is always refused with the same sentence.
+        let mut state_names: Vec<&StateName> = spec.states.keys().collect();
+        state_names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        if let Some(reserved) = state_names
+            .into_iter()
+            .find(|name| RESERVED_STATE_NAMES.contains(&name.as_str()))
+        {
+            return Err(WorkflowError::ReservedStateName(reserved.clone()));
         }
 
         // Validate: All transition targets exist
@@ -3214,6 +3246,9 @@ pub enum WorkflowError {
     #[error("Invalid state name: {0}")]
     InvalidStateName(String),
 
+    #[error("state '{0}' is named after a key the run sets on its blackboard, so its output would replace it; rename the state (reserved: input, intent, tenant_id, attachments, workflow, blackboard, human, repository)")]
+    ReservedStateName(StateName),
+
     #[error("State '{0}' not found in workflow")]
     StateNotFound(StateName),
 
@@ -3386,6 +3421,102 @@ mod tests {
     fn test_state_name_validation() {
         assert!(StateName::new("GENERATE").is_ok());
         assert!(StateName::new("").is_err());
+    }
+
+    /// A one-state workflow whose only state is named `name`, for the
+    /// registration checks on state names.
+    fn single_state_workflow(name: &str) -> Result<Workflow, WorkflowError> {
+        let mut states = HashMap::new();
+        states.insert(
+            StateName::new(name).unwrap(),
+            WorkflowState {
+                kind: StateKind::System {
+                    command: "echo".to_string(),
+                    env: HashMap::new(),
+                    workdir: None,
+                },
+                transitions: vec![],
+                timeout: None,
+                max_state_visits: None,
+                outcome: Default::default(),
+                needs: Vec::new(),
+                concurrency: None,
+                services: Vec::new(),
+                cache: None,
+                artifacts: None,
+            },
+        );
+        Workflow::new(
+            WorkflowMetadata {
+                name: "reserved-state-names".to_string(),
+                version: None,
+                description: None,
+                labels: HashMap::new(),
+                annotations: HashMap::new(),
+                input_schema: None,
+                output_schema: None,
+                output_template: None,
+            },
+            WorkflowSpec {
+                initial_state: StateName::new(name).unwrap(),
+                context: HashMap::new(),
+                states,
+                storage: Default::default(),
+                max_total_transitions: None,
+                default_schedule: None,
+                repositories: None,
+                profile: None,
+                approvals: Vec::new(),
+                network: None,
+                concurrency: None,
+            },
+        )
+    }
+
+    /// AEGIS ADR-015 D3 (aegis-architecture ITEM-46): the interpreter seeds
+    /// `input`, `intent`, `tenant_id`, `attachments` and `workflow` into the
+    /// run's blackboard (`repository` when the run has one, `human` once a
+    /// Human state answers) and stores each state's output under the state's
+    /// own name, so a state named one of those keys would replace the
+    /// caller's immutable input or intent for every later state. Registration
+    /// refuses each such name, saying it is reserved.
+    #[test]
+    fn a_state_named_after_a_reserved_blackboard_key_is_refused_at_registration() {
+        for reserved in [
+            "input",
+            "intent",
+            "tenant_id",
+            "attachments",
+            "workflow",
+            "blackboard",
+            "human",
+            "repository",
+        ] {
+            match single_state_workflow(reserved) {
+                Ok(_) => panic!(
+                    "a state named '{reserved}' was registered; its output would overwrite the blackboard's '{reserved}'"
+                ),
+                Err(e) => {
+                    let sentence = e.to_string();
+                    assert!(
+                        sentence.contains(&format!("'{reserved}'")) && sentence.contains("reserved"),
+                        "the refusal of state '{reserved}' does not say the name is reserved: {sentence}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Names are matched exactly, as the blackboard's keys are: an upper-case
+    /// state such as `INPUT` writes `INPUT`, not `input`, and stays allowed.
+    #[test]
+    fn a_state_whose_name_only_resembles_a_reserved_key_is_registered() {
+        for allowed in ["INPUT", "Intent", "HUMAN_REVIEW", "WORKFLOW_DONE"] {
+            assert!(
+                single_state_workflow(allowed).is_ok(),
+                "state '{allowed}' was refused"
+            );
+        }
     }
 
     #[test]
