@@ -29,6 +29,7 @@
 //! | C3: the tree actions are in the closed set | `the_tree_actions_are_actions_and_only_the_landing_touches_the_world` |
 //! | C5: the landing is gated and listed to no agent | `the_tree_landing_is_gated_and_listed_to_no_agent` |
 //! | C5, C6: the write goes to a lane of the run's own | `tree_write_puts_the_runs_change_on_a_lane_of_its_own_and_lands_nothing` |
+//! | C5 with Carbon SCM R3.12 (ITEM-1112): a submodule's files stay its own tree's, its link kept | `tree_diff_and_tree_write_keep_a_submodule_link_and_leave_its_files_to_its_tree` |
 //! | C5: the landing after approval, one changeset | `tree_land_lands_the_lane_as_one_changeset_after_the_persons_approval` |
 //! | C5: a conflict, in Carbon Forge's own words | `a_conflicting_landing_answers_nuclear_notes_own_sentence` |
 //! | Update `execution-token-2026-10-17` X3: the child, never the binding | `execution_token_carries_every_carbon_forge_call_of_the_run_never_the_binding` |
@@ -517,6 +518,69 @@ async fn tree_write_puts_the_runs_change_on_a_lane_of_its_own_and_lands_nothing(
         "the write changed the run's volume"
     );
     fx.assert_each_call_is_the_persons_in_the_workspace();
+}
+
+/// The run's volume holds a submodule link's files under the link's path, as
+/// its materialization put them there (ITEM-1112). They are the referenced
+/// tree's, pinned by the link's commit and reference (Carbon SCM R3.12):
+/// the run's diff and write are of its own tree, whose entries keep the
+/// link as the revision has it and never name a path inside it (R3.13).
+#[tokio::test]
+async fn tree_diff_and_tree_write_keep_a_submodule_link_and_leave_its_files_to_its_tree() {
+    let fx = fixture_answering(|_, answers| {
+        answers.insert("trees.materialize".to_string(), materialize_with_link());
+    })
+    .await;
+    let proto = fx.tree.join(PROTO_FILE);
+    std::fs::create_dir_all(proto.parent().unwrap()).unwrap();
+    std::fs::write(&proto, PROTO_BYTES).unwrap();
+
+    let diffed = fx
+        .service
+        .run_repository_action(&fx.tenant, fx.run, None, "tree_diff", None)
+        .await
+        .unwrap_or_else(|e| panic!("tree_diff never reached Carbon Forge: {e}"));
+    let diff = diffed.diff.clone().unwrap_or_default();
+    assert!(
+        diff.contains("README.md") && !diff.contains(PROTO_FILE),
+        "ITEM-1112: the run's diff is not of its own tree's files: {diff}"
+    );
+
+    let answer = fx
+        .service
+        .run_repository_action(
+            &fx.tenant,
+            fx.run,
+            None,
+            "tree_write",
+            Some("carbon-forge: the task"),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("tree_write never reached Carbon Forge: {e}"));
+    assert_eq!(answer.sentence, None, "AEGIS ADR-147 C5: {answer:?}");
+    let calls = fx.calls();
+    let entries = calls
+        .iter()
+        .find(|(t, _)| t == "trees.put")
+        .map(|(_, a)| a["entries"].clone())
+        .unwrap_or_else(|| panic!("AEGIS ADR-147 C5: no tree was put: {calls:?}"));
+    assert_eq!(
+        entries,
+        json!([
+            {
+                "path": "README.md",
+                "mode": "100644",
+                "sha256": sha256_hex(README_AFTER.as_bytes())
+            },
+            { "path": LINK_PATH, "mode": "160000", "commit": LINK_COMMIT, "ref": LINK_REF }
+        ]),
+        "Carbon SCM R3.12, R3.13: the run's write did not keep the link as the revision has it, or named a file inside it"
+    );
+    assert!(
+        !calls.iter().any(|(t, a)| t == "blobs.put"
+            && a["sha256"].as_str() == Some(sha256_hex(PROTO_BYTES.as_bytes()).as_str())),
+        "ITEM-1112: the submodule's file was stored as the run's own"
+    );
 }
 
 // ===========================================================================

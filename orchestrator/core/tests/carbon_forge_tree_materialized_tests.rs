@@ -31,6 +31,7 @@
 //! | ADR-167 D12 (Update of 2026-12-21): a `cut.prepared` run is minted for its candidate, attested | `a_cut_prepared_run_is_minted_for_its_candidate_with_an_attestation_naming_it` |
 //! | the same: no other event's run names a candidate | `a_run_of_any_other_event_is_minted_for_no_candidate` |
 //! | the same: a run not on its candidate's revision is refused before the mint | `a_cut_prepared_run_on_a_revision_its_candidate_does_not_hold_is_refused_before_any_mint` |
+//! | C4 with Carbon SCM R3.32 (ITEM-1112): each submodule link's files, at the commit the tree pins | `a_runs_tree_holds_each_submodules_files_at_the_commit_its_tree_pins` |
 
 mod carbon_forge_support;
 
@@ -1424,6 +1425,116 @@ async fn carbon_tree_check_approves_its_lane_at_its_composition_with_the_runs_to
         Some("the check exited 1\n\"quoted\" \\ path\n")
     );
     assert_eq!(failure["args"]["lane"].as_str(), Some(LANE));
+}
+
+// ===========================================================================
+// ITEM-1112: a submodule link's files, at the commit the tree pins
+// ===========================================================================
+
+/// AEGIS ADR-147 C4 materializes the named revision into the run's volume
+/// `tree`. A submodule link (Carbon SCM R3.12) pins another tree at a cut;
+/// the run's checkout holds that cut's files under the link's path, as
+/// `carbon materialize --recurse` does and as a git checkout with its
+/// submodules does: `trees.materialize` with `recurse` answers them, marked
+/// `within` the link (R3.32), and each blob is read in the workspace the
+/// link's reference names (R1.1) and verified against its SHA-256 (R3.31).
+#[tokio::test]
+async fn a_runs_tree_holds_each_submodules_files_at_the_commit_its_tree_pins() {
+    let started = start_answering(README_BEFORE, |answers| {
+        answers.insert("trees.materialize".to_string(), materialize_with_link());
+        answers.insert(
+            "blobs.get".to_string(),
+            Answer::by(|args| {
+                let sha = args["sha256"].as_str().unwrap_or_default();
+                let workspace = args["workspace"].as_str().unwrap_or_default();
+                if sha == sha256_hex(README_BEFORE.as_bytes()) && workspace == WORKSPACE {
+                    Answer::Result(blob_part(README_BEFORE))
+                } else if sha == sha256_hex(PROTO_BYTES.as_bytes()) && workspace == LINK_WORKSPACE {
+                    Answer::Result(blob_part(PROTO_BYTES))
+                } else {
+                    Answer::RemoteError(format!("Workspace {workspace} holds no blob {sha}."))
+                }
+            }),
+        );
+    })
+    .await;
+    let id = started
+        .answer
+        .as_ref()
+        .unwrap_or_else(|e| panic!("ITEM-1112: the run did not start: {e:#}"));
+
+    let calls = calls_of(&started.calls);
+    assert!(
+        calls
+            .iter()
+            .any(|(t, a)| t == "trees.materialize" && a["recurse"].as_bool() == Some(true)),
+        "Carbon SCM R3.32: the run's tree was read without its submodules' entries: {calls:?}"
+    );
+    let read_in = calls
+        .iter()
+        .find(|(t, a)| {
+            t == "blobs.get"
+                && a["sha256"].as_str() == Some(sha256_hex(PROTO_BYTES.as_bytes()).as_str())
+        })
+        .map(|(_, a)| a["workspace"].clone());
+    assert_eq!(
+        read_in,
+        Some(json!(LINK_WORKSPACE)),
+        "Carbon SCM R1.1: the submodule's blob was not read in the workspace its reference names"
+    );
+
+    let run = ExecutionId(uuid::Uuid::parse_str(id).unwrap());
+    let persisted = started
+        .executions
+        .find_by_id_for_tenant(&started.tenant, run)
+        .await
+        .unwrap()
+        .expect("the run was persisted");
+    let tree = &persisted.input["trees"][0];
+    let volume = tree["volume_id"]
+        .as_str()
+        .and_then(|v| uuid::Uuid::parse_str(v).ok())
+        .map(VolumeId)
+        .unwrap_or_else(|| panic!("AEGIS ADR-147 C4: the run's tree names no volume: {tree}"));
+    let volume = started
+        .volumes
+        .find_by_id(volume)
+        .await
+        .unwrap()
+        .expect("the run's tree volume exists");
+    let aegis_orchestrator_core::domain::volume::VolumeBackend::HostPath { path } = &volume.backend
+    else {
+        panic!("the run's tree volume is not on this node's disk: {volume:?}");
+    };
+    let root = started
+        ._dirs
+        .path()
+        .join("fsal")
+        .join(path.strip_prefix("/").unwrap_or(path));
+    assert_eq!(
+        std::fs::read_to_string(root.join("README.md"))
+            .ok()
+            .as_deref(),
+        Some(README_BEFORE),
+        "AEGIS ADR-147 C4: the tree's own file is not in its volume"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(PROTO_FILE))
+            .ok()
+            .as_deref(),
+        Some(PROTO_BYTES),
+        "ITEM-1112: the run's tree does not hold the submodule's file at {PROTO_FILE}"
+    );
+    assert!(
+        tree["blobs"]
+            .as_array()
+            .is_some_and(|blobs| blobs.contains(&json!({
+                "path": PROTO_FILE,
+                "sha256": sha256_hex(PROTO_BYTES.as_bytes())
+            }))),
+        "AEGIS ADR-147 C4: the run's record does not quote the submodule's blob: {}",
+        tree["blobs"]
+    );
 }
 
 /// Every tenant's own tier context, for a run no person started (AEGIS

@@ -152,12 +152,20 @@ pub enum Answer {
     RemoteError(String),
     /// A result per call, in order; the last answers every later call.
     Sequence(Arc<Mutex<std::collections::VecDeque<Value>>>),
+    /// The answer to each call's own arguments, as Carbon Forge answers a
+    /// tool whose result depends on them.
+    By(Arc<dyn Fn(&Value) -> Answer + Send + Sync>),
 }
 
 impl Answer {
     /// The results `values`, one per call, the last repeated.
     pub fn sequence(values: impl IntoIterator<Item = Value>) -> Self {
         Self::Sequence(Arc::new(Mutex::new(values.into_iter().collect())))
+    }
+
+    /// The answer `answer_to` gives each call's arguments.
+    pub fn by(answer_to: impl Fn(&Value) -> Answer + Send + Sync + 'static) -> Self {
+        Self::By(Arc::new(answer_to))
     }
 }
 
@@ -199,7 +207,12 @@ impl GatewayInvocationService for StubGateway {
         req: tonic::Request<InvokeToolRequest>,
     ) -> Result<tonic::Response<InvokeToolResponse>, tonic::Status> {
         let call = req.into_inner();
-        let answer = self.answers.get(&call.tool).cloned();
+        let answer = match self.answers.get(&call.tool).cloned() {
+            Some(Answer::By(answer_to)) => Some(answer_to(
+                &serde_json::from_str(&call.arguments_json).unwrap_or(Value::Null),
+            )),
+            other => other,
+        };
         self.calls.lock().unwrap().push(call);
         let answer = match answer {
             Some(Answer::Sequence(values)) => {
@@ -226,6 +239,7 @@ impl GatewayInvocationService for StubGateway {
                 Err(status)
             }
             Some(Answer::Sequence(_)) => unreachable!("a sequence answers its values"),
+            Some(Answer::By(_)) => unreachable!("an answer by arguments answers them"),
             None => Ok(tonic::Response::new(InvokeToolResponse {
                 result_json: "{}".to_string(),
                 grounding_json: String::new(),
@@ -287,6 +301,72 @@ pub fn materialized() -> Value {
             "url": null
         }],
         "next_offset": null
+    })
+}
+
+/// The run's tree's submodule link (Carbon SCM R3.12): its path, the commit
+/// its reference's cut renders to, and the reference, a tree of the
+/// workspace `LINK_WORKSPACE` at a cut (ITEM-1112).
+pub const LINK_PATH: &str = "vendor/aegis-proto";
+pub const LINK_COMMIT: &str = "a48f948c3ae19e81b9d835ef9dab0facc4c3a1eb";
+pub const LINK_WORKSPACE: &str = "aegis-architecture";
+pub const LINK_REF: &str = "tree:aegis-architecture/repos/aegis-proto@batch-13d-aegis-proto";
+
+/// The file the link's referenced cut holds, at its path under the link.
+pub const PROTO_FILE: &str = "vendor/aegis-proto/Cargo.toml";
+pub const PROTO_BYTES: &str = "[package]\nname = \"aegis-orchestrator-proto\"\n";
+
+/// [`materialized`] with the submodule link at `LINK_PATH`, as
+/// `trees.materialize` answers it (Carbon SCM R3.31); with `recurse`, the
+/// referenced cut's file follows under the link's path, marked `within` it
+/// (R3.32).
+pub fn materialized_with_link(recurse: bool) -> Value {
+    let mut answer = materialized();
+    let entries = answer["entries"].as_array_mut().unwrap();
+    entries.push(json!({
+        "path": LINK_PATH,
+        "mode": "160000",
+        "size": 0,
+        "sha256": null,
+        "commit": LINK_COMMIT,
+        "ref": LINK_REF,
+        "url": null
+    }));
+    if recurse {
+        entries.push(json!({
+            "path": PROTO_FILE,
+            "mode": "100644",
+            "size": PROTO_BYTES.len(),
+            "sha256": sha256_hex(PROTO_BYTES.as_bytes()),
+            "url": null,
+            "within": LINK_PATH
+        }));
+    }
+    answer
+}
+
+/// `trees.materialize` of a tree holding the link: the referenced cut's
+/// entries only to a call that asks for them with `recurse`.
+pub fn materialize_with_link() -> Answer {
+    Answer::by(|args| {
+        Answer::Result(materialized_with_link(
+            args["recurse"].as_bool() == Some(true),
+        ))
+    })
+}
+
+/// `blobs.get` answering `bytes` in one part.
+pub fn blob_part(bytes: &str) -> Value {
+    json!({
+        "sha256": sha256_hex(bytes.as_bytes()),
+        "byte_size": bytes.len(),
+        "offset": 0,
+        "length": bytes.len(),
+        "eof": true,
+        "content_base64": base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            bytes
+        )
     })
 }
 

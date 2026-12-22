@@ -18,9 +18,9 @@
 # (AEGIS ADR-147 C4); each step mounts it read-only at /workspace and works
 # on a copy, so no step's writes reach another's. That is GitHub's
 # actions/checkout. pipeline.yml checks out with `submodules: true`: the run's
-# tree must hold vendor/aegis-proto, the Carbon submodule tree, which it does
-# not yet (ITEM-1112). Each cargo step says so and fails, rather than failing
-# on a path dependency it cannot load.
+# tree holds vendor/aegis-proto, the Carbon submodule tree, at the commit the
+# tree's link pins, as the interpreter materializes each submodule link's
+# referenced cut under its path (Carbon SCM R3.32, ITEM-1112).
 #
 # The toolchain is rust-toolchain.toml's (1.98.1, clippy and rustfmt): rustup
 # in the image installs it on the first cargo call, as dtolnay/rust-toolchain
@@ -84,10 +84,6 @@ spec:
           - |
             set -eu
             cp -a /workspace/. /src/ && cd /src
-            test -f vendor/aegis-proto/Cargo.toml || {
-              echo "vendor/aegis-proto is not in the run's tree: the run materializes no submodule link (ITEM-1112)"
-              exit 1
-            }
             cargo fmt --all -- --check
         env:
           CARGO_TERM_COLOR: always
@@ -116,10 +112,6 @@ spec:
             apt-get update
             apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev
             cp -a /workspace/. /src/ && cd /src
-            test -f vendor/aegis-proto/Cargo.toml || {
-              echo "vendor/aegis-proto is not in the run's tree: the run materializes no submodule link (ITEM-1112)"
-              exit 1
-            }
             cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
         env:
           CARGO_TERM_COLOR: always
@@ -184,10 +176,6 @@ spec:
             apt-get update
             apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev openssh-server
             cp -a /workspace/. /src/ && cd /src
-            test -f vendor/aegis-proto/Cargo.toml || {
-              echo "vendor/aegis-proto is not in the run's tree: the run materializes no submodule link (ITEM-1112)"
-              exit 1
-            }
             # --keep-going: one run reports every target's compile errors.
             cargo build --workspace --tests --locked --keep-going
             # --no-fail-fast: a red run reports every failing test.

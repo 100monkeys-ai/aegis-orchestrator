@@ -430,6 +430,14 @@ struct ManifestEntry {
     sha256: Option<String>,
     #[serde(default)]
     commit: Option<String>,
+    /// A submodule link's reference, `tree:<workspace>/<path>@<cut>`
+    /// (Carbon SCM R3.12).
+    #[serde(default, rename = "ref")]
+    reference: Option<String>,
+    /// The submodule link a file read with `recurse` lies under, the
+    /// referenced cut's (Carbon SCM R3.32); `None` for the tree's own.
+    #[serde(default)]
+    within: Option<String>,
 }
 
 fn regular_mode() -> String {
@@ -444,6 +452,11 @@ impl ManifestEntry {
         matches!(self.mode.as_str(), "100644" | "100755")
     }
 
+    /// A submodule link (Carbon SCM R3.12).
+    fn is_link(&self) -> bool {
+        self.mode == "160000"
+    }
+
     /// The entry as `trees.put` takes it.
     fn put_entry(&self, sha256: Option<&str>) -> Value {
         let mut entry = json!({ "path": self.path, "mode": self.mode });
@@ -453,8 +466,30 @@ impl ManifestEntry {
         if let Some(commit) = &self.commit {
             entry["commit"] = json!(commit);
         }
+        if let Some(reference) = &self.reference {
+            entry["ref"] = json!(reference);
+        }
         entry
     }
+}
+
+/// The workspace slug a submodule reference names, read as Carbon SCM
+/// R3.11 reads `tree:<workspace>/<path>@<cut>`.
+fn reference_workspace(reference: &str) -> Option<&str> {
+    reference
+        .strip_prefix("tree:")?
+        .split_once('/')
+        .map(|(slug, _)| slug)
+        .filter(|slug| !slug.is_empty())
+}
+
+/// Whether `path` lies inside one of `manifest`'s submodule links: a file
+/// of the tree the link references, not of the run's own tree (ITEM-1112).
+fn inside_a_link(manifest: &[ManifestEntry], path: &str) -> bool {
+    manifest.iter().filter(|e| e.is_link()).any(|link| {
+        path.strip_prefix(link.path.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 /// A run's tree as its own steps act on it.
@@ -745,12 +780,15 @@ impl ToolInvocationService {
     /// The entries of `tree`'s revision, or of the trunk composed with its
     /// lane now (AEGIS ADR-149 C2), every page of them. A lane in conflict
     /// with the trunk is refused in its own sentence, as Carbon Forge's.
+    /// With `recurse`, each submodule link's referenced cut follows it, its
+    /// files under the link's path marked `within` it (Carbon SCM R3.32).
     async fn tree_manifest(
         &self,
         run: uuid::Uuid,
         tenant_id: &TenantId,
         acting: &GatewayActing,
         tree: &RunTree,
+        recurse: bool,
     ) -> Result<Vec<ManifestEntry>, SealSessionError> {
         let mut entries = Vec::new();
         let mut offset: u64 = 0;
@@ -759,6 +797,9 @@ impl ToolInvocationService {
                 "path_or_id": tree.path,
                 "limit": MATERIALIZE_PAGE,
             });
+            if recurse {
+                args["recurse"] = json!(true);
+            }
             match (&tree.lane, tree.revision) {
                 (Some(lane), _) => args["lane"] = json!(lane),
                 (None, Some(revision)) => args["revision_id"] = json!(revision),
@@ -961,6 +1002,10 @@ impl ToolInvocationService {
     /// Materialize `tree` into a new volume `tree` owned by the workflow
     /// execution `run`: each file of its revision read with `blobs.get`,
     /// refused unless its bytes hash to its entry, and written at its path.
+    /// Each submodule link's files are the referenced cut's, at the commit
+    /// the tree pins, written under the link's path and read in the
+    /// workspace its reference names (Carbon SCM R1.1, R3.12, R3.32), as a
+    /// checkout with its submodules holds them (ITEM-1112).
     async fn materialize_tree(
         &self,
         tenant_id: &TenantId,
@@ -980,7 +1025,7 @@ impl ToolInvocationService {
             None => RunTreeError::Failed(format!("materializing the run's tree failed: {e}")),
         };
         let manifest = self
-            .tree_manifest(run, tenant_id, acting, &tree)
+            .tree_manifest(run, tenant_id, acting, &tree, true)
             .await
             .map_err(refused_or_failed)?;
         if let Some(entry) = manifest.iter().find(|e| !safe_tree_path(&e.path)) {
@@ -1016,8 +1061,22 @@ impl ToolInvocationService {
                 let Some(expected) = entry.sha256.as_deref() else {
                     continue;
                 };
+                let workspace = match &entry.within {
+                    None => tree.workspace.as_str(),
+                    Some(within) => manifest
+                        .iter()
+                        .find(|link| link.is_link() && &link.path == within)
+                        .and_then(|link| link.reference.as_deref())
+                        .and_then(reference_workspace)
+                        .ok_or_else(|| {
+                            RunTreeError::Refused(format!(
+                                "the tree's file '{}' is under the submodule link '{within}', which names no tree:<workspace>/<path>@<cut> reference",
+                                entry.path
+                            ))
+                        })?,
+                };
                 let bytes = self
-                    .blob_bytes(run, tenant_id, acting, &tree.workspace, expected)
+                    .blob_bytes(run, tenant_id, acting, workspace, expected)
                     .await
                     .map_err(refused_or_failed)?;
                 let actual = sha256_hex(&bytes);
@@ -1461,13 +1520,14 @@ impl ToolInvocationService {
         tree: &TreeOfRun,
     ) -> Result<Result<String, SealSessionError>, RepositoryActionError> {
         let manifest = match self
-            .tree_manifest(tree.run, tenant_id, &tree.acting, &tree.tree)
+            .tree_manifest(tree.run, tenant_id, &tree.acting, &tree.tree, false)
             .await
         {
             Ok(manifest) => manifest,
             Err(e) => return Ok(Err(e)),
         };
-        let files = self.files_of(Self::volume_of(tree)?).await?;
+        let mut files = self.files_of(Self::volume_of(tree)?).await?;
+        files.retain(|path, _| !inside_a_link(&manifest, path));
         let before: BTreeMap<&str, &ManifestEntry> = manifest
             .iter()
             .filter(|e| e.is_file())
@@ -1519,13 +1579,17 @@ impl ToolInvocationService {
         message: &str,
     ) -> Result<Result<Option<String>, SealSessionError>, RepositoryActionError> {
         let manifest = match self
-            .tree_manifest(tree.run, tenant_id, &tree.acting, &tree.tree)
+            .tree_manifest(tree.run, tenant_id, &tree.acting, &tree.tree, false)
             .await
         {
             Ok(manifest) => manifest,
             Err(e) => return Ok(Err(e)),
         };
-        let files = self.files_of(Self::volume_of(tree)?).await?;
+        // A submodule's files are its own tree's: the write keeps the link
+        // as the revision has it and never names a path inside it (Carbon
+        // SCM R3.13).
+        let mut files = self.files_of(Self::volume_of(tree)?).await?;
+        files.retain(|path, _| !inside_a_link(&manifest, path));
         let by_path: BTreeMap<&str, &ManifestEntry> =
             manifest.iter().map(|e| (e.path.as_str(), e)).collect();
         let mut entries: BTreeMap<String, Value> = BTreeMap::new();
