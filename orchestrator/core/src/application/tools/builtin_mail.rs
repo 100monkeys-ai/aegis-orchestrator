@@ -2690,6 +2690,12 @@ async fn save_attachment(
         .await
         .map_err(|e| match e {
             FileOperationsError::FileTooLarge => invalid(ATTACHMENT_TOO_LARGE),
+            // The attachments volume has no room for it: the person's own
+            // limit, with the byte counts (aegis-architecture ITEM-87).
+            FileOperationsError::QuotaExceeded { .. } => {
+                SealSessionError::InternalError(format!("saving the attachment was refused: {e}"))
+                    .answered(CallerAnswer::QuotaExceeded(e.to_string()))
+            }
             other => {
                 SealSessionError::InternalError(format!("saving the attachment failed: {other}"))
                     .answered(CallerAnswer::Internal(InternalFailure::Server))

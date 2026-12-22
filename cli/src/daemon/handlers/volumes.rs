@@ -76,7 +76,9 @@ const FILE_OPERATION_FAILED: &str =
 
 /// The answer of the volume file API (`route`, on `volume_id`) to `e`. A
 /// missing path is 404 and a path of the wrong kind 422, each with the
-/// caller's own path; a storage or repository failure is 500 with
+/// caller's own path; a write past the volume's quota is 422 with the byte
+/// counts, and a write whose volume's usage could not be read 503 with
+/// [`USAGE_UNREADABLE`]; a storage or repository failure is 500 with
 /// [`FILE_OPERATION_FAILED`] alone, its cause logged at error level.
 fn file_ops_error_response(
     route: &'static str,
@@ -89,14 +91,20 @@ fn file_ops_error_response(
         | FileOperationsError::IsDirectory(_)
         | FileOperationsError::InvalidPath(_)
         | FileOperationsError::FileTooLarge => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        // The caller's own limit, answered as the volume-create quota refusal
+        // is (`user_volume_error_response`); 413 stays the per-file upload
+        // cap (aegis-architecture ITEM-87).
+        FileOperationsError::QuotaExceeded { .. } => {
+            (StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
+        }
         FileOperationsError::Unauthorized => (StatusCode::FORBIDDEN, e.to_string()),
         // A write held to the quota whose volume's usage could not be read
         // is refused, never admitted against a usage read as zero.
-        FileOperationsError::Fsal(cause) if cause.ends_with(USAGE_UNREADABLE) => {
+        FileOperationsError::UsageUnreadable(cause) => {
             tracing::warn!(
                 route,
                 volume_id = %volume_id,
-                error = %e,
+                cause = %cause,
                 "volume write refused: its usage could not be read"
             );
             (
@@ -1472,7 +1480,8 @@ mod tests {
     #[test]
     fn write_refused_when_the_usage_could_not_be_read_answers_the_sentence() {
         let volume_id = VolumeId(Uuid::nil());
-        let failure = FileOperationsError::Fsal(format!("Storage error: {USAGE_UNREADABLE}"));
+        let failure =
+            FileOperationsError::UsageUnreadable("the filer answered HTTP 500".to_string());
         let (status, Json(body)) =
             file_ops_error_response("POST /v1/volumes/{id}/files/upload", &volume_id, failure);
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -1480,5 +1489,240 @@ mod tests {
             body,
             serde_json::json!({"error": "The volume's usage could not be read; try again."})
         );
+    }
+
+    /// The upload route's answer to the FSAL's refusal of a person's write
+    /// (aegis-architecture ITEM-87; AEGIS ADR-079 SD2 and clause 8).
+    ///
+    /// `FileOperationsService::write_file` runs over a real `AegisFSAL` on
+    /// the host directory provider, exactly as `upload_file` calls it, and
+    /// its error goes through the route's own mapping with the route's name,
+    /// which is all `upload_file` does between the service and its answer.
+    /// A write past the volume's quota was answered 500 with the fixed
+    /// sentence, as though the server had failed: it is the caller's own
+    /// limit, answered 422 as the same API answers the volume-create quota
+    /// refusal. A write to a volume whose usage could not be read is answered
+    /// 503 with the sentence. The Axum glue around the call is not driven
+    /// here: it needs a full `AppState` (see
+    /// `upload_file_is_a_valid_axum_handler`).
+    mod upload_route_answers_the_quota_refusals {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use async_trait::async_trait;
+        use axum::http::StatusCode;
+        use axum::Json;
+
+        use aegis_orchestrator_core::application::file_operations_service::FileOperationsService;
+        use aegis_orchestrator_core::domain::events::StorageEvent;
+        use aegis_orchestrator_core::domain::fsal::{AegisFSAL, EventPublisher};
+        use aegis_orchestrator_core::domain::repository::VolumeRepository;
+        use aegis_orchestrator_core::domain::storage::USAGE_UNREADABLE;
+        use aegis_orchestrator_core::domain::storage::{
+            DirEntry, FileAttributes, FileHandle, OpenMode, StorageError, StorageProvider,
+        };
+        use aegis_orchestrator_core::domain::tenant::TenantId;
+        use aegis_orchestrator_core::domain::volume::{
+            StorageClass, Volume, VolumeBackend, VolumeId, VolumeOwnership,
+        };
+        use aegis_orchestrator_core::infrastructure::repositories::{
+            InMemoryAgentRepository, InMemoryExecutionRepository, InMemoryVolumeRepository,
+        };
+        use aegis_orchestrator_core::infrastructure::storage::LocalHostStorageProvider;
+
+        use super::super::file_ops_error_response;
+
+        const OWNER: &str = "u-q87-route";
+        const ROUTE: &str = "POST /v1/volumes/{id}/files/upload";
+
+        struct NoEvents;
+
+        #[async_trait]
+        impl EventPublisher for NoEvents {
+            async fn publish_storage_event(&self, _: StorageEvent) {}
+        }
+
+        fn tenant() -> TenantId {
+            TenantId::for_consumer_user(OWNER).unwrap()
+        }
+
+        /// The host directory storage, whose usage reading fails when
+        /// `unreadable` (a filer that answers 500), and which creates a
+        /// directory that exists as the production store does.
+        struct Storage {
+            inner: LocalHostStorageProvider,
+            unreadable: bool,
+        }
+
+        #[async_trait]
+        impl StorageProvider for Storage {
+            async fn create_directory(&self, path: &str) -> Result<(), StorageError> {
+                match self.inner.create_directory(path).await {
+                    Err(StorageError::AlreadyExists(_)) => Ok(()),
+                    other => other,
+                }
+            }
+            async fn delete_directory(&self, path: &str) -> Result<(), StorageError> {
+                self.inner.delete_directory(path).await
+            }
+            async fn set_quota(&self, path: &str, bytes: u64) -> Result<(), StorageError> {
+                self.inner.set_quota(path, bytes).await
+            }
+            async fn get_usage(&self, path: &str) -> Result<u64, StorageError> {
+                if self.unreadable {
+                    return Err(StorageError::UsageUnreadable(
+                        "the stand-in filer answered HTTP 500".to_string(),
+                    ));
+                }
+                self.inner.get_usage(path).await
+            }
+            async fn health_check(&self) -> Result<(), StorageError> {
+                self.inner.health_check().await
+            }
+            async fn open_file(
+                &self,
+                path: &str,
+                mode: OpenMode,
+            ) -> Result<FileHandle, StorageError> {
+                self.inner.open_file(path, mode).await
+            }
+            async fn read_at(
+                &self,
+                handle: &FileHandle,
+                offset: u64,
+                length: usize,
+            ) -> Result<Vec<u8>, StorageError> {
+                self.inner.read_at(handle, offset, length).await
+            }
+            async fn write_at(
+                &self,
+                handle: &FileHandle,
+                offset: u64,
+                data: &[u8],
+            ) -> Result<usize, StorageError> {
+                self.inner.write_at(handle, offset, data).await
+            }
+            async fn close_file(&self, handle: &FileHandle) -> Result<(), StorageError> {
+                self.inner.close_file(handle).await
+            }
+            async fn stat(&self, path: &str) -> Result<FileAttributes, StorageError> {
+                self.inner.stat(path).await
+            }
+            async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>, StorageError> {
+                self.inner.readdir(path).await
+            }
+            async fn create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
+                self.inner.create_file(path, mode).await
+            }
+            async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
+                self.inner.delete_file(path).await
+            }
+            async fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
+                self.inner.rename(from, to).await
+            }
+        }
+
+        /// The upload route's answer to writing `data` at `path` in a
+        /// volume of `OWNER` whose quota is `size_limit_bytes`, and whether
+        /// the volume holds the file afterwards.
+        async fn upload(
+            size_limit_bytes: u64,
+            unreadable: bool,
+            path: &str,
+            data: &[u8],
+        ) -> (Result<(), (StatusCode, serde_json::Value)>, bool) {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let volumes = Arc::new(InMemoryVolumeRepository::new());
+            let id = VolumeId::new();
+            let mut volume = Volume::new(
+                "workspace".to_string(),
+                tenant(),
+                StorageClass::persistent(),
+                VolumeBackend::HostPath {
+                    path: PathBuf::from(format!("/hosts/{id}")),
+                },
+                size_limit_bytes,
+                VolumeOwnership::persistent(OWNER),
+            )
+            .unwrap();
+            volume.id = id;
+            volume.mark_available().unwrap();
+            volumes.save(&volume).await.unwrap();
+            let volume_root = root.join(format!("hosts/{id}"));
+            std::fs::create_dir_all(&volume_root).unwrap();
+            let fsal = Arc::new(AegisFSAL::new(
+                Arc::new(Storage {
+                    inner: LocalHostStorageProvider::new(&root).unwrap(),
+                    unreadable,
+                }),
+                volumes as Arc<dyn VolumeRepository>,
+                Arc::new(parking_lot::RwLock::new(HashMap::new())),
+                Arc::new(NoEvents),
+            ));
+            let service = FileOperationsService::new(
+                fsal,
+                Arc::new(InMemoryExecutionRepository::new()),
+                Arc::new(InMemoryAgentRepository::new()),
+            );
+
+            let answer = service
+                .write_file(&id, &tenant(), OWNER, path, data, 1024)
+                .await
+                .map_err(|e| {
+                    let (status, Json(body)) = file_ops_error_response(ROUTE, &id, e);
+                    (status, body)
+                });
+            let holds = volume_root.join(path.trim_start_matches('/')).exists();
+            (answer, holds)
+        }
+
+        #[tokio::test]
+        async fn a_write_past_the_volume_quota_is_answered_422_not_500() {
+            let (answer, holds) = upload(16, false, "/big.bin", &[7u8; 32]).await;
+
+            let (status, body) =
+                answer.expect_err("a 32-byte write to a 16-byte volume is refused");
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "a write past the volume's quota is not answered 422: {body}"
+            );
+            let message = body["error"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("quota exceeded"),
+                "the 422 does not say the quota was exceeded: {body}"
+            );
+            for leak in ["/hosts/", "http://", "aegis-storage"] {
+                assert!(!message.contains(leak), "the answer names {leak}: {body}");
+            }
+            assert!(!holds, "the refused write left its file in the volume");
+        }
+
+        #[tokio::test]
+        async fn a_write_whose_usage_cannot_be_read_is_answered_503_with_the_sentence() {
+            let (answer, holds) = upload(1024 * 1024, true, "/notes.txt", b"hello").await;
+
+            let (status, body) =
+                answer.expect_err("a write whose volume's usage cannot be read is refused");
+            assert_eq!(
+                (status, body),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({"error": USAGE_UNREADABLE})
+                ),
+                "an unreadable usage is not answered 503 with the sentence"
+            );
+            assert!(!holds, "the refused write left its file in the volume");
+        }
+
+        #[tokio::test]
+        async fn a_write_within_the_quota_is_admitted() {
+            let (answer, holds) = upload(16, false, "/small.txt", &[1u8; 10]).await;
+
+            assert_eq!(answer, Ok(()), "a 10-byte write to an empty 16-byte volume");
+            assert!(holds, "the admitted write is not in the volume");
+        }
     }
 }

@@ -92,6 +92,22 @@ pub enum FileOperationsError {
     /// A storage failure. Its text is the storage error's own and may name a
     /// storage root, a routed path or a filer URL: it is for the server's log,
     /// never an answer.
+    /// The write would take the volume past its quota (AEGIS ADR-079 SD2 and
+    /// SD5; aegis-architecture ITEM-87): the caller's own limit, not a
+    /// failure. Its text names byte counts only.
+    #[error(
+        "volume quota exceeded: requested {requested_bytes} bytes, available {available_bytes} bytes"
+    )]
+    QuotaExceeded {
+        requested_bytes: u64,
+        available_bytes: u64,
+    },
+    /// The volume's usage could not be read, so a write held to its quota is
+    /// refused, never admitted against a usage read as zero (ADR-079 clause
+    /// 8). Its text is the sentence; the cause it carries is for the
+    /// server's log, never an answer.
+    #[error("{}", crate::domain::storage::USAGE_UNREADABLE)]
+    UsageUnreadable(String),
     #[error("fsal error: {0}")]
     Fsal(String),
     #[error("repository error: {0}")]
@@ -108,6 +124,16 @@ impl From<FsalError> for FileOperationsError {
             }
             FsalError::Storage(StorageError::FileNotFound(p)) => FileOperationsError::NotFound(p),
             FsalError::Storage(StorageError::NotFound(p)) => FileOperationsError::NotFound(p),
+            FsalError::QuotaExceeded {
+                requested_bytes,
+                available_bytes,
+            } => FileOperationsError::QuotaExceeded {
+                requested_bytes,
+                available_bytes,
+            },
+            FsalError::Storage(StorageError::UsageUnreadable(cause)) => {
+                FileOperationsError::UsageUnreadable(cause)
+            }
             _ => FileOperationsError::Fsal(e.to_string()),
         }
     }

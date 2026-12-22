@@ -202,7 +202,7 @@ async fn a_write_to_a_volume_whose_usage_cannot_be_read_is_refused_with_the_sent
     let result = world.write("/notes.txt", b"hello").await;
 
     match result {
-        Err(FileOperationsError::Fsal(cause)) if cause.ends_with(USAGE_UNREADABLE) => {}
+        Err(e @ FileOperationsError::UsageUnreadable(_)) if e.to_string() == USAGE_UNREADABLE => {}
         other => panic!(
             "a write whose volume's usage could not be read was not refused with \
              \"{USAGE_UNREADABLE}\": {other:?}"
@@ -221,7 +221,7 @@ async fn a_write_past_the_volume_quota_is_refused() {
     let result = world.write("/big.bin", &[7u8; 32]).await;
 
     match result {
-        Err(FileOperationsError::Fsal(cause)) if cause.contains("quota exceeded") => {}
+        Err(FileOperationsError::QuotaExceeded { .. }) => {}
         other => panic!("a 32-byte write to a 16-byte volume was not refused: {other:?}"),
     }
     assert!(
@@ -241,7 +241,7 @@ async fn an_admitted_write_is_counted_against_the_quota() {
     let second = world.write("/b.txt", &[2u8; 10]).await;
 
     match second {
-        Err(FileOperationsError::Fsal(cause)) if cause.contains("quota exceeded") => {}
+        Err(FileOperationsError::QuotaExceeded { .. }) => {}
         other => panic!(
             "a second 10-byte write to a 16-byte volume holding 10 bytes was not refused: {other:?}"
         ),

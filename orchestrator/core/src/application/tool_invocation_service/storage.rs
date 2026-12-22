@@ -104,6 +104,15 @@ fn file_refusal(e: FileOperationsError, volume_id: &str, path: &str) -> SealSess
         FileOperationsError::FileTooLarge => {
             CallerAnswer::QuotaExceeded("The file is larger than your tier allows.".to_string())
         }
+        // The write would take the volume past its quota: the caller's own
+        // limit, with the byte counts (aegis-architecture ITEM-87).
+        FileOperationsError::QuotaExceeded { .. } => CallerAnswer::QuotaExceeded(e.to_string()),
+        // The volume's usage could not be read, so the write was refused
+        // (AEGIS ADR-079 clause 8): the storage the tool depends on did not
+        // answer, and the sentence goes to the log.
+        FileOperationsError::UsageUnreadable(_) => {
+            CallerAnswer::Internal(InternalFailure::Upstream)
+        }
         FileOperationsError::InvalidPath(_)
         | FileOperationsError::NotADirectory(_)
         | FileOperationsError::IsDirectory(_) => CallerAnswer::InvalidArguments(format!(
