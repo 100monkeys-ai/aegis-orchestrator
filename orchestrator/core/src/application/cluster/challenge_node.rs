@@ -341,6 +341,25 @@ mod tests {
             *self.challenge.lock().unwrap() = None;
             Ok(())
         }
+        async fn delete_expired_challenges(&self) -> anyhow::Result<u64> {
+            let mut slot = self.challenge.lock().unwrap();
+            if slot.as_ref().is_some_and(|c| c.is_expired()) {
+                *slot = None;
+                return Ok(1);
+            }
+            Ok(0)
+        }
+        async fn count_pending_challenges(
+            &self,
+            node_id: &NodeId,
+        ) -> anyhow::Result<crate::domain::cluster::PendingChallengeCounts> {
+            let slot = self.challenge.lock().unwrap();
+            let live = slot.as_ref().filter(|c| !c.is_expired());
+            Ok(crate::domain::cluster::PendingChallengeCounts {
+                for_node: u64::from(live.is_some_and(|c| &c.node_id == node_id)),
+                total: u64::from(live.is_some()),
+            })
+        }
     }
 
     /// `NodeClusterRepository` accepting all upserts.

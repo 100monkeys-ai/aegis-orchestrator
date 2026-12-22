@@ -387,6 +387,41 @@ impl NodeChallengeRepository for PgNodeChallengeRepository {
             .await?;
         Ok(())
     }
+
+    async fn delete_expired_challenges(&self) -> anyhow::Result<u64> {
+        let result = sqlx::query(
+            r#"
+            DELETE FROM node_challenges
+            WHERE created_at < NOW() - INTERVAL '5 minutes'
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    async fn count_pending_challenges(
+        &self,
+        node_id: &NodeId,
+    ) -> anyhow::Result<crate::domain::cluster::PendingChallengeCounts> {
+        let row = sqlx::query(
+            r#"
+            SELECT COUNT(*) FILTER (WHERE node_id = $1) AS for_node,
+                   COUNT(*) AS total
+            FROM node_challenges
+            WHERE created_at >= NOW() - INTERVAL '5 minutes'
+            "#,
+        )
+        .bind(node_id.0)
+        .fetch_one(&self.pool)
+        .await?;
+        let for_node: i64 = row.get("for_node");
+        let total: i64 = row.get("total");
+        Ok(crate::domain::cluster::PendingChallengeCounts {
+            for_node: for_node.max(0) as u64,
+            total: total.max(0) as u64,
+        })
+    }
 }
 
 pub struct PgStimulusIdempotencyRepository {

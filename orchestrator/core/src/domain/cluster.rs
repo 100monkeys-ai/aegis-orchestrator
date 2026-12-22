@@ -586,11 +586,40 @@ impl NodeChallenge {
     }
 }
 
+/// Most unredeemed, unexpired Edge challenges one `node_id` may hold
+/// (ITEM-23). `AttestNode` is unauthenticated for the Edge role, so without a
+/// cap every call grows `node_challenges`. Five matches the five attestations
+/// a minute ADR-059 §2.2 allows a caller; a daemon redeems its challenge on
+/// `ChallengeNode` within seconds of receiving it.
+pub const MAX_PENDING_EDGE_CHALLENGES_PER_NODE: u64 = 5;
+
+/// Most unredeemed, unexpired challenges held in total (ITEM-23). A flood
+/// spread over fresh `node_id`s defeats the per-node cap alone; this bound
+/// keeps the table finite, at the cost of refusing Edge attestation while a
+/// flood holds it full (daemons re-attest with backoff, ADR-117).
+pub const MAX_PENDING_CHALLENGES_TOTAL: u64 = 10_000;
+
+/// Unredeemed, unexpired challenges, counted for the caps above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PendingChallengeCounts {
+    /// Challenges held for the attesting `node_id`.
+    pub for_node: u64,
+    /// Challenges held for every node.
+    pub total: u64,
+}
+
 #[async_trait::async_trait]
 pub trait NodeChallengeRepository: Send + Sync {
     async fn save_challenge(&self, challenge: &NodeChallenge) -> anyhow::Result<()>;
     async fn get_challenge(&self, challenge_id: &Uuid) -> anyhow::Result<Option<NodeChallenge>>;
     async fn delete_challenge(&self, challenge_id: &Uuid) -> anyhow::Result<()>;
+    /// Delete every challenge past its TTL; answers how many were deleted.
+    async fn delete_expired_challenges(&self) -> anyhow::Result<u64>;
+    /// Count the unexpired challenges held for `node_id` and in total.
+    async fn count_pending_challenges(
+        &self,
+        node_id: &NodeId,
+    ) -> anyhow::Result<PendingChallengeCounts>;
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

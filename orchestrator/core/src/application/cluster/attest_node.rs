@@ -8,6 +8,11 @@ use crate::domain::cluster::{
 use anyhow::{anyhow, Result};
 use std::sync::Arc;
 
+/// Prefix of the error `AttestNode` answers when the caps on unredeemed
+/// challenges refuse a call (ITEM-23); the gRPC layer maps it to
+/// `ResourceExhausted`.
+pub const CHALLENGE_CAP_REFUSAL: &str = "Attestation refused: too many unredeemed challenges";
+
 pub struct AttestNodeRequest {
     pub node_id: NodeId,
     pub role: NodeRole,
@@ -80,6 +85,30 @@ impl AttestNodeUseCase {
             }
         }
 
+        // ITEM-23 (ADR-059 §2.2): expired challenges were deleted only when
+        // `ChallengeNode` read one, so a caller who never redeems left every
+        // row behind. Sweep them, then bound what an unauthenticated Edge
+        // caller can make the controller store.
+        self.challenge_repo.delete_expired_challenges().await?;
+        if req.role == NodeRole::Edge {
+            use crate::domain::cluster::{
+                MAX_PENDING_CHALLENGES_TOTAL, MAX_PENDING_EDGE_CHALLENGES_PER_NODE,
+            };
+            let pending = self
+                .challenge_repo
+                .count_pending_challenges(&req.node_id)
+                .await?;
+            if pending.for_node >= MAX_PENDING_EDGE_CHALLENGES_PER_NODE
+                || pending.total >= MAX_PENDING_CHALLENGES_TOTAL
+            {
+                return Err(anyhow!(
+                    "{CHALLENGE_CAP_REFUSAL}: {} for this node, {} in total",
+                    pending.for_node,
+                    pending.total
+                ));
+            }
+        }
+
         let mut nonce = Vec::with_capacity(32);
         nonce.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
         nonce.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
@@ -136,6 +165,23 @@ mod tests {
         async fn delete_challenge(&self, challenge_id: &Uuid) -> anyhow::Result<()> {
             self.saved.lock().remove(challenge_id);
             Ok(())
+        }
+        async fn delete_expired_challenges(&self) -> anyhow::Result<u64> {
+            let mut saved = self.saved.lock();
+            let before = saved.len();
+            saved.retain(|_, c| !c.is_expired());
+            Ok((before - saved.len()) as u64)
+        }
+        async fn count_pending_challenges(
+            &self,
+            node_id: &NodeId,
+        ) -> anyhow::Result<crate::domain::cluster::PendingChallengeCounts> {
+            let saved = self.saved.lock();
+            let live = saved.values().filter(|c| !c.is_expired());
+            Ok(crate::domain::cluster::PendingChallengeCounts {
+                for_node: live.clone().filter(|c| &c.node_id == node_id).count() as u64,
+                total: live.count() as u64,
+            })
         }
     }
 
@@ -291,5 +337,124 @@ mod tests {
             .await
             .expect_err("replay must be rejected");
         assert!(format!("{err}").contains("already redeemed"));
+    }
+
+    fn edge_req(node_id: NodeId) -> AttestNodeRequest {
+        AttestNodeRequest {
+            node_id,
+            role: NodeRole::Edge,
+            public_key: vec![2u8; 32],
+            capabilities: caps(),
+            grpc_address: String::new(),
+            enrolment_token: String::new(),
+        }
+    }
+
+    fn edge_use_case() -> (Arc<InMemoryChallengeRepo>, AttestNodeUseCase) {
+        let challenge_repo = Arc::new(InMemoryChallengeRepo {
+            saved: Mutex::new(HashMap::new()),
+        });
+        let enrolment_repo = Arc::new(InMemoryEnrolmentRepo {
+            bound_node: NodeId(Uuid::new_v4()),
+            redeemed_tokens: Mutex::new(Default::default()),
+        });
+        let uc = AttestNodeUseCase::new(challenge_repo.clone(), enrolment_repo);
+        (challenge_repo, uc)
+    }
+
+    fn stored_edge_challenge(
+        node_id: NodeId,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> NodeChallenge {
+        NodeChallenge {
+            challenge_id: Uuid::new_v4(),
+            node_id,
+            nonce: vec![0u8; 32],
+            public_key: vec![2u8; 32],
+            role: NodeRole::Edge,
+            capabilities: caps(),
+            grpc_address: String::new(),
+            created_at,
+        }
+    }
+
+    /// ITEM-23 (ADR-059 §2.2): `AttestNode` is unauthenticated for the Edge
+    /// role and every call persisted a challenge row, so one caller could
+    /// grow `node_challenges` without bound. Past the per-node cap of
+    /// unredeemed challenges the call is refused and persists nothing.
+    #[tokio::test]
+    async fn attest_node_refuses_edge_challenge_past_per_node_cap() {
+        let (repo, uc) = edge_use_case();
+        let node = NodeId(Uuid::new_v4());
+        for i in 0..5 {
+            uc.execute(edge_req(node))
+                .await
+                .unwrap_or_else(|e| panic!("attest {} within the cap must succeed: {e}", i + 1));
+        }
+        let err = uc
+            .execute(edge_req(node))
+            .await
+            .expect_err("a sixth unredeemed Edge challenge for one node must be refused");
+        assert!(
+            format!("{err}").contains("too many unredeemed challenges"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            repo.saved.lock().len(),
+            5,
+            "a refused attest must not persist a challenge"
+        );
+    }
+
+    /// ITEM-23: a flood spread over fresh `node_id`s defeats a per-node cap
+    /// alone, so the number of unredeemed challenges is also capped in total.
+    #[tokio::test]
+    async fn attest_node_refuses_edge_challenge_past_global_cap() {
+        let (repo, uc) = edge_use_case();
+        let now = chrono::Utc::now();
+        {
+            let mut saved = repo.saved.lock();
+            for _ in 0..10_000 {
+                let c = stored_edge_challenge(NodeId(Uuid::new_v4()), now);
+                saved.insert(c.challenge_id, c);
+            }
+        }
+        let err = uc
+            .execute(edge_req(NodeId(Uuid::new_v4())))
+            .await
+            .expect_err("an Edge attest past the global cap must be refused");
+        assert!(
+            format!("{err}").contains("too many unredeemed challenges"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            repo.saved.lock().len(),
+            10_000,
+            "a refused attest must not persist a challenge"
+        );
+    }
+
+    /// ITEM-23: expired challenges were deleted only when `ChallengeNode`
+    /// ran, so a caller who never redeemed left every row behind. AttestNode
+    /// now sweeps them, and an expired challenge does not count against the
+    /// cap.
+    #[tokio::test]
+    async fn attest_node_sweeps_expired_challenges() {
+        let (repo, uc) = edge_use_case();
+        let node = NodeId(Uuid::new_v4());
+        let stale = chrono::Utc::now() - chrono::Duration::minutes(10);
+        {
+            let mut saved = repo.saved.lock();
+            for _ in 0..5 {
+                let c = stored_edge_challenge(node, stale);
+                saved.insert(c.challenge_id, c);
+            }
+        }
+        uc.execute(edge_req(node))
+            .await
+            .expect("expired challenges must not count against the cap");
+        let saved = repo.saved.lock();
+        assert_eq!(saved.len(), 1, "expired challenges must be swept");
+        assert!(saved.values().all(|c| !c.is_expired()));
     }
 }

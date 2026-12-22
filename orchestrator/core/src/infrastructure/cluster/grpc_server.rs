@@ -392,6 +392,9 @@ impl NodeClusterService for NodeClusterServiceHandler {
                 let msg = e.to_string();
                 if msg.starts_with("Cluster admission denied") {
                     Status::permission_denied(msg)
+                } else if msg.starts_with(crate::application::cluster::CHALLENGE_CAP_REFUSAL) {
+                    // ITEM-23: the caps on unredeemed challenges refused it.
+                    Status::resource_exhausted(msg)
                 } else {
                     Status::internal(msg)
                 }

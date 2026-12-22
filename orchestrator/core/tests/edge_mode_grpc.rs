@@ -889,6 +889,15 @@ mod prod_handler_stubs {
         async fn delete_challenge(&self, _id: &uuid::Uuid) -> anyhow::Result<()> {
             unimplemented!("test stub")
         }
+        async fn delete_expired_challenges(&self) -> anyhow::Result<u64> {
+            unimplemented!("test stub")
+        }
+        async fn count_pending_challenges(
+            &self,
+            _node_id: &NodeId,
+        ) -> anyhow::Result<aegis_orchestrator_core::domain::cluster::PendingChallengeCounts> {
+            unimplemented!("test stub")
+        }
     }
 
     pub struct NoOpEnrolmentTokenRepo;
@@ -1674,6 +1683,23 @@ mod node_role_mapping_stubs {
             self.saved.lock().remove(challenge_id);
             Ok(())
         }
+        async fn delete_expired_challenges(&self) -> anyhow::Result<u64> {
+            let mut saved = self.saved.lock();
+            let before = saved.len();
+            saved.retain(|_, c| !c.is_expired());
+            Ok((before - saved.len()) as u64)
+        }
+        async fn count_pending_challenges(
+            &self,
+            node_id: &NodeId,
+        ) -> anyhow::Result<aegis_orchestrator_core::domain::cluster::PendingChallengeCounts> {
+            let saved = self.saved.lock();
+            let live = saved.values().filter(|c| !c.is_expired());
+            Ok(aegis_orchestrator_core::domain::cluster::PendingChallengeCounts {
+                for_node: live.clone().filter(|c| &c.node_id == node_id).count() as u64,
+                total: live.count() as u64,
+            })
+        }
     }
 
     /// In-memory enrolment-token repo. Only the AttestNode Worker-path test
@@ -1874,6 +1900,50 @@ async fn attest_node_accepts_edge_role_without_enrolment_token() {
     assert!(
         !challenge_repo.saved.lock().is_empty(),
         "AttestNode must persist a challenge for Edge role"
+    );
+}
+
+/// ITEM-23 (ADR-059 §2.2): `AttestNode` is public and unauthenticated for
+/// the Edge role. Past the per-node cap of unredeemed challenges it must
+/// answer `ResourceExhausted` (not `Internal`) and persist no row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attest_node_edge_past_challenge_cap_is_resource_exhausted() {
+    let (url, _shutdown, challenge_repo) = spawn_attest_server().await;
+    let channel = tonic::transport::Channel::from_shared(url)
+        .unwrap()
+        .connect()
+        .await
+        .expect("connect to in-process server");
+    let mut client = NodeClusterServiceClient::new(channel);
+
+    let node_id = NodeId::new();
+    let req = || AttestNodeRequest {
+        node_id: node_id.0.to_string(),
+        role: ProtoNodeRole::Edge as i32,
+        public_key: vec![0u8; 32],
+        capabilities: Some(ProtoNodeCapabilities::default()),
+        grpc_address: String::new(),
+        enrolment_token: String::new(),
+    };
+    for i in 0..5 {
+        client
+            .attest_node(tonic::Request::new(req()))
+            .await
+            .unwrap_or_else(|s| panic!("attest {} within the cap must succeed: {s}", i + 1));
+    }
+    let status = client
+        .attest_node(tonic::Request::new(req()))
+        .await
+        .expect_err("a sixth unredeemed Edge challenge for one node must be refused");
+    assert_eq!(
+        status.code(),
+        tonic::Code::ResourceExhausted,
+        "unexpected status: {status}"
+    );
+    assert_eq!(
+        challenge_repo.saved.lock().len(),
+        5,
+        "a refused attest must not persist a challenge"
     );
 }
 
