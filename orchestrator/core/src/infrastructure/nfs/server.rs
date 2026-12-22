@@ -1160,6 +1160,13 @@ fn set_mode_status(e: &crate::domain::fsal::FsalError) -> nfsserve::nfs::nfsstat
     }
 }
 
+/// The address the NFS gateway listens on, for `port`: the loopback only
+/// (ADR-059 §4.27, zaru ITEM-1481). The gateway authorises by the handle a
+/// client presents, so it must not be reachable from the mesh or the VPC.
+fn nfs_bind_address(port: u16) -> String {
+    format!("127.0.0.1:{port}")
+}
+
 /// NFS Server
 ///
 /// Manages NFSv3 TCP server lifecycle.
@@ -1201,7 +1208,7 @@ impl NfsServer {
         let adapter = AegisFsalAdapter::new(self.fsal.clone(), self.volume_registry.clone());
 
         // Create NFS TCP listener and spawn server task
-        let bind_address = format!("0.0.0.0:{}", self.bind_port);
+        let bind_address = nfs_bind_address(self.bind_port);
         let nfs_listener = NFSTcpListener::bind(&bind_address, adapter)
             .await
             .map_err(|e| NfsServerError::BindFailed {
@@ -1260,6 +1267,19 @@ impl NfsServer {
 #[cfg(test)]
 mod tests {
     // Future tests will use specific imports as needed
+
+    /// zaru ITEM-1481 (ADR-059 §4.27): the gateway listens on the loopback
+    /// only. On every address, any client on the mesh or the VPC could look up
+    /// a registered volume by id and act as the execution that registered it.
+    #[test]
+    fn the_nfs_gateway_listens_on_the_loopback_only() {
+        let address: std::net::SocketAddr = super::nfs_bind_address(2049).parse().unwrap();
+        assert!(
+            address.ip().is_loopback(),
+            "the NFS gateway binds {address}"
+        );
+        assert_eq!(address.port(), 2049);
+    }
 
     /// zaru ITEM-1481: a directory entry's fileid is the handle of that path
     /// for this execution and volume (ADR-036 FileHandle authorization). It
