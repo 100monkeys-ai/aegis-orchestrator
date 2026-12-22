@@ -5954,6 +5954,194 @@ async fn aegis_workflow_search_rejects_cross_tenant_args() {
     );
 }
 
+/// AEGIS ITEM-81: an index that answers the caller's resource, another
+/// tenant's resource and a platform template — what Cortex answered when a
+/// status or label filter dropped its tenant condition. The search tools must
+/// answer only the caller's tenant, and platform templates only when asked.
+struct MixedTenantIndex {
+    caller: String,
+}
+
+impl MixedTenantIndex {
+    fn response(
+        &self,
+        kind: crate::domain::discovery::DiscoveryResourceKind,
+    ) -> crate::domain::discovery::DiscoveryResponse {
+        let result = |id: &str, tenant: &str, is_platform_template: bool| {
+            crate::domain::discovery::DiscoveryResult {
+                resource_id: id.to_string(),
+                kind,
+                name: id.to_string(),
+                version: "1.0.0".to_string(),
+                description: String::new(),
+                labels: std::collections::HashMap::new(),
+                similarity_score: 0.9,
+                relevance_score: 0.9,
+                tenant_id: tenant.to_string(),
+                updated_at: chrono::Utc::now(),
+                is_platform_template,
+                input_schema: None,
+            }
+        };
+        crate::domain::discovery::DiscoveryResponse {
+            results: vec![
+                result("own-resource", self.caller.as_str(), false),
+                result("foreign-resource", "u-other-user-sub", false),
+                result("platform-template", "platform", true),
+            ],
+            total_indexed: 3,
+            query_time_ms: 1,
+            search_mode: crate::domain::discovery::SearchMode::Semantic,
+        }
+    }
+}
+
+#[async_trait]
+impl crate::application::discovery_service::DiscoveryService for MixedTenantIndex {
+    async fn search_agents(
+        &self,
+        _tenant_id: &TenantId,
+        _tier: &crate::domain::iam::ZaruTier,
+        _query: crate::domain::discovery::DiscoveryQuery,
+    ) -> anyhow::Result<crate::domain::discovery::DiscoveryResponse> {
+        Ok(self.response(crate::domain::discovery::DiscoveryResourceKind::Agent))
+    }
+
+    async fn search_workflows(
+        &self,
+        _tenant_id: &TenantId,
+        _tier: &crate::domain::iam::ZaruTier,
+        _query: crate::domain::discovery::DiscoveryQuery,
+    ) -> anyhow::Result<crate::domain::discovery::DiscoveryResponse> {
+        Ok(self.response(crate::domain::discovery::DiscoveryResourceKind::Workflow))
+    }
+
+    async fn find_similar_agents(
+        &self,
+        _tenant_id: &TenantId,
+        _description: &str,
+        _threshold: f64,
+    ) -> anyhow::Result<Vec<crate::domain::discovery::DiscoveryResult>> {
+        Ok(vec![])
+    }
+
+    async fn find_similar_workflows(
+        &self,
+        _tenant_id: &TenantId,
+        _description: &str,
+        _threshold: f64,
+    ) -> anyhow::Result<Vec<crate::domain::discovery::DiscoveryResult>> {
+        Ok(vec![])
+    }
+}
+
+fn discovery_search_context() -> SecurityContext {
+    SecurityContext {
+        name: "zaru-free".to_string(),
+        description: String::new(),
+        capabilities: vec![],
+        deny_list: vec![],
+        metadata: crate::domain::security_context::SecurityContextMetadata {
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            version: 1,
+        },
+    }
+}
+
+/// Run one search tool for consumer `user-a-sub` over [`MixedTenantIndex`] and
+/// answer the ids it returned, in order.
+async fn discovery_search_ids(tool: &str, mut args: serde_json::Value) -> Vec<String> {
+    let tenant_a = TenantId::for_consumer_user("user-a-sub").unwrap();
+    let service = build_minimal_tool_invocation_service().with_discovery_service(Arc::new(
+        MixedTenantIndex {
+            caller: tenant_a.as_str().to_string(),
+        },
+    ));
+    let scope = consumer_tenant_scope(tenant_a);
+    let context = discovery_search_context();
+    let (result, id_key) = match tool {
+        "aegis.agent.search" => (
+            service
+                .invoke_aegis_agent_search_tool(&mut args, &context, None, &scope)
+                .await,
+            "agent_id",
+        ),
+        "aegis.workflow.search" => (
+            service
+                .invoke_aegis_workflow_search_tool(&mut args, &context, None, &scope)
+                .await,
+            "workflow_id",
+        ),
+        other => panic!("no search tool {other}"),
+    };
+    let ToolInvocationResult::Direct(payload) = result.expect("the search answers") else {
+        panic!("{tool} must answer directly");
+    };
+    payload["results"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|r| r[id_key].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn aegis_agent_search_with_status_and_no_templates_answers_only_the_callers_tenant() {
+    let ids = discovery_search_ids(
+        "aegis.agent.search",
+        serde_json::json!({
+            "query": "anything",
+            "include_platform_templates": false,
+            "status": "active",
+            "labels": { "team": "x" },
+        }),
+    )
+    .await;
+    assert_eq!(ids, vec!["own-resource".to_string()]);
+}
+
+#[tokio::test]
+async fn aegis_agent_search_with_templates_answers_the_callers_tenant_and_templates() {
+    let ids = discovery_search_ids(
+        "aegis.agent.search",
+        serde_json::json!({ "query": "anything", "status": "active" }),
+    )
+    .await;
+    assert_eq!(
+        ids,
+        vec!["own-resource".to_string(), "platform-template".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn aegis_workflow_search_with_labels_and_no_templates_answers_only_the_callers_tenant() {
+    let ids = discovery_search_ids(
+        "aegis.workflow.search",
+        serde_json::json!({
+            "query": "anything",
+            "include_platform_templates": false,
+            "labels": { "team": "x" },
+        }),
+    )
+    .await;
+    assert_eq!(ids, vec!["own-resource".to_string()]);
+}
+
+#[tokio::test]
+async fn aegis_workflow_search_with_templates_answers_the_callers_tenant_and_templates() {
+    let ids = discovery_search_ids(
+        "aegis.workflow.search",
+        serde_json::json!({ "query": "anything", "labels": { "team": "x" } }),
+    )
+    .await;
+    assert_eq!(
+        ids,
+        vec!["own-resource".to_string(), "platform-template".to_string()]
+    );
+}
+
 // =============================================================================
 // Regression tests — residual tenant-isolation leaks closed alongside ADR-097
 // follow-up. Each test corresponds to one of the five leaks in

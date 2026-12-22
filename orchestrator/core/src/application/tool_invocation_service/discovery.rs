@@ -9,6 +9,20 @@
 
 use super::*;
 
+/// AEGIS ITEM-81, defence in depth: a search answers only the caller's own
+/// resources, and platform templates only when the caller asked for them,
+/// whatever the index returned. The index is asked for exactly this scope
+/// (DEC-75 CLAUSE-698); this holds the line if a filter there ever drops it.
+fn retain_caller_scope(
+    results: &mut Vec<crate::domain::discovery::DiscoveryResult>,
+    caller_tenant: &str,
+    include_platform_templates: bool,
+) {
+    results.retain(|r| {
+        r.tenant_id == caller_tenant || (include_platform_templates && r.is_platform_template)
+    });
+}
+
 impl ToolInvocationService {
     pub(super) async fn invoke_aegis_agent_search_tool(
         &self,
@@ -79,10 +93,11 @@ impl ToolInvocationService {
         let tier = super::caller_tier(caller_identity, security_context)
             .unwrap_or(crate::domain::iam::ZaruTier::Enterprise);
 
-        let response = discovery
+        let mut response = discovery
             .search_agents(&tenant_id, &tier, query)
             .await
             .map_err(|e| SealSessionError::InternalError(format!("Agent search failed: {e}")))?;
+        retain_caller_scope(&mut response.results, tenant_id.as_str(), include_templates);
 
         let mut results: Vec<serde_json::Value> = response
             .results
@@ -204,10 +219,11 @@ impl ToolInvocationService {
         let tier = super::caller_tier(caller_identity, security_context)
             .unwrap_or(crate::domain::iam::ZaruTier::Enterprise);
 
-        let response = discovery
+        let mut response = discovery
             .search_workflows(&tenant_id, &tier, query)
             .await
             .map_err(|e| SealSessionError::InternalError(format!("Workflow search failed: {e}")))?;
+        retain_caller_scope(&mut response.results, tenant_id.as_str(), include_templates);
 
         let results: Vec<serde_json::Value> = response
             .results
