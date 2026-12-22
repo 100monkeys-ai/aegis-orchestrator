@@ -127,6 +127,19 @@ const MAX_JWKS_STALENESS_SECS: u64 = 3600;
 /// teams' realms (`team-{team slug}`, `create_team_realm`).
 const REALM_FAMILY_PREFIXES: &[&str] = &["tenant-", "team-"];
 
+/// The aegis-system realm clients whose tokens, carrying no `aegis_role`,
+/// stand as service accounts (ADR-100; ITEM-1471). These are the platform's
+/// own confidential clients with service accounts enabled
+/// (aegis-platform-deployment `scripts/bootstrap-keycloak.sh`). A token of
+/// any other client of the realm (`zaru-client-system`, `aegis-cli`, a
+/// third party) without `aegis_role` is refused rather than given a service
+/// account's power to name any tenant.
+const SERVICE_ACCOUNT_CLIENTS: &[&str] = &[
+    "aegis-orchestrator",
+    "aegis-temporal-worker",
+    "relay-coordinator",
+];
+
 /// Every realm whose name is `prefix` followed by a tenant slug, on one
 /// Keycloak: a `spec.iam.realms` entry whose slug is `tenant-*` or `team-*`,
 /// whose `issuer_url` and `jwks_uri` hold the `*` where the realm's name
@@ -638,10 +651,17 @@ impl StandardIamService {
                             },
                         )?;
                         Ok(IdentityKind::Operator { aegis_role: role })
-                    } else {
-                        // No role claim — this is a service account
+                    } else if SERVICE_ACCOUNT_CLIENTS.contains(&client_id.as_str()) {
+                        // No role claim, and one of the platform's own
+                        // service-account clients: a service account.
                         Ok(IdentityKind::ServiceAccount {
                             client_id: client_id.clone(),
+                        })
+                    } else {
+                        // No role claim from any other client: neither an
+                        // operator nor a service account (ITEM-1471).
+                        Err(IamError::MissingClaim {
+                            claim: self.claims_config.aegis_role.clone(),
                         })
                     }
                 } else {
@@ -1421,6 +1441,54 @@ mod tests {
             email: None,
             azp: None,
             extra: extra_map,
+        }
+    }
+
+    fn system_realm() -> IdentityRealm {
+        IdentityRealm {
+            realm_slug: "aegis-system".to_string(),
+            issuer_url: "https://auth.example.com/realms/aegis-system".to_string(),
+            jwks_uri: "https://auth.example.com/realms/aegis-system/protocol/openid-connect/certs"
+                .to_string(),
+            audience: "aegis-orchestrator".to_string(),
+            realm_kind: RealmKind::System,
+        }
+    }
+
+    fn system_claims_from(azp: &str) -> KeycloakClaims {
+        let mut claims = make_claims("4b7c3c1e-0000-4000-8000-000000000001", serde_json::json!({}));
+        claims.iss = "https://auth.example.com/realms/aegis-system".to_string();
+        claims.azp = Some(azp.to_string());
+        claims
+    }
+
+    /// Regression (ITEM-1471, ADR-100 Update 2026-12-22): an aegis-system
+    /// token with `azp` and no `aegis_role` was classed a service account
+    /// whatever its client, so a system-realm person signing in through
+    /// `zaru-client-system` or `aegis-cli`, or any other client of the
+    /// realm, could name any tenant by `X-Tenant-Id`. Only the platform's
+    /// own service-account clients are service accounts.
+    #[test]
+    fn system_token_without_role_from_a_non_service_client_is_not_a_service_account() {
+        let service = make_test_service();
+        for azp in ["zaru-client-system", "aegis-cli", "some-third-party-client"] {
+            let kind = service.resolve_identity_kind(&system_claims_from(azp), &system_realm());
+            assert!(
+                !matches!(kind, Ok(IdentityKind::ServiceAccount { .. })),
+                "azp '{azp}' without aegis_role must not be classed a service account, got {kind:?}"
+            );
+            assert!(kind.is_err(), "azp '{azp}' without aegis_role must be refused");
+        }
+    }
+
+    #[test]
+    fn platform_service_account_clients_are_still_service_accounts() {
+        let service = make_test_service();
+        for azp in ["aegis-orchestrator", "aegis-temporal-worker", "relay-coordinator"] {
+            match service.resolve_identity_kind(&system_claims_from(azp), &system_realm()) {
+                Ok(IdentityKind::ServiceAccount { client_id }) => assert_eq!(client_id, azp),
+                other => panic!("azp '{azp}' must stay a service account, got {other:?}"),
+            }
         }
     }
 
