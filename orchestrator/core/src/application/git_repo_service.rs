@@ -53,6 +53,7 @@ use crate::application::git_clone_executor::{
     GIT_STEP_TIMEOUT, PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
 };
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key};
+use crate::application::person_tier::PersonTiers;
 use crate::application::user_volume_service::{
     clone_volume_size_for_tier, UserVolumeError, UserVolumeService, CLONE_VOLUME_NAME_PREFIX,
 };
@@ -418,6 +419,11 @@ pub struct GitRepoService {
     /// Answers a run's person's name and email (AEGIS ADR-136 G5d). Absent,
     /// a run's commits carry the platform's author.
     person_profiles: Option<Arc<dyn PersonProfiles>>,
+    /// Reads a binding owner's tier when a webhook for it arrives (ADR-081
+    /// SD6; DEC-81 "A person's limits are their plan's"), so a binding made
+    /// on Pro refreshes by webhook no more once its owner is on Free. The
+    /// daemon always sets it; absent, a webhook is not tier-checked.
+    person_tiers: Option<Arc<dyn PersonTiers>>,
     event_bus: Arc<EventBus>,
     /// Orchestrator identifier used in [`AccessContext`] audit rows.
     orchestrator_id: String,
@@ -465,6 +471,7 @@ impl GitRepoService {
             credential_repo: None,
             access_tokens: None,
             person_profiles: None,
+            person_tiers: None,
             event_bus,
             orchestrator_id: "git-repo-service".to_string(),
             run_holds: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -557,6 +564,15 @@ impl GitRepoService {
     /// G5d).
     pub fn with_person_profiles(mut self, profiles: Arc<dyn PersonProfiles>) -> Self {
         self.person_profiles = Some(profiles);
+        self
+    }
+
+    /// Inject the reader of a person's tier, which a webhook consults for
+    /// its binding's owner when it arrives (ADR-081 SD6). The daemon gives
+    /// it the database reader, never a cached one (DEC-81: only the REST
+    /// auth path caches a tier).
+    pub fn with_person_tiers(mut self, tiers: Arc<dyn PersonTiers>) -> Self {
+        self.person_tiers = Some(tiers);
         self
     }
 
@@ -1756,6 +1772,11 @@ impl GitRepoService {
             return Ok(());
         }
 
+        // Webhook refresh is a feature of the owner's tier as it stands now,
+        // not of the tier the binding was made under (ADR-081 SD6; DEC-81
+        // "A person's limits are their plan's"; aegis-architecture ITEM-98).
+        self.refuse_webhook_beyond_owner_tier(&binding).await?;
+
         // Emit WebhookReceived event.
         let source = match auth.provider {
             WebhookProvider::GitHub => "github",
@@ -1772,6 +1793,50 @@ impl GitRepoService {
         self.drain_and_publish(&mut binding);
 
         self.refresh_in_own_task(binding).await
+    }
+
+    /// Refuse a webhook refresh of `binding` when its owner's tier, read
+    /// now, does not include webhook refresh: a binding made on Pro whose
+    /// owner is on Free answers [`GitRepoError::TierFeatureNotIncluded`] and
+    /// is not refreshed. The owner is the binding's volume's.
+    async fn refuse_webhook_beyond_owner_tier(
+        &self,
+        binding: &GitRepoBinding,
+    ) -> Result<(), GitRepoError> {
+        let Some(tiers) = &self.person_tiers else {
+            return Ok(());
+        };
+        let volume = match self
+            .volume_service
+            .volume_repo
+            .find_by_id(binding.volume_id)
+            .await
+        {
+            Ok(Some(v)) => v,
+            _ => {
+                return Err(GitRepoError::VolumeProvisioningFailed(format!(
+                    "volume {} not found for binding {}",
+                    binding.volume_id, binding.id
+                )));
+            }
+        };
+        let Some(owner) = volume_owner(&volume) else {
+            return Err(GitRepoError::Internal(format!(
+                "the volume of binding {} has no owner",
+                binding.id
+            )));
+        };
+        let tier = tiers
+            .tier_of(owner)
+            .await
+            .map_err(|e| GitRepoError::Internal(e.to_string()))?;
+        if !GitRepoTierLimits::for_tier(tier).auto_refresh {
+            info!(binding_id = %binding.id, "webhook refused: the owner's tier does not include webhook refresh");
+            return Err(GitRepoError::TierFeatureNotIncluded {
+                feature: "webhook refresh",
+            });
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------

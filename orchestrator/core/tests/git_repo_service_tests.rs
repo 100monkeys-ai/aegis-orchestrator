@@ -29,6 +29,7 @@ use aegis_orchestrator_core::application::git_clone_executor::{
 use aegis_orchestrator_core::application::git_repo_service::{
     CreateGitRepoCommand, GitRepoError, GitRepoService, OAuthAccessTokens,
 };
+use aegis_orchestrator_core::application::person_tier::{PersonTierError, PersonTiers};
 use aegis_orchestrator_core::application::user_volume_service::UserVolumeService;
 use aegis_orchestrator_core::application::volume_manager::VolumeService;
 use aegis_orchestrator_core::domain::credential::{
@@ -352,15 +353,17 @@ fn stub_storage_provider() -> Arc<dyn aegis_orchestrator_core::domain::storage::
 }
 
 fn build_fixture() -> Fixture {
-    build_fixture_with(Arc::new(TestSecretStore::new()), None, None)
+    build_fixture_with(Arc::new(TestSecretStore::new()), None, None, None)
 }
 
 /// The fixture with a credential-binding repository, an access-token
-/// reader and the secret store the service reads credentials from.
+/// reader, the secret store the service reads credentials from and the
+/// reader of a person's tier a webhook consults.
 fn build_fixture_with(
     store: Arc<TestSecretStore>,
     credentials: Option<Arc<Bindings>>,
     tokens: Option<Arc<dyn OAuthAccessTokens>>,
+    tiers: Option<Arc<dyn PersonTiers>>,
 ) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let event_bus = Arc::new(EventBus::new(64));
@@ -408,6 +411,9 @@ fn build_fixture_with(
     }
     if let Some(tokens) = tokens {
         service = service.with_access_tokens(tokens);
+    }
+    if let Some(tiers) = tiers {
+        service = service.with_person_tiers(tiers);
     }
 
     Fixture {
@@ -979,6 +985,150 @@ async fn a_signed_event_that_is_not_a_push_does_not_refresh() {
     assert_eq!(after, before, "an issues event refreshed the binding");
 }
 
+/// People's tiers as they stand when read, changed by the test between
+/// reads, as a subscription change or a team's end changes them.
+struct TierTable(RwLock<HashMap<String, ZaruTier>>);
+
+#[async_trait]
+impl PersonTiers for TierTable {
+    async fn tier_of(&self, user_id: &str) -> Result<ZaruTier, PersonTierError> {
+        self.0
+            .read()
+            .unwrap()
+            .get(user_id)
+            .cloned()
+            .ok_or_else(|| PersonTierError::NotAPerson(user_id.to_string()))
+    }
+}
+
+/// A Pro binding with webhook refresh, its secret, and a signed GitHub push.
+async fn pro_binding_and_signed_push(
+    fx: &Fixture,
+    label: &str,
+) -> (
+    GitRepoBinding,
+    String,
+    aegis_orchestrator_core::application::git_repo_service::WebhookAuth,
+    &'static [u8],
+) {
+    use aegis_orchestrator_core::application::git_repo_service::{WebhookAuth, WebhookProvider};
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let binding = fx
+        .service
+        .create_binding(CreateGitRepoCommand {
+            tenant_id: TenantId::consumer(),
+            owner: "alice".to_string(),
+            zaru_tier: ZaruTier::Pro,
+            credential_binding_id: None,
+            repo_url: format!("https://github.com/a/{label}.git").as_str().into(),
+            git_ref: Default::default(),
+            sparse_paths: None,
+            label: label.to_string(),
+            auto_refresh: true,
+            shallow: true,
+            ssh_host_keys: Vec::new(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let secret = binding.webhook_secret.clone().unwrap().expose_owned();
+    let body: &'static [u8] = b"{\"ref\":\"refs/heads/main\"}";
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body);
+    let auth = WebhookAuth {
+        provider: WebhookProvider::GitHub,
+        signature: format!("sha256={}", hex::encode(mac.finalize().into_bytes())),
+    };
+    (binding, secret, auth, body)
+}
+
+/// A binding made on Pro refreshes by webhook no more once its owner is on
+/// Free: the webhook reads the owner's tier when it arrives, not the tier
+/// the binding was made under (ADR-081 SD6; DEC-81 "A person's limits are
+/// their plan's"; aegis-architecture ITEM-98).
+#[tokio::test]
+async fn a_webhook_refreshes_nothing_once_the_owner_has_dropped_to_free() {
+    let tiers = Arc::new(TierTable(RwLock::new(HashMap::from([(
+        "alice".to_string(),
+        ZaruTier::Pro,
+    )]))));
+    let fx = build_fixture_with(
+        Arc::new(TestSecretStore::new()),
+        None,
+        None,
+        Some(tiers.clone() as Arc<dyn PersonTiers>),
+    );
+    let (binding, secret, auth, body) = pro_binding_and_signed_push(&fx, "alice-downgraded").await;
+    tiers
+        .0
+        .write()
+        .unwrap()
+        .insert("alice".to_string(), ZaruTier::Free);
+    let before = fx
+        .repo
+        .find_by_id(&binding.id)
+        .await
+        .unwrap()
+        .expect("the binding")
+        .status;
+
+    let res = fx
+        .service
+        .handle_webhook(&secret, &auth, Some("push"), body)
+        .await;
+
+    assert!(
+        matches!(
+            res,
+            Err(GitRepoError::TierFeatureNotIncluded {
+                feature: "webhook refresh"
+            })
+        ),
+        "a Free owner's webhook was not refused as beyond their tier: {res:?}"
+    );
+    let after = fx
+        .repo
+        .find_by_id(&binding.id)
+        .await
+        .unwrap()
+        .expect("the binding")
+        .status;
+    assert_eq!(after, before, "a Free owner's webhook refreshed the binding");
+}
+
+/// While the owner keeps a tier with webhook refresh, a signed push still
+/// reaches the refresh: the tier is read for the binding's owner (its
+/// volume's), and an unknown person would be refused.
+#[tokio::test]
+async fn a_webhook_still_refreshes_while_the_owner_keeps_pro() {
+    let tiers = Arc::new(TierTable(RwLock::new(HashMap::from([(
+        "alice".to_string(),
+        ZaruTier::Pro,
+    )]))));
+    let fx = build_fixture_with(
+        Arc::new(TestSecretStore::new()),
+        None,
+        None,
+        Some(tiers as Arc<dyn PersonTiers>),
+    );
+    let (_binding, secret, auth, body) = pro_binding_and_signed_push(&fx, "alice-pro").await;
+
+    let res = fx
+        .service
+        .handle_webhook(&secret, &auth, Some("push"), body)
+        .await;
+
+    // The refresh itself fails (nothing was cloned); what matters is that
+    // the webhook was neither rejected nor refused for the tier.
+    match res {
+        Err(GitRepoError::CloneFailed(_))
+        | Err(GitRepoError::VolumeProvisioningFailed(_))
+        | Ok(()) => {}
+        other => panic!("a Pro owner's signed push did not reach the refresh: {other:?}"),
+    }
+}
+
 /// Audit 002 §4.37.13 regression — `git_repo_bindings.webhook_secret` was
 /// stored as cleartext, exposing every binding to a single DB-only
 /// compromise. After the fix:
@@ -1286,7 +1436,7 @@ struct CredentialFixture {
 fn credential_fixture(tokens: Option<Arc<dyn OAuthAccessTokens>>) -> CredentialFixture {
     let store = Arc::new(TestSecretStore::new());
     let credentials = Arc::new(Bindings::default());
-    let fx = build_fixture_with(store.clone(), Some(credentials.clone()), tokens);
+    let fx = build_fixture_with(store.clone(), Some(credentials.clone()), tokens, None);
     CredentialFixture {
         fx,
         credentials,

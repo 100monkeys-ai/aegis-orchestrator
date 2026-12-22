@@ -3832,7 +3832,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             secrets_manager.clone(),
             event_bus.clone(),
         )
-        .with_credential_repo(credential_repo);
+        .with_credential_repo(credential_repo)
+        // A webhook reads its binding owner's tier from the database when
+        // it arrives (ADR-081 SD6; aegis-architecture ITEM-98).
+        .with_person_tiers(daemon_person_tiers(pool));
         // A run's commits are authored as its person, read from their
         // Keycloak user in the consumer realm, then the system realm (AEGIS
         // ADR-136 G5d). Without the admin client a run commits as the
