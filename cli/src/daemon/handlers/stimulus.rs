@@ -354,23 +354,28 @@ fn unregistered_source(source: &str) -> axum::response::Response {
 // Regression tests — Findings 4.12 / 4.32 (security-audits/002 §4.12, §4.32)
 // ──────────────────────────────────────────────────────────────────────────────
 /// AEGIS ADR-157 D4: a delivery is accepted once. GitHub names each one in
-/// X-GitHub-Delivery; a source that names none is not checked. `Some` is the
+/// X-GitHub-Delivery; a source that names none is not checked. `Ok` carries
+/// the key a named delivery was recorded by, so a delivery that is then not
+/// accepted can release it (aegis-architecture ITEM-14); `Err` is the
 /// refusal to answer.
 async fn accept_once(
     state: &AppState,
     source: &str,
     tenant: &aegis_orchestrator_core::domain::shared_kernel::TenantId,
     headers: &HeaderMap,
-) -> Option<axum::response::Response> {
-    let delivery = headers
+) -> Result<Option<String>, axum::response::Response> {
+    let Some(delivery) = headers
         .get("x-github-delivery")
         .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty())?;
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(None);
+    };
     use aegis_orchestrator_core::infrastructure::seal::nonce_store::NonceOutcome;
     let key = format!("webhook:{source}:{}:{delivery}", tenant.as_str());
     match state.webhook_deliveries.record(&key).await {
-        Ok(NonceOutcome::Fresh) => None,
-        Ok(NonceOutcome::Replay) => Some(
+        Ok(NonceOutcome::Fresh) => Ok(Some(key)),
+        Ok(NonceOutcome::Replay) => Err(
             (
                 StatusCode::CONFLICT,
                 Json(json!({ "error": "replayed_delivery", "message": "this delivery was already accepted" })),
@@ -379,7 +384,7 @@ async fn accept_once(
         ),
         Err(e) => {
             tracing::warn!(error = %e, "could not record a webhook delivery; refusing it");
-            Some(
+            Err(
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(json!({ "error": "delivery_store_unavailable" })),
@@ -405,8 +410,6 @@ async fn registered_delivery(
     headers: &HeaderMap,
     req: Request,
 ) -> axum::response::Response {
-    use aegis_orchestrator_core::application::start_workflow_execution::StartWorkflowExecutionUseCase as _;
-    use aegis_orchestrator_core::domain::webhook_source::Delivery;
     let guard = match WebhookHmacGuard::from_request(req, sources.as_ref(), tenants).await {
         Ok(g) => g,
         Err(e) => return e.into_response(),
@@ -417,9 +420,60 @@ async fn registered_delivery(
     if let Err(replayed) = guard.accept_once(state.webhook_digests.as_ref()).await {
         return replayed.into_response();
     }
-    if let Some(refused) = accept_once(state, source, &guard.tenant_id, headers).await {
-        return refused;
+    let delivery = match accept_once(state, source, &guard.tenant_id, headers).await {
+        Ok(delivery) => delivery,
+        Err(refused) => {
+            guard.release(state.webhook_digests.as_ref()).await;
+            return refused;
+        }
+    };
+    let answer = start_registered_delivery(state, sources.as_ref(), source, &guard, headers).await;
+    settle_delivery(
+        answer,
+        &guard,
+        state.webhook_digests.as_ref(),
+        state.webhook_deliveries.as_ref(),
+        delivery.as_deref(),
+    )
+    .await
+}
+
+/// Settles a delivery's records with its answer (aegis-architecture
+/// ITEM-14): a delivery answered with anything but success was not
+/// accepted, so its body digest and its delivery id are released and the
+/// sender's retry of the same signed body is taken as new. An accepted
+/// delivery (202, or 200 when its source ignores it) stays recorded.
+async fn settle_delivery(
+    answer: axum::response::Response,
+    guard: &WebhookHmacGuard,
+    digests: &dyn aegis_orchestrator_core::infrastructure::seal::nonce_store::NonceStore,
+    deliveries: &dyn aegis_orchestrator_core::infrastructure::seal::nonce_store::NonceStore,
+    delivery: Option<&str>,
+) -> axum::response::Response {
+    if answer.status().is_success() {
+        return answer;
     }
+    guard.release(digests).await;
+    if let Some(key) = delivery {
+        if let Err(e) = deliveries.forget(key).await {
+            warn!(error = %e, "could not release a webhook delivery id that was not accepted");
+        }
+    }
+    answer
+}
+
+/// What a registered delivery that passed its replay checks starts: the
+/// source's event filter and input map decide, and the run acts as the
+/// source's owner in the source's tenant.
+async fn start_registered_delivery(
+    state: &AppState,
+    sources: &aegis_orchestrator_core::application::webhook_source_service::WebhookSourceService,
+    source: &str,
+    guard: &WebhookHmacGuard,
+    headers: &HeaderMap,
+) -> axum::response::Response {
+    use aegis_orchestrator_core::application::start_workflow_execution::StartWorkflowExecutionUseCase as _;
+    use aegis_orchestrator_core::domain::webhook_source::Delivery;
     let registered = match sources.get(&guard.tenant_id, source).await {
         Ok(s) => s,
         Err(e) => {
@@ -778,6 +832,82 @@ mod unregistered_source_tests {
         assert!(
             once < started,
             "the replay check must come before the workflow starts"
+        );
+    }
+
+    /// aegis-architecture ITEM-14 (s05's note of 2026-12-22): a delivery
+    /// that passed the replay checks and was then not accepted (an unknown
+    /// source, an owner who cannot act, a workflow that did not start) has
+    /// its body digest and its delivery id released, so the sender's retry
+    /// of the same signed body is taken as new; an accepted one stays
+    /// recorded.
+    #[tokio::test]
+    async fn a_delivery_that_was_not_accepted_is_released_so_its_retry_is_new() {
+        use aegis_orchestrator_core::infrastructure::seal::nonce_store::{
+            InMemoryNonceStore, NonceOutcome,
+        };
+        let digests = InMemoryNonceStore::with_ttl(std::time::Duration::from_secs(3600));
+        let deliveries = InMemoryNonceStore::with_ttl(std::time::Duration::from_secs(3600));
+        let guard = WebhookHmacGuard {
+            source: "ci".to_string(),
+            tenant_id: aegis_orchestrator_core::domain::tenant::TenantId::consumer(),
+            body: axum::body::Bytes::from_static(b"{}"),
+            digest: "ab12".to_string(),
+        };
+        let id = "webhook:ci:consumer:d-1";
+        for failed in [
+            StatusCode::NOT_FOUND,
+            StatusCode::CONFLICT,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(
+                guard.accept_once(&digests).await.is_ok(),
+                "the body is fresh before a {failed} answer"
+            );
+            assert_eq!(deliveries.record_now(id), NonceOutcome::Fresh);
+            let answer = settle_delivery(
+                failed.into_response(),
+                &guard,
+                &digests,
+                &deliveries,
+                Some(id),
+            )
+            .await;
+            assert_eq!(answer.status(), failed);
+        }
+        assert!(guard.accept_once(&digests).await.is_ok());
+        assert_eq!(deliveries.record_now(id), NonceOutcome::Fresh);
+        let answer = settle_delivery(
+            StatusCode::ACCEPTED.into_response(),
+            &guard,
+            &digests,
+            &deliveries,
+            Some(id),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::ACCEPTED);
+        assert!(
+            matches!(
+                guard.accept_once(&digests).await,
+                Err(WebhookAuthError::ReplayedDelivery)
+            ),
+            "an accepted delivery stays recorded"
+        );
+        assert_eq!(deliveries.record_now(id), NonceOutcome::Replay);
+    }
+
+    /// aegis-architecture ITEM-14: every answer a registered delivery gives
+    /// after its replay checks is settled against them.
+    #[test]
+    fn a_registered_delivery_settles_its_records_with_its_answer() {
+        let src = include_str!("stimulus.rs");
+        let start = src.find("async fn registered_delivery(").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        let body = &src[start..end];
+        assert!(
+            body.contains("settle_delivery("),
+            "registered_delivery must settle its records with its answer"
         );
     }
 }

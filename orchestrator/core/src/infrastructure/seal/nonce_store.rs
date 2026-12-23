@@ -46,6 +46,12 @@ pub trait NonceStore: Send + Sync {
     /// present and unexpired; otherwise [`NonceOutcome::Fresh`]. An error is
     /// a store that could not decide, which the caller refuses.
     async fn record(&self, nonce: &str) -> anyhow::Result<NonceOutcome>;
+
+    /// Forget `nonce`, so recording it again is [`NonceOutcome::Fresh`]. A
+    /// caller that recorded one and then did not accept what it names
+    /// releases it (aegis-architecture ITEM-14). Forgetting a nonce that was
+    /// never recorded is not an error.
+    async fn forget(&self, nonce: &str) -> anyhow::Result<()>;
 }
 
 /// Lock-free, in-memory [`NonceStore`] backed by [`DashMap`].
@@ -112,12 +118,22 @@ impl InMemoryNonceStore {
             }
         }
     }
+
+    /// Forget `nonce`, synchronously.
+    pub fn forget_now(&self, nonce: &str) {
+        self.entries.remove(nonce);
+    }
 }
 
 #[async_trait::async_trait]
 impl NonceStore for InMemoryNonceStore {
     async fn record(&self, nonce: &str) -> anyhow::Result<NonceOutcome> {
         Ok(self.record_now(nonce))
+    }
+
+    async fn forget(&self, nonce: &str) -> anyhow::Result<()> {
+        self.forget_now(nonce);
+        Ok(())
     }
 }
 
@@ -127,6 +143,9 @@ INSERT INTO seal_replay_nonces (nonce, expires_at)
 VALUES ($1, now() + make_interval(secs => $2))
 ON CONFLICT (nonce) DO NOTHING
 "#;
+
+/// Releases one nonce from `seal_replay_nonces` (aegis-architecture ITEM-14).
+pub const FORGET_NONCE_SQL: &str = "DELETE FROM seal_replay_nonces WHERE nonce = $1";
 
 /// The `seal-nonce-gc` duty's statement.
 pub const DELETE_EXPIRED_NONCES_SQL: &str =
@@ -183,6 +202,15 @@ impl NonceStore for PostgresNonceStore {
             NonceOutcome::Replay
         })
     }
+
+    async fn forget(&self, nonce: &str) -> anyhow::Result<()> {
+        self.local.forget_now(nonce);
+        sqlx::query(FORGET_NONCE_SQL)
+            .bind(nonce)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -216,5 +244,16 @@ mod tests {
         assert_eq!(store.record_now("sig-a"), NonceOutcome::Fresh);
         sleep(Duration::from_millis(75));
         assert_eq!(store.record_now("sig-a"), NonceOutcome::Fresh);
+    }
+
+    /// aegis-architecture ITEM-14: a forgotten nonce is fresh again, and a
+    /// replay once recorded anew.
+    #[test]
+    fn a_forgotten_nonce_is_fresh_again() {
+        let store = InMemoryNonceStore::new();
+        assert_eq!(store.record_now("sig-a"), NonceOutcome::Fresh);
+        store.forget_now("sig-a");
+        assert_eq!(store.record_now("sig-a"), NonceOutcome::Fresh);
+        assert_eq!(store.record_now("sig-a"), NonceOutcome::Replay);
     }
 }

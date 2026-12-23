@@ -433,13 +433,7 @@ impl WebhookHmacGuard {
     /// as X-GitHub-Delivery play no part, so stripping one makes no replay
     /// new. A store that cannot decide refuses the delivery.
     pub async fn accept_once(&self, store: &dyn NonceStore) -> Result<(), WebhookAuthError> {
-        let key = format!(
-            "webhook-body:{}:{}:{}",
-            self.tenant_id.as_str(),
-            self.source,
-            self.digest
-        );
-        match store.record(&key).await {
+        match store.record(&self.body_key()).await {
             Ok(NonceOutcome::Fresh) => Ok(()),
             Ok(NonceOutcome::Replay) => Err(WebhookAuthError::ReplayedDelivery),
             Err(e) => {
@@ -447,6 +441,29 @@ impl WebhookHmacGuard {
                 Err(WebhookAuthError::DeliveryStoreUnavailable)
             }
         }
+    }
+
+    /// Release this delivery (ITEM-14): it passed [`Self::accept_once`] and
+    /// was then not accepted, so its HMAC is forgotten and the sender's
+    /// retry of the same signed body is taken as new rather than answered
+    /// 409 for [`WEBHOOK_REPLAY_WINDOW`]. A store that cannot forget is
+    /// logged and the delivery stays recorded: a retry may then be refused,
+    /// but nothing is started twice.
+    pub async fn release(&self, store: &dyn NonceStore) {
+        if let Err(e) = store.forget(&self.body_key()).await {
+            warn!(error = %e, "could not release a webhook delivery that was not accepted");
+        }
+    }
+
+    /// What this delivery is recorded by: its verified HMAC per
+    /// `(tenant, source)`.
+    fn body_key(&self) -> String {
+        format!(
+            "webhook-body:{}:{}:{}",
+            self.tenant_id.as_str(),
+            self.source,
+            self.digest
+        )
     }
 }
 
@@ -856,6 +873,53 @@ mod tests {
         );
         assert_eq!(refused.into_response().status(), StatusCode::CONFLICT);
         assert_eq!(WEBHOOK_REPLAY_WINDOW.as_secs(), 24 * 3600);
+    }
+
+    /// ITEM-14 (s05's note of 2026-12-22): a delivery that passed the check
+    /// and was then not accepted is released, so the sender's retry of the
+    /// same signed body is accepted, not answered 409 for 24 hours; once
+    /// accepted, the same body is a replay again.
+    #[tokio::test]
+    async fn a_released_delivery_is_accepted_on_retry() {
+        use crate::infrastructure::seal::nonce_store::InMemoryNonceStore;
+        let provider = OneSecret {
+            secret: b"retry-secret",
+            signed_timestamp: false,
+        };
+        let store = InMemoryNonceStore::with_ttl(WEBHOOK_REPLAY_WINDOW);
+        let body = b"{\"event\":\"retry\"}";
+        let sig = compute_webhook_signature(body, b"retry-secret");
+        let mut guards = Vec::new();
+        for _ in 0..2 {
+            let req = delivery(
+                "/v1/webhooks/ci",
+                &[("X-Aegis-Signature", sig.clone())],
+                body,
+            );
+            guards.push(
+                WebhookHmacGuard::from_request(req, &provider, &[ten("u-retry")])
+                    .await
+                    .expect("the signature verifies both times"),
+            );
+        }
+        let (first, retry) = (&guards[0], &guards[1]);
+        first
+            .accept_once(&store)
+            .await
+            .expect("the first delivery passes the check");
+        // A later step failed: the delivery was not accepted.
+        first.release(&store).await;
+        assert!(
+            retry.accept_once(&store).await.is_ok(),
+            "the retry of a released delivery is accepted"
+        );
+        assert!(
+            matches!(
+                retry.accept_once(&store).await,
+                Err(WebhookAuthError::ReplayedDelivery)
+            ),
+            "once accepted, the same body is a replay again"
+        );
     }
 
     /// ITEM-14: X-GitHub-Delivery is unsigned, so stripping it from a
