@@ -2336,6 +2336,13 @@ pub struct TreesConfig {
     /// addressed to it. `None`: `https://carbonforge.dev`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// The hosts of that deployment's store, such as `store.example.com`
+    /// (AEGIS ADR-147 Update `tree-by-signed-links-2026-12-23`): a run's
+    /// start reads its tree's files from the signed `https` links to these
+    /// hosts that the listing gives. Empty: every file is read with
+    /// `blobs.get`, under the run's token's call limit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blob_hosts: Vec<String>,
 }
 
 /// One remote server as `seal_gateway.remote_servers` names it (AEGIS

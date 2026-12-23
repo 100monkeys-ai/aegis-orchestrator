@@ -293,6 +293,7 @@ impl ToolInvocationService {
             remote_tool_display_names: Default::default(),
             run_tree_server: Default::default(),
             tree_origin: None,
+            tree_links: std::sync::OnceLock::new(),
             mail_tools: None,
             calendar_tools: None,
             schema_registry: Arc::new(SchemaRegistry::build()),
@@ -700,6 +701,13 @@ impl ToolInvocationService {
         self
     }
 
+    /// Read the signed links of a tree's listing through `links` (AEGIS
+    /// ADR-147 Update `tree-by-signed-links-2026-12-23`). Set once.
+    pub fn set_tree_links(&self, links: super::tree_links::TreeLinks) {
+        // OnceLock ignores a second set; the node's are set at startup.
+        let _ = self.tree_links.set(links);
+    }
+
     /// `spec.trees` as the node configures it (AEGIS ADR-147), resolved
     /// against `gateway`'s remote servers by
     /// [`crate::domain::run_tree::RunTreeServer::resolve`]: a
@@ -718,6 +726,14 @@ impl ToolInvocationService {
         };
         let configured = trees.and_then(|trees| trees.server.as_deref());
         self.tree_origin = trees.and_then(|trees| trees.origin.clone());
+        let blob_hosts = trees.map_or(&[][..], |trees| trees.blob_hosts.as_slice());
+        if !blob_hosts.is_empty() {
+            let reader =
+                super::tree_links::HttpLinkedBlobReader::new().map_err(anyhow::Error::msg)?;
+            let links = super::tree_links::TreeLinks::new(blob_hosts, Arc::new(reader))
+                .map_err(anyhow::Error::msg)?;
+            self.set_tree_links(links);
+        }
         self.run_tree_server =
             crate::domain::run_tree::RunTreeServer::resolve(configured, &servers)
                 .map_err(anyhow::Error::msg)?;

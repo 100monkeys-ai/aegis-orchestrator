@@ -41,6 +41,7 @@ mod system;
 mod tasks;
 #[cfg(test)]
 mod tests;
+mod tree_links;
 mod trees;
 mod workflows;
 #[cfg(test)]
@@ -49,6 +50,7 @@ mod workload_gate_tests;
 pub use facade::{GeneratedImageFile, ImageGenerateAnswer, ImageGenerateError, ImageGenerateStep};
 pub use gateway::{ContextToolListing, StaleListing, UnlistedServer};
 pub use schedules::{schedule_run_view, schedule_view};
+pub use tree_links::{HttpLinkedBlobReader, LinkFailure, LinkedBlobReader, TreeLinks};
 
 use anyhow::Result;
 use chrono::Utc;
@@ -208,6 +210,10 @@ pub struct ToolInvocationService {
     /// as `spec.trees.origin` names it (AEGIS ADR-147 Update
     /// `issuer-mint-2026-12-22`). `None`: `https://carbonforge.dev`.
     tree_origin: Option<String>,
+    /// The signed links of a tree's listing this node may read (AEGIS
+    /// ADR-147 Update `tree-by-signed-links-2026-12-23`). Unset: none, and
+    /// every file is read with `blobs.get`.
+    tree_links: std::sync::OnceLock<tree_links::TreeLinks>,
     /// The mail tools (AEGIS ADR-125 D4): the acting person's mailbox and
     /// the connector their sessions open over. `None`: every mail tool is
     /// answered as not configured.

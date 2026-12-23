@@ -669,6 +669,7 @@ async fn a_trees_server_naming_no_remote_server_stops_the_daemon_and_unset_start
     let named_none = aegis_orchestrator_core::domain::node_config::TreesConfig {
         server: Some("not-a-server".to_string()),
         origin: None,
+        blob_hosts: Vec::new(),
     };
 
     let (service, _) = unwired(Some(&config)).await;

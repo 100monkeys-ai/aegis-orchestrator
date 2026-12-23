@@ -15,18 +15,23 @@
 //!
 //! Carbon Forge is reached only through the SEAL gateway's `InvokeTool`,
 //! as the run's person, with the credential of the binding the run's
-//! `contexts` chose for it (AEGIS ADR-132 H1 to H8); never by direct HTTP,
-//! so a materialized entry's presigned `url` is never fetched and every
-//! blob is read with `blobs.get`.
+//! `contexts` chose for it (AEGIS ADR-132 H1 to H8), but for two requests
+//! that are no tool calls.
 //!
-//! One request goes to Carbon Forge directly, and it is no tool call: a run
+//! A run's start reads its tree's files from the signed links the listing
+//! gives, where the node names their host (AEGIS ADR-147 Update
+//! `tree-by-signed-links-2026-12-23`; [`super::tree_links`]). A file with no
+//! link that serves is read with `blobs.get`.
+//!
+//! The other goes to Carbon Forge itself: a run
 //! a workload started has no person, so its token is granted to the issuer
 //! at Carbon Forge's token endpoint, the run's SEAL mint attestation the
 //! grant's only credential (AEGIS ADR-147 Update `issuer-mint-2026-12-22`).
 //! Every tool call the run then makes goes through the gateway carrying
 //! that token.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering::Relaxed;
 
 use base64::Engine as _;
 use futures::{StreamExt, TryStreamExt};
@@ -35,6 +40,7 @@ use serde_json::{json, Value};
 
 use super::gateway::{CallCredential, GatewayActing};
 use super::storage::GatedLanding;
+use super::tree_links::LinkFailure;
 use super::ToolInvocationService;
 use crate::application::git_repo_service::{RepositoryActionAnswer, RepositoryActionError};
 use crate::application::nfs_gateway::VolumeRegistration;
@@ -473,6 +479,20 @@ struct ManifestEntry {
     /// referenced cut's (Carbon SCM R3.32); `None` for the tree's own.
     #[serde(default)]
     within: Option<String>,
+    /// The signed link to its bytes (AEGIS ADR-147 Update
+    /// `tree-by-signed-links-2026-12-23`), when the store gives one.
+    #[serde(default)]
+    url: Option<SignedLink>,
+}
+
+/// A signed link: a secret while it lives, so its `Debug` does not show it.
+#[derive(Clone, Deserialize)]
+struct SignedLink(String);
+
+impl std::fmt::Debug for SignedLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SignedLink(..)")
+    }
 }
 
 fn regular_mode() -> String {
@@ -737,6 +757,14 @@ fn step_refusal(e: &SealSessionError) -> Option<String> {
     }
 }
 
+/// Why a run's tree was not read, from the call that failed.
+fn refused_or_failed(e: SealSessionError) -> RunTreeError {
+    match step_refusal(&e) {
+        Some(sentence) => RunTreeError::Refused(sentence),
+        None => RunTreeError::Failed(format!("materializing the run's tree failed: {e}")),
+    }
+}
+
 /// A file of a run's tree to copy: the blob `sha256`, read in `workspace`
 /// and named `entry` by the tree, written at `path` with `mode`.
 struct FileCopy {
@@ -745,6 +773,17 @@ struct FileCopy {
     sha256: String,
     mode: String,
     workspace: String,
+}
+
+impl FileCopy {
+    /// The file as the run's record names it.
+    fn into_blob(self) -> TreeBlob {
+        TreeBlob {
+            path: self.path,
+            sha256: self.sha256,
+            mode: self.mode,
+        }
+    }
 }
 
 /// How long Carbon Forge asked to wait, when it refused a call for its call
@@ -1111,57 +1150,191 @@ impl ToolInvocationService {
     ) -> Result<Vec<ManifestEntry>, SealSessionError> {
         let turn = LimitedTurn::default();
         let mut entries = Vec::new();
-        let mut offset: u64 = 0;
-        loop {
-            let mut args = json!({
-                "path_or_id": tree.path,
-                "limit": MATERIALIZE_PAGE,
-            });
-            if recurse {
-                args["recurse"] = json!(true);
-            }
-            match (&tree.lane, tree.revision) {
-                (Some(lane), _) => args["lane"] = json!(lane),
-                (None, Some(revision)) => args["revision_id"] = json!(revision),
-                (None, None) => {}
-            }
-            if offset > 0 {
-                args["offset"] = json!(offset);
-            }
-            let page = self
-                .carbon_forge_read(
-                    run,
-                    tenant_id,
-                    acting,
-                    &tree.workspace,
-                    "trees.materialize",
-                    args,
-                    &turn,
-                )
+        let mut from = Some(0);
+        while let Some(offset) = from {
+            let (listed, next) = self
+                .tree_page(run, tenant_id, acting, tree, recurse, offset, &turn)
                 .await?;
-            if let Some(lane) = &tree.lane {
-                if let Some(conflict) = page.get("conflict").filter(|c| !c.is_null()) {
-                    let sentence = lane_in_conflict(lane, conflict);
-                    return Err(SealSessionError::InvalidArguments(sentence.clone())
-                        .answered(CallerAnswer::RemoteToolError(sentence)));
-                }
-            }
-            let listed: Vec<ManifestEntry> = serde_json::from_value(
-                page.get("entries").cloned().unwrap_or(json!([])),
-            )
-            .map_err(|e| {
-                SealSessionError::InternalError(format!(
-                    "trees.materialize answered entries that do not read: {e}"
-                ))
-            })?;
-            let count = listed.len() as u64;
             entries.extend(listed);
-            match page.get("next_offset").and_then(Value::as_u64) {
-                Some(next) if next > offset && count > 0 => offset = next,
-                _ => break,
-            }
+            from = next;
         }
         Ok(entries)
+    }
+
+    /// The page of [`Self::tree_manifest`] at `offset`, and the next page's
+    /// offset when there is one.
+    #[allow(clippy::too_many_arguments)]
+    async fn tree_page(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        acting: &GatewayActing,
+        tree: &RunTree,
+        recurse: bool,
+        offset: u64,
+        turn: &LimitedTurn,
+    ) -> Result<(Vec<ManifestEntry>, Option<u64>), SealSessionError> {
+        let mut args = json!({
+            "path_or_id": tree.path,
+            "limit": MATERIALIZE_PAGE,
+        });
+        if recurse {
+            args["recurse"] = json!(true);
+        }
+        match (&tree.lane, tree.revision) {
+            (Some(lane), _) => args["lane"] = json!(lane),
+            (None, Some(revision)) => args["revision_id"] = json!(revision),
+            (None, None) => {}
+        }
+        if offset > 0 {
+            args["offset"] = json!(offset);
+        }
+        let page = self
+            .carbon_forge_read(
+                run,
+                tenant_id,
+                acting,
+                &tree.workspace,
+                "trees.materialize",
+                args,
+                turn,
+            )
+            .await?;
+        if let Some(lane) = &tree.lane {
+            if let Some(conflict) = page.get("conflict").filter(|c| !c.is_null()) {
+                let sentence = lane_in_conflict(lane, conflict);
+                return Err(SealSessionError::InvalidArguments(sentence.clone())
+                    .answered(CallerAnswer::RemoteToolError(sentence)));
+            }
+        }
+        let listed: Vec<ManifestEntry> =
+            serde_json::from_value(page.get("entries").cloned().unwrap_or(json!([]))).map_err(
+                |e| {
+                    SealSessionError::InternalError(format!(
+                        "trees.materialize answered entries that do not read: {e}"
+                    ))
+                },
+            )?;
+        let next = page
+            .get("next_offset")
+            .and_then(Value::as_u64)
+            .filter(|next| *next > offset && !listed.is_empty());
+        Ok((listed, next))
+    }
+
+    /// Copy those of `files` whose signed link serves into the run's tree
+    /// volume at `root`, and answer their paths (AEGIS ADR-147 Update
+    /// `tree-by-signed-links-2026-12-23`, S2 to S5). The tree is listed
+    /// again for this, and each page's links are read before the next page
+    /// is asked for. No more than [`TREE_READERS`] files are held at once.
+    /// Bytes that are not their entry's refuse the run.
+    #[allow(clippy::too_many_arguments)]
+    async fn copy_from_links(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        acting: &GatewayActing,
+        storage: &dyn StorageProvider,
+        root: &str,
+        tree: &RunTree,
+        files: &[FileCopy],
+        turn: &LimitedTurn,
+    ) -> Result<BTreeSet<String>, RunTreeError> {
+        let mut copied = BTreeSet::new();
+        let Some(links) = self.tree_links.get() else {
+            return Ok(copied);
+        };
+        let mut wanted: BTreeMap<&str, Vec<&FileCopy>> = BTreeMap::new();
+        for file in files {
+            wanted.entry(&file.sha256).or_default().push(file);
+        }
+        // A store that does not answer once is asked for nothing more: each
+        // file would wait as long.
+        let silent = std::sync::atomic::AtomicBool::new(false);
+        let silent = &silent;
+        let mut unserved = 0_usize;
+        let mut why = None;
+        let mut from = Some(0);
+        while let Some(offset) = from {
+            if wanted.is_empty() || silent.load(Relaxed) {
+                break;
+            }
+            let (listed, next) = self
+                .tree_page(run, tenant_id, acting, tree, true, offset, turn)
+                .await
+                .map_err(refused_or_failed)?;
+            let mut page = Vec::new();
+            for entry in listed {
+                let (Some(sha256), Some(size), Some(link)) = (entry.sha256, entry.size, entry.url)
+                else {
+                    continue;
+                };
+                let Some(url) = links.admitted(&link.0) else {
+                    continue;
+                };
+                if let Some(files) = wanted.remove(sha256.as_str()) {
+                    page.push((url, size, files));
+                }
+            }
+            let read: Vec<Result<Vec<String>, LinkFailure>> = futures::stream::iter(page)
+                .map(|(url, size, files)| async move {
+                    if silent.load(Relaxed) {
+                        return Ok(Err(LinkFailure::NoAnswer));
+                    }
+                    let bytes = match links.reader().read(&url, size).await {
+                        Ok(bytes) => bytes,
+                        Err(failure) => {
+                            if failure == LinkFailure::NoAnswer {
+                                silent.store(true, Relaxed);
+                            }
+                            return Ok(Err(failure));
+                        }
+                    };
+                    let actual = sha256_hex(&bytes);
+                    let mut paths = Vec::new();
+                    for file in files {
+                        if actual != file.sha256 {
+                            return Err(RunTreeError::Refused(blob_mismatch(
+                                &file.entry,
+                                &file.sha256,
+                                &actual,
+                            )));
+                        }
+                        write_file(
+                            storage,
+                            &format!("{root}/{}", file.path),
+                            &bytes,
+                            file_mode_of(&file.mode),
+                        )
+                        .await
+                        .map_err(RunTreeError::Failed)?;
+                        paths.push(file.path.clone());
+                    }
+                    Ok(Ok(paths))
+                })
+                .buffer_unordered(TREE_READERS)
+                .try_collect()
+                .await?;
+            for answer in read {
+                match answer {
+                    Ok(paths) => copied.extend(paths),
+                    Err(failure) => {
+                        unserved += 1;
+                        why.get_or_insert(failure);
+                    }
+                }
+            }
+            from = next;
+        }
+        if let Some(why) = why {
+            tracing::warn!(
+                workflow_execution_id = %run,
+                files = unserved,
+                first = ?why,
+                "Files of a run's tree were not read from their links; each is read with blobs.get"
+            );
+        }
+        Ok(copied)
     }
 
     /// The composition hash of the lane `lane` as `lanes.export` answers it,
@@ -1347,10 +1520,6 @@ impl ToolInvocationService {
                 RunTreeError::Failed("this node has no volume service for a run's tree".to_string())
             })?
             .volume_service;
-        let refused_or_failed = |e: SealSessionError| match step_refusal(&e) {
-            Some(sentence) => RunTreeError::Refused(sentence),
-            None => RunTreeError::Failed(format!("materializing the run's tree failed: {e}")),
-        };
         let manifest = self
             .tree_manifest(run, tenant_id, acting, &tree, true)
             .await
@@ -1426,10 +1595,24 @@ impl ToolInvocationService {
                     workspace: entry_workspace(&manifest, &tree.workspace, entry)?.to_string(),
                 });
             }
-            let blobs: Vec<TreeBlob> =
-                futures::stream::iter(files.into_iter().map(|file| {
-                    self.copy_file(run, tenant_id, acting, storage, &root, file, &turn)
-                }))
+            let from_links = if manifest.iter().any(|entry| self.has_usable_link(entry)) {
+                self.copy_from_links(run, tenant_id, acting, storage, &root, &tree, &files, &turn)
+                    .await?
+            } else {
+                BTreeSet::new()
+            };
+            let (root, turn) = (&root, &turn);
+            let copies = files.into_iter().map(|file| {
+                let copied = from_links.contains(&file.path);
+                async move {
+                    if copied {
+                        return Ok(file.into_blob());
+                    }
+                    self.copy_file(run, tenant_id, acting, storage, root, file, turn)
+                        .await
+                }
+            });
+            let blobs: Vec<TreeBlob> = futures::stream::iter(copies)
                 .buffered(TREE_READERS)
                 .try_collect()
                 .await?;
@@ -1496,11 +1679,15 @@ impl ToolInvocationService {
         )
         .await
         .map_err(RunTreeError::Failed)?;
-        Ok(TreeBlob {
-            path: file.path,
-            sha256: file.sha256,
-            mode: file.mode,
-        })
+        Ok(file.into_blob())
+    }
+
+    /// Whether `entry`'s link is one this node reads.
+    fn has_usable_link(&self, entry: &ManifestEntry) -> bool {
+        match (self.tree_links.get(), &entry.url) {
+            (Some(links), Some(link)) => links.admitted(&link.0).is_some(),
+            _ => false,
+        }
     }
 
     /// The bytes of the blob `expected` of the tree's entry `path`, read in

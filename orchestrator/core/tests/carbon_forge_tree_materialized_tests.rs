@@ -53,6 +53,9 @@ use aegis_orchestrator_core::application::start_workflow_execution::{
 };
 use aegis_orchestrator_core::application::temporal_mapper::TemporalWorkflowDefinition;
 use aegis_orchestrator_core::application::tool_approval_service::ToolApprovalService;
+use aegis_orchestrator_core::application::tool_invocation_service::{
+    LinkFailure, LinkedBlobReader, TreeLinks,
+};
 use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::fsal::AegisFSAL;
 use aegis_orchestrator_core::domain::repository::{
@@ -216,6 +219,9 @@ enum Starter {
     /// choose none. The node's tree server is the Carbon Forge deployment
     /// at `origin`.
     Workload { origin: String },
+    /// The run's person, on a node that reads a listing's links through
+    /// these.
+    Linked(TreeLinks),
 }
 
 /// [`start_naming_with`], the run started by `starter`.
@@ -273,10 +279,13 @@ async fn start_naming_as(
         )),
         binding.clone(),
         match &starter {
-            Starter::Person => None,
+            Starter::Person | Starter::Linked(_) => None,
             Starter::Workload { origin } => Some(origin.clone()),
         },
     );
+    if let Starter::Linked(links) = &starter {
+        service.set_tree_links(links.clone());
+    }
 
     let workflows = Arc::new(InMemoryWorkflowRepository::new());
     workflows.save_for_tenant(&tenant, &workflow).await.unwrap();
@@ -297,7 +306,7 @@ async fn start_naming_as(
     // workload starts it as itself, with no person mapped (AEGIS ADR-164
     // Updates, 2026-12-17).
     let starter_identity = match &starter {
-        Starter::Person => aegis_orchestrator_core::domain::iam::UserIdentity {
+        Starter::Person | Starter::Linked(_) => aegis_orchestrator_core::domain::iam::UserIdentity {
             sub: PERSON.to_string(),
             realm_slug: "zaru-consumer".to_string(),
             email: None,
@@ -331,7 +340,7 @@ async fn start_naming_as(
                 input: {
                     let mut input = input;
                     input["trees"] = json!([tree]);
-                    if let Starter::Person = starter {
+                    if !matches!(starter, Starter::Workload { .. }) {
                         input["contexts"] = json!({ SERVER: BINDING });
                     }
                     input
@@ -432,6 +441,175 @@ async fn a_run_reaches_analyze_with_its_tree_materialized_from_the_recorded_revi
     assert_eq!(
         volume.name, "tree",
         "AEGIS ADR-147 C4: the run's volume is not `tree`"
+    );
+}
+
+/// A link to a file in the store the node names, and what must appear
+/// nowhere but in the request.
+const LINK: &str = "https://store.example.com/blob?sig=link-secret";
+
+/// The links read, in order among the listing's pages, each answered with
+/// `answer`.
+struct Store {
+    asked: Arc<Mutex<Vec<String>>>,
+    answer: Result<&'static str, LinkFailure>,
+}
+
+#[async_trait]
+impl LinkedBlobReader for Store {
+    async fn read(&self, link: &url::Url, _size: u64) -> Result<Vec<u8>, LinkFailure> {
+        self.asked.lock().unwrap().push(link.to_string());
+        self.answer.clone().map(|bytes| bytes.as_bytes().to_vec())
+    }
+}
+
+/// `materialized()` with its one file at `link`.
+fn listed_at(link: &str) -> Value {
+    let mut tree = materialized();
+    tree["entries"][0]["url"] = json!(link);
+    tree
+}
+
+/// Start a run whose listing is `answers`' and whose node reads links to
+/// `store.example.com`, the store answering `answer`: the start, and the
+/// links it asked for in `asked`.
+async fn start_with_links(
+    asked: Arc<Mutex<Vec<String>>>,
+    answer: Result<&'static str, LinkFailure>,
+    listing: Answer,
+) -> Started {
+    let links = TreeLinks::new(
+        &["store.example.com".to_string()],
+        Arc::new(Store { asked, answer }),
+    )
+    .unwrap();
+    start_naming_as(
+        workflow(),
+        json!({ "workspace": WORKSPACE, "path": TREE_PATH, "revision": REVISION }),
+        json!({ "task": "the task" }),
+        README_BEFORE,
+        |answers| {
+            answers.insert("trees.materialize".to_string(), listing);
+        },
+        Starter::Linked(links),
+    )
+    .await
+}
+
+/// How many files `started` read with `blobs.get`.
+fn read_by_call(started: &Started) -> usize {
+    calls_of(&started.calls)
+        .iter()
+        .filter(|(tool, _)| tool == "blobs.get")
+        .count()
+}
+
+/// AEGIS ADR-147 Update `tree-by-signed-links-2026-12-23`, S1, S4, S6: a file
+/// is read from the link its listing gives, with no `blobs.get`, and the
+/// link is in no record.
+#[tokio::test]
+async fn a_tree_is_read_through_its_listings_signed_links() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let listing = Answer::Result(listed_at(LINK));
+    let started = start_with_links(asked.clone(), Ok(README_BEFORE), listing).await;
+    let run = run_of(&started);
+    assert_eq!(*asked.lock().unwrap(), [LINK]);
+    assert_eq!(read_by_call(&started), 0);
+    let recorded = started
+        .executions
+        .find_by_id_for_tenant(&started.tenant, ExecutionId(run))
+        .await
+        .unwrap()
+        .expect("the run is recorded");
+    assert_eq!(
+        recorded.input["trees"][0]["blobs"][0]["path"],
+        json!("README.md")
+    );
+    let record = serde_json::to_string(&recorded).unwrap();
+    assert!(!record.contains("link-secret"), "{record}");
+}
+
+/// The same, S3: a link to a host the node does not name is never asked for.
+#[tokio::test]
+async fn a_link_to_a_host_the_node_does_not_name_is_not_read() {
+    for link in [
+        "https://elsewhere.example.com/blob",
+        "http://store.example.com/blob",
+    ] {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let listing = Answer::Result(listed_at(link));
+        let started = start_with_links(asked.clone(), Ok(README_BEFORE), listing).await;
+        run_of(&started);
+        assert!(asked.lock().unwrap().is_empty(), "{link} was read");
+        assert_eq!(read_by_call(&started), 1);
+    }
+}
+
+/// The same, S4: bytes that do not hash to their entry refuse the run.
+#[tokio::test]
+async fn a_links_bytes_that_do_not_hash_to_their_entry_refuse_the_start() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let listing = Answer::Result(listed_at(LINK));
+    let started = start_with_links(asked, Ok("not the README"), listing).await;
+    let refusal = started
+        .answer
+        .as_ref()
+        .expect_err("the run started on bytes that are not its tree's");
+    let text = refusal.to_string();
+    assert!(
+        text.contains("README.md") && !text.contains("link-secret"),
+        "{text}"
+    );
+}
+
+/// The same, S5: a link that does not serve costs one `blobs.get`.
+#[tokio::test]
+async fn a_file_whose_link_does_not_serve_is_read_with_blobs_get() {
+    for failure in [
+        LinkFailure::NoAnswer,
+        LinkFailure::NotTheFile("HTTP 403".to_string()),
+    ] {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let listing = Answer::Result(listed_at(LINK));
+        let started = start_with_links(asked.clone(), Err(failure), listing).await;
+        run_of(&started);
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert_eq!(read_by_call(&started), 1);
+    }
+}
+
+/// The same, S5: a page's links are read before the next page is asked for,
+/// so none has expired. The tree is listed once before that, to size its
+/// volume, so its files go to the volume and are not held.
+#[tokio::test]
+async fn a_pages_links_are_read_before_the_next_page_is_listed() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let order = asked.clone();
+    let listing = Answer::by(move |args| {
+        let page = args["offset"].as_u64().unwrap_or(0);
+        order.lock().unwrap().push(format!("page {page}"));
+        let mut tree = listed_at(&format!("https://store.example.com/{page}"));
+        if page == 0 {
+            tree["next_offset"] = json!(1);
+        } else {
+            tree["entries"][0]["path"] = json!("second.md");
+            tree["entries"][0]["sha256"] = json!(sha256_hex(README_AFTER.as_bytes()));
+        }
+        Answer::Result(tree)
+    });
+    // The second file's bytes are the first's, so the start is refused;
+    // only the order is asked about.
+    start_with_links(asked.clone(), Ok(README_BEFORE), listing).await;
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            "page 0",
+            "page 1",
+            "page 0",
+            "https://store.example.com/0",
+            "page 1",
+            "https://store.example.com/1",
+        ]
     );
 }
 
