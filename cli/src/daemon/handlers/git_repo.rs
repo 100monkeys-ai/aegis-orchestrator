@@ -27,20 +27,22 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::Json;
+use axum::routing::post;
+use axum::{Json, Router};
 use serde_json::json;
 use uuid::Uuid;
 
 use aegis_orchestrator_core::application::git_repo_service::{
-    CreateGitRepoCommand, GitRepoError, WebhookAuth, WebhookProvider,
+    CreateGitRepoCommand, GitRepoError, GitRepoService, WebhookAuth, WebhookProvider,
 };
 use aegis_orchestrator_core::domain::credential::CredentialBindingId;
 use aegis_orchestrator_core::domain::git_repo::{GitRef, GitRepoBinding, GitRepoBindingId};
 use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
+use aegis_orchestrator_core::presentation::webhook_guard::MAX_WEBHOOK_BODY_BYTES;
 
 use crate::daemon::handlers::{owner_of, require_identity, tenant_id_from_identity, zaru_tier_of};
 use crate::daemon::state::AppState;
@@ -418,6 +420,56 @@ pub(crate) async fn refresh_git_repo(
 // Webhook endpoint
 // ============================================================================
 
+/// What `POST /v1/webhooks/git` hands a request that carries a secret and a
+/// signature header: the binding's HMAC check and, on a push, the refresh
+/// (ADR-081 SD3). The daemon's is its [`GitRepoService`]; the route holds
+/// this one call rather than the whole `AppState` (aegis-architecture
+/// ITEM-98).
+#[async_trait::async_trait]
+pub(crate) trait GitWebhookReceiver: Send + Sync {
+    async fn handle_webhook(
+        &self,
+        secret: &str,
+        auth: &WebhookAuth,
+        event: Option<&str>,
+        payload: &[u8],
+    ) -> Result<(), GitRepoError>;
+}
+
+#[async_trait::async_trait]
+impl GitWebhookReceiver for GitRepoService {
+    async fn handle_webhook(
+        &self,
+        secret: &str,
+        auth: &WebhookAuth,
+        event: Option<&str>,
+        payload: &[u8],
+    ) -> Result<(), GitRepoError> {
+        GitRepoService::handle_webhook(self, secret, auth, event, payload).await
+    }
+}
+
+/// The git webhook route's own narrow state: the receiver, or `None` on a
+/// node with no git repository service.
+#[derive(Clone)]
+pub(crate) struct GitWebhookState {
+    pub(crate) receiver: Option<Arc<dyn GitWebhookReceiver>>,
+}
+
+/// `POST /v1/webhooks/git` (ADR-081 Wave A3), merged into the daemon router
+/// by `router::create_router` beneath the same layers as every other route.
+/// HMAC-authenticated and exempt from the Keycloak JWT check via
+/// `EXEMPT_PATH_PREFIXES` ("/v1/webhooks"). Audit 002 §4.21: the body is
+/// capped at `MAX_WEBHOOK_BODY_BYTES`.
+pub(crate) fn git_webhook_router(state: GitWebhookState) -> Router {
+    Router::new()
+        .route(
+            "/v1/webhooks/git",
+            post(webhook_git_repo).layer(DefaultBodyLimit::max(MAX_WEBHOOK_BODY_BYTES)),
+        )
+        .with_state(state)
+}
+
 /// `POST /v1/webhooks/git` — inbound git push webhook.
 ///
 /// Authentication: HMAC signature verified against the binding's stored
@@ -431,15 +483,23 @@ pub(crate) async fn refresh_git_repo(
 /// URL paths leak through proxy access logs, OTLP spans, and tracing
 /// middleware, turning the secret into a bearer token observable to
 /// any log reader.
+///
+/// The headers are checked first: a request with no secret or no
+/// recognised signature header is answered 401 whether or not this node
+/// has a git repository service, and only then is the service looked up
+/// (ADR-081 SD3; aegis-architecture ITEM-98).
 pub(crate) async fn webhook_git_repo(
-    State(state): State<Arc<AppState>>,
+    State(state): State<GitWebhookState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let svc = git_repo_service(&state)?;
     let request = webhook_request(&headers)?;
+    let receiver = state.receiver.clone().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"error": "git repo service not configured"})),
+    ))?;
 
-    match svc
+    match receiver
         .handle_webhook(
             &request.secret,
             &request.auth,
@@ -734,5 +794,190 @@ mod request_tests {
         assert_eq!(request.auth.provider, WebhookProvider::GitHub);
         assert_eq!(request.event.as_deref(), Some("push"));
         assert_eq!(request.secret, "s3cr3t");
+    }
+}
+
+/// `POST /v1/webhooks/git` driven over HTTP through [`git_webhook_router`],
+/// beneath the daemon's authentication stack and with no `AppState`
+/// (ADR-081 SD3; aegis-architecture ITEM-98).
+#[cfg(test)]
+mod webhook_route_tests {
+    use std::sync::Mutex;
+
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    use super::*;
+    use crate::daemon::handlers::test_support::{identity_provider, serve};
+
+    const SECRET: &str = "Wr9-binding-webhook-secret";
+
+    /// One binding's webhook as the service checks it: the presented secret
+    /// must be the binding's and the signature must verify over the body.
+    /// Each event it accepts is recorded.
+    #[derive(Default)]
+    struct OneBinding {
+        accepted: Mutex<Vec<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl GitWebhookReceiver for OneBinding {
+        async fn handle_webhook(
+            &self,
+            secret: &str,
+            auth: &WebhookAuth,
+            event: Option<&str>,
+            payload: &[u8],
+        ) -> Result<(), GitRepoError> {
+            if secret != SECRET {
+                return Err(GitRepoError::WebhookRejected(
+                    "unknown webhook secret".into(),
+                ));
+            }
+            if !aegis_orchestrator_core::application::git_repo_service::verify_webhook(
+                auth,
+                payload,
+                SECRET.as_bytes(),
+            ) {
+                return Err(GitRepoError::WebhookRejected(
+                    "hmac signature verification failed".into(),
+                ));
+            }
+            self.accepted
+                .lock()
+                .unwrap()
+                .push(event.map(str::to_string));
+            Ok(())
+        }
+    }
+
+    /// GitHub's `X-Hub-Signature-256` over `body` with the binding's secret.
+    fn github_signature(body: &[u8]) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+        mac.update(body);
+        format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+    }
+
+    /// Serve the webhook route over `receiver` beneath the daemon's
+    /// authentication stack, whose IAM layer knows no token: the route is
+    /// reached only because `/v1/webhooks` is exempt from it.
+    async fn serve_webhook(receiver: Option<Arc<dyn GitWebhookReceiver>>) -> String {
+        serve(
+            git_webhook_router(GitWebhookState { receiver }),
+            Some(identity_provider(&[])),
+            None,
+        )
+        .await
+    }
+
+    /// POST `body` to the webhook route with `headers`; the status and the
+    /// JSON body (`Null` when not JSON).
+    async fn post_webhook(
+        base: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, serde_json::Value) {
+        let mut request = reqwest::Client::new()
+            .post(format!("{base}/v1/webhooks/git"))
+            .body(body.to_vec());
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = request.send().await.expect("send the webhook");
+        let status = response.status().as_u16();
+        let body = response.json().await.unwrap_or(serde_json::Value::Null);
+        (status, body)
+    }
+
+    const PUSH: &[u8] = br#"{"ref":"refs/heads/main"}"#;
+
+    /// An unsigned webhook is answered 401 on a node with no git repository
+    /// service, as on one with: its headers are checked before the service
+    /// is looked up, so the node's configuration is not disclosed to an
+    /// unauthenticated sender.
+    #[tokio::test]
+    async fn an_unsigned_webhook_is_answered_401_on_a_node_with_no_git_service() {
+        let base = serve_webhook(None).await;
+        let (status, body) = post_webhook(
+            &base,
+            &[
+                ("x-aegis-webhook-secret", SECRET),
+                ("x-github-event", "push"),
+            ],
+            PUSH,
+        )
+        .await;
+        assert_eq!(
+            status, 401,
+            "an unsigned webhook was answered {status}: {body}"
+        );
+        let (status, body) = post_webhook(&base, &[("x-github-event", "push")], PUSH).await;
+        assert_eq!(
+            status, 401,
+            "a webhook with no secret was answered {status}: {body}"
+        );
+    }
+
+    /// An unsigned webhook is answered 401 and reaches no binding.
+    #[tokio::test]
+    async fn an_unsigned_webhook_is_answered_401_and_reaches_no_binding() {
+        let binding = Arc::new(OneBinding::default());
+        let base = serve_webhook(Some(binding.clone() as Arc<dyn GitWebhookReceiver>)).await;
+        let (status, body) = post_webhook(
+            &base,
+            &[
+                ("x-aegis-webhook-secret", SECRET),
+                ("x-github-event", "push"),
+            ],
+            PUSH,
+        )
+        .await;
+        assert_eq!(status, 401, "{body}");
+        assert!(binding.accepted.lock().unwrap().is_empty());
+    }
+
+    /// A webhook whose signature does not verify over its body is answered
+    /// 401 and refreshes nothing.
+    #[tokio::test]
+    async fn a_webhook_with_a_bad_signature_is_answered_401() {
+        let binding = Arc::new(OneBinding::default());
+        let base = serve_webhook(Some(binding.clone() as Arc<dyn GitWebhookReceiver>)).await;
+        let signature = github_signature(br#"{"ref":"refs/heads/other"}"#);
+        let (status, body) = post_webhook(
+            &base,
+            &[
+                ("x-aegis-webhook-secret", SECRET),
+                ("x-hub-signature-256", signature.as_str()),
+                ("x-github-event", "push"),
+            ],
+            PUSH,
+        )
+        .await;
+        assert_eq!(status, 401, "{body}");
+        assert!(binding.accepted.lock().unwrap().is_empty());
+    }
+
+    /// A webhook signed over its body with the binding's secret reaches the
+    /// service with its event and is answered 202.
+    #[tokio::test]
+    async fn a_signed_webhook_reaches_the_service() {
+        let binding = Arc::new(OneBinding::default());
+        let base = serve_webhook(Some(binding.clone() as Arc<dyn GitWebhookReceiver>)).await;
+        let signature = github_signature(PUSH);
+        let (status, body) = post_webhook(
+            &base,
+            &[
+                ("x-aegis-webhook-secret", SECRET),
+                ("x-hub-signature-256", signature.as_str()),
+                ("x-github-event", "push"),
+            ],
+            PUSH,
+        )
+        .await;
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(
+            *binding.accepted.lock().unwrap(),
+            vec![Some("push".to_string())]
+        );
     }
 }

@@ -67,8 +67,9 @@ use crate::daemon::handlers::executions::{
     get_execution_handler, list_executions_handler, stream_events_handler,
 };
 use crate::daemon::handlers::git_repo::{
-    commit_git_repo, create_git_repo, delete_git_repo, diff_git_repo, get_git_repo, list_git_repos,
-    push_git_repo, refresh_git_repo, update_git_repo, webhook_git_repo,
+    commit_git_repo, create_git_repo, delete_git_repo, diff_git_repo, get_git_repo,
+    git_webhook_router, list_git_repos, push_git_repo, refresh_git_repo, update_git_repo,
+    GitWebhookReceiver, GitWebhookState,
 };
 use crate::daemon::handlers::health::{health_handler, readiness_handler};
 use crate::daemon::handlers::identity::{
@@ -370,15 +371,6 @@ pub(crate) fn create_router(
         .route("/v1/storage/git/{id}/commit", post(commit_git_repo))
         .route("/v1/storage/git/{id}/push", post(push_git_repo))
         .route("/v1/storage/git/{id}/diff", get(diff_git_repo))
-        // BC-7 Git webhook (ADR-081 Wave A3) — HMAC-authenticated, exempt
-        // from Keycloak JWT via EXEMPT_PATH_PREFIXES ("/v1/webhooks").
-        // Audit 002 §4.13: secret is supplied via the
-        // `X-Aegis-Webhook-Secret` header, never in the URL path.
-        // Audit 002 §4.21: cap webhook body at MAX_WEBHOOK_BODY_BYTES.
-        .route(
-            "/v1/webhooks/git",
-            post(webhook_git_repo).layer(DefaultBodyLimit::max(MAX_WEBHOOK_BODY_BYTES)),
-        )
         // BC-7 Script persistence (ADR-110 §D7) — saved TypeScript
         // programs for Live Mode / Code Mode client-side execution.
         .route("/v1/scripts", post(create_script).get(list_scripts))
@@ -461,6 +453,20 @@ pub(crate) fn create_router(
             .rate_limit_override_repo
             .clone()
             .map(|repo| repo as Arc<dyn RateLimitOverrideStore>),
+    }));
+
+    // BC-7 Git webhook (ADR-081 Wave A3) — HMAC-authenticated, exempt from
+    // Keycloak JWT via EXEMPT_PATH_PREFIXES ("/v1/webhooks"). Mounted as its
+    // own sub-router over the narrow `GitWebhookReceiver` port so its
+    // regression tests drive the route over HTTP (aegis-architecture
+    // ITEM-98). Audit 002 §4.13: the secret is supplied via the
+    // `X-Aegis-Webhook-Secret` header, never in the URL path. Audit 002
+    // §4.21: the body is capped at MAX_WEBHOOK_BODY_BYTES.
+    let router = router.merge(git_webhook_router(GitWebhookState {
+        receiver: app_state
+            .git_repo_service
+            .clone()
+            .map(|service| service as Arc<dyn GitWebhookReceiver>),
     }));
 
     // Tool approvals (AEGIS ADR-126 D4): a user answers a gated tool call
@@ -849,12 +855,20 @@ mod tests {
     /// provisioned tenants for anyone who posted to it; nothing sent to it,
     /// and it was removed. Every handler named here verifies a signature:
     /// `webhook_handler` (Stripe's, or a registered source's HMAC) and
-    /// `webhook_git_repo` (the binding's HMAC).
+    /// `webhook_git_repo` (the binding's HMAC), whose route
+    /// `handlers::git_repo::git_webhook_router` holds.
     #[test]
     fn every_webhook_route_verifies_its_sender() {
         const VERIFYING: [&str; 2] = ["webhook_handler", "webhook_git_repo"];
-        let source = include_str!("router.rs");
-        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let router = include_str!("router.rs");
+        let git_repo = include_str!("handlers/git_repo.rs");
+        let source = [router, git_repo]
+            .map(|s| &s[..s.find("#[cfg(test)]").unwrap_or(s.len())])
+            .concat();
+        assert!(
+            source.contains("router.merge(git_webhook_router(GitWebhookState {"),
+            "the git webhook route is not merged into the daemon router"
+        );
         let mut seen = 0;
         for (at, _) in source.match_indices(".route(") {
             let call = &source[at..];
