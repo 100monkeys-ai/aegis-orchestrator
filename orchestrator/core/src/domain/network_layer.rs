@@ -227,6 +227,19 @@ pub enum RunNetworkError {
     /// The node's subnet pool has no subnet left.
     #[error("spec.network_layer.subnet_pool has no subnet left for another run network")]
     PoolSpent,
+    /// No address of a run's step network came free within a step's wait.
+    #[error(
+        "all {addresses} container addresses of run network {network} on this node are taken by \
+         the run's other steps, and none came free within {waited_secs}s"
+    )]
+    NoAddressFree {
+        network: String,
+        addresses: usize,
+        waited_secs: u64,
+    },
+    /// The run ended while a step of it waited for an address.
+    #[error("the run ended while the step waited for an address on run network {0}")]
+    RunEnded(String),
     /// The container runtime refused, in its own words.
     #[error("the container runtime refused the run network: {0}")]
     Runtime(String),

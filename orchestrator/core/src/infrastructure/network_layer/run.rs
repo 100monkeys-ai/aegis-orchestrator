@@ -16,7 +16,9 @@
 //!   the core over the run directory's Unix sockets.
 //!
 //! Each container is then given an address on its network and bound to its
-//! policy before it starts, and unbound at its end. An image build's `RUN`
+//! policy before it starts, and unbound at its end. A step that finds every
+//! address of its run's step network taken on this node waits its turn for
+//! one, first come first served. An image build's `RUN`
 //! containers are addressed by the engine in the step network's build range
 //! instead, so the whole range is bound to the build's policy while it runs,
 //! one build of the run at a time (AEGIS ADR-174 D5). At the run's end the
@@ -30,13 +32,15 @@ use crate::domain::network_layer::{
     RunNetwork, RunNetworkError, RunNetworkKind, RunNetworkProvider, Subnet, SubnetPool,
 };
 use parking_lot::Mutex;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, UdpSocket, UnixListener, UnixStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -123,7 +127,12 @@ struct Run {
     steps: RunNetwork,
     services: RunNetwork,
     nal: RunNal,
-    in_use: Mutex<BTreeSet<Ipv4Addr>>,
+    /// Each placed container's address, a step's with its hold on one of
+    /// `step_addresses`.
+    in_use: Mutex<BTreeMap<Ipv4Addr, Option<OwnedSemaphorePermit>>>,
+    /// One permit per container address of the step network, given out in
+    /// the order they are asked for. Closed when the run ends.
+    step_addresses: Arc<Semaphore>,
     /// The step network's build range, held by one image build at a time.
     builds: Arc<tokio::sync::Semaphore>,
     /// The hold of the build that has the range.
@@ -194,26 +203,36 @@ impl RunNetworkLayer {
 
     /// Place a container of `execution_id` on its `kind` network, bound to
     /// `binding` before it starts; the run's networks are made at its first.
+    ///
+    /// A step waits up to `wait` for an address when the run's other steps
+    /// on this node hold them all. A service does not wait: a state's
+    /// services are placed together and held until it ends, so two states
+    /// each waiting for the other's would never start.
     pub async fn place(
         &self,
         execution_id: uuid::Uuid,
         kind: RunNetworkKind,
         binding: ContainerBinding,
+        wait: Duration,
     ) -> Result<Placement, RunNetworkError> {
         let run = self.run(execution_id).await?;
+        let hold = match kind {
+            RunNetworkKind::Steps => Some(Self::step_address(execution_id, &run, wait).await?),
+            RunNetworkKind::Services => None,
+        };
         let subnet = run.subnet(kind);
         let address = {
             let mut in_use = run.in_use.lock();
             let address = subnet
                 .container_addresses()
-                .find(|a| !in_use.contains(a))
+                .find(|a| !in_use.contains_key(a))
                 .ok_or_else(|| {
                     RunNetworkError::Runtime(format!(
                         "run network {} has no address left for another container",
                         run.network(kind).name
                     ))
                 })?;
-            in_use.insert(address);
+            in_use.insert(address, hold);
             address
         };
         let nal_address = subnet.nal_address();
@@ -228,6 +247,36 @@ impl RunNetworkLayer {
             address,
             nal_address,
         })
+    }
+
+    /// A hold on one of the run's step addresses on this node, waiting up to
+    /// `wait` behind the steps that asked before.
+    async fn step_address(
+        execution_id: uuid::Uuid,
+        run: &Run,
+        wait: Duration,
+    ) -> Result<OwnedSemaphorePermit, RunNetworkError> {
+        let network = &run.steps.name;
+        if run.step_addresses.available_permits() == 0 {
+            info!(
+                execution_id = %execution_id,
+                network = %network,
+                wait_secs = wait.as_secs(),
+                "a step waits for an address on its run's step network"
+            );
+        }
+        match tokio::time::timeout(wait, run.step_addresses.clone().acquire_owned()).await {
+            Ok(Ok(hold)) => Ok(hold),
+            Ok(Err(_)) => Err(RunNetworkError::RunEnded(network.clone())),
+            Err(_) => Err(RunNetworkError::NoAddressFree {
+                network: network.clone(),
+                addresses: run
+                    .subnet(RunNetworkKind::Steps)
+                    .container_addresses()
+                    .count(),
+                waited_secs: wait.as_secs(),
+            }),
+        }
     }
 
     /// Place an image build of `execution_id` on its step network (AEGIS
@@ -296,7 +345,8 @@ impl RunNetworkLayer {
         }
     }
 
-    /// Unbind the container at `address` of `execution_id`, at its end.
+    /// Unbind the container at `address` of `execution_id`, at its end. A
+    /// step's address goes to the step that has waited longest for one.
     pub async fn release(&self, execution_id: uuid::Uuid, address: Ipv4Addr) {
         let runs = self.runs.lock().await;
         if let Some(run) = runs.get(&execution_id) {
@@ -306,11 +356,13 @@ impl RunNetworkLayer {
     }
 
     /// End `execution_id`'s networks: detach the network layer, remove both
-    /// networks and give their subnets back. A run with none is a no-op.
+    /// networks and give their subnets back. A step still waiting for an
+    /// address is refused. A run with none is a no-op.
     pub async fn end_run(&self, execution_id: uuid::Uuid) {
         let Some(run) = self.runs.lock().await.remove(&execution_id) else {
             return;
         };
+        run.step_addresses.close();
         for task in run.tasks.lock().drain(..) {
             task.abort();
         }
@@ -437,11 +489,13 @@ impl RunNetworkLayer {
             services = %services.name,
             "the run's networks are made and the network layer attached"
         );
+        let step_addresses = steps_subnet.container_addresses().count();
         Ok(Run {
             steps,
             services,
             nal,
-            in_use: Mutex::new(BTreeSet::new()),
+            in_use: Mutex::new(BTreeMap::new()),
+            step_addresses: Arc::new(Semaphore::new(step_addresses)),
             builds: Arc::new(tokio::sync::Semaphore::new(1)),
             build: Mutex::new(None),
             listening: tokio::sync::Mutex::new(BTreeSet::new()),
