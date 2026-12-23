@@ -456,6 +456,46 @@ async fn shutdown_drains_every_queue() {
     assert_eq!(filer.batches.lock().len(), 2);
 }
 
+/// A lease whose fence never answers for one volume.
+struct StuckLease(VolumeId);
+
+#[async_trait]
+impl WriteBackLease for StuckLease {
+    fn mode(&self, _volume: VolumeId) -> WriteMode {
+        WriteMode::WriteBack(LeaseEpoch(1))
+    }
+    async fn fence(&self, volume: VolumeId, _epoch: LeaseEpoch) -> Fence {
+        if volume == self.0 {
+            std::future::pending::<()>().await;
+        }
+        Fence::Held {
+            until: Instant::now() + Duration::from_secs(20),
+        }
+    }
+    fn set_drained(&self, _volume: VolumeId, _drained: bool) {}
+    async fn clear_to_read(&self, _volume: VolumeId) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn at_shutdown_a_volume_that_does_not_answer_holds_up_neither_the_stop_nor_the_others() {
+    let stuck = VolumeId::new();
+    let filer = Arc::new(FakeFiler::default());
+    let wb = WriteBack::new(Arc::new(StuckLease(stuck)), filer.clone());
+    let others = 8;
+    for v in (0..others).map(|_| VolumeId::new()).chain([stuck]) {
+        listed_root(&wb, v).await;
+        wb.gate(v).await.unwrap().try_create_file(&at("a"), 0o644);
+    }
+    let limit = Duration::from_secs(4);
+    let stored = tokio::time::timeout(limit * 2, wb.sync_all_within(limit))
+        .await
+        .expect("the stop waits for one volume");
+    assert!(matches!(stored, Err(StorageError::Timeout)), "{stored:?}");
+    assert_eq!(filer.batches.lock().len(), others);
+}
+
 #[tokio::test]
 async fn a_new_epoch_forgets_what_the_old_one_knew() {
     let (lease, _filer, wb, volume) = setup(1);

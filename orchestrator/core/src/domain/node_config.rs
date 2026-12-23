@@ -1779,8 +1779,10 @@ pub struct ClusterMembershipConfig {
     #[serde(default = "default_probe_failures_to_suspect")]
     pub probe_failures_to_suspect: u32,
     /// How long a stopping node lets the executions it runs end before it
-    /// ends the rest as failed, `node_drained` (ADR-152 D5.9). Keep it under
-    /// the process's stop grace period, or the stop kills the drain.
+    /// ends the rest as failed, `node_drained` (ADR-152 D5.9). The stop takes
+    /// up to 8 s more after it ([`END_LEFT_WITHIN`], [`STORE_WITHIN`],
+    /// [`HAND_OVER_WITHIN`]). Keep both together under the process's stop
+    /// grace period, or the kill loses files not yet stored.
     #[serde(default = "default_drain_timeout_secs")]
     pub drain_timeout_secs: u64,
     /// How many executions this node runs before new ones go to the peer
@@ -1806,8 +1808,15 @@ pub struct ClusterMembershipConfig {
     pub host_edge: Option<String>,
 }
 
+/// After the drain, how long a stopping node has to end the executions left.
+pub const END_LEFT_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+/// Then, how long to store the files its write-back queues still hold.
+pub const STORE_WITHIN: std::time::Duration = std::time::Duration::from_secs(4);
+/// Then, how long to hand its duties over to its peers.
+pub const HAND_OVER_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn default_drain_timeout_secs() -> u64 {
-    25
+    20
 }
 
 fn default_lease_renew_secs() -> u64 {
@@ -3925,6 +3934,14 @@ fn default_isolation_mode() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The deploy stops a node with 30 s to end in, then kills it.
+    #[test]
+    fn a_stop_by_the_defaults_ends_before_the_deploy_kills_it() {
+        let drain = std::time::Duration::from_secs(default_drain_timeout_secs());
+        let whole = drain + END_LEFT_WITHIN + STORE_WITHIN + HAND_OVER_WITHIN;
+        assert!(whole <= std::time::Duration::from_secs(28), "{whole:?}");
+    }
 
     #[test]
     fn test_default_manifest() {

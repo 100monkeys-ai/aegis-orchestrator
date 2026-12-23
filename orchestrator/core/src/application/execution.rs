@@ -974,32 +974,12 @@ impl StandardExecutionService {
             .iter()
             .map(|e| (*e.key(), e.value().clone()))
             .collect();
-        let mut ended = 0;
-        for (id, token) in left {
-            if let Ok(Some(mut execution)) = self.repository.find_by_id_unscoped(id).await {
-                let failed_iteration = execution.fail_node_drained();
-                if execution.status == ExecutionStatus::Failed {
-                    let tenant_id = execution.tenant_id.clone();
-                    match self
-                        .repository
-                        .save_for_tenant(&tenant_id, &execution)
-                        .await
-                    {
-                        Ok(()) => {
-                            publish_execution_failure(
-                                &self.event_bus,
-                                &execution,
-                                failed_iteration,
-                                execution.error.clone().unwrap_or_default(),
-                            );
-                            ended += 1;
-                        }
-                        Err(e) => {
-                            tracing::warn!(execution_id = %id, error = %e, "Could not end a run at the end of the drain; the restart pass ends it")
-                        }
-                    }
-                }
-            }
+        let ended = ended_within(
+            crate::domain::node_config::END_LEFT_WITHIN,
+            left.iter().map(|(id, _)| self.end_node_drained(*id)),
+        )
+        .await;
+        for (_, token) in &left {
             token.cancel();
         }
         let outcome = DrainOutcome {
@@ -1008,6 +988,35 @@ impl StandardExecutionService {
         };
         tracing::info!(?outcome, "Drain done");
         outcome
+    }
+
+    /// End the run `id`, left at the end of the drain, as `node_drained`.
+    /// False when it could not be; the restart pass ends it then.
+    async fn end_node_drained(&self, id: ExecutionId) -> bool {
+        let mut execution = match self.repository.find_by_id_unscoped(id).await {
+            Ok(Some(execution)) => execution,
+            _ => return false,
+        };
+        let failed_iteration = execution.fail_node_drained();
+        if execution.status != ExecutionStatus::Failed {
+            return false;
+        }
+        let tenant_id = execution.tenant_id.clone();
+        if let Err(e) = self
+            .repository
+            .save_for_tenant(&tenant_id, &execution)
+            .await
+        {
+            tracing::warn!(execution_id = %id, error = %e, "Could not end a run at the end of the drain; the restart pass ends it");
+            return false;
+        }
+        publish_execution_failure(
+            &self.event_bus,
+            &execution,
+            failed_iteration,
+            execution.error.clone().unwrap_or_default(),
+        );
+        true
     }
 
     /// Cancels reach the owner of a run this node does not supervise
@@ -1761,6 +1770,19 @@ enum Placed {
     OnPeer(ExecutionId),
     /// It starts here, under the id a failed forward used, if any.
     Here(Option<ExecutionId>),
+}
+
+/// Wait for `ends`, all at once and none for longer than `limit`: how many
+/// ended what they were for. The database may not answer a stopping node.
+async fn ended_within(
+    limit: std::time::Duration,
+    ends: impl IntoIterator<Item = impl std::future::Future<Output = bool>>,
+) -> usize {
+    let ends = ends
+        .into_iter()
+        .map(|end| async move { tokio::time::timeout(limit, end).await.unwrap_or(false) });
+    let ended = futures::future::join_all(ends).await;
+    ended.into_iter().filter(|ended| *ended).count()
 }
 
 /// What a drain did (ADR-152 D5.9).
@@ -8838,6 +8860,21 @@ mod tests {
             Arc::new(EventBus::new(16)),
             Arc::new(crate::domain::node_config::NodeConfigManifest::default()),
         )
+    }
+
+    /// A database that does not answer holds the stop no longer than the
+    /// time for it, and keeps no other run from being ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_cannot_be_ended_holds_up_neither_the_stop_nor_the_other_runs() {
+        use futures::FutureExt;
+        let limit = std::time::Duration::from_secs(2);
+        let ends = vec![
+            std::future::pending::<bool>().boxed(),
+            std::future::ready(true).boxed(),
+            std::future::ready(false).boxed(),
+        ];
+        let ended = tokio::time::timeout(limit * 2, ended_within(limit, ends)).await;
+        assert_eq!(ended, Ok(1));
     }
 
     /// ADR-152 D5.9: a draining node starts no new execution, retryably.

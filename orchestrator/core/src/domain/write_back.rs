@@ -326,19 +326,34 @@ impl WriteBack {
         drain(&self.shared, volume, &mut guard).await
     }
 
-    /// Send what every queue holds: shutdown.
+    /// Send what every queue holds, all of them at once: shutdown.
     pub async fn sync_all(&self) -> Result<(), StorageError> {
         let volumes: Vec<VolumeId> = self.volumes.lock().keys().copied().collect();
-        let mut first_error = Ok(());
-        for volume in volumes {
-            if let Err(error) = self.sync(volume).await {
+        let drained = futures::future::join_all(volumes.into_iter().map(|volume| async move {
+            let drained = self.sync(volume).await;
+            if let Err(error) = &drained {
                 tracing::error!(%volume, %error, "write-back queue not drained at shutdown");
-                if first_error.is_ok() {
-                    first_error = Err(error);
-                }
+            }
+            drained
+        }))
+        .await;
+        drained.into_iter().collect()
+    }
+
+    /// [`Self::sync_all`], for at most `limit`: a process that is killed
+    /// while it waits for one volume stores no more of the others either.
+    pub async fn sync_all_within(&self, limit: Duration) -> Result<(), StorageError> {
+        match tokio::time::timeout(limit, self.sync_all()).await {
+            Ok(drained) => drained,
+            Err(_) => {
+                tracing::error!(
+                    limit_secs = limit.as_secs(),
+                    bytes_left = self.host_bytes(),
+                    "write-back queues still held changes when the time to store them was up; those changes are lost"
+                );
+                Err(StorageError::Timeout)
             }
         }
-        first_error
     }
 
     /// The bytes every queue of this host holds.

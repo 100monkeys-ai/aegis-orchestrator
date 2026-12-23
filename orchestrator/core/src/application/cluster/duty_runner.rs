@@ -241,6 +241,20 @@ impl DutyRunnerHandle {
             let _ = task.await;
         }
     }
+
+    /// [`Self::shutdown`], for at most `limit`; whether every duty stopped.
+    /// One that was still in its tick keeps its lease: a peer takes the duty
+    /// once that has run out.
+    pub async fn shutdown_within(self, limit: Duration) -> bool {
+        let stopped = tokio::time::timeout(limit, self.shutdown()).await.is_ok();
+        if !stopped {
+            tracing::warn!(
+                limit_secs = limit.as_secs(),
+                "Duties were still running when the time to hand them over was up; a peer takes them when their leases run out"
+            );
+        }
+        stopped
+    }
 }
 
 impl Drop for DutyRunnerHandle {
@@ -722,6 +736,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got, Some(DutyEpoch(2)), "released at once, not after 15 s");
+    }
+
+    /// A duty's tick may take minutes, and the stop does not wait for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_duty_in_its_tick_does_not_hold_up_the_stop() {
+        let mut runner = ClusterDutyRunner::new(DutyLeasing::Solo);
+        runner.register(DUTY, DutySchedule::on_acquire(), |_| {
+            std::future::pending::<()>()
+        });
+        let handle = runner.spawn();
+        settle().await;
+        let limit = Duration::from_secs(2);
+        let stopped = tokio::time::timeout(limit * 2, handle.shutdown_within(limit)).await;
+        assert_eq!(stopped, Ok(false));
     }
 
     #[tokio::test(start_paused = true)]

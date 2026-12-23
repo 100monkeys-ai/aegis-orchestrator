@@ -6150,12 +6150,17 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // What the write-back queues hold goes to storage before the leases it
     // is held under lapse with this process.
     if let Some(write_back) = write_back_queues.as_ref() {
-        match write_back.sync_all().await {
+        match write_back
+            .sync_all_within(aegis_orchestrator_core::domain::node_config::STORE_WITHIN)
+            .await
+        {
             Ok(()) => info!("write-back queues drained"),
             Err(e) => error!(error = %e, "write-back queues not all drained at shutdown"),
         }
     }
-    duty_runner.shutdown().await;
+    duty_runner
+        .shutdown_within(aegis_orchestrator_core::domain::node_config::HAND_OVER_WITHIN)
+        .await;
 
     Ok(())
 }
