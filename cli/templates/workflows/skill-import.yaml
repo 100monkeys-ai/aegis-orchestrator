@@ -14,12 +14,16 @@ metadata:
       skill_url:
         type: string
         description: >-
-          URL of the SKILL.md file to import: http:// or https://, a host of
-          letters, digits, dots and hyphens, an optional :port, then an optional
-          path, query and fragment of letters, digits and - . _ ~ % / ? # & = + , : @
-          (no quote, space, semicolon, $, backtick, parenthesis or user info).
+          URL of the raw SKILL.md file to import, on GitHub:
+          https://raw.githubusercontent.com/OWNER/REPO/BRANCH/PATH/SKILL.md, or
+          https://github.com/OWNER/REPO/raw/BRANCH/PATH/SKILL.md. Any other
+          host, and the github.com page that displays the file, is refused.
+          The path, query and fragment hold letters, digits and
+          - . _ ~ % / ? # & = + , : @ only.
         maxLength: 2048
-        pattern: "^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?([/?#][A-Za-z0-9._~%/?#&=+,:@-]*)?$"
+        # The hosts are FETCH's own, so an address it cannot reach is refused
+        # at the start. No quote, space or shell character is admitted.
+        pattern: '^https://(raw\.githubusercontent\.com|github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/raw)/[A-Za-z0-9._~%/?#&=+,:@-]+$'
       agent_name_override:
         type: string
         description: Optional override for the agent name derived from the skill
@@ -39,12 +43,18 @@ spec:
       image: "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/buildpack-deps:bookworm-curl@sha256:47829a8a72a39ce95fd43d0676572a3e6b7488caa2d6cadae9fe90b0ff77e755"
       shell: false
       command: ["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--", "{{{input.skill_url}}}"]
-      # The skill's URL is the caller's, so any public host, on 443 alone
-      # (AEGIS ADR-169 D10); its context must allow any_public_host.
+      # Exact hosts (AEGIS ADR-169 D10, and its Update of 2026-12-23 on this
+      # workflow): no plan's context admits any_public_host. A github.com
+      # /raw/ address redirects to raw.githubusercontent.com. A host added here
+      # is added to skill_url's pattern and description too.
       network:
         egress:
-          - any_public_host: true
+          - host: raw.githubusercontent.com
             ports: [443]
+            protocol: tls
+          - host: github.com
+            ports: [443]
+            protocol: tls
       resources:
         cpu: 250
         memory: "128Mi"

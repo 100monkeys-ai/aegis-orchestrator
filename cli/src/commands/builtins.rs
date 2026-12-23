@@ -1691,6 +1691,91 @@ mod tests {
         }
     }
 
+    /// zaru ITEM-1917: a plan's security context does not admit
+    /// `any_public_host` (AEGIS DEC-169 clause 3), and a built-in workflow
+    /// gets no grant row, so one that asks for any public host is refused for
+    /// every plan. Built-in templates name exact hosts (clause 11).
+    #[test]
+    fn every_builtin_workflow_runs_within_a_plans_network() {
+        use aegis_orchestrator_core::domain::network_decision::{
+            AnyPublicHostGrant, NetworkCeiling,
+        };
+        use aegis_orchestrator_core::domain::network_policy::NetworkPolicy;
+
+        fn networks(value: &serde_yaml::Value, found: &mut Vec<serde_yaml::Value>) {
+            match value {
+                serde_yaml::Value::Mapping(map) => {
+                    for (key, inner) in map {
+                        if key.as_str() == Some("network") {
+                            found.push(inner.clone());
+                        } else {
+                            networks(inner, found);
+                        }
+                    }
+                }
+                serde_yaml::Value::Sequence(items) => {
+                    items.iter().for_each(|item| networks(item, found));
+                }
+                _ => {}
+            }
+        }
+
+        // What aegis-platform-deployment gives each zaru-* context.
+        let plan: NetworkCeiling = serde_yaml::from_str(
+            "max_egress:\n  - any_public_host: true\n    ports: [443, 22]\nallow_any_public_host: false\n",
+        )
+        .expect("a plan's network ceiling parses");
+
+        let mut refused = Vec::new();
+        for (name, yaml) in BUILTIN_WORKFLOWS {
+            let raw: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            let mut declared = Vec::new();
+            networks(&raw["spec"], &mut declared);
+            for network in declared {
+                let policy: NetworkPolicy = serde_yaml::from_value(network)
+                    .unwrap_or_else(|e| panic!("{name} declares a network that does not parse: {e}"));
+                if let Err(why) = plan.bound("a plan's context", AnyPublicHostGrant::None, &policy) {
+                    refused.push(format!("{name}: {why}"));
+                }
+            }
+        }
+        assert!(
+            refused.is_empty(),
+            "these built-in workflows are refused for every plan:\n{}",
+            refused.join("\n")
+        );
+    }
+
+    /// zaru ITEM-1917: the address `skill-import` takes is one its FETCH can
+    /// reach, so an address elsewhere is refused at the start, in words that
+    /// name the hosts, and not after a container has failed.
+    #[test]
+    fn skill_import_takes_only_the_addresses_its_fetch_reaches() {
+        let raw: serde_yaml::Value = serde_yaml::from_str(SKILL_IMPORT_WORKFLOW_TEMPLATE).unwrap();
+        let hosts: Vec<&str> = raw["spec"]["states"]["FETCH"]["network"]["egress"]
+            .as_sequence()
+            .expect("FETCH declares its egress")
+            .iter()
+            .filter_map(|rule| rule["host"].as_str())
+            .collect();
+        assert_eq!(hosts, vec!["raw.githubusercontent.com", "github.com"]);
+
+        let url = &raw["metadata"]["input_schema"]["properties"]["skill_url"];
+        assert_eq!(
+            url["pattern"].as_str(),
+            Some(
+                r"^https://(raw\.githubusercontent\.com|github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/raw)/[A-Za-z0-9._~%/?#&=+,:@-]+$"
+            )
+        );
+        let description = url["description"].as_str().unwrap_or_default();
+        for host in hosts {
+            assert!(
+                description.contains(host),
+                "skill_url's description does not name {host}: {description}"
+            );
+        }
+    }
+
     /// Regression test for the built-in `skill-import` workflow ending in
     /// FAILED on every run (AEGIS ADR-017, Update of 2026-10-02): its
     /// validation state asked its agent for `quality_score`, while the worker
