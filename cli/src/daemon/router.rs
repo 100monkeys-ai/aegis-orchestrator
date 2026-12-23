@@ -31,6 +31,7 @@ use crate::daemon::handlers::billing::{
     change_tier_handler, create_checkout_handler, create_portal_handler, get_subscription_handler,
     list_invoices_handler, list_prices_handler, preview_tier_change_handler, update_seats_handler,
 };
+use crate::daemon::handlers::billing_time_limit::within_time_limit;
 use crate::daemon::handlers::canvas::{
     create_session_handler as canvas_create_session_handler,
     get_session_handler as canvas_get_session_handler,
@@ -408,17 +409,21 @@ pub(crate) fn create_router(
         .route("/v1/colony/saml", get(get_saml_config).put(set_saml_config))
         .route("/v1/colony/subscription", get(get_subscription))
         // Stripe billing integration (BC-12)
-        .route("/v1/billing/prices", get(list_prices_handler))
-        .route("/v1/billing/checkout", post(create_checkout_handler))
-        .route("/v1/billing/portal", post(create_portal_handler))
-        .route("/v1/billing/seats", post(update_seats_handler))
-        .route(
-            "/v1/billing/preview-tier-change",
-            post(preview_tier_change_handler),
+        .merge(
+            Router::new()
+                .route("/v1/billing/prices", get(list_prices_handler))
+                .route("/v1/billing/checkout", post(create_checkout_handler))
+                .route("/v1/billing/portal", post(create_portal_handler))
+                .route("/v1/billing/seats", post(update_seats_handler))
+                .route(
+                    "/v1/billing/preview-tier-change",
+                    post(preview_tier_change_handler),
+                )
+                .route("/v1/billing/change-tier", post(change_tier_handler))
+                .route("/v1/billing/subscription", get(get_subscription_handler))
+                .route("/v1/billing/invoices", get(list_invoices_handler))
+                .route_layer(middleware::from_fn(within_time_limit)),
         )
-        .route("/v1/billing/change-tier", post(change_tier_handler))
-        .route("/v1/billing/subscription", get(get_subscription_handler))
-        .route("/v1/billing/invoices", get(list_invoices_handler))
         // Consumer self-service (ADR-097) — login-time tenant provisioning self-heal
         .route(
             "/v1/consumer/ensure-provisioned",

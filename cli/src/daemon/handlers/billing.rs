@@ -68,6 +68,7 @@ use stripe_product::price::ListPrice;
 use stripe_product::product::ListProduct;
 use stripe_product::RecurringInterval;
 
+use crate::daemon::handlers::billing_time_limit::STRIPE_TIME_LIMIT;
 use crate::daemon::state::AppState;
 
 // ── Stripe client helper ────────────────────────────────────────────────────
@@ -3186,7 +3187,9 @@ async fn handle_checkout_completed(
         .and_then(|v| v.as_str())
         .unwrap_or_default();
 
-    let Some(lines) = checkout_subscription_lines(state, subscription_id).await else {
+    let lines = checkout_subscription_lines(state, subscription_id);
+    let lines = tokio::time::timeout(STRIPE_TIME_LIMIT, lines).await;
+    let Some(lines) = lines.ok().flatten() else {
         warn!(
             "checkout.session.completed: subscription not readable from Stripe; \
              customer.subscription.created records it"
@@ -3766,7 +3769,13 @@ async fn handle_subscription_updated(
     // When the base plan tier changes (e.g. Pro → Business via Stripe Portal),
     // the seat add-on line item may still reference the old tier's price. Detect
     // this and swap it to the new tier's seat price, preserving quantity.
-    migrate_seat_addon_if_needed(state, obj, &tier).await;
+    let migrated = migrate_seat_addon_if_needed(state, obj, &tier);
+    if tokio::time::timeout(STRIPE_TIME_LIMIT, migrated)
+        .await
+        .is_err()
+    {
+        warn!(tenant_id = %sub.tenant_id, "Stripe did not answer about the seat add-on in time");
+    }
 
     info!(
         tenant_id = %sub.tenant_id,

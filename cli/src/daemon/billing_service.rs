@@ -22,6 +22,8 @@ use stripe_billing::subscription::{CancelSubscription, RetrieveSubscription, Upd
 use stripe_core::customer::CreateCustomer;
 use tracing::{info, warn};
 
+use crate::daemon::handlers::billing_time_limit::STRIPE_TIME_LIMIT;
+
 use crate::daemon::handlers::billing::{
     find_seat_price_id, plan_lines_from_typed, seat_update_for_members, PlanLine,
 };
@@ -170,11 +172,10 @@ impl BillingService for StripeBillingService {
         .into_iter()
         .collect();
 
-        let customer = CreateCustomer::new()
-            .email(owner_email)
-            .metadata(metadata)
-            .send(&stripe_client)
+        let request = CreateCustomer::new().email(owner_email).metadata(metadata);
+        let customer = tokio::time::timeout(STRIPE_TIME_LIMIT, request.send(&stripe_client))
             .await
+            .map_err(|_| BillingServiceError::Stripe("no answer in time".to_string()))?
             .map_err(|e| BillingServiceError::Stripe(e.to_string()))?;
         let customer_id = customer.id.to_string();
 

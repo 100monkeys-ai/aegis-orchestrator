@@ -12,6 +12,7 @@ pub(crate) mod admin;
 pub(crate) mod agents;
 pub(crate) mod api_keys;
 pub(crate) mod billing;
+pub(crate) mod billing_time_limit;
 pub(crate) mod canvas;
 pub(crate) mod cluster;
 pub(crate) mod colony;
