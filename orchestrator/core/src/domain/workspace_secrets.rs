@@ -102,6 +102,41 @@ pub fn scrub(text: &str, values: &std::collections::HashMap<SecretRef, String>) 
     s
 }
 
+/// The refusal of a team's secret to a run a team Member started
+/// (aegis-architecture ITEM-40; Jeshua, Q-52): a team's secret values are
+/// read only by a run its owner or an admin started, as reveal is theirs
+/// alone (ADR-166).
+pub const MEMBER_RUN_READS_NO_TEAM_SECRET: &str =
+    "a run a team member started reads none of the team's secrets: only a run the team's owner or an admin started does";
+
+/// The refusal of a team's secret to a run no person and no workload
+/// started (aegis-architecture ITEM-40).
+pub const UNOWNED_RUN_READS_NO_TEAM_SECRET: &str =
+    "a run no team owner or admin started reads none of the team's secrets";
+
+/// A person's standing in a team, as reading the team's secrets needs it.
+#[async_trait::async_trait]
+pub trait TeamRoles: Send + Sync {
+    /// Whether `sub` is an active owner or admin of the team whose workspace
+    /// is `team`.
+    async fn is_owner_or_admin(&self, team: &TenantId, sub: &str) -> anyhow::Result<bool>;
+}
+
+/// Who may read a team's secret values in a run (aegis-architecture
+/// ITEM-40).
+#[async_trait::async_trait]
+pub trait SecretReaders: Send + Sync {
+    /// Why the run `run` in the team workspace `team` reads none of the
+    /// team's secret values, or `None` when it may. A run whose record or
+    /// whose starter's role cannot be read is an error, never a run that
+    /// may.
+    async fn read_refusal(
+        &self,
+        team: &TenantId,
+        run: uuid::Uuid,
+    ) -> anyhow::Result<Option<&'static str>>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

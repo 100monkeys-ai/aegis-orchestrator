@@ -2848,6 +2848,30 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         )
         .with_step_files(step_files.clone()),
     );
+    // aegis-architecture ITEM-40 (Q-52): a team's secret values reach only a
+    // run its owner or an admin started, or a workload a team manager bound.
+    // With no database there are no teams, and no team secret is read.
+    if let Some(pool) = db_pool.as_ref() {
+        run_container_step_use_case.set_secret_readers(Arc::new(
+            aegis_orchestrator_core::application::run_container_step::RecordedSecretReaders::new(
+                workflow_execution_repo.clone(),
+                Arc::new(
+                    aegis_orchestrator_core::application::run_container_step::RepositoryTeamRoles::new(
+                        Arc::new(
+                            aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
+                                pool.clone(),
+                            ),
+                        ),
+                        Arc::new(
+                            aegis_orchestrator_core::infrastructure::repositories::PgMembershipRepository::new(
+                                pool.clone(),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ));
+    }
     // AEGIS ADR-169 D8: every step is placed on its run's step network.
     let image_build_networks = crate::daemon::run_networks::wire(
         config.spec.network_layer.as_ref(),

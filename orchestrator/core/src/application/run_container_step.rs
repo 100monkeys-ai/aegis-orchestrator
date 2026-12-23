@@ -108,6 +108,9 @@ pub struct RunContainerStepUseCase {
         Arc<crate::infrastructure::secrets_manager::SecretsManager>,
         Arc<dyn crate::domain::proposed_run::ProposedRuns>,
     )>,
+    /// Who may read a team's secret values (aegis-architecture ITEM-40).
+    /// Unset: no step of a team's run reads one.
+    readers: std::sync::OnceLock<Arc<dyn crate::domain::workspace_secrets::SecretReaders>>,
     /// Where a step's cache and artifacts are kept (AEGIS ADR-050 E7, E8).
     /// Unset: a step runs without them, and that is logged.
     files: std::sync::OnceLock<Arc<crate::application::step_files::StepFilesUseCase>>,
@@ -232,6 +235,109 @@ impl StepVolumes for WorkflowRunVolumes {
             crate::domain::volume::AccessMode::ReadOnly,
         );
         Ok(Some(mount.remote_path))
+    }
+}
+
+/// [`SecretReaders`](crate::domain::workspace_secrets::SecretReaders) read
+/// from the workflow execution's record (aegis-architecture ITEM-40; Jeshua,
+/// Q-52). A run a workload started reads the team's secrets, because only a
+/// team manager binds a workload (ADR-164: "For a team tenant, only a team
+/// manager may call them"). A run a person started reads them when that
+/// person is an active owner or admin of the team. Any other run reads none.
+pub struct RecordedSecretReaders {
+    workflow_executions: Arc<dyn WorkflowExecutionRepository>,
+    roles: Arc<dyn crate::domain::workspace_secrets::TeamRoles>,
+}
+
+impl RecordedSecretReaders {
+    pub fn new(
+        workflow_executions: Arc<dyn WorkflowExecutionRepository>,
+        roles: Arc<dyn crate::domain::workspace_secrets::TeamRoles>,
+    ) -> Self {
+        Self {
+            workflow_executions,
+            roles,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::domain::workspace_secrets::SecretReaders for RecordedSecretReaders {
+    async fn read_refusal(
+        &self,
+        team: &crate::domain::tenant::TenantId,
+        run: uuid::Uuid,
+    ) -> anyhow::Result<Option<&'static str>> {
+        use crate::domain::workspace_secrets::{
+            MEMBER_RUN_READS_NO_TEAM_SECRET, UNOWNED_RUN_READS_NO_TEAM_SECRET,
+        };
+        let execution = self
+            .workflow_executions
+            .find_by_id_for_tenant(team, ExecutionId(run))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .ok_or_else(|| anyhow::anyhow!("workflow execution {run} has no record"))?;
+        if execution.workload_initiator.is_some() {
+            return Ok(None);
+        }
+        let Some(sub) = execution
+            .initiating_user_sub
+            .as_deref()
+            .filter(|sub| !sub.is_empty())
+        else {
+            return Ok(Some(UNOWNED_RUN_READS_NO_TEAM_SECRET));
+        };
+        if self.roles.is_owner_or_admin(team, sub).await? {
+            Ok(None)
+        } else {
+            Ok(Some(MEMBER_RUN_READS_NO_TEAM_SECRET))
+        }
+    }
+}
+
+/// [`TeamRoles`](crate::domain::workspace_secrets::TeamRoles) read from the
+/// teams and their memberships.
+pub struct RepositoryTeamRoles {
+    teams: Arc<dyn crate::domain::team::TeamRepository>,
+    memberships: Arc<dyn crate::domain::team::MembershipRepository>,
+}
+
+impl RepositoryTeamRoles {
+    pub fn new(
+        teams: Arc<dyn crate::domain::team::TeamRepository>,
+        memberships: Arc<dyn crate::domain::team::MembershipRepository>,
+    ) -> Self {
+        Self { teams, memberships }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::domain::workspace_secrets::TeamRoles for RepositoryTeamRoles {
+    async fn is_owner_or_admin(
+        &self,
+        team: &crate::domain::tenant::TenantId,
+        sub: &str,
+    ) -> anyhow::Result<bool> {
+        use crate::domain::team::{MembershipRole, MembershipStatus};
+        let Some(found) = self
+            .teams
+            .find_by_tenant_id(team)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+        else {
+            return Ok(false);
+        };
+        Ok(self
+            .memberships
+            .find_by_team(&found.id)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .into_iter()
+            .any(|m| {
+                m.user_id == sub
+                    && m.status == MembershipStatus::Active
+                    && matches!(m.role, MembershipRole::Owner | MembershipRole::Admin)
+            }))
     }
 }
 
@@ -599,6 +705,7 @@ impl RunContainerStepUseCase {
             trees: std::sync::OnceLock::new(),
             volumes: std::sync::OnceLock::new(),
             secrets: std::sync::OnceLock::new(),
+            readers: std::sync::OnceLock::new(),
             files: std::sync::OnceLock::new(),
             networks: std::sync::OnceLock::new(),
         }
@@ -651,6 +758,16 @@ impl RunContainerStepUseCase {
     ) -> Self {
         let _ = self.secrets.set((secrets, proposed));
         self
+    }
+
+    /// Who may read a team's secret values in a run (aegis-architecture
+    /// ITEM-40). Wired once at startup; a second call is ignored. Unset, no
+    /// step of a team's run reads one.
+    pub fn set_secret_readers(
+        &self,
+        readers: Arc<dyn crate::domain::workspace_secrets::SecretReaders>,
+    ) {
+        let _ = self.readers.set(readers);
     }
 
     /// Read each `((secret.PATH#FIELD))` in the step's env from the run's own
@@ -708,6 +825,30 @@ impl RunContainerStepUseCase {
             return Err(RunContainerStepError::Refused(
                 "only a workspace's own run may name ((secret.…)) in a step's env".into(),
             ));
+        }
+        // aegis-architecture ITEM-40 (Jeshua, Q-52): a team's secret values
+        // reach only a run its owner or an admin started, or a workload a
+        // team manager bound; when that cannot be read, none.
+        if tenant.is_team() {
+            let Some(readers) = self.readers.get() else {
+                return Err(RunContainerStepError::Refused(
+                    "this node cannot read who started the run, so a team's ((secret.…)) is not read"
+                        .into(),
+                ));
+            };
+            match readers.read_refusal(tenant, run).await {
+                Ok(None) => {}
+                Ok(Some(refusal)) => {
+                    return Err(RunContainerStepError::Refused(refusal.to_string()));
+                }
+                Err(e) => {
+                    warn!(error = %e, "who started a step's run could not be read");
+                    return Err(RunContainerStepError::Refused(
+                        "who started the step's run could not be read, so its ((secret.…)) is not read"
+                            .into(),
+                    ));
+                }
+            }
         }
         for r in wanted {
             if values.contains_key(&r) {
@@ -1728,6 +1869,7 @@ mod tests {
             vec![StubOutcome::Success(echo)],
         )]));
         let uc = placed(runner.clone()).with_secrets(store, Arc::new(Proposed(false)));
+        uc.set_secret_readers(Arc::new(Readers(None)));
         let mut input = make_input("deploy");
         input.tenant_id = team;
         input.env.insert(
@@ -1941,6 +2083,12 @@ spec:
                 store.clone(),
                 Arc::new(RecordedProposedRuns::new(executions.clone())),
             );
+            // A workload's run reads the team's secrets (ITEM-40): only a
+            // team manager binds a workload.
+            uc.set_secret_readers(Arc::new(RecordedSecretReaders::new(
+                executions.clone(),
+                Arc::new(Admins(Vec::new())),
+            )));
             let mut input = make_input("drift");
             input.tenant_id = team.clone();
             input.workflow_execution_id = Some(run);
@@ -1966,6 +2114,197 @@ spec:
                 );
                 assert!(runner.recorded_configs().is_empty());
             }
+        }
+    }
+
+    /// aegis-architecture ITEM-40, the read half (Jeshua, Q-52; the
+    /// coordinator's brief W73c: secret values are read only by runs a
+    /// team's owner or an admin started, as ADR-166 reserves reveal to
+    /// them): a run a team Member started reads none of the team's secrets,
+    /// such as the owner/admin-only db-query URL, and no container runs.
+    /// Red first: on trunk the step reads the secret and runs.
+    #[tokio::test]
+    async fn a_members_run_reads_no_admin_secret() {
+        use crate::domain::secrets::{AccessContext, SensitiveString};
+        use crate::domain::workflow::WorkflowExecution;
+        use crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository;
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        use crate::infrastructure::workflow_parser::WorkflowParser;
+        let team =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let store = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+        ));
+        let at = crate::domain::workspace_secrets::SecretRef::parse("planetscale/pgq-reader#url")
+            .unwrap()
+            .location(&team);
+        store
+            .write_secret(
+                &at.effective_mount(),
+                &at.path,
+                HashMap::from([(
+                    "url".to_string(),
+                    SensitiveString::new("postgres://reader:R34D3R@db.internal/platform"),
+                )]),
+                &AccessContext::system("test"),
+            )
+            .await
+            .unwrap();
+        let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        let workflow = WorkflowParser::parse_yaml(SHADOW_RUN_WORKFLOW).unwrap();
+        let run = uuid::Uuid::new_v4();
+        let mut execution = WorkflowExecution::new(
+            &workflow,
+            ExecutionId(run),
+            serde_json::json!({}),
+            "zaru-pro".to_string(),
+        );
+        execution.tenant_id = team.clone();
+        execution.initiating_user_sub = Some("member-1".to_string());
+        executions.save_for_tenant(&team, &execution).await.unwrap();
+        let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+            "drift".to_string(),
+            vec![StubOutcome::Success(ok_result(0))],
+        )]));
+        let uc = placed(runner.clone()).with_secrets(
+            store,
+            Arc::new(RecordedProposedRuns::new(executions.clone())),
+        );
+        let mut input = make_input("drift");
+        input.tenant_id = team;
+        input.workflow_execution_id = Some(run);
+        input
+            .env
+            .insert("U".into(), "((secret.planetscale/pgq-reader#url))".into());
+        let out = uc.run(input).await;
+        assert!(
+            matches!(&out, Err(RunContainerStepError::Refused(_))),
+            "a team member's run read the team's admin-only secret"
+        );
+        assert!(
+            runner.recorded_configs().is_empty(),
+            "a team member's run's step ran with the team's secret"
+        );
+    }
+
+    /// Whether a run may read a team's secrets, as the test says.
+    struct Readers(Option<&'static str>);
+
+    #[async_trait::async_trait]
+    impl crate::domain::workspace_secrets::SecretReaders for Readers {
+        async fn read_refusal(
+            &self,
+            _team: &crate::domain::tenant::TenantId,
+            _run: uuid::Uuid,
+        ) -> anyhow::Result<Option<&'static str>> {
+            Ok(self.0)
+        }
+    }
+
+    /// The team's owners and admins, by subject.
+    struct Admins(Vec<&'static str>);
+
+    #[async_trait::async_trait]
+    impl crate::domain::workspace_secrets::TeamRoles for Admins {
+        async fn is_owner_or_admin(
+            &self,
+            _team: &crate::domain::tenant::TenantId,
+            sub: &str,
+        ) -> anyhow::Result<bool> {
+            Ok(self.0.iter().any(|admin| *admin == sub))
+        }
+    }
+
+    /// aegis-architecture ITEM-40 (Q-52): which runs read a team's secret.
+    /// An admin's run does; a Member's run, a run nobody started and a run
+    /// whose record is missing do not, each with its sentence; a workload's
+    /// run does (only a team manager binds one).
+    #[tokio::test]
+    async fn only_a_run_a_teams_owner_or_admin_started_reads_its_secrets() {
+        use crate::domain::workflow::WorkflowExecution;
+        use crate::domain::workspace_secrets::{
+            SecretReaders, MEMBER_RUN_READS_NO_TEAM_SECRET, UNOWNED_RUN_READS_NO_TEAM_SECRET,
+        };
+        use crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository;
+        use crate::infrastructure::workflow_parser::WorkflowParser;
+        let team =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        let workflow = WorkflowParser::parse_yaml(SHADOW_RUN_WORKFLOW).unwrap();
+        let readers =
+            RecordedSecretReaders::new(executions.clone(), Arc::new(Admins(vec!["admin-1"])));
+        for (starter, expected) in [
+            (Some("admin-1"), None),
+            (Some("member-1"), Some(MEMBER_RUN_READS_NO_TEAM_SECRET)),
+            (None, Some(UNOWNED_RUN_READS_NO_TEAM_SECRET)),
+        ] {
+            let run = uuid::Uuid::new_v4();
+            let mut execution = WorkflowExecution::new(
+                &workflow,
+                ExecutionId(run),
+                serde_json::json!({}),
+                "zaru-pro".to_string(),
+            );
+            execution.tenant_id = team.clone();
+            execution.initiating_user_sub = starter.map(str::to_string);
+            executions.save_for_tenant(&team, &execution).await.unwrap();
+            assert_eq!(
+                readers.read_refusal(&team, run).await.unwrap(),
+                expected,
+                "a run started by {starter:?}"
+            );
+        }
+        assert!(
+            readers
+                .read_refusal(&team, uuid::Uuid::new_v4())
+                .await
+                .is_err(),
+            "a run with no record is not taken for one that may read"
+        );
+    }
+
+    /// aegis-architecture ITEM-40: a Member's run is refused with its
+    /// sentence before any value is read, and a node that cannot read who
+    /// started a run reads no team secret at all.
+    #[tokio::test]
+    async fn a_team_secret_is_refused_with_its_sentence_and_fails_closed() {
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        let team =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let store = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+        ));
+        for readers in [
+            Some(crate::domain::workspace_secrets::MEMBER_RUN_READS_NO_TEAM_SECRET),
+            None,
+        ] {
+            let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+                "deploy".to_string(),
+                vec![StubOutcome::Success(ok_result(0))],
+            )]));
+            let uc = placed(runner.clone()).with_secrets(store.clone(), Arc::new(Proposed(false)));
+            if let Some(refusal) = readers {
+                uc.set_secret_readers(Arc::new(Readers(Some(refusal))));
+            }
+            let mut input = make_input("deploy");
+            input.tenant_id = team.clone();
+            input
+                .env
+                .insert("T".into(), "((secret.planetscale/pgq-reader#url))".into());
+            let refused = uc.run(input).await;
+            match readers {
+                Some(refusal) => assert!(
+                    matches!(&refused, Err(RunContainerStepError::Refused(s)) if s.as_str() == refusal),
+                    "a member's run was not refused with its sentence"
+                ),
+                None => assert!(
+                    matches!(&refused, Err(RunContainerStepError::Refused(s)) if s.contains("cannot read who started")),
+                    "a node with no readers read a team secret"
+                ),
+            }
+            assert!(runner.recorded_configs().is_empty());
         }
     }
 
