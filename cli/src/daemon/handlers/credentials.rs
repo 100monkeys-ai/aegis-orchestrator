@@ -17,6 +17,7 @@
 //! | `DELETE /v1/credentials/{id}` | ConsumerUser \| TenantUser \| Operator | `CredentialDelete` |
 //! | `PATCH /v1/credentials/{id}` (own MCP server) | ConsumerUser \| TenantUser \| Operator | `CredentialRotate` |
 //! | `GET /v1/credentials/{id}/tools` (own MCP server) | ConsumerUser \| TenantUser \| Operator | `CredentialRead` |
+//! | `POST /v1/credentials/{id}/value` | ConsumerUser \| TenantUser | `CredentialRead` |
 //! | `POST /v1/credentials/{id}/rotate` | ConsumerUser \| TenantUser \| Operator | `CredentialRotate` |
 //! | `POST /v1/credentials/{id}/introspect` | ConsumerUser \| TenantUser \| Operator | `CredentialRead` |
 //! | `GET /v1/credentials/{id}/grants` | ConsumerUser \| TenantUser \| Operator | `CredentialRead` |
@@ -27,6 +28,9 @@
 //! | `GET /v1/credentials/oauth/providers` | ConsumerUser \| TenantUser | `CredentialList` |
 //! | `POST /v1/credentials/oauth/device/poll` | ConsumerUser \| TenantUser | `CredentialCreate` |
 //! | `/v1/secrets/*` | Operator \| Admin | — |
+//!
+//! A person's token must carry the scope named; without it the route answers
+//! 403 `insufficient_scope`. An operator reaches the by-id routes by role.
 //!
 //! The `{id}` routes additionally pass the caller to the service as a
 //! [`CredentialActor`]; the service decides whether that caller may reach
@@ -54,6 +58,7 @@ use aegis_orchestrator_core::domain::vault_audit::{
     OUTCOME_ANSWERED,
 };
 use aegis_orchestrator_core::infrastructure::secrets_manager::SecretsManager;
+use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -70,6 +75,18 @@ use std::sync::Arc;
 // Authorization helpers
 // ============================================================================
 
+/// Require `scope` among the scopes of the caller's token: 403
+/// `insufficient_scope` without it.
+#[allow(clippy::result_large_err)]
+fn require_scope(extensions: &axum::http::Extensions, scope: ApiScope) -> Result<(), Response> {
+    extensions
+        .get::<ScopeGuard>()
+        .cloned()
+        .unwrap_or_default()
+        .require(scope.as_str())
+        .map_err(IntoResponse::into_response)
+}
+
 /// Require that the caller is a `ConsumerUser` or `TenantUser` AND holds the
 /// given `scope`. Returns `(user_id, tenant_id)` on success, the tenant being
 /// the one the tenant middleware resolved for this request (ADR-111): the
@@ -79,13 +96,10 @@ use std::sync::Arc;
 /// Tenant-scope MCP server was refused even to the tenant's administrator
 /// (AEGIS ADR-158 R14). Who may act at which scope is still decided by the
 /// service, against that tenant.
-///
-/// The `_scope` parameter documents intent; per-scope enforcement is enforced
-/// by the token-issuance layer. The identity kind check is the hard gate here.
 #[allow(clippy::result_large_err)]
 fn require_credential_scope(
     extensions: &axum::http::Extensions,
-    _scope: ApiScope,
+    scope: ApiScope,
 ) -> Result<(String, TenantId), Response> {
     let identity = extensions.get::<UserIdentity>().cloned().ok_or_else(|| {
         (
@@ -94,6 +108,13 @@ fn require_credential_scope(
         )
             .into_response()
     })?;
+
+    if matches!(
+        identity.identity_kind,
+        IdentityKind::ConsumerUser { .. } | IdentityKind::TenantUser { .. }
+    ) {
+        require_scope(extensions, scope)?;
+    }
 
     let effective = extensions.get::<TenantId>().cloned();
     match &identity.identity_kind {
@@ -126,12 +147,13 @@ fn require_credential_scope(
 /// [`CredentialActor`] the service authorises, with the caller's `sub`.
 ///
 /// A missing identity is 401. Consumer and tenant users act as themselves
-/// in their own tenant; operators act as operators, writing only when their
-/// role is `aegis:admin` or `aegis:operator`; service accounts are refused
-/// as before.
+/// in their own tenant, with `scope` in their token; operators act as
+/// operators, writing only when their role is `aegis:admin` or
+/// `aegis:operator`; service accounts are refused as before.
 #[allow(clippy::result_large_err)]
 fn credential_actor(
     extensions: &axum::http::Extensions,
+    scope: ApiScope,
 ) -> Result<(CredentialActor, String), Response> {
     let identity = extensions.get::<UserIdentity>().ok_or_else(|| {
         (
@@ -148,8 +170,7 @@ fn credential_actor(
             identity.sub.clone(),
         )),
         _ => {
-            let (user_id, tenant_id) =
-                require_credential_scope(extensions, ApiScope::CredentialRead)?;
+            let (user_id, tenant_id) = require_credential_scope(extensions, scope)?;
             Ok((
                 CredentialActor::User {
                     user_id: user_id.clone(),
@@ -1048,7 +1069,7 @@ pub(crate) async fn update_own_mcp_server_handler(
     Path(id): Path<String>,
     request: axum::extract::Request,
 ) -> Response {
-    let (actor, sub) = match credential_actor(request.extensions()) {
+    let (actor, sub) = match credential_actor(request.extensions(), ApiScope::CredentialRotate) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1174,7 +1195,7 @@ pub(crate) async fn own_mcp_tools_handler(
     Path(id): Path<String>,
     request: axum::extract::Request,
 ) -> Response {
-    let (actor, _sub) = match credential_actor(request.extensions()) {
+    let (actor, _sub) = match credential_actor(request.extensions(), ApiScope::CredentialRead) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1541,7 +1562,7 @@ pub(crate) async fn get_credential_handler(
     Path(id): Path<String>,
     request: axum::extract::Request,
 ) -> Response {
-    let (actor, _sub) = match credential_actor(request.extensions()) {
+    let (actor, _sub) = match credential_actor(request.extensions(), ApiScope::CredentialRead) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1583,7 +1604,7 @@ pub(crate) async fn revoke_credential_handler(
     Path(id): Path<String>,
     request: axum::extract::Request,
 ) -> Response {
-    let (actor, sub) = match credential_actor(request.extensions()) {
+    let (actor, sub) = match credential_actor(request.extensions(), ApiScope::CredentialDelete) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1634,7 +1655,7 @@ pub(crate) async fn rotate_credential_handler(
     Path(id): Path<String>,
     request: axum::extract::Request,
 ) -> Response {
-    let (actor, sub) = match credential_actor(request.extensions()) {
+    let (actor, sub) = match credential_actor(request.extensions(), ApiScope::CredentialRotate) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1716,6 +1737,9 @@ const VAULT_VALUE_NOT_READABLE_SENTENCE: &str =
 pub(crate) const VAULT_PURPOSE_REQUIRED: &str = "vault_purpose_required";
 const VAULT_PURPOSE_REQUIRED_SENTENCE: &str =
     "Name the purpose of this read: lowercase letters, digits and dashes, at most 64 characters.";
+/// The audited outcome of a read whose token lacks the scope; its answer is
+/// [`require_scope`]'s.
+const VAULT_INSUFFICIENT_SCOPE: &str = "insufficient_scope";
 pub(crate) const VAULT_UNAVAILABLE: &str = "vault_unavailable";
 const VAULT_UNAVAILABLE_SENTENCE: &str =
     "The vault could not be read right now. Try again in a moment.";
@@ -1838,6 +1862,22 @@ pub(crate) async fn read_credential_value_handler(
         }
     };
     let tenant = Some(tenant_id.as_str().to_string());
+
+    let scoped = require_scope(request.extensions(), ApiScope::CredentialRead);
+    if let Err(refusal) = scoped {
+        append_after_act(
+            audit.as_ref(),
+            refuse(
+                VaultCaller::Session,
+                tenant,
+                None,
+                None,
+                VAULT_INSUFFICIENT_SCOPE,
+            ),
+        )
+        .await;
+        return refusal;
+    }
 
     let body = axum::body::to_bytes(request.into_body(), 1024 * 64)
         .await
@@ -1972,7 +2012,7 @@ pub(crate) async fn introspect_credential_handler(
     Path(id): Path<String>,
     request: axum::extract::Request,
 ) -> Response {
-    let (actor, _sub) = match credential_actor(request.extensions()) {
+    let (actor, _sub) = match credential_actor(request.extensions(), ApiScope::CredentialRead) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -2021,7 +2061,7 @@ pub(crate) async fn list_grants_handler(
     Path(id): Path<String>,
     request: axum::extract::Request,
 ) -> Response {
-    let (actor, _sub) = match credential_actor(request.extensions()) {
+    let (actor, _sub) = match credential_actor(request.extensions(), ApiScope::CredentialRead) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -2073,7 +2113,7 @@ pub(crate) async fn add_grant_handler(
     Path(id): Path<String>,
     request: axum::extract::Request,
 ) -> Response {
-    let (actor, user_id) = match credential_actor(request.extensions()) {
+    let (actor, user_id) = match credential_actor(request.extensions(), ApiScope::CredentialGrant) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -2155,7 +2195,7 @@ pub(crate) async fn revoke_grant_handler(
     Path((id, grant_id_str)): Path<(String, String)>,
     request: axum::extract::Request,
 ) -> Response {
-    let (actor, sub) = match credential_actor(request.extensions()) {
+    let (actor, sub) = match credential_actor(request.extensions(), ApiScope::CredentialGrant) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -2750,6 +2790,10 @@ pub(crate) async fn delete_secret_handler(
 #[cfg(test)]
 #[path = "binding_labels_tests.rs"]
 mod binding_labels_tests;
+
+#[cfg(test)]
+#[path = "credential_scope_tests.rs"]
+mod credential_scope_tests;
 
 #[cfg(test)]
 mod tests {
