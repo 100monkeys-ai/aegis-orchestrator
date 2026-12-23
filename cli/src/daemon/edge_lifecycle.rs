@@ -7,7 +7,9 @@
 //!   * Send `EdgeEvent::Hello` carrying capabilities + outer SealNodeEnvelope.
 //!   * Send periodic `Heartbeat` events.
 //!   * For each inbound `EdgeCommand::InvokeTool`:
-//!       * verify inner `SealEnvelope` (token shape + consistency);
+//!       * verify the controller's seal against the keys pinned at
+//!         enrolment (zaru ITEM-1480), then the inner `SealEnvelope`
+//!         (token shape + consistency);
 //!       * resolve `security_context_name` against merged config;
 //!       * enforce SecurityContext via the domain `evaluate` policy;
 //!       * dispatch to local builtin (`cmd.run` runs locally via `tokio::process`);
@@ -537,7 +539,8 @@ fn verify_inner_envelope(
     check_own_tenant(envelope, own_tenant)?;
     // ADR-157 D12: a run an MCP call or a workflow started carries no user
     // token. The orchestrator attests its principal in the payload, under
-    // the controller-signed outer envelope this daemon has already verified.
+    // the controller's seal `verify_controller_seal` has already verified
+    // (zaru ITEM-1480).
     if envelope.user_security_token.trim().is_empty() {
         if attested_principal(envelope).is_some() {
             return check_context_and_tenant(envelope, outer_scn);
@@ -569,12 +572,41 @@ fn verify_inner_envelope(
             ),
         )));
     }
-    // TODO(adr-117): verify the Ed25519 signature on the inner envelope
-    // against the originating principal's public key. Requires the daemon
-    // to reach the controller's IAM proxy / SealSession registry, which
-    // is not wired in v1. Until then we trust the outer SealNodeEnvelope
-    // (controller signed the InvokeToolCommand) plus the fields already
-    // checked above.
+    // The envelope's authenticity is the controller's seal, which
+    // `verify_controller_seal` checked before this (zaru ITEM-1480): it binds
+    // this envelope, its tenant, the context, the tool and the args.
+    Ok(())
+}
+
+/// The command ids this daemon has admitted, each until its seal expires
+/// (zaru ITEM-1480): a sealed command runs at most once.
+fn admitted_commands(
+) -> &'static aegis_orchestrator_core::infrastructure::edge::command_seal::ReplayGuard {
+    static ADMITTED: std::sync::OnceLock<
+        aegis_orchestrator_core::infrastructure::edge::command_seal::ReplayGuard,
+    > = std::sync::OnceLock::new();
+    ADMITTED.get_or_init(Default::default)
+}
+
+/// Verify the controller's seal on `inv` against the keys pinned in
+/// `state_dir` at enrolment, and admit its command id once (zaru ITEM-1480;
+/// Jeshua, Q-53: "Whatever properly SEALs."; ADR-167 D1; ADR-035 Addendum
+/// ADR-117). No pinned keys, no seal, a seal the keys do not verify, one for
+/// another edge or command, or a replay: refused, failing closed.
+fn verify_controller_seal(
+    state_dir: &Path,
+    node_id: &str,
+    inv: &InvokeToolCommand,
+) -> Result<(), Box<EdgeResult>> {
+    use aegis_orchestrator_core::infrastructure::edge::command_seal::{
+        verify_command, CommandSealError, CONTROLLER_KEYS_FILE,
+    };
+    let refuse = |e: CommandSealError| Box::new(error_result("envelope_invalid", e.to_string()));
+    let pinned = std::fs::read_to_string(state_dir.join(CONTROLLER_KEYS_FILE)).ok();
+    let claims = verify_command(pinned.as_deref(), node_id, inv).map_err(refuse)?;
+    if !admitted_commands().admit(&claims.jti, claims.exp, Utc::now().timestamp()) {
+        return Err(refuse(CommandSealError::Replayed));
+    }
     Ok(())
 }
 
@@ -639,6 +671,10 @@ async fn handle_invoke_tool(
             );
         }
     };
+    // zaru ITEM-1480: admitted only under the controller's seal.
+    if let Err(e) = verify_controller_seal(&cfg.state_dir, node_id_str, inv) {
+        return *e;
+    }
     if let Err(e) = verify_inner_envelope(
         envelope,
         &inv.security_context_name,
@@ -1132,6 +1168,278 @@ mod tests {
                 version: 1,
             },
         }
+    }
+
+    // ── zaru ITEM-1480: the controller's seal on every InvokeTool ───────────
+    //
+    // Jeshua, Q-53 (2026-12-22): "Whatever properly SEALs." ADR-167 D1: a
+    // call between AEGIS's parts carries a token the receiver verifies
+    // against the SEAL issuer's published key; ADR-035's Addendum (ADR-117)
+    // and ADR-117 "Local SecurityContext Enforcement on Edge": the inner
+    // envelope is verified on the edge before dispatch. So a command is
+    // admitted only under the controller's seal, checked against the keys
+    // this edge pinned at enrolment (`controller.jwks` in its state
+    // directory), and refused, failing closed, when the seal is missing,
+    // forged, for another edge, replayed or does not cover the command.
+    //
+    // Red first: on the unfixed daemon every command below reaches the
+    // policy check (`policy_violation`: the `probe` context does not allow
+    // `probe.unknown`), sealed or not, so each refusal assertion fails.
+
+    const SEAL_NODE: &str = "00000000-0000-0000-0000-0000000014a0";
+    const SEAL_ISS: &str = "https://controller.example.test";
+
+    /// Two SEAL issuer keys made once for these tests: the controller's
+    /// (pinned) and a stranger's.
+    fn seal_pems() -> &'static (String, String) {
+        static PEMS: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+        PEMS.get_or_init(|| {
+            use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
+            let make = || {
+                rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
+                    .unwrap()
+                    .to_pkcs1_pem(LineEnding::LF)
+                    .unwrap()
+                    .to_string()
+            };
+            (make(), make())
+        })
+    }
+
+    fn seal_issuer(
+        pem: &str,
+    ) -> aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer {
+        aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer::new(
+            pem,
+            SEAL_ISS,
+            &aegis_orchestrator_core::domain::node_config::SealConfig::default(),
+        )
+        .unwrap()
+    }
+
+    /// Pins `issuer`'s keys in `dir` as enrolment does: its JWKS, with the
+    /// issuer's origin under `iss`.
+    fn pin_controller_keys(
+        dir: &Path,
+        issuer: &aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer,
+    ) {
+        let mut doc = issuer.jwks();
+        doc["iss"] = serde_json::json!(issuer.issuer());
+        std::fs::write(dir.join("controller.jwks"), doc.to_string()).unwrap();
+    }
+
+    fn probe_command(command_id: &str, payload: Option<serde_json::Value>) -> InvokeToolCommand {
+        InvokeToolCommand {
+            command_id: command_id.to_string(),
+            security_context_name: "probe".into(),
+            seal_envelope: Some(ProtoSealEnvelope {
+                user_security_token: if payload.is_some() {
+                    String::new()
+                } else {
+                    "header.payload.sig".into()
+                },
+                tenant_id: "t-1".into(),
+                security_context_name: "probe".into(),
+                payload: payload.map(|p| {
+                    aegis_orchestrator_core::application::edge::json_value_to_prost_struct(p)
+                        .unwrap()
+                }),
+                signature: vec![],
+            }),
+            tool_name: "probe.unknown".into(),
+            args: Some(
+                aegis_orchestrator_core::application::edge::json_value_to_prost_struct(
+                    serde_json::json!({ "path": "/etc/hostname" }),
+                )
+                .unwrap(),
+            ),
+            deadline: None,
+        }
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(bytes))
+    }
+
+    /// The controller's seal over `inv`, as the edge-command contract defines
+    /// it: an RS256 JWS of `typ` `aegis-edge-command+jwt` signed by the SEAL
+    /// issuer key, `aud` `edge:<node id>`, `jti` the command id, and the
+    /// tenant, context, tool, args and inner envelope it covers (each a
+    /// SHA-256 of its protobuf encoding, the envelope's with its signature
+    /// emptied), carried in the inner envelope's `signature`.
+    fn controller_seal(
+        inv: &mut InvokeToolCommand,
+        by: &aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer,
+        node: &str,
+    ) {
+        use prost::Message;
+        let now = Utc::now().timestamp();
+        let mut unsigned = inv.seal_envelope.clone().unwrap();
+        unsigned.signature = Vec::new();
+        let claims = serde_json::json!({
+            "iss": by.issuer(),
+            "aud": format!("edge:{node}"),
+            "jti": inv.command_id,
+            "iat": now,
+            "exp": now + 60,
+            "tid": unsigned.tenant_id,
+            "scn": inv.security_context_name,
+            "tool": inv.tool_name,
+            "args": sha256_hex(&inv.args.as_ref().map(|a| a.encode_to_vec()).unwrap_or_default()),
+            "env": sha256_hex(&unsigned.encode_to_vec()),
+        });
+        let jws = by.sign_typed("aegis-edge-command+jwt", &claims).unwrap();
+        inv.seal_envelope.as_mut().unwrap().signature = jws.into_bytes();
+    }
+
+    async fn admit(dir: &Path, inv: &InvokeToolCommand) -> EdgeResult {
+        let cfg = EdgeLifecycleConfig {
+            controller_endpoint: "controller.example.test:443".into(),
+            state_dir: dir.to_path_buf(),
+            heartbeat_interval: Duration::from_secs(30),
+            reconnect_backoff: vec![Duration::from_secs(1)],
+            capabilities: EdgeCapabilities::default(),
+            security_contexts: vec![build_test_security_context("probe")],
+            ssh_hub: false,
+        };
+        let session = EdgeSession {
+            cfg: &cfg,
+            creds: EdgeCredentials {
+                signing_key: Arc::new(SigningKey::from_bytes(&[7u8; 32])),
+                node_security_token: "node-token".into(),
+                node_id_str: SEAL_NODE.to_string(),
+                tenant_id: Some("t-1".to_string()),
+            },
+        };
+        let (tx, _rx) = mpsc::channel::<EdgeEvent>(8);
+        handle_invoke_tool(&session, &tx, SEAL_NODE, "stream-1480", inv).await
+    }
+
+    fn assert_refused(r: &EdgeResult, why: &str) {
+        assert!(!r.ok, "{why}: the command ran");
+        assert_eq!(
+            r.error_kind, "envelope_invalid",
+            "{why}: expected the controller seal to refuse it, got {} ({})",
+            r.error_kind, r.error_message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_sealed_by_the_pinned_controller_key_is_admitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = seal_issuer(&seal_pems().0);
+        pin_controller_keys(dir.path(), &controller);
+        let mut inv = probe_command("14800000-0000-0000-0000-000000000001", None);
+        controller_seal(&mut inv, &controller, SEAL_NODE);
+        let r = admit(dir.path(), &inv).await;
+        assert_eq!(
+            r.error_kind, "policy_violation",
+            "a sealed command must pass the seal and reach the policy check: {}",
+            r.error_message
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unsealed_command_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        pin_controller_keys(dir.path(), &seal_issuer(&seal_pems().0));
+        let inv = probe_command("14800000-0000-0000-0000-000000000002", None);
+        assert_refused(&admit(dir.path(), &inv).await, "no controller seal");
+    }
+
+    #[tokio::test]
+    async fn an_attested_principal_without_a_controller_seal_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        pin_controller_keys(dir.path(), &seal_issuer(&seal_pems().0));
+        let inv = probe_command(
+            "14800000-0000-0000-0000-000000000003",
+            Some(serde_json::json!({
+                "attestation": { "via": "seal_session", "principal": "user-1" }
+            })),
+        );
+        assert_refused(
+            &admit(dir.path(), &inv).await,
+            "an attested principal with no controller seal",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_sealed_by_another_key_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        pin_controller_keys(dir.path(), &seal_issuer(&seal_pems().0));
+        let mut inv = probe_command("14800000-0000-0000-0000-000000000004", None);
+        controller_seal(&mut inv, &seal_issuer(&seal_pems().1), SEAL_NODE);
+        assert_refused(&admit(dir.path(), &inv).await, "a forged seal");
+    }
+
+    #[tokio::test]
+    async fn a_sealed_command_changed_after_sealing_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = seal_issuer(&seal_pems().0);
+        pin_controller_keys(dir.path(), &controller);
+        let mut args = probe_command("14800000-0000-0000-0000-000000000005", None);
+        controller_seal(&mut args, &controller, SEAL_NODE);
+        args.args = Some(
+            aegis_orchestrator_core::application::edge::json_value_to_prost_struct(
+                serde_json::json!({ "path": "/etc/shadow" }),
+            )
+            .unwrap(),
+        );
+        assert_refused(
+            &admit(dir.path(), &args).await,
+            "args changed after sealing",
+        );
+        let mut tool = probe_command("14800000-0000-0000-0000-000000000006", None);
+        controller_seal(&mut tool, &controller, SEAL_NODE);
+        tool.tool_name = "probe.other".into();
+        assert_refused(
+            &admit(dir.path(), &tool).await,
+            "tool changed after sealing",
+        );
+        let mut token = probe_command("14800000-0000-0000-0000-000000000007", None);
+        controller_seal(&mut token, &controller, SEAL_NODE);
+        token.seal_envelope.as_mut().unwrap().user_security_token = "other.user.token".into();
+        assert_refused(
+            &admit(dir.path(), &token).await,
+            "inner envelope changed after sealing",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_sealed_for_another_edge_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = seal_issuer(&seal_pems().0);
+        pin_controller_keys(dir.path(), &controller);
+        let mut inv = probe_command("14800000-0000-0000-0000-000000000008", None);
+        controller_seal(
+            &mut inv,
+            &controller,
+            "00000000-0000-0000-0000-0000000000ff",
+        );
+        assert_refused(&admit(dir.path(), &inv).await, "a seal for another edge");
+    }
+
+    #[tokio::test]
+    async fn without_a_pinned_controller_key_every_command_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut inv = probe_command("14800000-0000-0000-0000-000000000009", None);
+        controller_seal(&mut inv, &seal_issuer(&seal_pems().0), SEAL_NODE);
+        assert_refused(&admit(dir.path(), &inv).await, "no pinned controller key");
+    }
+
+    #[tokio::test]
+    async fn a_replayed_command_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = seal_issuer(&seal_pems().0);
+        pin_controller_keys(dir.path(), &controller);
+        let mut inv = probe_command("14800000-0000-0000-0000-00000000000a", None);
+        controller_seal(&mut inv, &controller, SEAL_NODE);
+        assert_eq!(admit(dir.path(), &inv).await.error_kind, "policy_violation");
+        assert_refused(
+            &admit(dir.path(), &inv).await,
+            "the same sealed command again",
+        );
     }
 
     #[test]

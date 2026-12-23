@@ -13,6 +13,7 @@ use crate::infrastructure::aegis_cluster_proto::{
     edge_command::Command as OutCmd, CancelCommand, EdgeCommand, EdgeResult, InvokeToolCommand,
     SealEnvelope,
 };
+use crate::infrastructure::edge::command_seal::EdgeCommandSigner;
 use crate::infrastructure::edge::EdgeConnectionRegistry;
 
 /// Runs a dispatch on a stream another process holds (ADR-152 D8): the
@@ -33,6 +34,8 @@ pub struct DispatchToEdgeService {
     edge_repo: Arc<dyn EdgeDaemonRepository>,
     registry: EdgeConnectionRegistry,
     remote: std::sync::OnceLock<Arc<dyn RemoteEdgeInvoker>>,
+    /// zaru ITEM-1480: seals every command this process sends an edge.
+    signer: std::sync::OnceLock<Arc<EdgeCommandSigner>>,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +55,7 @@ impl DispatchToEdgeService {
             edge_repo,
             registry,
             remote: std::sync::OnceLock::new(),
+            signer: std::sync::OnceLock::new(),
         }
     }
 
@@ -59,6 +63,18 @@ impl DispatchToEdgeService {
     /// reached through `remote` (set once the cluster's transport exists).
     pub fn set_remote(&self, remote: Arc<dyn RemoteEdgeInvoker>) {
         let _ = self.remote.set(remote);
+    }
+
+    /// zaru ITEM-1480 (Q-53; ADR-167 D1): seal every command with the SEAL
+    /// issuer key. An edge refuses a command it cannot verify against the
+    /// keys it pinned at enrolment.
+    pub fn set_command_signer(&self, signer: Arc<EdgeCommandSigner>) {
+        let _ = self.signer.set(signer);
+    }
+
+    /// The signer whose keys an enrolling edge pins (`ChallengeNode`).
+    pub fn command_signer(&self) -> Option<&Arc<EdgeCommandSigner>> {
+        self.signer.get()
     }
 
     pub async fn dispatch(&self, req: DispatchRequest) -> Result<EdgeResult, EdgeRouterError> {
@@ -105,21 +121,42 @@ impl DispatchToEdgeService {
         };
 
         let command_id = Uuid::new_v4();
+        let mut invoke = InvokeToolCommand {
+            command_id: command_id.to_string(),
+            security_context_name: req.security_context_name.clone(),
+            seal_envelope: Some(req.user_seal_envelope.clone()),
+            tool_name: req.tool_name.clone(),
+            args: Some(req.args.clone()),
+            deadline: Some(prost_types::Duration {
+                seconds: req.deadline.as_secs() as i64,
+                nanos: 0,
+            }),
+        };
+        // zaru ITEM-1480: the process holding the stream seals the command
+        // for this edge; the edge admits nothing it cannot verify.
+        match self.signer.get() {
+            Some(signer) => {
+                if let Err(e) = signer.seal(&mut invoke, &req.node_id.to_string()) {
+                    tracing::error!(
+                        node_id = %req.node_id,
+                        error = %e,
+                        "could not seal the edge command; it was not sent"
+                    );
+                    return Err(EdgeRouterError::EdgeUnavailable {
+                        node_id: req.node_id,
+                    });
+                }
+            }
+            None => tracing::warn!(
+                node_id = %req.node_id,
+                "no edge command signer is configured; the edge refuses this unsealed command"
+            ),
+        }
         let pending = self.registry.pending().clone();
         let rx = pending.register(command_id, req.node_id);
 
         let cmd = EdgeCommand {
-            command: Some(OutCmd::InvokeTool(InvokeToolCommand {
-                command_id: command_id.to_string(),
-                security_context_name: req.security_context_name.clone(),
-                seal_envelope: Some(req.user_seal_envelope.clone()),
-                tool_name: req.tool_name.clone(),
-                args: Some(req.args.clone()),
-                deadline: Some(prost_types::Duration {
-                    seconds: req.deadline.as_secs() as i64,
-                    nanos: 0,
-                }),
-            })),
+            command: Some(OutCmd::InvokeTool(invoke)),
         };
         if sender.send(cmd).await.is_err() {
             pending.fail(&command_id, EdgeRouterError::EdgeDisconnected);

@@ -56,6 +56,11 @@ pub struct HandshakeOutcome {
     /// RFC-3339 timestamp at which the issued token expires. `None` when the
     /// server omitted the field (older controllers).
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// zaru ITEM-1480: the controller's keys document (its SEAL issuer JWKS
+    /// with `iss`) from the `ChallengeNode` response metadata, which the
+    /// caller pins in the state directory. `None` when the controller sent
+    /// none: the daemon then refuses every command.
+    pub controller_keys: Option<String>,
 }
 
 /// Subset of enrollment-JWT claims the CLI needs to drive the handshake.
@@ -181,8 +186,9 @@ pub async fn run_attest_and_challenge(
     let challenge_resp = client
         .challenge_node(Request::new(challenge_req))
         .await
-        .map_err(map_challenge_status)?
-        .into_inner();
+        .map_err(map_challenge_status)?;
+    let controller_keys = controller_keys_from_metadata(challenge_resp.metadata());
+    let challenge_resp = challenge_resp.into_inner();
 
     // The issued token's `sub` IS the daemon's node_id (the UUID we minted at
     // bootstrap and just presented on the wire). Decode it to surface the
@@ -207,7 +213,20 @@ pub async fn run_attest_and_challenge(
         controller_endpoint: claims.cep,
         node_security_token: challenge_resp.node_security_token.into(),
         expires_at,
+        controller_keys,
     })
+}
+
+/// zaru ITEM-1480: the controller's keys document carried in the
+/// `ChallengeNode` response metadata, decoded; `None` when it is absent or
+/// is not base64url-encoded UTF-8.
+fn controller_keys_from_metadata(metadata: &tonic::metadata::MetadataMap) -> Option<String> {
+    use aegis_orchestrator_core::infrastructure::edge::command_seal::CONTROLLER_KEYS_METADATA;
+    let value = metadata.get(CONTROLLER_KEYS_METADATA)?.to_str().ok()?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(value)
+        .ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 /// Translate a tonic `Status` returned by `AttestNode` into a user-friendly
@@ -439,6 +458,7 @@ mod tests {
             controller_endpoint: controller_endpoint.to_string(),
             node_security_token: "header.payload.sig".into(),
             expires_at: None,
+            controller_keys: None,
         }
     }
 

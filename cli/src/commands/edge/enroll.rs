@@ -142,6 +142,20 @@ pub async fn run(args: EnrollArgs, output: OutputFormat) -> anyhow::Result<()> {
     )
     .context("persist NodeSecurityToken to node.token")?;
 
+    // zaru ITEM-1480: pin the controller's keys. The daemon admits a command
+    // only under a seal these keys verify, so an edge without them refuses
+    // every command until it is enrolled again.
+    let controller_keys_path = resolved_state_dir
+        .join(aegis_orchestrator_core::infrastructure::edge::command_seal::CONTROLLER_KEYS_FILE);
+    match outcome.controller_keys.as_deref() {
+        Some(doc) => grpc::atomic_write_secret(&controller_keys_path, doc.as_bytes())
+            .context("pin the controller's keys")?,
+        None => eprintln!(
+            "aegis edge: the controller sent no command keys, so this edge will refuse every \
+             command until it is enrolled against a controller that does (zaru ITEM-1480)."
+        ),
+    }
+
     // BUG 1 fix: write the tenant_id and (re-affirm) the controller endpoint
     // into aegis-config.yaml. Without this the daemon starts with
     // `tenant_id: null` and is functionally inert — the bidi opens but every
@@ -314,6 +328,8 @@ fn build_outcome_from_existing(state_dir: &Path, enrollment_jwt: &str) -> Result
         // caller path emits this only as informational metadata, and the
         // daemon's `token refresh` command is the authoritative expiry source.
         expires_at: None,
+        // The keys pinned at the first enrolment stay as they are.
+        controller_keys: None,
     })
 }
 

@@ -2343,9 +2343,17 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             )
         })?;
     let seal_jwks = Arc::new(seal_issuer.jwks());
+    let seal_issuer = Arc::new(seal_issuer);
+    // zaru ITEM-1480 (Q-53; ADR-167 D1): the SEAL issuer key also seals every
+    // command sent to an edge daemon, and an enrolling edge pins its keys.
+    let edge_command_signer = Arc::new(
+        aegis_orchestrator_core::infrastructure::edge::command_seal::EdgeCommandSigner::new(
+            seal_issuer.clone(),
+        ),
+    );
     let token_issuer: Arc<
         dyn aegis_orchestrator_core::application::ports::SecurityTokenIssuerPort,
-    > = Arc::new(seal_issuer);
+    > = seal_issuer;
     // Carbon Forge ADR-0222 D5: the same SEAL key signs each run's mint
     // attestation, so its JWKS is the one key set a gate verifies.
     let mint_attestation_issuer = token_issuer.clone();
@@ -3115,6 +3123,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             edge_repo.clone(),
             conn_registry.clone(),
         ));
+        dispatch.set_command_signer(edge_command_signer.clone());
         // ADR-157 Update R1 to R6: ring members are routed through their
         // ring's effective hub, and every process heals the rings; a step
         // recorded first by another process is dropped.

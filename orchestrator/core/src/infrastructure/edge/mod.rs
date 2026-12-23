@@ -6,6 +6,7 @@
 //! aggregate. See `crate::domain::edge` for the trait contracts implemented
 //! here.
 
+pub mod command_seal;
 pub mod connection_registry;
 pub mod enrollment_token_repo;
 pub mod fleet_owners;

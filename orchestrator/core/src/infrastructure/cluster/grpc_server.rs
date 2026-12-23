@@ -431,13 +431,37 @@ impl NodeClusterService for NodeClusterServiceHandler {
             .await
             .map_err(|e| Status::unauthenticated(e.to_string()))?;
 
-        Ok(Response::new(ChallengeNodeResponse {
+        let mut response = Response::new(ChallengeNodeResponse {
             node_security_token: resp.node_security_token,
             expires_at: Some(prost_types::Timestamp {
                 seconds: resp.expires_at.timestamp(),
                 nanos: resp.expires_at.timestamp_subsec_nanos() as i32,
             }),
-        }))
+        });
+        // zaru ITEM-1480: the keys an enrolling edge pins, which verify the
+        // seal on every command this deployment sends it.
+        if let Some(signer) = self
+            .edge_dispatch
+            .as_ref()
+            .and_then(|dispatch| dispatch.command_signer())
+        {
+            match signer
+                .pinned_keys_metadata()
+                .parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>()
+            {
+                Ok(value) => {
+                    response.metadata_mut().insert(
+                        crate::infrastructure::edge::command_seal::CONTROLLER_KEYS_METADATA,
+                        value,
+                    );
+                }
+                Err(e) => tracing::error!(
+                    error = %e,
+                    "the controller keys do not fit the response metadata; an enrolling edge pins none"
+                ),
+            }
+        }
+        Ok(response)
     }
 
     async fn register_node(
