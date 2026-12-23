@@ -29,6 +29,7 @@
 use std::collections::BTreeMap;
 
 use base64::Engine as _;
+use futures::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -56,6 +57,24 @@ use crate::domain::storage::{FileType, OpenMode, StorageProvider};
 use crate::domain::tenant::TenantId;
 use crate::domain::volume::{AccessMode, StorageClass, Volume, VolumeBackend, VolumeMount};
 use crate::infrastructure::tool_router::{ARCHIVE_PUSH_TOOL, TREE_LAND_TOOL};
+
+/// How many of a tree's files are read at once, as `carbon materialize`
+/// reads them.
+const TREE_READERS: usize = 8;
+
+/// The turn the reads of one copy take to wait for Carbon Forge's call
+/// limit: while one waits, none starts. Without it each would spend the few
+/// calls the others waited for, and none would finish.
+type LimitedTurn = tokio::sync::Mutex<()>;
+
+/// The shortest wait before a limited read is made again. The gateway makes
+/// three requests of Carbon Forge for one call, each counted, and Carbon
+/// Forge asks to wait only until one is free: a shorter wait would spend it
+/// on the call's first request and be refused at its second, every time.
+const LIMITED_READ_MIN_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// The longest one read waits, in all, for Carbon Forge's call limit.
+const LIMITED_READ_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The most a blob read or a `blobs.put` carries: Carbon Forge's part.
 const PART: usize = 4 * 1024 * 1024;
@@ -718,6 +737,35 @@ fn step_refusal(e: &SealSessionError) -> Option<String> {
     }
 }
 
+/// A file of a run's tree to copy: the blob `sha256`, read in `workspace`
+/// and named `entry` by the tree, written at `path` with `mode`.
+struct FileCopy {
+    path: String,
+    entry: String,
+    sha256: String,
+    mode: String,
+    workspace: String,
+}
+
+/// How long Carbon Forge asked to wait, when it refused a call for its call
+/// limit alone.
+fn limited_for(e: &SealSessionError) -> Option<std::time::Duration> {
+    match e {
+        SealSessionError::Answered {
+            answer:
+                CallerAnswer::RemoteRateLimited {
+                    retry_after_seconds,
+                    ..
+                },
+            ..
+        } => Some(
+            std::time::Duration::from_secs(retry_after_seconds.unwrap_or(0))
+                .max(LIMITED_READ_MIN_WAIT),
+        ),
+        _ => None,
+    }
+}
+
 /// Carbon Forge's own error text, when the server refused the call.
 fn remote_tool_error(e: &SealSessionError) -> Option<&str> {
     match e {
@@ -898,6 +946,46 @@ impl ToolInvocationService {
         tool_answer(result)
     }
 
+    /// [`Self::carbon_forge`] for a read of the run's tree, which is one call
+    /// a file: a read refused for Carbon Forge's call limit waits as long as
+    /// it was asked to and is made again (zaru ITEM-1781). A read changes
+    /// nothing, so making it again is safe.
+    #[allow(clippy::too_many_arguments)]
+    async fn carbon_forge_read(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        acting: &GatewayActing,
+        workspace: &str,
+        tool: &str,
+        args: Value,
+        turn: &LimitedTurn,
+    ) -> Result<Value, SealSessionError> {
+        let mut waited = std::time::Duration::ZERO;
+        loop {
+            drop(turn.lock().await);
+            let read = self
+                .carbon_forge(run, tenant_id, acting, workspace, tool, args.clone())
+                .await;
+            let wait = match &read {
+                Err(e) => limited_for(e),
+                Ok(_) => None,
+            };
+            let Some(wait) = wait.filter(|wait| waited + *wait <= LIMITED_READ_MAX_WAIT) else {
+                return read;
+            };
+            tracing::debug!(
+                workflow_execution_id = %run,
+                tool = %tool,
+                wait_secs = wait.as_secs(),
+                "Carbon Forge is limiting the run's calls; the read waits"
+            );
+            let _turn = turn.lock().await;
+            tokio::time::sleep(wait).await;
+            waited += wait;
+        }
+    }
+
     /// The Carbon Forge user the run's execution token acts as: the owner
     /// of the run's lane (X5). `None` when the run holds no token, whose
     /// call is then refused.
@@ -1021,6 +1109,7 @@ impl ToolInvocationService {
         tree: &RunTree,
         recurse: bool,
     ) -> Result<Vec<ManifestEntry>, SealSessionError> {
+        let turn = LimitedTurn::default();
         let mut entries = Vec::new();
         let mut offset: u64 = 0;
         loop {
@@ -1040,13 +1129,14 @@ impl ToolInvocationService {
                 args["offset"] = json!(offset);
             }
             let page = self
-                .carbon_forge(
+                .carbon_forge_read(
                     run,
                     tenant_id,
                     acting,
                     &tree.workspace,
                     "trees.materialize",
                     args,
+                    &turn,
                 )
                 .await?;
             if let Some(lane) = &tree.lane {
@@ -1130,6 +1220,7 @@ impl ToolInvocationService {
         acting: &GatewayActing,
         workspace: &str,
         sha256: &str,
+        turn: &LimitedTurn,
     ) -> Result<Vec<u8>, SealSessionError> {
         let mut bytes = Vec::new();
         loop {
@@ -1138,7 +1229,7 @@ impl ToolInvocationService {
                 args["offset"] = json!(bytes.len());
             }
             let part = self
-                .carbon_forge(run, tenant_id, acting, workspace, "blobs.get", args)
+                .carbon_forge_read(run, tenant_id, acting, workspace, "blobs.get", args, turn)
                 .await?;
             let chunk = base64::engine::general_purpose::STANDARD
                 .decode(
@@ -1271,6 +1362,14 @@ impl ToolInvocationService {
             )));
         }
         let total: u64 = manifest.iter().filter_map(|e| e.size).sum();
+        let began = std::time::Instant::now();
+        tracing::info!(
+            workflow_execution_id = %run,
+            tree = %tree.path,
+            entries = manifest.len(),
+            bytes = total,
+            "A run's tree is being copied"
+        );
         let size_mb = (total.saturating_mul(2))
             .div_ceil(1024 * 1024)
             .max(TREE_VOLUME_MIN_MB);
@@ -1286,6 +1385,7 @@ impl ToolInvocationService {
             .map_err(|e| {
                 RunTreeError::Failed(format!("the run's tree volume was not made: {e}"))
             })?;
+        let turn = LimitedTurn::default();
         let filled = async {
             let volume = volumes.get_volume(volume_id).await.map_err(|e| {
                 RunTreeError::Failed(format!("the run's tree volume was not found: {e}"))
@@ -1302,7 +1402,9 @@ impl ToolInvocationService {
                 };
                 let workspace = entry_workspace(&manifest, &tree.workspace, link)?;
                 let bytes = self
-                    .verified_blob(run, tenant_id, acting, workspace, &link.path, expected)
+                    .verified_blob(
+                        run, tenant_id, acting, workspace, &link.path, expected, &turn,
+                    )
                     .await?;
                 targets.insert(
                     link.path.clone(),
@@ -1311,29 +1413,25 @@ impl ToolInvocationService {
             }
             // Every file at its own path and every link as what it names,
             // each with its mode (L1 to L3).
-            let mut blobs = Vec::new();
+            let mut files = Vec::new();
             for (path, entry) in tree_files(&manifest, &targets)? {
                 let Some(expected) = entry.sha256.as_deref() else {
                     continue;
                 };
-                let workspace = entry_workspace(&manifest, &tree.workspace, entry)?;
-                let bytes = self
-                    .verified_blob(run, tenant_id, acting, workspace, &entry.path, expected)
-                    .await?;
-                write_file(
-                    storage,
-                    &format!("{root}/{path}"),
-                    &bytes,
-                    file_mode_of(&entry.mode),
-                )
-                .await
-                .map_err(RunTreeError::Failed)?;
-                blobs.push(TreeBlob {
+                files.push(FileCopy {
                     path,
+                    entry: entry.path.clone(),
                     sha256: expected.to_string(),
                     mode: entry.mode.clone(),
+                    workspace: entry_workspace(&manifest, &tree.workspace, entry)?.to_string(),
                 });
             }
+            let blobs: Vec<TreeBlob> = futures::stream::iter(files.into_iter().map(|file| {
+                self.copy_file(run, tenant_id, acting, storage, &root, file, &turn)
+            }))
+            .buffered(TREE_READERS)
+            .try_collect()
+            .await?;
             // AEGIS ADR-149 C2: the lane read is the composition pinned
             // before the mint, or the start is refused.
             if let (Some(lane), Some(before)) = (&tree.lane, &tree.composition_hash) {
@@ -1351,6 +1449,13 @@ impl ToolInvocationService {
             })
         }
         .await;
+        tracing::info!(
+            workflow_execution_id = %run,
+            entries = manifest.len(),
+            copied = filled.is_ok(),
+            elapsed_ms = began.elapsed().as_millis() as u64,
+            "The copy of a run's tree ended"
+        );
         if filled.is_err() {
             if let Err(e) = volumes.delete_volume(volume_id).await {
                 tracing::warn!(volume_id = %volume_id, error = %e, "A run's tree volume was not removed after its materialization failed");
@@ -1359,8 +1464,47 @@ impl ToolInvocationService {
         filled
     }
 
+    /// Copy `file` into the run's tree volume at `root`, its bytes verified.
+    #[allow(clippy::too_many_arguments)]
+    async fn copy_file(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        acting: &GatewayActing,
+        storage: &dyn StorageProvider,
+        root: &str,
+        file: FileCopy,
+        turn: &LimitedTurn,
+    ) -> Result<TreeBlob, RunTreeError> {
+        let bytes = self
+            .verified_blob(
+                run,
+                tenant_id,
+                acting,
+                &file.workspace,
+                &file.entry,
+                &file.sha256,
+                turn,
+            )
+            .await?;
+        write_file(
+            storage,
+            &format!("{root}/{}", file.path),
+            &bytes,
+            file_mode_of(&file.mode),
+        )
+        .await
+        .map_err(RunTreeError::Failed)?;
+        Ok(TreeBlob {
+            path: file.path,
+            sha256: file.sha256,
+            mode: file.mode,
+        })
+    }
+
     /// The bytes of the blob `expected` of the tree's entry `path`, read in
     /// `workspace` and verified against that SHA-256 (C4).
+    #[allow(clippy::too_many_arguments)]
     async fn verified_blob(
         &self,
         run: uuid::Uuid,
@@ -1369,9 +1513,10 @@ impl ToolInvocationService {
         workspace: &str,
         path: &str,
         expected: &str,
+        turn: &LimitedTurn,
     ) -> Result<Vec<u8>, RunTreeError> {
         let bytes = self
-            .blob_bytes(run, tenant_id, acting, workspace, expected)
+            .blob_bytes(run, tenant_id, acting, workspace, expected, turn)
             .await
             .map_err(|e| match step_refusal(&e) {
                 Some(sentence) => RunTreeError::Refused(sentence),
@@ -1947,7 +2092,14 @@ impl ToolInvocationService {
             }
             let old_bytes = match old {
                 Some(sha) => match self
-                    .blob_bytes(tree.run, tenant_id, &tree.acting, &tree.tree.workspace, sha)
+                    .blob_bytes(
+                        tree.run,
+                        tenant_id,
+                        &tree.acting,
+                        &tree.tree.workspace,
+                        sha,
+                        &LimitedTurn::default(),
+                    )
                     .await
                 {
                     Ok(bytes) => Some(bytes),

@@ -150,6 +150,12 @@ pub enum Answer {
     /// The server's own error, relayed as the gateway relays a remote
     /// tool's error: `REMOTE_TOOL_ERROR` with its text.
     RemoteError(String),
+    /// The server's call limit, relayed as the gateway relays an HTTP 429:
+    /// `RATE_LIMIT_EXCEEDED` with the seconds the server asked to wait.
+    RateLimited(u64),
+    /// Nothing until another call is waiting too, then the answer; an error
+    /// when none comes in time.
+    Together(Arc<tokio::sync::Barrier>, Box<Answer>),
     /// A result per call, in order; the last answers every later call.
     Sequence(Arc<Mutex<std::collections::VecDeque<Value>>>),
     /// The answer to each call's own arguments, as Carbon Forge answers a
@@ -226,6 +232,18 @@ impl GatewayInvocationService for StubGateway {
             }
             other => other,
         };
+        let answer = match answer {
+            Some(Answer::Together(others, then)) => {
+                let met = tokio::time::timeout(std::time::Duration::from_secs(5), others.wait());
+                if met.await.is_err() {
+                    return Err(tonic::Status::deadline_exceeded(
+                        "no other call came while this one waited",
+                    ));
+                }
+                Some(*then)
+            }
+            other => other,
+        };
         match answer {
             Some(Answer::Result(value)) => Ok(tonic::Response::new(InvokeToolResponse {
                 result_json: value.to_string(),
@@ -238,8 +256,18 @@ impl GatewayInvocationService for StubGateway {
                     .insert("seal-refusal-code", "REMOTE_TOOL_ERROR".parse().unwrap());
                 Err(status)
             }
+            Some(Answer::RateLimited(seconds)) => {
+                let mut status = tonic::Status::resource_exhausted(format!(
+                    "The '{SERVER}' server is limiting requests."
+                ));
+                let metadata = status.metadata_mut();
+                metadata.insert("seal-refusal-code", "RATE_LIMIT_EXCEEDED".parse().unwrap());
+                metadata.insert("seal-retry-after", seconds.to_string().parse().unwrap());
+                Err(status)
+            }
             Some(Answer::Sequence(_)) => unreachable!("a sequence answers its values"),
             Some(Answer::By(_)) => unreachable!("an answer by arguments answers them"),
+            Some(Answer::Together(..)) => unreachable!("its own answer was taken"),
             None => Ok(tonic::Response::new(InvokeToolResponse {
                 result_json: "{}".to_string(),
                 grounding_json: String::new(),

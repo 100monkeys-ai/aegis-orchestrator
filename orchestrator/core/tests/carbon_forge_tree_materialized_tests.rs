@@ -435,6 +435,78 @@ async fn a_run_reaches_analyze_with_its_tree_materialized_from_the_recorded_revi
     );
 }
 
+/// zaru ITEM-1870: the files are read several at once, and the run's record
+/// names each in the tree's order.
+#[tokio::test]
+async fn a_trees_files_are_read_several_at_once() {
+    let paths = ["a.md", "b/c.md", "b/d.md", "e.md"];
+    let two = Arc::new(tokio::sync::Barrier::new(2));
+    let started = start_answering(README_BEFORE, move |answers| {
+        let mut tree = materialized();
+        let entry = tree["entries"][0].clone();
+        tree["entries"] = paths
+            .iter()
+            .map(|path| {
+                let mut entry = entry.clone();
+                entry["path"] = json!(path);
+                entry
+            })
+            .collect();
+        answers.insert("trees.materialize".to_string(), Answer::Result(tree));
+        answers.insert(
+            "blobs.get".to_string(),
+            Answer::Together(two, Box::new(Answer::Result(blob_part(README_BEFORE)))),
+        );
+    })
+    .await;
+
+    let run = run_of(&started);
+    let recorded = started
+        .executions
+        .find_by_id_for_tenant(&started.tenant, ExecutionId(run))
+        .await
+        .unwrap()
+        .expect("the run is recorded");
+    let written: Vec<&str> = recorded.input["trees"][0]["blobs"]
+        .as_array()
+        .expect("the tree names its files")
+        .iter()
+        .filter_map(|blob| blob["path"].as_str())
+        .collect();
+    assert_eq!(written, paths);
+}
+
+/// zaru ITEM-1781: a tree is read file by file with one token, which Carbon
+/// Forge holds to so many calls a minute, so a tree of any size meets the
+/// limit. The copy waits as long as it is asked to and goes on.
+#[tokio::test]
+async fn a_tree_copy_waits_out_carbon_forges_call_limit() {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = reads.clone();
+    let started = start_answering(README_BEFORE, move |answers| {
+        answers.insert(
+            "blobs.get".to_string(),
+            Answer::by(move |_| {
+                match counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => Answer::RateLimited(1),
+                    _ => Answer::Result(blob_part(README_BEFORE)),
+                }
+            }),
+        );
+    })
+    .await;
+
+    started
+        .answer
+        .as_ref()
+        .unwrap_or_else(|e| panic!("the start did not wait out the limit: {e:#}"));
+    assert!(
+        reads.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "the limited read was made again"
+    );
+    assert_eq!(started.temporal.len(), 1, "the run started once");
+}
+
 #[tokio::test]
 async fn a_blob_that_does_not_hash_to_its_entry_refuses_the_start() {
     let started = start("not the README\n").await;
