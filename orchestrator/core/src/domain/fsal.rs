@@ -4800,6 +4800,26 @@ mod manifest_policy_tests {
             "container_step_runner.rs builds a `/*` policy at lines {lines:?}"
         );
     }
+
+    /// The application-layer step use case registers a step's run volumes,
+    /// attachments and run repositories with the same declared-volume
+    /// policy, never a literal `/*` (aegis-architecture ITEM-10 (e);
+    /// DEC-50 CLAUSE-563, CLAUSE-1028).
+    #[test]
+    fn the_run_container_step_use_case_registers_no_wildcard_policy() {
+        let source = include_str!("../application/run_container_step.rs");
+        let needle = concat!("vec![\"/", "*\".to_string()]");
+        let lines: Vec<usize> = source
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.contains(needle))
+            .map(|(number, _)| number + 1)
+            .collect();
+        assert!(
+            lines.is_empty(),
+            "run_container_step.rs registers a `/*` policy at lines {lines:?}"
+        );
+    }
 }
 
 /// A person's operations on their own volume (ITEM-177).

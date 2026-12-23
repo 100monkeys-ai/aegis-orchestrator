@@ -1187,14 +1187,7 @@ impl RunContainerStepUseCase {
                 run_repository: None,
                 container_uid: 1000,
                 container_gid: 1000,
-                policy: FsalAccessPolicy {
-                    read: vec!["/*".to_string()],
-                    write: if volume.read_only {
-                        Vec::new()
-                    } else {
-                        vec!["/*".to_string()]
-                    },
-                },
+                policy: FsalAccessPolicy::for_step_volume(volume.read_only),
                 mount_point: std::path::PathBuf::from(&volume.mount_path),
                 remote_path,
             });
@@ -1321,10 +1314,7 @@ impl RunContainerStepUseCase {
                         run_repository: None,
                         container_uid: 1000,
                         container_gid: 1000,
-                        policy: FsalAccessPolicy {
-                            read: vec!["/*".to_string()],
-                            write: Vec::new(),
-                        },
+                        policy: FsalAccessPolicy::for_step_volume(true),
                         mount_point: std::path::PathBuf::from(&volume.mount_path),
                         remote_path: staged.remote_path.clone(),
                     });
@@ -1434,14 +1424,7 @@ impl RunContainerStepUseCase {
                 run_repository: None,
                 container_uid: 1000,
                 container_gid: 1000,
-                policy: FsalAccessPolicy {
-                    read: vec!["/*".to_string()],
-                    write: if volume.read_only {
-                        Vec::new()
-                    } else {
-                        vec!["/*".to_string()]
-                    },
-                },
+                policy: FsalAccessPolicy::for_step_volume(volume.read_only),
                 mount_point: std::path::PathBuf::from(&volume.mount_path),
                 remote_path: mount.remote_path.clone(),
             });
