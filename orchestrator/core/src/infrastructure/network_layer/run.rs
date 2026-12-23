@@ -318,6 +318,50 @@ impl RunNetworkLayer {
         }
     }
 
+    /// Bind the container still running at `address` on `execution_id`'s
+    /// `kind` network after this process restarted, as [`Self::place`] bound
+    /// it (AEGIS ADR-172 D1). The run's networks are the ones the last
+    /// process made; the network layer joins them again.
+    pub async fn adopt(
+        &self,
+        execution_id: uuid::Uuid,
+        kind: RunNetworkKind,
+        address: Ipv4Addr,
+        binding: ContainerBinding,
+    ) -> Result<(), RunNetworkError> {
+        let run = {
+            let mut runs = self.runs.lock().await;
+            match runs.get(&execution_id) {
+                Some(run) => run.clone(),
+                None => {
+                    let run = Arc::new(self.adopt_run(execution_id).await?);
+                    runs.insert(execution_id, run.clone());
+                    run
+                }
+            }
+        };
+        let subnet = run.subnet(kind);
+        if !subnet.container_addresses().any(|a| a == address) {
+            return Err(RunNetworkError::Runtime(format!(
+                "{address} is not a container's address on run network {}",
+                run.network(kind).name
+            )));
+        }
+        // It holds one of the step network's addresses, as when placed.
+        let hold = match kind {
+            RunNetworkKind::Steps => run.step_addresses.clone().try_acquire_owned().ok(),
+            RunNetworkKind::Services => None,
+        };
+        run.in_use.lock().insert(address, hold);
+        run.nal
+            .bind_container_at(IpAddr::V4(address), binding, subnet.nal_address());
+        if let Err(e) = self.listen(&run).await {
+            self.release(execution_id, address).await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Place an image build of `execution_id` on its step network (AEGIS
     /// ADR-174 D5). The engine gives the build's `RUN` containers their
     /// addresses in the network's build range, so the whole range is bound
@@ -470,6 +514,80 @@ impl RunNetworkLayer {
                 return Err(e);
             }
         };
+        self.attach_run(execution_id, steps, services).await
+    }
+
+    /// The run of `execution_id` on the networks a process that has since
+    /// died made: their subnets are claimed from the pool and what that
+    /// process attached to them is detached.
+    async fn adopt_run(&self, execution_id: uuid::Uuid) -> Result<Run, RunNetworkError> {
+        let steps = self
+            .existing_network(execution_id, RunNetworkKind::Steps)
+            .await?;
+        let services = match self
+            .existing_network(execution_id, RunNetworkKind::Services)
+            .await
+        {
+            Ok(services) => services,
+            Err(e) => {
+                if let Some(subnet) = steps.subnet {
+                    self.pool.release(subnet);
+                }
+                return Err(e);
+            }
+        };
+        // What the last process attached may be gone already.
+        match &self.attachment {
+            NalAttachment::Container { container } => {
+                for network in [&steps, &services] {
+                    let _ = self.provider.disconnect(network, container).await;
+                }
+            }
+            NalAttachment::Sidecar { run_root, .. } => {
+                if let Some(sidecars) = &self.sidecars {
+                    let name = super::EngineSidecars::name_for(execution_id);
+                    let _ = sidecars.remove(&name).await;
+                }
+                let _ = std::fs::remove_dir_all(run_root.join(execution_id.simple().to_string()));
+            }
+        }
+        self.attach_run(execution_id, steps, services).await
+    }
+
+    /// `kind`'s network of `execution_id` as the runtime still holds it, its
+    /// subnet claimed from the pool.
+    async fn existing_network(
+        &self,
+        execution_id: uuid::Uuid,
+        kind: RunNetworkKind,
+    ) -> Result<RunNetwork, RunNetworkError> {
+        let network = self
+            .provider
+            .existing(execution_id, kind)
+            .await?
+            .ok_or_else(|| {
+                RunNetworkError::Runtime(format!(
+                    "run network {} is gone",
+                    RunNetwork::name_of(kind, execution_id)
+                ))
+            })?;
+        if !network.subnet.is_some_and(|subnet| self.pool.claim(subnet)) {
+            return Err(RunNetworkError::Runtime(format!(
+                "run network {} is not in a free subnet of spec.network_layer.subnet_pool",
+                network.name
+            )));
+        }
+        Ok(network)
+    }
+
+    /// Attach the network layer to a run's two networks. On a failure both
+    /// are removed.
+    async fn attach_run(
+        &self,
+        execution_id: uuid::Uuid,
+        steps: RunNetwork,
+        services: RunNetwork,
+    ) -> Result<Run, RunNetworkError> {
         let steps_subnet = steps.subnet.expect("made in a subnet");
         let started = match &self.attachment {
             NalAttachment::Container { container } => {

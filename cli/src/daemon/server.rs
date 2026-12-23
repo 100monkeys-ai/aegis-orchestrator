@@ -2851,16 +2851,34 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             }
         });
     }
+    // AEGIS ADR-172 D1: a node's harness children live in PostgreSQL
+    // (migration 112), or in process on a node without one.
+    let harness_repo: Arc<dyn aegis_orchestrator_core::domain::harness::HarnessRepository> = {
+        use aegis_orchestrator_core::infrastructure::repositories::postgres_harness::{
+            InMemoryHarnessRepository, PostgresHarnessRepository,
+        };
+        match db_pool.as_ref() {
+            Some(pool) => Arc::new(PostgresHarnessRepository::new(pool.clone())),
+            None => Arc::new(InMemoryHarnessRepository::new()),
+        }
+    };
     let run_container_step_use_case = Arc::new(
         aegis_orchestrator_core::application::run_container_step::RunContainerStepUseCase::new(
             container_step_runner.clone(),
         )
         .with_secrets(
             secrets_manager.clone(),
+            // A harness child's key is read under the same refusals as the
+            // run at the root of its tree (ADR-172 D3).
             Arc::new(
-                aegis_orchestrator_core::application::run_container_step::RecordedProposedRuns::new(
-                    workflow_execution_repo.clone(),
-                ),
+                aegis_orchestrator_core::application::harness_service::HarnessProposedRuns {
+                    harnesses: harness_repo.clone(),
+                    runs: Arc::new(
+                        aegis_orchestrator_core::application::run_container_step::RecordedProposedRuns::new(
+                            workflow_execution_repo.clone(),
+                        ),
+                    ),
+                },
             ),
         )
         .with_step_files(step_files.clone()),
@@ -2869,24 +2887,31 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // run its owner or an admin started, or a workload a team manager bound.
     // With no database there are no teams, and no team secret is read.
     if let Some(pool) = db_pool.as_ref() {
-        run_container_step_use_case.set_secret_readers(Arc::new(
-            aegis_orchestrator_core::application::run_container_step::RecordedSecretReaders::new(
-                workflow_execution_repo.clone(),
+        let roles = Arc::new(
+            aegis_orchestrator_core::application::run_container_step::RepositoryTeamRoles::new(
                 Arc::new(
-                    aegis_orchestrator_core::application::run_container_step::RepositoryTeamRoles::new(
-                        Arc::new(
-                            aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
-                                pool.clone(),
-                            ),
-                        ),
-                        Arc::new(
-                            aegis_orchestrator_core::infrastructure::repositories::PgMembershipRepository::new(
-                                pool.clone(),
-                            ),
-                        ),
+                    aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
+                        pool.clone(),
+                    ),
+                ),
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::repositories::PgMembershipRepository::new(
+                        pool.clone(),
                     ),
                 ),
             ),
+        );
+        run_container_step_use_case.set_secret_readers(Arc::new(
+            aegis_orchestrator_core::application::harness_service::HarnessSecretReaders {
+                harnesses: harness_repo.clone(),
+                runs: Arc::new(
+                    aegis_orchestrator_core::application::run_container_step::RecordedSecretReaders::new(
+                        workflow_execution_repo.clone(),
+                        roles.clone(),
+                    ),
+                ),
+                roles,
+            },
         ));
     }
     // AEGIS ADR-169 D8: every step is placed on its run's step network.
@@ -2898,12 +2923,51 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         db_pool.as_ref(),
         workflow_execution_repo.clone(),
         workflow_repo.clone(),
+        harness_repo.clone(),
         &event_bus,
         &run_container_step_use_case,
         &state_services,
     )
     .await?;
     info!("Container step runner initialized");
+
+    // AEGIS ADR-172 D1, D2: this node's harness children, run by the same
+    // step runner on run networks of their own. Those the last process left
+    // running are taken up before any run is given a network, so that the
+    // subnets they hold are not handed out again.
+    let harness_service = {
+        use aegis_orchestrator_core::application::harness_service::{
+            HarnessService, HarnessServiceDeps, RecordedHarnessRoots,
+        };
+        HarnessService::new(HarnessServiceDeps {
+            harnesses: harness_repo.clone(),
+            roots: Arc::new(RecordedHarnessRoots {
+                harnesses: harness_repo,
+                executions: execution_repo.clone(),
+                workflow_executions: workflow_execution_repo.clone(),
+                tenant_contexts: db_pool.as_ref().map(daemon_tenant_run_contexts),
+            }),
+            profiles: aegis_orchestrator_core::domain::harness::HarnessProfiles::with_operator(
+                config.spec.harness.as_ref(),
+            )
+            .map_err(|e| anyhow::anyhow!("spec.harness: {e}"))?,
+            runtimes: runtime_registry.clone(),
+            runner: container_step_runner.clone(),
+            networks: config
+                .spec
+                .network_layer
+                .as_ref()
+                .map(|_| image_build_networks.clone()),
+            volumes: volume_service.clone(),
+            volume_registry: nfs_gateway.volume_registry().clone(),
+            node_id: config.spec.node.id.clone(),
+        })
+    };
+    let resumed_harnesses = harness_service
+        .recover()
+        .await
+        .context("Failed to take up the harness children of the last process")?;
+    info!(resumed = resumed_harnesses, "Harness children initialized");
 
     let tool_catalog =
         Arc::new(aegis_orchestrator_core::application::tool_catalog::StandardToolCatalog::new());

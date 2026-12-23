@@ -321,7 +321,7 @@ impl ContainerStepRunnerImpl {
             warn!(
                 container_id = %container_id,
                 error = %e,
-                "Failed to remove container after a failed step"
+                "a step's container could not be removed"
             );
         }
     }
@@ -1252,44 +1252,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         // When the gRPC FuseMountService path was used, the FUSE mounts live in
         // the remote daemon process — dropping local handles does nothing. We
         // must explicitly call unmount for each volume that was gRPC-mounted.
-        if !grpc_mounted_volumes.is_empty() {
-            if let Some(ref fuse_mount_client) = self.fuse_mount_client {
-                let mut client = fuse_mount_client.clone();
-                for (execution_id, volume_id) in &grpc_mounted_volumes {
-                    let unmount_req =
-                        crate::infrastructure::aegis_runtime_proto::FuseUnmountRequest {
-                            volume_id: volume_id.clone(),
-                            execution_id: execution_id.clone(),
-                        };
-                    match tokio::time::timeout(FUSE_GRPC_TIMEOUT, client.unmount(unmount_req)).await
-                    {
-                        Err(_elapsed) => {
-                            warn!(
-                                volume_id = %volume_id,
-                                execution_id = %execution_id,
-                                timeout_secs = FUSE_GRPC_TIMEOUT.as_secs(),
-                                "gRPC FUSE unmount timed out — mount may linger"
-                            );
-                        }
-                        Ok(Err(e)) => {
-                            warn!(
-                                error = %e,
-                                volume_id = %volume_id,
-                                execution_id = %execution_id,
-                                "gRPC FUSE unmount failed — mount may linger"
-                            );
-                        }
-                        Ok(Ok(_)) => {
-                            debug!(
-                                volume_id = %volume_id,
-                                execution_id = %execution_id,
-                                "gRPC FUSE unmount succeeded"
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        self.unmount_remote(&grpc_mounted_volumes).await;
 
         // ─── 10d. Detach workspace volumes ─────────────────────────────────
         // Transition attached volumes back to Available so they can be reused
@@ -1300,16 +1263,140 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
 
         let duration_ms = start.elapsed().as_millis() as u64;
 
-        // ─── 11. Map capture result to domain result / event ───────────────────
+        self.settle(&config, &container_id, capture_result, collected, duration_ms)
+    }
+
+    async fn find_step(
+        &self,
+        execution_id: crate::domain::execution::ExecutionId,
+    ) -> Option<String> {
+        use bollard::query_parameters::ListContainersOptionsBuilder;
+        let prefix = format!("{STEP_CONTAINER_PREFIX}{execution_id}-");
+        let filters = HashMap::from([("name".to_string(), vec![prefix.clone()])]);
+        let options = ListContainersOptionsBuilder::new()
+            .all(true)
+            .filters(&filters)
+            .build();
+        match self.docker.list_containers(Some(options)).await {
+            Ok(listed) => listed
+                .into_iter()
+                .find(|container| {
+                    container
+                        .names
+                        .iter()
+                        .flatten()
+                        .any(|name| name.trim_start_matches('/').starts_with(&prefix))
+                })
+                .and_then(|container| container.id),
+            Err(e) => {
+                warn!(execution_id = %execution_id, error = %e, "a step's container could not be looked for");
+                None
+            }
+        }
+    }
+
+    async fn resume_step(
+        &self,
+        container: &str,
+        config: ContainerStepConfig,
+    ) -> Result<ContainerStepResult, ContainerStepError> {
+        let start = Instant::now();
+        // A volume the last process mounted itself went with it; one the
+        // host's FUSE daemon mounted is still served.
+        if let (Some(volume), None) = (config.volumes.first(), &self.fuse_mount_client) {
+            self.remove_step(container).await;
+            let error = ContainerStepError::VolumeMountFailed {
+                volume: volume.name.clone(),
+                error: "it was mounted by the orchestrator's last process and went with it"
+                    .to_string(),
+            };
+            self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
+            return Err(error);
+        }
+        let mut container_guard =
+            StepContainerGuard::new(self.docker.clone(), container.to_string());
+        let timeout_duration = config.resources.as_ref().and_then(|r| r.timeout);
+        let capture_result = capture_logs_and_wait(&self.docker, container, timeout_duration).await;
+        container_guard.disarm();
+        self.remove_step(container).await;
+        let mounted: Vec<(String, String)> = config
+            .volumes
+            .iter()
+            .map(|volume| (config.execution_id.0.to_string(), volume.name.clone()))
+            .collect();
+        self.unmount_remote(&mounted).await;
+        if let Some(ref volume_service) = self.volume_service {
+            detach_after_step(volume_service.as_ref(), &config.volumes, container).await;
+        }
+        let duration_ms = start.elapsed().as_millis() as u64;
+        self.settle(&config, container, capture_result, Vec::new(), duration_ms)
+    }
+
+    async fn remove_step(&self, container: &str) {
+        self.remove_after_failure(container).await;
+    }
+}
+
+impl ContainerStepRunnerImpl {
+    /// Unmount each `(execution, volume)` the host's FUSE daemon mounted for
+    /// a step: the mounts live in that daemon, so nothing here drops them.
+    async fn unmount_remote(&self, mounted: &[(String, String)]) {
+        let Some(ref fuse_mount_client) = self.fuse_mount_client else {
+            return;
+        };
+        let mut client = fuse_mount_client.clone();
+        for (execution_id, volume_id) in mounted {
+            let unmount_req = crate::infrastructure::aegis_runtime_proto::FuseUnmountRequest {
+                volume_id: volume_id.clone(),
+                execution_id: execution_id.clone(),
+            };
+            match tokio::time::timeout(FUSE_GRPC_TIMEOUT, client.unmount(unmount_req)).await {
+                Err(_elapsed) => {
+                    warn!(
+                        volume_id = %volume_id,
+                        execution_id = %execution_id,
+                        timeout_secs = FUSE_GRPC_TIMEOUT.as_secs(),
+                        "gRPC FUSE unmount timed out — mount may linger"
+                    );
+                }
+                Ok(Err(e)) => {
+                    warn!(
+                        error = %e,
+                        volume_id = %volume_id,
+                        execution_id = %execution_id,
+                        "gRPC FUSE unmount failed — mount may linger"
+                    );
+                }
+                Ok(Ok(_)) => {
+                    debug!(
+                        volume_id = %volume_id,
+                        execution_id = %execution_id,
+                        "gRPC FUSE unmount succeeded"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A step's result from what was captured of its container, and the
+    /// event of its end.
+    fn settle(
+        &self,
+        config: &ContainerStepConfig,
+        container_id: &str,
+        capture_result: Result<CapturedOutput, CaptureError>,
+        collected: Vec<Vec<crate::domain::runtime::CollectedArchive>>,
+        duration_ms: u64,
+    ) -> Result<ContainerStepResult, ContainerStepError> {
         match capture_result {
             Err(CaptureError::Timeout { timeout_secs }) => {
                 let error = ContainerStepError::TimeoutExpired { timeout_secs };
-                self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
+                self.publish_failed_event(config, Self::failure_reason_for_error(&error));
                 Err(error)
             }
             Err(CaptureError::Docker(msg)) => {
                 let error = ContainerStepError::DockerError(msg);
-                self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
+                self.publish_failed_event(config, Self::failure_reason_for_error(&error));
                 Err(error)
             }
             Ok(captured) => {
@@ -1343,7 +1430,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                     );
                 } else {
                     self.publish_failed_event(
-                        &config,
+                        config,
                         ContainerRunFailureReason::NonZeroExitCode {
                             code: result.exit_code,
                         },

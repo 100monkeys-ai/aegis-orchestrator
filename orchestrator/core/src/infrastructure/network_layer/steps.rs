@@ -150,6 +150,28 @@ impl RunStepNetworks {
             .await?;
         Ok(bounded)
     }
+
+    /// What a step of `state` is bound to: `declared` as its run's context
+    /// bounds it, and its state's services as its peers.
+    async fn step_binding(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        state: &StateName,
+        declared: &NetworkPolicy,
+    ) -> Result<ContainerBinding, String> {
+        Ok(ContainerBinding {
+            policy: self.effective(tenant_id, run, declared).await?,
+            context: NetworkEventContext {
+                tenant_id: tenant_id.as_str().to_string(),
+                execution_id: run,
+                state_name: Some(state.as_str().to_string()),
+                container_role: "step".to_string(),
+                workload_identity: None,
+            },
+            peers: self.peers.of(run, state),
+        })
+    }
 }
 
 /// Refuse a `tls: terminate` rule of a container that is not given the run's
@@ -172,18 +194,7 @@ impl StepNetworks for RunStepNetworks {
         state: &StateName,
         declared: &NetworkPolicy,
     ) -> Result<RunEndpoint, String> {
-        let policy = self.effective(tenant_id, run, declared).await?;
-        let binding = ContainerBinding {
-            policy,
-            context: NetworkEventContext {
-                tenant_id: tenant_id.as_str().to_string(),
-                execution_id: run,
-                state_name: Some(state.as_str().to_string()),
-                container_role: "step".to_string(),
-                workload_identity: None,
-            },
-            peers: self.peers.of(run, state),
-        };
+        let binding = self.step_binding(run, tenant_id, state, declared).await?;
         let wait = self.address_wait_of(tenant_id, run, state).await;
         let placement = self
             .layer
@@ -242,6 +253,25 @@ impl StepNetworks for RunStepNetworks {
     async fn release_build(&self, run: uuid::Uuid, _endpoint: &RunEndpoint) {
         self.layer.release_build(run).await;
     }
+
+    async fn adopt_step(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        state: &StateName,
+        declared: &NetworkPolicy,
+        endpoint: &RunEndpoint,
+    ) -> Result<(), String> {
+        let binding = self.step_binding(run, tenant_id, state, declared).await?;
+        self.layer
+            .adopt(run, RunNetworkKind::Steps, endpoint.address, binding)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn end_run(&self, run: uuid::Uuid) {
+        self.layer.end_run(run).await;
+    }
 }
 
 #[async_trait::async_trait]
@@ -293,6 +323,70 @@ impl ServiceNetworks for RunStepNetworks {
             .probe(run, address)
             .await
             .map_err(|e| e.to_string())
+    }
+}
+
+/// [`RunContexts`] of a node that also runs harness children (AEGIS ADR-172
+/// D1): a harness child's run is the child itself, under the context its
+/// record holds, and any other run is `runs`'s. No workflow is a harness
+/// child's, so no `any_public_host` grant names it.
+pub struct HarnessRunContexts {
+    runs: Arc<dyn RunContexts>,
+    harnesses: Arc<dyn crate::domain::harness::HarnessRepository>,
+}
+
+impl HarnessRunContexts {
+    pub fn new(
+        runs: Arc<dyn RunContexts>,
+        harnesses: Arc<dyn crate::domain::harness::HarnessRepository>,
+    ) -> Self {
+        Self { runs, harnesses }
+    }
+
+    /// The harness child `run` is, when it is one.
+    async fn harness(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+    ) -> Result<Option<crate::domain::harness::HarnessExecution>, String> {
+        self.harnesses
+            .find(tenant_id, crate::domain::harness::HarnessExecutionId(run))
+            .await
+            .map_err(|e| format!("the run's record could not be read: {e}"))
+    }
+}
+
+#[async_trait::async_trait]
+impl RunContexts for HarnessRunContexts {
+    async fn context_of(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+    ) -> Result<(uuid::Uuid, String), String> {
+        match self.harness(tenant_id, run).await? {
+            Some(harness) => Ok((run, harness.security_context_name)),
+            None => self.runs.context_of(tenant_id, run).await,
+        }
+    }
+
+    async fn any_public_host_grant(
+        &self,
+        context: &str,
+        workflow_id: uuid::Uuid,
+    ) -> Result<AnyPublicHostGrant, String> {
+        self.runs.any_public_host_grant(context, workflow_id).await
+    }
+
+    async fn state_timeout(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        state: &StateName,
+    ) -> Result<Option<Duration>, String> {
+        match self.harness(tenant_id, run).await? {
+            Some(harness) => Ok(Some(harness.profile.timeout())),
+            None => self.runs.state_timeout(tenant_id, run, state).await,
+        }
     }
 }
 
@@ -548,6 +642,109 @@ mod tests {
             networks,
             _run_root: run_root,
         }
+    }
+
+    /// A container engine that holds its networks past the process that made
+    /// them.
+    #[derive(Default)]
+    struct KeptNetworks(parking_lot::Mutex<HashMap<String, RunNetwork>>);
+
+    #[async_trait::async_trait]
+    impl RunNetworkProvider for KeptNetworks {
+        async fn create(
+            &self,
+            execution_id: uuid::Uuid,
+            kind: RunNetworkKind,
+            subnet: Option<Subnet>,
+        ) -> Result<RunNetwork, RunNetworkError> {
+            let network = NamedNetworks.create(execution_id, kind, subnet).await?;
+            self.0.lock().insert(network.name.clone(), network.clone());
+            Ok(network)
+        }
+
+        async fn existing(
+            &self,
+            execution_id: uuid::Uuid,
+            kind: RunNetworkKind,
+        ) -> Result<Option<RunNetwork>, RunNetworkError> {
+            let name = RunNetwork::name_of(kind, execution_id);
+            Ok(self.0.lock().get(&name).cloned())
+        }
+
+        async fn destroy(&self, network: &RunNetwork) -> Result<(), RunNetworkError> {
+            self.0.lock().remove(&network.name);
+            Ok(())
+        }
+
+        async fn connect(
+            &self,
+            _: &RunNetwork,
+            _: &str,
+            _: Option<Ipv4Addr>,
+        ) -> Result<(), RunNetworkError> {
+            Ok(())
+        }
+
+        async fn disconnect(&self, _: &RunNetwork, _: &str) -> Result<(), RunNetworkError> {
+            Ok(())
+        }
+    }
+
+    /// AEGIS ADR-172 D1: a harness child still running after its node
+    /// restarted keeps its address, its run's networks keep their subnets,
+    /// and its end removes them.
+    #[tokio::test]
+    async fn a_step_still_running_after_a_restart_is_bound_where_it_was() {
+        let engine = Arc::new(KeptNetworks::default());
+        let run_root = tempfile::tempdir().unwrap();
+        let process = || {
+            RunStepNetworks::new(
+                Arc::new(RunNetworkLayer::new(
+                    engine.clone(),
+                    Some(Arc::new(HeldSidecars::default())),
+                    NalAttachment::Sidecar {
+                        image: "aegis-runtime".to_string(),
+                        user: "0:0".to_string(),
+                        run_root: run_root.path().to_path_buf(),
+                    },
+                    SubnetPool::new(Subnet::parse("10.200.0.0/24").unwrap()).unwrap(),
+                    Arc::new(SystemResolver),
+                    InternalHosts::default(),
+                    Arc::new(NoEvents),
+                )),
+                PresetCatalog::default(),
+                HashMap::new(),
+                Arc::new(CiRuns),
+            )
+        };
+        let run = uuid::Uuid::new_v4();
+        let left = place(&process(), run).await.unwrap();
+
+        let restarted = process();
+        let adopt = |run: uuid::Uuid| {
+            let (restarted, left) = (&restarted, &left);
+            async move {
+                restarted
+                    .adopt_step(
+                        run,
+                        &TenantId::consumer(),
+                        &StateName::new("TEST").unwrap(),
+                        &NetworkPolicy::deny_all(),
+                        left,
+                    )
+                    .await
+            }
+        };
+        adopt(run).await.unwrap();
+        let beside = place(&restarted, run).await.unwrap();
+        assert_eq!(beside.network, left.network);
+        assert_ne!(beside.address, left.address);
+        let other = place(&restarted, uuid::Uuid::new_v4()).await.unwrap();
+        assert_ne!(other.nal_address, left.nal_address);
+
+        restarted.end_run(run).await;
+        let gone = adopt(run).await.unwrap_err();
+        assert!(gone.contains("is gone"), "{gone}");
     }
 
     async fn place(networks: &RunStepNetworks, run: uuid::Uuid) -> Result<RunEndpoint, String> {

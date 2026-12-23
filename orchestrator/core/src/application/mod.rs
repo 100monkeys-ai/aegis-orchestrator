@@ -51,6 +51,7 @@ pub mod edge;
 pub mod effective_tier_service;
 pub mod execution;
 pub mod goal_service;
+pub mod harness_service;
 pub mod host_apply_handoff;
 pub mod host_state_service;
 pub mod lifecycle;

@@ -67,6 +67,34 @@ impl RunNetworkProvider for EngineRunNetworkProvider {
         })
     }
 
+    async fn existing(
+        &self,
+        execution_id: uuid::Uuid,
+        kind: RunNetworkKind,
+    ) -> Result<Option<RunNetwork>, RunNetworkError> {
+        let name = RunNetwork::name_of(kind, execution_id);
+        let network = match self.docker.inspect_network(&name, None).await {
+            Ok(network) => network,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => return Ok(None),
+            Err(e) => return Err(RunNetworkError::Runtime(e.to_string())),
+        };
+        let subnet = network
+            .ipam
+            .and_then(|ipam| ipam.config)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|config| config.subnet)
+            .find_map(|subnet| Subnet::parse(&subnet).ok());
+        Ok(Some(RunNetwork {
+            name,
+            execution_id,
+            kind,
+            subnet,
+        }))
+    }
+
     async fn destroy(&self, network: &RunNetwork) -> Result<(), RunNetworkError> {
         self.docker
             .remove_network(&network.name)

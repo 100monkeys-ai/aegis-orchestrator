@@ -164,6 +164,23 @@ pub trait StepNetworks: Send + Sync {
     async fn release_build(&self, run: uuid::Uuid, endpoint: &crate::domain::runtime::RunEndpoint) {
         self.release_step(run, endpoint).await
     }
+    /// Bind a step still running at `endpoint` after this process restarted,
+    /// as [`Self::place_step`] bound it (AEGIS ADR-172 D1). By default,
+    /// refused.
+    async fn adopt_step(
+        &self,
+        _run: uuid::Uuid,
+        _tenant_id: &crate::domain::tenant::TenantId,
+        _state: &StateName,
+        _declared: &crate::domain::network_policy::NetworkPolicy,
+        _endpoint: &crate::domain::runtime::RunEndpoint,
+    ) -> Result<(), String> {
+        Err("this node's run networks do not outlive its process".to_string())
+    }
+    /// Remove the run's networks at its end. A workflow run's are removed on
+    /// its own end event; a harness child's by what ran it (AEGIS ADR-172
+    /// D1). By default, nothing.
+    async fn end_run(&self, _run: uuid::Uuid) {}
 }
 
 /// The CA a step with a `tls: terminate` rule verifies that host by (AEGIS

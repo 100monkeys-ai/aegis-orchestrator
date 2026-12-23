@@ -17,6 +17,7 @@ use aegis_orchestrator_core::application::run_container_step::{
 };
 use aegis_orchestrator_core::application::state_services::StateServicesUseCase;
 use aegis_orchestrator_core::domain::events::WorkflowEvent;
+use aegis_orchestrator_core::domain::harness::HarnessRepository;
 use aegis_orchestrator_core::domain::network_decision::{InternalHosts, NetworkCeiling};
 use aegis_orchestrator_core::domain::network_event::{NetworkEvent, NetworkEventSink};
 use aegis_orchestrator_core::domain::network_layer::{Subnet, SubnetPool};
@@ -30,7 +31,7 @@ use aegis_orchestrator_core::infrastructure::image_build::NoStepNetworks;
 use aegis_orchestrator_core::infrastructure::network_layer::nal::SystemResolver;
 use aegis_orchestrator_core::infrastructure::network_layer::run::{NalAttachment, RunNetworkLayer};
 use aegis_orchestrator_core::infrastructure::network_layer::steps::{
-    RecordRunContexts, RunStepNetworks,
+    HarnessRunContexts, RecordRunContexts, RunStepNetworks,
 };
 use aegis_orchestrator_core::infrastructure::network_layer::terminate::NodeTermination;
 use aegis_orchestrator_core::infrastructure::network_layer::{
@@ -208,6 +209,7 @@ pub async fn wire(
     db: Option<&PgPool>,
     executions: Arc<dyn WorkflowExecutionRepository>,
     workflows: Arc<dyn WorkflowRepository>,
+    harnesses: Arc<dyn HarnessRepository>,
     event_bus: &EventBus,
     steps: &RunContainerStepUseCase,
     services: &Arc<StateServicesUseCase>,
@@ -238,7 +240,10 @@ pub async fn wire(
             layer.clone(),
             presets,
             ceilings,
-            Arc::new(RecordRunContexts::new(executions, workflows, db.cloned())),
+            Arc::new(HarnessRunContexts::new(
+                Arc::new(RecordRunContexts::new(executions, workflows, db.cloned())),
+                harnesses,
+            )),
         )
         .with_state_peers(services.peers()),
     );

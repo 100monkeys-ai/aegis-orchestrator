@@ -391,6 +391,28 @@ spec:
         # secret_access_key: "secret:aegis-system/storage/s3#secret_access_key"
 
   # --------------------------------------------------------------------------
+  # Harness Children (Optional)
+  # --------------------------------------------------------------------------
+  # Coding-agent harnesses this node runs as isolated children. The profiles
+  # claude-code, codex and grok are built in; each needs its model API's key,
+  # kept in the workspace's secrets and added to requests by the network layer,
+  # never given to the container. Needs spec.network_layer.
+  # See: ADR-172 Harness Children
+  # harness:
+  #   model_keys:
+  #     anthropic: "models/anthropic#key"
+  #   profiles:
+  #     - name: "my-harness"
+  #       image: "ghcr.io/example/my-harness:1.0.0"
+  #       command: ["my-harness", "--prompt-file", "{task}"]
+  #       task: { via: file, path: /run/aegis/task.md }
+  #       network:
+  #         egress:
+  #           - host: docs.example.com
+  #             ports: [443]
+  #             protocol: tls
+
+  # --------------------------------------------------------------------------
   # Deploy Built-In Templates (Optional)
   # --------------------------------------------------------------------------
   # Deploy vendored built-in agent and workflow templates on startup.

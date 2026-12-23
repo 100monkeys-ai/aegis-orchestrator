@@ -74,6 +74,7 @@ pub mod git_repo;
 pub mod git_repo_tier_limits;
 pub mod global_scope;
 pub mod goal;
+pub mod harness;
 pub mod host_state;
 pub mod iam;
 pub mod image_build;

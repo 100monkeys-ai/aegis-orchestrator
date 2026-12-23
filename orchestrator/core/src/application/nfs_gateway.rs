@@ -113,6 +113,10 @@ pub struct NfsVolumeRegistry {
     /// each was marked; kept for [`GIT_STEP_RETENTION`] so events raised
     /// under a step and persisted after it ended still find their owner.
     git_steps: Arc<RwLock<HashMap<ExecutionId, std::time::Instant>>>,
+    /// The execution ids that are harness children's (`mark_harness`), with
+    /// when each ended; one that ended is kept for [`GIT_STEP_RETENTION`],
+    /// as a git step's is.
+    harnesses: Arc<RwLock<HashMap<ExecutionId, Option<std::time::Instant>>>>,
     /// This host's volume leases, once the node has joined a cluster: every
     /// registration holds its volume's (ADR-036 Updates, storage step 3a).
     leases: Arc<std::sync::OnceLock<Arc<VolumeLeases>>>,
@@ -154,6 +158,7 @@ impl NfsVolumeRegistry {
             mounts: Arc::new(RwLock::new(HashMap::new())),
             sequence: Arc::new(AtomicU64::new(0)),
             git_steps: Arc::new(RwLock::new(HashMap::new())),
+            harnesses: Arc::new(RwLock::new(HashMap::new())),
             leases: Arc::new(std::sync::OnceLock::new()),
         }
     }
@@ -195,6 +200,30 @@ impl NfsVolumeRegistry {
             .read()
             .get(&execution_id)
             .is_some_and(|marked| marked.elapsed() < GIT_STEP_RETENTION)
+    }
+
+    /// Mark `execution_id` as a harness child's (AEGIS ADR-172 D1), which is
+    /// no row of `executions`: its storage events are the child's.
+    pub fn mark_harness(&self, execution_id: ExecutionId) {
+        let mut harnesses = self.harnesses.write();
+        harnesses.retain(|_, ended| ended.is_none_or(|at| at.elapsed() < GIT_STEP_RETENTION));
+        harnesses.insert(execution_id, None);
+    }
+
+    /// A harness child's end: its id stays known for [`GIT_STEP_RETENTION`].
+    pub fn end_harness(&self, execution_id: ExecutionId) {
+        if let Some(ended) = self.harnesses.write().get_mut(&execution_id) {
+            *ended = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Whether `execution_id` is a harness child's, running or ended within
+    /// [`GIT_STEP_RETENTION`].
+    pub fn is_harness(&self, execution_id: ExecutionId) -> bool {
+        self.harnesses
+            .read()
+            .get(&execution_id)
+            .is_some_and(|ended| ended.is_none_or(|at| at.elapsed() < GIT_STEP_RETENTION))
     }
 
     /// Add an execution's registration of a volume, beside any other

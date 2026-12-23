@@ -207,6 +207,12 @@ pub struct NodeConfigSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<CiConfig>,
 
+    /// The harness children this node runs (AEGIS ADR-172 D2): the profiles
+    /// it adds to the built-in `claude-code`, `grok` and `codex`. Absent: the
+    /// built-in ones alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<crate::domain::harness::HarnessConfig>,
+
     /// OIDC IAM configuration (ADR-041)
     /// If omitted, all auth middleware is disabled (pass-through for local development).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3139,6 +3145,7 @@ impl Default for NodeConfigSpec {
             security_contexts: None,
             network_layer: None,
             ci: None,
+            harness: None,
             iam: None,
             grpc_auth: None,
             seal_gateway: None,
@@ -3525,6 +3532,10 @@ impl NodeConfigManifest {
 
         if let Some(network_layer) = &self.spec.network_layer {
             network_layer.validate()?;
+        }
+
+        if let Some(harness) = &self.spec.harness {
+            harness.validate()?;
         }
 
         // Validate node ID is not empty
@@ -3914,6 +3925,7 @@ mod tests {
                 security_contexts: None,
                 network_layer: None,
                 ci: None,
+                harness: None,
                 registry_credentials: vec![],
                 iam: None,
                 grpc_auth: None,

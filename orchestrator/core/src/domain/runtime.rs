@@ -734,7 +734,7 @@ pub struct CollectedArchive {
 }
 
 /// A container's place on its run's network (AEGIS ADR-169 D8).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunEndpoint {
     /// The run network's runtime name.
     pub network: String,
@@ -806,4 +806,27 @@ pub trait ContainerStepRunner: Send + Sync {
         &self,
         config: ContainerStepConfig,
     ) -> Result<ContainerStepResult, ContainerStepError>;
+
+    /// The container a process that has since died started for the step
+    /// `execution_id`, running or stopped, while the engine still holds it
+    /// (AEGIS ADR-172 D1: a harness child outlives its node's restart). By
+    /// default, none.
+    async fn find_step(&self, _execution_id: ExecutionId) -> Option<String> {
+        None
+    }
+
+    /// Wait for the end of `container`, which [`Self::find_step`] answered,
+    /// and answer as [`Self::run_step`] does; `config` is the step's own.
+    async fn resume_step(
+        &self,
+        _container: &str,
+        _config: ContainerStepConfig,
+    ) -> Result<ContainerStepResult, ContainerStepError> {
+        Err(ContainerStepError::DockerError(
+            "this step runner takes up no container it did not start".to_string(),
+        ))
+    }
+
+    /// Remove `container`, which [`Self::find_step`] answered.
+    async fn remove_step(&self, _container: &str) {}
 }

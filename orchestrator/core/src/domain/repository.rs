@@ -1386,6 +1386,16 @@ pub trait StorageEventRepository: Send + Sync {
         self.save(event).await
     }
 
+    /// Save the storage event of a harness child (AEGIS ADR-172 D1), whose
+    /// execution id names the child, no row of `executions`: the child is
+    /// its owner.
+    async fn save_for_harness(
+        &self,
+        event: &crate::domain::events::StorageEvent,
+    ) -> Result<(), RepositoryError> {
+        self.save(event).await
+    }
+
     /// Find events by execution ID (ordered by timestamp descending)
     async fn find_by_execution(
         &self,

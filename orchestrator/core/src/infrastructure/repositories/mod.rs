@@ -63,6 +63,7 @@ pub use postgres_execution_event_receipts::InMemoryExecutionEventReceipts;
 pub mod postgres_git_repo;
 pub mod postgres_global_scope_audit;
 pub mod postgres_goal;
+pub mod postgres_harness;
 pub mod postgres_host_apply;
 pub mod postgres_host_state;
 pub mod postgres_operator_escalation;

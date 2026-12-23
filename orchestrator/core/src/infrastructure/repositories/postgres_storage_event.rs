@@ -20,6 +20,17 @@ use sqlx::{PgPool, Row};
 use tracing::{debug, error, warn};
 use uuid::Uuid;
 
+/// Whose id a storage event's execution id is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventOwner {
+    /// A row of `executions`.
+    Execution,
+    /// A git step (migration 082).
+    GitStep,
+    /// A harness child (migration 112).
+    Harness,
+}
+
 pub struct PostgresStorageEventRepository {
     pool: PgPool,
 }
@@ -263,9 +274,9 @@ impl PostgresStorageEventRepository {
 }
 
 impl PostgresStorageEventRepository {
-    /// Insert `event`, as a git step's when `git_step` (its execution id is
-    /// the step's, kept in `git_step_id`).
-    async fn insert(&self, event: &StorageEvent, git_step: bool) -> Result<(), RepositoryError> {
+    /// Insert `event`, its execution id kept in the column of the `owner`
+    /// whose id it is.
+    async fn insert(&self, event: &StorageEvent, owner: EventOwner) -> Result<(), RepositoryError> {
         // Extract common fields and convert event to database format.
         // execution_id and workflow_execution_id are mutually exclusive: exactly one is Some.
         let (event_type, execution_id, workflow_execution_id, volume_id, path, details) =
@@ -522,14 +533,17 @@ impl PostgresStorageEventRepository {
             };
 
         // Insert into database. Exactly one of execution_id,
-        // workflow_execution_id, git_step_id and user_id is set (the CHECK of
-        // migrations 082 and 111).
-        // A git step's events name the step, which is no execution of the
-        // `executions` table: its id goes to `git_step_id` (migration 082).
-        let (execution_id, git_step_id) = if git_step {
-            (None, execution_id)
-        } else {
-            (execution_id, None)
+        // workflow_execution_id, git_step_id, user_id and
+        // harness_execution_id is set (the CHECK of migrations 082, 111 and
+        // 112).
+        // A git step's events name the step and a harness child's the child,
+        // neither of which is an execution of the `executions` table: the id
+        // goes to `git_step_id` (migration 082) or `harness_execution_id`
+        // (migration 112).
+        let (execution_id, git_step_id, harness_execution_id) = match owner {
+            EventOwner::Execution => (execution_id, None, None),
+            EventOwner::GitStep => (None, execution_id, None),
+            EventOwner::Harness => (None, None, execution_id),
         };
         // A person's operation on their own volume (`AegisFSAL`'s
         // `*_for_user`, ITEM-177) is owned by the person: its user id, kept
@@ -540,14 +554,15 @@ impl PostgresStorageEventRepository {
             .map(str::to_string);
         sqlx::query(
             r#"
-            INSERT INTO storage_events (execution_id, workflow_execution_id, git_step_id, user_id, volume_id, event_type, path, operation_details)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            INSERT INTO storage_events (execution_id, workflow_execution_id, git_step_id, user_id, harness_execution_id, volume_id, event_type, path, operation_details)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             "#,
         )
         .bind(execution_id)
         .bind(workflow_execution_id)
         .bind(git_step_id)
         .bind(user_id)
+        .bind(harness_execution_id)
         .bind(volume_id.0)
         .bind(event_type)
         .bind(path)
@@ -570,12 +585,17 @@ impl PostgresStorageEventRepository {
 #[async_trait]
 impl StorageEventRepository for PostgresStorageEventRepository {
     async fn save(&self, event: &StorageEvent) -> Result<(), RepositoryError> {
-        self.insert(event, false).await
+        self.insert(event, EventOwner::Execution).await
     }
 
     async fn save_for_git_step(&self, event: &StorageEvent) -> Result<(), RepositoryError> {
-        self.insert(event, true).await
+        self.insert(event, EventOwner::GitStep).await
     }
+
+    async fn save_for_harness(&self, event: &StorageEvent) -> Result<(), RepositoryError> {
+        self.insert(event, EventOwner::Harness).await
+    }
+
     async fn find_by_execution(
         &self,
         execution_id: ExecutionId,

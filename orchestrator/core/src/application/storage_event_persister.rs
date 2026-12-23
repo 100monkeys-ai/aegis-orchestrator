@@ -37,7 +37,8 @@ use tracing::{debug, error, info, warn};
 pub struct StorageEventPersister {
     repository: Arc<dyn StorageEventRepository>,
     event_bus: Arc<EventBus>,
-    /// The registry that knows which execution ids are git steps'.
+    /// The registry that knows which execution ids are git steps' and which
+    /// are harness children's.
     volume_registry: Option<NfsVolumeRegistry>,
 }
 
@@ -63,12 +64,14 @@ impl StorageEventPersister {
         &self,
         event: &crate::domain::events::StorageEvent,
     ) -> Result<(), crate::domain::repository::RepositoryError> {
-        let of_git_step = match (&self.volume_registry, event.execution_id()) {
-            (Some(registry), Some(id)) => registry.is_git_step(id),
-            _ => false,
+        let (of_git_step, of_harness) = match (&self.volume_registry, event.execution_id()) {
+            (Some(registry), Some(id)) => (registry.is_git_step(id), registry.is_harness(id)),
+            _ => (false, false),
         };
         if of_git_step {
             self.repository.save_for_git_step(event).await
+        } else if of_harness {
+            self.repository.save_for_harness(event).await
         } else {
             self.repository.save(event).await
         }

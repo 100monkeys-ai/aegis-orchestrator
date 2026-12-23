@@ -257,6 +257,15 @@ pub trait RunNetworkProvider: Send + Sync {
         kind: RunNetworkKind,
         subnet: Option<Subnet>,
     ) -> Result<RunNetwork, RunNetworkError>;
+    /// `kind`'s network of `execution_id` as the runtime still holds it, made
+    /// by a process that has since died; by default, none.
+    async fn existing(
+        &self,
+        _execution_id: uuid::Uuid,
+        _kind: RunNetworkKind,
+    ) -> Result<Option<RunNetwork>, RunNetworkError> {
+        Ok(None)
+    }
     /// Remove a run's network.
     async fn destroy(&self, network: &RunNetwork) -> Result<(), RunNetworkError>;
     /// Attach the running container `container` to `network` at `address`.

@@ -2557,6 +2557,7 @@ mod tests {
                 security_contexts: None,
                 network_layer: None,
                 ci: None,
+                harness: None,
                 database: None,
                 temporal: None,
                 cortex: None,
