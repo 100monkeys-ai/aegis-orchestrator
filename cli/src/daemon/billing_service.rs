@@ -18,11 +18,13 @@ use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::repositories::BillingRepository;
 use async_trait::async_trait;
 use chrono::Utc;
-use stripe_billing::subscription::{
-    CancelSubscription, RetrieveSubscription, UpdateSubscription, UpdateSubscriptionItems,
-};
+use stripe_billing::subscription::{CancelSubscription, RetrieveSubscription, UpdateSubscription};
 use stripe_core::customer::CreateCustomer;
 use tracing::{info, warn};
+
+use crate::daemon::handlers::billing::{
+    find_seat_price_id, plan_lines_from_typed, seat_update_for_members, PlanLine,
+};
 
 /// Stripe-backed implementation of
 /// [`BillingService`]
@@ -48,6 +50,63 @@ impl StripeBillingService {
         }
         Ok(stripe::Client::new(key))
     }
+
+    /// Bill the members a team has beyond its plan's included seats, on the
+    /// subscription's seat line (DEC-111 clause 4).
+    async fn bill_seats(
+        &self,
+        stripe_sub_id: &str,
+        members: u32,
+    ) -> Result<(), BillingServiceError> {
+        let stripe_client = self.stripe_client()?;
+        let parsed_sub_id: stripe_billing::SubscriptionId = stripe_sub_id
+            .parse()
+            .expect("SubscriptionId parse is infallible");
+        let remote = RetrieveSubscription::new(parsed_sub_id.clone())
+            .send(&stripe_client)
+            .await
+            .map_err(|e| BillingServiceError::Stripe(e.to_string()))?;
+        let lines: Vec<(String, PlanLine)> = remote
+            .items
+            .data
+            .iter()
+            .map(|item| item.id.to_string())
+            .zip(plan_lines_from_typed(&remote))
+            .collect();
+
+        let seat_price = match plan_to_price(&lines) {
+            Some((tier, interval)) => find_seat_price_id(&stripe_client, tier, interval).await,
+            None => None,
+        };
+        let items = seat_update_for_members(&lines, members, seat_price.as_deref())
+            .map_err(|reason| BillingServiceError::Stripe(reason.to_string()))?
+            .into_items();
+        if items.is_empty() {
+            return Ok(());
+        }
+        UpdateSubscription::new(parsed_sub_id)
+            .items(items)
+            .send(&stripe_client)
+            .await
+            .map_err(|e| BillingServiceError::Stripe(e.to_string()))?;
+        Ok(())
+    }
+}
+
+/// The base plan's tier and interval when a seat price may be needed: the
+/// subscription has no seat line yet.
+fn plan_to_price(lines: &[(String, PlanLine)]) -> Option<(&str, &str)> {
+    let of_kind = |kind: &str| {
+        lines
+            .iter()
+            .map(|(_, line)| line)
+            .find(|line| line.kind.as_deref() == Some(kind))
+    };
+    if of_kind("seat").is_some() {
+        return None;
+    }
+    let base = of_kind("base")?;
+    Some((base.tier.as_deref()?, base.interval.as_deref()?))
 }
 
 #[async_trait]
@@ -58,8 +117,6 @@ impl BillingService for StripeBillingService {
         tenant_id: &TenantId,
         active_member_count: u32,
     ) -> Result<u32, BillingServiceError> {
-        let stripe_client = self.stripe_client()?;
-
         let mut sub = self
             .subscription_repo
             .get_subscription(tenant_id)
@@ -69,37 +126,15 @@ impl BillingService for StripeBillingService {
 
         let previous_count = sub.seat_count;
 
-        let stripe_sub_id = match &sub.stripe_subscription_id {
-            Some(id) => id.clone(),
-            None => return Err(BillingServiceError::NoActiveSubscription),
-        };
-        let parsed_sub_id: stripe_billing::SubscriptionId = stripe_sub_id
-            .parse()
-            .expect("SubscriptionId parse is infallible");
-
-        // Retrieve the subscription so we can target the first line item by
-        // id — Stripe requires item-level updates to reference the item id.
-        let remote = RetrieveSubscription::new(parsed_sub_id.clone())
-            .send(&stripe_client)
-            .await
-            .map_err(|e| BillingServiceError::Stripe(e.to_string()))?;
-
-        let item =
-            remote.items.data.first().ok_or_else(|| {
-                BillingServiceError::Stripe("subscription has no items".to_string())
-            })?;
-
-        let update_item = UpdateSubscriptionItems {
-            id: Some(item.id.to_string()),
-            quantity: Some(active_member_count as u64),
-            ..Default::default()
-        };
-
-        UpdateSubscription::new(parsed_sub_id)
-            .items(vec![update_item])
-            .send(&stripe_client)
-            .await
-            .map_err(|e| BillingServiceError::Stripe(e.to_string()))?;
+        // A team that has not paid at Stripe, or no longer does, has no
+        // seats to bill.
+        let billed = sub
+            .stripe_subscription_id
+            .as_deref()
+            .filter(|_| sub.status != SubscriptionStatus::Canceled);
+        if let Some(stripe_sub_id) = billed {
+            self.bill_seats(stripe_sub_id, active_member_count).await?;
+        }
 
         sub.seat_count = active_member_count;
         sub.updated_at = Utc::now();
@@ -112,7 +147,7 @@ impl BillingService for StripeBillingService {
             tenant_id = %tenant_id,
             previous_count,
             new_count = active_member_count,
-            "Team seat count synchronized with Stripe"
+            "Team seat count synchronized"
         );
 
         Ok(previous_count)

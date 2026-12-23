@@ -45,11 +45,6 @@ pub enum BillingServiceError {
     /// a prior call to [`BillingService::provision_team_customer`].
     #[error("no subscription for tenant: {0}")]
     NoSubscription(String),
-    /// The persisted subscription has no `stripe_subscription_id` — the tenant
-    /// has a Stripe Customer but has not yet completed checkout. Seat sync is
-    /// a no-op in this state.
-    #[error("tenant has no active stripe subscription")]
-    NoActiveSubscription,
     /// Stripe SDK returned an error.
     #[error("stripe error: {0}")]
     Stripe(String),
@@ -70,9 +65,11 @@ pub enum BillingServiceError {
 /// team-tenancy orchestration (ADR-111 §Billing Model).
 #[async_trait]
 pub trait BillingService: Send + Sync {
-    /// Set the seat quantity on a team's Stripe subscription to
-    /// `active_member_count` and persist the new `seat_count` on the
+    /// Bill the members beyond the plan's included seats on the seat line of
+    /// a team's Stripe subscription, and persist `active_member_count` as the
+    /// `seat_count` of its
     /// [`TenantSubscription`](crate::domain::billing::TenantSubscription) row.
+    /// A team with no running Stripe subscription is billed nothing.
     ///
     /// Returns the previous `seat_count` so the caller can publish a
     /// `SeatCountChanged` event when the value actually changed.

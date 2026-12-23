@@ -29,7 +29,9 @@ use aegis_orchestrator_core::domain::billing::{SubscriptionStatus, TenantSubscri
 use aegis_orchestrator_core::domain::events::DriftEvent;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
 use aegis_orchestrator_core::domain::node_config::{resolve_env_value, BillingConfig};
-use aegis_orchestrator_core::domain::team::TeamStatus;
+use aegis_orchestrator_core::domain::team::{
+    MembershipRepository, TeamId, TeamRepository, TeamStatus,
+};
 use aegis_orchestrator_core::domain::tenancy::TenantTier;
 use aegis_orchestrator_core::infrastructure::repositories::BillingRepository;
 
@@ -549,13 +551,13 @@ fn included_seats_for_tier(tier: &str) -> u32 {
 
 /// One subscription line as the plan derivation reads it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct PlanLine {
+pub(crate) struct PlanLine {
     /// `price.metadata.kind`: `base` or `seat`.
-    kind: Option<String>,
+    pub(crate) kind: Option<String>,
     /// `price.metadata.tier`.
-    tier: Option<String>,
+    pub(crate) tier: Option<String>,
     /// `price.recurring.interval`.
-    interval: Option<String>,
+    pub(crate) interval: Option<String>,
     quantity: u64,
 }
 
@@ -593,7 +595,7 @@ fn plan_lines_from_json(obj: &serde_json::Value) -> Vec<PlanLine> {
 }
 
 /// The lines of a subscription retrieved from Stripe.
-fn plan_lines_from_typed(sub: &stripe_billing::Subscription) -> Vec<PlanLine> {
+pub(crate) fn plan_lines_from_typed(sub: &stripe_billing::Subscription) -> Vec<PlanLine> {
     sub.items
         .data
         .iter()
@@ -683,9 +685,10 @@ fn validate_checkout_prices(
     Ok(tier_str)
 }
 
-/// The one change `POST /v1/billing/seats` makes to a subscription.
+/// The one change made to a subscription's seat line, by
+/// `POST /v1/billing/seats` or by a team's members.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SeatUpdate {
+pub(crate) enum SeatUpdate {
     /// Add a seat line at this price.
     Add { price: String, quantity: u64 },
     /// Set the seat line's quantity.
@@ -694,6 +697,31 @@ enum SeatUpdate {
     Remove { item_id: String },
     /// No seat line and no seats asked for.
     Nothing,
+}
+
+impl SeatUpdate {
+    /// The change as Stripe takes it; empty when there is none.
+    pub(crate) fn into_items(self) -> Vec<UpdateSubscriptionItems> {
+        let item = match self {
+            Self::Add { price, quantity } => UpdateSubscriptionItems {
+                price: Some(price),
+                quantity: Some(quantity),
+                ..Default::default()
+            },
+            Self::Set { item_id, quantity } => UpdateSubscriptionItems {
+                id: Some(item_id),
+                quantity: Some(quantity),
+                ..Default::default()
+            },
+            Self::Remove { item_id } => UpdateSubscriptionItems {
+                id: Some(item_id),
+                deleted: Some(true),
+                ..Default::default()
+            },
+            Self::Nothing => return Vec::new(),
+        };
+        vec![item]
+    }
 }
 
 /// Decide a seat update (aa ITEM-181). `seat_item_id` is the subscription's
@@ -727,6 +755,96 @@ fn seat_update_for(
             quantity: u64::from(extra),
         },
     })
+}
+
+/// What a team's `members` make of its subscription's `lines`, each with its
+/// id in Stripe (ADR-111, DEC-111 clause 4). Only members beyond the plan's
+/// included seats are billed, on the seat line. The base plan's line is never
+/// changed: its quantity would charge the whole plan again for each member.
+/// A plan that includes no seats sells none. `seat_price` is the plan's own
+/// seat price, needed when there is no seat line yet.
+pub(crate) fn seat_update_for_members(
+    lines: &[(String, PlanLine)],
+    members: u32,
+    seat_price: Option<&str>,
+) -> Result<SeatUpdate, &'static str> {
+    let tier = lines
+        .iter()
+        .find(|(_, line)| line.kind.as_deref() == Some("base"))
+        .and_then(|(_, line)| line.tier.as_deref())
+        .ok_or("the subscription has no base plan")?;
+    let included = included_seats_for_tier(tier);
+    if included == 0 {
+        return Ok(SeatUpdate::Nothing);
+    }
+    let extra = u64::from(members.saturating_sub(included));
+    let seat_line = lines
+        .iter()
+        .find(|(_, line)| line.kind.as_deref() == Some("seat"));
+    Ok(match (seat_line, extra) {
+        (None, 0) => SeatUpdate::Nothing,
+        (None, quantity) => SeatUpdate::Add {
+            price: seat_price
+                .ok_or("the subscription's plan has no seat price")?
+                .to_string(),
+            quantity,
+        },
+        (Some((item_id, _)), 0) => SeatUpdate::Remove {
+            item_id: item_id.clone(),
+        },
+        (Some((item_id, _)), quantity) => SeatUpdate::Set {
+            item_id: item_id.clone(),
+            quantity,
+        },
+    })
+}
+
+/// The seats a subscription payload pays for: the tier's included seats and
+/// the quantity of its seat line, which may stand anywhere in the list.
+fn seats_paid_for(obj: &serde_json::Value, tier: &str) -> u32 {
+    let extra = obj
+        .get("items")
+        .and_then(|items| items.get("data"))
+        .and_then(|data| data.as_array())
+        .and_then(|items| items.iter().find(|item| item_is_seat_addon(item)))
+        .and_then(|item| item.get("quantity"))
+        .and_then(|quantity| quantity.as_u64())
+        .map_or(0, |quantity| quantity.min(u64::from(u32::MAX)) as u32);
+    included_seats_for_tier(tier).saturating_add(extra)
+}
+
+/// The seat count to store for `sub` once Stripe reports it changed to `obj`,
+/// and the team it belongs to. A team's is its active members, whatever was
+/// edited in Stripe (ADR-111, DEC-111 clause 4); a person's is the seats they
+/// pay for. A team whose members cannot be read keeps its stored count.
+async fn seats_after_subscription_update(
+    teams: Option<&dyn TeamRepository>,
+    memberships: Option<&dyn MembershipRepository>,
+    sub: &TenantSubscription,
+    obj: &serde_json::Value,
+    tier: &TenantTier,
+) -> (u32, Option<TeamId>) {
+    if !sub.tenant_id.is_team() {
+        return (seats_paid_for(obj, tier_to_str(tier)), None);
+    }
+    let (Some(teams), Some(memberships)) = (teams, memberships) else {
+        return (sub.seat_count, None);
+    };
+    let team_id = match teams.find_by_tenant_id(&sub.tenant_id).await {
+        Ok(Some(team)) => team.id,
+        Ok(None) => return (sub.seat_count, None),
+        Err(e) => {
+            warn!(error = %e, tenant_id = %sub.tenant_id, "Failed to read the team of a subscription");
+            return (sub.seat_count, None);
+        }
+    };
+    match memberships.count_active(&team_id).await {
+        Ok(members) => (members, Some(team_id)),
+        Err(e) => {
+            warn!(error = %e, team_id = %team_id, "Failed to count a team's members");
+            (sub.seat_count, Some(team_id))
+        }
+    }
 }
 
 /// The tier a `customer.subscription.updated` payload leaves the tenant on
@@ -788,7 +906,11 @@ fn item_is_seat_addon(item: &serde_json::Value) -> bool {
 /// active prices and filter in-memory on `metadata.kind == "seat"` +
 /// `metadata.tier` + `recurring.interval`. Returns `None` when no matching
 /// price exists (e.g. freshly bootstrapped tier missing its seat add-on).
-async fn find_seat_price_id(client: &stripe::Client, tier: &str, interval: &str) -> Option<String> {
+pub(crate) async fn find_seat_price_id(
+    client: &stripe::Client,
+    tier: &str,
+    interval: &str,
+) -> Option<String> {
     let prices = match ListPrice::new().active(true).limit(100).send(client).await {
         Ok(list) => list.data,
         Err(e) => {
@@ -1767,30 +1889,14 @@ pub(crate) async fn update_seats_handler(
     };
 
     // 4. Build the update items list
-    let items = match update {
-        SeatUpdate::Add { price, quantity } => vec![UpdateSubscriptionItems {
-            price: Some(price),
-            quantity: Some(quantity),
-            ..Default::default()
-        }],
-        SeatUpdate::Set { item_id, quantity } => vec![UpdateSubscriptionItems {
-            id: Some(item_id),
-            quantity: Some(quantity),
-            ..Default::default()
-        }],
-        SeatUpdate::Remove { item_id } => vec![UpdateSubscriptionItems {
-            id: Some(item_id),
-            deleted: Some(true),
-            ..Default::default()
-        }],
-        SeatUpdate::Nothing => {
-            return (
-                StatusCode::OK,
-                Json(json!({"success": true, "extra_seats": 0})),
-            )
-                .into_response();
-        }
-    };
+    let items = update.into_items();
+    if items.is_empty() {
+        return (
+            StatusCode::OK,
+            Json(json!({"success": true, "extra_seats": 0})),
+        )
+            .into_response();
+    }
 
     match UpdateSubscription::new(stripe_sub_id.clone())
         .items(items)
@@ -3177,32 +3283,17 @@ async fn handle_subscription_updated(
     // requests are rejected. Re-suspension is idempotent.
     reconcile_team_suspension(state, &sub.tenant_id, &tier).await;
 
-    // ADR-111 §Billing Model: reconcile seat_count back from Stripe for all
-    // tenants. The canonical source is membership truth, but manual edits in
-    // the Stripe dashboard can create drift — this keeps the persisted
-    // seat_count aligned with what Stripe actually bills, and publishes a
-    // SeatCountChanged domain event whenever the values diverge.
-    //
-    // We locate the seat add-on line item by matching `price.metadata.kind ==
-    // "seat"` rather than assuming data[0] is the seat item — on multi-item
-    // subscriptions data[0] is the base plan (quantity=1).
-    let tier_str_for_seats = tier_to_str(&tier);
-    let included = included_seats_for_tier(tier_str_for_seats);
-    let new_seats_u32: u32 = obj
-        .get("items")
-        .and_then(|i| i.get("data"))
-        .and_then(|d| d.as_array())
-        .map(|arr| {
-            let addon_qty: u32 = arr
-                .iter()
-                .find(|item| item_is_seat_addon(item))
-                .and_then(|item| item.get("quantity"))
-                .and_then(|q| q.as_u64())
-                .map(|q| q.min(u32::MAX as u64) as u32)
-                .unwrap_or(0);
-            included + addon_qty
-        })
-        .unwrap_or(included);
+    // ADR-111 §Billing Model: a team's seat_count follows its members, a
+    // person's the seats they pay for. SeatCountChanged is published for a
+    // team whenever the stored value was another.
+    let (new_seats_u32, team_id) = seats_after_subscription_update(
+        state.team_repo.as_deref(),
+        state.membership_repo.as_deref(),
+        &sub,
+        obj,
+        &tier,
+    )
+    .await;
 
     if new_seats_u32 != sub.seat_count {
         let drift = (new_seats_u32 as i64 - sub.seat_count as i64).abs();
@@ -3212,14 +3303,14 @@ async fn handle_subscription_updated(
                 previous = sub.seat_count,
                 new = new_seats_u32,
                 drift,
-                "Stripe seat_count drift >1 — reconciling from Stripe"
+                "Stored seat_count was off by more than one; correcting it"
             );
         } else {
             info!(
                 tenant_id = %sub.tenant_id,
                 previous = sub.seat_count,
                 new = new_seats_u32,
-                "Reconciling seat_count from Stripe webhook"
+                "Correcting seat_count after a subscription update"
             );
         }
         if let Err(e) = billing_repo
@@ -3227,34 +3318,15 @@ async fn handle_subscription_updated(
             .await
         {
             warn!(error = %e, "Failed to reconcile seat_count");
-        } else {
-            // Resolve the team_id via the team_repo so the event carries the
-            // correct aggregate id. If the lookup fails we still publish the
-            // drift — downstream consumers can re-derive from the tenant slug.
-            let team_id = match state.team_repo.as_ref() {
-                Some(tr) => {
-                    match aegis_orchestrator_core::domain::team::TeamSlug::parse(
-                        sub.tenant_id.as_str(),
-                    ) {
-                        Ok(slug) => match tr.find_by_slug(&slug).await {
-                            Ok(Some(t)) => Some(t.id),
-                            _ => None,
-                        },
-                        Err(_) => None,
-                    }
-                }
-                None => None,
-            };
-            if let Some(team_id) = team_id {
-                state.event_bus.publish_team_event(
-                    aegis_orchestrator_core::domain::team::TeamEvent::SeatCountChanged {
-                        team_id,
-                        previous_count: sub.seat_count,
-                        new_count: new_seats_u32,
-                        changed_at: chrono::Utc::now(),
-                    },
-                );
-            }
+        } else if let Some(team_id) = team_id {
+            state.event_bus.publish_team_event(
+                aegis_orchestrator_core::domain::team::TeamEvent::SeatCountChanged {
+                    team_id,
+                    previous_count: sub.seat_count,
+                    new_count: new_seats_u32,
+                    changed_at: chrono::Utc::now(),
+                },
+            );
         }
     }
 
@@ -4603,24 +4675,8 @@ mod tests {
         serde_json::json!({ "items": { "data": data } })
     }
 
-    /// Computes the reconciled seat count using the same logic as
-    /// handle_subscription_updated, extracted as a pure function for testing.
     fn compute_reconciled_seats(obj: &serde_json::Value, tier_str: &str) -> u32 {
-        let included = included_seats_for_tier(tier_str);
-        obj.get("items")
-            .and_then(|i| i.get("data"))
-            .and_then(|d| d.as_array())
-            .map(|arr| {
-                let addon_qty: u32 = arr
-                    .iter()
-                    .find(|item| item_is_seat_addon(item))
-                    .and_then(|item| item.get("quantity"))
-                    .and_then(|q| q.as_u64())
-                    .map(|q| q.min(u32::MAX as u64) as u32)
-                    .unwrap_or(0);
-                included + addon_qty
-            })
-            .unwrap_or(included)
+        seats_paid_for(obj, tier_str)
     }
 
     /// Bug regression: single-item subscription (base plan only, quantity=1).
@@ -5090,9 +5146,13 @@ mod tests {
 
     mod webhook_self_healing {
         use super::super::*;
+        use crate::daemon::billing_service::StripeBillingService;
+        use crate::daemon::handlers::test_support::{Memberships, Teams};
+        use aegis_orchestrator_core::application::billing_service::BillingService;
         use aegis_orchestrator_core::domain::billing::{SubscriptionStatus, TenantSubscription};
         use aegis_orchestrator_core::domain::events::DriftEvent;
         use aegis_orchestrator_core::domain::repository::RepositoryError;
+        use aegis_orchestrator_core::domain::team::{Membership, MembershipRole, Team};
         use aegis_orchestrator_core::domain::tenancy::TenantTier;
         use aegis_orchestrator_core::domain::tenant::TenantId;
         use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus};
@@ -5284,6 +5344,122 @@ mod tests {
                 stored.stripe_subscription_id.as_deref(),
                 Some("sub_item180")
             );
+        }
+
+        fn line(id: &str, kind: &str, quantity: u64) -> (String, PlanLine) {
+            let line = PlanLine {
+                kind: Some(kind.to_string()),
+                tier: Some("business".to_string()),
+                interval: Some("month".to_string()),
+                quantity,
+            };
+            (id.to_string(), line)
+        }
+
+        /// A Business plan includes five seats. Members beyond them are
+        /// billed on the seat line, wherever Stripe lists it, and the base
+        /// plan's own line is never touched (aa ITEM-32).
+        #[test]
+        fn a_team_is_billed_only_for_members_beyond_the_included_seats() {
+            let base = || line("si_base", "base", 1);
+            let seats = || line("si_seat", "seat", 2);
+            let price = Some("price_seat");
+
+            for members in [1, 5] {
+                assert_eq!(
+                    seat_update_for_members(&[base()], members, price),
+                    Ok(SeatUpdate::Nothing),
+                    "{members} members"
+                );
+            }
+            assert_eq!(
+                seat_update_for_members(&[base()], 7, price),
+                Ok(SeatUpdate::Add {
+                    price: "price_seat".to_string(),
+                    quantity: 2
+                })
+            );
+            assert!(seat_update_for_members(&[base()], 7, None).is_err());
+            for lines in [[base(), seats()], [seats(), base()]] {
+                assert_eq!(
+                    seat_update_for_members(&lines, 8, None),
+                    Ok(SeatUpdate::Set {
+                        item_id: "si_seat".to_string(),
+                        quantity: 3
+                    })
+                );
+                assert_eq!(
+                    seat_update_for_members(&lines, 5, None),
+                    Ok(SeatUpdate::Remove {
+                        item_id: "si_seat".to_string()
+                    })
+                );
+            }
+        }
+
+        /// A team that has not paid at Stripe has nothing to bill: a join or
+        /// a removal stores the count and succeeds. The member was saved
+        /// already, so an error here told them that joining had failed (aa
+        /// ITEM-32).
+        #[tokio::test]
+        async fn a_team_with_no_stripe_subscription_stores_its_members_and_bills_nobody() {
+            let repo = std::sync::Arc::new(InMemoryBillingRepo::default());
+            let team =
+                Team::provision("Acme".into(), "owner-1".into(), TenantTier::Business).unwrap();
+            repo.insert(mk_sub(team.tenant_id.as_str(), "cus_team", None));
+            let config = serde_json::from_value(serde_json::json!({
+                "stripe_secret_key": "sk_test_never_sent"
+            }))
+            .expect("billing config");
+            let service = StripeBillingService::new(config, repo.clone());
+
+            let previous = service
+                .sync_seats(team.id, &team.tenant_id, 3)
+                .await
+                .expect("nothing to bill is not a failure");
+
+            assert_eq!(previous, 1);
+            let stored = repo.get_subscription(&team.tenant_id).await.unwrap();
+            assert_eq!(stored.expect("the row").seat_count, 3);
+        }
+
+        /// A seat quantity edited in Stripe's dashboard does not change how
+        /// many members a team has; a person's own count is what they pay
+        /// for (aa ITEM-32).
+        #[tokio::test]
+        async fn a_dashboard_edit_leaves_a_teams_seat_count_at_its_members() {
+            let team =
+                Team::provision("Acme".into(), "owner-1".into(), TenantTier::Business).unwrap();
+            let members = ["owner-1", "kc-ada", "kc-bo"]
+                .map(|user| Membership::new_active(team.id, user.into(), MembershipRole::Member));
+            let (team_id, tenant) = (team.id, team.tenant_id.clone());
+            let teams = Teams(vec![team]);
+            let memberships = Memberships(members.to_vec());
+            let edited = serde_json::json!({"items": {"data": [
+                {"price": {"metadata": {"kind": "base", "tier": "business"}}, "quantity": 1},
+                {"price": {"metadata": {"kind": "seat", "tier": "business"}}, "quantity": 4}
+            ]}});
+
+            let of_team = seats_after_subscription_update(
+                Some(&teams),
+                Some(&memberships),
+                &mk_sub(tenant.as_str(), "cus_team", Some("sub_team")),
+                &edited,
+                &TenantTier::Business,
+            )
+            .await;
+            assert_eq!(of_team, (3, Some(team_id)));
+
+            let person = "u-d7f8170035d349b6b237c391ccc19035";
+            let of_person = seats_after_subscription_update(
+                Some(&teams),
+                Some(&memberships),
+                &mk_sub(person, "cus_person", Some("sub_person")),
+                &edited,
+                &TenantTier::Business,
+            )
+            .await;
+            assert_eq!(of_person, (9, None));
         }
 
         /// aa ITEM-180: a subscription with no base-plan price of a paid
