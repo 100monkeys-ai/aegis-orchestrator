@@ -149,7 +149,9 @@ async fn on_rootless_podman_a_run_network_has_no_name_server_of_podmans_own() {
         return;
     };
     let socket = std::env::var("AEGIS_TEST_PODMAN_SOCKET").unwrap();
-    let provider = EngineRunNetworkProvider::new(engine).with_podman_api(Some(socket.into()));
+    // The API is called on the socket's path, as the daemon strips the scheme.
+    let path = socket.strip_prefix("unix://").unwrap_or(&socket);
+    let provider = EngineRunNetworkProvider::new(engine).with_podman_api(Some(path.into()));
     let network = provider
         .create(uuid::Uuid::new_v4(), RunNetworkKind::Steps, None)
         .await
