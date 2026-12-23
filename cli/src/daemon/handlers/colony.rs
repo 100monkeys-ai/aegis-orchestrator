@@ -1266,8 +1266,28 @@ pub(crate) async fn get_subscription(
     // Resolve the tier from `tenant_subscriptions.tier` — there is no tier
     // column on the tenants row anymore. A missing/canceled subscription
     // collapses to Free.
-    let effective_tier: TenantTier = match state.billing_repo.as_ref() {
-        Some(br) => match br.get_subscription(&tenant_id).await {
+    // A team's is the one its limits are held to, its owner's subscription
+    // included (ADR-111).
+    let effective_tier: TenantTier = match (state.billing_repo.as_ref(), &state.person_tiers) {
+        (Some(br), Some(tiers)) if kind == TenantKind::Team => {
+            match aegis_orchestrator_core::application::tenant_quota::quota_tier(
+                tiers.as_ref(),
+                br.as_ref(),
+                &tenant_id,
+            )
+            .await
+            {
+                Ok(tier) => tier,
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"error": e.to_string()})),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        (Some(br), _) => match br.get_subscription(&tenant_id).await {
             Ok(Some(sub))
                 if matches!(
                     sub.status,
@@ -1279,7 +1299,7 @@ pub(crate) async fn get_subscription(
             }
             _ => TenantTier::Free,
         },
-        None => TenantTier::Free,
+        (None, _) => TenantTier::Free,
     };
 
     let members_limit: u32 = match &effective_tier {

@@ -736,6 +736,190 @@ async fn a_free_tenants_executions_are_held_to_free_limits_at_tenant_scope() {
     );
 }
 
+/// A team as `TeamService::provision_team` stores it, owned by `owner`: its
+/// tenant, its row at Business, and its own subscription row, whose status
+/// is `none` until Stripe sells the team a plan of its own.
+async fn team_of(pool: &PgPool, owner: &str, own: (&str, &str), status: &str) -> TenantId {
+    let id = Uuid::new_v4();
+    let tenant = TenantId::from_string(&format!("t-{id}")).unwrap();
+    sqlx::query(
+        "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
+         VALUES ($1, $1, 'zaru-consumer', $1)",
+    )
+    .bind(tenant.as_str())
+    .execute(pool)
+    .await
+    .expect("store the team's tenant");
+    sqlx::query(
+        "INSERT INTO teams (id, slug, display_name, owner_user_id, tier, tenant_id, status) \
+         VALUES ($1, $2, 'team', $3, 'business', $2, $4)",
+    )
+    .bind(id)
+    .bind(tenant.as_str())
+    .bind(owner)
+    .bind(status)
+    .execute(pool)
+    .await
+    .expect("store the team");
+    sqlx::query(
+        "INSERT INTO tenant_subscriptions (tenant_id, stripe_customer_id, tier, status) \
+         VALUES ($1, $1, $2, $3)",
+    )
+    .bind(tenant.as_str())
+    .bind(own.0)
+    .bind(own.1)
+    .execute(pool)
+    .await
+    .expect("store the team's own subscription");
+    tenant
+}
+
+/// A person with a subscription of their own at `tier`, in `status`.
+async fn subscriber_in(pool: &PgPool, tier: &str, status: &str) -> String {
+    let (sub, tenant) = subscriber();
+    subscribed(pool, &sub, &tenant, tier).await;
+    sqlx::query("UPDATE tenant_subscriptions SET status = $2 WHERE tenant_id = $1")
+        .bind(tenant.as_str())
+        .bind(status)
+        .execute(pool)
+        .await
+        .expect("set the subscription's status");
+    sub
+}
+
+/// The tier a team's executions are held to, for the tenant scope and for
+/// the Temporal worker's agent states alike.
+async fn held_to(pool: &PgPool, team: &TenantId) -> ZaruTier {
+    let resolver = resolver(pool);
+    let resource = RateLimitResourceType::WorkflowExecution;
+    let mut policies = Vec::new();
+    for identity in [tenant_scope(team), temporal_worker()] {
+        policies.push(
+            resolver
+                .resolve_policy(&identity, team, &resource)
+                .await
+                .expect("resolve the policy"),
+        );
+    }
+    assert_eq!(policies[0], policies[1]);
+    [
+        ZaruTier::Free,
+        ZaruTier::Pro,
+        ZaruTier::Business,
+        ZaruTier::Enterprise,
+    ]
+    .into_iter()
+    .find(|tier| default_of(tier, &resource) == policies[0])
+    .expect("a tier's own defaults")
+}
+
+/// (f) A team's tenant is held to its owner's own active Business or
+/// Enterprise subscription (AEGIS ADR-111; aegis-architecture Q-3), or to
+/// the team's own active subscription where that is higher. An owner's
+/// lapsed, unpaid or Pro subscription gives a team nothing, and neither does
+/// a suspended team's owner.
+#[tokio::test]
+async fn a_teams_tenant_is_held_to_its_owners_own_subscription() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    // The owner's subscription, the team's own, the team's status, its tier.
+    let none = ("business", "none");
+    let cases = [
+        (("business", "active"), none, "active", ZaruTier::Business),
+        (("enterprise", "active"), none, "active", ZaruTier::Enterprise),
+        (("business", "trialing"), none, "active", ZaruTier::Business),
+        (("pro", "active"), none, "active", ZaruTier::Free),
+        (("business", "past_due"), none, "active", ZaruTier::Free),
+        (("business", "canceled"), none, "active", ZaruTier::Free),
+        (("business", "active"), none, "suspended", ZaruTier::Free),
+        (
+            ("business", "active"),
+            ("enterprise", "active"),
+            "active",
+            ZaruTier::Enterprise,
+        ),
+        (
+            ("business", "active"),
+            ("pro", "active"),
+            "active",
+            ZaruTier::Business,
+        ),
+        (
+            ("business", "canceled"),
+            ("business", "active"),
+            "active",
+            ZaruTier::Business,
+        ),
+    ];
+    let mut held = Vec::new();
+    for (owners, own, status, _) in &cases {
+        let owner = subscriber_in(&db.pool, owners.0, owners.1).await;
+        let team = team_of(&db.pool, &owner, *own, status).await;
+        held.push(held_to(&db.pool, &team).await);
+    }
+    db.remove().await;
+
+    for ((owners, own, status, expected), held) in cases.iter().zip(&held) {
+        assert_eq!(
+            held, expected,
+            "owner {owners:?}, the team's own {own:?}, team {status}"
+        );
+    }
+}
+
+/// (g) What an owner has through another team is not theirs to give: only
+/// their own subscription counts, never their effective tier.
+#[tokio::test]
+async fn an_owners_membership_of_another_team_gives_their_own_team_nothing() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let payer = subscriber_in(&db.pool, "enterprise", "active").await;
+    let payers_team = team_of(&db.pool, &payer, ("business", "none"), "active").await;
+    let (member, _) = subscriber();
+    sqlx::query(
+        "INSERT INTO team_memberships (team_id, user_id, role, status) \
+         SELECT id, $1, 'member', 'active' FROM teams WHERE tenant_id = $2",
+    )
+    .bind(&member)
+    .bind(payers_team.as_str())
+    .execute(&db.pool)
+    .await
+    .expect("store the membership");
+    let members_team = team_of(&db.pool, &member, ("business", "none"), "active").await;
+
+    let payers = held_to(&db.pool, &payers_team).await;
+    let members = held_to(&db.pool, &members_team).await;
+    db.remove().await;
+    assert_eq!(payers, ZaruTier::Enterprise);
+    assert_eq!(members, ZaruTier::Free);
+}
+
+/// (h) A team whose owner cannot be read has no tier: the resolution fails,
+/// and never answers Free or any other tier as a guess.
+#[tokio::test]
+async fn a_team_whose_owner_cannot_be_read_has_no_guessed_tier() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let owner = subscriber_in(&db.pool, "business", "active").await;
+    let team = team_of(&db.pool, &owner, ("business", "none"), "active").await;
+    sqlx::query("ALTER TABLE teams RENAME TO teams_away")
+        .execute(&db.pool)
+        .await
+        .expect("make the teams unreadable");
+    let resolved = resolver(&db.pool)
+        .resolve_policy(
+            &tenant_scope(&team),
+            &team,
+            &RateLimitResourceType::WorkflowExecution,
+        )
+        .await;
+    db.remove().await;
+    assert!(resolved.is_err(), "{resolved:?}");
+}
+
 /// (e) An Enterprise subscriber's own tenant, and the platform's own
 /// tenants, keep Enterprise's limits at tenant scope.
 #[tokio::test]

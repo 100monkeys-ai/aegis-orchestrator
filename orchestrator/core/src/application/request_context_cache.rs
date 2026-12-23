@@ -99,6 +99,14 @@ impl PersonTiers for CachedPersonTiers {
         }
         Ok(tier)
     }
+
+    /// Read each time: no request path asks for it.
+    async fn tier_from_team_owner(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<crate::domain::tenancy::TenantTier>, PersonTierError> {
+        self.inner.tier_from_team_owner(tenant_id).await
+    }
 }
 
 /// A team a person was found to be an active member of.

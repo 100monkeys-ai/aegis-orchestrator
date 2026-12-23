@@ -129,9 +129,11 @@ impl ConsumerTierSource for EffectiveTierSource {
 /// A tenant's tier from the orchestrator's database: the tier its quotas
 /// are held to (`quota_tier`). A person's own tenant (`u-{hex}`) is held
 /// to its person's tier (the highest of their own subscription and their
-/// active, non-suspended teams', [`crate::application::person_tier`]); any
-/// other tenant to its own active subscription's, else Free; the platform's
-/// own tenants to Enterprise.
+/// active, non-suspended teams', [`crate::application::person_tier`]); a
+/// team's to its owner's own active Business or Enterprise subscription, or
+/// the team's own where that is higher, else Free; any other tenant to its
+/// own active subscription's, else Free; the platform's own tenants to
+/// Enterprise.
 pub struct QuotaTierSource {
     person_tiers: Arc<dyn PersonTiers>,
     billing: Arc<dyn BillingRepository>,

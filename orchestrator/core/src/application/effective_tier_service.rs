@@ -377,9 +377,10 @@ mod tests {
         }
         async fn find_by_tenant_id(
             &self,
-            _tenant_id: &TenantId,
+            tenant_id: &TenantId,
         ) -> Result<Option<Team>, RepositoryError> {
-            Ok(None)
+            let teams = self.teams.lock().unwrap();
+            Ok(teams.values().find(|t| &t.tenant_id == tenant_id).cloned())
         }
         async fn delete(&self, _id: &TeamId) -> Result<(), RepositoryError> {
             Ok(())
@@ -906,6 +907,35 @@ mod tests {
         );
         let tiers = person_tiers(team_repo, membership_repo, billing_repo);
         assert_eq!(tiers.tier_of(USER_ID).await.unwrap(), ZaruTier::Free);
+    }
+
+    /// A team's tenant is held to its owner's own subscription (AEGIS
+    /// ADR-111; aegis-architecture Q-3) in the quotas too: a Business owner's
+    /// team runs 25 at once, not Free's 2.
+    #[tokio::test]
+    async fn a_teams_quotas_follow_its_owners_own_subscription() {
+        use crate::application::tenant_quota::quota_tier;
+        use crate::domain::tenancy::TenantQuotas;
+        let team_repo = Arc::new(FakeTeamRepo::default());
+        let billing_repo = Arc::new(FakeBillingRepo::default());
+        let mut team = mk_team(TenantTier::Business, TeamStatus::Active);
+        team.owner_user_id = USER_ID.to_string();
+        team_repo.save(&team).await.unwrap();
+        billing_repo.set(
+            &TenantId::for_consumer_user(USER_ID).unwrap(),
+            TenantTier::Business,
+            SubscriptionStatus::Active,
+        );
+        let tiers = person_tiers(
+            team_repo,
+            Arc::new(FakeMembershipRepo::default()),
+            billing_repo.clone(),
+        );
+        let tier = quota_tier(&tiers, billing_repo.as_ref(), &team.tenant_id)
+            .await
+            .unwrap();
+        assert_eq!(tier, TenantTier::Business);
+        assert_eq!(TenantQuotas::for_tier(&tier).max_concurrent_executions, 25);
     }
 
     /// The Keycloak claim's recompute and every limit read one rule.

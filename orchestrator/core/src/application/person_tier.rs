@@ -66,6 +66,18 @@ pub trait PersonTiers: Send + Sync {
     /// The person's tier: the highest of their own subscription and their
     /// active teams' tiers.
     async fn tier_of(&self, user_id: &str) -> Result<ZaruTier, PersonTierError>;
+
+    /// The tier the team `tenant_id` has from its owner (AEGIS ADR-111;
+    /// aegis-architecture Q-3): the owner's own Business or Enterprise
+    /// subscription while it is active, never their effective tier, which
+    /// another team may have given them. `None` when it gives the team
+    /// nothing, and from a source that knows no teams (a test's table).
+    async fn tier_from_team_owner(
+        &self,
+        _tenant_id: &TenantId,
+    ) -> Result<Option<TenantTier>, PersonTierError> {
+        Ok(None)
+    }
 }
 
 /// Hold `identity` to its person's tier: a consumer's `zaru_tier`, whatever
@@ -82,8 +94,9 @@ pub async fn hold_to_person_tier(
 }
 
 /// The tier a person's own tenant (`u-{hex}`) is held to: its person's tier.
-/// `None` for any other tenant (a team's, an enterprise realm's, the
-/// system's), whose tier is its own subscription's.
+/// `None` for any other tenant: a team's follows its owner
+/// ([`PersonTiers::tier_from_team_owner`]), an enterprise realm's its own
+/// subscription.
 pub async fn tier_of_personal_tenant(
     tiers: &dyn PersonTiers,
     tenant_id: &TenantId,
@@ -127,6 +140,28 @@ impl PersonTiers for RepositoryPersonTiers {
         )
         .await
         .map(zaru_tier_of)
+    }
+
+    async fn tier_from_team_owner(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<TenantTier>, PersonTierError> {
+        let Some(team) = self.team_repo.find_by_tenant_id(tenant_id).await? else {
+            return Ok(None);
+        };
+        if team.status != TeamStatus::Active {
+            return Ok(None);
+        }
+        // An owner without a person's id has no subscription of their own.
+        let Ok(owners_tenant) = TenantId::for_consumer_user(&team.owner_user_id) else {
+            return Ok(None);
+        };
+        Ok(self
+            .billing_repo
+            .get_subscription(&owners_tenant)
+            .await?
+            .filter(|sub| sub.status.is_active_or_trialing() && sub.tier.allows_colony())
+            .map(|sub| sub.tier))
     }
 }
 

@@ -87,14 +87,16 @@ fn tenant_tier_of(tier: ZaruTier) -> TenantTier {
 
 /// [`TenantQuotaService::resolve_tier`]: the platform's own tenants are held
 /// to [`TenantTier::System`], which has no cap; a person's own tenant to its
-/// person's tier; any other to its own subscription's.
+/// person's tier; a team's to its owner's own Business or Enterprise
+/// subscription (ADR-111; aegis-architecture Q-3), or to the team's own where
+/// that is higher; any other to its own subscription's.
 ///
 /// `aegis-system` and the consumer pool `zaru-consumer` (seeded by migration
 /// 001; no request defaults to it) are the platform's tenants, not
 /// customers, and ADR-056 and ADR-112's quotas are a customer's plan limits
 /// (ADR-112, Updates of 2026-12-12; Jeshua, 2026-12-12: "Make the coherent
 /// decisions for the open items based on practice and provenance.").
-pub(crate) async fn quota_tier(
+pub async fn quota_tier(
     person_tiers: &dyn PersonTiers,
     billing_repo: &dyn BillingRepository,
     tenant_id: &TenantId,
@@ -107,7 +109,17 @@ pub(crate) async fn quota_tier(
         .map_err(|e| QuotaError::Repository(e.to_string()))?
     {
         Some(tier) => Ok(tenant_tier_of(tier)),
-        None => resolve_tier_from_subscription(billing_repo, tenant_id).await,
+        None => {
+            let own = resolve_tier_from_subscription(billing_repo, tenant_id).await?;
+            if !tenant_id.is_team() {
+                return Ok(own);
+            }
+            let owners = person_tiers
+                .tier_from_team_owner(tenant_id)
+                .await
+                .map_err(|e| QuotaError::Repository(e.to_string()))?;
+            Ok(owners.map_or(own, |owners| owners.max(own)))
+        }
     }
 }
 
