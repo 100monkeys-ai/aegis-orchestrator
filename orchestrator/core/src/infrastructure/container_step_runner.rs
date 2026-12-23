@@ -680,14 +680,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                         config.execution_id,
                         config.workflow_execution_id,
                     ) {
-                        let policy = FsalAccessPolicy {
-                            read: vec!["/*".to_string()],
-                            write: if vm.read_only {
-                                vec![]
-                            } else {
-                                vec!["/*".to_string()]
-                            },
-                        };
+                        let policy = FsalAccessPolicy::for_step_volume(vm.read_only);
                         self.volume_registry.register(VolumeRegistration {
                             volume_id,
                             execution_id: config.execution_id,
@@ -791,17 +784,16 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
 
                         let identity =
                             step_identity((existing_ctx.container_uid, existing_ctx.container_gid));
+                        // The step's declared volume, the whole of it, writable
+                        // unless declared `read_only` (DEC-50 CLAUSE-563).
+                        let policy = FsalAccessPolicy::for_step_volume(vm.read_only);
                         let grpc_req =
                             crate::infrastructure::aegis_runtime_proto::FuseMountRequest {
                                 volume_id: volume_id.0.to_string(),
                                 execution_id: config.execution_id.0.to_string(),
                                 mount_point: String::new(), // Let daemon decide
-                                read_paths: vec!["/*".to_string()],
-                                write_paths: if vm.read_only {
-                                    vec![]
-                                } else {
-                                    vec!["/*".to_string()]
-                                },
+                                read_paths: policy.read,
+                                write_paths: policy.write,
                                 container_uid: identity.0,
                                 container_gid: identity.1,
                                 workflow_execution_id: existing_ctx
@@ -893,14 +885,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                                 config.execution_id,
                                 config.workflow_execution_id,
                             )?;
-                            let policy = FsalAccessPolicy {
-                                read: vec!["/*".to_string()],
-                                write: if vm.read_only {
-                                    vec![]
-                                } else {
-                                    vec!["/*".to_string()]
-                                },
-                            };
+                            let policy = FsalAccessPolicy::for_step_volume(vm.read_only);
 
                             let mountpoint_path = format!("{}/{}", self.fuse_mount_prefix, vm.name);
                             let identity = step_identity((

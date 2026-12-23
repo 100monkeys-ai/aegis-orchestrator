@@ -80,6 +80,25 @@ impl FsalAccessPolicy {
         }
     }
 
+    /// The policy a container step's declared volume is registered and
+    /// mounted with (ADR-050 Security Model item 3; DEC-50 CLAUSE-563 and
+    /// CLAUSE-1028; aegis-architecture ITEM-10). A step has no agent
+    /// manifest and no per-path allowlist: what it reaches is the volumes
+    /// its state declares under `volumes:`, each the whole volume, and a
+    /// volume declared `read_only` takes no write. A volume it does not
+    /// declare is neither registered to it nor mounted. This replaces the
+    /// literal `/*` policy (Jeshua's answer to Q-34, 2026-12-22).
+    pub fn for_step_volume(read_only: bool) -> Self {
+        Self {
+            read: vec!["/**".to_string()],
+            write: if read_only {
+                Vec::new()
+            } else {
+                vec!["/**".to_string()]
+            },
+        }
+    }
+
     /// The policy an agent's volume mounted at `mount_point` is registered
     /// with (ADR-036): the paths the agent's manifest declares in
     /// `spec.security.filesystem` that fall in that volume, made
@@ -3780,6 +3799,106 @@ mod tests {
         );
     }
 
+    /// aegis-architecture ITEM-10 (e): a container step's policy is its
+    /// declared volumes (DEC-50 CLAUSE-563, CLAUSE-1028), with no literal
+    /// `/*` (Jeshua's answer to Q-34, 2026-12-22). The step reaches the
+    /// whole of a volume it declares, nothing outside that volume, and no
+    /// volume it did not declare; a volume it declares `read_only` refuses
+    /// every write.
+    #[tokio::test]
+    async fn a_container_step_reaches_only_its_declared_volumes_and_read_only_refuses_writes() {
+        use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
+        use parking_lot::RwLock;
+
+        assert_eq!(
+            FsalAccessPolicy::for_step_volume(false),
+            FsalAccessPolicy {
+                read: vec!["/**".to_string()],
+                write: vec!["/**".to_string()],
+            }
+        );
+        assert_eq!(
+            FsalAccessPolicy::for_step_volume(true),
+            FsalAccessPolicy {
+                read: vec!["/**".to_string()],
+                write: Vec::new(),
+            }
+        );
+
+        let declared = make_available_persistent_volume("alice");
+        let undeclared = make_available_persistent_volume("alice");
+        let repo = Arc::new(InMemoryVolumeRepository::new());
+        repo.save(&declared).await.unwrap();
+        repo.save(&undeclared).await.unwrap();
+        let step = ExecutionId::new();
+        let registry = NfsVolumeRegistry::new();
+        registry.register(VolumeRegistration {
+            volume_id: declared.id,
+            execution_id: step,
+            workflow_execution_id: None,
+            run_repository: None,
+            container_uid: 1000,
+            container_gid: 1000,
+            policy: FsalAccessPolicy::for_step_volume(false),
+            mount_point: std::path::PathBuf::from("/workspace"),
+            remote_path: String::new(),
+        });
+        let fsal = AegisFSAL::new(
+            Arc::new(CountedFiles::default()),
+            repo as Arc<dyn crate::domain::repository::VolumeRepository>,
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(NoopPublisher),
+        )
+        .with_volume_context_lookup(Arc::new(registry))
+        .with_usage_ledger(Arc::new(VolumeUsageLedger::default()));
+
+        let writable = FsalAccessPolicy::for_step_volume(false);
+        let read_only = FsalAccessPolicy::for_step_volume(true);
+        let create = |volume_id: VolumeId, path: &'static str| CreateFsalFileRequest {
+            execution_id: step,
+            volume_id,
+            path,
+            mode: 0o644,
+            policy: &writable,
+            emit_event: false,
+            caller_node_id: None,
+            host_node_id: None,
+            workflow_execution_id: None,
+        };
+
+        // The whole declared volume, at any depth, is the step's.
+        fsal.create_file(create(declared.id, "/out/deep/result.txt"))
+            .await
+            .expect("a writable declared volume refused a create");
+        let handle = AegisFileHandle::new(step, declared.id, "/out/deep/result.txt");
+        fsal.write(&handle, "/out/deep/result.txt", &writable, 0, b"ok")
+            .await
+            .expect("a writable declared volume refused a write");
+
+        // Declared `read_only`: every write is refused by the policy.
+        let refused = fsal
+            .write(&handle, "/out/deep/result.txt", &read_only, 0, b"no")
+            .await;
+        assert!(
+            matches!(refused, Err(FsalError::PolicyViolation(_))),
+            "a read_only declared volume took a write: {refused:?}"
+        );
+
+        // Nothing outside the declared volume: a traversal is refused.
+        let escape = AegisFileHandle::new(step, declared.id, "/../../etc/passwd");
+        let refused = fsal
+            .write(&escape, "/../../etc/passwd", &writable, 0, b"no")
+            .await;
+        assert!(refused.is_err(), "a traversal out of the volume was taken");
+
+        // A volume the step did not declare is not registered to it.
+        let refused = fsal.create_file(create(undeclared.id, "/x")).await;
+        assert!(
+            matches!(refused, Err(FsalError::UnauthorizedAccess { .. })),
+            "a volume the step did not declare was open to it: {refused:?}"
+        );
+    }
+
     /// ITEM-1418: a file AegisFSAL creates is stored with the mode it is
     /// created with, held to git's two, and `getattr` answers that mode
     /// (ADR-036 Update `file-modes-2026-12-22`, M4).
@@ -4660,6 +4779,25 @@ mod manifest_policy_tests {
         assert!(
             lines.is_empty(),
             "execution.rs registers a `/*` write policy at lines {lines:?}"
+        );
+    }
+
+    /// No container step's volume is registered or mounted with a literal
+    /// `/*` policy any more (aegis-architecture ITEM-10 (e)): its policy is
+    /// `FsalAccessPolicy::for_step_volume`, built from its declared volume.
+    #[test]
+    fn the_container_step_runner_sends_no_wildcard_policy() {
+        let source = include_str!("../infrastructure/container_step_runner.rs");
+        let needle = concat!("vec![\"/", "*\".to_string()]");
+        let lines: Vec<usize> = source
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.contains(needle))
+            .map(|(number, _)| number + 1)
+            .collect();
+        assert!(
+            lines.is_empty(),
+            "container_step_runner.rs builds a `/*` policy at lines {lines:?}"
         );
     }
 
