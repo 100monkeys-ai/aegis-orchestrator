@@ -471,7 +471,14 @@ impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
 
                 // Force-overwrites keep the original workflow identity stable so
                 // downstream persistence and execution references stay aligned.
-                workflow.id = existing.id;
+                // AEGIS ITEM-198: only the tenant's own workflow is overwritten.
+                // `find_by_name_for_tenant` answers a global workflow of the name
+                // when the tenant has none; taking its id would have the worker
+                // write this tenant's definition over the global one. A fresh id
+                // makes the tenant's workflow shadow it (ADR-076, DEC-76 clause 2).
+                if existing.tenant_id == *tenant_id {
+                    workflow.id = existing.id;
+                }
             }
         }
 
@@ -1156,6 +1163,167 @@ spec:
             calls[0].states["CALL"].subworkflow_id.as_deref(),
             Some(own_id.as_str())
         );
+    }
+
+    /// Answers a name the way the Postgres repository does
+    /// (`postgres_workflow.rs` `find_by_name_for_tenant`): the tenant's own
+    /// row first, otherwise the global `aegis-system` row of the name.
+    struct TenantThenGlobalRepo {
+        inner: InMemoryWorkflowRepository,
+    }
+
+    #[async_trait]
+    impl WorkflowRepository for TenantThenGlobalRepo {
+        async fn save_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            workflow: &Workflow,
+        ) -> Result<(), RepositoryError> {
+            self.inner.save_for_tenant(tenant_id, workflow).await
+        }
+
+        async fn find_by_id_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            id: WorkflowId,
+        ) -> Result<Option<Workflow>, RepositoryError> {
+            self.inner.find_by_id_for_tenant(tenant_id, id).await
+        }
+
+        async fn find_by_name_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            name: &str,
+        ) -> Result<Option<Workflow>, RepositoryError> {
+            self.inner.find_by_name_visible(tenant_id, name).await
+        }
+
+        async fn find_by_name_and_version_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            name: &str,
+            version: &str,
+        ) -> Result<Option<Workflow>, RepositoryError> {
+            self.inner
+                .find_by_name_and_version_for_tenant(tenant_id, name, version)
+                .await
+        }
+
+        async fn list_by_name_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            name: &str,
+        ) -> Result<Vec<Workflow>, RepositoryError> {
+            self.inner.list_by_name_for_tenant(tenant_id, name).await
+        }
+
+        async fn list_all_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Vec<Workflow>, RepositoryError> {
+            self.inner.list_all_for_tenant(tenant_id).await
+        }
+
+        async fn list_all(&self) -> Result<Vec<Workflow>, RepositoryError> {
+            self.inner.list_all().await
+        }
+
+        async fn resolve_by_name(
+            &self,
+            tenant_id: &TenantId,
+            name: &str,
+        ) -> Result<Option<Workflow>, RepositoryError> {
+            self.inner.resolve_by_name(tenant_id, name).await
+        }
+
+        async fn resolve_by_name_and_version(
+            &self,
+            tenant_id: &TenantId,
+            name: &str,
+            version: &str,
+        ) -> Result<Option<Workflow>, RepositoryError> {
+            self.inner
+                .resolve_by_name_and_version(tenant_id, name, version)
+                .await
+        }
+
+        async fn list_visible(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Vec<Workflow>, RepositoryError> {
+            self.inner.list_visible(tenant_id).await
+        }
+
+        async fn list_global(&self) -> Result<Vec<Workflow>, RepositoryError> {
+            self.inner.list_global().await
+        }
+
+        async fn find_by_name_visible(
+            &self,
+            tenant_id: &TenantId,
+            name: &str,
+        ) -> Result<Option<Workflow>, RepositoryError> {
+            self.inner.find_by_name_visible(tenant_id, name).await
+        }
+
+        async fn update_scope(
+            &self,
+            id: WorkflowId,
+            new_scope: crate::domain::workflow::WorkflowScope,
+            new_tenant_id: &TenantId,
+        ) -> Result<(), RepositoryError> {
+            self.inner.update_scope(id, new_scope, new_tenant_id).await
+        }
+    }
+
+    /// AEGIS ITEM-198: a tenant's force registration of a global workflow's
+    /// name and version never takes the global workflow's id, so the worker
+    /// is never asked to write the tenant's definition over the global one;
+    /// the tenant's workflow shadows the global one (ADR-076, DEC-76 clause 2).
+    #[tokio::test]
+    async fn force_registration_never_takes_a_global_workflows_id() {
+        let system = TenantId::system();
+        let tenant = TenantId::from_string("tenant-a").unwrap();
+        let repo = Arc::new(TenantThenGlobalRepo {
+            inner: InMemoryWorkflowRepository::new(),
+        });
+        let mut global = WorkflowParser::parse_yaml(VALID_WORKFLOW_YAML).expect("global parses");
+        global.scope = WorkflowScope::Global;
+        global.tenant_id = system.clone();
+        repo.save_for_tenant(&system, &global)
+            .await
+            .expect("global is stored");
+        let global_id = global.id.to_string();
+        let engine = Arc::new(RecordingEngine::new());
+        let service = StandardRegisterWorkflowUseCase::new(
+            repo,
+            Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        );
+
+        let registered = service
+            .register_workflow_for_tenant(
+                &tenant,
+                VALID_WORKFLOW_YAML,
+                true,
+                WorkflowScope::Tenant,
+                &RegistrationConsent::default(),
+            )
+            .await
+            .expect("the tenant's own workflow registers");
+
+        assert_ne!(
+            registered.workflow_id, global_id,
+            "the tenant's registration took the global workflow's id"
+        );
+        let calls = engine.calls();
+        assert_eq!(calls.len(), 1);
+        assert_ne!(
+            calls[0].workflow_id, global_id,
+            "the worker was asked to write over the global workflow"
+        );
+        assert_eq!(calls[0].tenant_id, tenant.to_string());
     }
 
     #[tokio::test]
