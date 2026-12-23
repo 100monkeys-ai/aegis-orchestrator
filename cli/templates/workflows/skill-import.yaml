@@ -197,7 +197,7 @@ spec:
       args:
         outcome: "rejected"
         source: "{{input.skill_url}}"
-        reason: "{{state.feedback}}"
+        reason: "{{human.feedback}}"
       transitions: []
 
     FAILED:
@@ -205,5 +205,5 @@ spec:
       action: update_blackboard
       args:
         outcome: "failed"
-        reason: "{{{state.feedback}}}"
+        reason: "{{{human.feedback}}}"
       transitions: []

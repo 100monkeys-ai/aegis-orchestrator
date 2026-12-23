@@ -51,8 +51,8 @@ metadata:
   # Exactly one of TRANSCRIBE and TRANSCRIBE_TURNS runs; a state that did not
   # run renders as nothing, so each field reads the step that ran.
   output_template:
-    transcript: "{{TRANSCRIBE.stdout}}{{TRANSCRIBE_TURNS.stdout}}"
-    exit_code: "{{TRANSCRIBE.exit_code}}{{TRANSCRIBE_TURNS.exit_code}}"
+    transcript: '{{default TRANSCRIBE.stdout ""}}{{default TRANSCRIBE_TURNS.stdout ""}}'
+    exit_code: '{{default TRANSCRIBE.exit_code ""}}{{default TRANSCRIBE_TURNS.exit_code ""}}'
 spec:
   initial_state: ROUTE
   states:
@@ -78,7 +78,7 @@ spec:
       kind: ContainerRun
       name: "Transcribe"
       image: "model:speech-to-text/whisper-base"
-      command: ["transcribe", "/input/{{input.audio_path}}", "--out", "/tmp/transcript.txt"]
+      command: ["transcribe", '/input/{{default input.audio_path ""}}', "--out", "/tmp/transcript.txt"]
       volumes:
         - name: attachments
           mount_path: /input
@@ -97,7 +97,7 @@ spec:
       kind: ContainerRun
       name: "Transcribe with speaker turns"
       image: "model:speech-to-text/whisper-small-en-tdrz"
-      command: ["transcribe", "/input/{{input.audio_path}}", "--out", "/tmp/transcript.txt"]
+      command: ["transcribe", '/input/{{default input.audio_path ""}}', "--out", "/tmp/transcript.txt"]
       volumes:
         - name: attachments
           mount_path: /input

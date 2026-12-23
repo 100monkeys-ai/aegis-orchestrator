@@ -3026,7 +3026,7 @@ mod tests {
                 states["CUT"]["kind"], states["CUT"]["action"]
             ));
         }
-        if states["CUT"]["args"]["cut"].as_str() != Some("{{input.cut}}") {
+        if states["CUT"]["args"]["cut"].as_str() != Some("{{default input.cut \"\"}}") {
             complaints.push(format!(
                 "C1: CUT names its cut {:?}, not the dispatch's",
                 states["CUT"]["args"]["cut"]
@@ -3051,8 +3051,8 @@ mod tests {
             ));
         }
         for (key, value) in [
-            ("cut", "{{CUT.output.ref}}"),
-            ("snapshot_id", "{{CUT.output.commit_sha}}"),
+            ("cut", "{{default CUT.output.ref \"\"}}"),
+            ("snapshot_id", "{{default CUT.output.commit_sha \"\"}}"),
         ] {
             if states["COMPLETE"]["args"][key].as_str() != Some(value) {
                 complaints.push(format!(

@@ -77,11 +77,11 @@ spec:
     WRITE_CODE:
       kind: Agent
       max_state_visits: 3
-      agent: "aegis-{{input.language}}-executor-agent"
+      agent: 'aegis-{{default input.language "python"}}-executor-agent'
       intent: "{{intent}}"
       input: |
         INTENT_INPUTS keys: {{{keys input.inputs}}}
-        INTENT_INPUTS JSON: {{{input.inputs_json}}}
+        INTENT_INPUTS JSON: {{{default input.inputs_json "{}"}}}
 
         {{#if blackboard.EXECUTE_CODE}}
         PREVIOUS RUNTIME ERROR (exit_code={{blackboard.EXECUTE_CODE.output.exit_code}}):
@@ -91,12 +91,12 @@ spec:
 
         {{#if blackboard.VALIDATE_CODE}}
         PREVIOUS VALIDATION FAILURE:
-        {{{blackboard.VALIDATE_CODE.output.summary}}}
+        {{{default blackboard.VALIDATE_CODE.output.summary ""}}}
         Fix the issues and rewrite the solution.
         {{#if blackboard.VALIDATE_CODE.output.criteria.correct_key_usage}}
         {{#unless blackboard.VALIDATE_CODE.output.criteria.correct_key_usage.pass}}
         KEY MISMATCH — Your code uses input keys that do not exist:
-        {{{blackboard.VALIDATE_CODE.output.criteria.correct_key_usage.reason}}}
+        {{{default blackboard.VALIDATE_CODE.output.criteria.correct_key_usage.reason ""}}}
 
         The ONLY valid input keys are: {{{keys input.inputs}}}
         Use these EXACT key names. Do not add suffixes or modify them.
@@ -113,12 +113,12 @@ spec:
       kind: Agent
       max_state_visits: 3
       agent: aegis-code-validator-agent
-      intent: "Validate /workspace/solution.{{input.language_ext}}"
+      intent: 'Validate /workspace/solution.{{default input.language_ext "py"}}'
       input: |
-        File: /workspace/solution.{{input.language_ext}}
-        Read /workspace/solution.{{input.language_ext}} using fs.read and validate it.
-        Language: {{input.language}}
-        INTENT_INPUTS: {{{input.inputs_json}}}
+        File: /workspace/solution.{{default input.language_ext "py"}}
+        Read /workspace/solution.{{default input.language_ext "py"}} using fs.read and validate it.
+        Language: {{default input.language "python"}}
+        INTENT_INPUTS: {{{default input.inputs_json "{}"}}}
       transitions:
         - condition: custom
           expression: "state_output.output.valid"
@@ -132,11 +132,13 @@ spec:
       kind: ContainerRun
       max_state_visits: 3
       name: execute-user-code
-      image: "{{input.container_image}}"
-      command: ["{{input.runner}}", "{{input.runner_flags}}", "/workspace/solution.{{input.language_ext}}"]
+      image: '{{{default input.container_image "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"}}}'
+      # aegis.execute.intent sends no runner_flags: absent, the argument
+      # renders empty and is left out of the command, as an empty one is.
+      command: ['{{default input.runner "python3"}}', '{{default input.runner_flags ""}}', '/workspace/solution.{{default input.language_ext "py"}}']
       workdir: /workspace
       env:
-        INTENT_INPUTS: "{{{input.inputs_json}}}"
+        INTENT_INPUTS: '{{{default input.inputs_json "{}"}}}'
       volumes:
         - name: workspace
           mount_path: /workspace

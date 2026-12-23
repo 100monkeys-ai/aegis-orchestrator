@@ -544,7 +544,7 @@ spec:
       kind: Action
       action: tree_cut
       args:
-        cut: "{{input.cut}}"
+        cut: '{{default input.cut ""}}'
       transitions:
         - condition: on_success
           target: COMPLETE
@@ -557,13 +557,13 @@ spec:
       args:
         outcome: "complete"
         # The landed changeset, when the run landed; empty for a draft.
-        commit_sha: "{{LAND.output.commit_sha}}"
+        commit_sha: '{{default LAND.output.commit_sha ""}}'
         branch: "{{COMMIT.output.branch}}"
         # The cut the landed run became and its snapshot; empty for a draft.
-        cut: "{{CUT.output.ref}}"
-        snapshot_id: "{{CUT.output.commit_sha}}"
+        cut: '{{default CUT.output.ref ""}}'
+        snapshot_id: '{{default CUT.output.commit_sha ""}}'
         # The lane's drift report, or the sentence of one not read.
-        drift: "{{{DRIFT.output.diff}}}{{{DRIFT.output.sentence}}}"
+        drift: '{{{DRIFT.output.diff}}}{{{default DRIFT.output.sentence ""}}}'
         sentence: ""
       transitions: []
 
@@ -575,9 +575,9 @@ spec:
       action: update_blackboard
       args:
         outcome: "failed"
-        commit_sha: "{{COMMIT.output.commit_sha}}"
-        branch: "{{COMMIT.output.branch}}"
-        sentence: "{{{DIFF.output.sentence}}}{{{COMMIT.output.sentence}}}{{#unless DIFF.output.sentence}}{{#unless COMMIT.output.sentence}}{{{ANALYZE.error}}}{{{ARCHITECT.error}}}{{{TEST.error}}}{{{CODE.error}}}{{/unless}}{{/unless}}"
+        commit_sha: '{{default COMMIT.output.commit_sha ""}}'
+        branch: '{{default COMMIT.output.branch ""}}'
+        sentence: '{{{default DIFF.output.sentence ""}}}{{{default COMMIT.output.sentence ""}}}{{#unless DIFF.output.sentence}}{{#unless COMMIT.output.sentence}}{{{default ANALYZE.error ""}}}{{{default ARCHITECT.error ""}}}{{{default TEST.error ""}}}{{{default CODE.error ""}}}{{/unless}}{{/unless}}'
       transitions: []
 
     LAND_REFUSED:
@@ -587,7 +587,7 @@ spec:
         outcome: "land_refused"
         commit_sha: "{{COMMIT.output.commit_sha}}"
         branch: "{{COMMIT.output.branch}}"
-        drift: "{{{DRIFT.output.diff}}}{{{DRIFT.output.sentence}}}"
+        drift: '{{{DRIFT.output.diff}}}{{{default DRIFT.output.sentence ""}}}'
         sentence: "{{{LAND.output.sentence}}}"
       transitions: []
 
@@ -599,6 +599,6 @@ spec:
         outcome: "cut_refused"
         commit_sha: "{{LAND.output.commit_sha}}"
         branch: "{{COMMIT.output.branch}}"
-        drift: "{{{DRIFT.output.diff}}}{{{DRIFT.output.sentence}}}"
+        drift: '{{{DRIFT.output.diff}}}{{{default DRIFT.output.sentence ""}}}'
         sentence: "{{{CUT.output.sentence}}}"
       transitions: []

@@ -476,7 +476,7 @@ fn carbon_forge_reads_the_drift_after_commit_and_a_draft_run_completes_with_it()
     }
     for state in ["COMPLETE", "LAND_REFUSED", "CUT_REFUSED"] {
         let kept = states[state]["args"]["drift"].as_str();
-        if kept != Some("{{{DRIFT.output.diff}}}{{{DRIFT.output.sentence}}}") {
+        if kept != Some("{{{DRIFT.output.diff}}}{{{default DRIFT.output.sentence \"\"}}}") {
             complaints.push(format!(
                 "{state} does not keep the report, or its sentence, on the blackboard as drift: {kept:?}"
             ));

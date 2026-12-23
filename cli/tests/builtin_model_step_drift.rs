@@ -169,7 +169,7 @@ fn transcribe_audio_reads_the_runs_attachments_read_only() {
         command,
         &vec![
             "transcribe".to_string(),
-            "/input/{{input.audio_path}}".to_string(),
+            "/input/{{default input.audio_path \"\"}}".to_string(),
             "--out".to_string(),
             "/tmp/transcript.txt".to_string(),
         ],

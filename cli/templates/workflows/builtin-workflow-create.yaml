@@ -31,14 +31,16 @@ spec:
         - condition: on_failure
           target: NOT_CREATED
 
+    # A create that raised the person's consent card is done with no workflow
+    # in its result yet, so each field of it renders empty then.
     CREATED:
       kind: Action
       action: update_blackboard
       args:
         outcome: "created"
-        workflow_id: "{{CREATE.output.result.workflow.workflow_id}}"
-        name: "{{CREATE.output.result.workflow.name}}"
-        version: "{{CREATE.output.result.workflow.version}}"
+        workflow_id: '{{default CREATE.output.result.workflow.workflow_id ""}}'
+        name: '{{default CREATE.output.result.workflow.name ""}}'
+        version: '{{default CREATE.output.result.workflow.version ""}}'
       transitions: []
 
     # Not registered: the manifest was refused by its checks or its judges,

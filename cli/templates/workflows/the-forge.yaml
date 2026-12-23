@@ -539,9 +539,9 @@ spec:
       action: update_blackboard
       args:
         outcome: "failed"
-        commit_sha: "{{COMMIT.output.commit_sha}}"
+        commit_sha: '{{default COMMIT.output.commit_sha ""}}'
         branch: "{{repository.branch}}"
-        sentence: "{{{DIFF.output.sentence}}}{{{COMMIT.output.sentence}}}{{#unless DIFF.output.sentence}}{{#unless COMMIT.output.sentence}}{{{ANALYZE.error}}}{{{ARCHITECT.error}}}{{{TEST.error}}}{{{CODE.error}}}{{/unless}}{{/unless}}"
+        sentence: '{{{default DIFF.output.sentence ""}}}{{{default COMMIT.output.sentence ""}}}{{#unless DIFF.output.sentence}}{{#unless COMMIT.output.sentence}}{{{default ANALYZE.error ""}}}{{{default ARCHITECT.error ""}}}{{{default TEST.error ""}}}{{{default CODE.error ""}}}{{/unless}}{{/unless}}'
       transitions: []
 
     LAND_REFUSED:
