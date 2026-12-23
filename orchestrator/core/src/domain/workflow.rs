@@ -1221,6 +1221,16 @@ pub struct WorkflowSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_total_transitions: Option<u32>,
 
+    /// The longest a run of this workflow may take, from its first state
+    /// (AEGIS ADR-015, Update of 2026-12-23). `None`: six hours, the worker's
+    /// default. No ceiling.
+    #[serde(
+        default,
+        with = "humantime_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeout: Option<Duration>,
+
     /// A recommended timing for a schedule of this workflow (AEGIS ADR-139
     /// N12): offered when a person makes one, never acted on by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3475,6 +3485,7 @@ mod tests {
                 states,
                 storage: Default::default(),
                 max_total_transitions: None,
+                timeout: None,
                 default_schedule: None,
                 repositories: None,
                 profile: None,
@@ -3689,6 +3700,7 @@ mod tests {
                 states,
                 storage: Default::default(),
                 max_total_transitions: None,
+                timeout: None,
                 default_schedule: None,
                 repositories: None,
                 profile: None,
@@ -3730,6 +3742,7 @@ mod tests {
             states: HashMap::new(),
             storage: Default::default(),
             max_total_transitions: None,
+            timeout: None,
             default_schedule: None,
             repositories: None,
             profile: None,
@@ -3782,6 +3795,7 @@ mod tests {
             states,
             storage: Default::default(),
             max_total_transitions: None,
+            timeout: None,
             default_schedule: None,
             repositories: None,
             profile: None,
@@ -3847,6 +3861,7 @@ mod tests {
             states,
             storage: Default::default(),
             max_total_transitions: None,
+            timeout: None,
             default_schedule: None,
             repositories: None,
             profile: None,
@@ -3932,6 +3947,7 @@ mod tests {
             states,
             storage: Default::default(),
             max_total_transitions: None,
+            timeout: None,
             default_schedule: None,
             repositories: None,
             profile: None,
@@ -4001,6 +4017,7 @@ mod tests {
             states,
             storage: Default::default(),
             max_total_transitions: None,
+            timeout: None,
             default_schedule: None,
             repositories: None,
             profile: None,
@@ -4055,6 +4072,7 @@ mod tests {
             states,
             storage: Default::default(),
             max_total_transitions: None,
+            timeout: None,
             default_schedule: None,
             repositories: None,
             profile: None,
@@ -4110,6 +4128,7 @@ mod tests {
             states,
             storage: Default::default(),
             max_total_transitions: None,
+            timeout: None,
             default_schedule: None,
             repositories: None,
             profile: None,
@@ -4165,6 +4184,7 @@ mod tests {
             states,
             storage: Default::default(),
             max_total_transitions: None,
+            timeout: None,
             default_schedule: None,
             repositories: None,
             profile: None,
@@ -4215,6 +4235,7 @@ mod tests {
             states,
             storage: Default::default(),
             max_total_transitions: None,
+            timeout: None,
             default_schedule: None,
             repositories: None,
             profile: None,
@@ -4270,6 +4291,7 @@ mod tests {
             states,
             storage: Default::default(),
             max_total_transitions: None,
+            timeout: None,
             default_schedule: None,
             repositories: None,
             profile: None,
@@ -4332,6 +4354,7 @@ mod tests {
             states,
             storage: Default::default(),
             max_total_transitions: None,
+            timeout: None,
             default_schedule: None,
             repositories: None,
             profile: None,

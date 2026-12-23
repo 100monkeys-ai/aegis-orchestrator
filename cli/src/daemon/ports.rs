@@ -431,6 +431,7 @@ mod tests {
                 states,
                 storage: Default::default(),
                 max_total_transitions: None,
+                timeout: None,
                 default_schedule: None,
                 repositories: None,
                 profile: None,

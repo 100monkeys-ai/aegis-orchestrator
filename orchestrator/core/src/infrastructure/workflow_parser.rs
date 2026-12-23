@@ -108,6 +108,16 @@ pub struct WorkflowSpecYaml {
     /// Default: 50. Ceiling: 100.
     #[serde(default)]
     pub max_total_transitions: Option<u32>,
+    // AEGIS ADR-015, Update of 2026-12-23.
+    /// The longest a run of this workflow may take, from its first state,
+    /// such as `90m` or `80h`. Default: `6h`. No ceiling; at least `1s`.
+    #[serde(
+        default,
+        with = "humantime_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<String>")]
+    pub timeout: Option<std::time::Duration>,
     /// A recommended timing for a schedule of this workflow: offered when a
     /// person makes one, never acted on by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -571,12 +581,23 @@ impl WorkflowParser {
             })?;
         }
 
+        if manifest
+            .spec
+            .timeout
+            .is_some_and(|timeout| timeout < std::time::Duration::from_secs(1))
+        {
+            return Err(WorkflowParseError::ValidationError(
+                "spec.timeout must be at least 1s".to_string(),
+            ));
+        }
+
         let spec = WorkflowSpec {
             initial_state,
             context: manifest.spec.context,
             states,
             storage: manifest.spec.storage,
             max_total_transitions: manifest.spec.max_total_transitions,
+            timeout: manifest.spec.timeout,
             default_schedule: manifest.spec.default_schedule,
             repositories: manifest.spec.repositories,
             profile: manifest.spec.profile,
@@ -890,6 +911,7 @@ impl WorkflowParser {
             states,
             storage: workflow.spec.storage.clone(),
             max_total_transitions: workflow.spec.max_total_transitions,
+            timeout: workflow.spec.timeout,
             default_schedule: workflow.spec.default_schedule.clone(),
             repositories: workflow.spec.repositories,
             profile: workflow.spec.profile,
@@ -2455,5 +2477,94 @@ spec:
             WorkflowParser::parse_yaml(&yaml).is_err(),
             "an unknown field was accepted"
         );
+    }
+
+    // A run's timeout (AEGIS ADR-015, Update of 2026-12-23; zaru ITEM-828).
+
+    /// A workflow whose `spec` carries `line`.
+    fn a_workflow_with(line: &str) -> String {
+        r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: run-timeout
+  version: "1.0.0"
+spec:
+  initial_state: END
+  RUN_TIMEOUT
+  states:
+    END:
+      kind: Action
+      action: update_blackboard
+      args:
+        note: done
+      transitions: []
+"#
+        .replace("RUN_TIMEOUT", line)
+    }
+
+    /// The run's timeout as the worker reads it; null when none is sent.
+    fn run_timeout_sent(workflow: &Workflow) -> serde_json::Value {
+        let definition =
+            crate::application::temporal_mapper::TemporalWorkflowMapper::to_temporal_definition(
+                workflow,
+                &crate::domain::tenant::TenantId::consumer(),
+            )
+            .expect("the workflow maps");
+        serde_json::to_value(&definition).expect("the definition serializes")["timeout"].clone()
+    }
+
+    #[test]
+    fn a_run_timeout_reaches_the_worker_in_seconds() {
+        let workflow = WorkflowParser::parse_yaml(&a_workflow_with("timeout: 1h 30m")).unwrap();
+        assert_eq!(run_timeout_sent(&workflow), "5400s");
+    }
+
+    #[test]
+    fn a_run_timeout_has_no_ceiling() {
+        let workflow = WorkflowParser::parse_yaml(&a_workflow_with("timeout: 80h")).unwrap();
+        assert_eq!(run_timeout_sent(&workflow), "288000s");
+    }
+
+    #[test]
+    fn a_workflow_with_no_run_timeout_sends_none() {
+        let workflow = WorkflowParser::parse_yaml(&a_workflow_with("context: {}")).unwrap();
+        assert!(run_timeout_sent(&workflow).is_null());
+    }
+
+    #[test]
+    fn a_run_timeout_survives_the_manifest_written_back() {
+        let workflow = WorkflowParser::parse_yaml(&a_workflow_with("timeout: 26h")).unwrap();
+        let yaml = WorkflowParser::to_yaml(&workflow).unwrap();
+        let again = WorkflowParser::parse_yaml(&yaml).unwrap();
+        assert_eq!(run_timeout_sent(&again), "93600s", "{yaml}");
+    }
+
+    #[test]
+    fn a_run_timeout_survives_the_stored_spec_and_an_older_one_loads() {
+        let mut workflow = WorkflowParser::parse_yaml(&a_workflow_with("timeout: 26h")).unwrap();
+        let mut stored = serde_json::to_value(&workflow.spec).unwrap();
+        workflow.spec = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(run_timeout_sent(&workflow), "93600s");
+
+        // A spec stored before the field existed has no such key.
+        stored.as_object_mut().unwrap().remove("timeout");
+        workflow.spec = serde_json::from_value(stored).unwrap();
+        assert!(run_timeout_sent(&workflow).is_null());
+    }
+
+    #[test]
+    fn a_run_timeout_under_a_second_is_refused() {
+        for short in ["0s", "500ms"] {
+            let yaml = a_workflow_with(&format!("timeout: {short}"));
+            let refusal = WorkflowParser::parse_yaml(&yaml)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(
+                refusal.contains("spec.timeout must be at least 1s"),
+                "{short}: {refusal:?}"
+            );
+        }
     }
 }

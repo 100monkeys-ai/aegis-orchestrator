@@ -123,6 +123,7 @@ fn workflow_with_schema(name: &str, schema: serde_json::Value) -> Workflow {
             states,
             storage: Default::default(),
             max_total_transitions: None,
+            timeout: None,
             default_schedule: None,
             repositories: None,
             profile: None,

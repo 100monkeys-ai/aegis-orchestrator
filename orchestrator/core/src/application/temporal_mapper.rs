@@ -65,6 +65,12 @@ pub struct TemporalWorkflowDefinition {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_total_transitions: Option<u32>,
 
+    /// The longest a run may take, in whole seconds (`"7200s"`); the worker
+    /// bounds a run at six hours without it (AEGIS ADR-015, Update of
+    /// 2026-12-23).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<String>,
+
     /// Optional JSON Schema describing the workflow's structured output.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<serde_json::Value>,
@@ -364,6 +370,10 @@ impl TemporalWorkflowMapper {
                 WorkflowScope::Tenant => "tenant".to_string(),
             }),
             max_total_transitions: workflow.spec.max_total_transitions,
+            timeout: workflow
+                .spec
+                .timeout
+                .map(|limit| format!("{}s", limit.as_secs())),
             output_schema: workflow.metadata.output_schema.clone(),
             output_template: workflow.metadata.output_template.clone(),
             concurrency: workflow.spec.concurrency.clone(),
@@ -1454,6 +1464,7 @@ mod tests {
                 states,
                 storage: Default::default(),
                 max_total_transitions: None,
+                timeout: None,
                 default_schedule: None,
                 repositories: None,
                 profile: None,
@@ -1528,6 +1539,7 @@ mod tests {
                 states,
                 storage: Default::default(),
                 max_total_transitions: None,
+                timeout: None,
                 default_schedule: None,
                 repositories: None,
                 profile: None,
@@ -1607,6 +1619,7 @@ mod tests {
                 states,
                 storage: Default::default(),
                 max_total_transitions: None,
+                timeout: None,
                 default_schedule: None,
                 repositories: None,
                 profile: None,
@@ -1670,6 +1683,7 @@ mod tests {
                 states,
                 storage: Default::default(),
                 max_total_transitions: None,
+                timeout: None,
                 default_schedule: None,
                 repositories: None,
                 profile: None,

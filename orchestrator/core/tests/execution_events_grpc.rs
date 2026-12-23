@@ -346,6 +346,7 @@ async fn the_worker_publishes_over_the_platform_listener_and_no_one_else_does() 
             states,
             storage: Default::default(),
             max_total_transitions: None,
+            timeout: None,
             default_schedule: None,
             repositories: None,
             profile: None,
