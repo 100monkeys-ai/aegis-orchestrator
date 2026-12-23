@@ -7,7 +7,8 @@ use std::sync::Arc;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::Json;
+use axum::routing::post;
+use axum::{Json, Router};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -224,9 +225,35 @@ pub(crate) async fn register_temporal_workflow_handler(
     }
 }
 
+/// The workflow-run routes' own narrow state: the use case that starts a
+/// run, and nothing else of `AppState` (aegis-architecture ITEM-83).
+#[derive(Clone)]
+pub(crate) struct WorkflowRunState {
+    pub(crate) start_workflow_execution: Arc<dyn StartWorkflowExecutionUseCase>,
+}
+
+/// `POST /v1/workflows/temporal/execute` and the legacy
+/// `POST /v1/workflows/{name}/run`, merged into the daemon router by
+/// `router::create_router` beneath the same layers as every other route.
+/// They hold the one use case a run needs rather than the whole `AppState`,
+/// so their regression tests drive them over HTTP (AEGIS ADR-072 §9;
+/// aegis-architecture ITEM-83).
+pub(crate) fn workflow_run_router(state: WorkflowRunState) -> Router {
+    Router::new()
+        .route(
+            "/v1/workflows/{name}/run",
+            post(run_workflow_legacy_handler),
+        )
+        .route(
+            "/v1/workflows/temporal/execute",
+            post(execute_temporal_workflow_handler),
+        )
+        .with_state(state)
+}
+
 /// POST /v1/workflows/temporal/execute - Start a workflow execution
 pub(crate) async fn execute_temporal_workflow_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<WorkflowRunState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
     workspace: Option<Extension<TenantId>>,
@@ -246,7 +273,7 @@ pub(crate) async fn execute_temporal_workflow_handler(
         &mut request,
     );
     match state
-        .start_workflow_execution_use_case
+        .start_workflow_execution
         .start_execution_for_tenant(&tenant_id, request, identity.as_ref().map(|ext| &ext.0))
         .await
     {
@@ -349,7 +376,7 @@ pub(crate) struct RunWorkflowQuery {
 }
 
 pub(crate) async fn run_workflow_legacy_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<WorkflowRunState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
     workspace: Option<Extension<TenantId>>,
@@ -1279,5 +1306,125 @@ spec:
             times(newer)
         );
         db.remove().await;
+    }
+}
+
+/// `POST /v1/workflows/temporal/execute` and the legacy
+/// `POST /v1/workflows/{name}/run` driven over HTTP through
+/// [`workflow_run_router`], beneath the daemon's authentication stack and
+/// with no `AppState`: a run an exhausted window refuses is answered 429
+/// with its limit at the route (AEGIS ADR-072 §9; aegis-architecture
+/// ITEM-83).
+#[cfg(test)]
+mod workflow_run_route_tests {
+    use super::*;
+    use crate::daemon::handlers::test_support::{
+        consumer, identity_provider, send_with_headers, serve,
+    };
+    use aegis_orchestrator_core::application::start_workflow_execution::StartedWorkflowExecution;
+    use aegis_orchestrator_core::domain::rate_limit::{
+        RateLimitBucket, RateLimitExceeded, RateLimitResourceType, RateLimitScope,
+    };
+
+    const TOKEN: &str = "Wr4-workflow-run-token";
+    const SUB: &str = "5d0f6c1e-8a43-4f0b-9c2e-7b1a3e9d4c55";
+
+    /// A tenant whose per-minute workflow window is exhausted: every start
+    /// is refused with the typed refusal the use case returns.
+    struct Exhausted;
+
+    #[async_trait::async_trait]
+    impl StartWorkflowExecutionUseCase for Exhausted {
+        async fn start_execution_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            _request: StartWorkflowExecutionRequest,
+            _identity: Option<&UserIdentity>,
+        ) -> anyhow::Result<StartedWorkflowExecution> {
+            Err(RateLimitExceeded {
+                resource_type: RateLimitResourceType::WorkflowExecution,
+                scope: RateLimitScope::Tenant {
+                    tenant_id: tenant_id.clone(),
+                },
+                bucket: Some(RateLimitBucket::PerMinute),
+                limit: 10,
+                remaining: 0,
+                retry_after_seconds: 42,
+            }
+            .into())
+        }
+    }
+
+    async fn serve_runs() -> String {
+        serve(
+            workflow_run_router(WorkflowRunState {
+                start_workflow_execution: Arc::new(Exhausted),
+            }),
+            Some(identity_provider(&[(TOKEN, consumer(SUB), "workflow:run")])),
+            None,
+        )
+        .await
+    }
+
+    /// The 429 the route answered, with `Retry-After`, the three
+    /// `X-RateLimit-*` headers and the body naming the resource, the window
+    /// and the retry time.
+    fn assert_rate_limited(
+        status: u16,
+        headers: &reqwest::header::HeaderMap,
+        body: &serde_json::Value,
+    ) {
+        assert_eq!(
+            status, 429,
+            "a rate-limited run was answered {status}: {body}"
+        );
+        assert_eq!(headers["retry-after"], "42", "{headers:?}");
+        assert_eq!(headers["x-ratelimit-limit"], "10", "{headers:?}");
+        assert_eq!(headers["x-ratelimit-remaining"], "0", "{headers:?}");
+        assert!(
+            headers.contains_key("x-ratelimit-reset"),
+            "no x-ratelimit-reset: {headers:?}"
+        );
+        assert_eq!(
+            (
+                &body["resource"],
+                &body["window"],
+                &body["retry_after_seconds"]
+            ),
+            (
+                &serde_json::json!("workflow_execution"),
+                &serde_json::json!("per_minute"),
+                &serde_json::json!(42)
+            ),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_workflow_execute_is_answered_429_at_the_route() {
+        let base = serve_runs().await;
+        let (status, headers, body) = send_with_headers(
+            &base,
+            &reqwest::Method::POST,
+            "/v1/workflows/temporal/execute",
+            &Some(serde_json::json!({"workflow_id": "outreach", "input": {}})),
+            Some(TOKEN),
+        )
+        .await;
+        assert_rate_limited(status, &headers, &body);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_legacy_workflow_run_is_answered_429_at_the_route() {
+        let base = serve_runs().await;
+        let (status, headers, body) = send_with_headers(
+            &base,
+            &reqwest::Method::POST,
+            "/v1/workflows/outreach/run",
+            &Some(serde_json::json!({"input": {}})),
+            Some(TOKEN),
+        )
+        .await;
+        assert_rate_limited(status, &headers, &body);
     }
 }

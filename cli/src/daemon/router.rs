@@ -107,9 +107,9 @@ use crate::daemon::handlers::workflow_executions::{
 };
 use crate::daemon::handlers::workflow_gates::{workflow_gates_router, WorkflowGatesState};
 use crate::daemon::handlers::workflows::{
-    execute_temporal_workflow_handler, get_workflow_handler, list_workflow_versions_handler,
-    list_workflows_handler, register_temporal_workflow_handler, run_workflow_legacy_handler,
-    set_workflow_status_handler, update_workflow_scope_handler,
+    get_workflow_handler, list_workflow_versions_handler, list_workflows_handler,
+    register_temporal_workflow_handler, set_workflow_status_handler, update_workflow_scope_handler,
+    workflow_run_router, WorkflowRunState,
 };
 use crate::daemon::state::AppState;
 use aegis_orchestrator_core::domain::vault_audit::VaultAuditSink;
@@ -184,19 +184,11 @@ pub(crate) fn create_router(
             "/v1/workflows/{name}/status",
             post(set_workflow_status_handler),
         )
-        .route(
-            "/v1/workflows/{name}/run",
-            post(run_workflow_legacy_handler),
-        )
         // Note: `/v1/workflows/temporal/register` is an explicit alias of POST `/v1/workflows`
         // for Temporal workflow registration and is kept for compatibility/clarity.
         .route(
             "/v1/workflows/temporal/register",
             post(register_temporal_workflow_handler),
-        )
-        .route(
-            "/v1/workflows/temporal/execute",
-            post(execute_temporal_workflow_handler),
         )
         .route(
             "/v1/workflows/executions",
@@ -467,6 +459,15 @@ pub(crate) fn create_router(
             .git_repo_service
             .clone()
             .map(|service| service as Arc<dyn GitWebhookReceiver>),
+    }));
+
+    // Workflow runs (AEGIS ADR-072 §9): `POST /v1/workflows/temporal/execute`
+    // and the legacy `POST /v1/workflows/{name}/run`, mounted as their own
+    // sub-router over the one use case a run needs, so the 429 of an
+    // exhausted window is exercised at the route by their regression tests
+    // (aegis-architecture ITEM-83).
+    let router = router.merge(workflow_run_router(WorkflowRunState {
+        start_workflow_execution: app_state.start_workflow_execution_use_case.clone(),
     }));
 
     // Tool approvals (AEGIS ADR-126 D4): a user answers a gated tool call
