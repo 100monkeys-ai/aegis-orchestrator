@@ -15,34 +15,53 @@
 //! - the inline manifest through this orchestrator's own `WorkflowParser`,
 //!   the parser an ephemeral version is registered with (AEGIS ADR-173).
 //!
-//! Each GitHub job keeps a state of its own name (the job id in capitals,
-//! `-` as `_`), or is named in [`NOT_YET`] with the reason it has none, so a
-//! job added to pipeline.yml without its translation fails here.
+//! Each job of every GitHub workflow keeps a state of its own name (the job
+//! id in capitals, `-` as `_`), or is named in [`NOT_YET`] with the reason it
+//! has none, so a job added to a workflow without its translation fails here.
 
 use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
 use serde_yaml::{Mapping, Value};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
-/// pipeline.yml's jobs not translated yet, each with the reason.
-const NOT_YET: &[(&str, &str)] = &[
+/// The GitHub jobs not translated yet, by workflow file and job id, each with
+/// the reason.
+const NOT_YET: &[(&str, &str, &str)] = &[
     (
+        "pipeline.yml",
         "build",
         "the release binary is built only on main and tags: ITEM-726's publish step",
     ),
     (
+        "pipeline.yml",
         "build-deploy",
         "publishing the image waits for the cutover (ADR-0229 D2)",
     ),
     (
+        "pipeline.yml",
         "model-images",
         "publishing the model images waits for the cutover, as build-deploy does",
     ),
     (
+        "pipeline.yml",
         "deploy",
         "becomes a Subworkflow of the registered aegis-deploy workflow at the cutover",
     ),
+    ("security.yml", "codeql", CODEQL),
+    ("crates-publish.yml", "verify", ON_A_TAG),
+    ("crates-publish.yml", "publish-core", ON_A_TAG),
+    ("crates-publish.yml", "publish-swarm", ON_A_TAG),
+    ("crates-publish.yml", "publish-sdk", ON_A_TAG),
+    ("crates-publish.yml", "publish-cli", ON_A_TAG),
+    ("crates-publish.yml", "publish-docs", ON_A_TAG),
+    ("crates-publish.yml", "publish-summary", ON_A_TAG),
+    ("release.yml", "build-linux", ON_A_TAG),
+    ("release.yml", "create-release", ON_A_TAG),
 ];
+
+const CODEQL: &str = "uploads to GitHub's code scanning: zaru ITEM-719";
+const ON_A_TAG: &str =
+    "publishes a version tag's crates or release, which stays on GitHub until the cutover";
 
 fn read(path: &str) -> String {
     std::fs::read_to_string(format!("{ROOT}/{path}"))
@@ -131,34 +150,71 @@ fn the_orchestrators_parser_takes_the_manifest() {
     assert_eq!(workflow.spec.initial_state.as_str(), "START");
 }
 
+/// Every workflow file and its job ids.
+fn github_jobs() -> Vec<(String, String)> {
+    let mut files: Vec<String> = std::fs::read_dir(format!("{ROOT}/.github/workflows"))
+        .expect(".github/workflows exists")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|f| f.ends_with(".yml") || f.ends_with(".yaml"))
+        .collect();
+    files.sort();
+    let mut jobs = Vec::new();
+    for file in files {
+        let workflow: Value =
+            serde_yaml::from_str(&read(&format!(".github/workflows/{file}"))).unwrap();
+        for job in workflow["jobs"]
+            .as_mapping()
+            .unwrap_or_else(|| panic!("{file} has jobs"))
+            .keys()
+        {
+            jobs.push((file.clone(), job.as_str().unwrap().to_string()));
+        }
+    }
+    jobs
+}
+
+/// The script of `state`: its command's lines.
+fn script_of(state: &Value) -> String {
+    let command: Vec<&str> = state["command"]
+        .as_sequence()
+        .map(|c| c.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    command.join("\n")
+}
+
+/// The Debian packages `script` installs.
+fn installed_by(script: &str) -> Vec<&str> {
+    script
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("apt-get install"))
+        .flat_map(str::split_whitespace)
+        .filter(|word| !word.starts_with('-'))
+        .collect()
+}
+
 #[test]
 fn every_github_job_has_its_state_or_a_reason() {
-    let pipeline: Value = serde_yaml::from_str(&read(".github/workflows/pipeline.yml")).unwrap();
-    let jobs: Vec<String> = pipeline["jobs"]
-        .as_mapping()
-        .expect("pipeline.yml has jobs")
-        .keys()
-        .map(|k| k.as_str().unwrap().to_string())
-        .collect();
+    let jobs = github_jobs();
     let states = spec()["spec"]["states"]
         .as_mapping()
         .expect("ci.yaml's manifest has states")
         .clone();
-    let missing: Vec<&String> = jobs
+    let missing: Vec<String> = jobs
         .iter()
-        .filter(|job| {
+        .filter(|(file, job)| {
             !states.contains_key(Value::String(state_of_job(job)))
-                && !NOT_YET.iter().any(|(j, _)| j == job)
+                && !NOT_YET.iter().any(|(f, j, _)| f == file && j == job)
         })
+        .map(|(file, job)| format!("{file} {job}"))
         .collect();
     assert!(
         missing.is_empty(),
-        "pipeline.yml jobs with no state: {missing:?}"
+        "GitHub jobs with no state and no reason: {missing:?}"
     );
-    for (job, _) in NOT_YET {
+    for (file, job, _) in NOT_YET {
         assert!(
-            jobs.iter().any(|j| j == job),
-            "NOT_YET names {job}, which pipeline.yml has not"
+            jobs.iter().any(|(f, j)| f == file && j == job),
+            "NOT_YET names {file} {job}, which .github/workflows has not"
         );
         assert!(
             !states.contains_key(Value::String(state_of_job(job))),
@@ -213,22 +269,13 @@ const TEST_PROGRAMS: &[(&str, &str)] = &[
     ("python3", "python3"),
     ("node", "nodejs"),
     ("sshd and ssh-keygen", "openssh-server"),
+    ("kill", "procps"),
 ];
 
 #[test]
 fn test_installs_every_program_the_tests_run() {
-    let spec = spec();
-    let command: Vec<&str> = spec["spec"]["states"]["TEST"]["command"]
-        .as_sequence()
-        .map(|c| c.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let script = command.join("\n");
-    let installed: Vec<&str> = script
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("apt-get install"))
-        .flat_map(str::split_whitespace)
-        .filter(|word| !word.starts_with('-'))
-        .collect();
+    let script = script_of(&spec()["spec"]["states"]["TEST"]);
+    let installed = installed_by(&script);
     let missing: Vec<String> = TEST_PROGRAMS
         .iter()
         .filter(|(_, package)| !installed.contains(package))
@@ -237,6 +284,82 @@ fn test_installs_every_program_the_tests_run() {
     assert!(
         missing.is_empty(),
         "TEST installs no package for: {missing:?}"
+    );
+}
+
+/// git2's `vendored-openssl` builds OpenSSL from source in a build script,
+/// with `perl ./Configure` and `make`. GitHub's runner had both; the rust
+/// image has gcc alone, no make, and Debian's perl-base, which lacks the
+/// modules Configure loads. So every state that compiles the workspace
+/// installs them (zaru ITEM-1343).
+#[test]
+fn every_state_that_compiles_can_build_the_vendored_openssl() {
+    let states = spec()["spec"]["states"]
+        .as_mapping()
+        .expect("ci.yaml's manifest has states")
+        .clone();
+    let mut compiling = Vec::new();
+    let mut missing = Vec::new();
+    for (name, state) in &states {
+        let name = name.as_str().unwrap_or("?");
+        let script = script_of(state);
+        if !["cargo build", "cargo clippy", "cargo doc", "cargo test"]
+            .iter()
+            .any(|cargo| script.contains(cargo))
+        {
+            continue;
+        }
+        compiling.push(name.to_string());
+        let installed = installed_by(&script);
+        for package in ["make", "perl"] {
+            if !installed.contains(&package) {
+                missing.push(format!("{name}: {package}"));
+            }
+        }
+    }
+    assert_eq!(compiling, ["CLIPPY", "DOC", "TEST"]);
+    assert!(
+        missing.is_empty(),
+        "states that compile OpenSSL without its build tools: {missing:?}"
+    );
+}
+
+/// A step runs as root, GitHub's job did not. An sshd started by root exits
+/// with "Missing privilege separation directory: /run/sshd" unless that
+/// directory exists, and Debian's package leaves it to the init system,
+/// which a container has none of. With AEGIS_TEST_SSHD set, every sshd test
+/// then fails (zaru ITEM-1343).
+#[test]
+fn test_makes_the_directory_an_sshd_run_by_root_needs() {
+    let script = script_of(&spec()["spec"]["states"]["TEST"]);
+    let made = script.find("mkdir -p /run/sshd");
+    let tests = script.find("cargo test").expect("TEST runs cargo test");
+    assert!(
+        made.is_some_and(|made| made < tests),
+        "TEST does not make /run/sshd before its tests"
+    );
+}
+
+/// `cargo install` refuses a binary that is already in its root and that its
+/// record there does not name. So the audit's own root is cached whole, the
+/// record with the binary, never cargo's bin directory alone, or every run
+/// after the first fails (zaru ITEM-1343).
+#[test]
+fn the_audit_tool_is_cached_with_its_install_record() {
+    let spec = spec();
+    let audit = &spec["spec"]["states"]["RUST_AUDIT"];
+    let script = script_of(audit);
+    assert!(
+        script.contains("cargo install cargo-audit --locked --root /cache/tools"),
+        "RUST_AUDIT does not install cargo-audit into a root of its own: {script}"
+    );
+    let cached: Vec<&str> = audit["cache"]["paths"]
+        .as_sequence()
+        .map(|p| p.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    assert!(
+        cached.contains(&"/cache/tools") && !cached.contains(&"/usr/local/cargo/bin"),
+        "RUST_AUDIT does not cache /cache/tools whole: {cached:?}"
     );
 }
 

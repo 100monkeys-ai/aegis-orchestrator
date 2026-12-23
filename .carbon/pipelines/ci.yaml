@@ -2,8 +2,9 @@
 # Copyright 2026 100monkeys.ai
 #
 # aegis-orchestrator's ci pipeline (zaru ITEM-726; Carbon Forge ADR-0216,
-# ADR-0217 D2.2 and D4): the checks of .github/workflows/pipeline.yml
-# translated onto AEGIS. Its parity with pipeline.yml, job by job, is recorded
+# ADR-0217 D2.2 and D4): the checks of .github/workflows/pipeline.yml and
+# security.yml's rust-audit, translated onto AEGIS. Its parity with
+# pipeline.yml, job by job, is recorded
 # on ITEM-726. orchestrator/core/tests/carbon_pipelines_tests.rs reads this
 # file as Carbon Forge and the orchestrator's parser read it.
 #
@@ -11,8 +12,9 @@
 # runs never gate and never publish, and are compared with GitHub's Pipeline
 # run on the same commit, job by job (ADR-0229 D2).
 #
-# Translated so far: fmt, clippy, test, doc and shell. build, build-deploy and
-# deploy come in later steps of ITEM-726 (the test names each in NOT_YET).
+# Translated so far: fmt, clippy, test, doc and shell, and security.yml's
+# rust-audit. build, build-deploy and deploy come in later steps of ITEM-726;
+# the test names each GitHub job with no state, and why, in NOT_YET.
 #
 # The run's tree is materialized by the start into the volume `tree`
 # (AEGIS ADR-147 C4); each step mounts it read-only at /workspace and works
@@ -112,7 +114,8 @@ spec:
             # deb.debian.org over https: the apt-debian preset admits 443 alone.
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
-            apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev
+            # make and perl build git2's vendored OpenSSL (ITEM-1343).
+            apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev make perl
             cp -a /workspace/. /src/ && cd /src
             cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
         env:
@@ -145,7 +148,8 @@ spec:
             # deb.debian.org over https: the apt-debian preset admits 443 alone.
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
-            apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev
+            # make and perl build git2's vendored OpenSSL (ITEM-1343).
+            apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev make perl
             cp -a /workspace/. /src/ && cd /src
             cargo doc \
               --workspace \
@@ -209,6 +213,42 @@ spec:
             - preset: apt-debian
         transitions: []
 
+      # ---- security.yml rust-audit: Rust Security Audit -------------------
+      # rustsec/audit-check runs cargo-audit over Cargo.lock; here cargo-audit
+      # is installed from crates.io and run the same way, with the accepted
+      # advisories of .cargo/audit.toml. It fetches the RustSec advisory
+      # database from GitHub. It is installed into a root of its own, cached
+      # whole: cargo refuses to install over a binary its record does not
+      # name. audit-check's GitHub annotations and issues have no counterpart:
+      # the run's log carries the findings.
+      RUST_AUDIT:
+        kind: ContainerRun
+        name: Rust Security Audit
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            cp -a /workspace/. /src/ && cd /src
+            cargo install cargo-audit --locked --root /cache/tools
+            /cache/tools/bin/cargo-audit audit
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: /cache/target
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 2000, memory: 4Gi, timeout: 30m }
+        cache:
+          key: cargo-aegis-orchestrator-audit
+          paths: [/usr/local/rustup, /usr/local/cargo/registry, /cache/tools, /cache/target]
+        network:
+          egress:
+            - preset: crates
+            - { host: static.rust-lang.org, ports: [443], protocol: tls }
+            - { host: github.com, ports: [443], protocol: tls }
+        transitions: []
+
       # ---- test: Test -----------------------------------------------------
       # PgBouncer in transaction pooling mode with one server connection, for
       # the tests of two processes migrating at once: the image the
@@ -236,9 +276,11 @@ spec:
       #   PgBouncer (`docker run`) are this state's services, reached by name;
       # - the tests are built, then run, with the job's environment;
       # - openssh-server is installed, so the sshd tests run (AEGIS_TEST_SSHD);
-      # - git, openssl, python3 and nodejs are installed: the tests run them,
-      #   GitHub's runner had them, and the rust image has none (zaru
-      #   ITEM-1682).
+      # - git, openssl, python3, nodejs and procps (kill) are installed: the
+      #   tests run them, GitHub's runner had them, and the rust image has
+      #   none (zaru ITEM-1682, ITEM-1343);
+      # - /run/sshd is made: a step runs as root, and an sshd run by root
+      #   exits without it (ITEM-1343).
       # Translated with loss, each recorded on ITEM-726: a step has no
       # container engine, so the git step image's `docker build`, SeaweedFS's
       # two filers (scripts/ci/start-seaweedfs.sh, `docker run`) and rootless
@@ -258,7 +300,9 @@ spec:
             # deb.debian.org over https: the apt-debian preset admits 443 alone.
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
-            apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev openssh-server git openssl python3 nodejs
+            # make and perl build git2's vendored OpenSSL (ITEM-1343).
+            apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev make perl openssh-server git openssl python3 nodejs procps
+            mkdir -p /run/sshd
             cp -a /workspace/. /src/ && cd /src
             # --keep-going: one run reports every target's compile errors.
             cargo build --workspace --tests --locked --keep-going
