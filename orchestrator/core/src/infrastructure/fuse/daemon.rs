@@ -337,8 +337,9 @@ impl FuseFsalDaemon {
         mountpoint: &Path,
         context: FuseVolumeContext,
     ) -> Result<FuseMountHandle, FuseDaemonError> {
-        // Ensure mountpoint directory exists
-        std::fs::create_dir_all(mountpoint).map_err(|e| FuseDaemonError::MountpointCreation {
+        // Ensure the mountpoint directory exists, private to this daemon's
+        // user (ITEM-10): every directory created for it is 0700.
+        create_private_dir_all(mountpoint).map_err(|e| FuseDaemonError::MountpointCreation {
             path: mountpoint.display().to_string(),
             error: e.to_string(),
         })?;
@@ -1595,6 +1596,18 @@ impl Filesystem for FuseFsal {
 // ─────────────────────────────────────────────────────────────────────────────
 // Error mapping
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Create `path` and each missing parent with mode 0700 (less the umask), so
+/// no other host user can list or reach into a volume's mount
+/// (aegis-architecture ITEM-10; ADR-107 D8). A directory that already exists
+/// is left as it is: it may be a live mount, whose mode the FSAL owns.
+fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
 
 /// Map FSAL errors to fuser `Errno` values for FUSE responses.
 ///
@@ -3798,5 +3811,29 @@ mod lookup_error_tests {
                 "GETATTR of {path}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod mountpoint_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A mount directory, and each parent the daemon creates for it, is 0700:
+    /// no other host user can list or reach into a volume's mount
+    /// (aegis-architecture ITEM-10; ADR-107 D8). A directory that already
+    /// exists is accepted as it is, since it may be a live mount whose mode
+    /// the FSAL owns.
+    #[test]
+    fn a_mount_directory_is_created_private() {
+        let root = tempfile::tempdir().expect("scratch root");
+        let parent = root.path().join("aegis-fuse-mounts");
+        let at = parent.join("volume");
+        create_private_dir_all(&at).expect("the mount directory is created");
+        for dir in [&parent, &at] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{} was created {mode:o}", dir.display());
+        }
+        create_private_dir_all(&at).expect("an existing directory is accepted");
     }
 }
