@@ -18,6 +18,7 @@
 //! | D4 one host per raw TCP port | `two_tcp_rules_on_one_port_with_different_hosts_are_refused` |
 //! | D4 no wildcard on a stream | `a_tcp_or_ssh_rule_names_one_host` |
 //! | D1 inherit, narrow, never widen | `a_state_inherits_the_workflows_policy_and_may_narrow_it`, `a_state_may_not_widen_the_workflows_policy` |
+//! | D4 a child is never wider than its parent | `within_is_what_both_policies_admit`, `within_keeps_nothing_the_outer_policy_does_not_admit`, `within_narrows_a_terminated_rules_paths_and_never_adds_a_credential` |
 //! | D5 presets | `a_preset_expands_to_its_exact_hosts_on_443_tls`, `an_unknown_preset_is_refused_naming_it`, `an_operator_preset_replaces_a_built_in_and_may_name_an_address` |
 
 use std::collections::HashMap;
@@ -356,6 +357,143 @@ fn a_preset_expands_to_its_exact_hosts_on_443_tls() {
     ] {
         assert!(names.contains(&name), "built-in preset {name} is missing");
     }
+}
+
+#[test]
+fn within_is_what_both_policies_admit() {
+    let child = read(
+        r#"
+egress:
+  - host: "*.example.com"
+    ports: [443, 8443]
+    protocol: tls
+  - host: github.com
+    ports: [22]
+    protocol: ssh
+  - any_public_host: true
+    ports: [80, 443]
+peers:
+  - service: postgres
+    ports: [5432, 5433]
+"#,
+    )
+    .unwrap();
+    let parent = read(
+        r#"
+egress:
+  - host: api.example.com
+    ports: [443]
+    protocol: tls
+  - host: github.com
+    ports: [22]
+    protocol: ssh
+peers:
+  - service: postgres
+    ports: [5432]
+  - service: redis
+    ports: [6379]
+"#,
+    )
+    .unwrap();
+    let expected = read(
+        r#"
+egress:
+  - host: api.example.com
+    ports: [443]
+    protocol: tls
+  - host: github.com
+    ports: [22]
+    protocol: ssh
+peers:
+  - service: postgres
+    ports: [5432]
+"#,
+    )
+    .unwrap();
+    let within = child.within(&parent);
+    assert_eq!(within, expected);
+    // Every rule left is one each side admits.
+    for rule in &within.egress {
+        assert!(child.admits_rule(rule), "{rule} is wider than the child's");
+        assert!(
+            parent.admits_rule(rule),
+            "{rule} is wider than the parent's"
+        );
+    }
+    assert_eq!(child.within(&child), child);
+}
+
+#[test]
+fn within_keeps_nothing_the_outer_policy_does_not_admit() {
+    let child = read(
+        "egress:\n  - host: a.example.com\n    ports: [443]\n    protocol: tls\n  - any_public_host: true\n    ports: [443]\npeers:\n  - service: postgres\n    ports: [5432]\n",
+    )
+    .unwrap();
+    assert_eq!(
+        child.within(&NetworkPolicy::deny_all()),
+        NetworkPolicy::deny_all()
+    );
+    assert_eq!(
+        NetworkPolicy::deny_all().within(&child),
+        NetworkPolicy::deny_all()
+    );
+    // Another host, another port and another protocol each share nothing.
+    for outer in [
+        "egress:\n  - host: b.example.com\n    ports: [443]\n    protocol: tls\n",
+        "egress:\n  - host: a.example.com\n    ports: [8443]\n    protocol: tls\n",
+        "egress:\n  - host: a.example.com\n    ports: [443]\n    protocol: http\n",
+    ] {
+        let only_host = NetworkPolicy {
+            egress: vec![child.egress[0].clone()],
+            peers: Vec::new(),
+        };
+        let left = only_host.within(&read(outer).unwrap());
+        assert!(left.is_empty(), "{left:?} is left within {outer}");
+    }
+}
+
+#[test]
+fn within_narrows_a_terminated_rules_paths_and_never_adds_a_credential() {
+    let child = read(
+        r#"
+egress:
+  - host: api.example.com
+    ports: [443]
+    protocol: http
+    tls: terminate
+    paths: ["GET /v1/", "/v2/"]
+    inject:
+      header: Authorization
+      secret: "((secret.child/api#token))"
+"#,
+    )
+    .unwrap();
+    let parent = read(
+        r#"
+egress:
+  - host: api.example.com
+    ports: [443]
+    protocol: http
+    tls: terminate
+    paths: ["/v1/deploy/"]
+"#,
+    )
+    .unwrap();
+    let within = child.within(&parent);
+    assert_eq!(within.egress.len(), 1);
+    let paths: Vec<String> = within.egress[0]
+        .paths
+        .iter()
+        .map(|path| path.to_string())
+        .collect();
+    assert_eq!(paths, vec!["GET /v1/deploy/"]);
+    assert_eq!(within.egress[0].inject, None);
+    // No path in common is no rule, not a rule with every path.
+    let elsewhere = read(
+        "egress:\n  - host: api.example.com\n    ports: [443]\n    protocol: http\n    tls: terminate\n    paths: [\"/v3/\"]\n",
+    )
+    .unwrap();
+    assert!(child.within(&elsewhere).is_empty());
 }
 
 #[test]

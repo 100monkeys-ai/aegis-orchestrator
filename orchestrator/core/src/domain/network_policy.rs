@@ -448,6 +448,41 @@ impl NetworkPolicy {
         })
     }
 
+    /// What this policy and `outer` both admit: a child's policy within its
+    /// parent's (ADR-172 D4), a policy within a caller's narrowing. Never
+    /// wider than either. A preset meets only the same preset or
+    /// `any_public_host`, so expand presets first where a host may be named
+    /// both ways.
+    pub fn within(&self, outer: &NetworkPolicy) -> NetworkPolicy {
+        let mut within = NetworkPolicy::deny_all();
+        for rule in &self.egress {
+            for wider in &outer.egress {
+                let Some(both) = rule.intersection(wider) else {
+                    continue;
+                };
+                let kept = within
+                    .egress
+                    .iter()
+                    .any(|rule| rule.target == both.target && rule.covers(&both));
+                if !kept {
+                    within.egress.push(both);
+                }
+            }
+        }
+        for peer in &self.peers {
+            for wider in outer.peers.iter().filter(|p| p.service == peer.service) {
+                let both = PeerRule {
+                    service: peer.service.clone(),
+                    ports: common_ports(&peer.ports, &wider.ports),
+                };
+                if !both.ports.is_empty() && !within.peers.contains(&both) {
+                    within.peers.push(both);
+                }
+            }
+        }
+        within
+    }
+
     /// The policy with each preset replaced by its hosts on 443 `tls` (D5),
     /// and the expansion, for the run's start event. A preset the catalogue
     /// does not hold is refused, naming it.
@@ -528,6 +563,86 @@ impl EgressRule {
             _ => false,
         }
     }
+
+    /// The rule admitting what this rule and `other` both admit, or `None`
+    /// where they share nothing.
+    fn intersection(&self, other: &EgressRule) -> Option<EgressRule> {
+        if self.covers(other) {
+            return Some(other.clone());
+        }
+        if other.covers(self) {
+            return Some(self.clone());
+        }
+        let ports = common_ports(&self.ports, &other.ports);
+        if ports.is_empty() || self.tls != other.tls {
+            return None;
+        }
+        let (target, protocol) = match (&self.target, &other.target) {
+            (EgressTarget::AnyPublicHost, EgressTarget::AnyPublicHost) => {
+                (EgressTarget::AnyPublicHost, None)
+            }
+            // `any_public_host` passes every connection through, and an
+            // operator's address is not a public host.
+            (EgressTarget::AnyPublicHost, EgressTarget::Host(host))
+            | (EgressTarget::Host(host), EgressTarget::AnyPublicHost)
+                if self.tls == TlsMode::Passthrough && !matches!(host, HostPattern::Address(_)) =>
+            {
+                (
+                    EgressTarget::Host(host.clone()),
+                    self.protocol.or(other.protocol),
+                )
+            }
+            (EgressTarget::Host(a), EgressTarget::Host(b)) if self.protocol == other.protocol => {
+                let host = if a.covers(b) {
+                    b
+                } else if b.covers(a) {
+                    a
+                } else {
+                    return None;
+                };
+                (EgressTarget::Host(host.clone()), self.protocol)
+            }
+            _ => return None,
+        };
+        // No paths is every path.
+        let paths = match (self.paths.is_empty(), other.paths.is_empty()) {
+            (true, _) => other.paths.clone(),
+            (_, true) => self.paths.clone(),
+            _ => {
+                let mut paths: Vec<PathRule> = Vec::new();
+                for a in &self.paths {
+                    for b in &other.paths {
+                        if let Some(both) = a.intersection(b) {
+                            if !paths.contains(&both) {
+                                paths.push(both);
+                            }
+                        }
+                    }
+                }
+                if paths.is_empty() {
+                    return None;
+                }
+                paths
+            }
+        };
+        Some(EgressRule {
+            target,
+            ports,
+            protocol,
+            tls: self.tls,
+            paths,
+            // A credential only one side adds is not one both do.
+            inject: self
+                .inject
+                .clone()
+                .filter(|inject| other.inject.as_ref() == Some(inject)),
+        })
+    }
+}
+
+/// The ports in both `a` and `b`, in `a`'s order.
+fn common_ports(a: &[u16], b: &[u16]) -> Vec<u16> {
+    a.iter().copied().filter(|port| b.contains(port)).collect()
 }
 
 impl HostPattern {
@@ -560,6 +675,25 @@ impl PathRule {
     pub fn covers(&self, narrower: &PathRule) -> bool {
         (self.method.is_none() || self.method == narrower.method)
             && narrower.prefix.starts_with(&self.prefix)
+    }
+
+    /// The requests both this rule and `other` admit, or `None`.
+    fn intersection(&self, other: &PathRule) -> Option<PathRule> {
+        let method = match (&self.method, &other.method) {
+            (Some(a), Some(b)) if a != b => return None,
+            (a, b) => a.clone().or_else(|| b.clone()),
+        };
+        let prefix = if self.prefix.starts_with(&other.prefix) {
+            &self.prefix
+        } else if other.prefix.starts_with(&self.prefix) {
+            &other.prefix
+        } else {
+            return None;
+        };
+        Some(PathRule {
+            method,
+            prefix: prefix.clone(),
+        })
     }
 
     /// True when a request of `method` to `path` is admitted.
