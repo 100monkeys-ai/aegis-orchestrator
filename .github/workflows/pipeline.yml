@@ -273,6 +273,14 @@ jobs:
         # when a binary was not run exactly once.
         run: scripts/ci/run-tests.sh
 
+      # Who still holds the tests' PostgreSQL once they have ended: a server
+      # with none left to give fails the tests that ask next, and they say only
+      # that they could not connect (run 51376212388).
+      - name: Connections left after the tests
+        if: always()
+        working-directory: aegis-orchestrator
+        run: scripts/ci/held-connections.sh postgres://postgres@localhost:5432/postgres
+
       - name: "Disk: after the tests"
         if: always()
         run: |
