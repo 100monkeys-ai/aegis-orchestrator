@@ -35,12 +35,11 @@ store=(
   master -ip=127.0.0.1 -ip.bind=127.0.0.1 -port=9333 -volumeSizeLimitMB=64 >/dev/null
 "$engine" run -d --name "$prefix-volume" --network host "$image" \
   volume -ip=127.0.0.1 -ip.bind=127.0.0.1 -port=8081 -mserver=127.0.0.1:9333 -max=20 >/dev/null
+# One at a time: each filer creates the store's table when there is none, and
+# two that do so at once fail one of them (tests/ci/start_seaweedfs.bats).
 for port in 8888 8889; do
   "$engine" run -d --name "$prefix-filer-$port" --network host "${store[@]}" "$image" \
     filer -ip=127.0.0.1 -ip.bind=127.0.0.1 -port="$port" -master=127.0.0.1:9333 >/dev/null
-done
-
-for port in 8888 8889; do
   for _ in $(seq 1 60); do
     if curl -sf -m 5 "http://127.0.0.1:$port/?pretty=y" >/dev/null; then
       continue 2
