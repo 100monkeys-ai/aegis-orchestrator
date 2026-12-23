@@ -18,6 +18,15 @@ use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, ServerT
 
 use crate::domain::node_config::ClusterTlsConfig;
 
+/// Choose the TLS provider of this process. ring and aws-lc are both in the
+/// build, so rustls cannot pick one by itself, and a client that leaves the
+/// choice to it, as the one for Stripe does, panics until this has run.
+/// tonic is built with `tls-ring`. Losing the race to another installer is
+/// fine: one is installed.
+pub fn choose_tls_provider() {
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+}
+
 /// The node's certificate, key, and the cluster CA, read once at start.
 #[derive(Clone)]
 pub struct ClusterTls {
@@ -33,10 +42,7 @@ impl ClusterTls {
         let Some(config) = config.filter(|c| c.enabled) else {
             return Ok(None);
         };
-        // ring and aws-lc are both in the build, so rustls cannot pick a
-        // process-wide provider by itself; tonic is built with `tls-ring`.
-        // Losing the race to another installer is fine: one is installed.
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        choose_tls_provider();
         let read = |path: &str, what: &str| {
             std::fs::read(path).with_context(|| format!("reading cluster TLS {what} at {path}"))
         };
@@ -78,10 +84,7 @@ pub fn network_server_tls(
     let Some(config) = config else {
         return Ok(None);
     };
-    // As in `ClusterTls::load`: two rustls providers are in the build, so one
-    // is installed for the process; losing the race to another installer is
-    // fine.
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    choose_tls_provider();
     let read = |path: &str, what: &str| {
         std::fs::read(path).with_context(|| format!("reading spec.network.tls {what} at {path}"))
     };

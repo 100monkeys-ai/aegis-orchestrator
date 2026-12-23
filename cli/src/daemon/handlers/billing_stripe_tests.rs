@@ -1,0 +1,581 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! What is sent to Stripe for the calls that move money, and what a person
+//! is told of each answer, against the stand-in for Stripe.
+
+use std::time::Duration;
+
+use aegis_orchestrator_core::domain::tenant::TenantId;
+use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+use serde_json::Value;
+
+use super::tests::webhook_self_healing::InMemoryBillingRepo;
+use super::*;
+use crate::daemon::handlers::stripe_stand_in::{
+    checkout_session, customer, line, list, price, prices, schedule, subscription, with, Answer,
+    Call, StripeStandIn, PERIOD_END,
+};
+use crate::daemon::handlers::test_support::consumer;
+
+const PERSON: &str = "d7f81700-35d3-49b6-b237-c391ccc19035";
+const TENANT: &str = "u-d7f8170035d349b6b237c391ccc19035";
+const CHANGE: &str = "POST /v1/subscriptions/sub_1";
+
+fn tenant() -> TenantId {
+    TenantId::from_string(TENANT).unwrap()
+}
+
+/// A person whom Stripe knows as `cus_1`.
+fn known_person() -> Arc<InMemoryBillingRepo> {
+    let now = chrono::Utc::now();
+    let repo = InMemoryBillingRepo::default();
+    repo.insert(TenantSubscription {
+        tenant_id: tenant(),
+        stripe_customer_id: "cus_1".to_string(),
+        stripe_subscription_id: None,
+        tier: TenantTier::Free,
+        status: SubscriptionStatus::None,
+        current_period_end: None,
+        cancel_at_period_end: false,
+        created_at: now,
+        updated_at: now,
+        seat_count: 1,
+        user_sub: Some(PERSON.to_string()),
+    });
+    Arc::new(repo)
+}
+
+/// Only Stripe's own word that a subscription is gone counts as gone: on
+/// anything else the stored one would be forgotten while it is still paid.
+#[tokio::test]
+async fn a_fault_is_not_a_missing_subscription() {
+    let stripe = StripeStandIn::start().await;
+    let read = "GET /v1/subscriptions/sub_1";
+    stripe
+        .answers(read, Answer::ok(on("business", 9_900)))
+        .answers(
+            read,
+            Answer::refused(404, "invalid_request_error", "resource_missing"),
+        )
+        .answers(read, Answer::fault())
+        .answers(read, Answer::ok(on("business", 9_900)).lost());
+
+    let ask = || stripe_subscription_exists(&stripe.client, "sub_1");
+    assert!(ask().await.expect("it is there"));
+    assert!(!ask().await.expect("it is gone"));
+    assert!(ask().await.is_err());
+    assert!(ask().await.is_err());
+}
+
+async fn told(response: axum::response::Response) -> (u16, Value) {
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read the answer");
+    (status, serde_json::from_slice(&body).expect("JSON"))
+}
+
+async fn buy(stripe: &StripeStandIn, repo: Arc<InMemoryBillingRepo>) -> (u16, Value) {
+    let request = serde_json::from_value(json!({
+        "price_id": "price_base_business_month",
+        "seat_price_id": "price_seat_business_month",
+        "seats": 2,
+        "success_url": "https://zaru.test/ok",
+        "cancel_url": "https://zaru.test/no"
+    }))
+    .expect("a checkout request");
+    let response = open_checkout(
+        stripe.client.clone(),
+        repo,
+        Arc::new(EventBus::new(16)),
+        tenant(),
+        consumer(PERSON),
+        request,
+    )
+    .await;
+    told(response).await
+}
+
+/// Ask for `tier` by the month with `seats` in all, having the subscription
+/// `held`.
+async fn change(stripe: &StripeStandIn, held: Value, tier: &str, seats: u32) -> (u16, Value) {
+    change_paid_by(stripe, held, tier, "month", seats).await
+}
+
+async fn change_paid_by(
+    stripe: &StripeStandIn,
+    held: Value,
+    tier: &str,
+    interval: &str,
+    seats: u32,
+) -> (u16, Value) {
+    let read = "GET /v1/subscriptions/sub_1";
+    stripe.answers(read, Answer::ok(held));
+    let id: SubscriptionId = "sub_1".parse().expect("an id");
+    let held = RetrieveSubscription::new(id.clone())
+        .send(&stripe.client)
+        .await
+        .expect("the subscription held");
+    let request = TierChangeRequest {
+        target_tier: tier.to_string(),
+        billing_interval: interval.to_string(),
+        seats,
+    };
+    told(apply_tier_change(stripe.client.clone(), tenant(), held, id, request).await).await
+}
+
+fn on(tier: &str, cents: i64) -> Value {
+    subscription(vec![line("si_base", price("base", tier, "month", cents), 1)])
+}
+
+fn upgrade_to_enterprise() -> Call {
+    Call::of(
+        CHANGE,
+        &[
+            ("items[0][id]", "si_base"),
+            ("items[0][price]", "price_base_enterprise_month"),
+            ("payment_behavior", "error_if_incomplete"),
+            ("proration_behavior", "always_invoice"),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn a_checkout_sells_the_prices_asked_for_to_the_persons_own_customer() {
+    let stripe = StripeStandIn::start().await;
+    stripe
+        .answers("GET /v1/customers/cus_1", Answer::ok(customer("cus_1")))
+        .answers("POST /v1/customers/cus_1", Answer::ok(customer("cus_1")))
+        .answers("GET /v1/subscriptions", Answer::ok(list(vec![])))
+        .answers("GET /v1/prices", Answer::ok(prices()))
+        .answers(
+            "POST /v1/checkout/sessions",
+            Answer::ok(checkout_session()),
+        );
+
+    let (status, answer) = buy(&stripe, known_person()).await;
+
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["url"], "https://checkout.stripe.com/c/pay/cs_1");
+    let sold = stripe.done().pop().expect("a session");
+    assert_eq!(
+        sold,
+        Call::of(
+            "POST /v1/checkout/sessions",
+            &[
+                ("allow_promotion_codes", "true"),
+                ("cancel_url", "https://zaru.test/no"),
+                ("customer", "cus_1"),
+                ("line_items[0][price]", "price_base_business_month"),
+                ("line_items[0][quantity]", "1"),
+                ("line_items[1][price]", "price_seat_business_month"),
+                ("line_items[1][quantity]", "2"),
+                ("metadata[extra_seats]", "2"),
+                ("metadata[tenant_id]", TENANT),
+                ("metadata[tier]", "business"),
+                ("metadata[user_sub]", PERSON),
+                ("mode", "subscription"),
+                ("subscription_data[metadata][extra_seats]", "2"),
+                ("subscription_data[metadata][tenant_id]", TENANT),
+                ("subscription_data[metadata][tier]", "business"),
+                ("subscription_data[metadata][user_sub]", PERSON),
+                ("success_url", "https://zaru.test/ok"),
+            ]
+        )
+    );
+}
+
+/// Stripe has a fault while the person's customer is looked up. That does not
+/// mean there is none: a second customer would hide the subscription the
+/// first one pays for.
+#[tokio::test]
+async fn a_fault_at_stripe_does_not_make_a_second_customer() {
+    let known = "GET /v1/customers/cus_1";
+    let search = "GET /v1/customers/search";
+    let gone = json!({"id": "cus_1", "object": "customer", "deleted": true});
+    let missing = Answer::refused(404, "invalid_request_error", "resource_missing");
+    for (looked_up, found, created) in [
+        (Answer::fault(), Answer::ok(list(vec![])), false),
+        (missing.clone(), Answer::fault(), false),
+        (missing, Answer::ok(list(vec![])), true),
+        (Answer::ok(gone), Answer::ok(list(vec![])), true),
+    ] {
+        let stripe = StripeStandIn::start().await;
+        let asked = format!("{looked_up:?}, then {found:?}");
+        stripe
+            .answers(known, looked_up)
+            .answers(search, found)
+            .answers("POST /v1/customers", Answer::ok(customer("cus_2")))
+            .answers("GET /v1/subscriptions", Answer::ok(list(vec![])))
+            .answers("GET /v1/prices", Answer::ok(prices()))
+            .answers("POST /v1/checkout/sessions", Answer::ok(checkout_session()));
+        let repo = known_person();
+
+        let (status, answer) = buy(&stripe, repo.clone()).await;
+
+        assert_eq!(status == 200, created, "{answer} for {asked}");
+        let made = stripe
+            .done()
+            .iter()
+            .any(|call| call.call == "POST /v1/customers");
+        assert_eq!(made, created, "{asked}");
+        let stored = repo.get_subscription(&tenant()).await.unwrap().unwrap();
+        let expected = if created { "cus_2" } else { "cus_1" };
+        assert_eq!(stored.stripe_customer_id, expected, "{asked}");
+    }
+}
+
+#[tokio::test]
+async fn a_checkout_stripe_refuses_gives_no_address_to_pay_at() {
+    let stripe = StripeStandIn::start().await;
+    stripe
+        .answers("GET /v1/customers/cus_1", Answer::ok(customer("cus_1")))
+        .answers("POST /v1/customers/cus_1", Answer::ok(customer("cus_1")))
+        .answers("GET /v1/subscriptions", Answer::ok(list(vec![])))
+        .answers("GET /v1/prices", Answer::ok(prices()))
+        .answers(
+            "POST /v1/checkout/sessions",
+            Answer::refused(400, "invalid_request_error", "parameter_invalid_empty"),
+        );
+
+    let (status, answer) = buy(&stripe, known_person()).await;
+
+    assert!(status >= 500, "{status}: {answer}");
+    assert!(answer.get("url").is_none());
+}
+
+/// Stripe would sell this person a second subscription and charge both. Whoever
+/// has one, paid or behind, changes it instead. While Stripe cannot say what
+/// they have, nothing is sold.
+#[tokio::test]
+async fn nobody_is_sold_a_second_subscription() {
+    let held = |status: &str| {
+        let status = json!({ "status": status });
+        Answer::ok(list(vec![with(on("business", 9_900), status)]))
+    };
+    for (held, expected) in [
+        (held("active"), 409),
+        (held("trialing"), 409),
+        (held("past_due"), 409),
+        (held("unpaid"), 409),
+        (held("paused"), 409),
+        (held("incomplete_expired"), 200),
+        (Answer::fault(), 502),
+    ] {
+        let stripe = StripeStandIn::start().await;
+        let asked = format!("{held:?}");
+        stripe
+            .answers("GET /v1/customers/cus_1", Answer::ok(customer("cus_1")))
+            .answers("POST /v1/customers/cus_1", Answer::ok(customer("cus_1")))
+            .answers("GET /v1/subscriptions", held)
+            .answers("GET /v1/prices", Answer::ok(prices()))
+            .answers("POST /v1/checkout/sessions", Answer::ok(checkout_session()));
+
+        let (status, answer) = buy(&stripe, known_person()).await;
+
+        assert_eq!(status, expected, "{answer} for {asked}");
+        let sessions = stripe
+            .done()
+            .iter()
+            .filter(|call| call.call == "POST /v1/checkout/sessions")
+            .count();
+        assert_eq!(sessions, usize::from(expected == 200), "{asked}");
+    }
+}
+
+#[tokio::test]
+async fn an_upgrade_is_invoiced_at_once_for_the_difference() {
+    let stripe = StripeStandIn::start().await;
+    stripe
+        .answers("GET /v1/prices", Answer::ok(prices()))
+        .answers(CHANGE, Answer::ok(on("enterprise", 29_900)))
+        .answers("GET /v1/invoices", Answer::ok(list(vec![])));
+
+    let (status, answer) = change(&stripe, on("business", 9_900), "enterprise", 10).await;
+
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["action"], "upgrade_immediate");
+    assert_eq!(stripe.done(), [upgrade_to_enterprise()]);
+}
+
+/// Stripe made the change and the answer was lost: the person is told that it
+/// failed and asks again. They already have the plan, so nothing more is
+/// charged.
+#[tokio::test]
+async fn an_upgrade_whose_answer_is_lost_is_not_made_twice() {
+    let stripe = StripeStandIn::start().await;
+    stripe
+        .answers("GET /v1/prices", Answer::ok(prices()))
+        .answers(CHANGE, Answer::ok(on("enterprise", 29_900)).lost());
+
+    let (first, _) = change(&stripe, on("business", 9_900), "enterprise", 10).await;
+    let (second, answer) = change(&stripe, on("enterprise", 29_900), "enterprise", 10).await;
+
+    assert_eq!(first, 502);
+    assert_eq!(second, 200, "{answer}");
+    assert_eq!(answer["action"], "no_change");
+    assert_eq!(stripe.done(), [upgrade_to_enterprise()]);
+}
+
+#[tokio::test]
+async fn a_change_stripe_does_not_make_is_not_reported_as_made() {
+    let declined = Answer::refused(402, "card_error", "card_declined");
+    for (tier, seats, refusal, expected) in [
+        ("enterprise", 10, declined.clone(), 402),
+        ("enterprise", 10, Answer::fault(), 502),
+        ("free", 0, declined, 502),
+        ("free", 0, Answer::fault(), 502),
+    ] {
+        let stripe = StripeStandIn::start().await;
+        stripe
+            .answers("GET /v1/prices", Answer::ok(prices()))
+            .answers(CHANGE, refusal);
+
+        let (status, answer) = change(&stripe, on("business", 9_900), tier, seats).await;
+
+        assert_eq!(status, expected, "to {tier}: {answer}");
+        assert!(stripe.done().is_empty());
+    }
+}
+
+/// More seats are given only once they are paid: Stripe is asked to change
+/// nothing when the payment is refused, and the person is told so.
+#[tokio::test]
+async fn more_seats_are_not_given_when_the_payment_is_refused() {
+    let seats = |paid: Answer| async move {
+        let stripe = StripeStandIn::start().await;
+        let read = "GET /v1/subscriptions/sub_1";
+        stripe
+            .answers(read, Answer::ok(on("business", 9_900)))
+            .answers("GET /v1/prices", Answer::ok(prices()))
+            .answers(CHANGE, paid)
+            .answers("GET /v1/invoices", Answer::ok(list(vec![])));
+        let id: SubscriptionId = "sub_1".parse().expect("an id");
+        let held = RetrieveSubscription::new(id.clone())
+            .send(&stripe.client)
+            .await
+            .expect("the subscription held");
+        let request = UpdateSeatsRequest {
+            extra_seats: 2,
+            seat_price_id: "price_seat_business_month".to_string(),
+        };
+        let answer = apply_seat_update(stripe.client.clone(), tenant(), held, id, request).await;
+        let (status, answer) = told(answer).await;
+        (status, answer, stripe.done())
+    };
+
+    let (status, answer, done) = seats(Answer::ok(on("business", 9_900))).await;
+    assert_eq!(status, 200, "{answer}");
+    let two_more = Call::of(
+        CHANGE,
+        &[
+            ("items[0][price]", "price_seat_business_month"),
+            ("items[0][quantity]", "2"),
+            ("payment_behavior", "error_if_incomplete"),
+            ("proration_behavior", "always_invoice"),
+        ],
+    );
+    assert_eq!(done, [two_more]);
+
+    let declined = Answer::refused(402, "card_error", "card_declined");
+    let (status, answer, done) = seats(declined).await;
+    assert_eq!(status, 402, "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("refused"));
+    assert!(done.is_empty());
+}
+
+#[tokio::test]
+async fn a_cancellation_leaves_the_plan_until_the_end_of_the_period() {
+    let stripe = StripeStandIn::start().await;
+    let ending = json!({"cancel_at_period_end": true});
+    stripe.answers(CHANGE, Answer::ok(with(on("business", 9_900), ending)));
+
+    let (status, answer) = change(&stripe, on("business", 9_900), "free", 0).await;
+
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["action"], "cancel_at_period_end");
+    assert_eq!(
+        stripe.done(),
+        [Call::of(CHANGE, &[("cancel_at_period_end", "true")])]
+    );
+}
+
+/// A plan or an interval we do not sell is refused. It is not taken for
+/// Free, which would cancel what the person pays for.
+#[tokio::test]
+async fn a_plan_we_do_not_sell_is_refused_and_cancels_nothing() {
+    for (tier, interval) in [
+        ("Business", "month"),
+        ("team", "month"),
+        ("system", "month"),
+        ("", "month"),
+        ("enterprise", "monthly"),
+    ] {
+        let stripe = StripeStandIn::start().await;
+        stripe
+            .answers("GET /v1/prices", Answer::ok(prices()))
+            .answers(CHANGE, Answer::ok(on("business", 9_900)));
+
+        let held = on("business", 9_900);
+        let (status, answer) = change_paid_by(&stripe, held, tier, interval, 0).await;
+
+        assert_eq!(status, 400, "{tier:?} by {interval}: {answer}");
+        assert!(stripe.done().is_empty(), "{tier:?} by {interval}");
+    }
+}
+
+#[tokio::test]
+async fn the_same_plan_paid_by_the_year_is_a_change() {
+    let stripe = StripeStandIn::start().await;
+    let yearly = price("base", "business", "year", 99_000);
+    let changed = subscription(vec![line("si_base", yearly.clone(), 1)]);
+    stripe
+        .answers("GET /v1/prices", Answer::ok(list(vec![yearly])))
+        .answers(CHANGE, Answer::ok(changed))
+        .answers("GET /v1/invoices", Answer::ok(list(vec![])));
+
+    let held = on("business", 9_900);
+    let (status, answer) = change_paid_by(&stripe, held, "business", "year", 5).await;
+
+    assert_eq!(status, 200, "{answer}");
+    let done = stripe.done().pop().expect("a change");
+    assert_eq!(done.sent["items[0][price]"], "price_base_business_year");
+}
+
+/// Whoever cancelled, or chose a lower plan for later, and then chooses the
+/// plan they have keeps it.
+#[tokio::test]
+async fn choosing_the_plan_held_withdraws_what_would_end_it() {
+    let held = |changes: Value| with(on("business", 9_900), changes);
+    let release = "POST /v1/subscription_schedules/sub_sched_1/release";
+    for (held, sent) in [
+        (held(json!({"cancel_at_period_end": true})), Some(CHANGE)),
+        (held(json!({"schedule": "sub_sched_1"})), Some(release)),
+        (held(json!({})), None),
+    ] {
+        let stripe = StripeStandIn::start().await;
+        let released = schedule("price_base_business_month");
+        stripe
+            .answers(CHANGE, Answer::ok(on("business", 9_900)))
+            .answers(release, Answer::ok(released));
+
+        let (status, answer) = change(&stripe, held, "business", 5).await;
+
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["action"] == "no_change", sent.is_none());
+        assert_eq!(answer["proration_amount_cents"], 0);
+        let done = stripe.done();
+        let calls: Vec<&str> = done.iter().map(|call| call.call.as_str()).collect();
+        assert_eq!(calls, Vec::from_iter(sent));
+        if sent == Some(CHANGE) {
+            assert_eq!(done[0].sent["cancel_at_period_end"], "false");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_downgrade_begins_when_the_paid_period_ends() {
+    let stripe = StripeStandIn::start().await;
+    let now = "price_base_business_month";
+    stripe
+        .answers("GET /v1/prices", Answer::ok(prices()))
+        .answers("POST /v1/subscription_schedules", Answer::ok(schedule(now)))
+        .answers(
+            "POST /v1/subscription_schedules/sub_sched_1",
+            Answer::ok(schedule(now)),
+        );
+
+    let (status, answer) = change(&stripe, on("business", 9_900), "pro", 0).await;
+
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["action"], "downgrade_at_period_end");
+    let end = PERIOD_END.to_string();
+    assert_eq!(
+        stripe.done(),
+        [
+            Call::of(
+                "POST /v1/subscription_schedules",
+                &[("from_subscription", "sub_1")]
+            ),
+            Call::of(
+                "POST /v1/subscription_schedules/sub_sched_1",
+                &[
+                    ("end_behavior", "release"),
+                    ("phases[0][end_date]", end.as_str()),
+                    ("phases[0][items][0][price]", now),
+                    ("phases[0][items][0][quantity]", "1"),
+                    ("phases[0][start_date]", "1897000000"),
+                    ("phases[1][items][0][price]", "price_base_pro_month"),
+                    ("phases[1][items][0][quantity]", "1"),
+                ]
+            ),
+        ]
+    );
+}
+
+/// A promotion code's discount is on the subscription. Stripe drops it from a
+/// phase that does not name it, so every phase does: as the schedule Stripe
+/// made has it, or else the subscription's own.
+#[tokio::test]
+async fn a_downgrade_keeps_the_discount() {
+    let by = |kind: &str, id: &str| {
+        let none = json!({"coupon": null, "discount": null, "promotion_code": null});
+        json!([with(none, json!({ kind: id }))])
+    };
+    for (own, in_phase, kept) in [
+        (json!(["di_1"]), by("discount", "di_1"), "[discount]=di_1"),
+        (json!(["di_1"]), json!([]), "[discount]=di_1"),
+        (
+            json!([]),
+            by("promotion_code", "promo_1"),
+            "[promotion_code]=promo_1",
+        ),
+        (json!([]), by("coupon", "SPRING"), "[coupon]=SPRING"),
+        (json!([]), json!([]), ""),
+    ] {
+        let stripe = StripeStandIn::start().await;
+        let mut made = schedule("price_base_business_month");
+        made["phases"][0]["discounts"] = in_phase;
+        let update = "POST /v1/subscription_schedules/sub_sched_1";
+        stripe
+            .answers("GET /v1/prices", Answer::ok(prices()))
+            .answers("POST /v1/subscription_schedules", Answer::ok(made.clone()))
+            .answers(update, Answer::ok(made));
+
+        let held = with(on("business", 9_900), json!({ "discounts": own }));
+        let (status, answer) = change(&stripe, held, "pro", 0).await;
+
+        assert_eq!(status, 200, "{answer}");
+        let sent = stripe.done().pop().expect("the schedule").sent;
+        let discounts: Vec<String> = sent
+            .iter()
+            .filter(|(name, _)| name.contains("discounts"))
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        let expected: Vec<String> = ["phases[0]", "phases[1]"]
+            .iter()
+            .filter(|_| !kept.is_empty())
+            .map(|phase| format!("{phase}[discounts][0]{kept}"))
+            .collect();
+        assert_eq!(discounts, expected);
+    }
+}
+
+/// The person closes the page while Stripe is slow: what was asked for is
+/// done all the same, and asking again finds it done.
+#[tokio::test]
+async fn an_upgrade_answered_late_is_still_one_upgrade() {
+    let stripe = StripeStandIn::start().await;
+    let slow = Answer::ok(on("enterprise", 29_900)).late(Duration::from_secs(60));
+    stripe
+        .answers("GET /v1/prices", Answer::ok(prices()))
+        .answers(CHANGE, slow);
+
+    let first = change(&stripe, on("business", 9_900), "enterprise", 10);
+    let left = tokio::time::timeout(Duration::from_secs(2), first).await;
+    assert!(left.is_err(), "it was still waiting");
+    let (_, answer) = change(&stripe, on("enterprise", 29_900), "enterprise", 10).await;
+
+    assert_eq!(answer["action"], "no_change");
+    assert_eq!(stripe.done(), [upgrade_to_enterprise()]);
+}

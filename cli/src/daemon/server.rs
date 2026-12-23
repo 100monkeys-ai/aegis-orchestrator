@@ -5031,6 +5031,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // NodeClusterService (attestation, heartbeat, execution routing, etc.).
     // `spec.cluster.tls`: every node-to-node connection is mutual TLS when
     // configured; the SEAL envelope still authenticates each request.
+    // Also where the cluster has no TLS of its own: Stripe is called over it.
+    aegis_orchestrator_core::infrastructure::cluster::cluster_tls::choose_tls_provider();
     let cluster_tls = aegis_orchestrator_core::infrastructure::cluster::ClusterTls::load(
         config
             .spec

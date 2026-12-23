@@ -42,6 +42,8 @@ pub(crate) mod test_key_workspaces;
 #[cfg(test)]
 pub(crate) mod test_mcp_connections;
 #[cfg(test)]
+pub(crate) mod stripe_stand_in;
+#[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod tool_approvals;
 pub(crate) mod vault_client_secrets;

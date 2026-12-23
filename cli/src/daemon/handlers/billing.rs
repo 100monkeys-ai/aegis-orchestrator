@@ -42,23 +42,27 @@ use stripe_billing::invoice::{
     CreatePreviewInvoiceSubscriptionDetailsProrationBehavior, ListInvoice, PayInvoice,
 };
 use stripe_billing::subscription::{
-    RetrieveSubscription, UpdateSubscription, UpdateSubscriptionItems,
-    UpdateSubscriptionProrationBehavior,
+    ListSubscription, RetrieveSubscription, UpdateSubscription, UpdateSubscriptionItems,
+    UpdateSubscriptionPaymentBehavior, UpdateSubscriptionProrationBehavior,
 };
 use stripe_billing::subscription_schedule::{
     CreateSubscriptionSchedule, ReleaseSubscriptionSchedule, UpdateSubscriptionSchedule,
-    UpdateSubscriptionSchedulePhases, UpdateSubscriptionSchedulePhasesEndDate,
-    UpdateSubscriptionSchedulePhasesItems, UpdateSubscriptionSchedulePhasesStartDate,
+    UpdateSubscriptionSchedulePhases, UpdateSubscriptionSchedulePhasesDiscounts,
+    UpdateSubscriptionSchedulePhasesEndDate, UpdateSubscriptionSchedulePhasesItems,
+    UpdateSubscriptionSchedulePhasesStartDate,
 };
 // Shared type re-exports from sub-crates
 use stripe_billing::{
-    InvoiceStatus, SubscriptionId, SubscriptionScheduleEndBehavior, SubscriptionScheduleId,
+    InvoiceStatus, StackableDiscountWithDiscountSettingsAndDiscountEnd, SubscriptionId,
+    SubscriptionScheduleEndBehavior, SubscriptionScheduleId,
 };
 use stripe_checkout::checkout_session::{
     CreateCheckoutSession, CreateCheckoutSessionLineItems, CreateCheckoutSessionSubscriptionData,
 };
 use stripe_checkout::CheckoutSessionMode;
-use stripe_core::customer::{CreateCustomer, RetrieveCustomer, SearchCustomer, UpdateCustomer};
+use stripe_core::customer::{
+    CreateCustomer, RetrieveCustomer, RetrieveCustomerReturned, SearchCustomer, UpdateCustomer,
+};
 use stripe_core::CustomerId;
 use stripe_product::price::ListPrice;
 use stripe_product::product::ListProduct;
@@ -80,17 +84,60 @@ fn stripe_client_from_config(billing: &BillingConfig) -> Option<stripe::Client> 
 // ── Anti-fragility probes ───────────────────────────────────────────────────
 //
 // Cached external IDs are hints, not contracts. These probes let every
-// callsite verify an ID is still live before relying on it; any parse or
-// network error is treated as "missing" so the caller self-heals rather than
-// bubbling opaque Stripe errors to the user.
+// callsite verify an ID is still live before relying on it. Only Stripe's own
+// word that an object is gone lets a caller replace or forget it: taking a
+// fault for that made a second customer of a person who already paid.
 
-/// Returns true if the Stripe subscription still exists.
-async fn stripe_subscription_exists(stripe: &stripe::Client, subscription_id: &str) -> bool {
+/// Whether Stripe says there is no such object. Any other error leaves that
+/// open: a fault, a limit or a broken connection is not an answer.
+fn is_missing(error: &stripe::StripeError) -> bool {
+    matches!(error, stripe::StripeError::Stripe(_, 404))
+}
+
+/// Whether Stripe refused because the payment did not go through. Asked with
+/// `error_if_incomplete`, it has then changed nothing.
+fn is_payment_refused(error: &stripe::StripeError) -> bool {
+    matches!(error, stripe::StripeError::Stripe(_, 402))
+}
+
+/// What a person is told when their payment for more was refused.
+fn payment_refused() -> axum::response::Response {
+    (
+        StatusCode::PAYMENT_REQUIRED,
+        Json(json!({"error": "Your payment was refused, so your subscription stays as it was."})),
+    )
+        .into_response()
+}
+
+/// Whether the Stripe subscription still exists; an error when Stripe does
+/// not say.
+async fn stripe_subscription_exists(
+    stripe: &stripe::Client,
+    subscription_id: &str,
+) -> Result<bool, stripe::StripeError> {
     // SubscriptionId::from_str is infallible in async-stripe.
     let sid: SubscriptionId = subscription_id
         .parse()
         .expect("SubscriptionId parse is infallible");
-    RetrieveSubscription::new(sid).send(stripe).await.is_ok()
+    match RetrieveSubscription::new(sid).send(stripe).await {
+        Ok(_) => Ok(true),
+        Err(e) if is_missing(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the Stripe customer can still be sold to. Stripe answers a deleted
+/// one too, marked as deleted.
+async fn stripe_customer_exists(
+    stripe: &stripe::Client,
+    customer_id: CustomerId,
+) -> Result<bool, stripe::StripeError> {
+    match RetrieveCustomer::new(customer_id).send(stripe).await {
+        Ok(RetrieveCustomerReturned::Customer(_)) => Ok(true),
+        Ok(RetrieveCustomerReturned::DeletedCustomer(_)) => Ok(false),
+        Err(e) if is_missing(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Build the Stripe `Customer::search` query for resolving by our immutable
@@ -134,10 +181,9 @@ async fn ensure_stripe_customer(
             .stripe_customer_id
             .parse()
             .expect("CustomerId parse is infallible");
-        if RetrieveCustomer::new(cid.clone())
-            .send(stripe)
+        if stripe_customer_exists(stripe, cid.clone())
             .await
-            .is_ok()
+            .map_err(|e| format!("retrieve_customer: {e}"))?
         {
             // Still alive — sync identity fields and reuse.
             let mut update = UpdateCustomer::new(cid);
@@ -206,17 +252,8 @@ async fn ensure_stripe_customer(
                 Some(data.remove(0).id.to_string())
             }
         }
-        Err(e) => {
-            // Search failures are rare but recoverable: log and fall through
-            // to the create path. Worst case a single duplicate is created,
-            // but subsequent calls converge via search.
-            warn!(
-                error = %e,
-                user_sub = %user_sub,
-                "Stripe Customer::search failed — proceeding with create path"
-            );
-            None
-        }
+        // Whether the person has a customer is not known, so none is made.
+        Err(e) => return Err(format!("search_customer: {e}")),
     };
 
     if let Some(cust_id) = search_match {
@@ -1032,6 +1069,9 @@ enum TierChangeDirection {
     CancelToFree,
     /// Same rank and same seat count → nothing to do.
     NoChange,
+    /// The plan already held, which was to end or to change at the end of the
+    /// period → it goes on.
+    Keep,
     /// Same rank but different seats (or same tier, different interval) →
     /// treat as a seat-only change surfacing through this endpoint. For this
     /// implementation we route same-rank-different-seats through the upgrade
@@ -1064,6 +1104,65 @@ fn classify_tier_change(
             }
         }
     }
+}
+
+/// What a [`TierChangeRequest`] asks of the subscription held.
+struct AskedChange {
+    target_tier: TenantTier,
+    /// Seats beyond the target tier's included ones.
+    target_extra_seats: u32,
+    direction: TierChangeDirection,
+}
+
+/// Read what `body` asks of `held`. A plan or an interval we do not sell is
+/// an error: taken for Free, a misspelt plan cancelled the one being paid for
+/// (aa ITEM-357).
+fn asked_change(
+    held: &stripe_billing::Subscription,
+    body: &TierChangeRequest,
+) -> Result<AskedChange, &'static str> {
+    let target_tier = match body.target_tier.as_str() {
+        "free" => TenantTier::Free,
+        paid => paid_tier_from_str(paid).ok_or("There is no such plan")?,
+    };
+    if !matches!(target_tier, TenantTier::Free)
+        && !matches!(body.billing_interval.as_str(), "month" | "year")
+    {
+        return Err("A plan is paid by the month or by the year");
+    }
+
+    let line = |kind: &str| {
+        held.items
+            .data
+            .iter()
+            .find(|i| i.price.metadata.get("kind").map(String::as_str) == Some(kind))
+    };
+    let current_tier = extract_tier_from_typed_subscription(held).unwrap_or(TenantTier::Free);
+    let current_seats = line("seat").and_then(|i| i.quantity).unwrap_or(0) as u32;
+    // The request names seats in all, with the plan's included ones; Stripe is
+    // told the extra ones.
+    let target_extra_seats = extra_seats_for(&target_tier, body.seats);
+    let mut direction = classify_tier_change(
+        &current_tier,
+        current_seats,
+        &target_tier,
+        target_extra_seats,
+    );
+    if direction == TierChangeDirection::NoChange {
+        let other_interval = line("base")
+            .and_then(|i| i.price.recurring.as_ref())
+            .is_some_and(|paid| paid.interval.as_str() != body.billing_interval);
+        if other_interval {
+            direction = TierChangeDirection::SameRankReseat;
+        } else if held.cancel_at_period_end || held.schedule.is_some() {
+            direction = TierChangeDirection::Keep;
+        }
+    }
+    Ok(AskedChange {
+        target_tier,
+        target_extra_seats,
+        direction,
+    })
 }
 
 // ── Tier-change items diff ─────────────────────────────────────────────────
@@ -1493,13 +1592,51 @@ pub(crate) async fn create_checkout_handler(
         }
     };
 
+    let event_bus = state.event_bus.clone();
+    open_checkout(stripe, billing_repo, event_bus, tenant_id, identity, body).await
+}
+
+/// The customer's subscription to a plan, if they have one that has not ended:
+/// the states Stripe itself counts when it limits a customer to one
+/// (<https://docs.stripe.com/payments/checkout/limit-subscriptions>), and a
+/// trial.
+async fn held_subscription(
+    stripe: &stripe::Client,
+    customer_id: &str,
+) -> Result<Option<String>, stripe::StripeError> {
+    let subscriptions = ListSubscription::new()
+        .customer(customer_id.to_string())
+        .limit(100)
+        .send(stripe)
+        .await?;
+    Ok(subscriptions
+        .data
+        .iter()
+        .find(|sub| {
+            let state = sub.status.as_str();
+            ["active", "trialing", "past_due", "unpaid", "paused"].contains(&state)
+                && extract_tier_from_typed_subscription(sub).is_some()
+        })
+        .map(|sub| sub.id.to_string()))
+}
+
+/// Sell `body`'s prices to the person: the part of
+/// [`create_checkout_handler`] that talks to Stripe.
+async fn open_checkout(
+    stripe: stripe::Client,
+    billing_repo: Arc<dyn BillingRepository>,
+    event_bus: Arc<aegis_orchestrator_core::infrastructure::event_bus::EventBus>,
+    tenant_id: aegis_orchestrator_core::domain::tenant::TenantId,
+    identity: UserIdentity,
+    body: CheckoutRequest,
+) -> axum::response::Response {
     let name = identity.name.as_deref().unwrap_or("");
     let email = identity.email.as_deref().unwrap_or("");
 
     let customer_id = match ensure_stripe_customer(
         &stripe,
         &*billing_repo,
-        &state.event_bus,
+        &event_bus,
         &tenant_id,
         &identity.sub,
         name,
@@ -1517,6 +1654,30 @@ pub(crate) async fn create_checkout_handler(
                 .into_response();
         }
     };
+
+    // Stripe sells one customer as many subscriptions as it is asked for, and
+    // charges each. Whoever has one changes it.
+    match held_subscription(&stripe, &customer_id).await {
+        Ok(None) => {}
+        Ok(Some(subscription_id)) => {
+            info!(subscription_id = %subscription_id, "Refused checkout: already subscribed");
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "You already have a plan. Reload the page to change it."
+                })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            warn!(error = %e, "Failed to list a customer's subscriptions before checkout");
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": "Billing unavailable"})),
+            )
+                .into_response();
+        }
+    }
 
     // aa ITEM-180: the prices decide what is bought, never the request's
     // `tier`. Look both prices up and refuse a request they do not match.
@@ -1845,6 +2006,18 @@ pub(crate) async fn update_seats_handler(
         }
     };
 
+    apply_seat_update(stripe, tenant_id, stripe_sub, stripe_sub_id, body).await
+}
+
+/// Set the seats of the subscription `stripe_sub` as `body` asks: the part of
+/// [`update_seats_handler`] that changes it at Stripe.
+async fn apply_seat_update(
+    stripe: stripe::Client,
+    tenant_id: aegis_orchestrator_core::domain::tenant::TenantId,
+    stripe_sub: stripe_billing::Subscription,
+    stripe_sub_id: SubscriptionId,
+    body: UpdateSeatsRequest,
+) -> axum::response::Response {
     // 3. aa ITEM-181: the server decides which line is the seat line (the
     // one whose price is a seat add-on) and which price seats are billed at
     // (the seat price of the subscription's own base-plan tier and interval).
@@ -1901,6 +2074,7 @@ pub(crate) async fn update_seats_handler(
     match UpdateSubscription::new(stripe_sub_id.clone())
         .items(items)
         .proration_behavior(UpdateSubscriptionProrationBehavior::AlwaysInvoice)
+        .payment_behavior(UpdateSubscriptionPaymentBehavior::ErrorIfIncomplete)
         .send(&stripe)
         .await
     {
@@ -1910,6 +2084,10 @@ pub(crate) async fn update_seats_handler(
                 extra_seats = body.extra_seats,
                 "Seat count updated on subscription"
             );
+        }
+        Err(e) if is_payment_refused(&e) => {
+            info!(tenant_id = %tenant_id, "More seats not given: the payment was refused");
+            return payment_refused();
         }
         Err(e) => {
             warn!(error = %e, "Failed to update seat count on Stripe subscription");
@@ -2165,7 +2343,8 @@ fn unix_to_utc(ts: i64) -> Option<chrono::DateTime<chrono::Utc>> {
 /// * `downgrade_at_period_end` — no immediate charge; target takes effect at
 ///   `effective_at`.
 /// * `cancel_at_period_end` — sub ends at `effective_at`, no charge.
-/// * `no_change` — current subscription already matches the request.
+/// * `no_change` — current subscription already matches the request. One that
+///   matches it but was to end or change is kept: `upgrade_immediate`, no charge.
 pub(crate) async fn preview_tier_change_handler(
     State(state): State<Arc<AppState>>,
     identity: Option<Extension<UserIdentity>>,
@@ -2178,27 +2357,16 @@ pub(crate) async fn preview_tier_change_handler(
         };
 
     let current = current_sub_items_from(&stripe_sub);
-    let current_tier =
-        extract_tier_from_typed_subscription(&stripe_sub).unwrap_or(TenantTier::Free);
-    let current_seats = stripe_sub
-        .items
-        .data
-        .iter()
-        .find(|i| i.price.metadata.get("kind").map(String::as_str) == Some("seat"))
-        .and_then(|i| i.quantity)
-        .map(|q| q as u32)
-        .unwrap_or(0);
-
-    let target_tier = str_to_tier(&body.target_tier);
-    // Frontend sends `seats` as TOTAL (includes the tier's included seats).
-    // Convert to extra-seat count for all internal math and Stripe calls.
-    let target_extra_seats = extra_seats_for(&target_tier, body.seats);
-    let direction = classify_tier_change(
-        &current_tier,
-        current_seats,
-        &target_tier,
+    let AskedChange {
+        target_tier,
         target_extra_seats,
-    );
+        direction,
+    } = match asked_change(&stripe_sub, &body) {
+        Ok(asked) => asked,
+        Err(reason) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
+        }
+    };
 
     let period_end_ts = current.current_period_end;
     let period_end_dt = period_end_ts.and_then(unix_to_utc);
@@ -2216,6 +2384,29 @@ pub(crate) async fn preview_tier_change_handler(
             }),
         )
             .into_response(),
+        // Applied at once, as an upgrade that costs nothing now.
+        TierChangeDirection::Keep => {
+            let next_renewal = renewal_amount_cents(
+                &stripe,
+                &target_tier,
+                &body.billing_interval,
+                target_extra_seats,
+            )
+            .await
+            .unwrap_or(0);
+            (
+                StatusCode::OK,
+                Json(TierChangePreview {
+                    target_tier: body.target_tier.clone(),
+                    action: "upgrade_immediate".into(),
+                    proration_amount_cents: 0,
+                    next_renewal_amount_cents: next_renewal,
+                    effective_at: period_end_dt,
+                    seats: body.seats,
+                }),
+            )
+                .into_response()
+        }
         TierChangeDirection::CancelToFree => {
             // Renewal amount for Free is 0 — there is no Free price.
             (
@@ -2365,29 +2556,60 @@ pub(crate) async fn change_tier_handler(
             Ok(ctx) => ctx,
             Err(resp) => return *resp,
         };
+    apply_tier_change(stripe, tenant_id, stripe_sub, stripe_sub_id, body).await
+}
 
-    let current = current_sub_items_from(&stripe_sub);
-    let current_tier =
-        extract_tier_from_typed_subscription(&stripe_sub).unwrap_or(TenantTier::Free);
-    let current_seats = stripe_sub
-        .items
-        .data
+/// The discounts a phase of a schedule must name, or Stripe drops them: those
+/// it `has`, or else the subscription's `own`. `None` when there are none. An
+/// existing discount is named before the code or coupon it came from, so it
+/// lasts no longer than it was given for (aa ITEM-355).
+fn kept_discounts(
+    has: &[StackableDiscountWithDiscountSettingsAndDiscountEnd],
+    own: &[String],
+) -> Option<Vec<UpdateSubscriptionSchedulePhasesDiscounts>> {
+    let mut kept: Vec<_> = has
         .iter()
-        .find(|i| i.price.metadata.get("kind").map(String::as_str) == Some("seat"))
-        .and_then(|i| i.quantity)
-        .map(|q| q as u32)
-        .unwrap_or(0);
+        .map(|discount| {
+            let mut named = UpdateSubscriptionSchedulePhasesDiscounts::new();
+            if let Some(existing) = &discount.discount {
+                named.discount = Some(existing.id().to_string());
+            } else if let Some(code) = &discount.promotion_code {
+                named.promotion_code = Some(code.id().to_string());
+            } else if let Some(coupon) = &discount.coupon {
+                named.coupon = Some(coupon.id().to_string());
+            }
+            named
+        })
+        .collect();
+    if kept.is_empty() {
+        kept.extend(own.iter().map(|id| UpdateSubscriptionSchedulePhasesDiscounts {
+            discount: Some(id.clone()),
+            ..Default::default()
+        }));
+    }
+    (!kept.is_empty()).then_some(kept)
+}
 
-    let target_tier = str_to_tier(&body.target_tier);
-    // Frontend sends `seats` as TOTAL (includes the tier's included seats).
-    // Convert to extra-seat count for all internal math and Stripe calls.
-    let target_extra_seats = extra_seats_for(&target_tier, body.seats);
-    let direction = classify_tier_change(
-        &current_tier,
-        current_seats,
-        &target_tier,
+/// Change the subscription `stripe_sub` as `body` asks: the part of
+/// [`change_tier_handler`] that talks to Stripe.
+async fn apply_tier_change(
+    stripe: stripe::Client,
+    tenant_id: aegis_orchestrator_core::domain::tenant::TenantId,
+    stripe_sub: stripe_billing::Subscription,
+    stripe_sub_id: SubscriptionId,
+    body: TierChangeRequest,
+) -> axum::response::Response {
+    let current = current_sub_items_from(&stripe_sub);
+    let AskedChange {
+        target_tier,
         target_extra_seats,
-    );
+        direction,
+    } = match asked_change(&stripe_sub, &body) {
+        Ok(asked) => asked,
+        Err(reason) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response();
+        }
+    };
 
     let period_end_ts = current.current_period_end;
     let period_end_dt = period_end_ts.and_then(unix_to_utc);
@@ -2413,6 +2635,36 @@ pub(crate) async fn change_tier_handler(
             }),
         )
             .into_response(),
+        TierChangeDirection::Keep => {
+            // A pending downgrade ended with its schedule, above.
+            if stripe_sub.cancel_at_period_end {
+                if let Err(e) = UpdateSubscription::new(stripe_sub_id.clone())
+                    .cancel_at_period_end(false)
+                    .send(&stripe)
+                    .await
+                {
+                    warn!(error = %e, "Failed to withdraw a cancellation");
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"error": "Failed to withdraw the cancellation"})),
+                    )
+                        .into_response();
+                }
+            }
+            info!(tenant_id = %tenant_id, "The plan held goes on");
+            (
+                StatusCode::OK,
+                Json(TierChangeResult {
+                    action: "upgrade_immediate".into(),
+                    target_tier: body.target_tier.clone(),
+                    seats: body.seats,
+                    proration_invoice_id: None,
+                    proration_amount_cents: 0,
+                    effective_at: None,
+                }),
+            )
+                .into_response()
+        }
         TierChangeDirection::CancelToFree => {
             match UpdateSubscription::new(stripe_sub_id.clone())
                 .cancel_at_period_end(true)
@@ -2514,8 +2766,15 @@ pub(crate) async fn change_tier_handler(
             //    `from_subscription` stamps phase 0 from the current sub; we
             //    rebuild the phases list with phase 0 carried through and
             //    phase 1 starting immediately after.
+            let own_discounts: Vec<String> = stripe_sub
+                .discounts
+                .iter()
+                .map(|discount| discount.id().to_string())
+                .collect();
+            let mut discounts = kept_discounts(&[], &own_discounts);
             let mut update_phases: Vec<UpdateSubscriptionSchedulePhases> = Vec::new();
             for phase in &schedule.phases {
+                discounts = kept_discounts(&phase.discounts, &own_discounts);
                 let items: Vec<UpdateSubscriptionSchedulePhasesItems> = phase
                     .items
                     .iter()
@@ -2532,11 +2791,15 @@ pub(crate) async fn change_tier_handler(
                 p.end_date = Some(UpdateSubscriptionSchedulePhasesEndDate::Timestamp(
                     phase.end_date,
                 ));
+                p.discounts = discounts.clone();
                 update_phases.push(p);
             }
 
-            // New phase: target tier, starting at previous phase end.
-            update_phases.push(UpdateSubscriptionSchedulePhases::new(phase_items));
+            // New phase: target tier, starting at previous phase end, with
+            // the discount of the phase before it.
+            let mut next = UpdateSubscriptionSchedulePhases::new(phase_items);
+            next.discounts = discounts;
+            update_phases.push(next);
 
             match UpdateSubscriptionSchedule::new(schedule.id.clone())
                 .phases(update_phases)
@@ -2595,12 +2858,19 @@ pub(crate) async fn change_tier_handler(
             // upgrade actually takes effect.
             let mut update = UpdateSubscription::new(stripe_sub_id.clone())
                 .items(items)
-                .proration_behavior(UpdateSubscriptionProrationBehavior::AlwaysInvoice);
+                .proration_behavior(UpdateSubscriptionProrationBehavior::AlwaysInvoice)
+                // A renewal that fails has 14 days; a higher plan whose first
+                // payment fails is not given (DEC-111, aa ITEM-354).
+                .payment_behavior(UpdateSubscriptionPaymentBehavior::ErrorIfIncomplete);
             if stripe_sub.cancel_at_period_end {
                 update = update.cancel_at_period_end(false);
             }
 
             if let Err(e) = update.send(&stripe).await {
+                if is_payment_refused(&e) {
+                    info!(tenant_id = %tenant_id, "Plan not changed: the payment was refused");
+                    return payment_refused();
+                }
                 warn!(error = %e, "Failed to apply tier upgrade");
                 return (
                     StatusCode::BAD_GATEWAY,
@@ -3444,7 +3714,14 @@ async fn migrate_seat_addon_if_needed(
     // reset, concurrent cancellation) there's nothing to migrate — clear
     // the stale reference in our DB and publish a drift event rather than
     // surfacing an opaque Stripe 404 to the webhook processor.
-    if !stripe_subscription_exists(&stripe_client, sub_id_str).await {
+    let exists = match stripe_subscription_exists(&stripe_client, sub_id_str).await {
+        Ok(exists) => exists,
+        Err(e) => {
+            warn!(error = %e, subscription_id = sub_id_str, "Seat add-on not migrated");
+            return;
+        }
+    };
+    if !exists {
         warn!(
             subscription_id = sub_id_str,
             "Skipping seat addon migration; Stripe subscription no longer exists"
@@ -3982,6 +4259,10 @@ async fn sync_tier_to_keycloak(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "billing_stripe_tests.rs"]
+mod stripe_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5144,7 +5425,7 @@ mod tests {
     // publishing a drift event. If both lookups miss, the drift event
     // must fire so the orphan is visible.
 
-    mod webhook_self_healing {
+    pub(super) mod webhook_self_healing {
         use super::super::*;
         use crate::daemon::billing_service::StripeBillingService;
         use crate::daemon::handlers::test_support::{Memberships, Teams};
@@ -5162,12 +5443,12 @@ mod tests {
         use std::sync::Mutex;
 
         #[derive(Default)]
-        pub(super) struct InMemoryBillingRepo {
+        pub(crate) struct InMemoryBillingRepo {
             pub(super) by_tenant: Mutex<HashMap<String, TenantSubscription>>,
         }
 
         impl InMemoryBillingRepo {
-            pub(super) fn insert(&self, sub: TenantSubscription) {
+            pub(crate) fn insert(&self, sub: TenantSubscription) {
                 self.by_tenant
                     .lock()
                     .unwrap()
