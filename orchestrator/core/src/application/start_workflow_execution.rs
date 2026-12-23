@@ -20,6 +20,9 @@
 use crate::application::ports::WorkflowEnginePort;
 use crate::domain::execution::ExecutionId;
 use crate::domain::iam::UserIdentity;
+use crate::domain::rate_limit::{
+    RateLimitEnforcer, RateLimitExceeded, RateLimitPolicy, RateLimitResourceType, RateLimitScope,
+};
 use crate::domain::repository::{ArchivedTarget, WorkflowExecutionRepository, WorkflowRepository};
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{
@@ -765,125 +768,199 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
         request: StartWorkflowExecutionRequest,
         identity: Option<&UserIdentity>,
     ) -> Result<StartedWorkflowExecution> {
-        let mut normalized_blackboard = Self::normalize_blackboard(request.blackboard.clone())?;
+        let normalized_blackboard = Self::normalize_blackboard(request.blackboard.clone())?;
 
-        // Step 0: Rate limit check (ADR-072): enforce WorkflowExecution quota at tenant scope
-        if let (Some(enforcer), Some(resolver)) =
+        // Step 0: Rate limit check (ADR-072): the run is charged before it
+        // starts, so starts at the same moment cannot pass the limit, and
+        // the charge is given back when no run starts (zaru ITEM-1895).
+        let mut charge = self
+            .charge_start(tenant_id, &request.workflow_id, identity)
+            .await?;
+        let started = self
+            .start_charged(
+                tenant_id,
+                request,
+                identity,
+                normalized_blackboard,
+                &mut charge,
+            )
+            .await;
+        charge.settle().await;
+        started
+    }
+}
+
+/// The charges a start has made that no run stands for yet (ADR-072; zaru
+/// ITEM-1895). [`Self::keep`] keeps them once the run exists; otherwise
+/// [`Self::settle`] gives them back, or the drop of a start its caller
+/// abandoned does. The per-minute window is not given back, so a caller
+/// cannot repeat a failing start without end.
+#[derive(Default)]
+struct StartCharge {
+    enforcer: Option<Arc<dyn RateLimitEnforcer>>,
+    charges: Vec<(RateLimitScope, RateLimitPolicy, chrono::DateTime<Utc>)>,
+}
+
+impl StartCharge {
+    /// The run exists: it costs what was charged.
+    fn keep(&mut self) {
+        self.charges.clear();
+    }
+
+    /// Give back every charge no run stands for.
+    async fn settle(mut self) {
+        let charges = std::mem::take(&mut self.charges);
+        if charges.is_empty() {
+            return;
+        }
+        if let Some(enforcer) = self.enforcer.take() {
+            // On a task of its own, so a caller going away now loses nothing.
+            let _ = tokio::spawn(Self::give_back(enforcer, charges)).await;
+        }
+    }
+
+    async fn give_back(
+        enforcer: Arc<dyn RateLimitEnforcer>,
+        charges: Vec<(RateLimitScope, RateLimitPolicy, chrono::DateTime<Utc>)>,
+    ) {
+        for (scope, policy, charged_at) in charges {
+            if let Err(e) = enforcer.give_back(&scope, &policy, 1, charged_at).await {
+                tracing::error!(
+                    scope = ?scope,
+                    error = %e,
+                    "A workflow start that started nothing was charged, and the charge could not be given back"
+                );
+            }
+        }
+    }
+}
+
+impl Drop for StartCharge {
+    fn drop(&mut self) {
+        let charges = std::mem::take(&mut self.charges);
+        let Some(enforcer) = self.enforcer.take() else {
+            return;
+        };
+        if charges.is_empty() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(Self::give_back(enforcer, charges));
+        }
+    }
+}
+
+impl StandardStartWorkflowExecutionUseCase {
+    /// Charge one run to `tenant_id`, then to the person starting it, or
+    /// refuse it with the limit that is used up (ADR-072 §9). A refusal by
+    /// the second gives the first back.
+    async fn charge_start(
+        &self,
+        tenant_id: &TenantId,
+        workflow_id: &str,
+        identity: Option<&UserIdentity>,
+    ) -> Result<StartCharge> {
+        let (Some(enforcer), Some(resolver)) =
             (&self.rate_limit_enforcer, &self.rate_limit_resolver)
-        {
-            use crate::domain::rate_limit::{
-                RateLimitExceeded, RateLimitResourceType, RateLimitScope,
-            };
+        else {
+            return Ok(StartCharge::default());
+        };
+        let mut charge = StartCharge {
+            enforcer: Some(enforcer.clone()),
+            charges: Vec::new(),
+        };
 
-            let scope = RateLimitScope::Tenant {
+        // The tenant scope's identity: the resolver holds a tenant user to
+        // the tier `tenant_id` is held to (its quotas' tier), so a Free
+        // person's own tenant is held to Free (aegis-architecture W95).
+        let tenant_identity = UserIdentity {
+            sub: "tenant-scope".to_string(),
+            realm_slug: "aegis-system".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: crate::domain::iam::IdentityKind::TenantUser {
+                tenant_slug: tenant_id.as_str().to_string(),
+            },
+        };
+        let mut scopes = vec![(
+            RateLimitScope::Tenant {
                 tenant_id: tenant_id.clone(),
-            };
-
-            // The tenant scope's identity: the resolver holds a tenant user to
-            // the tier `tenant_id` is held to (its quotas' tier), so a Free
-            // person's own tenant is held to Free (aegis-architecture W95).
-            let default_identity = crate::domain::iam::UserIdentity {
-                sub: "tenant-scope".to_string(),
-                realm_slug: "aegis-system".to_string(),
-                email: None,
-                email_verified: false,
-                name: None,
-                identity_kind: crate::domain::iam::IdentityKind::TenantUser {
-                    tenant_slug: tenant_id.as_str().to_string(),
+            },
+            &tenant_identity,
+        )];
+        // ADR-072: dual-scope — the user scope is charged to the person who
+        // starts the run; a service account (the Temporal worker starting a
+        // child workflow) is never charged, the tenant scope above charging
+        // the run at its tenant's tier (aegis-architecture W95).
+        if let Some(person) = identity.filter(|id| {
+            !matches!(
+                id.identity_kind,
+                crate::domain::iam::IdentityKind::ServiceAccount { .. }
+            )
+        }) {
+            scopes.push((
+                RateLimitScope::User {
+                    tenant_id: tenant_id.clone(),
+                    user_id: person.sub.clone(),
                 },
-            };
+                person,
+            ));
+        }
 
-            let resource_type = RateLimitResourceType::WorkflowExecution;
-
-            match resolver
-                .resolve_policy(&default_identity, tenant_id, &resource_type)
+        let resource_type = RateLimitResourceType::WorkflowExecution;
+        for (scope, identity) in scopes {
+            let policy = match resolver
+                .resolve_policy(identity, tenant_id, &resource_type)
                 .await
             {
-                Ok(policy) => match enforcer.check_and_increment(&scope, &policy, 1).await {
-                    Ok(decision) if !decision.allowed => {
-                        tracing::warn!(
-                            tenant_id = %tenant_id.as_str(),
-                            workflow_id = %request.workflow_id,
-                            bucket = ?decision.exhausted_bucket,
-                            "Rate limit exceeded for WorkflowExecution"
-                        );
-                        // ADR-072 §9: the refusal carries its limit, so a transport
-                        // answers 429 with it rather than reading this sentence.
-                        let refused = RateLimitExceeded::from_decision(&decision, &policy);
-                        return Err(refused.into());
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            tenant_id = %tenant_id.as_str(),
-                            error = %e,
-                            "Rate limit enforcement error (allowing workflow execution)"
-                        );
-                    }
-                    Ok(_) => {} // allowed
-                },
+                Ok(policy) => policy,
                 Err(e) => {
                     tracing::warn!(
-                        tenant_id = %tenant_id.as_str(),
+                        scope = ?scope,
                         error = %e,
                         "Rate limit policy resolution failed (allowing workflow execution)"
                     );
+                    continue;
                 }
-            }
-
-            // ADR-072: dual-scope — the user scope is charged to the person who
-            // starts the run; a service account (the Temporal worker starting a
-            // child workflow) is never charged, the tenant scope above charging
-            // the run at its tenant's tier (aegis-architecture W95).
-            let person = identity.filter(|id| {
-                !matches!(
-                    id.identity_kind,
-                    crate::domain::iam::IdentityKind::ServiceAccount { .. }
-                )
-            });
-            if let Some(id) = person {
-                let user_scope = RateLimitScope::User {
-                    tenant_id: tenant_id.clone(),
-                    user_id: id.sub.clone(),
-                };
-                let resource_type = RateLimitResourceType::WorkflowExecution;
-
-                match resolver.resolve_policy(id, tenant_id, &resource_type).await {
-                    Ok(policy) => {
-                        match enforcer.check_and_increment(&user_scope, &policy, 1).await {
-                            Ok(decision) if !decision.allowed => {
-                                tracing::warn!(
-                                    user_id = %id.sub,
-                                    tenant_id = %tenant_id.as_str(),
-                                    workflow_id = %request.workflow_id,
-                                    bucket = ?decision.exhausted_bucket,
-                                    "User-scoped rate limit exceeded for WorkflowExecution"
-                                );
-                                // ADR-072 §9: the refusal carries its limit, so a transport
-                                // answers 429 with it rather than reading this sentence.
-                                let refused = RateLimitExceeded::from_decision(&decision, &policy);
-                                return Err(refused.into());
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    user_id = %id.sub,
-                                    error = %e,
-                                    "User-scoped rate limit enforcement error (allowing workflow execution)"
-                                );
-                            }
-                            Ok(_) => {} // allowed
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            user_id = %id.sub,
-                            error = %e,
-                            "User-scoped rate limit policy resolution failed (allowing workflow execution)"
-                        );
-                    }
+            };
+            let checked = enforcer.check_and_increment(&scope, &policy, 1).await;
+            match checked {
+                Ok(decision) if !decision.allowed => {
+                    tracing::warn!(
+                        scope = ?scope,
+                        workflow_id = %workflow_id,
+                        bucket = ?decision.exhausted_bucket,
+                        "Rate limit exceeded for WorkflowExecution"
+                    );
+                    charge.settle().await;
+                    // ADR-072 §9: the refusal carries its limit, so a transport
+                    // answers 429 with it rather than reading this sentence.
+                    return Err(RateLimitExceeded::from_decision(&decision, &policy).into());
+                }
+                Ok(_) => charge.charges.push((scope, policy, Utc::now())),
+                Err(e) => {
+                    tracing::warn!(
+                        scope = ?scope,
+                        error = %e,
+                        "Rate limit enforcement error (allowing workflow execution)"
+                    );
                 }
             }
         }
+        Ok(charge)
+    }
 
+    /// Start the run `charge` was made for, keeping the charge once the
+    /// workflow engine has it.
+    async fn start_charged(
+        &self,
+        tenant_id: &TenantId,
+        request: StartWorkflowExecutionRequest,
+        identity: Option<&UserIdentity>,
+        mut normalized_blackboard: Option<HashMap<String, serde_json::Value>>,
+        charge: &mut StartCharge,
+    ) -> Result<StartedWorkflowExecution> {
         // Step 1: Load workflow from repository
         let workflow = self
             .resolve_workflow(tenant_id, &request.workflow_id, request.version.as_deref())
@@ -1143,6 +1220,7 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
             })
             .await
             .context("Failed to start workflow execution in Temporal")?;
+        charge.keep();
         tracing::info!(
             tenant_id = %tenant_id.as_str(),
             execution_id = %execution_id.0,

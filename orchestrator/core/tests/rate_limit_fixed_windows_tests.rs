@@ -283,6 +283,74 @@ async fn a_refusals_retry_after_is_the_time_to_the_windows_close() {
     db.remove().await;
 }
 
+/// A charge is given back to the window it was made in, never to one opened
+/// since, and never below zero (zaru ITEM-1895).
+#[tokio::test]
+async fn a_charge_is_given_back_to_the_window_it_was_made_in() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let enforcer = PostgresWindowEnforcer::new(db.pool.clone());
+    let policy = policy(&[(RateLimitBucket::Hourly, 10), (RateLimitBucket::Daily, 10)]);
+    let charged_at = Utc::now() - Duration::minutes(50);
+    let day = charged_at - Duration::hours(2);
+    let before = charged_at - Duration::minutes(20);
+    let since = charged_at + Duration::minutes(45);
+    row(&db.pool, RateLimitBucket::Daily, day, 5).await;
+    row(&db.pool, RateLimitBucket::Hourly, before, 1).await;
+    row(&db.pool, RateLimitBucket::Hourly, since, 4).await;
+
+    for _ in 0..2 {
+        enforcer
+            .give_back(&scope(), &policy, 1, charged_at)
+            .await
+            .expect("the charge is given back");
+    }
+
+    let counts = |rows: Vec<(DateTime<Utc>, i64)>| rows.iter().map(|r| r.1).collect::<Vec<_>>();
+    assert_eq!(
+        counts(rows_in(&db.pool, RateLimitBucket::Hourly).await),
+        [0, 4]
+    );
+    assert_eq!(counts(rows_in(&db.pool, RateLimitBucket::Daily).await), [3]);
+
+    db.remove().await;
+}
+
+/// With several windows full, nothing is admitted until the last of them
+/// closes, so that is the one a refusal names (zaru ITEM-1895).
+#[tokio::test]
+async fn a_refusal_names_the_full_window_that_closes_last() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let enforcer = PostgresWindowEnforcer::new(db.pool.clone());
+    let opened = Utc::now() - Duration::minutes(10);
+    let full = [
+        RateLimitBucket::Hourly,
+        RateLimitBucket::Daily,
+        RateLimitBucket::Weekly,
+        RateLimitBucket::Monthly,
+    ];
+    for bucket in full {
+        row(&db.pool, bucket, opened, 3).await;
+    }
+    // The windows are held in a map, whose order changes from one to the next.
+    for _ in 0..20 {
+        let refusal = enforcer
+            .check_and_increment(&scope(), &policy(&full.map(|bucket| (bucket, 3))), 1)
+            .await
+            .expect_err("every window is full");
+        assert_eq!(refusal.bucket, RateLimitBucket::Monthly);
+        assert!(
+            refusal.retry_after_seconds > RateLimitBucket::Weekly.window_seconds(),
+            "{refusal:?}"
+        );
+    }
+
+    db.remove().await;
+}
+
 #[tokio::test]
 async fn the_cleanup_keeps_every_open_window_and_deletes_closed_ones() {
     let Some(db) = TestDb::create().await else {

@@ -266,6 +266,18 @@ pub trait RateLimitEnforcer: Send + Sync {
         cost: u64,
     ) -> Result<RateLimitDecision, RateLimitError>;
 
+    /// Take back a charge of `cost` that [`Self::check_and_increment`] made
+    /// at `charged_at`, because what it paid for never began. It leaves each
+    /// stored window it was made in, and no window opened since. The
+    /// per-minute window keeps it: that one limits how often a caller tries.
+    async fn give_back(
+        &self,
+        scope: &RateLimitScope,
+        policy: &RateLimitPolicy,
+        cost: u64,
+        charged_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), RateLimitError>;
+
     async fn remaining(
         &self,
         scope: &RateLimitScope,
@@ -540,6 +552,16 @@ pub(crate) mod test_support {
                 retry_after_seconds: Some(42),
                 remaining: HashMap::from([(RateLimitBucket::PerMinute, 0)]),
             })
+        }
+
+        async fn give_back(
+            &self,
+            _scope: &RateLimitScope,
+            _policy: &RateLimitPolicy,
+            _cost: u64,
+            _charged_at: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), RateLimitError> {
+            Ok(())
         }
 
         async fn remaining(

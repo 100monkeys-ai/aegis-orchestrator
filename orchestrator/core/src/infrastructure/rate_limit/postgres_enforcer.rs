@@ -222,9 +222,10 @@ impl PostgresWindowEnforcer {
     /// window only if all of them admit it, and in none otherwise; a charge
     /// with no open window opens one at the charge's time.
     ///
-    /// Returns remaining quota per bucket on success, or the first window
-    /// that refused (its remaining count before this charge and the seconds
-    /// until it closes) on failure. A charge larger than the limit of a
+    /// Returns remaining quota per bucket on success. On failure it returns
+    /// the refusing window that closes last, since nothing is admitted before
+    /// that: its remaining count before this charge and the seconds until it
+    /// closes. A charge larger than the limit of a
     /// bucket with no open window is refused with the full window: the close
     /// of the window it would have opened.
     pub async fn check_and_increment(
@@ -261,6 +262,7 @@ impl PostgresWindowEnforcer {
 
         let now = Self::now();
         let mut opened = Vec::with_capacity(windows.len());
+        let mut refused: Option<WindowRefusal> = None;
         for (bucket, window) in &windows {
             let open = Self::open_window(&mut *tx, key, &resource_type, bucket, now)
                 .await
@@ -268,18 +270,23 @@ impl PostgresWindowEnforcer {
             let (used, opened_at) = open.map_or((0, now), |w| (w.count, w.opened_at));
             let after = used.saturating_add(cost);
             if after > window.limit {
-                // Nothing was written; dropping the transaction releases the lock.
-                return Err(WindowRefusal {
-                    bucket: **bucket,
-                    remaining: window.limit.saturating_sub(used),
-                    retry_after_seconds: Self::seconds_until(
-                        now,
-                        Self::window_close(opened_at, bucket),
-                    ),
-                });
+                let retry_after_seconds =
+                    Self::seconds_until(now, Self::window_close(opened_at, bucket));
+                if refused.is_none_or(|r| r.retry_after_seconds < retry_after_seconds) {
+                    refused = Some(WindowRefusal {
+                        bucket: **bucket,
+                        remaining: window.limit.saturating_sub(used),
+                        retry_after_seconds,
+                    });
+                }
+                continue;
             }
             remaining.insert(**bucket, window.limit - after);
             opened.push((**bucket, opened_at));
+        }
+        if let Some(refusal) = refused {
+            // Nothing was written; dropping the transaction releases the lock.
+            return Err(refusal);
         }
 
         for (bucket, opened_at) in &opened {
@@ -290,6 +297,46 @@ impl PostgresWindowEnforcer {
         tx.commit().await.map_err(storage_failed)?;
 
         Ok(remaining)
+    }
+
+    /// Take `cost` back out of the windows a charge made at `charged_at`
+    /// counted in: of each stored bucket, the one open at that time. A window
+    /// opened since is left as it is, and so is one already deleted.
+    pub async fn give_back(
+        &self,
+        scope: &RateLimitScope,
+        policy: &RateLimitPolicy,
+        cost: u64,
+        charged_at: DateTime<Utc>,
+    ) -> Result<(), RateLimitError> {
+        let (scope_type, scope_id) = Self::scope_parts(scope);
+        let resource_type = Self::resource_type_str(&policy.resource_type);
+        let storage_failed = |e: sqlx::Error| RateLimitError::StorageError(e.to_string());
+        let mut tx = self
+            .locked_transaction((scope_type, &scope_id), &resource_type)
+            .await
+            .map_err(storage_failed)?;
+        for bucket in policy.windows.keys() {
+            sqlx::query(
+                r#"
+                UPDATE rate_limit_counters
+                SET counter = GREATEST(counter - $5, 0), updated_at = NOW()
+                WHERE scope_type = $1 AND scope_id = $2 AND resource_type = $3
+                  AND bucket = $4 AND window_start >= $6 AND window_start <= $7
+                "#,
+            )
+            .bind(scope_type)
+            .bind(&scope_id)
+            .bind(&resource_type)
+            .bind(Self::bucket_str(bucket))
+            .bind(cost as i64)
+            .bind(Self::open_window_bound(charged_at, bucket))
+            .bind(charged_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_failed)?;
+        }
+        tx.commit().await.map_err(storage_failed)
     }
 
     /// Store one report of usage already spent elsewhere: each `(policy,

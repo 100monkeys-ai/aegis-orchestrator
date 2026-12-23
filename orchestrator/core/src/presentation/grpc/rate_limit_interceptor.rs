@@ -348,6 +348,16 @@ mod tests {
             Ok(allow_all_decision())
         }
 
+        async fn give_back(
+            &self,
+            _scope: &RateLimitScope,
+            _policy: &crate::domain::rate_limit::RateLimitPolicy,
+            _cost: u64,
+            _charged_at: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), RateLimitError> {
+            Ok(())
+        }
+
         async fn remaining(
             &self,
             _scope: &RateLimitScope,

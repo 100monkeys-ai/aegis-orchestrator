@@ -194,6 +194,20 @@ impl RateLimitEnforcer for CompositeRateLimitEnforcer {
         Ok(decision)
     }
 
+    /// Gives back the stored half; the in-memory per-minute bucket refills
+    /// by itself within the minute.
+    async fn give_back(
+        &self,
+        scope: &RateLimitScope,
+        policy: &RateLimitPolicy,
+        cost: u64,
+        charged_at: chrono::DateTime<Utc>,
+    ) -> Result<(), RateLimitError> {
+        self.postgres
+            .give_back(scope, policy, cost, charged_at)
+            .await
+    }
+
     async fn remaining(
         &self,
         scope: &RateLimitScope,
