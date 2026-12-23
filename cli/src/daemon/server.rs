@@ -6117,34 +6117,36 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
 
     info!(address = %addr, "Daemon listening");
 
-    // Each request carries its socket peer (`ConnectInfo`): the token
-    // exchange keys its refusals on the address core can trust.
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .context("HTTP server failed")?;
-
-    info!("Daemon shutting down");
     // ADR-152 D5.9: a cluster node drains. The HTTP listener is closed, so
     // readiness fails and no request reaches it; the membership says
     // draining; no new execution starts here; the runs it supervises get
     // the drain time, and the rest end `node_drained` (retryable). Then its
     // duties are released for a peer to take.
-    if let Some(joined) = joined_cluster.as_ref() {
-        joined.membership.start_drain();
-        let timeout = std::time::Duration::from_secs(
-            config
-                .spec
-                .cluster
-                .as_ref()
-                .map(|c| c.membership.drain_timeout_secs)
-                .unwrap_or(25),
-        );
-        execution_service.drain(timeout).await;
-    }
+    let stop_time = std::time::Duration::from_secs(
+        config
+            .spec
+            .cluster
+            .as_ref()
+            .map(|c| c.membership.drain_timeout_secs)
+            .unwrap_or(25),
+    );
+    let (joined, executions) = (joined_cluster.as_ref(), &execution_service);
+    crate::daemon::stop::serve_until_stopped(
+        listener,
+        app,
+        shutdown_signal(),
+        stop_time,
+        |share| async move {
+            if let Some(joined) = joined {
+                joined.membership.start_drain();
+                executions.drain(share).await;
+            }
+        },
+    )
+    .await
+    .context("HTTP server failed")?;
+
+    info!("Daemon shutting down");
     // What the write-back queues hold goes to storage before the leases it
     // is held under lapse with this process.
     if let Some(write_back) = write_back_queues.as_ref() {
