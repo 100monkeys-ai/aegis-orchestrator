@@ -161,6 +161,37 @@ async fn a_host_of_an_apply_is_claimed_once_and_a_lost_claim_is_never_run_again(
     db.remove().await;
 }
 
+/// A plan reads this: the hosts of applies of one version, and of no other
+/// version, state or tenant.
+#[tokio::test]
+async fn the_approved_hosts_are_those_of_exactly_one_version() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let store = PgHostApplyStore::new(db.pool.clone());
+    let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let other = TenantId::new("t-0b7d1c2e-0000-4000-8000-000000000001").unwrap();
+    // Two applies of version 3 on one host, and one of version 4 on another.
+    for _ in 0..2 {
+        store.open(&row(Uuid::new_v4(), n(5))).await.unwrap();
+    }
+    let mut next = row(Uuid::new_v4(), n(5));
+    (next.host, next.version) = ("host-b".into(), 4);
+    store.open(&next).await.unwrap();
+
+    for (tenant, name, version, hosts) in [
+        (&tenant, "motd", 3, vec!["host-a"]),
+        (&tenant, "motd", 4, vec!["host-b"]),
+        (&tenant, "motd", 5, vec![]),
+        (&tenant, "web", 3, vec![]),
+        (&other, "motd", 3, vec![]),
+    ] {
+        let approved = store.approved_hosts(tenant, name, version).await.unwrap();
+        assert_eq!(approved, hosts, "{name} {version}");
+    }
+    db.remove().await;
+}
+
 #[tokio::test]
 async fn a_retry_reopens_a_failed_host_and_never_an_applied_one() {
     let Some(db) = TestDb::create().await else {

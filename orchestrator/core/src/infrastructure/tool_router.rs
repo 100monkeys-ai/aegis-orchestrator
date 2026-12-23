@@ -287,7 +287,7 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.host_state.get", "Returns a HostState by name: its active version, target and manifest.").skip_judge(),
     BuiltinToolDefinition::new("aegis.host_state.list", "Lists the tenant's active HostStates.").skip_judge(),
     BuiltinToolDefinition::new("aegis.host_state.validate", "Checks a HostState manifest (manifest_yaml) and reports every problem, registering nothing.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.host_state.plan", "Plans a HostState by name: each target edge reports, per resource, what it would change, and changes nothing.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.host_state.plan", "Plans a HostState by name: each target edge reports, per resource, what it would change, and changes nothing. Until you approve an apply of this version for a host, its commands are not sent there and are answered as not checked.").skip_judge(),
     BuiltinToolDefinition::new("aegis.host_state.apply", "Applies a HostState by name: each target edge, one at a time, converges to it and reports per resource ok, changed or failed. Stops at the first edge that fails. Waits for your approval.").requires_approval(),
     BuiltinToolDefinition::new("aegis.host_state.archive", "Archives a HostState by name; its history is kept."),
     BuiltinToolDefinition::new("aegis.provider_state.list", "Lists the workspace's active ProviderStates: declared objects at a provider (Cloudflare DNS records and load balancers, or any provider registered on an MCP server).").skip_judge(),

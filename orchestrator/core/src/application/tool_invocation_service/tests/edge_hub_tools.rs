@@ -188,25 +188,49 @@ impl EdgeGroupRepository for Groups {
     }
 }
 
-struct NoStates;
+/// The host states, in memory; the newest version of a name is its active one.
+#[derive(Default)]
+struct States(parking_lot::Mutex<Vec<HostState>>);
 
 #[async_trait]
-impl HostStateRepository for NoStates {
+impl HostStateRepository for States {
     async fn save_version(
         &self,
-        _: &TenantId,
-        _: &str,
-        _: &HostStateManifest,
-        _: &str,
+        tenant: &TenantId,
+        yaml: &str,
+        manifest: &HostStateManifest,
+        by: &str,
     ) -> Result<HostState, RepositoryError> {
-        Err(RepositoryError::Database("not exercised".into()))
+        let mut states = self.0.lock();
+        let name = manifest.metadata.name.clone();
+        let earlier = states
+            .iter()
+            .filter(|s| &s.tenant_id == tenant && s.name == name)
+            .count();
+        let state = HostState {
+            id: uuid::Uuid::new_v4(),
+            tenant_id: tenant.clone(),
+            name,
+            version: earlier as i32 + 1,
+            status: crate::domain::host_state::HostStateStatus::Active,
+            manifest_yaml: yaml.to_string(),
+            manifest: manifest.clone(),
+            created_by: by.to_string(),
+            created_at: chrono::Utc::now(),
+        };
+        states.push(state.clone());
+        Ok(state)
     }
     async fn get_active(
         &self,
-        _: &TenantId,
-        _: &str,
+        tenant: &TenantId,
+        name: &str,
     ) -> Result<Option<HostState>, RepositoryError> {
-        Ok(None)
+        let states = self.0.lock();
+        let mut newest = states.iter().rev();
+        Ok(newest
+            .find(|s| &s.tenant_id == tenant && s.name == name)
+            .cloned())
     }
     async fn list_active(&self, _: &TenantId) -> Result<Vec<HostState>, RepositoryError> {
         Ok(vec![])
@@ -302,8 +326,12 @@ fn world_with(
             Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
         ),
     );
-    let host_states =
-        HostStateService::new(Arc::new(NoStates), resolver, dispatcher, Some(secrets));
+    let host_states = HostStateService::new(
+        Arc::new(States::default()),
+        resolver,
+        dispatcher,
+        Some(secrets),
+    );
     let host_states = Arc::new(match own {
         Some(node) => host_states.with_own_host(node),
         None => host_states,
@@ -955,6 +983,91 @@ async fn a_workflow_step_on_this_nodes_own_host_is_refused_for_placement_before_
     );
     drop(guard);
     assert!(seen.await.unwrap().is_empty(), "nothing reached the host");
+}
+
+/// A plan is not gated, so every way to ask for one sends a host the same: a
+/// person's call (over MCP, or over REST, whose route takes a sealed call of
+/// this tool), a workflow's step, and the step of a run a schedule started.
+/// None sends a command of a version nobody approved, and each says which.
+#[tokio::test]
+async fn every_way_to_plan_sends_no_command_of_a_version_not_approved() {
+    let w = world();
+    let a = tenant(ALICE);
+    let host = edge(&a, &[]);
+    w.edges.upsert(&host).await.unwrap();
+    let (guard, seen) = hub(&w, host.node_id, |_, args| {
+        let motd = json!({ "id": "motd", "kind": "file", "status": "ok", "diff": "in place" });
+        json!({ "check": args["check"], "changed": 0, "failed": 0, "resources": [motd] })
+    });
+    let manifest = format!(
+        "apiVersion: 100monkeys.ai/v1\nkind: HostState\nmetadata: {{ name: motd }}\nspec:\n  \
+         target: {{ Node: {} }}\n  resources:\n    \
+         - {{ id: motd, kind: file, path: /etc/motd, content: hi }}\n    \
+         - {{ id: look, kind: command, run: [touch, /run-a], unless: [guard-a] }}\n",
+        host.node_id
+    );
+    let id = identity(ALICE);
+    let tool = |name: &'static str, mut args: Value| {
+        let (w, id) = (&w, &id);
+        async move {
+            let run = ExecutionId::new();
+            let answer = w
+                .service
+                .invoke_aegis_host_state_tool(name, &mut args, run, Some(id), &scope(ALICE))
+                .await;
+            match answer {
+                Ok(ToolInvocationResult::Direct(v)) => v,
+                other => panic!("{name} answered {other:?}"),
+            }
+        }
+    };
+    let saved = tool(
+        "aegis.host_state.create",
+        json!({ "manifest_yaml": manifest }),
+    )
+    .await;
+    assert_eq!(saved["host_state"]["version"], 1, "{saved}");
+
+    let args = json!({ "name": "motd" });
+    let mut answers = vec![tool("aegis.host_state.plan", args.clone()).await];
+    let step = run_of(&w, ALICE).await;
+    let scheduled = run_of(&w, ALICE).await;
+    let mut run = w
+        .runs
+        .find_by_id_for_tenant(&a, ExecutionId(scheduled))
+        .await
+        .unwrap()
+        .unwrap();
+    run.security_context_name = crate::domain::schedule::SCHEDULED_RUN_SECURITY_CONTEXT.to_string();
+    w.runs.save_for_tenant(&a, &run).await.unwrap();
+    for run in [step, scheduled] {
+        let answer = w
+            .service
+            .run_host_action(&a, run, None, "host_state_plan", &args.to_string())
+            .await;
+        assert!(answer.ok, "{:?} {}", answer.sentence, answer.result);
+        answers.push(answer.result);
+    }
+
+    drop(guard);
+    let sent = seen.await.unwrap();
+    assert_eq!(sent.len(), 3);
+    for (tool, _, args) in &sent {
+        assert_eq!(tool, "host.apply");
+        assert_eq!(args["check"], true);
+        let resources = args["state"]["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 1, "{args}");
+        assert_eq!(resources[0]["id"], "motd", "{args}");
+    }
+    for answer in &answers {
+        let look = &answer["hosts"][0]["report"]["resources"][1];
+        assert_eq!(look["id"], "look", "{answer}");
+        let diff = look["diff"].as_str().unwrap_or_default();
+        assert!(
+            diff.starts_with("not checked: this version is not approved yet"),
+            "{answer}"
+        );
+    }
 }
 
 /// The approval wait is the workflow's, not the call's (ADR-126 D2): a

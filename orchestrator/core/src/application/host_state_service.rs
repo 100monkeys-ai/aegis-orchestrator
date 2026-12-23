@@ -142,11 +142,63 @@ pub struct HostStateRun {
     /// Edges that reported a change (or would, in check mode).
     pub changed_hosts: usize,
     pub failed_hosts: usize,
+    /// Hosts whose plan left resources out because this version is not
+    /// approved for them; each report names them as `not_checked`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub not_checked_hosts: usize,
     /// The apply's id, in an apply split by host: a retry under the same
     /// idempotency key is the same apply, and re-runs only the hosts that
     /// did not apply.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub apply_id: Option<String>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// What a run sends each host. An apply sends the whole state. A plan sends
+/// the whole state to the hosts an apply of this version was approved for,
+/// and to any other host the state without the programs it names.
+struct SentState {
+    whole: Value,
+    /// The state without its programs, and what the answer says of each;
+    /// none when the state names none, or the run is an apply.
+    without: Option<(Value, Vec<(usize, Value)>)>,
+    approved: Vec<String>,
+}
+
+impl SentState {
+    /// What `host` is not sent, and what it is sent instead.
+    fn held(&self, host: &str) -> Option<&(Value, Vec<(usize, Value)>)> {
+        self.without
+            .as_ref()
+            .filter(|_| !self.approved.iter().any(|h| h == host))
+    }
+
+    fn for_host(&self, host: &str) -> &Value {
+        self.held(host).map_or(&self.whole, |(state, _)| state)
+    }
+
+    /// `run` with each resource its host was not sent in its place in the
+    /// state's order.
+    fn answered(&self, mut run: HostRun) -> HostRun {
+        let Some((_, held)) = self.held(&run.node_id) else {
+            return run;
+        };
+        if let Some(report) = run.report.as_mut().filter(|r| r.is_object()) {
+            let mut resources = match report["resources"].take() {
+                Value::Array(resources) => resources,
+                _ => Vec::new(),
+            };
+            for (i, resource) in held {
+                resources.insert((*i).min(resources.len()), resource.clone());
+            }
+            report["resources"] = Value::Array(resources);
+            report["not_checked"] = held.len().into();
+        }
+        run
+    }
 }
 
 /// Where an apply split by host keeps its rows, and which member this is.
@@ -501,26 +553,37 @@ impl HostStateService {
                 ResolvedHost::Daemon(_) => None,
             })
             .collect();
+        let sent = self.sent_state(tenant, &state, state_arg, check).await?;
 
         let mut fleet_command_id = None;
         let mut hosts = Vec::new();
         let mut skipped = Vec::new();
         if !daemons.is_empty() {
-            let fleet = self
-                .dispatch_fleet_with(
-                    tenant,
-                    daemons,
-                    "host.apply",
-                    serde_json::json!({ "state": state_arg, "check": check }),
-                    spec.security_context(),
-                    FleetMode::Sequential,
-                    failure.clone(),
-                    principal,
-                )
-                .await?;
-            fleet_command_id.get_or_insert(fleet.fleet_command_id);
-            hosts.extend(fleet.hosts);
-            skipped.extend(fleet.skipped);
+            let (whole, without): (Vec<NodeId>, Vec<NodeId>) = daemons
+                .into_iter()
+                .partition(|id| sent.held(&id.to_string()).is_none());
+            for nodes in [whole, without] {
+                let Some(first) = nodes.first() else {
+                    continue;
+                };
+                let state_arg = sent.for_host(&first.to_string());
+                let args = serde_json::json!({ "state": state_arg, "check": check });
+                let fleet = self
+                    .dispatch_fleet_with(
+                        tenant,
+                        nodes,
+                        "host.apply",
+                        args,
+                        spec.security_context(),
+                        FleetMode::Sequential,
+                        failure.clone(),
+                        principal,
+                    )
+                    .await?;
+                fleet_command_id.get_or_insert(fleet.fleet_command_id);
+                hosts.extend(fleet.hosts.into_iter().map(|h| sent.answered(h)));
+                skipped.extend(fleet.skipped);
+            }
         }
         for spoke in spokes {
             if !check && hosts.iter().any(|h: &HostRun| !h.ok) {
@@ -548,7 +611,7 @@ impl HostStateService {
                 }
             };
             let args = serde_json::json!({
-                "state": state_arg,
+                "state": sent.for_host(&spoke.id.to_string()),
                 "check": check,
                 "spoke": spoke_access(&spoke, &key),
             });
@@ -567,9 +630,11 @@ impl HostStateService {
             fleet_command_id.get_or_insert(fleet.fleet_command_id);
             // The host is the spoke; its hub is named in the report's
             // `ssh_session`.
-            hosts.extend(fleet.hosts.into_iter().map(|h| HostRun {
-                node_id: spoke.id.to_string(),
-                ..h
+            hosts.extend(fleet.hosts.into_iter().map(|h| {
+                sent.answered(HostRun {
+                    node_id: spoke.id.to_string(),
+                    ..h
+                })
             }));
             skipped.extend(
                 fleet
@@ -598,6 +663,33 @@ impl HostStateService {
             hosts,
             skipped,
         ))
+    }
+
+    /// What a plan (`check`) or an apply of `state`, rendered as `whole`,
+    /// sends each host. A node that keeps no applies knows of no approval.
+    async fn sent_state(
+        &self,
+        tenant: &TenantId,
+        state: &HostState,
+        whole: Value,
+        check: bool,
+    ) -> Result<SentState, HostStateError> {
+        let without = check
+            .then(|| crate::domain::host_state::without_programs(&whole))
+            .filter(|(_, held)| !held.is_empty());
+        let approved = match (&self.handoff, &without) {
+            (Some(h), Some(_)) => h
+                .store
+                .approved_hosts(tenant, &state.name, state.version)
+                .await
+                .map_err(|e| HostStateError::Unavailable(e.to_string()))?,
+            _ => Vec::new(),
+        };
+        Ok(SentState {
+            whole,
+            without,
+            approved,
+        })
     }
 
     /// Apply the active version of `name`, split by host (ADR-157 D6,
@@ -1588,6 +1680,11 @@ fn summarise(
         })
         .count();
     let failed_hosts = hosts.iter().filter(|h| !h.ok).count();
+    let not_checked_hosts = hosts
+        .iter()
+        .filter_map(|h| h.report.as_ref())
+        .filter(|r| r.get("not_checked").is_some())
+        .count();
     HostStateRun {
         name: state.name.clone(),
         version: state.version,
@@ -1597,6 +1694,7 @@ fn summarise(
         skipped,
         changed_hosts,
         failed_hosts,
+        not_checked_hosts,
         apply_id: None,
     }
 }
@@ -1604,6 +1702,8 @@ fn summarise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod plan_tests;
 
     #[test]
     fn an_attestation_travels_in_the_payload_with_no_user_token() {

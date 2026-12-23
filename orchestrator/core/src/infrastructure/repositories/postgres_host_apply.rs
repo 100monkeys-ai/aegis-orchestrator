@@ -210,6 +210,23 @@ impl HostApplyStore for PgHostApplyStore {
         .transpose()
     }
 
+    async fn approved_hosts(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        version: i32,
+    ) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT host FROM host_state_host_applies \
+             WHERE tenant_id = $1 AND state_name = $2 AND version = $3 ORDER BY host",
+        )
+        .bind(tenant.as_str())
+        .bind(name)
+        .bind(version)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     async fn applied_versions(
         &self,
         tenant: &TenantId,

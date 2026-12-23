@@ -122,6 +122,75 @@ impl SecretRef {
     }
 }
 
+/// The kinds a host checks with its own programs or by reading a file, and
+/// starts nothing the state names. A plan sends every other kind only once
+/// an apply of its version was approved for the host, so a kind is added
+/// here or its plan waits for that approval.
+const CHECKED_BY_THE_HOST: &[&str] = &[
+    "file",
+    "directory",
+    "package",
+    "service",
+    "user",
+    "group",
+    "sysctl",
+    "firewall",
+    "pod",
+    "certificate",
+];
+
+/// What a plan answers for a resource it did not send.
+pub const NOT_CHECKED: &str = "not checked: this version is not approved yet";
+
+/// Whether checking the rendered resource `r` starts a program the state
+/// names: a kind that is one, or a name the host's own programs would read
+/// as an option (a fact is rendered on the host, so it may become one).
+fn check_starts_a_program(r: &Value) -> bool {
+    let kind = str_field(r, "kind").unwrap_or("");
+    let mut names = ["name", "user", "owner", "group"]
+        .iter()
+        .filter_map(|k| str_field(r, k));
+    !CHECKED_BY_THE_HOST.contains(&kind)
+        || names.any(|v| v.starts_with('-') || v.starts_with("((facts."))
+}
+
+/// The rendered `state` as a plan sends it to a host its version is not
+/// approved for: without the resources whose check starts a program it
+/// names. Those come back with their places in the state's order, each as
+/// the plan's answer reports it.
+pub fn without_programs(state: &Value) -> (Value, Vec<(usize, Value)>) {
+    let mut sent = Vec::new();
+    let mut held = Vec::new();
+    let resources = state.get("resources").and_then(Value::as_array);
+    for (i, r) in resources.into_iter().flatten().enumerate() {
+        if !check_starts_a_program(r) {
+            sent.push(r.clone());
+            continue;
+        }
+        let would = match r.get("run") {
+            Some(Value::String(line)) => Some(line.clone()),
+            Some(Value::Array(argv)) => {
+                let words: Vec<&str> = argv.iter().filter_map(Value::as_str).collect();
+                Some(words.join(" "))
+            }
+            _ => None,
+        };
+        let diff = match would {
+            Some(run) => format!("{NOT_CHECKED}; an apply would run {run}"),
+            None => NOT_CHECKED.to_string(),
+        };
+        held.push((
+            i,
+            serde_json::json!({
+                "id": r["id"], "kind": r["kind"], "status": "not_checked", "diff": diff,
+            }),
+        ));
+    }
+    let mut state = state.clone();
+    state["resources"] = Value::Array(sent);
+    (state, held)
+}
+
 /// `((secret.NAME))` and `((vars.NAME))`, spaces allowed inside the parens.
 fn placeholders(s: &str) -> Vec<(std::ops::Range<usize>, &str, &str)> {
     let mut out = Vec::new();

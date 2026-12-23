@@ -194,6 +194,14 @@ pub trait HostApplyStore: Send + Sync {
         error: Option<String>,
     ) -> anyhow::Result<()>;
     async fn get(&self, apply_id: Uuid, host: &str) -> anyhow::Result<Option<HostApply>>;
+    /// The hosts an apply of exactly `version` of `name` was opened for. An
+    /// apply opens a host's row only after its approval.
+    async fn approved_hosts(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        version: i32,
+    ) -> anyhow::Result<Vec<String>>;
     /// The version of `name` each host last applied.
     async fn applied_versions(
         &self,
@@ -347,6 +355,20 @@ impl HostApplyStore for InMemoryHostApplyStore {
             .iter()
             .find(|(r, _)| r.apply_id == apply_id && r.host == host)
             .map(|(r, _)| r.clone()))
+    }
+
+    async fn approved_hosts(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        version: i32,
+    ) -> anyhow::Result<Vec<String>> {
+        let s = self.inner.lock();
+        let rows = s.rows.iter().map(|(r, _)| r);
+        Ok(rows
+            .filter(|r| &r.tenant_id == tenant && r.state_name == name && r.version == version)
+            .map(|r| r.host.clone())
+            .collect())
     }
 
     async fn applied_versions(
