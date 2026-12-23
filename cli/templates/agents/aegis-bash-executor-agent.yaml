@@ -118,8 +118,6 @@ spec:
     - cmd.run
 
   security:
-    network:
-      mode: none
     filesystem:
       read:
         - /workspace

@@ -135,8 +135,6 @@ spec:
     - fs.read
 
   security:
-    network:
-      mode: none
     filesystem:
       read:
         - /workspace

@@ -138,8 +138,6 @@ spec:
     instruction: Save the data to /workspace/data.csv and the chart to /workspace/out/chart.png.
     prompt_template: "{{instruction}} Then read /workspace/data.csv again. {{input}}"
   security:
-    network:
-      mode: none
     filesystem:
       read: []
       write: ["/workspace"]

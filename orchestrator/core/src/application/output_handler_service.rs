@@ -151,8 +151,8 @@ impl StandardOutputHandlerService {
     }
 
     /// Deliver a webhook handler (ADR-103 D2; zaru ITEM-1473). The URL's host
-    /// must be one the declaring agent lists in its manifest's network
-    /// allowlist, which denies by default (ADR-169 D1). Header secrets are
+    /// must be one the declaring agent admits in its manifest's network
+    /// policy, which denies by default (ADR-169 D1). Header secrets are
     /// read at delivery. Every refusal comes before any connection.
     #[allow(clippy::too_many_arguments)]
     async fn deliver_webhook_output(
@@ -167,10 +167,10 @@ impl StandardOutputHandlerService {
         tenant_id: &TenantId,
         workflow_execution_id: Option<uuid::Uuid>,
     ) -> anyhow::Result<Option<String>> {
-        let allowlist = self
-            .declaring_agent_allowlist(parent_execution_id, tenant_id)
+        let policy = self
+            .declaring_agent_network(parent_execution_id, tenant_id)
             .await?;
-        webhook_host_allowed(url, &allowlist)?;
+        webhook_host_allowed(url, &policy)?;
         let (headers, values) = self
             .resolve_header_secrets(headers, tenant_id, workflow_execution_id)
             .await?;
@@ -191,15 +191,15 @@ impl StandardOutputHandlerService {
         })
     }
 
-    /// The network allowlist of the agent whose execution produced the
-    /// output; empty when there is none, so nothing is allowed.
-    async fn declaring_agent_allowlist(
+    /// The network policy of the agent whose execution produced the output;
+    /// one that admits nothing when there is none.
+    async fn declaring_agent_network(
         &self,
         parent_execution_id: Option<&ExecutionId>,
         tenant_id: &TenantId,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> anyhow::Result<crate::domain::network_policy::NetworkPolicy> {
         let Some(parent) = parent_execution_id else {
-            return Ok(Vec::new());
+            return Ok(crate::domain::network_policy::NetworkPolicy::deny_all());
         };
         let execution = self
             .execution_service
@@ -217,7 +217,7 @@ impl StandardOutputHandlerService {
             .manifest
             .spec
             .security
-            .map(|security| security.network.allowlist)
+            .map(|security| security.network)
             .unwrap_or_default())
     }
 
@@ -308,10 +308,16 @@ impl StandardOutputHandlerService {
     }
 }
 
-/// Whether the webhook's host is one `allowlist` names (zaru ITEM-1473):
-/// an exact host, or `*.domain` for any subdomain of it (never the bare
-/// domain), compared without case. An empty allowlist allows nothing.
-pub(crate) fn webhook_host_allowed(url: &str, allowlist: &[String]) -> anyhow::Result<()> {
+/// Whether a rule of `policy` names the webhook's host, on its port and for
+/// its protocol (zaru ITEM-1473; ADR-169 D1): `https` under a `tls` rule or a
+/// terminated `http` one, `http` under a plain `http` rule. A policy with no
+/// such rule allows nothing. `any_public_host` names no host, and only a
+/// run's context may grant it, so it admits no webhook.
+pub(crate) fn webhook_host_allowed(
+    url: &str,
+    policy: &crate::domain::network_policy::NetworkPolicy,
+) -> anyhow::Result<()> {
+    use crate::domain::network_policy::{EgressTarget, Protocol, TlsMode};
     let shown = sanitize_url(url);
     let parsed =
         reqwest::Url::parse(url).map_err(|e| anyhow!("Webhook URL '{shown}' is not a URL: {e}"))?;
@@ -321,20 +327,23 @@ pub(crate) fn webhook_host_allowed(url: &str, allowlist: &[String]) -> anyhow::R
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_ascii_lowercase();
-    let patterns: Vec<String> = allowlist
-        .iter()
-        .map(|pattern| pattern.trim().to_ascii_lowercase())
-        .filter(|pattern| !pattern.is_empty())
-        .collect();
-    let policy = crate::domain::policy::NetworkPolicy::new(
-        crate::domain::policy::PolicyMode::Allow,
-        patterns,
-    );
-    if policy.allows(&host) {
+    let port = parsed.port_or_known_default().unwrap_or_default();
+    let encrypted = parsed.scheme() == "https";
+    let admitted = policy.egress.iter().any(|rule| {
+        let protocol = match rule.protocol {
+            Some(Protocol::Tls) => encrypted,
+            Some(Protocol::Http) => encrypted == (rule.tls == TlsMode::Terminate),
+            _ => false,
+        };
+        let named = matches!(&rule.target, EgressTarget::Host(pattern) if pattern.matches(&host));
+        named && protocol && rule.ports.contains(&port)
+    });
+    if admitted {
         Ok(())
     } else {
         Err(anyhow!(
-            "Webhook host '{host}' refused: the agent that declares this webhook does not list it in spec.security.network.allowlist, and a webhook is delivered only to a host its agent declares"
+            "Webhook host '{host}' refused: no egress rule of spec.security.network in the agent that declares this webhook names it on port {port} for {}, and a webhook is delivered only to a host its agent declares",
+            parsed.scheme()
         ))
     }
 }
@@ -1508,30 +1517,32 @@ mod tests {
         }
     }
 
-    // ── zaru ITEM-1473: the webhook's egress allowlist and header secrets ──
+    // ── zaru ITEM-1473: the webhook's egress policy and header secrets ──
     //
     // ADR-103 D2 (CLAUSE-857): a webhook is POSTed only to a URL the
     // tenant's egress policy allows, refused at dispatch otherwise. That
-    // policy is the declaring agent's manifest network allowlist, deny by
+    // policy is the declaring agent's manifest network policy, deny by
     // default (ADR-169 D1 rule 1; practice triage batch 0 §2.13). A header's
     // `${secret:PATH#FIELD}` is read from the run's workspace secrets at
     // delivery, only for a run its owner or an admin started (Q-52), and
     // never logged. Red first: on trunk none of these is checked, so each
     // webhook below fails only on DNS (`.test` resolves nowhere), and no
-    // refusal names the allowlist or the secret.
+    // refusal names the policy or the secret.
 
     /// A service whose output handler's parent execution ran an agent
-    /// declaring `allowlist` (`None`: no `spec.security`).
+    /// admitting each of `allowlist` on 443 `tls` (`None`: no
+    /// `spec.security`).
     fn webhook_service(
         allowlist: Option<Vec<&str>>,
     ) -> (StandardOutputHandlerService, TenantId, ExecutionId) {
         let tenant = TenantId::from_string("u-test-tenant-12345").expect("valid tenant");
         let mut agent = test_agent("hook-declarer");
         agent.manifest.spec.security = allowlist.map(|hosts| {
-            serde_json::from_value(serde_json::json!({
-                "network": { "mode": "allow", "allowlist": hosts }
-            }))
-            .unwrap()
+            let egress: Vec<serde_json::Value> = hosts
+                .iter()
+                .map(|host| serde_json::json!({"host": host, "ports": [443], "protocol": "tls"}))
+                .collect();
+            serde_json::from_value(serde_json::json!({"network": {"egress": egress}})).unwrap()
         });
         let executions = Arc::new(CapturingExecutionService::new(tenant.clone()));
         *executions.agent_id.lock().unwrap() = Some(agent.id);
@@ -1582,14 +1593,42 @@ mod tests {
                 .await
                 .expect_err("an undeclared webhook host must be refused");
             assert!(
-                err.to_string().contains("allowlist"),
-                "allowlist {allowlist:?}, parent {parent}: refused for another reason: {err}"
+                err.to_string().contains("spec.security.network"),
+                "policy {allowlist:?}, parent {parent}: refused for another reason: {err}"
             );
         }
     }
 
+    /// A webhook is held to the whole rule, not to its host alone: the port
+    /// and the protocol too. `any_public_host` names no host, so it admits
+    /// no webhook.
+    #[test]
+    fn a_webhook_is_admitted_by_a_rule_naming_its_host_port_and_protocol() {
+        let policy: crate::domain::network_policy::NetworkPolicy =
+            serde_json::from_value(serde_json::json!({"egress": [
+                {"host": "hooks.allowed.test", "ports": [443], "protocol": "tls"},
+                {"host": "plain.allowed.test", "ports": [8080], "protocol": "http"},
+                {"any_public_host": true, "ports": [443]}
+            ]}))
+            .unwrap();
+        for url in [
+            "https://hooks.allowed.test/aegis",
+            "http://plain.allowed.test:8080/aegis",
+        ] {
+            assert!(webhook_host_allowed(url, &policy).is_ok(), "{url}");
+        }
+        for url in [
+            "https://hooks.allowed.test:8443/aegis",
+            "http://hooks.allowed.test:443/aegis",
+            "https://plain.allowed.test:8080/aegis",
+            "https://hooks.other.test/aegis",
+        ] {
+            assert!(webhook_host_allowed(url, &policy).is_err(), "{url}");
+        }
+    }
+
     #[tokio::test]
-    async fn a_host_the_agent_declares_passes_the_allowlist() {
+    async fn a_host_the_agent_declares_passes_its_policy() {
         for (allowlist, url) in [
             (
                 vec!["hooks.allowed.test"],
@@ -1614,8 +1653,8 @@ mod tests {
                 .await;
             if let Err(err) = result {
                 assert!(
-                    !err.to_string().contains("allowlist"),
-                    "{url} under {allowlist:?} was refused by the allowlist: {err}"
+                    !err.to_string().contains("spec.security.network"),
+                    "{url} under {allowlist:?} was refused by the policy: {err}"
                 );
             }
         }

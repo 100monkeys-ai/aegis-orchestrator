@@ -2629,6 +2629,22 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         );
     }
 
+    // AEGIS ADR-169 D10: every stored agent still naming `{mode, allowlist,
+    // denylist}` is rewritten to a network policy, each one logged with what
+    // it could not map.
+    if let Some(pool) = db_pool.as_ref() {
+        let rewritten =
+            aegis_orchestrator_core::infrastructure::repositories::agent_network_migration::run(
+                pool,
+            )
+            .await
+            .context("rewriting the stored agents' network blocks to network policies")?;
+        info!(
+            rewritten,
+            "Rewrote {rewritten} stored agent manifests' network blocks to network policies"
+        );
+    }
+
     // AEGIS ADR-137, Update of 2026-12-05, N6: once, every stored name of an
     // own server's tools is rewritten to its scope-suffixed family, one log
     // line per table naming how many were rewritten and how many left.

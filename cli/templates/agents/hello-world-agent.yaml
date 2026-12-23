@@ -64,10 +64,6 @@ spec:
             timeout_seconds: 60
 
   security:
-    network:
-      mode: "allow"
-      allowlist: []  # LLM routing is handled by the orchestrator — agents do not call LLM APIs directly
-
     filesystem:
       read:
         - "/workspace"

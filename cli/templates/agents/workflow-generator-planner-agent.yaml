@@ -154,8 +154,6 @@ spec:
     - aegis.tools.search
 
   security:
-    network:
-      mode: none
     filesystem:
       read: []
       write: []

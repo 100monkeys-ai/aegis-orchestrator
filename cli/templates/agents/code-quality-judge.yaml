@@ -153,9 +153,6 @@ spec:
                     minLength: 1
 
   security:
-    network:
-      mode: "none"   # Judges reason offline — no network access needed
-
     filesystem:
       read:
         - "/data/inputs"

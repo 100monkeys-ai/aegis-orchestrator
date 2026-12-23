@@ -16,8 +16,11 @@
 use aegis_orchestrator_core::domain::agent::{
     Agent, AgentManifest, AgentSpec, AgentStatus, ContextItem, DeliveryCondition, DeliveryConfig,
     DeliveryDestination, DeliveryType, EmailConfig, ExecutionMode, ExecutionStrategy,
-    FilesystemPolicy, ManifestMetadata, NetworkPolicy, ResourceLimits, RuntimeConfig, RuntimeType,
-    SecurityConfig, TaskConfig, ValidatorSpec, VolumeSpec, WebhookConfig,
+    FilesystemPolicy, ManifestMetadata, ResourceLimits, RuntimeConfig, RuntimeType, SecurityConfig,
+    TaskConfig, ValidatorSpec, VolumeSpec, WebhookConfig,
+};
+use aegis_orchestrator_core::domain::network_policy::{
+    EgressTarget, HostPattern, NetworkPolicy, Protocol,
 };
 use aegis_orchestrator_core::domain::schedule::DefaultSchedule;
 use aegis_orchestrator_core::domain::shared_kernel::{AgentId, ImagePullPolicy};
@@ -397,9 +400,57 @@ fn runtime_config_custom_image_must_be_fully_qualified() {
 
 #[test]
 fn security_config_network_defaults() {
-    let np = NetworkPolicy::default();
-    assert!(np.allowlist.is_empty());
-    assert!(np.denylist.is_empty());
+    // AEGIS ADR-169 D1 rule 1: no `network` block is no egress.
+    let sec: SecurityConfig =
+        serde_yaml::from_str("filesystem: {}\nresources: {}\n").expect("no network block reads");
+    assert_eq!(sec.network, NetworkPolicy::deny_all());
+    assert!(NetworkPolicy::default().is_empty());
+}
+
+/// AEGIS ADR-169 D10: the unenforced `{mode, allowlist, denylist}` is gone,
+/// and a manifest still naming it is refused, not read as something else.
+#[test]
+fn security_config_refuses_the_old_network_fields() {
+    for old in [
+        "network:\n  mode: none\n",
+        "network:\n  allowlist: [github.com]\n",
+        "network:\n  denylist: [github.com]\n",
+    ] {
+        let error = serde_yaml::from_str::<SecurityConfig>(old)
+            .expect_err("an old network field was read")
+            .to_string();
+        assert!(error.contains("unknown field"), "{error}");
+    }
+}
+
+/// An agent declares no services, so a peer rule of its own names none
+/// (AEGIS ADR-169, Update of 2026-12-19, item 3).
+#[test]
+fn an_agents_peer_rule_is_refused_naming_the_service() {
+    let manifest: AgentManifest = serde_yaml::from_str(
+        r#"
+apiVersion: 100monkeys.ai/v1
+kind: Agent
+metadata:
+  name: peer-reader
+  version: "1.0.0"
+spec:
+  runtime:
+    language: python
+    version: "3.11"
+  security:
+    network:
+      peers:
+        - service: postgres
+          ports: [5432]
+"#,
+    )
+    .expect("the manifest parses");
+    let refusal = manifest.validate().expect_err("the peer rule was accepted");
+    assert!(
+        refusal.starts_with("spec.security.network's peer rule names service 'postgres'"),
+        "{refusal}"
+    );
 }
 
 #[test]
@@ -413,16 +464,22 @@ fn security_config_filesystem_defaults() {
 #[test]
 fn security_config_with_custom_network() {
     let sec = SecurityConfig {
-        network: NetworkPolicy {
-            mode: "allow".to_string(),
-            allowlist: vec!["github.com".to_string(), "api.openai.com".to_string()],
-            denylist: vec![],
-        },
+        network: github_on_443(),
         filesystem: FilesystemPolicy::default(),
         resources: ResourceLimits::default(),
     };
-    assert_eq!(sec.network.allowlist.len(), 2);
-    assert_eq!(sec.network.mode, "allow");
+    assert_eq!(sec.network.egress.len(), 1);
+    assert_eq!(
+        sec.network.egress[0].target,
+        EgressTarget::Host(HostPattern::Exact("github.com".to_string()))
+    );
+    assert_eq!(sec.network.egress[0].ports, vec![443]);
+    assert_eq!(sec.network.egress[0].protocol, Some(Protocol::Tls));
+}
+
+fn github_on_443() -> NetworkPolicy {
+    serde_yaml::from_str("egress:\n  - host: github.com\n    ports: [443]\n    protocol: tls\n")
+        .expect("the policy reads")
 }
 
 #[test]
@@ -956,11 +1013,7 @@ fn execution_strategy_json_round_trip() {
 #[test]
 fn security_config_json_round_trip() {
     let original = SecurityConfig {
-        network: NetworkPolicy {
-            mode: "allow".to_string(),
-            allowlist: vec!["github.com".to_string()],
-            denylist: vec![],
-        },
+        network: github_on_443(),
         filesystem: FilesystemPolicy {
             read: vec!["/workspace".to_string()],
             write: vec!["/output".to_string()],
@@ -1088,9 +1141,10 @@ spec:
         target: stdout
   security:
     network:
-      mode: allow
-      allowlist:
-        - github.com
+      egress:
+        - host: github.com
+          ports: [443]
+          protocol: tls
     filesystem:
       read:
         - /workspace
@@ -1148,6 +1202,7 @@ spec:
     assert_eq!(manifest.spec.env.get("REVIEW_MODE").unwrap(), "strict");
 
     let sec = manifest.spec.security.as_ref().unwrap();
+    assert_eq!(sec.network, github_on_443());
     assert_eq!(sec.resources.cpu, 2000);
     assert_eq!(sec.resources.memory, "1Gi");
     assert_eq!(sec.resources.parse_timeout_seconds(), Some(600));

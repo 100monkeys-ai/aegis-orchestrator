@@ -216,8 +216,6 @@ spec:
     - aegis.workflow.validate
 
   security:
-    network:
-      mode: none
     filesystem:
       read: []
       write: []

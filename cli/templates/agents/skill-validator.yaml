@@ -37,8 +37,6 @@ spec:
     max_retries: 1
     llm_timeout_seconds: 600
   security:
-    network:
-      mode: "deny"
     filesystem:
       read: []
       write: []

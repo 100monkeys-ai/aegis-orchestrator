@@ -73,8 +73,6 @@ spec:
     - aegis.git.diff
 
   security:
-    network:
-      mode: "none"
     filesystem:
       read:
         - "/workspace"

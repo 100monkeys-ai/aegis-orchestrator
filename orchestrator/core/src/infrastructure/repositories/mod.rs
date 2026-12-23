@@ -48,6 +48,7 @@
 //! 3. **Error Mapping**: Infrastructure errors mapped to domain RepositoryError
 //! 4. **Connection Pooling**: Efficient database connection management
 
+pub mod agent_network_migration;
 pub mod former_names_migration;
 pub mod network_mode_migration;
 pub mod postgres_agent;

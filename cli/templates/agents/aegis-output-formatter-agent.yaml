@@ -59,8 +59,6 @@ spec:
   tools: []
 
   security:
-    network:
-      mode: none
     filesystem:
       read: []
       write: []

@@ -171,9 +171,10 @@ spec:
         min_score: 1.0
   security:
     network:
-      mode: allow
-      allowlist:
-        - "imap.gmail.com"
+      egress:
+        - host: imap.gmail.com
+          ports: [993]
+          protocol: tls
     filesystem:
       read:
         - /data
@@ -204,8 +205,8 @@ spec:
 
         // Check security
         let security = manifest.spec.security.as_ref().unwrap();
-        assert_eq!(security.network.mode, "allow");
-        assert_eq!(security.network.allowlist.len(), 1);
+        assert_eq!(security.network.egress.len(), 1);
+        assert_eq!(security.network.egress[0].ports, vec![993]);
         assert_eq!(security.resources.cpu, 1000);
     }
 

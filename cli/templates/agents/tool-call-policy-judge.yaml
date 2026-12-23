@@ -162,9 +162,6 @@ spec:
                     minLength: 1
 
   security:
-    network:
-      mode: "none"
-
     filesystem:
       read: []
       write: []

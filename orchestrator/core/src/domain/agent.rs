@@ -36,7 +36,8 @@
 //!     model: default   # alias resolved to a real model in aegis-config.yaml
 //!   security:
 //!     network:
-//!       allowlist: ["github.com"]
+//!       egress:
+//!         - { host: github.com, ports: [443], protocol: tls }
 //!   resources:
 //!     max_iterations: 5
 //!     timeout_seconds: 300
@@ -1153,28 +1154,18 @@ pub struct SmsConfig {
 /// Security configuration (renamed from PermissionsConfig to match spec)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
 pub struct SecurityConfig {
-    #[serde(default)]
-    pub network: NetworkPolicy,
+    /// What the agent's own processes may reach through the network layer:
+    /// hosts, ports and protocols. No block means no egress. The
+    /// orchestrator's tools are governed by their own policy, not this one.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::domain::network_policy::NetworkPolicy::is_empty"
+    )]
+    pub network: crate::domain::network_policy::NetworkPolicy,
     #[serde(default)]
     pub filesystem: FilesystemPolicy,
     #[serde(default)]
     pub resources: ResourceLimits,
-}
-
-/// Network access policy
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default, JsonSchema)]
-pub struct NetworkPolicy {
-    /// Policy mode: "allow" (allowlist) | "deny" (denylist) | "none"
-    #[serde(default = "default_network_mode")]
-    pub mode: String,
-
-    /// Allowed domains/IPs (for 'allow' mode)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowlist: Vec<String>,
-
-    /// Denied domains/IPs (for 'deny' mode)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub denylist: Vec<String>,
 }
 
 /// Filesystem access policy
@@ -1356,9 +1347,6 @@ fn default_isolation() -> String {
 fn default_model_alias() -> String {
     "default".to_string()
 }
-fn default_network_mode() -> String {
-    "allow".to_string()
-}
 
 fn default_image_pull_policy() -> ImagePullPolicy {
     ImagePullPolicy::IfNotPresent
@@ -1486,6 +1474,20 @@ impl AgentManifest {
             if let Some(refusal) = execution.outputs.iter().find_map(|output| output.refusal()) {
                 return Err(format!("spec.execution.outputs: {refusal}"));
             }
+        }
+
+        // An agent declares no services, so a peer rule names none (AEGIS
+        // ADR-169, Update of 2026-12-19, item 3).
+        if let Some(peer) = self
+            .spec
+            .security
+            .as_ref()
+            .and_then(|security| security.network.peers.first())
+        {
+            return Err(format!(
+                "spec.security.network's peer rule names service '{}', and an agent declares no services",
+                peer.service
+            ));
         }
 
         // The program an agent carries (AEGIS ADR-005 O7a).
@@ -2028,9 +2030,6 @@ spec:
         min_score: 0.85
         timeout_seconds: 60
   security:
-    network:
-      mode: block
-      allowlist: []
     filesystem:
       read: []
       write: []
