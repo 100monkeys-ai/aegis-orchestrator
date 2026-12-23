@@ -30,6 +30,9 @@ pub(super) const PROVIDER_STATE_TOOLS: [&str; 12] = [
 
 const NO_PROVIDER_STATES: &str = "Provider state is not available on this node.";
 
+const TEAM_REGISTRATION_REFUSED: &str =
+    "In a team's workspace only the team's owner or an admin can add, change or remove a provider registration.";
+
 fn state_view(s: &ProviderState) -> Value {
     json!({
         "name": s.name,
@@ -107,6 +110,40 @@ impl ToolInvocationService {
             Ok(body) => body,
             Err(sentence) => json!({ "tool": tool_name, "error": sentence }),
         }))
+    }
+
+    /// DEC-159 c3 (aegis-architecture ITEM-213): in a team's workspace a
+    /// provider registration is stored, replaced or removed only by an
+    /// active owner or admin of the team, as an edge host is enrolled
+    /// (ADR-111 c8) and a team secret is written. A call with no person (a
+    /// run) is refused: nothing tells whose authority it carries. A
+    /// personal workspace is its own person's, which the tenant gate has
+    /// already held the call to.
+    async fn may_write_registrations_in(
+        &self,
+        tenant: &TenantId,
+        caller: Option<&UserIdentity>,
+    ) -> Result<(), String> {
+        if !tenant.is_team() {
+            return Ok(());
+        }
+        let holds = match caller {
+            None => false,
+            Some(person) => {
+                crate::application::registration_authority::holds_registration_authority(
+                    self.team_repo.as_deref(),
+                    self.membership_repo.as_deref(),
+                    &person.sub,
+                    tenant,
+                )
+                .await
+            }
+        };
+        if holds {
+            Ok(())
+        } else {
+            Err(TEAM_REGISTRATION_REFUSED.to_string())
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -213,6 +250,8 @@ impl ToolInvocationService {
                 Ok(json!({ "provider": registration_view(&r) }))
             }
             "aegis.provider_state.provider.put" => {
+                self.may_write_registrations_in(tenant, caller_identity)
+                    .await?;
                 let saved = service
                     .save_provider(tenant, registration_arg(args)?, &actor)
                     .await
@@ -220,6 +259,8 @@ impl ToolInvocationService {
                 Ok(json!({ "provider": registration_view(&saved) }))
             }
             "aegis.provider_state.provider.delete" => {
+                self.may_write_registrations_in(tenant, caller_identity)
+                    .await?;
                 let name = text_arg(args, "name")?;
                 service.remove_provider(tenant, name).await.map_err(err)?;
                 Ok(json!({ "deleted": name }))

@@ -462,3 +462,232 @@ async fn a_plan_runs_each_resource_through_the_registrations_server() {
         "{missing}"
     );
 }
+
+// ─── aegis-architecture ITEM-213: registration writes in a team's workspace ──
+//
+// DEC-159 c3 (CLAUSE-272): "A team or tenant binding is listed and applied
+// only by an administrator of that team or tenant". In a team's workspace a
+// provider registration is stored, replaced or deleted only by an active
+// owner or admin of the team, as an edge host is enrolled (ADR-111 c8,
+// ITEM-16) and a team secret is written (ITEM-40, ITEM-183). A plain member
+// is refused before anything is stored.
+
+const CAROL: &str = "9c0d0000-carol";
+
+/// One team.
+struct OneTeam(crate::domain::team::Team);
+
+#[async_trait]
+impl crate::domain::team::TeamRepository for OneTeam {
+    async fn save(
+        &self,
+        _: &crate::domain::team::Team,
+    ) -> Result<(), crate::domain::repository::RepositoryError> {
+        Ok(())
+    }
+    async fn find_by_id(
+        &self,
+        id: &crate::domain::team::TeamId,
+    ) -> Result<Option<crate::domain::team::Team>, crate::domain::repository::RepositoryError> {
+        Ok((self.0.id == *id).then(|| self.0.clone()))
+    }
+    async fn find_by_slug(
+        &self,
+        _: &crate::domain::team::TeamSlug,
+    ) -> Result<Option<crate::domain::team::Team>, crate::domain::repository::RepositoryError> {
+        Ok(None)
+    }
+    async fn find_by_owner(
+        &self,
+        owner: &str,
+    ) -> Result<Vec<crate::domain::team::Team>, crate::domain::repository::RepositoryError> {
+        Ok(if self.0.owner_user_id == owner {
+            vec![self.0.clone()]
+        } else {
+            Vec::new()
+        })
+    }
+    async fn find_by_tenant_id(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<crate::domain::team::Team>, crate::domain::repository::RepositoryError> {
+        Ok((&self.0.tenant_id == tenant_id).then(|| self.0.clone()))
+    }
+    async fn delete(
+        &self,
+        _: &crate::domain::team::TeamId,
+    ) -> Result<(), crate::domain::repository::RepositoryError> {
+        Ok(())
+    }
+}
+
+/// The team's memberships.
+struct TeamMembers(Vec<crate::domain::team::Membership>);
+
+#[async_trait]
+impl crate::domain::team::MembershipRepository for TeamMembers {
+    async fn save(
+        &self,
+        _: &crate::domain::team::Membership,
+    ) -> Result<(), crate::domain::repository::RepositoryError> {
+        Ok(())
+    }
+    async fn find_by_team(
+        &self,
+        team_id: &crate::domain::team::TeamId,
+    ) -> Result<Vec<crate::domain::team::Membership>, crate::domain::repository::RepositoryError>
+    {
+        Ok(self
+            .0
+            .iter()
+            .filter(|m| m.team_id == *team_id)
+            .cloned()
+            .collect())
+    }
+    async fn find_by_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<crate::domain::team::Membership>, crate::domain::repository::RepositoryError>
+    {
+        Ok(self
+            .0
+            .iter()
+            .filter(|m| m.user_id == user_id)
+            .cloned()
+            .collect())
+    }
+    async fn find_active_for_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<crate::domain::team::Membership>, crate::domain::repository::RepositoryError>
+    {
+        Ok(self
+            .0
+            .iter()
+            .filter(|m| {
+                m.user_id == user_id && m.status == crate::domain::team::MembershipStatus::Active
+            })
+            .cloned()
+            .collect())
+    }
+    async fn find_active_team_tenants_for_user(
+        &self,
+        _: &str,
+    ) -> Result<Vec<String>, crate::domain::repository::RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn is_active_member(
+        &self,
+        user_id: &str,
+        team_id: &crate::domain::team::TeamId,
+    ) -> Result<bool, crate::domain::repository::RepositoryError> {
+        Ok(self.0.iter().any(|m| {
+            m.user_id == user_id
+                && m.team_id == *team_id
+                && m.status == crate::domain::team::MembershipStatus::Active
+        }))
+    }
+    async fn count_active(
+        &self,
+        _: &crate::domain::team::TeamId,
+    ) -> Result<u32, crate::domain::repository::RepositoryError> {
+        Ok(self.0.len() as u32)
+    }
+    async fn revoke(
+        &self,
+        _: &crate::domain::team::TeamId,
+        _: &str,
+    ) -> Result<(), crate::domain::repository::RepositoryError> {
+        Ok(())
+    }
+}
+
+/// The service with one team wired in, `ALICE` its owner, `BOB` an admin
+/// and `CAROL` a plain member, and the team's tenant.
+fn team_service() -> (ToolInvocationService, TenantId) {
+    use crate::domain::team::{Membership, MembershipRole, Team};
+    let team = Team::provision(
+        "Infrastructure".into(),
+        ALICE.into(),
+        crate::domain::tenancy::TenantTier::Business,
+    )
+    .expect("a team");
+    let tenant = team.tenant_id.clone();
+    let members = TeamMembers(vec![
+        Membership::new_active(team.id, ALICE.into(), MembershipRole::Owner),
+        Membership::new_active(team.id, BOB.into(), MembershipRole::Admin),
+        Membership::new_active(team.id, CAROL.into(), MembershipRole::Member),
+    ]);
+    let svc = service().with_teams(Arc::new(OneTeam(team)), Arc::new(members));
+    (svc, tenant)
+}
+
+/// `tool` called by `sub` acting in the team's workspace.
+async fn call_in_team(
+    svc: &ToolInvocationService,
+    sub: &str,
+    team: &TenantId,
+    tool: &str,
+    mut args: Value,
+) -> Value {
+    let id = identity(sub);
+    let scope = TenantScope::new(team.clone(), identity(sub).identity_kind);
+    match svc
+        .invoke_aegis_provider_state_tool(
+            tool,
+            &mut args,
+            ExecutionId::new(),
+            AgentId(uuid::Uuid::nil()),
+            Some(&id),
+            &scope,
+            None,
+        )
+        .await
+    {
+        Ok(ToolInvocationResult::Direct(v)) => v,
+        other => panic!("{tool} answered {other:?}"),
+    }
+}
+
+fn workspace_names(listed: &Value) -> Vec<String> {
+    listed["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["scope"] == "workspace")
+        .map(|r| r["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn in_a_teams_workspace_only_an_owner_or_admin_writes_its_registrations() {
+    let (svc, team) = team_service();
+    const PUT: &str = "aegis.provider_state.provider.put";
+    const DELETE: &str = "aegis.provider_state.provider.delete";
+    const LIST: &str = "aegis.provider_state.provider.list";
+
+    // A plain member's put is refused and stores nothing.
+    let refused = call_in_team(&svc, CAROL, &team, PUT, json!({ "registration": labels() })).await;
+    assert!(refused["error"].as_str().is_some(), "{refused}");
+    assert!(refused.get("provider").is_none(), "{refused}");
+    let listed = call_in_team(&svc, CAROL, &team, LIST, json!({})).await;
+    assert!(workspace_names(&listed).is_empty(), "{listed}");
+
+    // The owner's put is stored; an admin's replaces it.
+    let put = call_in_team(&svc, ALICE, &team, PUT, json!({ "registration": labels() })).await;
+    assert_eq!(put["provider"]["name"], "gh-labels", "{put}");
+    let put = call_in_team(&svc, BOB, &team, PUT, json!({ "registration": labels() })).await;
+    assert_eq!(put["provider"]["name"], "gh-labels", "{put}");
+
+    // A plain member still reads it, and cannot delete it.
+    let listed = call_in_team(&svc, CAROL, &team, LIST, json!({})).await;
+    assert_eq!(workspace_names(&listed), ["gh-labels"], "{listed}");
+    let refused = call_in_team(&svc, CAROL, &team, DELETE, json!({ "name": "gh-labels" })).await;
+    assert!(refused["error"].as_str().is_some(), "{refused}");
+    let listed = call_in_team(&svc, ALICE, &team, LIST, json!({})).await;
+    assert_eq!(workspace_names(&listed), ["gh-labels"], "{listed}");
+
+    // An admin deletes it.
+    let deleted = call_in_team(&svc, BOB, &team, DELETE, json!({ "name": "gh-labels" })).await;
+    assert_eq!(deleted["deleted"], "gh-labels", "{deleted}");
+}
