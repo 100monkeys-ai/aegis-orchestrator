@@ -827,7 +827,12 @@ async fn a_teams_tenant_is_held_to_its_owners_own_subscription() {
     let none = ("business", "none");
     let cases = [
         (("business", "active"), none, "active", ZaruTier::Business),
-        (("enterprise", "active"), none, "active", ZaruTier::Enterprise),
+        (
+            ("enterprise", "active"),
+            none,
+            "active",
+            ZaruTier::Enterprise,
+        ),
         (("business", "trialing"), none, "active", ZaruTier::Business),
         (("pro", "active"), none, "active", ZaruTier::Free),
         (("business", "past_due"), none, "active", ZaruTier::Free),

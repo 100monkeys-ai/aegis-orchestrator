@@ -1426,12 +1426,13 @@ impl ToolInvocationService {
                     workspace: entry_workspace(&manifest, &tree.workspace, entry)?.to_string(),
                 });
             }
-            let blobs: Vec<TreeBlob> = futures::stream::iter(files.into_iter().map(|file| {
-                self.copy_file(run, tenant_id, acting, storage, &root, file, &turn)
-            }))
-            .buffered(TREE_READERS)
-            .try_collect()
-            .await?;
+            let blobs: Vec<TreeBlob> =
+                futures::stream::iter(files.into_iter().map(|file| {
+                    self.copy_file(run, tenant_id, acting, storage, &root, file, &turn)
+                }))
+                .buffered(TREE_READERS)
+                .try_collect()
+                .await?;
             // AEGIS ADR-149 C2: the lane read is the composition pinned
             // before the mint, or the start is refused.
             if let (Some(lane), Some(before)) = (&tree.lane, &tree.composition_hash) {

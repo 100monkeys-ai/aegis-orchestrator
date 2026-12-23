@@ -436,7 +436,7 @@ impl StandardRegisterWorkflowUseCase {
             .map_err(|e| EphemeralRefusal::Unavailable(e.to_string()))?
             .register_workflow(&definition)
             .await
-            .map_err(|e| EphemeralRefusal::Unavailable(format!("{e:#}")))
+            .map_err(EphemeralRefusal::from_worker)
     }
 }
 
@@ -2552,6 +2552,38 @@ spec:
         assert_eq!(registered.len(), 1, "the worker was given the version");
         assert_eq!(registered[0].workflow_id, answered.workflow_id);
         assert_eq!(registered[0].version, version);
+    }
+
+    /// zaru ITEM-1342: the worker's refusal of a definition is answered with
+    /// its own code on every try, the ones that send a stored version again
+    /// included.
+    #[tokio::test]
+    async fn a_definition_the_worker_refuses_is_rejected_again_when_sent_again() {
+        let service = StandardRegisterWorkflowUseCase::new(
+            Arc::new(InMemoryWorkflowRepository::new()),
+            Arc::new(tokio::sync::RwLock::new(Some(
+                Arc::new(RefusingEngine) as Arc<dyn WorkflowEnginePort>
+            ))),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        );
+        let version = sha256_hex(VALID_WORKFLOW_YAML);
+        for attempt in ["first", "second"] {
+            let refused = service
+                .register_ephemeral(
+                    &TenantId::consumer(),
+                    &sender("pipeline-run"),
+                    VALID_WORKFLOW_YAML,
+                    EPHEMERAL_NAME,
+                    &version,
+                )
+                .await
+                .expect_err("the worker refuses the definition");
+            assert!(
+                matches!(refused, EphemeralRefusal::Rejected(_)),
+                "{attempt}: {refused:?}"
+            );
+        }
     }
 
     /// ITEM-1495: an attempt whose store fails leaves nothing with the

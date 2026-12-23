@@ -1087,10 +1087,10 @@ mod tests {
         let agent_repo = Arc::new(InMemoryAgentRepository::new());
         let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
         seed_agents(&agent_repo, &["alpha", "bravo"]).await;
-        let handler = make_handler(cortex.clone(), agent_repo, workflow_repo);
+        let handler = Arc::new(make_handler(cortex.clone(), agent_repo, workflow_repo));
 
         assert_eq!(handler.backfill().await.expect("backfill ok"), (0, 0));
-        let reconciler = handler.spawn_reconciler(Duration::from_secs(3600));
+        let reconciler = handler.clone().spawn_reconciler(Duration::from_secs(3600));
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(cortex.index_agent_calls.load(Ordering::SeqCst), 0);
 

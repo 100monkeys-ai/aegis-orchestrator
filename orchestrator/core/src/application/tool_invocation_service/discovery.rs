@@ -25,9 +25,11 @@ fn retain_caller_scope(
 
 /// What a caller of a search tool reads while search is unavailable.
 fn search_unavailable(shown: SealSessionError, list_tool: &str) -> SealSessionError {
-    shown.answered(crate::domain::seal_session::CallerAnswer::SearchUnavailable(format!(
-        "Search is unavailable right now. Use {list_tool}, or try again later."
-    )))
+    shown.answered(
+        crate::domain::seal_session::CallerAnswer::SearchUnavailable(format!(
+            "Search is unavailable right now. Use {list_tool}, or try again later."
+        )),
+    )
 }
 
 /// This node has no `spec.cortex.grpc_url`.

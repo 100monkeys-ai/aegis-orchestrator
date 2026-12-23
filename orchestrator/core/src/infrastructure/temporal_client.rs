@@ -625,7 +625,9 @@ mod registration_tests {
             let status = reqwest::StatusCode::from_u16(status).unwrap();
             let failure = registration_failure(status, "why".to_string());
             assert_eq!(
-                failure.downcast_ref::<WorkflowDefinitionRefused>().is_some(),
+                failure
+                    .downcast_ref::<WorkflowDefinitionRefused>()
+                    .is_some(),
                 refused,
                 "{status}"
             );

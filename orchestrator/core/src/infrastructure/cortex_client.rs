@@ -150,8 +150,8 @@ impl CortexGrpcClient {
         answers
     }
 
-    /// Ask for as long as the process lives: every [`ASK_EVERY`] while Cortex
-    /// answers, after [`wait_after`] while it does not (zaru ITEM-1899). Each
+    /// Ask for as long as the process lives: every `ASK_EVERY` while Cortex
+    /// answers, after `wait_after` while it does not (zaru ITEM-1899). Each
     /// change is logged once.
     pub fn keep_asking(&self) {
         let client = self.clone();

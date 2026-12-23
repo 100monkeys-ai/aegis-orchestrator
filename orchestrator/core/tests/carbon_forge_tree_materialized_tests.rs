@@ -486,12 +486,12 @@ async fn a_tree_copy_waits_out_carbon_forges_call_limit() {
     let started = start_answering(README_BEFORE, move |answers| {
         answers.insert(
             "blobs.get".to_string(),
-            Answer::by(move |_| {
-                match counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            Answer::by(
+                move |_| match counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
                     0 => Answer::RateLimited(1),
                     _ => Answer::Result(blob_part(README_BEFORE)),
-                }
-            }),
+                },
+            ),
         );
     })
     .await;

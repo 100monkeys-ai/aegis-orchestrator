@@ -85,7 +85,7 @@ fn tenant_tier_of(tier: ZaruTier) -> TenantTier {
     }
 }
 
-/// [`TenantQuotaService::resolve_tier`]: the platform's own tenants are held
+/// `TenantQuotaService::resolve_tier`: the platform's own tenants are held
 /// to [`TenantTier::System`], which has no cap; a person's own tenant to its
 /// person's tier; a team's to its owner's own Business or Enterprise
 /// subscription (ADR-111; aegis-architecture Q-3), or to the team's own where

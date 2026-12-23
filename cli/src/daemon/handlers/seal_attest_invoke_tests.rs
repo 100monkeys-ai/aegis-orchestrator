@@ -1064,7 +1064,7 @@ async fn an_unconfigured_tool_is_503_and_its_configuration_key_is_only_in_the_lo
         .refused("aegis.agent.search", json!({"query": "summarise"}))
         .await;
     a.assert_shape(503, "SERVICE_UNAVAILABLE", "error");
-    a.assert_detail_only_in_log(&["spec.discovery", "aegis-config.yaml"]);
+    a.assert_detail_only_in_log(&["spec.cortex.grpc_url", "no Cortex service is configured"]);
 }
 
 /// I2: the operator escalation's V5 refusal (`facade.rs` 474-476) names a
