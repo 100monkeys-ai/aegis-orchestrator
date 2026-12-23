@@ -411,6 +411,33 @@ impl StandardRegisterWorkflowUseCase {
         lock.clone()
             .ok_or_else(|| anyhow::anyhow!("Workflow engine not connected yet"))
     }
+
+    /// Register the stored ephemeral version `workflow` with the temporal
+    /// worker, under the id it is stored with.
+    async fn give_worker(
+        &self,
+        tenant_id: &TenantId,
+        workflow: &Workflow,
+    ) -> std::result::Result<(), EphemeralRefusal> {
+        let refused = |e: anyhow::Error| match e.downcast_ref::<RegistryReadFailed>() {
+            Some(_) => EphemeralRefusal::Unavailable(format!("{e:#}")),
+            None => EphemeralRefusal::Invalid(e.to_string()),
+        };
+        let judge_ids = self
+            .resolve_judges(tenant_id, workflow)
+            .await
+            .map_err(refused)?;
+        let definition = self
+            .temporal_definition(tenant_id, workflow, &judge_ids)
+            .await
+            .map_err(refused)?;
+        self.engine()
+            .await
+            .map_err(|e| EphemeralRefusal::Unavailable(e.to_string()))?
+            .register_workflow(&definition)
+            .await
+            .map_err(|e| EphemeralRefusal::Unavailable(format!("{e:#}")))
+    }
 }
 
 #[async_trait]
@@ -586,6 +613,11 @@ impl EphemeralWorkflowVersions for StandardRegisterWorkflowUseCase {
             if held.content_sha256 != content_sha256 {
                 return Err(conflict());
             }
+            // Stored is not registered: the attempt that stored it may have
+            // failed at the worker, whose own checks and whose agents' ids
+            // the stored definition row then lacks. The worker keeps one
+            // definition per id, so giving it again changes nothing.
+            self.give_worker(tenant_id, &held.workflow).await?;
             return Ok(answer(held.workflow.id));
         }
 
@@ -635,6 +667,8 @@ impl EphemeralWorkflowVersions for StandardRegisterWorkflowUseCase {
                 .register_workflow(&temporal_definition)
                 .await
                 .map_err(|e| unavailable(&format!("{e:#}")))?;
+        } else {
+            self.give_worker(tenant_id, &stored.workflow).await?;
         }
         info!(workflow = %name, version = %version, "Registered an inline spec's ephemeral version");
         Ok(answer(stored.workflow.id))
@@ -2198,9 +2232,10 @@ spec:
             .await
             .unwrap();
         assert_eq!(again, first);
+        let calls = engine.calls();
+        assert_eq!(calls.len(), 2, "the worker is given the version again");
         assert_eq!(
-            engine.calls().len(),
-            1,
+            calls[1].workflow_id, first.workflow_id,
             "the same bytes register nothing new"
         );
 
@@ -2222,7 +2257,7 @@ spec:
                 version: version.clone(),
             }
         );
-        assert_eq!(engine.calls().len(), 1);
+        assert_eq!(engine.calls().len(), 2);
         let unchanged = repo
             .find_ephemeral_for_tenant(&tenant, EPHEMERAL_NAME, &version)
             .await
@@ -2396,6 +2431,77 @@ spec:
         ) -> Result<String> {
             Ok("unused".to_string())
         }
+    }
+
+    /// A temporal worker that is down until `up`.
+    #[derive(Default)]
+    struct WorkerDownAtFirst {
+        up: std::sync::atomic::AtomicBool,
+        registered: Mutex<Vec<TemporalWorkflowDefinition>>,
+    }
+
+    #[async_trait]
+    impl WorkflowEnginePort for WorkerDownAtFirst {
+        async fn register_workflow(&self, definition: &TemporalWorkflowDefinition) -> Result<()> {
+            if !self.up.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("tcp connect error: Connection refused (os error 111)");
+            }
+            self.registered.lock().unwrap().push(definition.clone());
+            Ok(())
+        }
+
+        async fn start_workflow(
+            &self,
+            _params: crate::application::ports::StartWorkflowParams<'_>,
+        ) -> Result<String> {
+            Ok("unused".to_string())
+        }
+    }
+
+    /// The version is stored before the worker is given it, so a worker that
+    /// is down leaves it stored and not registered. Every later try registers
+    /// it before it is answered, and is refused while the worker stays down:
+    /// no run starts on a definition the worker never took.
+    #[tokio::test]
+    async fn a_stored_version_the_worker_never_took_is_registered_by_the_next_try() {
+        let engine = Arc::new(WorkerDownAtFirst::default());
+        let service = StandardRegisterWorkflowUseCase::new(
+            Arc::new(InMemoryWorkflowRepository::new()),
+            Arc::new(tokio::sync::RwLock::new(Some(
+                engine.clone() as Arc<dyn WorkflowEnginePort>
+            ))),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        );
+        let tenant = TenantId::consumer();
+        let person = sender("pipeline-run");
+        let version = sha256_hex(VALID_WORKFLOW_YAML);
+        let register = || {
+            service.register_ephemeral(
+                &tenant,
+                &person,
+                VALID_WORKFLOW_YAML,
+                EPHEMERAL_NAME,
+                &version,
+            )
+        };
+
+        for attempt in ["first", "second"] {
+            let refused = register()
+                .await
+                .expect_err("no version is answered while the worker is down");
+            assert!(
+                matches!(refused, EphemeralRefusal::Unavailable(_)),
+                "{attempt}: {refused:?}"
+            );
+        }
+
+        engine.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        let answered = register().await.expect("the worker is back");
+        let registered = engine.registered.lock().unwrap();
+        assert_eq!(registered.len(), 1, "the worker was given the version");
+        assert_eq!(registered[0].workflow_id, answered.workflow_id);
+        assert_eq!(registered[0].version, version);
     }
 
     /// ITEM-1495: an attempt whose store fails leaves nothing with the
