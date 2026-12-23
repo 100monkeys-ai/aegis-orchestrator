@@ -10,11 +10,17 @@
 //! | an allowlist | `an_allowlist_becomes_tls_rules_on_443` |
 //! | an entry no rule can name | `an_entry_no_rule_can_name_is_left_out_and_reported` |
 //! | lists that were not in force | `lists_that_admitted_nothing_are_reported_and_admit_nothing` |
+//! | a webhook to a listed host, on another scheme or port | `a_listed_webhook_keeps_its_exact_host_scheme_and_port` |
+//! | a webhook on a workflow's Agent state | `a_states_webhook_is_kept_for_the_agent_the_state_runs` |
+//! | a webhook to a host that was not listed | `an_unlisted_webhook_gains_no_rule` |
+//! | a webhook to a listed address | `a_webhook_to_an_address_is_reported_because_no_rule_can_name_it` |
 //! | a manifest already rewritten | `a_rewritten_manifest_is_left_as_it_is` |
 
 use aegis_orchestrator_core::domain::agent::AgentManifest;
 use aegis_orchestrator_core::domain::network_policy::NetworkPolicy;
-use aegis_orchestrator_core::infrastructure::repositories::agent_network_migration::rewrite_manifest;
+use aegis_orchestrator_core::infrastructure::repositories::agent_network_migration::{
+    rewrite_manifest, rewrite_manifest_with, state_webhooks,
+};
 use serde_json::{json, Value};
 
 /// A stored agent's `manifest_json` with `network` as its network block.
@@ -108,6 +114,128 @@ fn lists_that_admitted_nothing_are_reported_and_admit_nothing() {
     assert!(done.changed && done.hosts.is_empty());
     assert_eq!(done.unmapped.len(), 2, "{:?}", done.unmapped);
     assert_eq!(policy_of(&manifest), NetworkPolicy::deny_all());
+}
+
+/// [`stored`], with a webhook to `url` as its output handler.
+fn stored_with_webhook(network: Value, url: &str) -> Value {
+    let mut manifest = stored(network);
+    manifest["spec"]["output_handler"] = json!({"type": "webhook", "url": url});
+    manifest
+}
+
+/// The old list held a webhook to its host alone, under any mode, on any
+/// scheme and port, and a wildcard at any depth (zaru ITEM-1473). What it
+/// admitted is still admitted: that host, scheme and port, and no more.
+#[test]
+fn a_listed_webhook_keeps_its_exact_host_scheme_and_port() {
+    let tls = |host: &str, port: u16| json!({"host": host, "ports": [port], "protocol": "tls"});
+    let http = |host: &str, port: u16| json!({"host": host, "ports": [port], "protocol": "http"});
+    for (network, url, egress) in [
+        (
+            json!({"allowlist": ["hooks.example.com"]}),
+            "http://hooks.example.com/aegis",
+            vec![tls("hooks.example.com", 443), http("hooks.example.com", 80)],
+        ),
+        (
+            json!({"allowlist": ["hooks.example.com"]}),
+            "https://Hooks.example.com:8443/aegis",
+            vec![
+                tls("hooks.example.com", 443),
+                tls("hooks.example.com", 8443),
+            ],
+        ),
+        (
+            json!({"allowlist": ["*.example.com"]}),
+            "https://a.b.example.com/aegis",
+            vec![tls("*.example.com", 443), tls("a.b.example.com", 443)],
+        ),
+        (
+            json!({"mode": "none", "allowlist": ["hooks.example.com"]}),
+            "https://hooks.example.com/aegis",
+            vec![tls("hooks.example.com", 443)],
+        ),
+        // Its host's own rule already admits it, so nothing is added.
+        (
+            json!({"allowlist": ["hooks.example.com"]}),
+            "https://hooks.example.com/aegis",
+            vec![tls("hooks.example.com", 443)],
+        ),
+    ] {
+        let mut manifest = stored_with_webhook(network.clone(), url);
+        assert!(rewrite_manifest(&mut manifest).changed);
+        let expected: NetworkPolicy = serde_json::from_value(json!({"egress": egress})).unwrap();
+        assert_eq!(policy_of(&manifest), expected, "{url} under {network}");
+    }
+}
+
+/// A webhook on a workflow's Agent state is held to the state's agent, so
+/// that agent keeps the rule. No other state kind names one agent.
+#[test]
+fn a_states_webhook_is_kept_for_the_agent_the_state_runs() {
+    let hook = json!({"type": "webhook", "url": "http://hooks.example.com/aegis"});
+    let workflow = json!({"spec": {"states": {
+        "REPORT": {"kind": "Agent", "agent": "d10-fixture", "output_handler": hook},
+        "FORMAT": {
+            "kind": "Agent",
+            "agent": "other",
+            "output_handler": {"type": "agent", "agent_id": "formatter"}
+        },
+        "BUILD": {"kind": "ContainerRun", "output_handler": hook}
+    }}});
+    let declared = state_webhooks(&workflow);
+    assert_eq!(
+        declared,
+        vec![(
+            "d10-fixture".to_string(),
+            "http://hooks.example.com/aegis".to_string()
+        )]
+    );
+    let urls: Vec<String> = declared.into_iter().map(|(_, url)| url).collect();
+    let mut manifest = stored(json!({"allowlist": ["hooks.example.com"]}));
+    let done = rewrite_manifest_with(&mut manifest, &urls);
+    assert_eq!(done.webhooks, vec!["http://hooks.example.com:80"]);
+    assert_eq!(policy_of(&manifest).egress.len(), 2);
+}
+
+#[test]
+fn an_unlisted_webhook_gains_no_rule() {
+    for network in [
+        json!({"mode": "allow"}),
+        json!({"allowlist": ["other.example.com"]}),
+        json!({"allowlist": ["*.hooks.example.com"]}),
+    ] {
+        let url = "http://hooks.example.com:8080/aegis";
+        let mut with = stored_with_webhook(network.clone(), url);
+        let done = rewrite_manifest(&mut with);
+        let mut without = stored(network.clone());
+        rewrite_manifest(&mut without);
+        assert_eq!(policy_of(&with), policy_of(&without), "{network}");
+        assert!(
+            done.unmapped
+                .iter()
+                .any(|sentence| sentence.contains("hooks.example.com")),
+            "{network}: the refused webhook is not reported: {:?}",
+            done.unmapped
+        );
+    }
+}
+
+#[test]
+fn a_webhook_to_an_address_is_reported_because_no_rule_can_name_it() {
+    let mut manifest = stored_with_webhook(
+        json!({"allowlist": ["93.184.215.14"]}),
+        "https://user:hunter2@93.184.215.14/aegis?token=hunter2",
+    );
+    let done = rewrite_manifest(&mut manifest);
+    assert_eq!(policy_of(&manifest), NetworkPolicy::deny_all());
+    assert!(
+        done.unmapped
+            .iter()
+            .any(|sentence| sentence.starts_with("its webhook to 93.184.215.14")),
+        "{:?}",
+        done.unmapped
+    );
+    assert!(!format!("{done:?}").contains("hunter2"), "{done:?}");
 }
 
 #[test]
