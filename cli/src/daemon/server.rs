@@ -213,7 +213,7 @@ use aegis_orchestrator_core::infrastructure::repositories::PostgresCredentialBin
 use aegis_orchestrator_swarm::infrastructure::StandardSwarmService;
 
 use super::operator_read_models::OperatorReadModelStore;
-use crate::daemon::container_helpers::cleanup_orphaned_agent_containers;
+use crate::daemon::container_helpers::cleanup_orphaned_agent_containers_retaining;
 pub use crate::daemon::handlers::DEFAULT_MAX_EXECUTION_LIST_LIMIT;
 use crate::daemon::ports::{DaemonAgentActivity, DaemonWorkflowExecutionControl};
 use crate::daemon::router::create_router;
@@ -1788,6 +1788,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         let reaper_runtime = runtime.clone();
         let reaper_execution_repo = execution_repo.clone();
         let reaper_event_bus = event_bus.clone();
+        // zaru ITEM-1464: how long a container kept on failure is kept.
+        let retained_container_ttl = config.spec.runtime.retained_container_ttl();
         // Per-container reaper bookkeeping: consecutive Unkillable failures,
         // the next-eligible attempt time, and the quarantine bit. Ticks of
         // one duty never overlap, so the lock is never contended.
@@ -1838,11 +1840,12 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         ),
                     }
                     let mut attempt_states = attempt_states.lock().await;
-                    match cleanup_orphaned_agent_containers(
+                    match cleanup_orphaned_agent_containers_retaining(
                         reaper_runtime,
                         reaper_execution_repo,
                         &reaper_event_bus,
                         &mut attempt_states,
+                        retained_container_ttl,
                     )
                     .await
                     {

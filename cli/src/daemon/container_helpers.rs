@@ -45,6 +45,32 @@ use aegis_orchestrator_core::infrastructure::runtime::{ContainerRuntime, Managed
 /// it outlived its bound.
 pub(crate) const EXECUTION_OUTLIVED_BOUND: &str = "execution_outlived_bound";
 
+/// The reap reason of a container kept by `keep_container_on_failure` whose
+/// retention has passed (zaru ITEM-1464).
+pub(crate) const DEBUG_RETAIN_EXPIRED: &str = "debug_retain_expired";
+
+/// Whether a retained container's retention has passed at `now`: its
+/// execution ended more than `retention` ago, or it has no execution record
+/// (an orphan). A container whose execution has not ended is kept. An
+/// ended execution with no recorded end is timed from its start (zaru
+/// ITEM-1464).
+pub(crate) fn retained_container_expired(
+    execution: Option<&Execution>,
+    now: DateTime<Utc>,
+    retention: chrono::Duration,
+) -> bool {
+    let Some(execution) = execution else {
+        return true;
+    };
+    if matches!(
+        execution.status,
+        ExecutionStatus::Pending | ExecutionStatus::Running
+    ) {
+        return false;
+    }
+    now - execution.ended_at.unwrap_or(execution.started_at) >= retention
+}
+
 /// What the reaper needs of the container engine: the managed agent
 /// containers, and their removal. [`ContainerRuntime`] is the engine; a test
 /// stands in its own.
@@ -169,11 +195,38 @@ pub(crate) fn container_reap_reason(
     }
 }
 
+/// [`cleanup_orphaned_agent_containers_retaining`] with the default
+/// retention of a retained container: the tests' pass.
+#[cfg(test)]
 pub(crate) async fn cleanup_orphaned_agent_containers<E: ManagedContainerEngine + ?Sized>(
     runtime: Arc<E>,
     execution_repo: Arc<dyn aegis_orchestrator_core::domain::repository::ExecutionRepository>,
     event_bus: &EventBus,
     attempt_states: &mut HashMap<String, ReapAttemptState>,
+) -> Result<usize> {
+    cleanup_orphaned_agent_containers_retaining(
+        runtime,
+        execution_repo,
+        event_bus,
+        attempt_states,
+        aegis_orchestrator_core::domain::node_config::retained_container_ttl_of(
+            aegis_orchestrator_core::domain::node_config::DEFAULT_RETAINED_CONTAINER_TTL_HOURS,
+        ),
+    )
+    .await
+}
+
+/// One reaper pass. A container kept by `keep_container_on_failure` is
+/// removed once `retention` has passed since its execution ended
+/// ([`retained_container_expired`]; zaru ITEM-1464), never before.
+pub(crate) async fn cleanup_orphaned_agent_containers_retaining<
+    E: ManagedContainerEngine + ?Sized,
+>(
+    runtime: Arc<E>,
+    execution_repo: Arc<dyn aegis_orchestrator_core::domain::repository::ExecutionRepository>,
+    event_bus: &EventBus,
+    attempt_states: &mut HashMap<String, ReapAttemptState>,
+    retention: chrono::Duration,
 ) -> Result<usize> {
     let containers = runtime.list_managed_agent_containers().await?;
     let now = Instant::now();
@@ -188,10 +241,6 @@ pub(crate) async fn cleanup_orphaned_agent_containers<E: ManagedContainerEngine 
     attempt_states.retain(|id, _| live_ids.contains(id.as_str()));
 
     for container in containers {
-        if container.debug_retain {
-            continue;
-        }
-
         // Skip per-container work when we are still inside the backoff window
         // for a previously-failed container. This is the entire point of the
         // backoff machinery — without this gate the storm comes back.
@@ -229,7 +278,13 @@ pub(crate) async fn cleanup_orphaned_agent_containers<E: ManagedContainerEngine 
             None => None,
         };
 
-        let Some(reason) = container_reap_reason(&container, execution.as_ref(), wall_now) else {
+        let reason = if container.debug_retain {
+            retained_container_expired(execution.as_ref(), wall_now, retention)
+                .then_some(DEBUG_RETAIN_EXPIRED)
+        } else {
+            container_reap_reason(&container, execution.as_ref(), wall_now)
+        };
+        let Some(reason) = reason else {
             // Container no longer eligible for reaping — clear any prior state
             // so a future regression starts from a clean slate.
             attempt_states.remove(&container.id);
@@ -672,6 +727,68 @@ mod tests {
                 engine.terminated.lock().unwrap().is_empty(),
                 "container kept"
             );
+        }
+    }
+
+    /// A container kept by `keep_container_on_failure` for an execution
+    /// that failed `ended_ago` seconds ago (`None`: no execution record).
+    fn retained_container(
+        tenant: &TenantId,
+        ended_ago: Option<i64>,
+    ) -> (Option<Execution>, ManagedAgentContainer) {
+        let (mut execution, mut container) = running_execution_and_container(tenant, 0, None);
+        container.debug_retain = true;
+        container.state = Some("exited".to_string());
+        match ended_ago {
+            Some(ago) => {
+                execution.status = ExecutionStatus::Failed;
+                execution.ended_at = Some(Utc::now() - chrono::Duration::seconds(ago));
+                (Some(execution), container)
+            }
+            None => (None, container),
+        }
+    }
+
+    /// zaru ITEM-1464: a retained container is kept for the node's
+    /// `retained_container_ttl` (24 h by default, the 24 h of the webhook
+    /// dedup window and the handoff tokens) after its execution ends, and is
+    /// removed past it. One with no execution record is an orphan and is
+    /// removed. Retention is never unbounded. Red first: on trunk the reaper
+    /// skips every retained container, however old.
+    #[tokio::test]
+    async fn a_retained_container_is_removed_once_its_retention_has_passed() {
+        let tenant = TenantId::for_consumer_user("reaper-retained").unwrap();
+        for (ended_ago, removed) in [(Some(25 * 3600), true), (None, true), (Some(3600), false)] {
+            let (execution, container) = retained_container(&tenant, ended_ago);
+            let container_id = container.id.clone();
+            let repo = Arc::new(InMemoryExecutionRepository::new());
+            if let Some(execution) = &execution {
+                repo.save_for_tenant(&execution.tenant_id, execution)
+                    .await
+                    .unwrap();
+            }
+            let engine = Arc::new(FakeEngine {
+                containers: vec![container],
+                terminated: Mutex::new(Vec::new()),
+            });
+            let bus = EventBus::with_default_capacity();
+            let mut attempt_states = HashMap::new();
+            cleanup_orphaned_agent_containers(engine.clone(), repo, &bus, &mut attempt_states)
+                .await
+                .unwrap();
+            let terminated = engine.terminated.lock().unwrap().clone();
+            if removed {
+                assert_eq!(
+                    terminated,
+                    vec![container_id],
+                    "a retained container whose execution ended {ended_ago:?} s ago was kept"
+                );
+            } else {
+                assert!(
+                    terminated.is_empty(),
+                    "a retained container inside its retention was removed"
+                );
+            }
         }
     }
 

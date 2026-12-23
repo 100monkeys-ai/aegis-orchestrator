@@ -711,6 +711,36 @@ pub struct RuntimeConfig {
     /// Default: None (FUSE transport disabled; falls back to in-process daemon)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fuse_daemon_endpoint: Option<SensitiveUrl>,
+
+    /// How long a container kept by `keep_container_on_failure` is kept
+    /// after its execution ends, in hours (zaru ITEM-1464). After it the
+    /// reaper removes the container, with its execution's dispatch token and
+    /// SEAL material. Default 24, the 24 h of the webhook dedup window and of
+    /// the handoff tokens. Retention is never unbounded: a value below 1 is
+    /// read as 1, and one above 8760 (a year, ADR-164 V3's longest default
+    /// lifetime) as 8760.
+    #[serde(default = "default_retained_container_ttl_hours")]
+    pub retained_container_ttl_hours: u64,
+}
+
+/// The default of [`RuntimeConfig::retained_container_ttl_hours`].
+pub const DEFAULT_RETAINED_CONTAINER_TTL_HOURS: u64 = 24;
+
+fn default_retained_container_ttl_hours() -> u64 {
+    DEFAULT_RETAINED_CONTAINER_TTL_HOURS
+}
+
+impl RuntimeConfig {
+    /// [`Self::retained_container_ttl_hours`] as a duration, held to 1 h to
+    /// 8760 h.
+    pub fn retained_container_ttl(&self) -> chrono::Duration {
+        retained_container_ttl_of(self.retained_container_ttl_hours)
+    }
+}
+
+/// `hours` of retention, held to 1 h to 8760 h (zaru ITEM-1464).
+pub fn retained_container_ttl_of(hours: u64) -> chrono::Duration {
+    chrono::Duration::hours(hours.clamp(1, 8760) as i64)
 }
 
 fn default_runtime_registry_path() -> String {
@@ -735,6 +765,7 @@ impl Default for RuntimeConfig {
             runtime_registry_path: default_runtime_registry_path(),
             fuse_mount_prefix: None,
             fuse_daemon_endpoint: None,
+            retained_container_ttl_hours: default_retained_container_ttl_hours(),
         }
     }
 }
