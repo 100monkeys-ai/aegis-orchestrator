@@ -19,11 +19,13 @@ use std::path::PathBuf;
 use tonic::Request;
 
 use crate::output::{render_serialized, OutputFormat};
+use aegis_orchestrator_core::domain::cluster::NodeId;
 use aegis_orchestrator_core::domain::node_config::NodeConfigManifest;
 use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
     node_cluster_service_client::NodeClusterServiceClient, AttestNodeRequest, ChallengeNodeRequest,
     ListPeersRequest, NodeCapabilities, NodeRole,
 };
+use aegis_orchestrator_core::infrastructure::cluster::PgClusterEnrolmentTokenRepository;
 
 #[derive(Subcommand)]
 pub enum NodeCommand {
@@ -42,6 +44,18 @@ pub enum NodeCommand {
     Leave,
     /// Queries the controller for the list of registered cluster peers
     Peers,
+    /// Issues a single-use enrolment token for a worker (DEC-59 clause 8).
+    /// Run on the controller: it stores the SHA-256 of a fresh secret, bound
+    /// to the node, with its expiry, and prints `<token_id>.<secret>` once,
+    /// for the worker's `spec.cluster.controller.token`.
+    EnrolToken {
+        /// The node the token admits (the worker's `spec.node.id`, a UUID)
+        #[arg(long)]
+        node_id: uuid::Uuid,
+        /// Hours until the token expires, 1 to 168
+        #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(1..=168))]
+        ttl_hours: u32,
+    },
 }
 
 pub async fn handle_command(
@@ -57,6 +71,9 @@ pub async fn handle_command(
         NodeCommand::Init { dev: _ } => init_node(&config, output_format).await,
         NodeCommand::Join { endpoint } => join_cluster(&config, endpoint, output_format).await,
         NodeCommand::Peers => list_peers(&config, output_format).await,
+        NodeCommand::EnrolToken { node_id, ttl_hours } => {
+            issue_enrolment_token(&config, node_id, ttl_hours, output_format).await
+        }
         NodeCommand::Leave => {
             anyhow::bail!("Node leave is unavailable in the single-node baseline protocol")
         }
@@ -74,6 +91,14 @@ struct NodeJoinOutput {
     endpoint: String,
     node_id: String,
     token_issued: bool,
+}
+
+#[derive(Serialize)]
+struct NodeEnrolTokenOutput {
+    token_id: String,
+    node_id: String,
+    expires_at: String,
+    token: String,
 }
 
 #[derive(Serialize)]
@@ -154,6 +179,54 @@ async fn init_node(config: &NodeConfigManifest, output_format: OutputFormat) -> 
         "{} Generated new node identity keypair at {}",
         "✓".green(),
         path.display().to_string().cyan()
+    );
+    Ok(())
+}
+
+/// `aegis node enrol-token`: issue one admission token for `node_id` into
+/// this controller's `cluster_enrolment_tokens` (aegis-architecture ITEM-76).
+async fn issue_enrolment_token(
+    config: &NodeConfigManifest,
+    node_id: uuid::Uuid,
+    ttl_hours: u32,
+    output_format: OutputFormat,
+) -> Result<()> {
+    let pool = crate::daemon::server::connect_postgres(config)
+        .await?
+        .context(
+            "This node has no database (spec.database): enrolment tokens are issued on the \
+             controller, into its database",
+        )?;
+    let repo = PgClusterEnrolmentTokenRepository::new(pool);
+    let issued = repo
+        .issue(
+            &NodeId(node_id),
+            chrono::Duration::hours(i64::from(ttl_hours)),
+        )
+        .await
+        .context("Failed to issue the enrolment token")?;
+
+    if output_format.is_structured() {
+        return render_serialized(
+            output_format,
+            &NodeEnrolTokenOutput {
+                token_id: issued.token_id.to_string(),
+                node_id: issued.node_id.0.to_string(),
+                expires_at: issued.exp.to_rfc3339(),
+                token: issued.token,
+            },
+        );
+    }
+    println!(
+        "{} Enrolment token for node {} (single use, expires {}):",
+        "✓".green(),
+        issued.node_id.0.to_string().cyan(),
+        issued.exp.to_rfc3339()
+    );
+    println!("{}", issued.token);
+    println!(
+        "{} It is shown once and only its hash is stored. Set it as spec.cluster.controller.token on that worker.",
+        "ℹ".blue()
     );
     Ok(())
 }
@@ -427,4 +500,61 @@ async fn list_peers(config: &NodeConfigManifest, output_format: OutputFormat) ->
     println!();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NodeCommand;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: NodeCommand,
+    }
+
+    // aegis-architecture ITEM-76: the operator's issuing command.
+    #[test]
+    fn enrol_token_takes_a_node_id_and_a_bounded_lifetime() {
+        let id = "6f1c0f6e-2f7b-4d43-9b0e-6f1f2a1f0b11";
+        match Cli::try_parse_from(["node", "enrol-token", "--node-id", id])
+            .expect("the defaults parse")
+            .command
+        {
+            NodeCommand::EnrolToken { node_id, ttl_hours } => {
+                assert_eq!(node_id.to_string(), id);
+                assert_eq!(ttl_hours, 24);
+            }
+            _ => panic!("enrol-token parsed as another command"),
+        }
+        match Cli::try_parse_from(["node", "enrol-token", "--node-id", id, "--ttl-hours", "2"])
+            .expect("a lifetime parses")
+            .command
+        {
+            NodeCommand::EnrolToken { ttl_hours, .. } => assert_eq!(ttl_hours, 2),
+            _ => panic!("enrol-token parsed as another command"),
+        }
+        for refused in ["0", "169"] {
+            assert!(
+                Cli::try_parse_from([
+                    "node",
+                    "enrol-token",
+                    "--node-id",
+                    id,
+                    "--ttl-hours",
+                    refused
+                ])
+                .is_err(),
+                "a lifetime of {refused} hours was accepted"
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["node", "enrol-token"]).is_err(),
+            "no node id was accepted"
+        );
+        assert!(
+            Cli::try_parse_from(["node", "enrol-token", "--node-id", "not-a-uuid"]).is_err(),
+            "a node id that is no UUID was accepted"
+        );
+    }
 }

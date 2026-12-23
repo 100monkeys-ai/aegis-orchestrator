@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! Postgres-backed [`ClusterEnrolmentTokenRepository`] (security audit 002 §4.9).
 //!
-//! Single-use, atomic redemption of cluster enrolment tokens. Token format is
-//! `<token_id>.<secret>`; rows store an HMAC-SHA256 of the secret keyed under
-//! the controller's enrolment-key path. Redemption is enforced via
+//! Issuing and single-use, atomic redemption of cluster enrolment tokens.
+//! Token format is `<token_id>.<secret>`; rows store the SHA-256 of the
+//! secret (migration 030), never the secret. Redemption is enforced via
 //! `UPDATE ... WHERE redeemed_at IS NULL RETURNING node_id` — if the row is
 //! already redeemed (or missing) the RETURNING clause yields no rows and we
 //! surface `NotFound`. Node-binding mismatch is verified BEFORE the update so
@@ -23,6 +23,21 @@ use crate::domain::cluster::{ClusterEnrolmentTokenError, ClusterEnrolmentTokenRe
 
 pub struct PgClusterEnrolmentTokenRepository {
     pool: PgPool,
+}
+
+/// An enrolment token as [`PgClusterEnrolmentTokenRepository::issue`] issued
+/// it. `token` is `<token_id>.<secret>`, the one place the secret exists: the
+/// row holds only its SHA-256. Deliberately not `Debug`, so the value is not
+/// printed by accident.
+pub struct IssuedEnrolmentToken {
+    /// The row's id, the part of the token before the `.`.
+    pub token_id: Uuid,
+    /// The node the token admits.
+    pub node_id: NodeId,
+    /// When the token stops admitting.
+    pub exp: DateTime<Utc>,
+    /// The value the worker presents as `spec.cluster.controller.token`.
+    pub token: String,
 }
 
 impl PgClusterEnrolmentTokenRepository {
@@ -46,6 +61,51 @@ impl PgClusterEnrolmentTokenRepository {
         let mut hasher = Sha256::new();
         hasher.update(secret.as_bytes());
         hasher.finalize().to_vec()
+    }
+
+    /// Issue a single-use enrolment token bound to `node_id`, valid for
+    /// `ttl` (DEC-59 clause 8; aegis-architecture ITEM-76): one row holding
+    /// the node, the SHA-256 of a fresh 256-bit secret and `exp`, redeemed
+    /// later by [`ClusterEnrolmentTokenRepository::redeem`] exactly once.
+    ///
+    /// # Errors
+    ///
+    /// [`ClusterEnrolmentTokenError::Other`] for a lifetime that is not
+    /// positive (nothing is written) and for a database failure.
+    pub async fn issue(
+        &self,
+        node_id: &NodeId,
+        ttl: chrono::Duration,
+    ) -> Result<IssuedEnrolmentToken, ClusterEnrolmentTokenError> {
+        if ttl <= chrono::Duration::zero() {
+            return Err(ClusterEnrolmentTokenError::Other(anyhow::anyhow!(
+                "an enrolment token needs a positive lifetime"
+            )));
+        }
+        let mut secret_bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut secret_bytes);
+        let secret = hex::encode(secret_bytes);
+        let token_id = Uuid::new_v4();
+        let exp = Utc::now() + ttl;
+        sqlx::query(
+            r#"
+            INSERT INTO cluster_enrolment_tokens (token_id, node_id, secret_hash, exp)
+            VALUES ($1, $2, $3, $4)
+            "#,
+        )
+        .bind(token_id)
+        .bind(node_id.0)
+        .bind(Self::hash_secret(&secret))
+        .bind(exp)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| ClusterEnrolmentTokenError::Other(e.into()))?;
+        Ok(IssuedEnrolmentToken {
+            token_id,
+            node_id: *node_id,
+            exp,
+            token: format!("{token_id}.{secret}"),
+        })
     }
 }
 

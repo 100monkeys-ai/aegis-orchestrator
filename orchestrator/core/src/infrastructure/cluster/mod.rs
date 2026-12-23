@@ -21,7 +21,7 @@ pub mod round_robin_router;
 pub use adoption_repo::PgExecutionAdoptionRepository;
 pub use cluster_tls::ClusterTls;
 pub use config_repo::PgConfigLayerRepository;
-pub use enrolment_token_repo::PgClusterEnrolmentTokenRepository;
+pub use enrolment_token_repo::{IssuedEnrolmentToken, PgClusterEnrolmentTokenRepository};
 pub use event_relay::ClusterEventRelay;
 pub use grpc_client::NodeClusterClient;
 pub use grpc_server::NodeClusterServiceHandler;
