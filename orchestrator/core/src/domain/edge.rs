@@ -320,7 +320,8 @@ pub trait EdgeDaemonRepository: Send + Sync {
 
     /// A key rotation: in one write, replace the key of an enrolled edge and
     /// blacklist the token the rotation was presented with (`old_token_id`)
-    /// until it expires. Refused for an edge that is not enrolled.
+    /// until it expires. An empty `old_token_id`, a rotation that presented
+    /// no token, blacklists nothing. Refused for an edge that is not enrolled.
     async fn rotate_key(
         &self,
         node_id: &NodeId,

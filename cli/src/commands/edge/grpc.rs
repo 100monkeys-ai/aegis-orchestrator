@@ -276,11 +276,14 @@ pub fn rotation_challenge(node_id_str: &str, new_public_key: &[u8], nonce: &[u8]
 
 /// Build a fully-formed `RotateEdgeKeyRequest`. When `new_signing_key` is
 /// `None`, the same key is used as both old and new — the degenerate
-/// "token refresh" path (T5).
+/// "token refresh" path (T5). It presents `node_security_token`, the
+/// daemon's current token, which the controller verifies and blacklists
+/// (DEC-117 clause 6, ITEM-318).
 pub fn build_rotate_request(
     old_signing_key: &SigningKey,
     new_signing_key: &SigningKey,
     node_id_str: &str,
+    node_security_token: &str,
 ) -> Result<RotateEdgeKeyRequest> {
     use rand_core::RngCore;
     let mut nonce = vec![0u8; 32];
@@ -298,7 +301,7 @@ pub fn build_rotate_request(
     let new_sig = new_signing_key.sign(&challenge).to_bytes().to_vec();
     Ok(RotateEdgeKeyRequest {
         current_envelope: Some(SealNodeEnvelope {
-            node_security_token: String::new(),
+            node_security_token: node_security_token.to_string(),
             signature: outer_sig,
             payload,
             // RotateEdgeKey is proven by the old key over its own
@@ -476,6 +479,16 @@ mod tests {
             "http://relay.myzaru.com",
             "explicit http:// against a public host stays plaintext"
         );
+    }
+
+    #[test]
+    fn a_rotate_request_presents_the_token_it_replaces() {
+        // ITEM-318: the controller blacklists the token a rotation presents
+        // (DEC-117 clause 6), so the request carries the daemon's own.
+        let key = generate_signing_key();
+        let node = uuid::Uuid::new_v4().to_string();
+        let req = build_rotate_request(&key, &key, &node, "tok").unwrap();
+        assert_eq!(req.current_envelope.unwrap().node_security_token, "tok");
     }
 
     #[test]

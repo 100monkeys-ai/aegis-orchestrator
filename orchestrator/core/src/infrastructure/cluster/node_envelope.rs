@@ -229,6 +229,28 @@ impl NodeTokenVerifier {
             return Ok(known);
         }
 
+        let known = self.signed(token, Some(now)).await?;
+        let mut verified = self.verified.lock().expect("token cache");
+        let now_s = now.timestamp();
+        verified.retain(|_, t| t.exp > now_s);
+        verified.insert(digest, known.clone());
+        Ok(known)
+    }
+
+    /// A token whose signature the cluster's Transit key verifies, expired
+    /// or not: a key rotation presents the token it replaces, which may have
+    /// expired (ITEM-318). Not cached; it admits nothing by itself.
+    pub async fn verify_signature(&self, token: &str) -> Result<VerifiedNodeToken, EnvelopeError> {
+        self.signed(token, None).await
+    }
+
+    /// Parse `token` and verify its signature. With `now`, an expired token
+    /// is refused before Transit is asked.
+    async fn signed(
+        &self,
+        token: &str,
+        now: Option<DateTime<Utc>>,
+    ) -> Result<VerifiedNodeToken, EnvelopeError> {
         let mut parts = token.split('.');
         let (Some(header_b64), Some(claims_b64), Some(sig_b64), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -256,7 +278,7 @@ impl NodeTokenVerifier {
             .ok()
             .and_then(|c| serde_json::from_slice(&c).ok())
             .ok_or(EnvelopeError::Malformed("claims"))?;
-        if now.timestamp() >= claims.exp {
+        if now.is_some_and(|now| now.timestamp() >= claims.exp) {
             return Err(EnvelopeError::Expired);
         }
         let signature = b64
@@ -281,16 +303,11 @@ impl NodeTokenVerifier {
             return Err(EnvelopeError::TokenSignature);
         }
 
-        let known = VerifiedNodeToken {
+        Ok(VerifiedNodeToken {
             node_id: claims.sub,
             exp: claims.exp,
             tenant_id: claims.tid,
-        };
-        let mut verified = self.verified.lock().expect("token cache");
-        let now_s = now.timestamp();
-        verified.retain(|_, t| t.exp > now_s);
-        verified.insert(digest, known.clone());
-        Ok(known)
+        })
     }
 }
 

@@ -27,6 +27,7 @@ use crate::domain::shared_kernel::NodeId;
 use crate::infrastructure::aegis_cluster_proto::{
     RotateEdgeKeyInner, RotateEdgeKeyRequest, RotateEdgeKeyResponse,
 };
+use crate::infrastructure::cluster::node_envelope::{node_token_id, NodeTokenVerifier};
 
 /// Default `exp - iat` for minted NodeSecurityTokens (seconds). Callers that
 /// want non-default behaviour use [`RotateEdgeKeyService::new`]; most use
@@ -108,15 +109,24 @@ impl RotateEdgeKeyService {
         if self.edge_repo.edge_status(&node_id).await? != Some(EdgeStatus::Enrolled) {
             return Err(anyhow!("edge {node_id} is revoked"));
         }
-        let old_token_id = crate::infrastructure::cluster::node_envelope::node_token_id(
-            &envelope.node_security_token,
-        );
-        if self
-            .edge_repo
-            .is_token_blacklisted(&node_id, &old_token_id)
-            .await?
-        {
-            return Err(anyhow!("the presented node security token is revoked"));
+        // The token a rotation presents is the one it replaces, blacklisted
+        // with the new key (CLAUSE-935). A daemon built before ITEM-318
+        // presents none: an empty token names no token, and blacklisting its
+        // digest, which every such rotation shares, would refuse every later
+        // rotation of every edge.
+        let old_token_id = if envelope.node_security_token.is_empty() {
+            None
+        } else {
+            Some(node_token_id(&envelope.node_security_token))
+        };
+        if let Some(token_id) = &old_token_id {
+            if self
+                .edge_repo
+                .is_token_blacklisted(&node_id, token_id)
+                .await?
+            {
+                return Err(anyhow!("the presented node security token is revoked"));
+            }
         }
         let old_pk_bytes: [u8; 32] = edge
             .public_key
@@ -154,6 +164,27 @@ impl RotateEdgeKeyService {
             .verify(&challenge, &new_sig)
             .map_err(|_| anyhow!("new-key signature invalid"))?;
 
+        // Asked only once both key signatures verified: the presented token
+        // is signed by the cluster's Transit key for this edge, in its
+        // tenant, expired or not (a refresh may renew an expired token).
+        if old_token_id.is_some() {
+            let verifier = NodeTokenVerifier::new(
+                self.secret_store.clone(),
+                self.signing_key_path.clone(),
+            );
+            let presented = verifier
+                .verify_signature(&envelope.node_security_token)
+                .await
+                .map_err(|e| anyhow!("the presented node security token: {e}"))?;
+            if presented.node_id != node_id {
+                return Err(anyhow!("the presented node security token is another edge's"));
+            }
+            let tenant = presented.tenant_id.as_deref();
+            if tenant.is_some_and(|tid| tid != edge.tenant_id.as_str()) {
+                return Err(anyhow!("the presented node security token is another tenant's"));
+            }
+        }
+
         // One write: the key alone (the daemon refreshes its token as it
         // connects, and its Hello may have stored new capabilities since
         // `edge` was read) and the presented token's blacklist entry, kept
@@ -168,7 +199,7 @@ impl RotateEdgeKeyService {
             .rotate_key(
                 &node_id,
                 &inner.new_public_key,
-                &old_token_id,
+                old_token_id.as_deref().unwrap_or(""),
                 old_token_until,
             )
             .await?;
@@ -231,7 +262,6 @@ mod tests {
     use crate::domain::secrets::{SecretStore, SecretsError};
     use crate::domain::shared_kernel::TenantId;
     use crate::infrastructure::aegis_cluster_proto::SealNodeEnvelope;
-    use crate::infrastructure::cluster::node_envelope::node_token_id;
     use async_trait::async_trait;
     use base64::Engine;
     use ed25519_dalek::{Signer, SigningKey};
@@ -339,10 +369,12 @@ mod tests {
             _: chrono::DateTime<chrono::Utc>,
         ) -> anyhow::Result<()> {
             self.update_public_key(node_id, public_key).await?;
-            self.blacklisted
-                .lock()
-                .await
-                .insert(old_token_id.to_string());
+            if !old_token_id.is_empty() {
+                self.blacklisted
+                    .lock()
+                    .await
+                    .insert(old_token_id.to_string());
+            }
             Ok(())
         }
         async fn is_token_blacklisted(
@@ -720,6 +752,9 @@ mod tests {
             "transit/keys/test".to_string(),
             DEFAULT_TOKEN_TTL_SECONDS,
         );
+        let exp = chrono::Utc::now().timestamp() + 600;
+        let old_token = node_token(&node_id, "t-test", exp).await;
+        let new_token = node_token(&node_id, "t-test", exp + 1).await;
         let presented = |signer: &SigningKey, token: &str| {
             let mut req = build_request(signer, &new_key, &node_id);
             if let Some(env) = req.current_envelope.as_mut() {
@@ -728,11 +763,11 @@ mod tests {
             req
         };
 
-        svc.rotate(presented(&old_key, "old-token"))
+        svc.rotate(presented(&old_key, &old_token))
             .await
             .expect("the rotation succeeds");
         assert!(repo
-            .is_token_blacklisted(&node_id, &node_token_id("old-token"))
+            .is_token_blacklisted(&node_id, &node_token_id(&old_token))
             .await
             .unwrap());
         assert_eq!(
@@ -740,10 +775,185 @@ mod tests {
             new_key.verifying_key().to_bytes().to_vec()
         );
         // The old token cannot rotate again, even signed by the new key.
-        assert!(svc.rotate(presented(&new_key, "old-token")).await.is_err());
+        assert!(svc.rotate(presented(&new_key, &old_token)).await.is_err());
         // A revoked edge cannot rotate.
         repo.revoke(&node_id, chrono::Utc::now()).await.unwrap();
-        assert!(svc.rotate(presented(&new_key, "new-token")).await.is_err());
+        assert!(svc.rotate(presented(&new_key, &new_token)).await.is_err());
+    }
+
+    /// A NodeSecurityToken for `node_id` in `tenant`, expiring at `exp`, as
+    /// the stub Transit key signs one.
+    async fn node_token(node_id: &NodeId, tenant: &str, exp: i64) -> String {
+        crate::application::cluster::node_token::NodeTokenIssuer::new(
+            Arc::new(StubSecretStore),
+            "transit/keys/test".to_string(),
+        )
+        .issue(&serde_json::json!({
+            "sub": node_id.0.to_string(),
+            "role": "edge",
+            "tid": tenant,
+            "iat": chrono::Utc::now().timestamp(),
+            "exp": exp,
+        }))
+        .await
+        .unwrap()
+    }
+
+    /// ITEM-318 part 2 (DEC-117 clause 6, CLAUSE-935): the token a rotation
+    /// presents is the one it replaces, signed for this edge in its tenant.
+    /// Another edge's token, another tenant's, or no JWT at all is refused,
+    /// and the key stays.
+    #[tokio::test]
+    async fn a_rotation_presenting_a_token_not_its_own_is_refused() {
+        use ed25519_dalek::rand_core::UnwrapErr;
+        use getrandom::SysRng;
+        let mut rng = UnwrapErr(SysRng);
+        let old_key = SigningKey::generate(&mut rng);
+        let new_key = SigningKey::generate(&mut rng);
+        let node_id = NodeId(uuid::Uuid::new_v4());
+        let other = NodeId(uuid::Uuid::new_v4());
+        let repo = Arc::new(StubRepo::default());
+        repo.upsert(&EdgeDaemon {
+            node_id,
+            tenant_id: TenantId::new("t-test").unwrap(),
+            public_key: old_key.verifying_key().to_bytes().to_vec(),
+            capabilities: EdgeCapabilities::default(),
+            status: NodePeerStatus::Active,
+            connection: EdgeConnectionState::Disconnected {
+                since: chrono::Utc::now(),
+            },
+            last_heartbeat_at: None,
+            enrolled_at: chrono::Utc::now(),
+            display_name: String::new(),
+        })
+        .await
+        .unwrap();
+        let svc = RotateEdgeKeyService::new(
+            repo.clone(),
+            Arc::new(StubSecretStore),
+            "transit/keys/test".to_string(),
+            DEFAULT_TOKEN_TTL_SECONDS,
+        );
+        let exp = chrono::Utc::now().timestamp() + 600;
+        for token in [
+            node_token(&other, "t-test", exp).await,
+            node_token(&node_id, "t-other", exp).await,
+            "not-a-token".to_string(),
+        ] {
+            let mut req = build_request(&old_key, &new_key, &node_id);
+            if let Some(env) = req.current_envelope.as_mut() {
+                env.node_security_token = token;
+            }
+            assert!(svc.rotate(req).await.is_err());
+        }
+        assert_eq!(
+            repo.get(&node_id).await.unwrap().unwrap().public_key,
+            old_key.verifying_key().to_bytes().to_vec(),
+            "a refused rotation keeps the key"
+        );
+    }
+
+    /// `aegis edge token refresh` renews a token that may already have
+    /// expired: the edge's own expired token is accepted and blacklisted.
+    #[tokio::test]
+    async fn a_rotation_presenting_its_own_expired_token_blacklists_it() {
+        use ed25519_dalek::rand_core::UnwrapErr;
+        use getrandom::SysRng;
+        let mut rng = UnwrapErr(SysRng);
+        let key = SigningKey::generate(&mut rng);
+        let node_id = NodeId(uuid::Uuid::new_v4());
+        let repo = Arc::new(StubRepo::default());
+        repo.upsert(&EdgeDaemon {
+            node_id,
+            tenant_id: TenantId::new("t-test").unwrap(),
+            public_key: key.verifying_key().to_bytes().to_vec(),
+            capabilities: EdgeCapabilities::default(),
+            status: NodePeerStatus::Active,
+            connection: EdgeConnectionState::Disconnected {
+                since: chrono::Utc::now(),
+            },
+            last_heartbeat_at: None,
+            enrolled_at: chrono::Utc::now(),
+            display_name: String::new(),
+        })
+        .await
+        .unwrap();
+        let svc = RotateEdgeKeyService::new(
+            repo.clone(),
+            Arc::new(StubSecretStore),
+            "transit/keys/test".to_string(),
+            DEFAULT_TOKEN_TTL_SECONDS,
+        );
+        let past = chrono::Utc::now().timestamp() - 60;
+        let expired = node_token(&node_id, "t-test", past).await;
+        let mut req = build_request(&key, &key, &node_id);
+        if let Some(env) = req.current_envelope.as_mut() {
+            env.node_security_token = expired.clone();
+        }
+        svc.rotate(req)
+            .await
+            .expect("an edge may present its own expired token");
+        assert!(repo
+            .is_token_blacklisted(&node_id, &node_token_id(&expired))
+            .await
+            .unwrap());
+    }
+
+    /// ITEM-318: the daemon presents no token (`build_rotate_request` in
+    /// `cli/src/commands/edge/grpc.rs` sends an empty `node_security_token`).
+    /// A rotation that presents none blacklists nothing, so a later rotation
+    /// of another edge, of another tenant, is not refused for a token nobody
+    /// presented. The stub's blacklist is keyed by token id alone, as
+    /// Postgres's `edge_token_blacklist` is.
+    #[tokio::test]
+    async fn a_rotation_presenting_no_token_refuses_no_other_edges_rotation() {
+        use ed25519_dalek::rand_core::UnwrapErr;
+        use getrandom::SysRng;
+        let mut rng = UnwrapErr(SysRng);
+        let repo = Arc::new(StubRepo::default());
+        let mut edges = Vec::new();
+        for tenant in ["t-one", "t-two"] {
+            let key = SigningKey::generate(&mut rng);
+            let node_id = NodeId(uuid::Uuid::new_v4());
+            repo.upsert(&EdgeDaemon {
+                node_id,
+                tenant_id: TenantId::new(tenant).unwrap(),
+                public_key: key.verifying_key().to_bytes().to_vec(),
+                capabilities: EdgeCapabilities::default(),
+                status: NodePeerStatus::Active,
+                connection: EdgeConnectionState::Disconnected {
+                    since: chrono::Utc::now(),
+                },
+                last_heartbeat_at: None,
+                enrolled_at: chrono::Utc::now(),
+                display_name: String::new(),
+            })
+            .await
+            .unwrap();
+            edges.push((key, node_id));
+        }
+        let svc = RotateEdgeKeyService::new(
+            repo.clone(),
+            Arc::new(StubSecretStore),
+            "transit/keys/test".to_string(),
+            DEFAULT_TOKEN_TTL_SECONDS,
+        );
+        let (one_key, one) = &edges[0];
+        let (two_key, two) = &edges[1];
+
+        svc.rotate(build_request(one_key, one_key, one))
+            .await
+            .expect("the first edge refreshes");
+        assert!(
+            !repo
+                .is_token_blacklisted(two, &node_token_id(""))
+                .await
+                .unwrap(),
+            "a rotation presenting no token must blacklist nothing"
+        );
+        svc.rotate(build_request(two_key, two_key, two))
+            .await
+            .expect("another tenant's edge refreshes after it");
     }
 
     #[tokio::test]

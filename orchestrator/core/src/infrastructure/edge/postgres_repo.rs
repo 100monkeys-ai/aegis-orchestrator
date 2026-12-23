@@ -353,19 +353,22 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
                 node_id.0
             );
         }
-        sqlx::query(
-            r#"
+        // A rotation that presented no token blacklists nothing (ITEM-318).
+        if !old_token_id.is_empty() {
+            sqlx::query(
+                r#"
             INSERT INTO edge_token_blacklist (token_id, node_id, expires_at)
             VALUES ($1, $2, $3)
             ON CONFLICT (token_id) DO UPDATE
                 SET expires_at = GREATEST(edge_token_blacklist.expires_at, EXCLUDED.expires_at)
             "#,
-        )
-        .bind(token_blacklist_id(old_token_id))
-        .bind(node_id.0)
-        .bind(old_token_expires_at)
-        .execute(&mut *tx)
-        .await?;
+            )
+            .bind(token_blacklist_id(old_token_id))
+            .bind(node_id.0)
+            .bind(old_token_expires_at)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         sqlx::query(PRUNE_BLACKLIST).execute(&self.pool).await?;
         Ok(())
