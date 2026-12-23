@@ -615,7 +615,8 @@ async fn the_platform_listener_attests_the_worker_over_mutual_tls() {
 #[test]
 fn the_service_role_table_defaults_to_the_worker() {
     let platform: aegis_orchestrator_core::domain::node_config::PlatformConfig =
-        serde_yaml::from_str("ca_key: { source: transit }").unwrap();
+        serde_yaml::from_str("ca_key: { source: transit }\nfirst_certificates: { source: token_review }")
+            .unwrap();
     assert_eq!(
         platform.service_roles,
         BTreeMap::from([("temporal-worker".to_string(), "worker".to_string())])
