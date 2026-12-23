@@ -1164,14 +1164,34 @@ pub(crate) async fn invoke_seal_handler(
     // a binding per remote server (AEGIS ADR-132 S7); it never reaches the
     // remote server.
     let meta = payload_meta(&envelope.payload);
-    match state
-        .tool_invocation_service
-        .invoke_tool_with_meta(&envelope, meta.as_ref())
+    let service = state.tool_invocation_service.clone();
+    let invoked = if starts_a_run(&envelope.payload) {
+        // A start holds its idempotency key until it ends, so it ends
+        // whether or not the caller still waits (zaru ITEM-1781).
+        let envelope = envelope.clone();
+        aegis_orchestrator_core::application::stimulus_router::to_its_end(async move {
+            service
+                .invoke_tool_with_meta(&envelope, meta.as_ref())
+                .await
+        })
         .await
-    {
+    } else {
+        service
+            .invoke_tool_with_meta(&envelope, meta.as_ref())
+            .await
+    };
+    match invoked {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(e) => invoke_refusal_response(&e, &envelope.payload),
     }
+}
+
+/// Whether the signed payload calls `aegis.workflow.run`.
+fn starts_a_run(payload: &serde_json::Value) -> bool {
+    payload
+        .pointer("/params/name")
+        .and_then(serde_json::Value::as_str)
+        == Some("aegis.workflow.run")
 }
 
 /// The payload's `params._meta`, if any.
@@ -2092,6 +2112,34 @@ mod listing_person_tests {
         assert!(person.escalated);
         assert_eq!(person.user_id, "7c3d0000-person");
         assert_eq!(person.tier, None);
+    }
+}
+
+/// zaru ITEM-1781: a run's start outlives the request that asked for it.
+#[cfg(test)]
+mod run_start_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_run_start_outlives_its_caller() {
+        let call = |tool: &str| serde_json::json!({"params": {"name": tool}});
+        assert!(starts_a_run(&call("aegis.workflow.run")));
+        assert!(!starts_a_run(&call("aegis.workflow.status")));
+        assert!(!starts_a_run(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn the_invoke_route_runs_a_start_to_its_end() {
+        let src = include_str!("seal.rs");
+        let start = src
+            .find("pub(crate) async fn invoke_seal_handler(")
+            .unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        let body = &src[start..end];
+        assert!(
+            body.contains("starts_a_run(") && body.contains("to_its_end("),
+            "a caller that hangs up must not drop aegis.workflow.run half way"
+        );
     }
 }
 

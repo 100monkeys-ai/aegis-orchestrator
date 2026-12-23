@@ -998,6 +998,8 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
         let requested_trees = self
             .requested_trees(tenant_id, identity, execution_id, &persisted_input)
             .await?;
+        // How long each step of a start takes, by its run (zaru ITEM-1781).
+        let began = std::time::Instant::now();
         let execution_token = self
             .mint_execution_token(
                 &workflow,
@@ -1008,6 +1010,7 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
                 &requested_trees,
             )
             .await?;
+        let token_ms = began.elapsed().as_millis() as u64;
         self.prepare_trees(
             &workflow,
             tenant_id,
@@ -1017,6 +1020,7 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
             requested_trees,
         )
         .await?;
+        let trees_ms = began.elapsed().as_millis() as u64 - token_ms;
         // ADR-167 D12.2: the run's tree, as its templates read it, so a
         // `tool_call` on the tree server names the lane the run checked and
         // the composition its start pinned (`{{tree.lane}}`).
@@ -1139,6 +1143,14 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
             })
             .await
             .context("Failed to start workflow execution in Temporal")?;
+        tracing::info!(
+            tenant_id = %tenant_id.as_str(),
+            execution_id = %execution_id.0,
+            token_ms,
+            trees_ms,
+            started_ms = began.elapsed().as_millis() as u64,
+            "A run started: its token, its trees, then the whole start from its token on"
+        );
 
         self.execution_repository
             .update_temporal_linkage_for_tenant(

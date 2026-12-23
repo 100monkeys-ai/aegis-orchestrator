@@ -634,6 +634,112 @@ async fn a_changed_version_and_a_taken_name_are_refused() {
     assert!(f.workflows.started.lock().await.is_empty());
 }
 
+/// Starts its first run only once it is told to go on, or refuses it then:
+/// a start that takes longer than its caller waits.
+#[derive(Default)]
+struct SlowStart {
+    entered: tokio::sync::Notify,
+    go_on: tokio::sync::Notify,
+    refuse: std::sync::atomic::AtomicBool,
+    starts: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl StartWorkflowExecutionUseCase for SlowStart {
+    async fn start_execution_for_tenant(
+        &self,
+        _: &TenantId,
+        request: StartWorkflowExecutionRequest,
+        _: Option<&UserIdentity>,
+    ) -> anyhow::Result<StartedWorkflowExecution> {
+        use std::sync::atomic::Ordering;
+        if self.starts.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.go_on.notified().await;
+        }
+        if self.refuse.load(Ordering::SeqCst) {
+            anyhow::bail!("the tree could not be read");
+        }
+        Ok(StartedWorkflowExecution {
+            execution_id: "11111111-1111-4111-8111-111111111111".to_string(),
+            workflow_id: request.workflow_id,
+            workflow: "deploy-site@1.0.0".to_string(),
+            temporal_run_id: String::new(),
+            status: "running".to_string(),
+            started_at: chrono::Utc::now(),
+        })
+    }
+}
+
+/// A router over `slow`, and one call to it whose caller hung up while its
+/// run was starting.
+async fn hung_up(slow: &Arc<SlowStart>) -> Arc<StimulusRouter> {
+    let router = Arc::new(StimulusRouter::new(
+        Arc::new(InMemoryStimulusReceipts::default()),
+        slow.clone(),
+        Arc::new(Ephemeral::default()),
+        None,
+    ));
+    let calling = router.clone();
+    let call = tokio::spawn(async move {
+        calling
+            .route(&tenant("acme"), &person(), stimulus("k1"))
+            .await
+    });
+    slow.entered.notified().await;
+    // As a server drops a request whose client disconnected.
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    router
+}
+
+/// The answer to the same key once it is no longer in flight.
+async fn asked_again(router: &StimulusRouter) -> Result<StimulusAnswer, StimulusRefusal> {
+    for _ in 0..200 {
+        let answer = router
+            .route(&tenant("acme"), &person(), stimulus("k1"))
+            .await;
+        match answer {
+            Err(refusal) if refusal.error == "in_flight" => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            answer => return answer,
+        }
+    }
+    panic!("the key is still held by a call whose caller hung up");
+}
+
+/// ITEM-1781: a start finishes though its caller hung up, and its key then
+/// answers the run it started.
+#[tokio::test]
+async fn a_start_whose_caller_hangs_up_finishes_and_its_key_answers_the_run() {
+    let slow = Arc::new(SlowStart::default());
+    let router = hung_up(&slow).await;
+    slow.go_on.notify_one();
+    match asked_again(&router).await {
+        Ok(StimulusAnswer::Repeated(receipt)) => assert_eq!(
+            receipt.workflow_execution_id,
+            "11111111-1111-4111-8111-111111111111"
+        ),
+        other => panic!("the key does not answer its run: {other:?}"),
+    }
+    assert_eq!(slow.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// ITEM-1781: a start that fails after its caller hung up started nothing,
+/// so it lets its key go and the next call starts again.
+#[tokio::test]
+async fn a_start_that_fails_after_its_caller_hung_up_lets_its_key_go() {
+    let slow = Arc::new(SlowStart::default());
+    let router = hung_up(&slow).await;
+    slow.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    slow.go_on.notify_one();
+    // The next call that finds the key free is refused by its own start.
+    let refused = asked_again(&router).await.unwrap_err();
+    assert_eq!(refused.error, "workflow_not_started", "{refused:?}");
+    assert_eq!(slow.starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
 /// ADR-0217 D2.4: a proposed inline spec registers its version and starts
 /// it marked proposed.
 #[tokio::test]

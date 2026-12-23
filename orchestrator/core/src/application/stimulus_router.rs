@@ -263,8 +263,33 @@ pub trait StimulusReceipts: Send + Sync {
     async fn release(&self, key: &ReceiptKey) -> anyhow::Result<()>;
 }
 
+/// Runs `work` to its end though its caller stops waiting for it.
+///
+/// A server drops a request's future when its client disconnects. A run's
+/// start dropped that way neither completes nor releases its idempotency
+/// key, so every retry is answered `in_flight` until the receipt's
+/// [`RECEIPT_TTL_HOURS`] pass (zaru ITEM-1781). On a task of its own the
+/// start finishes, and its key answers the run or is let go (ADR-173 U3).
+pub async fn to_its_end<F>(work: F) -> F::Output
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    use tracing::Instrument;
+    match tokio::spawn(work.instrument(tracing::Span::current())).await {
+        Ok(output) => output,
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // Only a runtime shutting down cancels the task, and it drops
+            // this future too.
+            Err(_) => std::future::pending().await,
+        },
+    }
+}
+
 /// The router: validates a stimulus, accepts its key once, and starts the
 /// named workflow as the token's person in the token's tenant.
+#[derive(Clone)]
 pub struct StimulusRouter {
     receipts: Arc<dyn StimulusReceipts>,
     workflows: Arc<dyn StartWorkflowExecutionUseCase>,
@@ -288,8 +313,19 @@ impl StimulusRouter {
         }
     }
 
-    /// Routes one stimulus for `person` in `tenant`.
+    /// Routes one stimulus for `person` in `tenant`, to its end though the
+    /// caller hangs up ([`to_its_end`]).
     pub async fn route(
+        &self,
+        tenant: &TenantId,
+        person: &UserIdentity,
+        request: StimulusRequest,
+    ) -> Result<StimulusAnswer, StimulusRefusal> {
+        let (router, tenant, person) = (self.clone(), tenant.clone(), person.clone());
+        to_its_end(async move { router.route_once(&tenant, &person, request).await }).await
+    }
+
+    async fn route_once(
         &self,
         tenant: &TenantId,
         person: &UserIdentity,
