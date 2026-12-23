@@ -11,7 +11,9 @@
 #
 # Filers answer at http://127.0.0.1:8888 and http://127.0.0.1:8889 (gRPC at
 # +10000). The store is the database `postgres` as user `postgres` with
-# trust authentication, as the CI service runs it.
+# trust authentication, as the CI service runs it. Each filer holds at most ten
+# connections: unbounded, the two kept 71 of the server's 100 after the
+# write-back test, and the tests after it could not connect (run 51376212388).
 set -euo pipefail
 
 engine=$1
@@ -29,6 +31,8 @@ store=(
   -e WEED_POSTGRES2_USERNAME=postgres
   -e WEED_POSTGRES2_DATABASE=postgres
   -e WEED_POSTGRES2_SSLMODE=disable
+  -e WEED_POSTGRES2_CONNECTION_MAX_IDLE=2
+  -e WEED_POSTGRES2_CONNECTION_MAX_OPEN=10
 )
 
 "$engine" run -d --name "$prefix-master" --network host "$image" \

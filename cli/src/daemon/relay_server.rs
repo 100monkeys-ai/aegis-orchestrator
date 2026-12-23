@@ -586,7 +586,11 @@ mod tests {
     async fn no_grpc_method_takes_a_connected_apps_token() {
         let interceptor = GrpcIamAuthInterceptor::new(
             identity_provider(&[
-                ("app", consumer("person-1"), "openid zaru-mcp offline_access"),
+                (
+                    "app",
+                    consumer("person-1"),
+                    "openid zaru-mcp offline_access",
+                ),
                 ("person", consumer("person-1"), "openid agent:list"),
                 ("service", service_account(), "agent:execute"),
             ]),
@@ -631,7 +635,11 @@ mod tests {
             &secrets_manager,
             &Some(identity_provider(&[
                 ("person", consumer("person-1"), "openid agent:list"),
-                ("operator", operator(AegisRole::Admin), "openid node:register"),
+                (
+                    "operator",
+                    operator(AegisRole::Admin),
+                    "openid node:register",
+                ),
             ])),
             "127.0.0.1:0",
         );
@@ -647,8 +655,7 @@ mod tests {
         let refused = handler
             .issue_enrollment_token(ask("person"))
             .await
-            .err()
-            .expect("a token without the scope adds no machine");
+            .expect_err("a token without the scope adds no machine");
         assert_eq!(refused.code(), tonic::Code::PermissionDenied);
         assert!(refused.message().contains("node:register"), "{refused}");
 
@@ -657,8 +664,7 @@ mod tests {
         let reached = handler
             .issue_enrollment_token(ask("operator"))
             .await
-            .err()
-            .expect("the test store cannot sign an enrollment token");
+            .expect_err("the test store cannot sign an enrollment token");
         assert_eq!(reached.code(), tonic::Code::Internal, "{reached}");
         assert!(
             reached.message().contains("issue enrollment token"),

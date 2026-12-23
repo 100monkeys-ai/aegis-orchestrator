@@ -1732,9 +1732,11 @@ mod tests {
             let mut declared = Vec::new();
             networks(&raw["spec"], &mut declared);
             for network in declared {
-                let policy: NetworkPolicy = serde_yaml::from_value(network)
-                    .unwrap_or_else(|e| panic!("{name} declares a network that does not parse: {e}"));
-                if let Err(why) = plan.bound("a plan's context", AnyPublicHostGrant::None, &policy) {
+                let policy: NetworkPolicy = serde_yaml::from_value(network).unwrap_or_else(|e| {
+                    panic!("{name} declares a network that does not parse: {e}")
+                });
+                if let Err(why) = plan.bound("a plan's context", AnyPublicHostGrant::None, &policy)
+                {
                     refused.push(format!("{name}: {why}"));
                 }
             }
