@@ -1812,6 +1812,15 @@ const REFINEMENT_AFTER_120_5_S: &str = "Your previous answer exceeded the model 
      Answer this time with a tool call that runs a program to compute the result; do not write \
      the computed result in your text.";
 
+/// The refinement after a time limit of 120.5 s for a run whose call offered
+/// no tools, word for word.
+const REFINEMENT_WITHOUT_TOOLS_AFTER_120_5_S: &str = "Your previous answer exceeded the model \
+     provider's time limit: the provider ended it after 120.5 s, before it finished, so none of \
+     it was kept. Give a shorter answer this time.";
+
+/// Two tries for an agent that declares `cmd.run`.
+const TWO_TRIES: &str = "  execution:\n    mode: iterative\n    max_retries: 2\n    iteration_timeout: \"60s\"\n    llm_timeout_seconds: 30\n";
+
 /// The header paragraph of the previous-tries section, as it ends.
 const SECTION_HEADER_END: &str = "Each result is shown as the model saw it then.\n\n";
 
@@ -1823,7 +1832,7 @@ const SECTION_HEADER_END: &str = "Each result is shown as the model saw it then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_provider_time_limit_refines_the_next_try_with_the_limit() {
     let w = world(
-        agent("60s", 30),
+        requiring_agent(TWO_TRIES),
         vec![ended_at_the_time_limit(), answer("solved by the program")],
     )
     .await;
@@ -1831,6 +1840,11 @@ async fn a_provider_time_limit_refines_the_next_try_with_the_limit() {
     assert_eq!(
         outcome.expect("the second try answers"),
         "solved by the program"
+    );
+    let asked = w.model.asked.lock().unwrap().clone();
+    assert!(
+        asked.iter().all(|(_, tools)| *tools > 0),
+        "every call of this agent must offer tools: {asked:?}"
     );
 
     let told = first_user_message(&w.model.conversation(1));
@@ -1847,6 +1861,48 @@ async fn a_provider_time_limit_refines_the_next_try_with_the_limit() {
     assert_eq!(
         refinement.diff, REFINEMENT_AFTER_120_5_S,
         "try 1's refinement must be the sentence try 2 was sent"
+    );
+}
+
+/// Judge execution 718df32b (zaru ITEM-830): the provider ended the first
+/// call of a judge that declares no tools at its time limit, the next try was
+/// told to answer with a tool call, and the model wrote tool-call syntax as
+/// its verdict. A run whose call offered no tools is told the limit and asked
+/// for a shorter answer, and no tool call is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_time_limit_asks_a_run_without_tools_for_a_shorter_answer() {
+    let w = world(
+        agent("60s", 30),
+        vec![ended_at_the_time_limit(), answer("a short verdict")],
+    )
+    .await;
+    assert_eq!(
+        w.run(None).await.expect("the second try answers"),
+        "a short verdict"
+    );
+    let asked = w.model.asked.lock().unwrap().clone();
+    assert_eq!(
+        asked,
+        vec![(None, 0), (None, 0)],
+        "no call of this agent offers a tool"
+    );
+
+    let try_one = w.records.get(w.execution_id).iterations[0].clone();
+    let refinement = try_one
+        .code_changes
+        .expect("try 1's record must carry the refinement it was given");
+    assert!(
+        !refinement.diff.contains("tool call"),
+        "a run offered no tools must not be asked for a tool call: {}",
+        refinement.diff
+    );
+    assert_eq!(refinement.diff, REFINEMENT_WITHOUT_TOOLS_AFTER_120_5_S);
+    let told = first_user_message(&w.model.conversation(1));
+    assert!(
+        told.contains(&format!(
+            "{SECTION_HEADER_END}{REFINEMENT_WITHOUT_TOOLS_AFTER_120_5_S}\n\n## Try 1"
+        )),
+        "try 2's prompt must carry the refinement try 1's record holds: {told}"
     );
 }
 
@@ -1911,17 +1967,21 @@ async fn a_silent_primary_is_not_the_providers_time_limit() {
     );
 }
 
-/// The refinement's sentence without the seconds, where the provider's
-/// error states none.
+/// The refinement's sentences without the seconds, where the provider's
+/// error states none, with tools offered and without.
 #[test]
 fn the_refinement_without_seconds_says_the_provider_ended_it() {
+    let limit = crate::infrastructure::llm::registry::ProviderTimeLimit { seconds: None };
     assert_eq!(
-        time_limit_refinement(crate::infrastructure::llm::registry::ProviderTimeLimit {
-            seconds: None
-        }),
+        time_limit_refinement(limit, true),
         "Your previous answer exceeded the model provider's time limit: the provider ended it \
          before it finished, so none of it was kept. Answer this time with a tool call that \
          runs a program to compute the result; do not write the computed result in your text."
+    );
+    assert_eq!(
+        time_limit_refinement(limit, false),
+        "Your previous answer exceeded the model provider's time limit: the provider ended it \
+         before it finished, so none of it was kept. Give a shorter answer this time."
     );
 }
 

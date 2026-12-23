@@ -224,20 +224,29 @@ pub(crate) const TEXT_WHERE_A_TOOL_CALL_WAS_REQUIRED: &str =
     "The agent answered with text where it had to call a tool.";
 
 /// The refinement the next try is given when the provider ended this try's
-/// model call at its time limit: the limit, and that the answer is a tool
-/// call running a program, not a result computed in text. The same prompt
-/// would meet the same limit again.
+/// model call at its time limit: the limit, and how to answer within it. The
+/// same prompt would meet the same limit again. A run whose call offered
+/// tools is asked for a tool call running a program, not a result computed
+/// in text. A run whose call offered none is asked for a shorter answer: told
+/// to call a tool, its model writes tool-call syntax as its answer (zaru
+/// ITEM-830).
 pub(crate) fn time_limit_refinement(
     limit: crate::infrastructure::llm::registry::ProviderTimeLimit,
+    offered_tools: bool,
 ) -> String {
     let ended = match limit.seconds {
         Some(seconds) => format!("the provider ended it after {seconds:.1} s, before it finished"),
         None => "the provider ended it before it finished".to_string(),
     };
+    let next = if offered_tools {
+        "Answer this time with a tool call that runs a program to compute the result; do not \
+         write the computed result in your text."
+    } else {
+        "Give a shorter answer this time."
+    };
     format!(
         "Your previous answer exceeded the model provider's time limit: {ended}, so none of \
-         it was kept. Answer this time with a tool call that runs a program to compute the \
-         result; do not write the computed result in your text."
+         it was kept. {next}"
     )
 }
 
@@ -1327,8 +1336,13 @@ impl InnerLoopService {
             {
                 Ok(output) => output,
                 Err(e) => {
-                    self.record_time_limit_refinement(execution_id_str, ctx.iteration_number, &e)
-                        .await;
+                    self.record_time_limit_refinement(
+                        execution_id_str,
+                        ctx.iteration_number,
+                        !tool_schemas.is_empty(),
+                        &e,
+                    )
+                    .await;
                     // A try the provider's rate limit or unavailability ends,
                     // once the call's own retries are spent, is recorded
                     // exhausted by it, and the supervisor does not count it
@@ -2371,12 +2385,14 @@ impl InnerLoopService {
     /// When the provider ended this try's model call at its time limit,
     /// record on the iteration the refinement the next try is given
     /// ([`time_limit_refinement`]), before the gateway answers and the try
-    /// fails. Any other failure, the agent's own `llm_timeout_seconds`
+    /// fails. `offered_tools` says whether that call offered the model any
+    /// tool. Any other failure, the agent's own `llm_timeout_seconds`
     /// among them, records none.
     async fn record_time_limit_refinement(
         &self,
         execution_id_str: &str,
         iteration: u8,
+        offered_tools: bool,
         e: &anyhow::Error,
     ) {
         use crate::infrastructure::llm::registry::ModelCallFailure;
@@ -2396,7 +2412,7 @@ impl InnerLoopService {
                 iteration,
                 crate::domain::execution::CodeDiff {
                     file_path: String::new(),
-                    diff: time_limit_refinement(limit),
+                    diff: time_limit_refinement(limit, offered_tools),
                 },
             )
             .await
