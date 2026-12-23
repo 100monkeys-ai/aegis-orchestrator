@@ -434,6 +434,15 @@ pub(crate) fn core_pool_options_checking_after(
         })
 }
 
+/// 1 while the platform listener serves, 0 until then and once it ends. Core
+/// answers `/health` without it, and without it the temporal worker may have
+/// no certificate and cannot publish a run's events.
+const PLATFORM_LISTENER_METRIC: &str = "aegis_platform_listener_up";
+
+fn report_platform_listener(up: bool) {
+    metrics::gauge!(PLATFORM_LISTENER_METRIC).set(if up { 1.0 } else { 0.0 });
+}
+
 /// Open the platform CA, issue the orchestrator's platform certificate,
 /// renew it at half-life, provide first certificates as
 /// `spec.platform.first_certificates` says, and serve `ExecutionEvents` and
@@ -447,6 +456,7 @@ async fn open_platform_ca(
     >,
 ) -> Option<Arc<aegis_orchestrator_core::infrastructure::platform_tls::ca::PlatformCa>> {
     use aegis_orchestrator_core::infrastructure::platform_tls::{open_ca, PlatformStartError};
+    report_platform_listener(false);
     let Some(platform) = config.spec.platform.as_ref() else {
         tracing::error!("{}", PlatformStartError::NotConfigured);
         return None;
@@ -558,6 +568,7 @@ async fn start_platform_listener(
             platform.service_roles.clone(),
         ),
     );
+    report_platform_listener(true);
     tokio::spawn(async move {
         let services = PlatformServices {
             execution_events: Some(ExecutionEventsService::new(intake)),
@@ -567,8 +578,13 @@ async fn start_platform_listener(
         if let Err(e) = serve_platform(tcp, identity, services).await {
             tracing::error!("{e}");
         }
+        report_platform_listener(false);
     });
 }
+
+#[cfg(test)]
+#[path = "platform_listener_metric_tests.rs"]
+mod platform_listener_metric_tests;
 
 #[cfg(test)]
 #[path = "pool_round_trips_tests.rs"]
