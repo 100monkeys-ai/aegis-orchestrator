@@ -117,6 +117,19 @@ pub struct RunContainerStepUseCase {
     files: std::sync::OnceLock<Arc<crate::application::step_files::StepFilesUseCase>>,
 }
 
+/// The id a step's volumes are registered and mounted under, its own. The
+/// worker names every step of a run by the run's id, which its events keep; a
+/// registration or a mount under it would be shared by the run's concurrent
+/// steps, and the first to end would take it from the others (zaru
+/// ITEM-1776). A step already named by an id of its own keeps it.
+fn mount_id_of(input: &RunContainerStepInput) -> ExecutionId {
+    if input.workflow_execution_id == Some(input.execution_id.0) {
+        ExecutionId::new()
+    } else {
+        input.execution_id
+    }
+}
+
 /// The refusal of a step on a node with no network layer (AEGIS ADR-169
 /// D8): no tenant container runs off its run's network.
 pub const NO_NETWORK_LAYER: &str =
@@ -1035,13 +1048,13 @@ impl RunContainerStepUseCase {
         endpoint: crate::domain::runtime::RunEndpoint,
         run_ca: Option<String>,
     ) -> Result<RunContainerStepOutput, RunContainerStepError> {
-        let step = input.execution_id;
-        self.mount_run_volumes(&input).await?;
-        if let Err(refused) = self.mount_run_repositories(&mut input).await {
+        let step = mount_id_of(&input);
+        self.mount_run_volumes(&input, step).await?;
+        if let Err(refused) = self.mount_run_repositories(&mut input, step).await {
             self.put_back(step);
             return Err(refused);
         }
-        if let Err(refused) = self.mount_run_tree(&mut input).await {
+        if let Err(refused) = self.mount_run_tree(&mut input, step).await {
             self.put_back(step);
             return Err(refused);
         }
@@ -1052,7 +1065,7 @@ impl RunContainerStepUseCase {
                 return Err(refused);
             }
         };
-        let staged = match self.mount_run_attachments(&mut input).await {
+        let staged = match self.mount_run_attachments(&mut input, step).await {
             Ok(staged) => staged,
             Err(refused) => {
                 self.put_back(step);
@@ -1078,7 +1091,7 @@ impl RunContainerStepUseCase {
             None => (Vec::new(), Vec::new()),
         };
         let result = self
-            .execute_with(input, endpoint, restore, collect, run_ca)
+            .execute_with(input, step, endpoint, restore, collect, run_ca)
             .await;
         self.put_back(step);
         self.remove_attachments(staged).await;
@@ -1162,6 +1175,7 @@ impl RunContainerStepUseCase {
     async fn mount_run_volumes(
         &self,
         input: &RunContainerStepInput,
+        step: ExecutionId,
     ) -> Result<(), RunContainerStepError> {
         let Some((volumes, registry)) = self.volumes.get() else {
             return Ok(());
@@ -1197,7 +1211,7 @@ impl RunContainerStepUseCase {
             let volume = &input.volumes[index];
             registry.register(VolumeRegistration {
                 volume_id,
-                execution_id: input.execution_id,
+                execution_id: step,
                 workflow_execution_id: Some(run),
                 run_repository: None,
                 container_uid: 1000,
@@ -1224,6 +1238,7 @@ impl RunContainerStepUseCase {
     async fn mount_run_tree(
         &self,
         input: &mut RunContainerStepInput,
+        step: ExecutionId,
     ) -> Result<(), RunContainerStepError> {
         use crate::domain::run_tree::{
             RunTreeError, NO_TREE_SERVICE, RUN_HOLDS_NO_TREE, RUN_TREE_VOLUME,
@@ -1252,13 +1267,7 @@ impl RunContainerStepUseCase {
                 (volume.mount_path.clone(), volume.read_only)
             };
             let mount = trees
-                .mount_for_execution(
-                    &input.tenant_id,
-                    run,
-                    input.execution_id,
-                    &mount_path,
-                    read_only,
-                )
+                .mount_for_execution(&input.tenant_id, run, step, &mount_path, read_only)
                 .await
                 .map_err(|e| match e {
                     RunTreeError::Refused(sentence) => RunContainerStepError::Refused(sentence),
@@ -1291,6 +1300,7 @@ impl RunContainerStepUseCase {
     async fn mount_run_attachments(
         &self,
         input: &mut RunContainerStepInput,
+        step: ExecutionId,
     ) -> Result<Vec<StagedAttachments>, RunContainerStepError> {
         let entries: Vec<usize> = input
             .volumes
@@ -1315,7 +1325,7 @@ impl RunContainerStepUseCase {
         let mut staged_all: Vec<StagedAttachments> = Vec::with_capacity(entries.len());
         for index in entries {
             let refused = match attachments
-                .stage_for_step(&input.tenant_id, run, input.execution_id)
+                .stage_for_step(&input.tenant_id, run, step)
                 .await
             {
                 Ok(Some(staged)) => {
@@ -1324,7 +1334,7 @@ impl RunContainerStepUseCase {
                     volume.read_only = true;
                     registry.register(VolumeRegistration {
                         volume_id: staged.volume_id,
-                        execution_id: input.execution_id,
+                        execution_id: step,
                         workflow_execution_id: Some(run),
                         run_repository: None,
                         container_uid: 1000,
@@ -1379,6 +1389,7 @@ impl RunContainerStepUseCase {
     async fn mount_run_repositories(
         &self,
         input: &mut RunContainerStepInput,
+        step: ExecutionId,
     ) -> Result<(), RunContainerStepError> {
         if !input
             .volumes
@@ -1434,7 +1445,7 @@ impl RunContainerStepUseCase {
             let volume = &mut input.volumes[index];
             registry.register(VolumeRegistration {
                 volume_id: mount.volume_id,
-                execution_id: input.execution_id,
+                execution_id: step,
                 workflow_execution_id: Some(run),
                 run_repository: None,
                 container_uid: 1000,
@@ -1463,13 +1474,15 @@ impl RunContainerStepUseCase {
         input: RunContainerStepInput,
         endpoint: crate::domain::runtime::RunEndpoint,
     ) -> Result<RunContainerStepOutput, ContainerStepError> {
-        self.execute_with(input, endpoint, Vec::new(), Vec::new(), None)
+        let step = input.execution_id;
+        self.execute_with(input, step, endpoint, Vec::new(), Vec::new(), None)
             .await
     }
 
     async fn execute_with(
         &self,
         input: RunContainerStepInput,
+        step: ExecutionId,
         endpoint: crate::domain::runtime::RunEndpoint,
         restore: Vec<crate::domain::runtime::RestoreArchive>,
         collect: Vec<crate::domain::runtime::CollectRequest>,
@@ -1541,7 +1554,7 @@ impl RunContainerStepUseCase {
                 None => config,
             };
 
-            match self.runner.run_step(config).await {
+            match self.runner.run_step_mounted_as(config, step).await {
                 Ok(result) => {
                     info!(
                         execution_id = %input.execution_id,
@@ -3053,6 +3066,101 @@ spec:
             !registry.holds(owned, step),
             "the step's registration of its run's shared volume outlived the step"
         );
+    }
+
+    /// What a mounting step saw of its registration: whether one was there
+    /// and whether it admits writes.
+    type SeenRegistration = Option<bool>;
+
+    /// A runner whose step `writer` runs until the step `reader` has ended,
+    /// then reads the registration it may mount the volume under.
+    struct WriterOutlivesReader {
+        registry: NfsVolumeRegistry,
+        volume: VolumeId,
+        writer_started: tokio::sync::Notify,
+        reader_ended: tokio::sync::Notify,
+        seen_by_writer: Mutex<Option<SeenRegistration>>,
+        event_ids: Mutex<Vec<ExecutionId>>,
+    }
+
+    #[async_trait]
+    impl ContainerStepRunner for WriterOutlivesReader {
+        async fn run_step(
+            &self,
+            config: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            self.event_ids.lock().unwrap().push(config.execution_id);
+            if config.name == "reader" {
+                self.writer_started.notified().await;
+                return Ok(ok_result(0));
+            }
+            self.writer_started.notify_one();
+            self.reader_ended.notified().await;
+            let seen = self
+                .registry
+                .registration_for_step(
+                    self.volume,
+                    config.execution_id,
+                    config.workflow_execution_id,
+                )
+                .map(|context| !context.policy.write.is_empty());
+            *self.seen_by_writer.lock().unwrap() = Some(seen);
+            Ok(ok_result(0))
+        }
+    }
+
+    /// Zaru ITEM-1776: the worker names every step of a run by the run's id.
+    /// A read-only step of a run that ends while another writes to the same
+    /// volume takes only its own registration: the writer keeps its own,
+    /// writable. Both steps' events still name the run.
+    #[tokio::test]
+    async fn a_step_that_ends_leaves_a_concurrent_step_of_its_run_its_registration() {
+        let registry = NfsVolumeRegistry::new();
+        let run = uuid::Uuid::new_v4();
+        let owned = VolumeId(uuid::Uuid::new_v4());
+        let runner = Arc::new(WriterOutlivesReader {
+            registry: registry.clone(),
+            volume: owned,
+            writer_started: tokio::sync::Notify::new(),
+            reader_ended: tokio::sync::Notify::new(),
+            seen_by_writer: Mutex::new(None),
+            event_ids: Mutex::new(Vec::new()),
+        });
+        let use_case = RunContainerStepUseCase::new(runner.clone());
+        use_case.set_step_networks(Arc::new(OneNetwork));
+        use_case.set_run_volumes(Arc::new(RunVolumes { run, owned }), registry.clone());
+        let step = |name: &str, read_only: bool| {
+            let mut input = make_input(name);
+            input.execution_id = ExecutionId(run);
+            input.workflow_execution_id = Some(run);
+            input.volumes = vec![crate::domain::workflow::ContainerVolumeMount {
+                name: owned.0.to_string(),
+                mount_path: "/out".to_string(),
+                read_only,
+            }];
+            input
+        };
+
+        let (writer, reader) = tokio::join!(use_case.run(step("writer", false)), async {
+            let ended = use_case.run(step("reader", true)).await;
+            runner.reader_ended.notify_one();
+            ended
+        });
+        for ended in [writer, reader] {
+            ended.unwrap_or_else(|e| panic!("a step was not run: {e}"));
+        }
+
+        assert_eq!(
+            *runner.seen_by_writer.lock().unwrap(),
+            Some(Some(true)),
+            "the reader's end took the writer's registration, or its write access"
+        );
+        assert_eq!(
+            *runner.event_ids.lock().unwrap(),
+            vec![ExecutionId(run), ExecutionId(run)],
+            "a step's events do not name its run"
+        );
+        assert_eq!(registry.count(), 0, "a registration outlived its step");
     }
 
     /// A step's run volume is the run's only when the run owns it, in the

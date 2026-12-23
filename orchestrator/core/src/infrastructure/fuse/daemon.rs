@@ -79,6 +79,14 @@ pub fn mount_key(execution_id: &str, volume_id: &str) -> String {
     format!("{execution_id}/{volume_id}")
 }
 
+/// The host path of an execution's mount of a volume when its request names
+/// none. Two executions, and two steps of one run, that mount one volume at
+/// once each have their own mount, so the path names both. It is directly
+/// under `prefix`, where the orphan reaper looks.
+pub fn default_mountpoint(prefix: &str, execution_id: &str, volume_id: &str) -> String {
+    format!("{prefix}/{execution_id}.{volume_id}")
+}
+
 /// FUSE daemon errors
 #[derive(Debug, Error)]
 pub enum FuseDaemonError {

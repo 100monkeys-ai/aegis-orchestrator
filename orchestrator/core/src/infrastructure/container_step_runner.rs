@@ -21,6 +21,7 @@
 use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
 use crate::application::volume_manager::VolumeService;
 use crate::domain::events::{ContainerRunEvent, ContainerRunFailureReason};
+use crate::domain::execution::ExecutionId;
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::runtime::{
     ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner,
@@ -62,7 +63,7 @@ pub struct ContainerStepRunnerConfig {
     /// driver mounts. This is required for rootless container runtimes (Podman).
     pub fuse_daemon: Option<Arc<crate::infrastructure::fuse::daemon::FuseFsalDaemon>>,
     /// Host directory prefix for FUSE mountpoints (ADR-107).
-    /// Each volume is mounted at `{fuse_mount_prefix}/{volume_name}`.
+    /// Each volume is mounted at `{fuse_mount_prefix}/{mount id}.{volume_name}`.
     /// Default: `/tmp/aegis-fuse-mounts`.
     pub fuse_mount_prefix: String,
     /// gRPC client to the host-side FUSE daemon's FuseMountService (ADR-107).
@@ -544,6 +545,15 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         &self,
         config: ContainerStepConfig,
     ) -> Result<ContainerStepResult, ContainerStepError> {
+        let mounts = config.execution_id;
+        self.run_step_mounted_as(config, mounts).await
+    }
+
+    async fn run_step_mounted_as(
+        &self,
+        config: ContainerStepConfig,
+        mounts: ExecutionId,
+    ) -> Result<ContainerStepResult, ContainerStepError> {
         let start = Instant::now();
 
         info!(
@@ -665,7 +675,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             }
 
             // ─── Register volumes for this ContainerRun's execution context ──────────
-            // Register each volume with the ContainerRun's execution_id AND the
+            // Register each volume with the step's mount id (`mounts`) AND the
             // workflow_execution_id. FSAL authorize() matches WorkflowExecution
             // ownership via the volume context lookup — no DB writes needed.
             // Only a registration of the step's own execution or of its own
@@ -677,13 +687,13 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                     let volume_id = VolumeId(uuid);
                     if let Some(existing_ctx) = self.volume_registry.registration_for_step(
                         volume_id,
-                        config.execution_id,
+                        mounts,
                         config.workflow_execution_id,
                     ) {
                         let policy = FsalAccessPolicy::for_step_volume(vm.read_only);
                         self.volume_registry.register(VolumeRegistration {
                             volume_id,
-                            execution_id: config.execution_id,
+                            execution_id: mounts,
                             workflow_execution_id: existing_ctx
                                 .workflow_execution_id
                                 .or(config.workflow_execution_id),
@@ -697,6 +707,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                         debug!(
                             volume_id = %volume_id,
                             execution_id = %config.execution_id,
+                            mounts = %mounts,
                             workflow_execution_id = ?config.workflow_execution_id,
                             "Registered NFS volume for ContainerRun execution context"
                         );
@@ -769,7 +780,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
 
                         let existing_ctx = match self.volume_registry.registration_for_step(
                             volume_id,
-                            config.execution_id,
+                            mounts,
                             config.workflow_execution_id,
                         ) {
                             Some(ctx) => ctx,
@@ -790,7 +801,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                         let grpc_req =
                             crate::infrastructure::aegis_runtime_proto::FuseMountRequest {
                                 volume_id: volume_id.0.to_string(),
-                                execution_id: config.execution_id.0.to_string(),
+                                execution_id: mounts.0.to_string(),
                                 mount_point: String::new(), // Let daemon decide
                                 read_paths: policy.read,
                                 write_paths: policy.write,
@@ -824,7 +835,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                                         "Configured gRPC FUSE mount for container step"
                                     );
                                     grpc_mounted_volumes.push((
-                                        config.execution_id.0.to_string(),
+                                        mounts.0.to_string(),
                                         volume_id.0.to_string(),
                                     ));
                                     grpc_mounts.push(Mount {
@@ -882,19 +893,24 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
 
                             let existing_ctx = self.volume_registry.registration_for_step(
                                 volume_id,
-                                config.execution_id,
+                                mounts,
                                 config.workflow_execution_id,
                             )?;
                             let policy = FsalAccessPolicy::for_step_volume(vm.read_only);
 
-                            let mountpoint_path = format!("{}/{}", self.fuse_mount_prefix, vm.name);
+                            let mountpoint_path =
+                                crate::infrastructure::fuse::daemon::default_mountpoint(
+                                    &self.fuse_mount_prefix,
+                                    &mounts.0.to_string(),
+                                    &vm.name,
+                                );
                             let identity = step_identity((
                                 existing_ctx.container_uid,
                                 existing_ctx.container_gid,
                             ));
                             let fuse_context =
                                 crate::infrastructure::fuse::daemon::FuseVolumeContext {
-                                    execution_id: config.execution_id,
+                                    execution_id: mounts,
                                     volume_id,
                                     workflow_execution_id: existing_ctx
                                         .workflow_execution_id

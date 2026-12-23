@@ -35,7 +35,7 @@ use aegis_orchestrator_core::infrastructure::aegis_runtime_proto::{
     FuseUnmountResponse,
 };
 use aegis_orchestrator_core::infrastructure::fuse::daemon::{
-    DegradedMountRegistry, FuseFsalDaemon, FuseMountHandle, FuseVolumeContext,
+    default_mountpoint, DegradedMountRegistry, FuseFsalDaemon, FuseMountHandle, FuseVolumeContext,
 };
 use aegis_orchestrator_core::infrastructure::fuse::grpc_backend::GrpcFsalBackend;
 
@@ -203,7 +203,7 @@ impl FuseMountService for FuseMountServiceImpl {
         };
 
         let mountpoint = if req.mount_point.is_empty() {
-            format!("{}/{}", self.mount_prefix, req.volume_id)
+            default_mountpoint(&self.mount_prefix, &req.execution_id, &req.volume_id)
         } else {
             req.mount_point.clone()
         };
@@ -578,8 +578,8 @@ pub async fn handle_command(command: FuseDaemonCommand, _output: OutputFormat) -
 #[cfg(test)]
 mod tests {
     use super::{
-        mount_key, reap_orphaned_mount_dirs, shutdown_lazy_unmount, MountHandleMap,
-        MountsInProgress,
+        default_mountpoint, mount_key, reap_orphaned_mount_dirs, shutdown_lazy_unmount,
+        MountHandleMap, MountsInProgress,
     };
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
@@ -710,6 +710,21 @@ mod tests {
             !key_other.ends_with(&suffix),
             "key for different volume must NOT match wildcard"
         );
+    }
+
+    #[test]
+    fn each_executions_mount_of_a_volume_has_its_own_path_directly_under_the_prefix() {
+        let volume = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let first = default_mountpoint("/run/aegis/fuse", "step-1", volume);
+        let second = default_mountpoint("/run/aegis/fuse", "step-2", volume);
+        assert_ne!(first, second);
+        for path in [&first, &second] {
+            assert_eq!(
+                std::path::Path::new(path).parent(),
+                Some(std::path::Path::new("/run/aegis/fuse")),
+                "the orphan reaper reads only the prefix's own directories"
+            );
+        }
     }
 
     /// Regression: exact unmount (with both execution_id and volume_id) must

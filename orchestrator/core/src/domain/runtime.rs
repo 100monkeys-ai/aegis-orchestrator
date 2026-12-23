@@ -807,6 +807,19 @@ pub trait ContainerStepRunner: Send + Sync {
         config: ContainerStepConfig,
     ) -> Result<ContainerStepResult, ContainerStepError>;
 
+    /// [`Self::run_step`], with the step's volumes mounted under `mounts`, the
+    /// id they are registered under, where that is not `config.execution_id`:
+    /// a step named by its run's id shares that id with every other step of
+    /// the run, and its mounts are its own. A runner that mounts nothing runs
+    /// the step as it is.
+    async fn run_step_mounted_as(
+        &self,
+        config: ContainerStepConfig,
+        _mounts: ExecutionId,
+    ) -> Result<ContainerStepResult, ContainerStepError> {
+        self.run_step(config).await
+    }
+
     /// The container a process that has since died started for the step
     /// `execution_id`, running or stopped, while the engine still holds it
     /// (AEGIS ADR-172 D1: a harness child outlives its node's restart). By
