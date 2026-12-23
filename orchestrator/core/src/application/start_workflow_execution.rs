@@ -779,8 +779,9 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
                 tenant_id: tenant_id.clone(),
             };
 
-            // Build a default identity for tenant-scoped resolution (user identity not
-            // available at this layer — tier defaults apply via the resolver).
+            // The tenant scope's identity: the resolver holds a tenant user to
+            // the tier `tenant_id` is held to (its quotas' tier), so a Free
+            // person's own tenant is held to Free (aegis-architecture W95).
             let default_identity = crate::domain::iam::UserIdentity {
                 sub: "tenant-scope".to_string(),
                 realm_slug: "aegis-system".to_string(),
@@ -829,8 +830,17 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
                 }
             }
 
-            // ADR-072: dual-scope — enforce user-scoped rate limit when identity is available
-            if let Some(id) = identity {
+            // ADR-072: dual-scope — the user scope is charged to the person who
+            // starts the run; a service account (the Temporal worker starting a
+            // child workflow) is never charged, the tenant scope above charging
+            // the run at its tenant's tier (aegis-architecture W95).
+            let person = identity.filter(|id| {
+                !matches!(
+                    id.identity_kind,
+                    crate::domain::iam::IdentityKind::ServiceAccount { .. }
+                )
+            });
+            if let Some(id) = person {
                 let user_scope = RateLimitScope::User {
                     tenant_id: tenant_id.clone(),
                     user_id: id.sub.clone(),

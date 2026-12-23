@@ -16,6 +16,15 @@
 //! the [`ConsumerTierSource`] port, because the writers rebuild the
 //! identity they pass (an execution's initiating user, a schedule's stored
 //! owner) and the claim it carries is not the subscriber's live tier.
+//!
+//! A tenant user, a service account or a workload is held to the tier of
+//! the tenant it acts in, read through the [`TenantTierSource`] port: the
+//! tier that tenant's quotas are held to ([`quota_tier`]). That is how the
+//! tenant-scope checks (`ExecutionService::start_execution`,
+//! `StartWorkflowExecutionUseCase::start_execution_for_tenant`) and the
+//! Temporal worker's agent states reach here, so a Free person's own tenant
+//! is held to Free's executions, not Enterprise's (aegis-architecture W95).
+//! Only an operator is held to Enterprise without reading a tier.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,12 +36,15 @@ use crate::application::effective_tier_service::{
     EffectiveTierError, EffectiveTierService, StandardEffectiveTierService, TierSyncPort,
     UserClaims,
 };
+use crate::application::person_tier::{PersonTiers, RepositoryPersonTiers};
+use crate::application::tenant_quota::quota_tier;
 use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
 use crate::domain::rate_limit::{
     tier_defaults, ConsumerTierSource, RateLimitBucket, RateLimitError, RateLimitPolicy,
-    RateLimitPolicyResolver, RateLimitResourceType, RateLimitWindow,
+    RateLimitPolicyResolver, RateLimitResourceType, RateLimitWindow, TenantTierSource,
 };
 use crate::domain::team::MembershipRepository;
+use crate::domain::tenancy::TenantTier;
 use crate::domain::tenant::TenantId;
 use crate::infrastructure::repositories::{
     BillingRepository, PgMembershipRepository, PgTeamRepository, PostgresBillingRepository,
@@ -114,11 +126,55 @@ impl ConsumerTierSource for EffectiveTierSource {
     }
 }
 
+/// A tenant's tier from the orchestrator's database: the tier its quotas
+/// are held to ([`quota_tier`]). A person's own tenant (`u-{hex}`) is held
+/// to its person's tier (the highest of their own subscription and their
+/// active, non-suspended teams', [`crate::application::person_tier`]); any
+/// other tenant to its own active subscription's, else Free; the platform's
+/// own tenants to Enterprise.
+pub struct QuotaTierSource {
+    person_tiers: Arc<dyn PersonTiers>,
+    billing: Arc<dyn BillingRepository>,
+}
+
+impl QuotaTierSource {
+    /// The store in `pool`, read only.
+    pub fn from_pool(pool: PgPool) -> Self {
+        let billing: Arc<dyn BillingRepository> =
+            Arc::new(PostgresBillingRepository::new(pool.clone()));
+        let person_tiers = Arc::new(RepositoryPersonTiers::new(
+            Arc::new(PgTeamRepository::new(pool.clone())),
+            Arc::new(PgMembershipRepository::new(pool)),
+            billing.clone(),
+        ));
+        Self {
+            person_tiers,
+            billing,
+        }
+    }
+}
+
+#[async_trait]
+impl TenantTierSource for QuotaTierSource {
+    async fn tenant_tier(&self, tenant_id: &TenantId) -> Result<ZaruTier, RateLimitError> {
+        let tier = quota_tier(self.person_tiers.as_ref(), self.billing.as_ref(), tenant_id)
+            .await
+            .map_err(|e| RateLimitError::PolicyResolutionFailed(format!("quota_tier: {e}")))?;
+        Ok(match tier {
+            TenantTier::Free => ZaruTier::Free,
+            TenantTier::Pro => ZaruTier::Pro,
+            TenantTier::Business => ZaruTier::Business,
+            TenantTier::Enterprise | TenantTier::System => ZaruTier::Enterprise,
+        })
+    }
+}
+
 /// Resolves rate-limit policies using the override hierarchy:
 /// user → tenant → tier defaults.
 pub struct HierarchicalPolicyResolver {
     pool: PgPool,
     consumer_tiers: Arc<dyn ConsumerTierSource>,
+    tenant_tiers: Arc<dyn TenantTierSource>,
 }
 
 impl HierarchicalPolicyResolver {
@@ -126,9 +182,11 @@ impl HierarchicalPolicyResolver {
     /// the same database holds ([`EffectiveTierSource`]).
     pub fn new(pool: PgPool) -> Self {
         let consumer_tiers = Arc::new(EffectiveTierSource::from_pool(pool.clone()));
+        let tenant_tiers = Arc::new(QuotaTierSource::from_pool(pool.clone()));
         Self {
             pool,
             consumer_tiers,
+            tenant_tiers,
         }
     }
 
@@ -138,41 +196,55 @@ impl HierarchicalPolicyResolver {
         self
     }
 
-    /// The tier a policy's defaults are taken from: for a consumer user the
-    /// effective tier the store holds, or the identity's claim when the store
-    /// holds nothing for the user or cannot be read; for every other
-    /// identity kind, [`Self::resolve_tier`].
-    async fn tier_for(&self, identity: &UserIdentity) -> ZaruTier {
-        let claimed = Self::resolve_tier(identity);
+    /// Read a tenant's tier from `source` instead.
+    pub fn with_tenant_tiers(mut self, source: Arc<dyn TenantTierSource>) -> Self {
+        self.tenant_tiers = source;
+        self
+    }
+
+    /// The tier a policy's defaults are taken from (ADR-072 §3): for a
+    /// consumer user the effective tier the store holds, or the identity's
+    /// claim when the store holds nothing for the user or cannot be read;
+    /// for an operator Enterprise; for a tenant user, a service account or
+    /// a workload the tier `tenant_id` is held to ([`TenantTierSource`]). A
+    /// tenant tier that cannot be read fails the resolution: it is never
+    /// guessed, least of all as Enterprise.
+    async fn tier_for(
+        &self,
+        identity: &UserIdentity,
+        tenant_id: &TenantId,
+    ) -> Result<ZaruTier, RateLimitError> {
+        let Some(claimed) = Self::claimed_tier(identity) else {
+            return self.tenant_tiers.tenant_tier(tenant_id).await;
+        };
         if !matches!(identity.identity_kind, IdentityKind::ConsumerUser { .. }) {
-            return claimed;
+            return Ok(claimed);
         }
         match self.consumer_tiers.consumer_tier(&identity.sub).await {
-            Ok(Some(tier)) => tier,
-            Ok(None) => claimed,
+            Ok(Some(tier)) => Ok(tier),
+            Ok(None) => Ok(claimed),
             Err(e) => {
                 tracing::warn!(
                     user_id = %identity.sub,
                     error = %e,
                     "effective tier unreadable; the identity's claim stands"
                 );
-                claimed
+                Ok(claimed)
             }
         }
     }
 
-    /// Derive the [`ZaruTier`] from the authenticated identity.
-    ///
-    /// Consumer users carry their tier in the JWT claim; all other identity
-    /// kinds (operators, service accounts, tenant users) are treated as
-    /// Enterprise for rate-limiting purposes.
-    fn resolve_tier(identity: &UserIdentity) -> ZaruTier {
+    /// The tier the identity itself names: a consumer user's JWT claim, and
+    /// Enterprise for an operator. `None` for a tenant user, a service
+    /// account or a workload, which name no tier of their own and are held
+    /// to their tenant's ([`Self::tier_for`]).
+    fn claimed_tier(identity: &UserIdentity) -> Option<ZaruTier> {
         match &identity.identity_kind {
-            IdentityKind::ConsumerUser { zaru_tier, .. } => zaru_tier.clone(),
+            IdentityKind::ConsumerUser { zaru_tier, .. } => Some(zaru_tier.clone()),
+            IdentityKind::Operator { .. } => Some(ZaruTier::Enterprise),
             IdentityKind::TenantUser { .. }
-            | IdentityKind::Operator { .. }
             | IdentityKind::ServiceAccount { .. }
-            | IdentityKind::Workload { .. } => ZaruTier::Enterprise,
+            | IdentityKind::Workload { .. } => None,
         }
     }
 
@@ -315,7 +387,7 @@ impl RateLimitPolicyResolver for HierarchicalPolicyResolver {
         }
 
         // 3. Tier defaults (lowest priority)
-        let tier = self.tier_for(identity).await;
+        let tier = self.tier_for(identity, tenant_id).await?;
         let defaults = tier_defaults(&tier);
         let policy = defaults
             .into_iter()
@@ -334,7 +406,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_tier_consumer_free() {
+    fn claimed_tier_consumer_free() {
         let identity = UserIdentity {
             sub: "u-1".into(),
             realm_slug: "zaru-consumer".into(),
@@ -347,13 +419,13 @@ mod tests {
             },
         };
         assert_eq!(
-            HierarchicalPolicyResolver::resolve_tier(&identity),
-            ZaruTier::Free
+            HierarchicalPolicyResolver::claimed_tier(&identity),
+            Some(ZaruTier::Free)
         );
     }
 
     #[test]
-    fn resolve_tier_consumer_pro() {
+    fn claimed_tier_consumer_pro() {
         let identity = UserIdentity {
             sub: "u-2".into(),
             realm_slug: "zaru-consumer".into(),
@@ -366,13 +438,13 @@ mod tests {
             },
         };
         assert_eq!(
-            HierarchicalPolicyResolver::resolve_tier(&identity),
-            ZaruTier::Pro
+            HierarchicalPolicyResolver::claimed_tier(&identity),
+            Some(ZaruTier::Pro)
         );
     }
 
     #[test]
-    fn resolve_tier_tenant_user_is_enterprise() {
+    fn claimed_tier_tenant_user_names_none() {
         let identity = UserIdentity {
             sub: "u-3".into(),
             realm_slug: "tenant-acme".into(),
@@ -383,14 +455,11 @@ mod tests {
                 tenant_slug: "acme".into(),
             },
         };
-        assert_eq!(
-            HierarchicalPolicyResolver::resolve_tier(&identity),
-            ZaruTier::Enterprise
-        );
+        assert_eq!(HierarchicalPolicyResolver::claimed_tier(&identity), None);
     }
 
     #[test]
-    fn resolve_tier_operator_is_enterprise() {
+    fn claimed_tier_operator_is_enterprise() {
         let identity = UserIdentity {
             sub: "u-4".into(),
             realm_slug: "aegis-system".into(),
@@ -402,13 +471,13 @@ mod tests {
             },
         };
         assert_eq!(
-            HierarchicalPolicyResolver::resolve_tier(&identity),
-            ZaruTier::Enterprise
+            HierarchicalPolicyResolver::claimed_tier(&identity),
+            Some(ZaruTier::Enterprise)
         );
     }
 
     #[test]
-    fn resolve_tier_service_account_is_enterprise() {
+    fn claimed_tier_service_account_names_none() {
         let identity = UserIdentity {
             sub: "sa-1".into(),
             realm_slug: "aegis-system".into(),
@@ -419,10 +488,7 @@ mod tests {
                 client_id: "aegis-sdk".into(),
             },
         };
-        assert_eq!(
-            HierarchicalPolicyResolver::resolve_tier(&identity),
-            ZaruTier::Enterprise
-        );
+        assert_eq!(HierarchicalPolicyResolver::claimed_tier(&identity), None);
     }
 
     /// A tier store answering one value for every user.
@@ -437,13 +503,91 @@ mod tests {
         }
     }
 
+    /// A tenant tier store answering one value for every tenant.
+    struct FixedTenantTiers(Result<ZaruTier, ()>);
+
+    #[async_trait]
+    impl TenantTierSource for FixedTenantTiers {
+        async fn tenant_tier(&self, _: &TenantId) -> Result<ZaruTier, RateLimitError> {
+            self.0
+                .clone()
+                .map_err(|_| RateLimitError::PolicyResolutionFailed("unreachable".into()))
+        }
+    }
+
     /// A resolver whose pool is never connected: `tier_for` reads only the
-    /// tier store.
+    /// tier stores.
     fn resolver_over(tiers: FixedTiers) -> HierarchicalPolicyResolver {
+        resolver_with(tiers, FixedTenantTiers(Err(())))
+    }
+
+    fn resolver_with(tiers: FixedTiers, tenants: FixedTenantTiers) -> HierarchicalPolicyResolver {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://unused@127.0.0.1:1/unused")
             .unwrap();
-        HierarchicalPolicyResolver::new(pool).with_consumer_tiers(Arc::new(tiers))
+        HierarchicalPolicyResolver::new(pool)
+            .with_consumer_tiers(Arc::new(tiers))
+            .with_tenant_tiers(Arc::new(tenants))
+    }
+
+    /// The tenant-scope checks' identity (`execution.rs`,
+    /// `start_workflow_execution.rs`) and the Temporal worker.
+    fn tenant_scoped_identities() -> [UserIdentity; 2] {
+        [
+            UserIdentity {
+                sub: "tenant-scope".into(),
+                realm_slug: "aegis-system".into(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::TenantUser {
+                    tenant_slug: "u-7".into(),
+                },
+            },
+            UserIdentity {
+                sub: "service-account-aegis-temporal-worker".into(),
+                realm_slug: "aegis-system".into(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ServiceAccount {
+                    client_id: "aegis-temporal-worker".into(),
+                },
+            },
+        ]
+    }
+
+    /// W95: a tenant user and a service account are held to their tenant's
+    /// tier, Free for a Free tenant and Enterprise for an Enterprise one.
+    #[tokio::test]
+    async fn tenant_scoped_identities_are_held_to_the_tenants_tier() {
+        for tier in [ZaruTier::Free, ZaruTier::Enterprise] {
+            let resolver = resolver_with(FixedTiers(Ok(None)), FixedTenantTiers(Ok(tier.clone())));
+            for identity in tenant_scoped_identities() {
+                assert_eq!(
+                    resolver
+                        .tier_for(&identity, &TenantId::consumer())
+                        .await
+                        .unwrap(),
+                    tier,
+                    "{} was not held to its tenant's tier",
+                    identity.sub
+                );
+            }
+        }
+    }
+
+    /// W95: an unreadable tenant tier fails the resolution; it is never
+    /// guessed as Enterprise.
+    #[tokio::test]
+    async fn an_unreadable_tenant_tier_is_a_resolution_failure() {
+        let resolver = resolver_with(FixedTiers(Ok(None)), FixedTenantTiers(Err(())));
+        for identity in tenant_scoped_identities() {
+            assert!(matches!(
+                resolver.tier_for(&identity, &TenantId::consumer()).await,
+                Err(RateLimitError::PolicyResolutionFailed(_))
+            ));
+        }
     }
 
     fn consumer_claiming(zaru_tier: ZaruTier) -> UserIdentity {
@@ -465,7 +609,10 @@ mod tests {
     async fn a_consumers_stored_tier_replaces_the_rebuilt_claim() {
         let resolver = resolver_over(FixedTiers(Ok(Some(ZaruTier::Pro))));
         assert_eq!(
-            resolver.tier_for(&consumer_claiming(ZaruTier::Free)).await,
+            resolver
+                .tier_for(&consumer_claiming(ZaruTier::Free), &TenantId::consumer())
+                .await
+                .unwrap(),
             ZaruTier::Pro
         );
     }
@@ -476,16 +623,22 @@ mod tests {
         for tiers in [FixedTiers(Ok(None)), FixedTiers(Err(()))] {
             let resolver = resolver_over(tiers);
             assert_eq!(
-                resolver.tier_for(&consumer_claiming(ZaruTier::Pro)).await,
+                resolver
+                    .tier_for(&consumer_claiming(ZaruTier::Pro), &TenantId::consumer())
+                    .await
+                    .unwrap(),
                 ZaruTier::Pro
             );
         }
     }
 
-    /// The store is read for consumers only: an operator stays Enterprise.
+    /// Neither store is read for an operator: it stays Enterprise.
     #[tokio::test]
     async fn an_operator_is_not_read_from_the_tier_store() {
-        let resolver = resolver_over(FixedTiers(Ok(Some(ZaruTier::Free))));
+        let resolver = resolver_with(
+            FixedTiers(Ok(Some(ZaruTier::Free))),
+            FixedTenantTiers(Ok(ZaruTier::Free)),
+        );
         let operator = UserIdentity {
             sub: "u-6".into(),
             realm_slug: "aegis-system".into(),
@@ -496,7 +649,13 @@ mod tests {
                 aegis_role: crate::domain::iam::AegisRole::Admin,
             },
         };
-        assert_eq!(resolver.tier_for(&operator).await, ZaruTier::Enterprise);
+        assert_eq!(
+            resolver
+                .tier_for(&operator, &TenantId::consumer())
+                .await
+                .unwrap(),
+            ZaruTier::Enterprise
+        );
     }
 
     #[test]

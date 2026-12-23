@@ -1658,6 +1658,97 @@ pub(crate) fn person_kind(
     person_sub(identity).and(identity.map(|id| id.identity_kind.clone()))
 }
 
+/// The identity an execution's user-scope rate limit is charged to (AEGIS
+/// ADR-072 §1/2): the caller when it is not a service account; otherwise the
+/// person the execution acts for (`acting_user_sub`: for a workflow's agent
+/// state the Temporal worker starts, the workflow's starter), rebuilt as the
+/// dispatch gateway rebuilds them (`dispatch.rs`; the policy resolver reads
+/// their stored tier); none when no person started it, the tenant scope
+/// still charging the run. A service account's own subject is never charged
+/// (aegis-architecture W95).
+pub(crate) fn rate_limited_person(
+    identity: Option<&UserIdentity>,
+    acting_user_sub: Option<&str>,
+    tenant_id: &TenantId,
+) -> Option<UserIdentity> {
+    match identity {
+        Some(id)
+            if !matches!(
+                id.identity_kind,
+                crate::domain::iam::IdentityKind::ServiceAccount { .. }
+            ) =>
+        {
+            Some(id.clone())
+        }
+        _ => acting_user_sub.map(|sub| UserIdentity {
+            sub: sub.to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::Free,
+                tenant_id: tenant_id.clone(),
+            },
+        }),
+    }
+}
+
+#[cfg(test)]
+mod rate_limited_person_tests {
+    use super::*;
+    use crate::domain::iam::{IdentityKind, ZaruTier};
+
+    fn identity(sub: &str, identity_kind: IdentityKind) -> UserIdentity {
+        UserIdentity {
+            sub: sub.to_string(),
+            realm_slug: "aegis-system".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind,
+        }
+    }
+
+    /// W95: the Temporal worker's agent state charges the workflow's
+    /// starter, rebuilt as a consumer whose tier the resolver reads; with no
+    /// starter nobody is charged at user scope, never the service account.
+    #[test]
+    fn a_service_account_is_never_charged_its_starter_is() {
+        let worker = identity(
+            "service-account-aegis-temporal-worker",
+            IdentityKind::ServiceAccount {
+                client_id: "aegis-temporal-worker".to_string(),
+            },
+        );
+        let tenant = TenantId::consumer();
+        let charged = rate_limited_person(Some(&worker), Some("u-starter"), &tenant)
+            .expect("the starter is charged");
+        assert_eq!(charged.sub, "u-starter");
+        assert!(matches!(
+            charged.identity_kind,
+            IdentityKind::ConsumerUser { .. }
+        ));
+        assert_eq!(rate_limited_person(Some(&worker), None, &tenant), None);
+    }
+
+    /// A person is charged as themselves.
+    #[test]
+    fn a_person_is_charged_as_themselves() {
+        let person = identity(
+            "u-person",
+            IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Pro,
+                tenant_id: TenantId::consumer(),
+            },
+        );
+        assert_eq!(
+            rate_limited_person(Some(&person), Some("u-person"), &TenantId::consumer()),
+            Some(person)
+        );
+    }
+}
+
 /// A new execution refused because this node is draining (ADR-152 D5.9).
 /// Retryable: another node takes it.
 #[derive(Debug, thiserror::Error)]
@@ -10248,8 +10339,9 @@ impl StandardExecutionService {
                 tenant_id: tenant_id.clone(),
             };
 
-            // Build a default identity for tenant-scoped resolution (user identity not
-            // available at this layer — tier defaults apply via the resolver).
+            // The tenant scope's identity: the resolver holds a tenant user to
+            // the tier `tenant_id` is held to (its quotas' tier), so a Free
+            // person's own tenant is held to Free (aegis-architecture W95).
             let default_identity = crate::domain::iam::UserIdentity {
                 sub: "tenant-scope".to_string(),
                 realm_slug: "aegis-system".to_string(),
@@ -10298,8 +10390,15 @@ impl StandardExecutionService {
                 }
             }
 
-            // ADR-072: dual-scope — enforce user-scoped rate limit when identity is available
-            if let Some(id) = identity {
+            // ADR-072: dual-scope — the user scope is charged to the person the
+            // execution acts for: the caller, or, for a workflow's agent state
+            // the Temporal worker starts, the workflow's starter (AEGIS ADR-100;
+            // ADR-132's Update, G2), never the service account (W95).
+            let acting_sub = self
+                .acting_user_sub(identity, &tenant_id, input.workflow_execution_id)
+                .await?;
+            let charged = rate_limited_person(identity, acting_sub.as_deref(), &tenant_id);
+            if let Some(id) = charged.as_ref() {
                 let user_scope = RateLimitScope::User {
                     tenant_id: tenant_id.clone(),
                     user_id: id.sub.clone(),

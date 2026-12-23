@@ -38,8 +38,8 @@ use aegis_orchestrator_core::domain::execution::{
 };
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
 use aegis_orchestrator_core::domain::rate_limit::{
-    tier_defaults, RateLimitEnforcer, RateLimitPolicyResolver, RateLimitResourceType,
-    RateLimitScope,
+    tier_defaults, RateLimitEnforcer, RateLimitPolicy, RateLimitPolicyResolver,
+    RateLimitResourceType, RateLimitScope,
 };
 use aegis_orchestrator_core::domain::repository::{AgentVersion, WorkflowRepository};
 use aegis_orchestrator_core::domain::schedule::{
@@ -630,5 +630,141 @@ impl aegis_orchestrator_core::application::run_context::TenantRunContexts for Te
         _: &aegis_orchestrator_core::domain::tenant::TenantId,
     ) -> Result<String, String> {
         Ok("zaru-pro".to_string())
+    }
+}
+
+/// The identity the tenant-scope checks resolve with:
+/// `ExecutionService::start_execution` (`execution.rs`) and
+/// `StartWorkflowExecutionUseCase::start_execution_for_tenant`
+/// (`start_workflow_execution.rs`) build it for the tenant they charge.
+fn tenant_scope(tenant: &TenantId) -> UserIdentity {
+    UserIdentity {
+        sub: "tenant-scope".to_string(),
+        realm_slug: "aegis-system".to_string(),
+        email: None,
+        email_verified: false,
+        name: None,
+        identity_kind: IdentityKind::TenantUser {
+            tenant_slug: tenant.as_str().to_string(),
+        },
+    }
+}
+
+/// The Temporal worker, which starts a workflow's agent states over gRPC
+/// `ExecuteAgent` with the run's tenant as `x-tenant-id` (AEGIS ADR-100
+/// D4, D5).
+fn temporal_worker() -> UserIdentity {
+    UserIdentity {
+        sub: "service-account-aegis-temporal-worker".to_string(),
+        realm_slug: "aegis-system".to_string(),
+        email: None,
+        email_verified: false,
+        name: None,
+        identity_kind: IdentityKind::ServiceAccount {
+            client_id: "aegis-temporal-worker".to_string(),
+        },
+    }
+}
+
+/// `tier`'s default policy for `resource` (ADR-072 §3).
+fn default_of(tier: &ZaruTier, resource: &RateLimitResourceType) -> RateLimitPolicy {
+    tier_defaults(tier)
+        .into_iter()
+        .find(|p| &p.resource_type == resource)
+        .unwrap()
+}
+
+/// (d) A Free person's own tenant (no subscription, no team): its
+/// tenant-scope agent and workflow execution limits are Free's (100 agent
+/// executions a month, 20 a day), for a direct start and for a workflow
+/// agent state the Temporal worker starts alike, not Enterprise's 200,000
+/// (aegis-architecture W95, review r2 batch 08 at r9186). With 20 agent
+/// executions charged today, the 21st is refused.
+#[tokio::test]
+async fn a_free_tenants_executions_are_held_to_free_limits_at_tenant_scope() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let (_sub, tenant) = subscriber();
+    let resolver = resolver(&db.pool);
+    let mut resolved = Vec::new();
+    for (who, identity) in [
+        ("the tenant scope", tenant_scope(&tenant)),
+        ("the Temporal worker", temporal_worker()),
+    ] {
+        for resource in [
+            RateLimitResourceType::AgentExecution,
+            RateLimitResourceType::WorkflowExecution,
+        ] {
+            let policy = resolver
+                .resolve_policy(&identity, &tenant, &resource)
+                .await
+                .expect("resolve the policy");
+            resolved.push((who, resource, policy));
+        }
+    }
+    let scope = RateLimitScope::Tenant {
+        tenant_id: tenant.clone(),
+    };
+    charged_today(&db.pool, &scope, "agent_execution", 20).await;
+    let policy = resolver
+        .resolve_policy(
+            &tenant_scope(&tenant),
+            &tenant,
+            &RateLimitResourceType::AgentExecution,
+        )
+        .await
+        .expect("resolve the policy");
+    let decision = enforcer(&db.pool)
+        .check_and_increment(&scope, &policy, 1)
+        .await
+        .expect("check the charge");
+    db.remove().await;
+
+    for (who, resource, policy) in resolved {
+        assert_eq!(
+            policy,
+            default_of(&ZaruTier::Free, &resource),
+            "{who}'s {resource:?} limit in a Free tenant is not Free's"
+        );
+    }
+    assert!(
+        !decision.allowed,
+        "a Free tenant's 21st agent execution today was allowed"
+    );
+}
+
+/// (e) An Enterprise subscriber's own tenant, and the platform's own
+/// tenants, keep Enterprise's limits at tenant scope.
+#[tokio::test]
+async fn enterprise_and_platform_tenants_keep_enterprise_limits_at_tenant_scope() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let (sub, tenant) = subscriber();
+    subscribed(&db.pool, &sub, &tenant, "enterprise").await;
+    let resolver = resolver(&db.pool);
+    let mut resolved = Vec::new();
+    for tenant in [tenant, TenantId::system(), TenantId::consumer()] {
+        for identity in [tenant_scope(&tenant), temporal_worker()] {
+            let policy = resolver
+                .resolve_policy(&identity, &tenant, &RateLimitResourceType::AgentExecution)
+                .await
+                .expect("resolve the policy");
+            resolved.push((tenant.clone(), identity.sub, policy));
+        }
+    }
+    db.remove().await;
+
+    for (tenant, who, policy) in resolved {
+        assert_eq!(
+            policy,
+            default_of(
+                &ZaruTier::Enterprise,
+                &RateLimitResourceType::AgentExecution
+            ),
+            "{who} in {} lost Enterprise's limit",
+            tenant.as_str()
+        );
     }
 }
