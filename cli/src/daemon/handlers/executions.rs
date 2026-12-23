@@ -22,7 +22,7 @@ use aegis_orchestrator_core::domain::agent::AgentId;
 use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::domain::repository::{
-    ExecutionRepository, WorkflowExecutionRepository, WorkflowRepository,
+    ExecutionRepository, OperatorRead, WorkflowExecutionRepository, WorkflowRepository,
 };
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::volume::VolumeId;
@@ -92,11 +92,12 @@ pub(crate) async fn execution_status(
     execution_id: Uuid,
 ) -> (StatusCode, axum::Json<serde_json::Value>) {
     let tenant_id = tenant_id_from_request(identity, delegation);
-    let exec_result = if is_operator(identity) {
-        // Operator cross-tenant fetch (ADR-097). Each Execution carries its
-        // own `tenant_id` for the projection.
+    let exec_result = if let Some(operator) = OperatorRead::of_identity(identity) {
+        // Operator cross-tenant read (ADR-097) of the path's id: the explicit,
+        // audited operator lookup, never `find_by_id_unscoped` (AEGIS DEC-83
+        // c7). Each Execution carries its own `tenant_id` for the projection.
         execution_repo
-            .find_by_id_unscoped(ExecutionId(execution_id))
+            .find_by_id_for_operator(&operator, ExecutionId(execution_id))
             .await
     } else {
         execution_repo
@@ -920,6 +921,20 @@ mod tests {
         )
         .await;
         assert_eq!(status.as_u16(), 404);
+    }
+
+    /// AEGIS DEC-83 c7 (CLAUSE-1040), ITEM-219: the status route's
+    /// cross-tenant read by the path's id is the operator lookup, and only an
+    /// operator identity opens it: a service account, a consumer and a
+    /// request with no identity do not.
+    #[test]
+    fn only_an_operator_identity_opens_the_operator_lookup() {
+        use aegis_orchestrator_core::domain::repository::OperatorRead;
+        assert!(OperatorRead::of_identity(Some(&operator(AegisRole::Operator))).is_some());
+        assert!(OperatorRead::of_identity(Some(&operator(AegisRole::Admin))).is_some());
+        assert!(OperatorRead::of_identity(Some(&service_account())).is_none());
+        assert!(OperatorRead::of_identity(Some(&consumer("owner-sub"))).is_none());
+        assert!(OperatorRead::of_identity(None).is_none());
     }
 
     /// The owner's running execution, ended by `end`, as the Temporal

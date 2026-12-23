@@ -1006,6 +1006,29 @@ impl ExecutionRepository for PostgresExecutionRepository {
         Ok(count)
     }
 
+    /// The tenant holding execution `id`, for an operator's read of it (AEGIS
+    /// DEC-83 c7; [`ExecutionRepository::find_by_id_for_operator`], which then
+    /// reads the row through `find_by_id_for_tenant`).
+    async fn tenant_of_execution_for_operator(
+        &self,
+        _operator: &crate::domain::repository::OperatorRead,
+        id: ExecutionId,
+    ) -> Result<Option<TenantId>, RepositoryError> {
+        let tenant: Option<String> =
+            sqlx::query_scalar("SELECT tenant_id FROM executions WHERE id = $1")
+                .bind(id.0)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        tenant
+            .map(|raw| {
+                TenantId::from_string(&raw).map_err(|e| {
+                    RepositoryError::Serialization(format!("Invalid tenant_id in database: {e}"))
+                })
+            })
+            .transpose()
+    }
+
     /// Look up an execution by ID without a tenant filter.
     ///
     /// Internal service-to-service use only. The caller holds a trusted orchestrator-

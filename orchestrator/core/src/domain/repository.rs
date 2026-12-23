@@ -415,6 +415,54 @@ pub trait AgentRepository: Send + Sync {
     }
 }
 
+/// Proof that a caller's operator standing was checked before a read of
+/// another tenant's execution by an id its request carried (AEGIS DEC-83 c7,
+/// CLAUSE-1040; ADR-096; ADR-097; ADR-129 D17). Such an id is never given to
+/// [`ExecutionRepository::find_by_id_unscoped`]; it goes to
+/// [`ExecutionRepository::find_by_id_for_operator`], which takes one of
+/// these. Only [`OperatorRead::of_identity`] (an operator identity, the REST
+/// routes) and [`OperatorRead::of_scope`] (an active operator escalation, the
+/// tool path) make one.
+#[derive(Debug, Clone)]
+pub struct OperatorRead {
+    operator: String,
+}
+
+impl OperatorRead {
+    /// The operator lookup for an authenticated operator identity; `None`
+    /// for every other identity kind and for no identity. A service account
+    /// is not an operator (it delegates by `X-Tenant-Id`, ADR-100).
+    pub fn of_identity(identity: Option<&crate::domain::iam::UserIdentity>) -> Option<Self> {
+        match identity {
+            Some(identity)
+                if matches!(
+                    identity.identity_kind,
+                    crate::domain::iam::IdentityKind::Operator { .. }
+                ) =>
+            {
+                Some(Self {
+                    operator: format!("operator:{}", identity.sub),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The operator lookup for a dispatch under an active operator
+    /// escalation (ADR-129 D17; the escalation is re-checked and audited at
+    /// every call, D18, D19); `None` for any other dispatch.
+    pub fn of_scope(scope: &crate::domain::iam::TenantScope) -> Option<Self> {
+        scope.is_escalated().then(|| Self {
+            operator: format!("escalation:{}", scope.authenticated_tenant.as_str()),
+        })
+    }
+
+    /// Who read: `operator:<sub>` or `escalation:<home tenant>`.
+    pub fn operator(&self) -> &str {
+        &self.operator
+    }
+}
+
 /// Repository interface for Execution aggregates
 /// One repository per aggregate root (Execution Context)
 #[async_trait]
@@ -543,6 +591,46 @@ pub trait ExecutionRepository: Send + Sync {
         &self,
         id: ExecutionId,
     ) -> Result<Option<Execution>, RepositoryError>;
+
+    /// The tenant holding execution `id`, for an operator's read of it
+    /// (AEGIS DEC-83 c7). Called only by [`Self::find_by_id_for_operator`].
+    /// A store that does not override it answers an error, so an operator
+    /// read against it fails closed.
+    async fn tenant_of_execution_for_operator(
+        &self,
+        operator: &OperatorRead,
+        id: ExecutionId,
+    ) -> Result<Option<TenantId>, RepositoryError> {
+        let _ = (operator, id);
+        Err(RepositoryError::Unknown(
+            "this execution store answers no operator lookup".to_string(),
+        ))
+    }
+
+    /// An operator's read of execution `id` in whatever tenant holds it, the
+    /// explicit cross-tenant lookup for an id a request carried (AEGIS DEC-83
+    /// c7, CLAUSE-1040; ADR-097; ADR-129 D17). The [`OperatorRead`] proves the
+    /// operator standing was checked before the read; the read is audited
+    /// (`aegis::audit`) and made through [`Self::find_by_id_for_tenant`] in
+    /// the execution's own tenant, never through `find_by_id_unscoped`.
+    /// `None` when no tenant holds `id`.
+    async fn find_by_id_for_operator(
+        &self,
+        operator: &OperatorRead,
+        id: ExecutionId,
+    ) -> Result<Option<Execution>, RepositoryError> {
+        let Some(tenant_id) = self.tenant_of_execution_for_operator(operator, id).await? else {
+            return Ok(None);
+        };
+        tracing::info!(
+            target: "aegis::audit",
+            operator = operator.operator(),
+            execution_id = %id.0,
+            tenant_id = tenant_id.as_str(),
+            "operator cross-tenant execution read (DEC-83 c7)"
+        );
+        self.find_by_id_for_tenant(&tenant_id, id).await
+    }
 
     /// Count executions with `status IN ('running', 'pending')` for a tenant (quota enforcement).
     async fn count_running(&self, tenant_id: &TenantId) -> Result<u64, RepositoryError>;

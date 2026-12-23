@@ -26,6 +26,27 @@ impl ToolInvocationService {
         scope.is_escalated() && args.get("tenant_id").is_none() && args.get("tenant").is_none()
     }
 
+    /// An escalated operator's read of execution `exec_id` in whatever
+    /// tenant holds it (AEGIS ADR-129 D17): the store's explicit, audited
+    /// operator lookup, opened by the scope's escalation, never an unscoped
+    /// read of an id the call carried (AEGIS DEC-83 c7). An id no tenant
+    /// holds answers "Execution not found", as the scoped read does.
+    pub(super) async fn execution_for_operator(
+        &self,
+        scope: &crate::domain::iam::TenantScope,
+        exec_id: crate::domain::execution::ExecutionId,
+    ) -> anyhow::Result<crate::domain::execution::Execution> {
+        let operator = crate::domain::repository::OperatorRead::of_scope(scope)
+            .ok_or_else(|| anyhow::anyhow!("Execution not found"))?;
+        let repo = self.execution_repository.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("the execution store is not configured for the operator lookup")
+        })?;
+        repo.find_by_id_for_operator(&operator, exec_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .ok_or_else(|| anyhow::anyhow!("Execution not found"))
+    }
+
     pub(super) async fn invoke_aegis_task_execute_tool(
         &self,
         args: &mut Value,
@@ -205,8 +226,9 @@ impl ToolInvocationService {
 
         let fetched = if all_tenants {
             // AEGIS ADR-129 D17: under an active escalation, any tenant's
-            // execution by its id, as the REST route reads it for an operator.
-            self.execution_service.get_execution_unscoped(exec_id).await
+            // execution by its id, as the REST route reads it for an operator,
+            // through the operator lookup (AEGIS DEC-83 c7).
+            self.execution_for_operator(scope, exec_id).await
         } else {
             self.execution_service
                 .get_execution_for_tenant(&tenant_id, exec_id)
@@ -377,8 +399,9 @@ impl ToolInvocationService {
         // an error when the execution doesn't belong to `tenant_id`, so a
         // foreign-tenant UUID cannot reach the unscoped events query below.
         let fetched = if all_tenants {
-            // AEGIS ADR-129 D17: under an active escalation, any tenant's.
-            self.execution_service.get_execution_unscoped(exec_id).await
+            // AEGIS ADR-129 D17: under an active escalation, any tenant's,
+            // through the operator lookup (AEGIS DEC-83 c7).
+            self.execution_for_operator(scope, exec_id).await
         } else {
             self.execution_service
                 .get_execution_for_tenant(&tenant_id, exec_id)

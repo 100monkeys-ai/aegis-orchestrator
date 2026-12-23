@@ -694,6 +694,20 @@ impl ExecutionRepository for InMemoryExecutionRepository {
         Ok(count)
     }
 
+    /// The tenant bucket holding execution `id`, for an operator's read of it
+    /// (AEGIS DEC-83 c7; [`ExecutionRepository::find_by_id_for_operator`]).
+    async fn tenant_of_execution_for_operator(
+        &self,
+        _operator: &crate::domain::repository::OperatorRead,
+        id: ExecutionId,
+    ) -> Result<Option<TenantId>, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        Ok(executions
+            .iter()
+            .find(|(_, tenant_execs)| tenant_execs.contains_key(&id))
+            .map(|(tenant_id, _)| tenant_id.clone()))
+    }
+
     /// Look up an execution by ID across all tenants.
     ///
     /// Internal service-to-service use only. Returns the first execution matching
@@ -1769,6 +1783,52 @@ mod tests {
         exec.tenant_id = tenant.clone();
         exec.started_at = chrono::DateTime::from_timestamp(started_secs, 0).unwrap();
         exec
+    }
+
+    /// AEGIS DEC-83 c7 (CLAUSE-1040), ITEM-219: an operator's read of an
+    /// execution by an id its request carried goes through the explicit
+    /// operator lookup, never `find_by_id_unscoped`. Only an escalated scope
+    /// (ADR-129 D17) opens that lookup, and it answers the execution in
+    /// whatever tenant holds it, and none for an id no tenant holds.
+    #[tokio::test]
+    async fn operator_lookup_reads_another_tenants_execution_by_id() {
+        use crate::domain::iam::tenant_scope::EscalationScope;
+        use crate::domain::iam::{AegisRole, IdentityKind, TenantScope};
+        use crate::domain::repository::OperatorRead;
+
+        let repo = InMemoryExecutionRepository::new();
+        let t_a = TenantId::new("t-a".to_string()).unwrap();
+        let e_a = make_execution(&t_a, 1000);
+        repo.save_for_tenant(&t_a, &e_a).await.unwrap();
+
+        let plain = TenantScope::new(
+            TenantId::system(),
+            IdentityKind::Operator {
+                aegis_role: AegisRole::Operator,
+            },
+        );
+        assert!(
+            OperatorRead::of_scope(&plain).is_none(),
+            "a scope with no escalation opens no operator lookup"
+        );
+        let escalated = plain.with_operator_escalation(EscalationScope {
+            aegis_role: AegisRole::Operator,
+        });
+        let read = OperatorRead::of_scope(&escalated)
+            .expect("an escalated scope opens the operator lookup");
+
+        let found = repo
+            .find_by_id_for_operator(&read, e_a.id)
+            .await
+            .unwrap()
+            .expect("the operator reads the execution of tenant t-a");
+        assert_eq!(found.id, e_a.id);
+        assert_eq!(found.tenant_id, t_a);
+        assert!(repo
+            .find_by_id_for_operator(&read, ExecutionId::new())
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
