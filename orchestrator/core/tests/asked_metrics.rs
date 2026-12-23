@@ -88,5 +88,8 @@ fn every_metric_others_ask_for_is_emitted() {
         .into_iter()
         .filter(|name| !text.contains(&format!("\"{name}\"")))
         .collect();
-    assert!(missing.is_empty(), "asked for and emitted nowhere: {missing:?}");
+    assert!(
+        missing.is_empty(),
+        "asked for and emitted nowhere: {missing:?}"
+    );
 }

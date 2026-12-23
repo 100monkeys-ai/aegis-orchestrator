@@ -165,7 +165,9 @@ impl ToolShape {
         if let Some(placed) = self.placed() {
             // An object written without what names it would not be the one read.
             for f in identity.iter().filter(|f| !placed.contains(&f.as_str())) {
-                p.push(format!("shape.object does not place {f}, an identity field"));
+                p.push(format!(
+                    "shape.object does not place {f}, an identity field"
+                ));
             }
             for f in placed {
                 if f.is_empty() || ["id", "kind", "state"].contains(&f) {

@@ -2583,10 +2583,13 @@ fn kept_discounts(
         })
         .collect();
     if kept.is_empty() {
-        kept.extend(own.iter().map(|id| UpdateSubscriptionSchedulePhasesDiscounts {
-            discount: Some(id.clone()),
-            ..Default::default()
-        }));
+        kept.extend(
+            own.iter()
+                .map(|id| UpdateSubscriptionSchedulePhasesDiscounts {
+                    discount: Some(id.clone()),
+                    ..Default::default()
+                }),
+        );
     }
     (!kept.is_empty()).then_some(kept)
 }
@@ -6038,9 +6041,18 @@ mod tests {
             use SubscriptionStatus::{Active, PastDue};
             let of = |id: &str| serde_json::json!({"subscription_details": {"subscription": id}});
             for (invoice, expected) in [
-                (serde_json::json!({"customer": "cus_1", "parent": of("sub_1")}), Active),
-                (serde_json::json!({"customer": "cus_1", "subscription": "sub_1"}), Active),
-                (serde_json::json!({"customer": "cus_1", "parent": of("sub_2")}), PastDue),
+                (
+                    serde_json::json!({"customer": "cus_1", "parent": of("sub_1")}),
+                    Active,
+                ),
+                (
+                    serde_json::json!({"customer": "cus_1", "subscription": "sub_1"}),
+                    Active,
+                ),
+                (
+                    serde_json::json!({"customer": "cus_1", "parent": of("sub_2")}),
+                    PastDue,
+                ),
                 (serde_json::json!({"customer": "cus_1"}), PastDue),
             ] {
                 let repo = InMemoryBillingRepo::default();

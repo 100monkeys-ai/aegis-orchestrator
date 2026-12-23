@@ -34,7 +34,7 @@
 //! and converged with the server's own create, update and delete tools.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::domain::provider_registration::{
     KindVia, ProviderCall, ProviderRegistrationSpec, ToolConverge, ToolShape,

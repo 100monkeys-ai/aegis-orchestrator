@@ -23,11 +23,11 @@ use crate::application::volume_manager::VolumeService;
 use crate::domain::events::{ContainerRunEvent, ContainerRunFailureReason};
 use crate::domain::execution::ExecutionId;
 use crate::domain::fsal::FsalAccessPolicy;
+use crate::domain::runtime::LeftStep;
 use crate::domain::runtime::{
     ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner,
     ContainerVolumeMount, InstanceId,
 };
-use crate::domain::runtime::LeftStep;
 use crate::domain::secrets::AccessContext;
 use crate::domain::volume::VolumeId;
 use crate::infrastructure::event_bus::EventBus;
@@ -1017,10 +1017,8 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                     // triggers an unmount, so they must outlive the container.
                     // The first volume that does not mount ends the step; the
                     // handles before it are dropped, and so unmounted.
-                    type MountedVolume = (
-                        crate::infrastructure::fuse::daemon::FuseMountHandle,
-                        Mount,
-                    );
+                    type MountedVolume =
+                        (crate::infrastructure::fuse::daemon::FuseMountHandle, Mount);
                     let mounted: Result<Vec<MountedVolume>, (usize, String)> = config
                         .volumes
                         .iter()
@@ -1475,10 +1473,8 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
 
     async fn left_steps(&self, run: uuid::Uuid) -> Vec<LeftStep> {
         use bollard::query_parameters::ListContainersOptionsBuilder;
-        let filters = HashMap::from([(
-            "label".to_string(),
-            vec![format!("{STEP_RUN_LABEL}={run}")],
-        )]);
+        let filters =
+            HashMap::from([("label".to_string(), vec![format!("{STEP_RUN_LABEL}={run}")])]);
         let options = ListContainersOptionsBuilder::new()
             .all(true)
             .filters(&filters)

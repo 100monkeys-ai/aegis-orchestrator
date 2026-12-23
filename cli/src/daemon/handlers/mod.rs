@@ -37,13 +37,13 @@ pub(crate) mod schedules;
 pub(crate) mod script;
 pub(crate) mod seal;
 pub(crate) mod stimulus;
+#[cfg(test)]
+pub(crate) mod stripe_stand_in;
 pub(crate) mod swarms;
 #[cfg(test)]
 pub(crate) mod test_key_workspaces;
 #[cfg(test)]
 pub(crate) mod test_mcp_connections;
-#[cfg(test)]
-pub(crate) mod stripe_stand_in;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod tool_approvals;

@@ -499,6 +499,8 @@ mod tests {
         }
     }
 
+    type Placed = (String, HashMap<String, IpAddr>, usize);
+
     struct FakeNetworks {
         next: AtomicUsize,
         released: parking_lot::Mutex<Vec<Ipv4Addr>>,
@@ -512,7 +514,7 @@ mod tests {
         first_try: parking_lot::Mutex<Option<tokio::time::Instant>>,
         /// The peers each service was placed with, and how many ports had
         /// been tried by then.
-        placed: parking_lot::Mutex<Vec<(String, HashMap<String, IpAddr>, usize)>>,
+        placed: parking_lot::Mutex<Vec<Placed>>,
     }
 
     impl FakeNetworks {

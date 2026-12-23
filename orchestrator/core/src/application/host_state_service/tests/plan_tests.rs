@@ -278,8 +278,8 @@ async fn every_kind_that_starts_nothing_of_the_states_is_planned_before_approval
     let w = world();
     let a = host(&w).await;
     let (guard, sent) = fake_hub(&w, a, in_place);
-    let fields = [("role", "role-value"), ("id", "id-value")]
-        .map(|(k, v)| (k.to_string(), v.to_string()));
+    let fields =
+        [("role", "role-value"), ("id", "id-value")].map(|(k, v)| (k.to_string(), v.to_string()));
     w.service
         .put_secret(&tenant(), "pki/web", fields.into())
         .await

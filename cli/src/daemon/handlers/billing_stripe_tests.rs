@@ -125,7 +125,11 @@ async fn change_paid_by(
 }
 
 fn on(tier: &str, cents: i64) -> Value {
-    subscription(vec![line("si_base", price("base", tier, "month", cents), 1)])
+    subscription(vec![line(
+        "si_base",
+        price("base", tier, "month", cents),
+        1,
+    )])
 }
 
 fn upgrade_to_enterprise() -> Call {
@@ -148,10 +152,7 @@ async fn a_checkout_sells_the_prices_asked_for_to_the_persons_own_customer() {
         .answers("POST /v1/customers/cus_1", Answer::ok(customer("cus_1")))
         .answers("GET /v1/subscriptions", Answer::ok(list(vec![])))
         .answers("GET /v1/prices", Answer::ok(prices()))
-        .answers(
-            "POST /v1/checkout/sessions",
-            Answer::ok(checkout_session()),
-        );
+        .answers("POST /v1/checkout/sessions", Answer::ok(checkout_session()));
 
     let (status, answer) = buy(&stripe, known_person()).await;
 

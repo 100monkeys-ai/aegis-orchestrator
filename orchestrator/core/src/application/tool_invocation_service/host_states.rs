@@ -84,13 +84,19 @@ impl ToolInvocationService {
             let Some(service) = self.host_state_service.as_ref() else {
                 return Ok(());
             };
-            let state = service.get(tenant, &name).await.map_err(|e| e.to_string())?;
+            let state = service
+                .get(tenant, &name)
+                .await
+                .map_err(|e| e.to_string())?;
             (state.version, state.manifest_yaml)
         } else {
             let Some(service) = self.provider_state_service.as_ref() else {
                 return Ok(());
             };
-            let state = service.get(tenant, &name).await.map_err(|e| e.to_string())?;
+            let state = service
+                .get(tenant, &name)
+                .await
+                .map_err(|e| e.to_string())?;
             (state.version, state.manifest_yaml)
         };
         if let Some(map) = args.as_object_mut() {

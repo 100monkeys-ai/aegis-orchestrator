@@ -5348,7 +5348,10 @@ goals:
         let unread = |runtime: serde_json::Value| {
             let read: RuntimeConfig =
                 serde_json::from_value(runtime.clone()).expect("spec.runtime reads");
-            unread_runtime_settings(&serde_json::json!({ "spec": { "runtime": runtime } }), &read)
+            unread_runtime_settings(
+                &serde_json::json!({ "spec": { "runtime": runtime } }),
+                &read,
+            )
         };
         assert_eq!(
             unread(serde_json::json!({

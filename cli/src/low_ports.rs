@@ -41,7 +41,9 @@ mod tests {
     #[test]
     fn main_gives_the_right_up_before_the_async_runtime_starts() {
         let source = include_str!("main.rs");
-        let main = &source[source.find("\nfn main() ").expect("main is a plain function")..];
+        let main = &source[source
+            .find("\nfn main() ")
+            .expect("main is a plain function")..];
         let kept = main
             .find("low_ports::keep_from_children();")
             .expect("main keeps the right from its children");

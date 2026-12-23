@@ -203,7 +203,10 @@ mod tests {
     fn a_configured_host_is_a_host_name() {
         for host in ["https://store.example.com", "store.example.com/x", ""] {
             let reader = Arc::new(HttpLinkedBlobReader::new().unwrap());
-            assert!(TreeLinks::new(&[host.to_string()], reader).is_err(), "{host}");
+            assert!(
+                TreeLinks::new(&[host.to_string()], reader).is_err(),
+                "{host}"
+            );
         }
     }
 }

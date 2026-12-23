@@ -203,11 +203,9 @@ pub async fn run_network_layer(
         ),
     };
     Ok(Arc::new(RunNetworkLayer::new(
-        Arc::new(
-            EngineRunNetworkProvider::new(docker).with_podman_api(
-                engine_socket.map(|path| path.strip_prefix("unix://").unwrap_or(path).into()),
-            ),
-        ),
+        Arc::new(EngineRunNetworkProvider::new(docker).with_podman_api(
+            engine_socket.map(|path| path.strip_prefix("unix://").unwrap_or(path).into()),
+        )),
         sidecars,
         attachment,
         pool,
@@ -248,7 +246,10 @@ pub async fn wire(
     // on the engine still, so none of their subnets is given to another run.
     match layer.claim_left().await {
         Ok(0) => {}
-        Ok(runs) => info!(runs, "Run networks left by the last process are kept for their runs"),
+        Ok(runs) => info!(
+            runs,
+            "Run networks left by the last process are kept for their runs"
+        ),
         Err(e) => {
             warn!(error = %e, "Run networks left by the last process could not be read; a new run may be refused their subnets")
         }

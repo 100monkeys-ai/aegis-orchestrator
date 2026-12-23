@@ -2286,9 +2286,9 @@ mod tests {
             .unwrap();
         let refused = RunContainerStepUseCase::new(runner.clone());
         refused.set_step_networks(Arc::new(NoPlace));
-        refused.run(make_input("test")).await.unwrap_err();
+        assert!(refused.run(make_input("test")).await.is_err());
         let unconfigured = RunContainerStepUseCase::new(runner);
-        unconfigured.run(make_input("test")).await.unwrap_err();
+        assert!(unconfigured.run(make_input("test")).await.is_err());
 
         let scrape = scrape.render();
         for line in [
@@ -2351,7 +2351,10 @@ mod tests {
             &self,
             config: ContainerStepConfig,
         ) -> Result<ContainerStepResult, ContainerStepError> {
-            self.done.lock().unwrap().push(format!("run {}", config.name));
+            self.done
+                .lock()
+                .unwrap()
+                .push(format!("run {}", config.name));
             Ok(ended(0, "anew"))
         }
 
@@ -2365,13 +2368,22 @@ mod tests {
             config: ContainerStepConfig,
         ) -> Result<ContainerStepResult, ContainerStepError> {
             let limit = config.resources.and_then(|r| r.timeout).unwrap();
-            assert!(limit <= Duration::from_secs(600), "only the time it has left");
-            self.done.lock().unwrap().push(format!("take {}", left.container));
+            assert!(
+                limit <= Duration::from_secs(600),
+                "only the time it has left"
+            );
+            self.done
+                .lock()
+                .unwrap()
+                .push(format!("take {}", left.container));
             Ok(ended(self.exit_code, "taken over"))
         }
 
         async fn remove_left(&self, left: &LeftStep) {
-            self.done.lock().unwrap().push(format!("remove {}", left.container));
+            self.done
+                .lock()
+                .unwrap()
+                .push(format!("remove {}", left.container));
             self.left.lock().unwrap().retain(|l| l != left);
         }
     }
@@ -2407,7 +2419,10 @@ mod tests {
             _declared: &crate::domain::network_policy::NetworkPolicy,
             endpoint: &crate::domain::runtime::RunEndpoint,
         ) -> Result<(), String> {
-            self.0.lock().unwrap().push(format!("adopt {}", endpoint.address));
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("adopt {}", endpoint.address));
             Ok(())
         }
 
@@ -2517,7 +2532,10 @@ mod tests {
     async fn what_a_dead_core_left_is_removed_at_its_time_limit() {
         let (uc, done) = after_a_restart(vec![left_step("mine", "lint", "call-7")], 0);
         uc.sweep_left().await;
-        assert!(done.lock().unwrap().is_empty(), "it may still be taken over");
+        assert!(
+            done.lock().unwrap().is_empty(),
+            "it may still be taken over"
+        );
 
         let mut late = left_step("mine", "lint", "call-7");
         late.ends_at = Utc::now() - chrono::Duration::seconds(1);

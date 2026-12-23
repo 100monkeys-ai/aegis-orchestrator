@@ -290,7 +290,8 @@ fn kubernetes() -> ProviderRegistrationSpec {
     };
     let rbac = "rbac.authorization.k8s.io/v1";
     let rules = json!({ "rules": { "$field": "rules" } });
-    let binding = json!({ "roleRef": { "$field": "role_ref" }, "subjects": { "$field": "subjects" } });
+    let binding =
+        json!({ "roleRef": { "$field": "role_ref" }, "subjects": { "$field": "subjects" } });
     serde_json::from_value(json!({
         "name": "kubernetes",
         "server": "kubernetes-ab12cd34",
@@ -443,7 +444,10 @@ fn a_bad_shape_is_refused() {
     };
     let object = json!({ "metadata": { "name": { "$field": "name" } } });
     for (shape, needle) in [
-        (json!({ "args": { "name": "fixed" } }), "is an identity field"),
+        (
+            json!({ "args": { "name": "fixed" } }),
+            "is an identity field",
+        ),
         (json!({ "object": { "kind": "X" } }), "does not place name"),
         (json!({ "object": "text" }), "object must be"),
         (
@@ -451,7 +455,10 @@ fn a_bad_shape_is_refused() {
             "places \"state\"",
         ),
         (json!({ "object_argument": "resource" }), "needs object"),
-        (json!({ "object": object, "absent": {} }), "absent must name"),
+        (
+            json!({ "object": object, "absent": {} }),
+            "absent must name",
+        ),
     ] {
         let p = with(shape);
         assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");

@@ -306,17 +306,19 @@ async fn start_naming_as(
     // workload starts it as itself, with no person mapped (AEGIS ADR-164
     // Updates, 2026-12-17).
     let starter_identity = match &starter {
-        Starter::Person | Starter::Linked(_) => aegis_orchestrator_core::domain::iam::UserIdentity {
-            sub: PERSON.to_string(),
-            realm_slug: "zaru-consumer".to_string(),
-            email: None,
-            email_verified: false,
-            name: None,
-            identity_kind: aegis_orchestrator_core::domain::iam::IdentityKind::ConsumerUser {
-                zaru_tier: aegis_orchestrator_core::domain::iam::ZaruTier::Free,
-                tenant_id: tenant.clone(),
-            },
-        },
+        Starter::Person | Starter::Linked(_) => {
+            aegis_orchestrator_core::domain::iam::UserIdentity {
+                sub: PERSON.to_string(),
+                realm_slug: "zaru-consumer".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: aegis_orchestrator_core::domain::iam::IdentityKind::ConsumerUser {
+                    zaru_tier: aegis_orchestrator_core::domain::iam::ZaruTier::Free,
+                    tenant_id: tenant.clone(),
+                },
+            }
+        }
         Starter::Workload { .. } => aegis_orchestrator_core::domain::iam::UserIdentity {
             sub: WORKLOAD.to_string(),
             realm_slug: "zaru-consumer".to_string(),

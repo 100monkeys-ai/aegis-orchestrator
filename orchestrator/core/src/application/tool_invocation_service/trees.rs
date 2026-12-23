@@ -1207,14 +1207,14 @@ impl ToolInvocationService {
                     .answered(CallerAnswer::RemoteToolError(sentence)));
             }
         }
-        let listed: Vec<ManifestEntry> =
-            serde_json::from_value(page.get("entries").cloned().unwrap_or(json!([]))).map_err(
-                |e| {
-                    SealSessionError::InternalError(format!(
-                        "trees.materialize answered entries that do not read: {e}"
-                    ))
-                },
-            )?;
+        let listed: Vec<ManifestEntry> = serde_json::from_value(
+            page.get("entries").cloned().unwrap_or(json!([])),
+        )
+        .map_err(|e| {
+            SealSessionError::InternalError(format!(
+                "trees.materialize answered entries that do not read: {e}"
+            ))
+        })?;
         let next = page
             .get("next_offset")
             .and_then(Value::as_u64)
@@ -1276,7 +1276,10 @@ impl ToolInvocationService {
                     page.push((url, size, files));
                 }
             }
-            let read: Vec<Result<Vec<String>, LinkFailure>> = futures::stream::iter(page)
+            // Each read is made before any is awaited: a closure over borrowed
+            // files, held across an await, is not general enough for `Send`.
+            let reads: Vec<_> = page
+                .into_iter()
                 .map(|(url, size, files)| async move {
                     if silent.load(Relaxed) {
                         return Ok(Err(LinkFailure::NoAnswer));
@@ -1312,6 +1315,8 @@ impl ToolInvocationService {
                     }
                     Ok(Ok(paths))
                 })
+                .collect();
+            let read: Vec<Result<Vec<String>, LinkFailure>> = futures::stream::iter(reads)
                 .buffer_unordered(TREE_READERS)
                 .try_collect()
                 .await?;
