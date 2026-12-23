@@ -202,6 +202,10 @@ pub struct NodeConfigSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_layer: Option<NetworkLayerConfig>,
 
+    /// The in-process event bus (AEGIS ADR-030). Absent: its defaults.
+    #[serde(default)]
+    pub event_bus: EventBusConfig,
+
     /// Limits on the pipelines this node runs (AEGIS ADR-050, Update of
     /// 2026-12-21, E7 item 7). Absent: the defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3097,6 +3101,41 @@ pub struct WorkloadIdentityConfig {
     pub trusted_proxies: Vec<String>,
 }
 
+/// `spec.event_bus` (AEGIS ADR-030, ADR-152 D3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventBusConfig {
+    /// How many events the bus holds for its slowest live subscriber before
+    /// that one misses the oldest. Default 1000, which is also the least
+    /// (ADR-152 D3); at most 100000, since the ring is allocated whole.
+    #[serde(default = "default_event_bus_capacity")]
+    pub capacity: usize,
+}
+
+fn default_event_bus_capacity() -> usize {
+    1000
+}
+
+impl Default for EventBusConfig {
+    fn default() -> Self {
+        Self {
+            capacity: default_event_bus_capacity(),
+        }
+    }
+}
+
+impl EventBusConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !(1000..=100_000).contains(&self.capacity) {
+            anyhow::bail!(
+                "spec.event_bus.capacity must be between 1000 and 100000, got {}",
+                self.capacity
+            );
+        }
+        Ok(())
+    }
+}
+
 /// `spec.ci` (AEGIS ADR-050, Update of 2026-12-21).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3144,6 +3183,7 @@ impl Default for NodeConfigSpec {
             platform: None,
             security_contexts: None,
             network_layer: None,
+            event_bus: EventBusConfig::default(),
             ci: None,
             harness: None,
             iam: None,
@@ -3544,6 +3584,7 @@ impl NodeConfigManifest {
         }
 
         self.spec.goals.validate()?;
+        self.spec.event_bus.validate()?;
 
         // AEGIS ADR-164 W1: the API origin a trusted issuer's audience names.
         if let Some(origin) = &self.spec.workload_identity.api_origin {
@@ -3924,6 +3965,7 @@ mod tests {
                 platform: None,
                 security_contexts: None,
                 network_layer: None,
+                event_bus: EventBusConfig::default(),
                 ci: None,
                 harness: None,
                 registry_credentials: vec![],
@@ -4963,6 +5005,22 @@ goals:
 
         let misspelt = serde_yaml::from_str::<VaultConfig>("client_secrets_clients: [zaru-web]\n");
         assert!(misspelt.is_err(), "a misspelt key was accepted");
+    }
+
+    /// zaru ITEM-1466: the bus holds 1000 events unless the node says more,
+    /// and never fewer (ADR-152 D3).
+    #[test]
+    fn the_event_bus_holds_a_thousand_events_unless_the_node_says_more() {
+        let absent: EventBusConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(absent.capacity, 1000);
+        assert_eq!(NodeConfigSpec::default().event_bus, absent);
+        absent.validate().unwrap();
+        let more: EventBusConfig = serde_yaml::from_str("capacity: 5000").unwrap();
+        assert_eq!(more.capacity, 5000);
+        more.validate().unwrap();
+        for capacity in [0, 100, 999, 100_001] {
+            assert!(EventBusConfig { capacity }.validate().is_err(), "{capacity}");
+        }
     }
 
     /// A threshold outside 0.0 to 1.0, or a lifetime of zero, is refused.

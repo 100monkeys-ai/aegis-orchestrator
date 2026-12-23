@@ -72,8 +72,9 @@ use crate::domain::events::{
 use crate::domain::execution::ExecutionId;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tracing::warn;
 
 fn domain_event_type(event: &DomainEvent) -> &'static str {
@@ -1170,6 +1171,12 @@ struct BusItem {
 /// relayed copy, so a persister or indexer acts once per event); the
 /// per-execution, per-workflow and per-agent receivers and
 /// [`EventBus::subscribe_cluster_wide`] see every copy.
+///
+/// The broadcast is one ring shared by every subscriber: one that falls more
+/// than its capacity behind misses events and is told so (`Lagged`), which
+/// each subscriber survives. A subscriber that may miss none, the persister
+/// of the durable `execution_events` trail, uses
+/// [`EventBus::subscribe_execution_trail`] instead.
 #[derive(Clone)]
 pub struct EventBus {
     sender: Arc<broadcast::Sender<BusItem>>,
@@ -1178,6 +1185,8 @@ pub struct EventBus {
     /// Raised when relayed events may have been missed (ADR-152 D3.5, D3.7):
     /// cluster-wide subscribers re-read the durable trail.
     resync: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The queues of [`EventBus::subscribe_execution_trail`].
+    trails: Arc<std::sync::RwLock<Vec<ExecutionTrailSender>>>,
 }
 
 impl EventBus {
@@ -1191,6 +1200,7 @@ impl EventBus {
             process: Arc::new(std::sync::OnceLock::new()),
             seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             resync: Arc::new(tokio::sync::watch::channel(0).0),
+            trails: Arc::new(std::sync::RwLock::new(Vec::new())),
         }
     }
 
@@ -1371,6 +1381,10 @@ impl EventBus {
         let event_type = domain_event_type(&event);
         metrics::counter!("aegis_event_bus_published_total", "event_type" => event_type)
             .increment(1);
+        // Before the broadcast and apart from it: no lag there loses a row.
+        if let DomainEvent::Execution(execution_event) = &event {
+            self.queue_for_trails(execution_event);
+        }
         let origin = match self.process.get() {
             Some(&(node_id, incarnation)) if relayed_category(&event) => Some(EventOrigin {
                 node_id,
@@ -1391,6 +1405,35 @@ impl EventBus {
             )
             .increment(1);
         }
+    }
+
+    fn queue_for_trails(&self, event: &ExecutionEvent) {
+        let trails = self.trails.read().unwrap_or_else(|e| e.into_inner());
+        for trail in trails.iter() {
+            trail.waiting.fetch_add(1, Ordering::SeqCst);
+            // A send fails only when its receiver was dropped.
+            if trail.queue.send(event.clone()).is_err() {
+                trail.waiting.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Every [`ExecutionEvent`] this process publishes from this call on, in
+    /// order, none missed however far the receiver falls behind: they wait in
+    /// a queue of its own, without a bound, not in the broadcast ring. Never
+    /// a copy relayed from a peer. For the persister of the durable trail
+    /// (ADR-030, ADR-152 D3); a view of live events uses
+    /// [`EventBus::subscribe`].
+    pub fn subscribe_execution_trail(&self) -> ExecutionTrailReceiver {
+        let (queue, receiver) = mpsc::unbounded_channel();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let mut trails = self.trails.write().unwrap_or_else(|e| e.into_inner());
+        trails.retain(|trail| !trail.queue.is_closed());
+        trails.push(ExecutionTrailSender {
+            queue,
+            waiting: waiting.clone(),
+        });
+        ExecutionTrailReceiver { receiver, waiting }
     }
 
     /// Subscribe to all domain events
@@ -1469,6 +1512,36 @@ impl EventBus {
     }
 }
 
+struct ExecutionTrailSender {
+    queue: mpsc::UnboundedSender<ExecutionEvent>,
+    waiting: Arc<AtomicUsize>,
+}
+
+/// The receiver of [`EventBus::subscribe_execution_trail`].
+pub struct ExecutionTrailReceiver {
+    receiver: mpsc::UnboundedReceiver<ExecutionEvent>,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl ExecutionTrailReceiver {
+    /// The next event, or `None` once the bus is gone and the queue is empty.
+    pub async fn recv(&mut self) -> Option<ExecutionEvent> {
+        let event = self.receiver.recv().await?;
+        let waiting = self.waiting.fetch_sub(1, Ordering::SeqCst) - 1;
+        metrics::gauge!("aegis_event_bus_execution_trail_waiting").set(waiting as f64);
+        Some(event)
+    }
+}
+
+/// Counts what a broadcast receiver missed.
+fn lagged(receiver: &'static str, missed: u64) -> EventBusError {
+    warn!("Event receiver ({receiver}) lagged by {missed} events");
+    metrics::gauge!("aegis_event_bus_subscriber_lag").set(missed as f64);
+    metrics::counter!("aegis_event_bus_events_dropped_total", "receiver" => receiver)
+        .increment(missed);
+    EventBusError::Lagged(missed)
+}
+
 /// Receiver for all domain events
 pub struct EventReceiver {
     receiver: broadcast::Receiver<BusItem>,
@@ -1487,7 +1560,7 @@ impl OriginEventReceiver {
         loop {
             let item = self.receiver.recv().await.map_err(|e| match e {
                 broadcast::error::RecvError::Closed => EventBusError::Closed,
-                broadcast::error::RecvError::Lagged(n) => EventBusError::Lagged(n),
+                broadcast::error::RecvError::Lagged(n) => lagged("origin", n),
             })?;
             if let (false, Some(origin)) = (item.relayed, item.origin) {
                 return Ok((origin, item.event));
@@ -1502,11 +1575,7 @@ impl EventReceiver {
         loop {
             let item = self.receiver.recv().await.map_err(|e| match e {
                 broadcast::error::RecvError::Closed => EventBusError::Closed,
-                broadcast::error::RecvError::Lagged(n) => {
-                    warn!("Event receiver lagged by {} events", n);
-                    metrics::gauge!("aegis_event_bus_subscriber_lag").set(n as f64);
-                    EventBusError::Lagged(n)
-                }
+                broadcast::error::RecvError::Lagged(n) => lagged("all", n),
             })?;
             if self.cluster_wide || !item.relayed {
                 return Ok(item.event);
@@ -1520,11 +1589,7 @@ impl EventReceiver {
             let item = self.receiver.try_recv().map_err(|e| match e {
                 broadcast::error::TryRecvError::Empty => EventBusError::Empty,
                 broadcast::error::TryRecvError::Closed => EventBusError::Closed,
-                broadcast::error::TryRecvError::Lagged(n) => {
-                    warn!("Event receiver lagged by {} events", n);
-                    metrics::gauge!("aegis_event_bus_subscriber_lag").set(n as f64);
-                    EventBusError::Lagged(n)
-                }
+                broadcast::error::TryRecvError::Lagged(n) => lagged("all", n),
             })?;
             if self.cluster_wide || !item.relayed {
                 return Ok(item.event);
@@ -1554,11 +1619,7 @@ impl ExecutionDomainEventReceiver {
                 .await
                 .map_err(|e| match e {
                     broadcast::error::RecvError::Closed => EventBusError::Closed,
-                    broadcast::error::RecvError::Lagged(n) => {
-                        warn!("Event receiver lagged by {} events", n);
-                        metrics::gauge!("aegis_event_bus_subscriber_lag").set(n as f64);
-                        EventBusError::Lagged(n)
-                    }
+                    broadcast::error::RecvError::Lagged(n) => lagged("filtered", n),
                 })?
                 .event;
 
@@ -1580,11 +1641,7 @@ impl ExecutionEventReceiver {
                 .await
                 .map_err(|e| match e {
                     broadcast::error::RecvError::Closed => EventBusError::Closed,
-                    broadcast::error::RecvError::Lagged(n) => {
-                        warn!("Event receiver lagged by {} events", n);
-                        metrics::gauge!("aegis_event_bus_subscriber_lag").set(n as f64);
-                        EventBusError::Lagged(n)
-                    }
+                    broadcast::error::RecvError::Lagged(n) => lagged("filtered", n),
                 })?
                 .event;
 
@@ -1700,8 +1757,7 @@ impl WorkflowEventReceiver {
                 }
                 Ok(_) => continue,
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!("WorkflowEventReceiver lagged by {} events", n);
-                    metrics::gauge!("aegis_event_bus_subscriber_lag").set(n as f64);
+                    lagged("workflow", n);
                     continue;
                 }
                 Err(broadcast::error::RecvError::Closed) => {
@@ -1747,11 +1803,7 @@ impl AgentEventReceiver {
                 .await
                 .map_err(|e| match e {
                     broadcast::error::RecvError::Closed => EventBusError::Closed,
-                    broadcast::error::RecvError::Lagged(n) => {
-                        warn!("Event receiver lagged by {} events", n);
-                        metrics::gauge!("aegis_event_bus_subscriber_lag").set(n as f64);
-                        EventBusError::Lagged(n)
-                    }
+                    broadcast::error::RecvError::Lagged(n) => lagged("filtered", n),
                 })?
                 .event;
 
@@ -1896,6 +1948,45 @@ impl Default for EventBus {
 mod tests {
     use super::*;
     use chrono::Utc;
+
+    fn failed(reason: &str) -> ExecutionEvent {
+        ExecutionEvent::ExecutionFailed {
+            execution_id: ExecutionId::new(),
+            agent_id: AgentId::new(),
+            reason: reason.to_string(),
+            total_iterations: 1,
+            failed_at: Utc::now(),
+        }
+    }
+
+    /// zaru ITEM-1466: the trail's receiver misses nothing a ring of one
+    /// event would have dropped, and takes no copy relayed from a peer, which
+    /// the peer's own persister records.
+    #[tokio::test]
+    async fn the_execution_trail_misses_nothing_and_takes_no_relayed_copy() {
+        let event_bus = EventBus::new(1);
+        let mut trail = event_bus.subscribe_execution_trail();
+        event_bus.publish_execution_event(failed("one"));
+        event_bus.publish_relayed(
+            DomainEvent::Execution(failed("relayed")),
+            EventOrigin {
+                node_id: uuid::Uuid::new_v4(),
+                incarnation: 1,
+                seq: 1,
+            },
+        );
+        event_bus.publish_execution_event(failed("two"));
+        event_bus.publish_execution_event(failed("three"));
+        drop(event_bus);
+
+        let mut reasons = Vec::new();
+        while let Some(event) = trail.recv().await {
+            if let ExecutionEvent::ExecutionFailed { reason, .. } = event {
+                reasons.push(reason);
+            }
+        }
+        assert_eq!(reasons, ["one", "two", "three"]);
+    }
 
     #[tokio::test]
     async fn test_event_bus_publish_subscribe() {

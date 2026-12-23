@@ -11,7 +11,7 @@ use aegis_orchestrator_core::domain::events::{
     PolicyEvent, SealEvent, StimulusEvent, StorageEvent,
 };
 use aegis_orchestrator_core::domain::stimulus::StimulusId;
-use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus};
+use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus, EventBusError};
 
 const DEFAULT_CAPACITY: usize = 512;
 
@@ -75,10 +75,16 @@ impl OperatorReadModelStore {
     pub fn spawn_collector(event_bus: Arc<EventBus>) -> Arc<Self> {
         let store = Self::new();
         let collector = store.clone();
+        let mut receiver = event_bus.subscribe();
         tokio::spawn(async move {
-            let mut receiver = event_bus.subscribe();
-            while let Ok(event) = receiver.recv().await {
-                collector.record_event(event).await;
+            loop {
+                match receiver.recv().await {
+                    Ok(event) => collector.record_event(event).await,
+                    // The bus logs and counts what was missed; the views go on
+                    // from the oldest event it still holds.
+                    Err(EventBusError::Lagged(_) | EventBusError::Empty) => continue,
+                    Err(EventBusError::Closed) => break,
+                }
             }
         });
         store
@@ -392,5 +398,58 @@ fn push_bounded<T>(queue: &mut VecDeque<T>, item: T, capacity: usize) {
     queue.push_front(item);
     while queue.len() > capacity {
         queue.pop_back();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aegis_orchestrator_core::domain::agent::AgentId;
+
+    fn session_revoked(session_id: &str) -> SealEvent {
+        SealEvent::SessionRevoked {
+            session_id: session_id.to_string(),
+            agent_id: AgentId::new(),
+            reason: "test".to_string(),
+            revoked_at: Utc::now(),
+        }
+    }
+
+    async fn shows(store: &OperatorReadModelStore, session_id: &str) -> bool {
+        for _ in 0..100 {
+            if store
+                .list_security_incidents()
+                .await
+                .iter()
+                .any(|incident| incident.session_id.as_deref() == Some(session_id))
+            {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// zaru ITEM-1466: the collector ended at its first `Lagged`, and the
+    /// operator views stopped updating until a restart. The test's one
+    /// thread publishes a burst larger than the bus before the collector
+    /// runs again.
+    #[tokio::test]
+    async fn the_collector_survives_a_lag_and_keeps_updating() {
+        let event_bus = Arc::new(EventBus::new(2));
+        let store = OperatorReadModelStore::spawn_collector(event_bus.clone());
+        event_bus.publish_seal_event(session_revoked("first"));
+        assert!(
+            shows(&store, "first").await,
+            "an event published right after the spawn is collected"
+        );
+
+        for _ in 0..10 {
+            event_bus.publish_seal_event(session_revoked("burst"));
+        }
+        assert!(shows(&store, "burst").await, "the end of the burst");
+
+        event_bus.publish_seal_event(session_revoked("after"));
+        assert!(shows(&store, "after").await, "an event after the lag");
     }
 }

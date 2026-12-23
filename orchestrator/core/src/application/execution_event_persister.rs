@@ -34,11 +34,14 @@
 //!
 //! - **Layer:** Application Layer
 //! - **Purpose:** Bridge in-memory `EventBus` → durable `execution_events` table
+//! - **No event is missed while this process lives:** the persister reads the
+//!   bus's execution trail, a queue apart from the broadcast ring, so a burst
+//!   or a slow database delays rows and drops none (zaru ITEM-1466).
 
 use crate::domain::events::ExecutionEvent;
 use crate::domain::execution::ExecutionId;
 use crate::domain::repository::{WorkflowExecutionRepository, LOCAL_SEQUENCE_START};
-use crate::infrastructure::event_bus::{DomainEvent, EventBus, EventBusError};
+use crate::infrastructure::event_bus::EventBus;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -81,41 +84,18 @@ impl ExecutionEventPersister {
         // Subscribe before the task is spawned, so an event published right
         // after `start` returns (the start-up restart pass publishes at once)
         // is received rather than published before the task subscribed.
-        let mut receiver = self.event_bus.subscribe();
+        let mut receiver = self.event_bus.subscribe_execution_trail();
         tokio::spawn(async move {
-            loop {
-                match receiver.recv().await {
-                    Ok(DomainEvent::Execution(event)) => {
-                        if let Err(e) = self.persist(&event).await {
-                            warn!(
-                                error = %e,
-                                event_type = event_type_str(&event),
-                                "Failed to persist execution event (continuing)"
-                            );
-                        }
-                    }
-                    Ok(_) => {
-                        // Non-execution domain events: ignore.
-                        continue;
-                    }
-                    Err(EventBusError::Lagged(n)) => {
-                        warn!(
-                            lagged_events = n,
-                            "execution event persister lagged; some audit-trail data may be lost"
-                        );
-                    }
-                    Err(EventBusError::Closed) => {
-                        info!("execution event persister: event bus closed; shutting down");
-                        break;
-                    }
-                    Err(e) => {
-                        warn!(
-                            error = ?e,
-                            "execution event persister: unexpected receiver error (continuing)"
-                        );
-                    }
+            while let Some(event) = receiver.recv().await {
+                if let Err(e) = self.persist(&event).await {
+                    warn!(
+                        error = %e,
+                        event_type = event_type_str(&event),
+                        "Failed to persist execution event (continuing)"
+                    );
                 }
             }
+            info!("execution event persister: event bus closed; shutting down");
         })
     }
 
@@ -681,43 +661,39 @@ mod tests {
         assert_eq!(events.len(), 2);
     }
 
+    /// zaru ITEM-1466: a burst larger than the bus's ring lost the events the
+    /// persister had not yet read. The test's one thread publishes the whole
+    /// burst before the persister runs again, so the persister is stalled for
+    /// all of it; every event is stored, in order, all the same.
     #[tokio::test]
-    async fn persister_handles_lag() {
-        // Use a tiny capacity so we can trigger Lagged easily by overflowing.
-        let event_bus = Arc::new(EventBus::new(2));
+    async fn persister_stores_every_event_of_a_burst_larger_than_the_bus() {
+        let event_bus = Arc::new(EventBus::new(100));
         let repo = Arc::new(RecordingRepo::new());
         let persister = Arc::new(ExecutionEventPersister::new(
             repo.clone(),
             event_bus.clone(),
         ));
-
-        // Subscribe BEFORE starting persister to claim a receiver slot, then
-        // overflow the channel, then start the persister. The persister's
-        // own receiver will start fresh, so we instead test via direct
-        // EventBusError::Lagged matching using the subscribe receiver path.
-        //
-        // Simpler approach: spawn the persister and just confirm it doesn't
-        // crash when many events are published rapidly past the capacity.
         let _h = persister.start();
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
         let exec_id = ExecutionId::new();
-        for n in 1..=20u8 {
+        for n in 1..=200u8 {
             event_bus.publish_execution_event(iteration_started(exec_id, n));
         }
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+        for _ in 0..100 {
+            if repo.events.read().await.len() == 200 {
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+        }
 
-        // Whatever survived the lag is fine; the contract under test is that
-        // the persister did not crash. We can publish another event and
-        // confirm the persister still processes it.
-        event_bus.publish_execution_event(iteration_started(exec_id, 99));
-        tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
-
-        let events = repo.events.read().await;
-        assert!(
-            !events.is_empty(),
-            "persister should still be running after lag"
-        );
+        let stored: Vec<Option<u8>> = repo
+            .events
+            .read()
+            .await
+            .iter()
+            .map(|(.., iteration)| *iteration)
+            .collect();
+        assert_eq!(stored, (1..=200u8).map(Some).collect::<Vec<_>>());
     }
 
     /// Regression test for the FK-violation bug: events whose `ExecutionId` is

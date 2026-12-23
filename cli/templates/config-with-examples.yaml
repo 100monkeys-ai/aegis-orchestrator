@@ -657,6 +657,13 @@ spec:
       # Failed redemptions that invalidate the user's live codes (D8).
       code_max_failed_attempts: 5
 
+  # The in-process event bus (AEGIS ADR-030). Omit the block for this default.
+  event_bus:
+    # Events held for the slowest live subscriber before it misses the
+    # oldest: 1000 to 100000. The execution_events trail never misses one,
+    # whatever this is.
+    capacity: 1000
+
   # Goals (AEGIS ADR-131): a user's request held by the orchestrator, judged
   # after every execution turn by the built-in judge agent goal-judge. These
   # bounds are node configuration, never a manifest or a prompt (D7). Omit

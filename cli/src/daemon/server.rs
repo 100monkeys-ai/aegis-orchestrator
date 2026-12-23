@@ -1184,7 +1184,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         }
     }
 
-    let event_bus = Arc::new(EventBus::new(100));
+    // Checked again: a database overlay may have been merged since.
+    config.spec.event_bus.validate()?;
+    let event_bus = Arc::new(EventBus::new(config.spec.event_bus.capacity));
     let operator_read_model = OperatorReadModelStore::spawn_collector(event_bus.clone());
     let swarm_service =
         Arc::new(StandardSwarmService::new().with_execution_repository(execution_repo.clone()));

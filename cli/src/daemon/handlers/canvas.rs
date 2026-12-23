@@ -31,7 +31,7 @@ use aegis_orchestrator_core::domain::canvas::{
     CanvasEvent, CanvasSession, CanvasSessionId, ConversationId, WorkspaceMode,
 };
 use aegis_orchestrator_core::domain::iam::UserIdentity;
-use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus};
+use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus, EventBusError};
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 
 use crate::daemon::handlers::{owner_of, require_identity, tenant_id_from_identity, zaru_tier_of};
@@ -388,8 +388,11 @@ pub fn canvas_event_stream(
             match next {
                 // Idle timeout — close the stream.
                 Err(_) => break,
-                // Bus closed or unrecoverable lag — close the stream.
-                Ok(Err(_)) => break,
+                // Missed events, which the bus logs and counts: go on. If this
+                // session's end was among them, the idle timeout closes it.
+                Ok(Err(EventBusError::Lagged(_) | EventBusError::Empty)) => continue,
+                // Bus closed: close the stream.
+                Ok(Err(EventBusError::Closed)) => break,
                 Ok(Ok(domain_event)) => {
                     let DomainEvent::Canvas(canvas_event) = domain_event else {
                         continue;
