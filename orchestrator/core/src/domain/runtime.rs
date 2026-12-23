@@ -789,6 +789,29 @@ pub enum ContainerStepError {
     DockerError(String),
 }
 
+/// A run step's container that a process that has since died started, as the
+/// engine still holds it (zaru ITEM-1946).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeftStep {
+    /// The engine's id of the container.
+    pub container: String,
+    pub state_name: String,
+    pub step_name: String,
+    /// The worker's call the step was started for: a step sent again names
+    /// the same one. None when the worker named none.
+    pub call: Option<String>,
+    /// The id its volumes were registered and mounted under.
+    pub mounts: ExecutionId,
+    /// Its volumes, by the names they were mounted under.
+    pub volumes: Vec<String>,
+    /// Its place on its run's network.
+    pub endpoint: Option<RunEndpoint>,
+    /// False when it was made and never started.
+    pub started: bool,
+    /// When its own time limit ends it.
+    pub ends_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// Domain trait for executing deterministic CI/CD container steps (ADR-050).
 ///
 /// # Invariants
@@ -842,4 +865,37 @@ pub trait ContainerStepRunner: Send + Sync {
 
     /// Remove `container`, which [`Self::find_step`] answered.
     async fn remove_step(&self, _container: &str) {}
+
+    /// [`Self::run_step_mounted_as`] for the worker's `call`, which the
+    /// container is marked with, so that the step sent again can be told from
+    /// another after this process died (zaru ITEM-1946).
+    async fn run_step_called(
+        &self,
+        config: ContainerStepConfig,
+        mounts: ExecutionId,
+        _call: Option<&str>,
+    ) -> Result<ContainerStepResult, ContainerStepError> {
+        self.run_step_mounted_as(config, mounts).await
+    }
+
+    /// The containers a process that has since died started for steps of the
+    /// workflow run `run` on this engine. By default, none.
+    async fn left_steps(&self, _run: uuid::Uuid) -> Vec<LeftStep> {
+        Vec::new()
+    }
+
+    /// Wait for the end of `left` and answer as [`Self::run_step`] does;
+    /// `config` is the step's own, its timeout what it has left.
+    async fn take_over_step(
+        &self,
+        _left: &LeftStep,
+        _config: ContainerStepConfig,
+    ) -> Result<ContainerStepResult, ContainerStepError> {
+        Err(ContainerStepError::DockerError(
+            "this step runner takes over no container it did not start".to_string(),
+        ))
+    }
+
+    /// Remove `left` and unmount its volumes.
+    async fn remove_left(&self, _left: &LeftStep) {}
 }

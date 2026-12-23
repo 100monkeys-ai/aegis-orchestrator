@@ -80,26 +80,48 @@ impl RunNetworkProvider for EngineRunNetworkProvider {
             }) => return Ok(None),
             Err(e) => return Err(RunNetworkError::Runtime(e.to_string())),
         };
-        let subnet = network
-            .ipam
-            .and_then(|ipam| ipam.config)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|config| config.subnet)
-            .find_map(|subnet| Subnet::parse(&subnet).ok());
         Ok(Some(RunNetwork {
             name,
             execution_id,
             kind,
-            subnet,
+            subnet: subnet_of(network.ipam),
         }))
     }
 
-    async fn destroy(&self, network: &RunNetwork) -> Result<(), RunNetworkError> {
-        self.docker
-            .remove_network(&network.name)
+    async fn left(&self) -> Result<Vec<RunNetwork>, RunNetworkError> {
+        let listed = self
+            .docker
+            .list_networks(None)
             .await
-            .map_err(|e| RunNetworkError::Runtime(e.to_string()))
+            .map_err(|e| RunNetworkError::Runtime(e.to_string()))?;
+        Ok(listed
+            .into_iter()
+            .filter_map(|network| {
+                let labels = network.labels?;
+                let execution_id = labels.get(RUN_NETWORK_EXECUTION_LABEL)?.parse().ok()?;
+                let kind = match labels.get(RUN_NETWORK_KIND_LABEL)?.as_str() {
+                    "steps" => RunNetworkKind::Steps,
+                    "services" => RunNetworkKind::Services,
+                    _ => return None,
+                };
+                Some(RunNetwork {
+                    name: network.name?,
+                    execution_id,
+                    kind,
+                    subnet: subnet_of(network.ipam),
+                })
+            })
+            .collect())
+    }
+
+    async fn destroy(&self, network: &RunNetwork) -> Result<(), RunNetworkError> {
+        match self.docker.remove_network(&network.name).await {
+            Ok(_)
+            | Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(()),
+            Err(e) => Err(RunNetworkError::Runtime(e.to_string())),
+        }
     }
 
     async fn connect(
@@ -132,6 +154,15 @@ impl RunNetworkProvider for EngineRunNetworkProvider {
             .await
             .map_err(|e| RunNetworkError::Runtime(e.to_string()))
     }
+}
+
+/// The subnet an engine says a network is in.
+fn subnet_of(ipam: Option<Ipam>) -> Option<Subnet> {
+    ipam.and_then(|ipam| ipam.config)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|config| config.subnet)
+        .find_map(|subnet| Subnet::parse(&subnet).ok())
 }
 
 /// The engine's request for `kind`'s network of `execution_id`, in `subnet`

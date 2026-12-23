@@ -225,7 +225,7 @@ pub async fn wire(
     workflows: Arc<dyn WorkflowRepository>,
     harnesses: Arc<dyn HarnessRepository>,
     event_bus: &EventBus,
-    steps: &RunContainerStepUseCase,
+    steps: &Arc<RunContainerStepUseCase>,
     services: &Arc<StateServicesUseCase>,
 ) -> Result<Arc<dyn StepNetworks>> {
     // AEGIS ADR-169 D8: no network layer, no step.
@@ -237,6 +237,15 @@ pub async fn wire(
         return Ok(Arc::new(NoStepNetworks));
     };
     let layer = run_network_layer(config, docker).await?;
+    // zaru ITEM-1946: the networks of runs the last process did not end are
+    // on the engine still, so none of their subnets is given to another run.
+    match layer.claim_left().await {
+        Ok(0) => {}
+        Ok(runs) => info!(runs, "Run networks left by the last process are kept for their runs"),
+        Err(e) => {
+            warn!(error = %e, "Run networks left by the last process could not be read; a new run may be refused their subnets")
+        }
+    }
     // A `tls: terminate` rule's secret is read as a step's own is (D3, AEGIS
     // ADR-172 D3).
     layer.set_termination(
@@ -267,6 +276,20 @@ pub async fn wire(
     // (ADR-169, Update of 2026-12-19, where a service is declared).
     services.set_service_networks(networks);
     let services = services.clone();
+    // What no step comes back for is removed at its time limit. The first
+    // sweep waits its turn, so that this node's harness children are taken up
+    // before it.
+    {
+        let steps = steps.clone();
+        tokio::spawn(async move {
+            let every = aegis_orchestrator_core::application::git_repo_service::RECONCILE_EVERY;
+            loop {
+                tokio::time::sleep(every).await;
+                steps.sweep_left().await;
+            }
+        });
+    }
+    let ended_steps = steps.clone();
     let mut events = event_bus.subscribe();
     tokio::spawn(async move {
         loop {
@@ -285,6 +308,8 @@ pub async fn wire(
             if removed > 0 {
                 info!(execution_id = %execution_id.0, removed, "a run's services are removed at its end");
             }
+            // So is a step's container the last process left.
+            ended_steps.remove_left_of(execution_id.0).await;
             layer.end_run(execution_id.0).await;
         }
     });

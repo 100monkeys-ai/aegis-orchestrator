@@ -13,7 +13,9 @@ use crate::domain::events::ContainerRunEvent;
 use crate::domain::execution::ExecutionId;
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::repository::WorkflowExecutionRepository;
-use crate::domain::runtime::{ContainerStepConfig, ContainerStepError, ContainerStepRunner};
+use crate::domain::runtime::{
+    ContainerStepConfig, ContainerStepError, ContainerStepRunner, LeftStep, RunEndpoint,
+};
 use crate::domain::shared_kernel::VolumeId;
 pub use crate::domain::workflow::RUN_ATTACHMENTS_VOLUME;
 use crate::domain::workflow::{run_repository_volume, RUN_REPOSITORY_VOLUME};
@@ -86,6 +88,9 @@ pub struct RunContainerStepOutput {
 /// for the aggregated parallel completion event.
 pub struct RunContainerStepUseCase {
     runner: Arc<dyn ContainerStepRunner>,
+    /// Held while a step looks at the containers a dead process left for its
+    /// run and takes or removes them, so two steps never read the same ones.
+    left: tokio::sync::Mutex<()>,
     /// The runs' repositories a step may mount, and the gateway's registry
     /// it mounts them through (AEGIS ADR-141 F6). Unset: no step may.
     repositories: std::sync::OnceLock<(Arc<dyn StepRepositories>, NfsVolumeRegistry)>,
@@ -200,6 +205,31 @@ pub trait StepNetworks: Send + Sync {
     /// its own end event; a harness child's by what ran it (AEGIS ADR-172
     /// D1). By default, nothing.
     async fn end_run(&self, _run: uuid::Uuid) {}
+    /// The runs whose networks a process that has since died left, and that
+    /// have not come back (zaru ITEM-1946). By default, none.
+    async fn left_runs(&self) -> Vec<uuid::Uuid> {
+        Vec::new()
+    }
+    /// Give `addresses`, which containers that process started for `run`
+    /// still have, to no other step of it. By default, nothing.
+    async fn hold_left(
+        &self,
+        _run: uuid::Uuid,
+        _addresses: &[std::net::Ipv4Addr],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Remove the networks that process left for `run`, unless the run has
+    /// come back. By default, nothing.
+    async fn end_left(&self, _run: uuid::Uuid) {}
+}
+
+/// How a step starts: the id its volumes are mounted under, the worker's call
+/// it is for, and the container it takes over, if its last try left one.
+struct StepStart {
+    mounts: ExecutionId,
+    call: Option<String>,
+    taken: Option<LeftStep>,
 }
 
 /// The CA a step with a `tls: terminate` rule verifies that host by (AEGIS
@@ -886,6 +916,7 @@ impl RunContainerStepUseCase {
     pub fn new(runner: Arc<dyn ContainerStepRunner>) -> Self {
         Self {
             runner,
+            left: tokio::sync::Mutex::new(()),
             repositories: std::sync::OnceLock::new(),
             attachments: std::sync::OnceLock::new(),
             trees: std::sync::OnceLock::new(),
@@ -1087,6 +1118,19 @@ impl RunContainerStepUseCase {
         &self,
         input: RunContainerStepInput,
     ) -> Result<RunContainerStepOutput, RunContainerStepError> {
+        self.run_called(input, None).await
+    }
+
+    /// [`Self::run`] for the worker's `call`, which it names again when it
+    /// sends the step again. After this node's core restarted, a step sent
+    /// again takes over the container its first try started; any other
+    /// container a dead core left for the same step is removed first (zaru
+    /// ITEM-1946).
+    pub async fn run_called(
+        &self,
+        input: RunContainerStepInput,
+        call: Option<String>,
+    ) -> Result<RunContainerStepOutput, RunContainerStepError> {
         let Some(networks) = self.networks.get().cloned() else {
             return Err(RunContainerStepError::Refused(NO_NETWORK_LAYER.to_string()));
         };
@@ -1125,14 +1169,36 @@ impl RunContainerStepUseCase {
             }
             None => None,
         };
-        let endpoint = networks
-            .place_step(run, &input.tenant_id, &input.state_name, &input.network)
-            .await
-            .map_err(RunContainerStepError::Refused)?;
+        let taken = self
+            .take_or_remove_left(networks.as_ref(), run, &input, call.as_deref())
+            .await;
+        let (endpoint, taken) = match taken {
+            Some((endpoint, left)) => (endpoint, Some(left)),
+            None => {
+                let endpoint = networks
+                    .place_step(run, &input.tenant_id, &input.state_name, &input.network)
+                    .await
+                    .map_err(RunContainerStepError::Refused)?;
+                (endpoint, None)
+            }
+        };
+        let start = StepStart {
+            mounts: taken
+                .as_ref()
+                .map_or_else(|| mount_id_of(&input), |left| left.mounts),
+            call,
+            taken,
+        };
         let result = match step_run_ca(networks.as_ref(), run, &input, &endpoint).await {
             Ok(run_ca) => {
-                self.run_placed(input, endpoint.clone(), run_ca, environment.as_deref())
-                    .await
+                self.run_placed(
+                    input,
+                    start,
+                    endpoint.clone(),
+                    run_ca,
+                    environment.as_deref(),
+                )
+                .await
             }
             Err(refusal) => Err(RunContainerStepError::Refused(refusal)),
         };
@@ -1140,14 +1206,115 @@ impl RunContainerStepUseCase {
         result
     }
 
+    /// The container a dead core left for this very step, bound to its place
+    /// again; any other it left for the same step is removed, and those of
+    /// the run's other steps keep their addresses.
+    async fn take_or_remove_left(
+        &self,
+        networks: &dyn StepNetworks,
+        run: uuid::Uuid,
+        input: &RunContainerStepInput,
+        call: Option<&str>,
+    ) -> Option<(RunEndpoint, LeftStep)> {
+        let _one_at_a_time = self.left.lock().await;
+        let (mine, others): (Vec<_>, Vec<_>) = self
+            .runner
+            .left_steps(run)
+            .await
+            .into_iter()
+            .partition(|left| {
+                left.state_name == input.state_name.as_str() && left.step_name == input.name
+            });
+        let held: Vec<std::net::Ipv4Addr> = others
+            .iter()
+            .filter_map(|left| left.endpoint.as_ref().map(|endpoint| endpoint.address))
+            .collect();
+        if !held.is_empty() {
+            if let Err(e) = networks.hold_left(run, &held).await {
+                warn!(run = %run, error = %e, "the addresses of a run's left containers are not held");
+            }
+        }
+        let mut taken = None;
+        for left in mine {
+            // The run's CA went with the core that made it (ADR-169 D3), and
+            // the copy of its attachments with the step that asked for it.
+            let same = call.is_some()
+                && left.call.as_deref() == call
+                && left.started
+                && left.ends_at > Utc::now()
+                && input.network.terminate_rule().is_none()
+                && !input
+                    .volumes
+                    .iter()
+                    .any(|volume| volume.name == RUN_ATTACHMENTS_VOLUME);
+            if let (true, Some(endpoint)) = (same && taken.is_none(), left.endpoint.clone()) {
+                match networks
+                    .adopt_step(
+                        run,
+                        &input.tenant_id,
+                        &input.state_name,
+                        &input.network,
+                        &endpoint,
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        info!(run = %run, state_name = %input.state_name, step_name = %input.name, container_id = %left.container, "a step sent again after a restart takes over its container");
+                        taken = Some((endpoint, left));
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!(run = %run, step_name = %input.name, error = %e, "a step's left container could not be bound again; the step starts anew")
+                    }
+                }
+            }
+            info!(run = %run, state_name = %input.state_name, step_name = %input.name, container_id = %left.container, "a container left for this step is removed");
+            self.runner.remove_left(&left).await;
+        }
+        taken
+    }
+
+    /// Remove what a dead core left for the run `run`: its steps' containers.
+    /// Called at the run's end, before its networks are removed.
+    pub async fn remove_left_of(&self, run: uuid::Uuid) {
+        let _one_at_a_time = self.left.lock().await;
+        for left in self.runner.left_steps(run).await {
+            self.runner.remove_left(&left).await;
+        }
+    }
+
+    /// Remove what a dead core left and no step came back for: a container
+    /// at its own time limit, which nothing else holds it to, and a run's
+    /// networks once no container of it is left.
+    pub async fn sweep_left(&self) {
+        let Some(networks) = self.networks.get().cloned() else {
+            return;
+        };
+        for run in networks.left_runs().await {
+            let _one_at_a_time = self.left.lock().await;
+            let mut waited_for = false;
+            for left in self.runner.left_steps(run).await {
+                if left.ends_at > Utc::now() {
+                    waited_for = true;
+                } else {
+                    self.runner.remove_left(&left).await;
+                }
+            }
+            if !waited_for {
+                networks.end_left(run).await;
+            }
+        }
+    }
+
     async fn run_placed(
         &self,
         mut input: RunContainerStepInput,
+        start: StepStart,
         endpoint: crate::domain::runtime::RunEndpoint,
         run_ca: Option<String>,
         environment: Option<&str>,
     ) -> Result<RunContainerStepOutput, RunContainerStepError> {
-        let step = mount_id_of(&input);
+        let step = start.mounts;
         self.mount_run_volumes(&input, step).await?;
         if let Err(refused) = self.mount_run_repositories(&mut input, step).await {
             self.put_back(step);
@@ -1190,7 +1357,7 @@ impl RunContainerStepUseCase {
             None => (Vec::new(), Vec::new()),
         };
         let result = self
-            .execute_with(input, step, endpoint, restore, collect, run_ca)
+            .execute_with(input, start, endpoint, restore, collect, run_ca)
             .await;
         self.put_back(step);
         self.remove_attachments(staged).await;
@@ -1565,6 +1732,46 @@ impl RunContainerStepUseCase {
         Ok(())
     }
 
+    /// How the step that takes over `left` ended, or None when it must be run
+    /// anew. While no core served its network and its volumes the container
+    /// had neither, so a failure may be the restart's and is not answered as
+    /// the step's; a success, and its own time limit, are.
+    async fn take_over(
+        &self,
+        left: &LeftStep,
+        config: &ContainerStepConfig,
+    ) -> Option<Result<crate::domain::runtime::ContainerStepResult, ContainerStepError>> {
+        let mut config = config.clone();
+        let time_left = (left.ends_at - Utc::now())
+            .to_std()
+            .unwrap_or_default()
+            .max(Duration::from_secs(1));
+        let mut resources =
+            config
+                .resources
+                .take()
+                .unwrap_or(crate::domain::workflow::ContainerResources {
+                    cpu: None,
+                    memory: None,
+                    timeout: None,
+                });
+        resources.timeout = Some(time_left);
+        config.resources = Some(resources);
+        let step_name = config.name.clone();
+        match self.runner.take_over_step(left, config).await {
+            Ok(result) if result.exit_code == 0 => Some(Ok(result)),
+            Err(e @ ContainerStepError::TimeoutExpired { .. }) => Some(Err(e)),
+            Ok(result) => {
+                warn!(step_name = %step_name, exit_code = result.exit_code, "a step taken over after a restart failed; it is run again, for the restart may have failed it");
+                None
+            }
+            Err(e) => {
+                warn!(step_name = %step_name, error = %e, "a step could not be taken over after a restart; it is run again");
+                None
+            }
+        }
+    }
+
     /// Run the step's container on its place on the run's step network:
     /// there is no other way to start one (AEGIS ADR-169 D8).
     #[cfg(test)]
@@ -1573,15 +1780,19 @@ impl RunContainerStepUseCase {
         input: RunContainerStepInput,
         endpoint: crate::domain::runtime::RunEndpoint,
     ) -> Result<RunContainerStepOutput, ContainerStepError> {
-        let step = input.execution_id;
-        self.execute_with(input, step, endpoint, Vec::new(), Vec::new(), None)
+        let start = StepStart {
+            mounts: input.execution_id,
+            call: None,
+            taken: None,
+        };
+        self.execute_with(input, start, endpoint, Vec::new(), Vec::new(), None)
             .await
     }
 
     async fn execute_with(
         &self,
         input: RunContainerStepInput,
-        step: ExecutionId,
+        mut start: StepStart,
         endpoint: crate::domain::runtime::RunEndpoint,
         restore: Vec<crate::domain::runtime::RestoreArchive>,
         collect: Vec<crate::domain::runtime::CollectRequest>,
@@ -1653,7 +1864,19 @@ impl RunContainerStepUseCase {
                 None => config,
             };
 
-            match self.runner.run_step_mounted_as(config, step).await {
+            let taken_over = match start.taken.take() {
+                Some(left) => self.take_over(&left, &config).await,
+                None => None,
+            };
+            let outcome = match taken_over {
+                Some(outcome) => outcome,
+                None => {
+                    self.runner
+                        .run_step_called(config, start.mounts, start.call.as_deref())
+                        .await
+                }
+            };
+            match outcome {
                 Ok(result) => {
                     info!(
                         execution_id = %input.execution_id,
@@ -2041,6 +2264,208 @@ mod tests {
             cache: None,
             artifacts: None,
         }
+    }
+
+    /// What was done to a run's left containers and network, in order.
+    type Done = Arc<Mutex<Vec<String>>>;
+
+    /// A runner on an engine where a dead core left `left`; one taken over
+    /// ends with `exit_code`.
+    struct LeftRunner {
+        left: Mutex<Vec<LeftStep>>,
+        exit_code: i32,
+        done: Done,
+    }
+
+    fn ended(exit_code: i32, stdout: &str) -> ContainerStepResult {
+        ContainerStepResult {
+            exit_code,
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+            duration_ms: 1,
+            collected: Vec::new(),
+        }
+    }
+
+    #[async_trait]
+    impl ContainerStepRunner for LeftRunner {
+        async fn run_step(
+            &self,
+            config: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            self.done.lock().unwrap().push(format!("run {}", config.name));
+            Ok(ended(0, "anew"))
+        }
+
+        async fn left_steps(&self, _run: uuid::Uuid) -> Vec<LeftStep> {
+            self.left.lock().unwrap().clone()
+        }
+
+        async fn take_over_step(
+            &self,
+            left: &LeftStep,
+            config: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            let limit = config.resources.and_then(|r| r.timeout).unwrap();
+            assert!(limit <= Duration::from_secs(600), "only the time it has left");
+            self.done.lock().unwrap().push(format!("take {}", left.container));
+            Ok(ended(self.exit_code, "taken over"))
+        }
+
+        async fn remove_left(&self, left: &LeftStep) {
+            self.done.lock().unwrap().push(format!("remove {}", left.container));
+            self.left.lock().unwrap().retain(|l| l != left);
+        }
+    }
+
+    /// A run network that outlived the core that made it.
+    struct LeftNetwork(Done);
+
+    #[async_trait]
+    impl StepNetworks for LeftNetwork {
+        async fn place_step(
+            &self,
+            _run: uuid::Uuid,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _state: &StateName,
+            _declared: &crate::domain::network_policy::NetworkPolicy,
+        ) -> Result<crate::domain::runtime::RunEndpoint, String> {
+            self.0.lock().unwrap().push("place".to_string());
+            Ok(endpoint())
+        }
+
+        async fn release_step(
+            &self,
+            _run: uuid::Uuid,
+            _endpoint: &crate::domain::runtime::RunEndpoint,
+        ) {
+        }
+
+        async fn adopt_step(
+            &self,
+            _run: uuid::Uuid,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _state: &StateName,
+            _declared: &crate::domain::network_policy::NetworkPolicy,
+            endpoint: &crate::domain::runtime::RunEndpoint,
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().push(format!("adopt {}", endpoint.address));
+            Ok(())
+        }
+
+        async fn left_runs(&self) -> Vec<uuid::Uuid> {
+            vec![uuid::Uuid::nil()]
+        }
+
+        async fn hold_left(
+            &self,
+            _run: uuid::Uuid,
+            addresses: &[std::net::Ipv4Addr],
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().push(format!("hold {addresses:?}"));
+            Ok(())
+        }
+
+        async fn end_left(&self, _run: uuid::Uuid) {
+            self.0.lock().unwrap().push("end networks".to_string());
+        }
+    }
+
+    fn left_step(container: &str, step_name: &str, call: &str) -> LeftStep {
+        LeftStep {
+            container: container.to_string(),
+            state_name: "BUILD".to_string(),
+            step_name: step_name.to_string(),
+            call: Some(call.to_string()),
+            mounts: ExecutionId::new(),
+            volumes: Vec::new(),
+            endpoint: Some(endpoint()),
+            started: true,
+            ends_at: Utc::now() + chrono::Duration::seconds(600),
+        }
+    }
+
+    fn after_a_restart(left: Vec<LeftStep>, exit_code: i32) -> (RunContainerStepUseCase, Done) {
+        let done = Done::default();
+        let use_case = RunContainerStepUseCase::new(Arc::new(LeftRunner {
+            left: Mutex::new(left),
+            exit_code,
+            done: done.clone(),
+        }));
+        use_case.set_step_networks(Arc::new(LeftNetwork(done.clone())));
+        (use_case, done)
+    }
+
+    /// zaru ITEM-1946: a step sent again after its core restarted takes over
+    /// the container its first try started, when it is the same call of the
+    /// same run.
+    #[tokio::test]
+    async fn a_step_sent_again_takes_over_its_own_container() {
+        let (uc, done) = after_a_restart(vec![left_step("mine", "lint", "call-7")], 0);
+        let out = uc
+            .run_called(make_input("lint"), Some("call-7".to_string()))
+            .await
+            .expect("the step ends");
+        assert_eq!(out.stdout, "taken over");
+        assert_eq!(*done.lock().unwrap(), ["adopt 10.89.0.3", "take mine"]);
+    }
+
+    /// Another call's container of the same step is not this step's: it is
+    /// removed, and the step starts anew. So is one whose call is not known.
+    #[tokio::test]
+    async fn a_left_container_of_another_call_is_removed_and_the_step_starts_anew() {
+        for call in [Some("call-8".to_string()), None] {
+            let (uc, done) = after_a_restart(vec![left_step("mine", "lint", "call-7")], 0);
+            let out = uc.run_called(make_input("lint"), call).await.unwrap();
+            assert_eq!(out.stdout, "anew");
+            assert_eq!(*done.lock().unwrap(), ["remove mine", "place", "run lint"]);
+        }
+    }
+
+    /// A step taken over that ends red is run again: its network and its
+    /// volumes were gone while no core served them, so its failure may be
+    /// the restart's.
+    #[tokio::test]
+    async fn a_step_taken_over_that_fails_is_run_again() {
+        let (uc, done) = after_a_restart(vec![left_step("mine", "lint", "call-7")], 1);
+        let out = uc
+            .run_called(make_input("lint"), Some("call-7".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "anew");
+        assert_eq!(
+            *done.lock().unwrap(),
+            ["adopt 10.89.0.3", "take mine", "run lint"]
+        );
+    }
+
+    /// Another step of the run still has its container: it is left alone,
+    /// and its address is given to nobody.
+    #[tokio::test]
+    async fn another_steps_left_container_keeps_its_address() {
+        let (uc, done) = after_a_restart(vec![left_step("theirs", "test", "call-9")], 0);
+        uc.run_called(make_input("lint"), Some("call-7".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(
+            *done.lock().unwrap(),
+            ["hold [10.89.0.3]", "place", "run lint"]
+        );
+    }
+
+    /// What nobody comes back for: a left container is removed at its own
+    /// time limit, and the run's networks once it has none.
+    #[tokio::test]
+    async fn what_a_dead_core_left_is_removed_at_its_time_limit() {
+        let (uc, done) = after_a_restart(vec![left_step("mine", "lint", "call-7")], 0);
+        uc.sweep_left().await;
+        assert!(done.lock().unwrap().is_empty(), "it may still be taken over");
+
+        let mut late = left_step("mine", "lint", "call-7");
+        late.ends_at = Utc::now() - chrono::Duration::seconds(1);
+        let (uc, done) = after_a_restart(vec![late], 0);
+        uc.sweep_left().await;
+        assert_eq!(*done.lock().unwrap(), ["remove mine", "end networks"]);
     }
 
     /// AEGIS ADR-157 D4: a team's step gets its secret in its env, the

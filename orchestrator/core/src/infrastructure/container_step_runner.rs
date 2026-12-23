@@ -27,6 +27,7 @@ use crate::domain::runtime::{
     ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner,
     ContainerVolumeMount, InstanceId,
 };
+use crate::domain::runtime::LeftStep;
 use crate::domain::secrets::AccessContext;
 use crate::domain::volume::VolumeId;
 use crate::infrastructure::event_bus::EventBus;
@@ -105,6 +106,9 @@ pub struct ContainerStepRunnerImpl {
     volume_registry: Arc<NfsVolumeRegistry>,
     /// Volume service for detaching volumes on execution completion.
     volume_service: Option<Arc<dyn VolumeService>>,
+    /// This process, as its steps' containers name it: one that names another
+    /// was left by a process that died.
+    process: String,
 }
 
 impl ContainerStepRunnerImpl {
@@ -128,6 +132,7 @@ impl ContainerStepRunnerImpl {
             secrets_manager,
             volume_registry,
             volume_service,
+            process: uuid::Uuid::new_v4().to_string(),
         }
     }
 
@@ -411,6 +416,103 @@ impl Drop for StepContainerGuard {
 /// stopped longer is a dead process's.
 pub const ORPHANED_STEP_AFTER: Duration = Duration::from_secs(60);
 
+// What a run step's container is labelled with (zaru ITEM-1946).
+const STEP_RUN_LABEL: &str = "aegis.ai/step-run";
+const STEP_STATE_LABEL: &str = "aegis.ai/step-state";
+const STEP_NAME_LABEL: &str = "aegis.ai/step-name";
+const STEP_CALL_LABEL: &str = "aegis.ai/step-call";
+const STEP_PROCESS_LABEL: &str = "aegis.ai/step-process";
+const STEP_MOUNTS_LABEL: &str = "aegis.ai/step-mounts";
+const STEP_VOLUMES_LABEL: &str = "aegis.ai/step-volumes";
+const STEP_PLACE_LABEL: &str = "aegis.ai/step-place";
+const STEP_ENDS_AT_LABEL: &str = "aegis.ai/step-ends-at";
+
+/// How long a step with no timeout of its own is waited for once its process
+/// died.
+const LEFT_STEP_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The labels of the container `process` starts for a workflow run's step;
+/// none for a container of no workflow run.
+fn step_labels(
+    process: &str,
+    config: &ContainerStepConfig,
+    mounts: ExecutionId,
+    call: Option<&str>,
+    now: chrono::DateTime<Utc>,
+) -> Option<HashMap<String, String>> {
+    let run = config.workflow_execution_id?;
+    let limit = config
+        .resources
+        .as_ref()
+        .and_then(|resources| resources.timeout)
+        .unwrap_or(LEFT_STEP_KEPT);
+    let volumes: Vec<&str> = config.volumes.iter().map(|v| v.name.as_str()).collect();
+    let mut labels = HashMap::from([
+        (STEP_RUN_LABEL.to_string(), run.to_string()),
+        (STEP_STATE_LABEL.to_string(), config.state_name.to_string()),
+        (STEP_NAME_LABEL.to_string(), config.name.clone()),
+        (STEP_PROCESS_LABEL.to_string(), process.to_string()),
+        (STEP_MOUNTS_LABEL.to_string(), mounts.0.to_string()),
+        (STEP_VOLUMES_LABEL.to_string(), volumes.join(",")),
+        (
+            STEP_ENDS_AT_LABEL.to_string(),
+            (now.timestamp() + limit.as_secs() as i64).to_string(),
+        ),
+    ]);
+    if let Some(call) = call {
+        labels.insert(STEP_CALL_LABEL.to_string(), call.to_string());
+    }
+    if let Some(place) = config
+        .run_endpoint
+        .as_ref()
+        .and_then(|endpoint| serde_json::to_string(endpoint).ok())
+    {
+        labels.insert(STEP_PLACE_LABEL.to_string(), place);
+    }
+    Some(labels)
+}
+
+/// When the step container labelled `labels` meets its own time limit.
+fn step_ends_at(labels: &HashMap<String, String>) -> Option<chrono::DateTime<Utc>> {
+    let seconds = labels.get(STEP_ENDS_AT_LABEL)?.parse().ok()?;
+    chrono::DateTime::from_timestamp(seconds, 0)
+}
+
+/// The step whose `container`, in `state` and labelled `labels`, another
+/// process than `process` started; none for a container of this process.
+fn left_step_of(
+    container: &str,
+    state: &str,
+    labels: &HashMap<String, String>,
+    process: &str,
+) -> Option<LeftStep> {
+    if labels.get(STEP_PROCESS_LABEL)? == process {
+        return None;
+    }
+    Some(LeftStep {
+        container: container.to_string(),
+        state_name: labels.get(STEP_STATE_LABEL)?.clone(),
+        step_name: labels.get(STEP_NAME_LABEL)?.clone(),
+        call: labels.get(STEP_CALL_LABEL).cloned(),
+        mounts: ExecutionId(labels.get(STEP_MOUNTS_LABEL)?.parse().ok()?),
+        volumes: labels
+            .get(STEP_VOLUMES_LABEL)
+            .map(|names| {
+                names
+                    .split(',')
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        endpoint: labels
+            .get(STEP_PLACE_LABEL)
+            .and_then(|place| serde_json::from_str(place).ok()),
+        started: matches!(state, "running" | "exited"),
+        ends_at: step_ends_at(labels)?,
+    })
+}
+
 /// What the orphan sweep reads of a container.
 #[derive(Debug, Clone)]
 pub(crate) struct ListedContainer {
@@ -513,6 +615,15 @@ impl ContainerStepRunnerImpl {
             else {
                 continue;
             };
+            // A run step that ended while its core was down is answered to the
+            // worker that sends it again, so it is kept until its time limit.
+            let waited_for = summary.labels.as_ref().is_some_and(|labels| {
+                labels.contains_key(STEP_CALL_LABEL)
+                    && step_ends_at(labels).is_some_and(|at| at > Utc::now())
+            });
+            if waited_for {
+                continue;
+            }
             let state = summary.state.map(|s| s.to_string()).unwrap_or_default();
             let created = summary
                 .created
@@ -580,6 +691,15 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         &self,
         config: ContainerStepConfig,
         mounts: ExecutionId,
+    ) -> Result<ContainerStepResult, ContainerStepError> {
+        self.run_step_called(config, mounts, None).await
+    }
+
+    async fn run_step_called(
+        &self,
+        config: ContainerStepConfig,
+        mounts: ExecutionId,
+        call: Option<&str>,
     ) -> Result<ContainerStepResult, ContainerStepError> {
         let start = Instant::now();
 
@@ -1065,6 +1185,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             stdin_once: takes_stdin.then_some(true),
             attach_stdin: takes_stdin.then_some(true),
             env: Some(env_strings),
+            labels: step_labels(&self.process, &config, mounts, call, Utc::now()),
             working_dir: config.workdir.clone(),
             user: config.run_as_user.clone(),
             attach_stdout: Some(true),
@@ -1344,6 +1465,68 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         container: &str,
         config: ContainerStepConfig,
     ) -> Result<ContainerStepResult, ContainerStepError> {
+        let mounts = config.execution_id;
+        self.follow_left(container, config, mounts).await
+    }
+
+    async fn remove_step(&self, container: &str) {
+        self.remove_after_failure(container).await;
+    }
+
+    async fn left_steps(&self, run: uuid::Uuid) -> Vec<LeftStep> {
+        use bollard::query_parameters::ListContainersOptionsBuilder;
+        let filters = HashMap::from([(
+            "label".to_string(),
+            vec![format!("{STEP_RUN_LABEL}={run}")],
+        )]);
+        let options = ListContainersOptionsBuilder::new()
+            .all(true)
+            .filters(&filters)
+            .build();
+        match self.docker.list_containers(Some(options)).await {
+            Ok(listed) => listed
+                .into_iter()
+                .filter_map(|summary| {
+                    let state = summary.state.map(|s| s.to_string()).unwrap_or_default();
+                    left_step_of(&summary.id?, &state, &summary.labels?, &self.process)
+                })
+                .collect(),
+            Err(e) => {
+                warn!(run = %run, error = %e, "a run's left step containers could not be looked for");
+                Vec::new()
+            }
+        }
+    }
+
+    async fn take_over_step(
+        &self,
+        left: &LeftStep,
+        config: ContainerStepConfig,
+    ) -> Result<ContainerStepResult, ContainerStepError> {
+        self.follow_left(&left.container, config, left.mounts).await
+    }
+
+    async fn remove_left(&self, left: &LeftStep) {
+        self.remove_after_failure(&left.container).await;
+        let mounted: Vec<(String, String)> = left
+            .volumes
+            .iter()
+            .map(|volume| (left.mounts.0.to_string(), volume.clone()))
+            .collect();
+        self.unmount_remote(&mounted).await;
+    }
+}
+
+impl ContainerStepRunnerImpl {
+    /// Wait for the end of `container`, which a process that has since died
+    /// started for the step `config` with its volumes mounted under `mounts`,
+    /// keep what the step keeps, and remove it.
+    async fn follow_left(
+        &self,
+        container: &str,
+        config: ContainerStepConfig,
+        mounts: ExecutionId,
+    ) -> Result<ContainerStepResult, ContainerStepError> {
         let start = Instant::now();
         // A volume the last process mounted itself went with it; one the
         // host's FUSE daemon mounted is still served.
@@ -1361,23 +1544,26 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             StepContainerGuard::new(self.docker.clone(), container.to_string());
         let timeout_duration = config.resources.as_ref().and_then(|r| r.timeout);
         let capture_result = capture_logs_and_wait(&self.docker, container, timeout_duration).await;
+        let collected = match &capture_result {
+            Ok(captured) => {
+                self.collect_paths(container, &config, captured.exit_code)
+                    .await
+            }
+            Err(_) => Vec::new(),
+        };
         container_guard.disarm();
         self.remove_step(container).await;
         let mounted: Vec<(String, String)> = config
             .volumes
             .iter()
-            .map(|volume| (config.execution_id.0.to_string(), volume.name.clone()))
+            .map(|volume| (mounts.0.to_string(), volume.name.clone()))
             .collect();
         self.unmount_remote(&mounted).await;
         if let Some(ref volume_service) = self.volume_service {
             detach_after_step(volume_service.as_ref(), &config.volumes, container).await;
         }
         let duration_ms = start.elapsed().as_millis() as u64;
-        self.settle(&config, container, capture_result, Vec::new(), duration_ms)
-    }
-
-    async fn remove_step(&self, container: &str) {
-        self.remove_after_failure(container).await;
+        self.settle(&config, container, capture_result, collected, duration_ms)
     }
 }
 
@@ -2376,6 +2562,77 @@ mod tests {
         unrecognised_registry_credentials_message, ContainerStepRunnerConfig, ListedContainer,
         STEP_CONTAINER_PREFIX,
     };
+
+    /// A run step's container says whose it is, so the core that starts
+    /// after its own died can tell a step sent again from any other (zaru
+    /// ITEM-1946). A process does not take its own containers for left ones,
+    /// and a container of no run is no run's.
+    #[test]
+    fn a_step_container_left_by_a_dead_core_says_whose_it_is() {
+        use super::{left_step_of, step_labels};
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::runtime::RunEndpoint;
+        use crate::domain::workflow::{ContainerResources, ContainerVolumeMount, StateName};
+
+        let run = uuid::Uuid::new_v4();
+        let mounts = ExecutionId::new();
+        let endpoint = RunEndpoint {
+            network: "aegis-run-test".to_string(),
+            address: std::net::Ipv4Addr::new(10, 89, 0, 3),
+            nal_address: std::net::Ipv4Addr::new(10, 89, 0, 2),
+        };
+        let mut config = ContainerStepConfig {
+            name: "lint".to_string(),
+            image: "node:24-slim".to_string(),
+            image_pull_policy: crate::domain::shared_kernel::ImagePullPolicy::IfNotPresent,
+            entrypoint: None,
+            command: vec!["true".to_string()],
+            stdin: None,
+            env: HashMap::new(),
+            workdir: None,
+            volumes: vec![ContainerVolumeMount {
+                name: "4be7c1d0-3b8e-4f9e-9d57-0d6a5d6a1f11".to_string(),
+                mount_path: "/workspace".to_string(),
+                read_only: true,
+            }],
+            resources: Some(ContainerResources {
+                cpu: None,
+                memory: None,
+                timeout: Some(std::time::Duration::from_secs(600)),
+            }),
+            registry_credentials: None,
+            tenant_id: None,
+            execution_id: ExecutionId(run),
+            state_name: StateName::new("LINT").unwrap(),
+            read_only_root_filesystem: false,
+            run_as_user: None,
+            network_mode: None,
+            run_endpoint: Some(endpoint.clone()),
+            workflow_execution_id: Some(run),
+            files: Vec::new(),
+            restore: Vec::new(),
+            collect: Vec::new(),
+        };
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let labels = step_labels("dead", &config, mounts, Some("call-7"), now).unwrap();
+
+        let left = left_step_of("c1", "running", &labels, "living").expect("a left step");
+        assert_eq!(left.container, "c1");
+        assert_eq!(left.state_name, "LINT");
+        assert_eq!(left.step_name, "lint");
+        assert_eq!(left.call.as_deref(), Some("call-7"));
+        assert_eq!(left.mounts, mounts);
+        assert_eq!(left.endpoint, Some(endpoint));
+        assert_eq!(left.volumes, vec![config.volumes[0].name.clone()]);
+        assert_eq!(left.ends_at, now + chrono::Duration::seconds(600));
+        assert!(left.started);
+        let never_ran = left_step_of("c1", "created", &labels, "living").unwrap();
+        assert!(!never_ran.started);
+        assert!(left_step_of("c1", "running", &labels, "dead").is_none());
+
+        config.workflow_execution_id = None;
+        assert!(step_labels("dead", &config, mounts, None, now).is_none());
+    }
 
     /// An engine that answers a followed log request only when the
     /// container first writes, as Podman does: Podman 4.9.3 on node-3 sent

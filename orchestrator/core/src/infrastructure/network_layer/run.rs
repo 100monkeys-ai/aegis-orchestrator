@@ -125,6 +125,10 @@ pub struct RunNetworkLayer {
     /// refused.
     termination: std::sync::OnceLock<NodeTermination>,
     runs: tokio::sync::Mutex<HashMap<uuid::Uuid, Arc<Run>>>,
+    /// The networks a process that has since died left, by run, until their
+    /// run comes back or they are removed (zaru ITEM-1946). Their subnets are
+    /// held in `pool`.
+    left: Mutex<HashMap<uuid::Uuid, Vec<RunNetwork>>>,
 }
 
 struct Run {
@@ -199,6 +203,92 @@ impl RunNetworkLayer {
             sink,
             termination: std::sync::OnceLock::new(),
             runs: tokio::sync::Mutex::new(HashMap::new()),
+            left: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Keep every run network the engine holds now out of other runs' way:
+    /// its subnet is given to no other. Called once at start, before any run
+    /// has a network. Answers how many runs left one.
+    pub async fn claim_left(&self) -> Result<usize, RunNetworkError> {
+        let networks = self.provider.left().await?;
+        let _runs = self.runs.lock().await;
+        let mut left = self.left.lock();
+        for network in networks {
+            if let Some(subnet) = network.subnet {
+                self.pool.claim(subnet);
+            }
+            left.entry(network.execution_id).or_default().push(network);
+        }
+        Ok(left.len())
+    }
+
+    /// The runs whose networks a dead process left and that have not come
+    /// back.
+    pub fn left_runs(&self) -> Vec<uuid::Uuid> {
+        self.left.lock().keys().copied().collect()
+    }
+
+    fn is_left(&self, execution_id: uuid::Uuid) -> bool {
+        self.left.lock().contains_key(&execution_id)
+    }
+
+    /// Give `addresses`, which containers a dead process started for
+    /// `execution_id` still have, to no other step of it.
+    pub async fn hold_left(
+        &self,
+        execution_id: uuid::Uuid,
+        addresses: &[Ipv4Addr],
+    ) -> Result<(), RunNetworkError> {
+        let run = self.run(execution_id).await?;
+        let mut in_use = run.in_use.lock();
+        for address in addresses {
+            in_use
+                .entry(*address)
+                .or_insert_with(|| run.step_addresses.clone().try_acquire_owned().ok());
+        }
+        Ok(())
+    }
+
+    /// Remove the networks a dead process left for `execution_id`, unless
+    /// the run has come back.
+    pub async fn end_left(&self, execution_id: uuid::Uuid) {
+        let _runs = self.runs.lock().await;
+        self.remove_left(execution_id).await;
+    }
+
+    /// [`Self::end_left`], with `runs` locked by the caller. A network the
+    /// engine does not remove stays left, its subnet held, to be tried again.
+    async fn remove_left(&self, execution_id: uuid::Uuid) {
+        let networks = self.left.lock().remove(&execution_id).unwrap_or_default();
+        if networks.is_empty() {
+            return;
+        }
+        if let Some(sidecars) = &self.sidecars {
+            let _ = sidecars
+                .remove(&super::EngineSidecars::name_for(execution_id))
+                .await;
+        }
+        if let NalAttachment::Sidecar { run_root, .. } = &self.attachment {
+            let _ = std::fs::remove_dir_all(run_root.join(execution_id.simple().to_string()));
+        }
+        for network in networks {
+            match self.provider.destroy(&network).await {
+                Ok(()) => {
+                    if let Some(subnet) = network.subnet {
+                        self.pool.release(subnet);
+                    }
+                    info!(execution_id = %execution_id, network = %network.name, "a run network left by the last process is removed");
+                }
+                Err(e) => {
+                    warn!(execution_id = %execution_id, network = %network.name, error = %e, "a run network left by the last process was not removed");
+                    self.left
+                        .lock()
+                        .entry(execution_id)
+                        .or_default()
+                        .push(network);
+                }
+            }
         }
     }
 
@@ -396,7 +486,9 @@ impl RunNetworkLayer {
     /// networks and give their subnets back. A step still waiting for an
     /// address is refused. A run with none is a no-op.
     pub async fn end_run(&self, execution_id: uuid::Uuid) {
-        let Some(run) = self.runs.lock().await.remove(&execution_id) else {
+        let ended = self.runs.lock().await.remove(&execution_id);
+        let Some(run) = ended else {
+            self.end_left(execution_id).await;
             return;
         };
         run.step_addresses.close();
@@ -422,7 +514,15 @@ impl RunNetworkLayer {
         }
         for network in [&run.steps, &run.services] {
             if let Err(e) = self.provider.destroy(network).await {
+                // The engine still holds its subnet, so no other run is
+                // given it; the sweep removes the network later.
                 warn!(network = %network.name, error = %e, "a run network was not removed");
+                self.left
+                    .lock()
+                    .entry(execution_id)
+                    .or_default()
+                    .push(network.clone());
+                continue;
             }
             if let Some(subnet) = network.subnet {
                 self.pool.release(subnet);
@@ -439,7 +539,21 @@ impl RunNetworkLayer {
         if let Some(run) = runs.get(&execution_id) {
             return Ok(run.clone());
         }
-        let run = Arc::new(self.start_run(execution_id).await?);
+        // A run that comes back after a restart is on the networks it had; a
+        // run whose old networks cannot be used is given new ones.
+        let run = if self.is_left(execution_id) {
+            match self.adopt_run(execution_id).await {
+                Ok(run) => run,
+                Err(e) => {
+                    warn!(execution_id = %execution_id, error = %e, "a run's networks could not be taken up again; it is given new ones");
+                    self.remove_left(execution_id).await;
+                    self.start_run(execution_id).await?
+                }
+            }
+        } else {
+            self.start_run(execution_id).await?
+        };
+        let run = Arc::new(run);
         runs.insert(execution_id, run.clone());
         Ok(run)
     }
@@ -484,7 +598,8 @@ impl RunNetworkLayer {
         {
             Ok(services) => services,
             Err(e) => {
-                if let Some(subnet) = steps.subnet {
+                // One found at start stays held until it is removed.
+                if let Some(subnet) = steps.subnet.filter(|_| !self.is_left(execution_id)) {
                     self.pool.release(subnet);
                 }
                 return Err(e);
@@ -505,7 +620,10 @@ impl RunNetworkLayer {
                 let _ = std::fs::remove_dir_all(run_root.join(execution_id.simple().to_string()));
             }
         }
-        self.attach_run(execution_id, steps, services).await
+        // Taken up or, on a failure, removed: either way they are left no more.
+        let run = self.attach_run(execution_id, steps, services).await;
+        self.left.lock().remove(&execution_id);
+        run
     }
 
     /// `kind`'s network of `execution_id` as the runtime still holds it, its
@@ -525,7 +643,12 @@ impl RunNetworkLayer {
                     RunNetwork::name_of(kind, execution_id)
                 ))
             })?;
-        if !network.subnet.is_some_and(|subnet| self.pool.claim(subnet)) {
+        // One found at start was claimed then.
+        let claimed = self.is_left(execution_id);
+        if !network
+            .subnet
+            .is_some_and(|subnet| claimed || self.pool.claim(subnet))
+        {
             return Err(RunNetworkError::Runtime(format!(
                 "run network {} is not in a free subnet of spec.network_layer.subnet_pool",
                 network.name

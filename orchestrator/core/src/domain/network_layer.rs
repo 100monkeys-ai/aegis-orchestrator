@@ -258,6 +258,11 @@ pub trait RunNetworkProvider: Send + Sync {
     ) -> Result<Option<RunNetwork>, RunNetworkError> {
         Ok(None)
     }
+    /// Every run network the runtime holds. Read at start, when a process
+    /// that has since died made them all; by default, none.
+    async fn left(&self) -> Result<Vec<RunNetwork>, RunNetworkError> {
+        Ok(Vec::new())
+    }
     /// Remove a run's network.
     async fn destroy(&self, network: &RunNetwork) -> Result<(), RunNetworkError>;
     /// Attach the running container `container` to `network` at `address`.

@@ -269,6 +269,25 @@ impl StepNetworks for RunStepNetworks {
     async fn end_run(&self, run: uuid::Uuid) {
         self.layer.end_run(run).await;
     }
+
+    async fn left_runs(&self) -> Vec<uuid::Uuid> {
+        self.layer.left_runs()
+    }
+
+    async fn hold_left(
+        &self,
+        run: uuid::Uuid,
+        addresses: &[std::net::Ipv4Addr],
+    ) -> Result<(), String> {
+        self.layer
+            .hold_left(run, addresses)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn end_left(&self, run: uuid::Uuid) {
+        self.layer.end_left(run).await;
+    }
 }
 
 #[async_trait::async_trait]
@@ -656,8 +675,23 @@ mod tests {
             subnet: Option<Subnet>,
         ) -> Result<RunNetwork, RunNetworkError> {
             let network = NamedNetworks.create(execution_id, kind, subnet).await?;
-            self.0.lock().insert(network.name.clone(), network.clone());
+            let mut held = self.0.lock();
+            // An engine refuses a name or a subnet it already holds.
+            if held
+                .values()
+                .any(|other| other.name == network.name || other.subnet == network.subnet)
+            {
+                return Err(RunNetworkError::Runtime(format!(
+                    "{} or its subnet is already used",
+                    network.name
+                )));
+            }
+            held.insert(network.name.clone(), network.clone());
             Ok(network)
+        }
+
+        async fn left(&self) -> Result<Vec<RunNetwork>, RunNetworkError> {
+            Ok(self.0.lock().values().cloned().collect())
         }
 
         async fn existing(
@@ -743,6 +777,83 @@ mod tests {
         restarted.end_run(run).await;
         let gone = adopt(run).await.unwrap_err();
         assert!(gone.contains("is gone"), "{gone}");
+    }
+
+    /// zaru ITEM-1946: a core that died during a run left the run's networks
+    /// on the engine. The next one handed out their subnets again, so the
+    /// engine refused every later run's networks, and it could not make the
+    /// interrupted run's again under a name still taken. The networks found
+    /// at start are now kept out of the way, taken up when their run comes
+    /// back, with the addresses its containers still have, and removed when
+    /// it does not.
+    #[tokio::test]
+    async fn a_dead_cores_run_networks_are_in_no_other_runs_way() {
+        let engine = Arc::new(KeptNetworks::default());
+        let run_root = tempfile::tempdir().unwrap();
+        let process = || {
+            RunStepNetworks::new(
+                Arc::new(RunNetworkLayer::new(
+                    engine.clone(),
+                    Some(Arc::new(HeldSidecars::default())),
+                    NalAttachment::Sidecar {
+                        image: "aegis-runtime".to_string(),
+                        user: "0:0".to_string(),
+                        run_root: run_root.path().to_path_buf(),
+                    },
+                    SubnetPool::new(Subnet::parse("10.200.0.0/24").unwrap()).unwrap(),
+                    Arc::new(SystemResolver),
+                    InternalHosts::default(),
+                    Arc::new(NoEvents),
+                )),
+                PresetCatalog::default(),
+                HashMap::new(),
+                Arc::new(CiRuns),
+            )
+        };
+        let interrupted = uuid::Uuid::new_v4();
+        let forgotten = uuid::Uuid::new_v4();
+        let dead = process();
+        let left = place(&dead, interrupted).await.unwrap();
+        place(&dead, forgotten).await.unwrap();
+
+        let restarted = process();
+        assert_eq!(restarted.layer.claim_left().await.unwrap(), 2);
+        let mut runs = restarted.left_runs().await;
+        runs.sort();
+        let mut expected = vec![interrupted, forgotten];
+        expected.sort();
+        assert_eq!(runs, expected);
+
+        // Another run starts beside them.
+        let other = place(&restarted, uuid::Uuid::new_v4()).await.unwrap();
+        assert_ne!(other.nal_address, left.nal_address);
+
+        // The interrupted run's next step is on its networks, at an address
+        // that no container of it still has.
+        restarted
+            .hold_left(interrupted, &[left.address])
+            .await
+            .unwrap();
+        let next = place(&restarted, interrupted).await.unwrap();
+        assert_eq!(next.network, left.network);
+        assert_ne!(next.address, left.address);
+        assert_eq!(restarted.left_runs().await, vec![forgotten]);
+
+        // What nobody came back for is removed, and a run that came back is
+        // not taken for one.
+        restarted.end_left(forgotten).await;
+        restarted.end_left(interrupted).await;
+        assert!(restarted.left_runs().await.is_empty());
+        let held: Vec<uuid::Uuid> = engine.0.lock().values().map(|n| n.execution_id).collect();
+        assert!(!held.contains(&forgotten), "{held:?}");
+        assert!(held.contains(&interrupted), "{held:?}");
+
+        // A run that ends without having come back leaves nothing either.
+        let again = process();
+        again.layer.claim_left().await.unwrap();
+        again.end_run(interrupted).await;
+        let held: Vec<uuid::Uuid> = engine.0.lock().values().map(|n| n.execution_id).collect();
+        assert!(!held.contains(&interrupted), "{held:?}");
     }
 
     async fn place(networks: &RunStepNetworks, run: uuid::Uuid) -> Result<RunEndpoint, String> {

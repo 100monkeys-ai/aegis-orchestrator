@@ -1166,6 +1166,14 @@ impl AegisRuntime for AegisRuntimeService {
         // service account's delegation, by `x-tenant-id` or else the
         // request's own `tenant_id`; any other caller's own tenant.
         let tenant_id = Self::step_tenant(auth, &request, &request.get_ref().tenant_id);
+        // The worker's call the step is for, the same when it is sent again
+        // (zaru ITEM-1946).
+        let call = request
+            .metadata()
+            .get("x-aegis-step-call")
+            .and_then(|value| value.to_str().ok())
+            .filter(|call| !call.is_empty() && call.len() <= 512)
+            .map(str::to_string);
         let req = request.into_inner();
 
         let use_case = self
@@ -1291,7 +1299,7 @@ impl AegisRuntime for AegisRuntimeService {
                 }),
         };
 
-        match use_case.run(input).await {
+        match use_case.run_called(input, call).await {
             Ok(output) => Ok(Response::new(ExecuteContainerRunResponse {
                 exit_code: output.exit_code,
                 stdout: output.stdout,
