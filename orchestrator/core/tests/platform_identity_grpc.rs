@@ -125,6 +125,7 @@ async fn a_first_certificate_comes_from_a_reviewed_service_account_and_a_renewal
         PlatformServices {
             execution_events: None,
             platform_identity: PlatformIdentityService::new(ca.clone(), Some(Arc::new(Reviewer))),
+            service_attest: None,
         },
     ));
 
@@ -226,6 +227,7 @@ async fn without_token_review_a_first_certificate_is_never_issued_over_the_wire(
         PlatformServices {
             execution_events: None,
             platform_identity: PlatformIdentityService::new(ca.clone(), None),
+            service_attest: None,
         },
     ));
     let mut anonymous = PlatformIdentityClient::new(channel(&address, &ca, None).await);

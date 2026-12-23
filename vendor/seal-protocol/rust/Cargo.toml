@@ -1,0 +1,22 @@
+[package]
+name = "seal-protocol"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+authors = ["100monkeys AI, Inc."]
+license = "MIT"
+repository = "https://github.com/100monkeys-ai/seal-protocol"
+description = "SEAL v1 service envelope: build, sign and verify the envelope one AEGIS service presents to another"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = "3.0"
+jsonwebtoken = { version = "10.3.0", default-features = false, features = ["aws_lc_rs"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

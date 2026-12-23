@@ -42,6 +42,7 @@ pub mod middleware;
 pub mod nonce_store;
 pub mod operator_token;
 pub mod policy_engine;
+pub mod service;
 pub mod session_repository;
 pub mod signature;
 

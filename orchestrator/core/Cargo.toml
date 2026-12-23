@@ -60,6 +60,11 @@ dirs = "6.0"
 reqwest = { version = "0.13", features = ["json", "multipart", "query", "form", "stream"] }
 walkdir = "2.4"
 aegis_orchestrator_proto = { path = "../../vendor/aegis-proto", package = "aegis-orchestrator-proto", version = "1.2.0-beta" }
+# The SEAL service envelope and its shared verifier (AEGIS ADR-167 D2),
+# vendored from a landed seal-protocol trunk revision: vendor/seal-protocol/SOURCE.
+seal-protocol = { path = "../../vendor/seal-protocol/rust" }
+# The service envelope layers read and rebuild a request body.
+http-body-util = "0.1"
 tonic = { workspace = true }
 prost = { workspace = true }
 bytes = { workspace = true }

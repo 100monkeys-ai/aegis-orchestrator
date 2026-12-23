@@ -1560,6 +1560,17 @@ pub struct PlatformConfig {
     pub ca_key: PlatformCaKeyConfig,
     /// How a platform service gets its first certificate.
     pub first_certificates: FirstCertificatesConfig,
+    /// The role each platform service's certificate is attested as at
+    /// `/v1/seal/service-attest`, by service name (AEGIS ADR-167 D2).
+    /// Default: `temporal-worker: worker`.
+    #[serde(default = "default_service_roles")]
+    pub service_roles: std::collections::BTreeMap<String, String>,
+}
+
+/// `spec.platform.service_roles` when it is not set: the temporal worker is
+/// attested as `worker`.
+pub fn default_service_roles() -> std::collections::BTreeMap<String, String> {
+    std::collections::BTreeMap::from([("temporal-worker".to_string(), "worker".to_string())])
 }
 
 /// How a platform service gets its first certificate (ADR-171 Update U3).

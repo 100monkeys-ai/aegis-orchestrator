@@ -400,6 +400,7 @@ async fn the_worker_publishes_over_the_platform_listener_and_no_one_else_does() 
         PlatformServices {
             execution_events: Some(ExecutionEventsService::new(intake)),
             platform_identity: PlatformIdentityService::new(ca.clone(), None),
+            service_attest: None,
         },
     ));
 

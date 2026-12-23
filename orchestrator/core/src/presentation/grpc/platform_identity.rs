@@ -33,6 +33,7 @@ use crate::infrastructure::platform_tls::token_review::ServiceAccountReviewer;
 use crate::infrastructure::platform_tls::{
     authorize, listener, PlatformRpc, PlatformService, ServerIdentity,
 };
+use crate::infrastructure::seal::service::ServiceAttest;
 
 const RPC: &str = "IssuePlatformCertificate";
 
@@ -128,10 +129,15 @@ pub struct PlatformServices {
     /// `PlatformIdentity` alone).
     pub execution_events: Option<ExecutionEventsService>,
     pub platform_identity: PlatformIdentityService,
+    /// `POST /v1/seal/service-attest` (AEGIS ADR-167 D2): a platform
+    /// service's certificate is the first proof for its SEAL service token.
+    /// None only in a test of the other services alone.
+    pub service_attest: Option<Arc<ServiceAttest>>,
 }
 
 /// Serve the platform services on `tcp`, over mutual TLS with the
-/// orchestrator's platform certificate, which renews itself in place.
+/// orchestrator's platform certificate, which renews itself in place:
+/// ExecutionEvents, PlatformIdentity and `POST /v1/seal/service-attest`.
 pub async fn serve_platform(
     tcp: TcpListener,
     identity: Arc<ServerIdentity>,
@@ -140,9 +146,17 @@ pub async fn serve_platform(
     let config = identity
         .server_config()
         .map_err(|e| anyhow::anyhow!("the platform listener's TLS configuration: {e}"))?;
+    let mut routes =
+        tonic::service::Routes::new(PlatformIdentityServer::new(services.platform_identity));
+    if let Some(execution_events) = services.execution_events {
+        routes = routes.add_service(ExecutionEventsServer::new(execution_events));
+    }
+    let mut router = routes.into_axum_router();
+    if let Some(service_attest) = services.service_attest {
+        router = router.merge(service_attest.router());
+    }
     tonic::transport::Server::builder()
-        .add_optional_service(services.execution_events.map(ExecutionEventsServer::new))
-        .add_service(PlatformIdentityServer::new(services.platform_identity))
+        .add_routes(router.into())
         .serve_with_incoming(listener::incoming(tcp, config))
         .await
         .map_err(|e| anyhow::anyhow!("the platform listener stopped: {e}"))

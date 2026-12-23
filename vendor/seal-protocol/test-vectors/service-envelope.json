@@ -1,0 +1,713 @@
+{
+  "title": "SEAL v1 service envelope test vectors",
+  "specification": "SEAL v1 RFC section 11; AEGIS ADR-167 D2",
+  "generated_by": "test-vectors/generate-service.js",
+  "note": "Every key here is a test key, generated for these vectors only.",
+  "issuer": "https://api.example.test",
+  "receiver": "orchestrator",
+  "now": 1766200000,
+  "jwks": {
+    "keys": [
+      {
+        "kty": "RSA",
+        "alg": "RS256",
+        "use": "sig",
+        "kid": "Xw1ZvvVrLY75LE-nZMk6QCACmCpSpqNvAZhqHun8BbI",
+        "n": "3k_DhsmTbWw8OzmpM11UAYvlE3jI-cNQr6XY_YZDu7TjIsMCNRkxDuqVOoGVqLZejvMaXtDOwHpwxvfM6lPVmSQ7oOWlZyWlBHglFx-aq_5Yy3BBpbpo1uTDY82rsgLo6gvLh6mY1icLVRs1jWoldJlTTkAcBXPvNhLuMOU7LrATpsPlDeffHEeWVNV5pK3nD-7X4dwk6vQ4tNY94a9tgg3NY_ajU5z2elwYzSuJQiEzOhT5GEH6mVTUT_XLGQCcxFb0qQUd4NwVY0Fdpb7bomUCm42rTl5A-3yZvKxXYysPMCQTE0U_97LySC42DNwRC5a_6aLTDEL-kqnMAUIe-w",
+        "e": "AQAB"
+      }
+    ]
+  },
+  "role_table": {
+    "routes": {
+      "worker": [
+        "/aegis.execution_events.v1.ExecutionEvents/"
+      ],
+      "orchestrator": [
+        "/"
+      ]
+    },
+    "act_roles": [
+      "orchestrator",
+      "gateway"
+    ]
+  },
+  "keys": {
+    "worker": {
+      "seed_base64url": "S74L3JC7U12DAqU8Ym5tN8dkvrn3xM10orfrjG6MCdk",
+      "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+      "jkt": "eCXSMCpiCJvko-YKEvNkJ_39qVhvBwPKGnOyzYQWcdw"
+    },
+    "orchestrator": {
+      "seed_base64url": "e3zfDkOR6qSP-iCirJyyLMPfTpr_CBgyg1BiJ0qGKAg",
+      "public_key": "NOaGWZvYphE7D7dHmbxRN4ino_Y9vtGoQxiR1LDvTpI",
+      "jkt": "h4DA4JnXRkGThh05-6eRqLetZvwqbn17xc33Z7kr0jU"
+    },
+    "stranger": {
+      "seed_base64url": "zk-3QyugqmrOYBCa9wgIaI-1MzTUIS4r7BvJJf0d5Qo",
+      "public_key": "ne7m0L97zrRyJkzyaLFyj-TbIY9guHStRxekKNm6loI",
+      "jkt": "BLKMXaPaSIOT-FAjQG7tOWZh_mUyABWsMgwi4njl0VU"
+    }
+  },
+  "valid": [
+    {
+      "name": "worker-publishes-an-execution-event",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.zm7l7QqvLeDMZ6Bz4dY_Zz2nItla9TK-rgEYdpoeDTDLVIkGrbjxK7hWnyudN9Fb_GYi11T0Y4b0ABMX2EtTghVF_IkFip1AjSSiMuGLv_KpeB-EizWIBPtDTUg9PGTa6sYpxAIeE3K6bAJlflDCXVsKasfEggNeFWarrJmimPAwTM9nYO5KwQW0UC1sUk0vc8ZWAJOR-7SVbveMbiXknoqniqGzqZAGdayZnSSrZHS3dBA9THPCjYQZavhbRVBrcn917t1dfXSeH8xmzsshqTRztewVEqMGh3wjVdr7gGU5-Si6QjI2DGNeLsimVttasFzhvMlrtVsS6t-Qz7hPkw",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "signature": "wGbMP4LNPBJtxkbAEqnsSjo3lv6DUFez7gmHVPq1L70LcQcdbu6+Q1X7T1Bopc2RezG3ACamg2bQZ0GpcH2oAA=="
+      },
+      "canonical": "{\"method\":\"GRPC\",\"path_or_rpc\":\"/aegis.execution_events.v1.ExecutionEvents/Publish\",\"payload_digest\":\"74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7\",\"protocol\":\"seal/v1\",\"public_key\":\"d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q\",\"security_token\":\"eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.zm7l7QqvLeDMZ6Bz4dY_Zz2nItla9TK-rgEYdpoeDTDLVIkGrbjxK7hWnyudN9Fb_GYi11T0Y4b0ABMX2EtTghVF_IkFip1AjSSiMuGLv_KpeB-EizWIBPtDTUg9PGTa6sYpxAIeE3K6bAJlflDCXVsKasfEggNeFWarrJmimPAwTM9nYO5KwQW0UC1sUk0vc8ZWAJOR-7SVbveMbiXknoqniqGzqZAGdayZnSSrZHS3dBA9THPCjYQZavhbRVBrcn917t1dfXSeH8xmzsshqTRztewVEqMGh3wjVdr7gGU5-Si6QjI2DGNeLsimVttasFzhvMlrtVsS6t-Qz7hPkw\",\"timestamp\":1766200000}",
+      "caller": {
+        "sub": "svc:temporal-worker/7f3a",
+        "role": "worker",
+        "act_exec_id": null
+      }
+    },
+    {
+      "name": "orchestrator-calls-for-a-run-with-its-act-token",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool",
+        "body_base64": "CgZleGVjLTEQAQ==",
+        "tenant_id": "tenant-a",
+        "execution_id": "exec-1"
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6b3JjaGVzdHJhdG9yLzdmM2EiLCJhdWQiOlsiZ2F0ZXdheSIsIm9yY2hlc3RyYXRvciJdLCJyb2xlIjoib3JjaGVzdHJhdG9yIiwiY25mIjp7ImprdCI6Img0REE0Sm5YUmtHVGhoMDUtNmVScUxldFp2d3FibjE3eGMzM1o3a3IwalUifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS1vcmNoZXN0cmF0b3ItYXVkIn0.RblpmxWeXqsg5mKEpS0xWaYCjJdKfPejYNxdyyR2NQ0Uc-zDVw2jYaD6UsDxikW0XJA38iWEC-EyHR1mI45W99B_XbTUQ6koDDoCq2DwdYLYiHzpSwnZpFrnNcwd_Q4Zwwjdmoy1nu_2YkfokNvVzXI44b3sh23PWBWmyHq6qI42Zu_ZfxDY0tBLho4ivbbWmHVVQP756iPRJgApNQlYaQ44W9rRfGPYQxxxRDCstpNHR6y0i8Xo5LqTfcp76dqJOkvsIQdpcZ1PXkdIQkxf_IxTFESWQXC_Zwvclc79siaZyNi4FBaFlpwLiCHxVY3VodXYIdZTbVtsaZcDuSgzhw",
+        "public_key": "NOaGWZvYphE7D7dHmbxRN4ino_Y9vtGoQxiR1LDvTpI",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool",
+        "timestamp": 1766200000,
+        "act_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6Ilh3MVp2dlZyTFk3NUxFLW5aTWs2UUNBQ21DcFNwcU52QVpocUh1bjhCYkkifQ.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJhZ2VudDo3YzFkIiwiYXVkIjoiYWVnaXMtYWdlbnRzIiwiZXhlY19pZCI6ImV4ZWMtMSIsInRlbmFudF9pZCI6InRlbmFudC1hIiwiYWN0X3N1YiI6InVzZXItNDIiLCJzY3AiOiJkZWZhdWx0Iiwic2VjdXJpdHlfY29udGV4dCI6ImRlZmF1bHQiLCJ3aWQiOiJ3LTEiLCJpYXQiOjE3NjYxOTk0MDAsImV4cCI6MTc2NjIwMzAwMH0.P2Tbh3SrHanRrzXkcyI4bwUBmEmaUO5nl0_wupPi-q2JN5fZzeLo8VZQOufjeZnCVmnPsjwKPWhlsLVd5rtivr3ezlGbbEr80C3PDmGgeNU-W3pCZJnm-Tu3sZHlM-Hu-p6UHIKs2WKhg5gHbWkwC51gTGRZLRCQAeU409Oj9doD5s-xU7lM0FSGB-9NTAFRfxIrehUd-nDjF9KDXUIjsMhFAerK8jXG1_wwEOyow1wWY83MrG281Ak7flydPn5Uvm8MNjbQstOeGBfxwzFMZcDXUtZ04oRg_MwIN6X4VPnkSf4uL1UI1LU6zu24VN18tmpNTTLKCdXSZnQ-vYYrTg",
+        "signature": "PAFfARLjzJF3zHj2ochQjPj5D4ag1kzm+lNAA37koD3Xc0MfQe2mOVkV4S12XPyH1f5j8+qCUMuxOXq4kHi+Cg=="
+      },
+      "canonical": "{\"act_token\":\"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6Ilh3MVp2dlZyTFk3NUxFLW5aTWs2UUNBQ21DcFNwcU52QVpocUh1bjhCYkkifQ.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJhZ2VudDo3YzFkIiwiYXVkIjoiYWVnaXMtYWdlbnRzIiwiZXhlY19pZCI6ImV4ZWMtMSIsInRlbmFudF9pZCI6InRlbmFudC1hIiwiYWN0X3N1YiI6InVzZXItNDIiLCJzY3AiOiJkZWZhdWx0Iiwic2VjdXJpdHlfY29udGV4dCI6ImRlZmF1bHQiLCJ3aWQiOiJ3LTEiLCJpYXQiOjE3NjYxOTk0MDAsImV4cCI6MTc2NjIwMzAwMH0.P2Tbh3SrHanRrzXkcyI4bwUBmEmaUO5nl0_wupPi-q2JN5fZzeLo8VZQOufjeZnCVmnPsjwKPWhlsLVd5rtivr3ezlGbbEr80C3PDmGgeNU-W3pCZJnm-Tu3sZHlM-Hu-p6UHIKs2WKhg5gHbWkwC51gTGRZLRCQAeU409Oj9doD5s-xU7lM0FSGB-9NTAFRfxIrehUd-nDjF9KDXUIjsMhFAerK8jXG1_wwEOyow1wWY83MrG281Ak7flydPn5Uvm8MNjbQstOeGBfxwzFMZcDXUtZ04oRg_MwIN6X4VPnkSf4uL1UI1LU6zu24VN18tmpNTTLKCdXSZnQ-vYYrTg\",\"method\":\"GRPC\",\"path_or_rpc\":\"/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool\",\"payload_digest\":\"74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7\",\"protocol\":\"seal/v1\",\"public_key\":\"NOaGWZvYphE7D7dHmbxRN4ino_Y9vtGoQxiR1LDvTpI\",\"security_token\":\"eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6b3JjaGVzdHJhdG9yLzdmM2EiLCJhdWQiOlsiZ2F0ZXdheSIsIm9yY2hlc3RyYXRvciJdLCJyb2xlIjoib3JjaGVzdHJhdG9yIiwiY25mIjp7ImprdCI6Img0REE0Sm5YUmtHVGhoMDUtNmVScUxldFp2d3FibjE3eGMzM1o3a3IwalUifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS1vcmNoZXN0cmF0b3ItYXVkIn0.RblpmxWeXqsg5mKEpS0xWaYCjJdKfPejYNxdyyR2NQ0Uc-zDVw2jYaD6UsDxikW0XJA38iWEC-EyHR1mI45W99B_XbTUQ6koDDoCq2DwdYLYiHzpSwnZpFrnNcwd_Q4Zwwjdmoy1nu_2YkfokNvVzXI44b3sh23PWBWmyHq6qI42Zu_ZfxDY0tBLho4ivbbWmHVVQP756iPRJgApNQlYaQ44W9rRfGPYQxxxRDCstpNHR6y0i8Xo5LqTfcp76dqJOkvsIQdpcZ1PXkdIQkxf_IxTFESWQXC_Zwvclc79siaZyNi4FBaFlpwLiCHxVY3VodXYIdZTbVtsaZcDuSgzhw\",\"timestamp\":1766200000}",
+      "caller": {
+        "sub": "svc:orchestrator/7f3a",
+        "role": "orchestrator",
+        "act_exec_id": "exec-1"
+      }
+    },
+    {
+      "name": "orchestrator-over-http-with-a-query",
+      "request": {
+        "method": "POST",
+        "path_or_rpc": "/v1/internal/sessions?user=u-1",
+        "body_base64": "eyJhIjoxfQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6b3JjaGVzdHJhdG9yLzdmM2EiLCJhdWQiOlsiZ2F0ZXdheSIsIm9yY2hlc3RyYXRvciJdLCJyb2xlIjoib3JjaGVzdHJhdG9yIiwiY25mIjp7ImprdCI6Img0REE0Sm5YUmtHVGhoMDUtNmVScUxldFp2d3FibjE3eGMzM1o3a3IwalUifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS1vcmNoZXN0cmF0b3ItYXVkIn0.RblpmxWeXqsg5mKEpS0xWaYCjJdKfPejYNxdyyR2NQ0Uc-zDVw2jYaD6UsDxikW0XJA38iWEC-EyHR1mI45W99B_XbTUQ6koDDoCq2DwdYLYiHzpSwnZpFrnNcwd_Q4Zwwjdmoy1nu_2YkfokNvVzXI44b3sh23PWBWmyHq6qI42Zu_ZfxDY0tBLho4ivbbWmHVVQP756iPRJgApNQlYaQ44W9rRfGPYQxxxRDCstpNHR6y0i8Xo5LqTfcp76dqJOkvsIQdpcZ1PXkdIQkxf_IxTFESWQXC_Zwvclc79siaZyNi4FBaFlpwLiCHxVY3VodXYIdZTbVtsaZcDuSgzhw",
+        "public_key": "NOaGWZvYphE7D7dHmbxRN4ino_Y9vtGoQxiR1LDvTpI",
+        "payload_digest": "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862",
+        "method": "POST",
+        "path_or_rpc": "/v1/internal/sessions?user=u-1",
+        "timestamp": 1766200000,
+        "signature": "qPCUKsDP3eDSGkpAxV9LWMy0/KKQJSnefazSXwu8NwRrCTUWuXRy9wng9sepo6v7iYuxkoYN9MySwCZ+2Fg6BA=="
+      },
+      "canonical": "{\"method\":\"POST\",\"path_or_rpc\":\"/v1/internal/sessions?user=u-1\",\"payload_digest\":\"015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862\",\"protocol\":\"seal/v1\",\"public_key\":\"NOaGWZvYphE7D7dHmbxRN4ino_Y9vtGoQxiR1LDvTpI\",\"security_token\":\"eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6b3JjaGVzdHJhdG9yLzdmM2EiLCJhdWQiOlsiZ2F0ZXdheSIsIm9yY2hlc3RyYXRvciJdLCJyb2xlIjoib3JjaGVzdHJhdG9yIiwiY25mIjp7ImprdCI6Img0REE0Sm5YUmtHVGhoMDUtNmVScUxldFp2d3FibjE3eGMzM1o3a3IwalUifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS1vcmNoZXN0cmF0b3ItYXVkIn0.RblpmxWeXqsg5mKEpS0xWaYCjJdKfPejYNxdyyR2NQ0Uc-zDVw2jYaD6UsDxikW0XJA38iWEC-EyHR1mI45W99B_XbTUQ6koDDoCq2DwdYLYiHzpSwnZpFrnNcwd_Q4Zwwjdmoy1nu_2YkfokNvVzXI44b3sh23PWBWmyHq6qI42Zu_ZfxDY0tBLho4ivbbWmHVVQP756iPRJgApNQlYaQ44W9rRfGPYQxxxRDCstpNHR6y0i8Xo5LqTfcp76dqJOkvsIQdpcZ1PXkdIQkxf_IxTFESWQXC_Zwvclc79siaZyNi4FBaFlpwLiCHxVY3VodXYIdZTbVtsaZcDuSgzhw\",\"timestamp\":1766200000}",
+      "caller": {
+        "sub": "svc:orchestrator/7f3a",
+        "role": "orchestrator",
+        "act_exec_id": null
+      }
+    }
+  ],
+  "refused": [
+    {
+      "name": "token-signed-by-another-key",
+      "check": "token_signature",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.EWvnpQumt-MNcwlIg02VM3_GDgiINOamDierjy0a3T-hdjcPV20UIHKSGL3WvRUT0ByvPJM5UtK7hSm5Ynuf5NVBhMkVD7DIgQpIWwb1YtrOpGA56Vi4stqu1TCfQghzvsHhEPijNOjp-sru58vKUv61LdUtC0OBCw9-mkneRnR4pNZeCNt7yy0iW9POEk18R3X2KLQIkNZ-LCMs5MhAuw-LO7-zYWMY26SWEiDY-1bEF0mLpTPCJ3o0y9xUXOOScOx-Eo06aEON02-jSiUL5wWP4p9qu4JLQlljEvHvHUhQaJFSKZma73z2VWOhVpuEM_Kwxr2a2ioPwt35OsT68A",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "signature": "/A5hYzKr5mnGHX81gRRTz3tuO0uZB82XWEiYMm76d10m6+0meURpsOvIZWP/4fDr+/N1Y8rVXjG9liinkg+2BQ=="
+      }
+    },
+    {
+      "name": "token-names-an-unknown-kid",
+      "check": "token_signature",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJ1bmtub3duIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.uzlOBBiUcbcZkQFo4iVJHlnsFccMPN0CHET3s4zyxYALpnPs2j4HSBkRMAjiuek6_kc79o_ZPnsKK3mTuMlwv4Q9D2LLGdsiHajA5Dfpzzz5UM-Y5jOSkuVAVuVvP7c85Kt_in4Ls-5aKEeVl7dla6q6fO0g4vc_aw29j6oNOrx0nciBc5BLPWUKhxBpo_BHoxaUT4ocn0AzHH-q3TnZ3LmI212hfaEML1yry5BKKJC61QqD7tfJGby-LZ11IUZBcDfmt2Nc-zZeBO8WVYdPnPDe3BxwtgyW6MS4A7pvO5KW6YCDn30O2mu2Loz7Pw1vp7VgsIJWDzxAxHvNwZRCFA",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "signature": "SjKVKto8O9YuTxtCScz+crMSk41OPIrqhgwRyM49ukux88/YHA3kVerLpX7FIlVUZJWH1zdEs+xmK+GaMU7YDQ=="
+      }
+    },
+    {
+      "name": "token-of-another-typ",
+      "check": "token_signature",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6Ilh3MVp2dlZyTFk3NUxFLW5aTWs2UUNBQ21DcFNwcU52QVpocUh1bjhCYkkifQ.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.nUCqN0ObKlDfqEUPQNluSbTfCdcRzwHiTOGPcehIDmXjCA2zqvYpJRlxrcizE8fZctcfcbaKehjTMQnQf88hnlXGSZr3BmcIzWo0o5sKdLf6Cdkeoy7CyYKi2Bk61r2LJVLwTeQ2kPzH5rAPKIhZ7VT0pyGeMlOJtssVMhOUbyPj4y6Hx9hcUzaWSM3CtU1Bd7HgkQXbufEovGNEQLgH7TEYzxMqmFdHEXVs_6Gz5HYPGmUBHtApvT7VpX1jRPDnVGwekt4ISpMuNZnGnt0jVwixIMC1A5OZYTeDawzi6Q5ygvUqD_d5DvPTZixfwSQsfCqNAsmOxWnTnUEC6M--mg",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "signature": "QuEia17P9YmvatPlhNOM3f22tYiVaR6QDMUoeGMvNXNjicBMwc8qr63oGUxdCjX70cak7J1TXd3atDEKR8t0Cw=="
+      }
+    },
+    {
+      "name": "empty-token-off-the-attestation-route",
+      "check": "token_signature",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "signature": "JqldsK28sh6rh69Qg9I426Eb0gwC1outljI95dTg2JYxuYI6b0QRtedxyRMnJwinb1ODX0QRD2c9NSj2dnsIBw=="
+      }
+    },
+    {
+      "name": "token-of-another-issuer",
+      "check": "token_claims",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2V2aWwuZXhhbXBsZSIsInN1YiI6InN2Yzp0ZW1wb3JhbC13b3JrZXIvN2YzYSIsImF1ZCI6Im9yY2hlc3RyYXRvciIsInJvbGUiOiJ3b3JrZXIiLCJjbmYiOnsiamt0IjoiZUNYU01DcGlDSnZrby1ZS0V2TmtKXzM5cVZodkJ3UEtHbk95ellRV2NkdyJ9LCJpYXQiOjE3NjYxOTk5NDAsImV4cCI6MTc2NjIwMzU0MCwianRpIjoianRpLXdvcmtlci1pc3MifQ.odWn0N3CpXBmVoGbuinR4JBbcYhBIbEsrDjyny90drRiW81ffvflfjMiNNI-clYStLZMFtzOym6DICi4QTIqcPORTViosrRVw5bET8G1vVchoeZodyJJ4ogrXDI1nPQ_Bt_qBtVaXVYCuYxcytiwey9IYOuXHYdVG-OlkzxFX1GLeuoIfJ7E3qUrImNeY_MQQB-7fpBiRFl6NaviwMYqQzYDWDMqI0NS88bREFQkcXwzZhaaPkRmb2d5TETEG-h0xFNrRT1z2TIK6YSzviMEvzGwuOhgWMqn1aMNrl-dg58S42cG_IOdQBIy5jIBQOtWCQf3QJzOwDyNOQMOUM_Rdw",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "signature": "+7IvULekBZ1UXkN9QwLCvcSVQy8J0ZxjzgEpJlvT/y8y36HzSqVlww/qWK0kWGtuAG5UFcVcZLGzQ14/XE+FBQ=="
+      }
+    },
+    {
+      "name": "token-not-for-this-receiver",
+      "check": "token_claims",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJnYXRld2F5Iiwicm9sZSI6IndvcmtlciIsImNuZiI6eyJqa3QiOiJlQ1hTTUNwaUNKdmtvLVlLRXZOa0pfMzlxVmh2QndQS0duT3l6WVFXY2R3In0sImlhdCI6MTc2NjE5OTk0MCwiZXhwIjoxNzY2MjAzNTQwLCJqdGkiOiJqdGktd29ya2VyLWF1ZCJ9.XE0t0xq7TrGAvUfGJA_SAqUKZ05muneP17Ywz13H6toXjAM3aUdiRQD_kdrDKkwbSmrITL3Zj8_5fOI3Ar0JIiAXopDGxO5nsI2pQhn7VJ-fMVb3O0sX-ZgyUjazQEY7GZOov-kKc9KmWc5_UjnUFZfY5WyeTAiYx2aqU0W--0zjHOsxPetjdttcIgoVjBeYydfNbEJ6QgB6avzYlFwPg44f5W1-V5ZXd19XEF0Urhxeb4vN_7rtdEnnLupcS7BY8vE_XShZK_SLvbwHzDbzK4FUPINkdW6lMFYBKnV_OTPVpRVFiWXyd2qwrcQRIphMU1fVIFpsDvW5RYTvoBjKnA",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "signature": "QsaEhOjbmydzwTw3OzM8ImDMiLxcDMuawuIFbitTc9R3NF4Td/jw/n80dOAFmQQbyI5guFYALX6078hWhg4MDg=="
+      }
+    },
+    {
+      "name": "token-expired",
+      "check": "token_claims",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk2NDAwLCJleHAiOjE3NjYyMDAwMDAsImp0aSI6Imp0aS13b3JrZXItaWF0LWV4cCJ9.a3elqXfzEvI2jj_oNVh-DTQCu-7wp_cVzIOtXh7SsYWBnznnsxhcHgeCCVoVkU-OVnqL-yOfAaergneOwvlIOaSbInyGleykbnTv0zcw6OrY9xi__xKnZ_Q6vyRg9T8XxKjfFMqARJHjjqb4R-PM6VdP_pQMU1MRQS5dS7Xqg-90wg2WsQg1wAi2ZPr5NzZfsMzzjvdo8rGpM58b3k8u06-N7BuexfSNYX3C_wBjcDHq2XJ3_tZRYXy8-0S5bgT3wNzn9lwDu-HZRBHmu0M9MrCeHvn9htUuRBxGwRuz4lKMfCpbDmFKHe80SSnPvBrNrJsE1xCHdKj0h0lSG6WyzQ",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "signature": "F6mkAzj3sEokX8WAw8vnq2cJzcQ0xOaJVlicWLT+KlAXKI1YXAvTBA27yFsMVLWMaOKdkGyjKXN+5lCdLSJGAw=="
+      }
+    },
+    {
+      "name": "token-lives-over-an-hour",
+      "check": "token_claims",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM2MDAsImp0aSI6Imp0aS13b3JrZXItaWF0LWV4cCJ9.m4oIZt5b6LGU6akwBy5PhtnP68mreFuor1KhjaKz1HhLNcvwoczudk7UQ_74iut8xdNr58CTG__7axczYlBxRdHaftgfSII4NRyu-h7hoNbVetGpYE-dRJfD3yXYZn-dJmTlEJWl5B6fWYX_No2zfzCd7wR6-P3KfpnpV4vtIsu0HO4ZtQKgXzxFL2nppyU-Y5gtkxp2B4kyUvcmOQcdTbO0ZW_WwrSE5tNtv5ZWvBDjjOjmJ7opDIm08hWkLArk8Pm1hWwcZ3q5tdjwPXlD4Glb-SIY6huhj0AtYQocdEe0ILjNEXWtfjrKfe0zB4jf8b5d9vL5CBT7XoFsKTMXgg",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "signature": "Nn+CG8irnyB05e5uJmKD4azXxoT5LFyUx/hI25oDpktOvmwHdDQxgvW+CTzhgCj9dDtKYF64UFIC/lnSqfSIDg=="
+      }
+    },
+    {
+      "name": "envelope-signed-by-another-key",
+      "check": "envelope_signature",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.zm7l7QqvLeDMZ6Bz4dY_Zz2nItla9TK-rgEYdpoeDTDLVIkGrbjxK7hWnyudN9Fb_GYi11T0Y4b0ABMX2EtTghVF_IkFip1AjSSiMuGLv_KpeB-EizWIBPtDTUg9PGTa6sYpxAIeE3K6bAJlflDCXVsKasfEggNeFWarrJmimPAwTM9nYO5KwQW0UC1sUk0vc8ZWAJOR-7SVbveMbiXknoqniqGzqZAGdayZnSSrZHS3dBA9THPCjYQZavhbRVBrcn917t1dfXSeH8xmzsshqTRztewVEqMGh3wjVdr7gGU5-Si6QjI2DGNeLsimVttasFzhvMlrtVsS6t-Qz7hPkw",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "signature": "A8gzxF9rgCZ0qC51kJrUCEh/n8g4GFavaUoQjJ9hnYPt6x59/d7h5NVOKGZvmWcvNGgHzJX3Gab46LUHHJmjCw=="
+      }
+    },
+    {
+      "name": "envelope-key-not-the-bound-key",
+      "check": "envelope_signature",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.zm7l7QqvLeDMZ6Bz4dY_Zz2nItla9TK-rgEYdpoeDTDLVIkGrbjxK7hWnyudN9Fb_GYi11T0Y4b0ABMX2EtTghVF_IkFip1AjSSiMuGLv_KpeB-EizWIBPtDTUg9PGTa6sYpxAIeE3K6bAJlflDCXVsKasfEggNeFWarrJmimPAwTM9nYO5KwQW0UC1sUk0vc8ZWAJOR-7SVbveMbiXknoqniqGzqZAGdayZnSSrZHS3dBA9THPCjYQZavhbRVBrcn917t1dfXSeH8xmzsshqTRztewVEqMGh3wjVdr7gGU5-Si6QjI2DGNeLsimVttasFzhvMlrtVsS6t-Qz7hPkw",
+        "public_key": "ne7m0L97zrRyJkzyaLFyj-TbIY9guHStRxekKNm6loI",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "signature": "EFeNc8JSsCwt8vtLcaAOaX909FxSLEMhPMpedNXSemT4n59wvMpE0atmjo7ynxPkiPtFJowbwwUXQR9i+XdcCw=="
+      }
+    },
+    {
+      "name": "envelope-of-another-protocol",
+      "check": "envelope_signature",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v2",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.zm7l7QqvLeDMZ6Bz4dY_Zz2nItla9TK-rgEYdpoeDTDLVIkGrbjxK7hWnyudN9Fb_GYi11T0Y4b0ABMX2EtTghVF_IkFip1AjSSiMuGLv_KpeB-EizWIBPtDTUg9PGTa6sYpxAIeE3K6bAJlflDCXVsKasfEggNeFWarrJmimPAwTM9nYO5KwQW0UC1sUk0vc8ZWAJOR-7SVbveMbiXknoqniqGzqZAGdayZnSSrZHS3dBA9THPCjYQZavhbRVBrcn917t1dfXSeH8xmzsshqTRztewVEqMGh3wjVdr7gGU5-Si6QjI2DGNeLsimVttasFzhvMlrtVsS6t-Qz7hPkw",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "signature": "wGbMP4LNPBJtxkbAEqnsSjo3lv6DUFez7gmHVPq1L70LcQcdbu6+Q1X7T1Bopc2RezG3ACamg2bQZ0GpcH2oAA=="
+      }
+    },
+    {
+      "name": "envelope-31-seconds-old",
+      "check": "freshness",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.zm7l7QqvLeDMZ6Bz4dY_Zz2nItla9TK-rgEYdpoeDTDLVIkGrbjxK7hWnyudN9Fb_GYi11T0Y4b0ABMX2EtTghVF_IkFip1AjSSiMuGLv_KpeB-EizWIBPtDTUg9PGTa6sYpxAIeE3K6bAJlflDCXVsKasfEggNeFWarrJmimPAwTM9nYO5KwQW0UC1sUk0vc8ZWAJOR-7SVbveMbiXknoqniqGzqZAGdayZnSSrZHS3dBA9THPCjYQZavhbRVBrcn917t1dfXSeH8xmzsshqTRztewVEqMGh3wjVdr7gGU5-Si6QjI2DGNeLsimVttasFzhvMlrtVsS6t-Qz7hPkw",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766199969,
+        "signature": "CaLksPgndiC5FePdsMMIYJOg2e9ij5TaIjSiqy0wo5dDaZ32BrMjyh/PKEID+sWYmbdsHWmA6Jb4CXKbey3RDg=="
+      }
+    },
+    {
+      "name": "envelope-31-seconds-ahead",
+      "check": "freshness",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.zm7l7QqvLeDMZ6Bz4dY_Zz2nItla9TK-rgEYdpoeDTDLVIkGrbjxK7hWnyudN9Fb_GYi11T0Y4b0ABMX2EtTghVF_IkFip1AjSSiMuGLv_KpeB-EizWIBPtDTUg9PGTa6sYpxAIeE3K6bAJlflDCXVsKasfEggNeFWarrJmimPAwTM9nYO5KwQW0UC1sUk0vc8ZWAJOR-7SVbveMbiXknoqniqGzqZAGdayZnSSrZHS3dBA9THPCjYQZavhbRVBrcn917t1dfXSeH8xmzsshqTRztewVEqMGh3wjVdr7gGU5-Si6QjI2DGNeLsimVttasFzhvMlrtVsS6t-Qz7hPkw",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200031,
+        "signature": "Y7smiN5l/n3ZMwqVFWwK5QAg/OttXlfnOogPQgE/PVRpSqJOVlQmheB9CSp1EJJ4B3FD1KrpHaey+DuEq7IhBw=="
+      }
+    },
+    {
+      "name": "envelope-replayed",
+      "check": "freshness",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.zm7l7QqvLeDMZ6Bz4dY_Zz2nItla9TK-rgEYdpoeDTDLVIkGrbjxK7hWnyudN9Fb_GYi11T0Y4b0ABMX2EtTghVF_IkFip1AjSSiMuGLv_KpeB-EizWIBPtDTUg9PGTa6sYpxAIeE3K6bAJlflDCXVsKasfEggNeFWarrJmimPAwTM9nYO5KwQW0UC1sUk0vc8ZWAJOR-7SVbveMbiXknoqniqGzqZAGdayZnSSrZHS3dBA9THPCjYQZavhbRVBrcn917t1dfXSeH8xmzsshqTRztewVEqMGh3wjVdr7gGU5-Si6QjI2DGNeLsimVttasFzhvMlrtVsS6t-Qz7hPkw",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "signature": "wGbMP4LNPBJtxkbAEqnsSjo3lv6DUFez7gmHVPq1L70LcQcdbu6+Q1X7T1Bopc2RezG3ACamg2bQZ0GpcH2oAA=="
+      },
+      "repeat": true
+    },
+    {
+      "name": "method-not-the-requests",
+      "check": "binding",
+      "request": {
+        "method": "POST",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.zm7l7QqvLeDMZ6Bz4dY_Zz2nItla9TK-rgEYdpoeDTDLVIkGrbjxK7hWnyudN9Fb_GYi11T0Y4b0ABMX2EtTghVF_IkFip1AjSSiMuGLv_KpeB-EizWIBPtDTUg9PGTa6sYpxAIeE3K6bAJlflDCXVsKasfEggNeFWarrJmimPAwTM9nYO5KwQW0UC1sUk0vc8ZWAJOR-7SVbveMbiXknoqniqGzqZAGdayZnSSrZHS3dBA9THPCjYQZavhbRVBrcn917t1dfXSeH8xmzsshqTRztewVEqMGh3wjVdr7gGU5-Si6QjI2DGNeLsimVttasFzhvMlrtVsS6t-Qz7hPkw",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "signature": "wGbMP4LNPBJtxkbAEqnsSjo3lv6DUFez7gmHVPq1L70LcQcdbu6+Q1X7T1Bopc2RezG3ACamg2bQZ0GpcH2oAA=="
+      }
+    },
+    {
+      "name": "rpc-not-the-requests",
+      "check": "binding",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/PublishOutput",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.zm7l7QqvLeDMZ6Bz4dY_Zz2nItla9TK-rgEYdpoeDTDLVIkGrbjxK7hWnyudN9Fb_GYi11T0Y4b0ABMX2EtTghVF_IkFip1AjSSiMuGLv_KpeB-EizWIBPtDTUg9PGTa6sYpxAIeE3K6bAJlflDCXVsKasfEggNeFWarrJmimPAwTM9nYO5KwQW0UC1sUk0vc8ZWAJOR-7SVbveMbiXknoqniqGzqZAGdayZnSSrZHS3dBA9THPCjYQZavhbRVBrcn917t1dfXSeH8xmzsshqTRztewVEqMGh3wjVdr7gGU5-Si6QjI2DGNeLsimVttasFzhvMlrtVsS6t-Qz7hPkw",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "signature": "wGbMP4LNPBJtxkbAEqnsSjo3lv6DUFez7gmHVPq1L70LcQcdbu6+Q1X7T1Bopc2RezG3ACamg2bQZ0GpcH2oAA=="
+      }
+    },
+    {
+      "name": "digest-not-the-bodys",
+      "check": "binding",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTIQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.zm7l7QqvLeDMZ6Bz4dY_Zz2nItla9TK-rgEYdpoeDTDLVIkGrbjxK7hWnyudN9Fb_GYi11T0Y4b0ABMX2EtTghVF_IkFip1AjSSiMuGLv_KpeB-EizWIBPtDTUg9PGTa6sYpxAIeE3K6bAJlflDCXVsKasfEggNeFWarrJmimPAwTM9nYO5KwQW0UC1sUk0vc8ZWAJOR-7SVbveMbiXknoqniqGzqZAGdayZnSSrZHS3dBA9THPCjYQZavhbRVBrcn917t1dfXSeH8xmzsshqTRztewVEqMGh3wjVdr7gGU5-Si6QjI2DGNeLsimVttasFzhvMlrtVsS6t-Qz7hPkw",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "signature": "wGbMP4LNPBJtxkbAEqnsSjo3lv6DUFez7gmHVPq1L70LcQcdbu6+Q1X7T1Bopc2RezG3ACamg2bQZ0GpcH2oAA=="
+      }
+    },
+    {
+      "name": "worker-off-execution-events",
+      "check": "role",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.zm7l7QqvLeDMZ6Bz4dY_Zz2nItla9TK-rgEYdpoeDTDLVIkGrbjxK7hWnyudN9Fb_GYi11T0Y4b0ABMX2EtTghVF_IkFip1AjSSiMuGLv_KpeB-EizWIBPtDTUg9PGTa6sYpxAIeE3K6bAJlflDCXVsKasfEggNeFWarrJmimPAwTM9nYO5KwQW0UC1sUk0vc8ZWAJOR-7SVbveMbiXknoqniqGzqZAGdayZnSSrZHS3dBA9THPCjYQZavhbRVBrcn917t1dfXSeH8xmzsshqTRztewVEqMGh3wjVdr7gGU5-Si6QjI2DGNeLsimVttasFzhvMlrtVsS6t-Qz7hPkw",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool",
+        "timestamp": 1766200000,
+        "signature": "LSdJ+tneoqdTU61kdwLhZFwazNE9JsTpXUPOt9OjrHkLg8aaJQDT+4S1HyB7Ibd6iVqB6HU4hagx14CuFlJkAw=="
+      }
+    },
+    {
+      "name": "worker-presents-an-act-token",
+      "check": "act_token",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.zm7l7QqvLeDMZ6Bz4dY_Zz2nItla9TK-rgEYdpoeDTDLVIkGrbjxK7hWnyudN9Fb_GYi11T0Y4b0ABMX2EtTghVF_IkFip1AjSSiMuGLv_KpeB-EizWIBPtDTUg9PGTa6sYpxAIeE3K6bAJlflDCXVsKasfEggNeFWarrJmimPAwTM9nYO5KwQW0UC1sUk0vc8ZWAJOR-7SVbveMbiXknoqniqGzqZAGdayZnSSrZHS3dBA9THPCjYQZavhbRVBrcn917t1dfXSeH8xmzsshqTRztewVEqMGh3wjVdr7gGU5-Si6QjI2DGNeLsimVttasFzhvMlrtVsS6t-Qz7hPkw",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+        "timestamp": 1766200000,
+        "act_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6Ilh3MVp2dlZyTFk3NUxFLW5aTWs2UUNBQ21DcFNwcU52QVpocUh1bjhCYkkifQ.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJhZ2VudDo3YzFkIiwiYXVkIjoiYWVnaXMtYWdlbnRzIiwiZXhlY19pZCI6ImV4ZWMtMSIsInRlbmFudF9pZCI6InRlbmFudC1hIiwiYWN0X3N1YiI6InVzZXItNDIiLCJzY3AiOiJkZWZhdWx0Iiwic2VjdXJpdHlfY29udGV4dCI6ImRlZmF1bHQiLCJ3aWQiOiJ3LTEiLCJpYXQiOjE3NjYxOTk0MDAsImV4cCI6MTc2NjIwMzAwMH0.P2Tbh3SrHanRrzXkcyI4bwUBmEmaUO5nl0_wupPi-q2JN5fZzeLo8VZQOufjeZnCVmnPsjwKPWhlsLVd5rtivr3ezlGbbEr80C3PDmGgeNU-W3pCZJnm-Tu3sZHlM-Hu-p6UHIKs2WKhg5gHbWkwC51gTGRZLRCQAeU409Oj9doD5s-xU7lM0FSGB-9NTAFRfxIrehUd-nDjF9KDXUIjsMhFAerK8jXG1_wwEOyow1wWY83MrG281Ak7flydPn5Uvm8MNjbQstOeGBfxwzFMZcDXUtZ04oRg_MwIN6X4VPnkSf4uL1UI1LU6zu24VN18tmpNTTLKCdXSZnQ-vYYrTg",
+        "signature": "3/1hqhU9iCmNdLlUqAd1k0QDNOcJVb/vASu9nXKw/ImiYYMBeZEHT19lHHGMCCmgkUIKB1RowJbcSb1Bi7KoDg=="
+      }
+    },
+    {
+      "name": "act-token-names-another-tenant",
+      "check": "act_token",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool",
+        "body_base64": "CgZleGVjLTEQAQ==",
+        "tenant_id": "tenant-b"
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6b3JjaGVzdHJhdG9yLzdmM2EiLCJhdWQiOlsiZ2F0ZXdheSIsIm9yY2hlc3RyYXRvciJdLCJyb2xlIjoib3JjaGVzdHJhdG9yIiwiY25mIjp7ImprdCI6Img0REE0Sm5YUmtHVGhoMDUtNmVScUxldFp2d3FibjE3eGMzM1o3a3IwalUifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS1vcmNoZXN0cmF0b3ItYXVkIn0.RblpmxWeXqsg5mKEpS0xWaYCjJdKfPejYNxdyyR2NQ0Uc-zDVw2jYaD6UsDxikW0XJA38iWEC-EyHR1mI45W99B_XbTUQ6koDDoCq2DwdYLYiHzpSwnZpFrnNcwd_Q4Zwwjdmoy1nu_2YkfokNvVzXI44b3sh23PWBWmyHq6qI42Zu_ZfxDY0tBLho4ivbbWmHVVQP756iPRJgApNQlYaQ44W9rRfGPYQxxxRDCstpNHR6y0i8Xo5LqTfcp76dqJOkvsIQdpcZ1PXkdIQkxf_IxTFESWQXC_Zwvclc79siaZyNi4FBaFlpwLiCHxVY3VodXYIdZTbVtsaZcDuSgzhw",
+        "public_key": "NOaGWZvYphE7D7dHmbxRN4ino_Y9vtGoQxiR1LDvTpI",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool",
+        "timestamp": 1766200000,
+        "act_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6Ilh3MVp2dlZyTFk3NUxFLW5aTWs2UUNBQ21DcFNwcU52QVpocUh1bjhCYkkifQ.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJhZ2VudDo3YzFkIiwiYXVkIjoiYWVnaXMtYWdlbnRzIiwiZXhlY19pZCI6ImV4ZWMtMSIsInRlbmFudF9pZCI6InRlbmFudC1hIiwiYWN0X3N1YiI6InVzZXItNDIiLCJzY3AiOiJkZWZhdWx0Iiwic2VjdXJpdHlfY29udGV4dCI6ImRlZmF1bHQiLCJ3aWQiOiJ3LTEiLCJpYXQiOjE3NjYxOTk0MDAsImV4cCI6MTc2NjIwMzAwMH0.P2Tbh3SrHanRrzXkcyI4bwUBmEmaUO5nl0_wupPi-q2JN5fZzeLo8VZQOufjeZnCVmnPsjwKPWhlsLVd5rtivr3ezlGbbEr80C3PDmGgeNU-W3pCZJnm-Tu3sZHlM-Hu-p6UHIKs2WKhg5gHbWkwC51gTGRZLRCQAeU409Oj9doD5s-xU7lM0FSGB-9NTAFRfxIrehUd-nDjF9KDXUIjsMhFAerK8jXG1_wwEOyow1wWY83MrG281Ak7flydPn5Uvm8MNjbQstOeGBfxwzFMZcDXUtZ04oRg_MwIN6X4VPnkSf4uL1UI1LU6zu24VN18tmpNTTLKCdXSZnQ-vYYrTg",
+        "signature": "PAFfARLjzJF3zHj2ochQjPj5D4ag1kzm+lNAA37koD3Xc0MfQe2mOVkV4S12XPyH1f5j8+qCUMuxOXq4kHi+Cg=="
+      }
+    },
+    {
+      "name": "act-token-names-another-execution",
+      "check": "act_token",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool",
+        "body_base64": "CgZleGVjLTEQAQ==",
+        "execution_id": "exec-2"
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6b3JjaGVzdHJhdG9yLzdmM2EiLCJhdWQiOlsiZ2F0ZXdheSIsIm9yY2hlc3RyYXRvciJdLCJyb2xlIjoib3JjaGVzdHJhdG9yIiwiY25mIjp7ImprdCI6Img0REE0Sm5YUmtHVGhoMDUtNmVScUxldFp2d3FibjE3eGMzM1o3a3IwalUifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS1vcmNoZXN0cmF0b3ItYXVkIn0.RblpmxWeXqsg5mKEpS0xWaYCjJdKfPejYNxdyyR2NQ0Uc-zDVw2jYaD6UsDxikW0XJA38iWEC-EyHR1mI45W99B_XbTUQ6koDDoCq2DwdYLYiHzpSwnZpFrnNcwd_Q4Zwwjdmoy1nu_2YkfokNvVzXI44b3sh23PWBWmyHq6qI42Zu_ZfxDY0tBLho4ivbbWmHVVQP756iPRJgApNQlYaQ44W9rRfGPYQxxxRDCstpNHR6y0i8Xo5LqTfcp76dqJOkvsIQdpcZ1PXkdIQkxf_IxTFESWQXC_Zwvclc79siaZyNi4FBaFlpwLiCHxVY3VodXYIdZTbVtsaZcDuSgzhw",
+        "public_key": "NOaGWZvYphE7D7dHmbxRN4ino_Y9vtGoQxiR1LDvTpI",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool",
+        "timestamp": 1766200000,
+        "act_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6Ilh3MVp2dlZyTFk3NUxFLW5aTWs2UUNBQ21DcFNwcU52QVpocUh1bjhCYkkifQ.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJhZ2VudDo3YzFkIiwiYXVkIjoiYWVnaXMtYWdlbnRzIiwiZXhlY19pZCI6ImV4ZWMtMSIsInRlbmFudF9pZCI6InRlbmFudC1hIiwiYWN0X3N1YiI6InVzZXItNDIiLCJzY3AiOiJkZWZhdWx0Iiwic2VjdXJpdHlfY29udGV4dCI6ImRlZmF1bHQiLCJ3aWQiOiJ3LTEiLCJpYXQiOjE3NjYxOTk0MDAsImV4cCI6MTc2NjIwMzAwMH0.P2Tbh3SrHanRrzXkcyI4bwUBmEmaUO5nl0_wupPi-q2JN5fZzeLo8VZQOufjeZnCVmnPsjwKPWhlsLVd5rtivr3ezlGbbEr80C3PDmGgeNU-W3pCZJnm-Tu3sZHlM-Hu-p6UHIKs2WKhg5gHbWkwC51gTGRZLRCQAeU409Oj9doD5s-xU7lM0FSGB-9NTAFRfxIrehUd-nDjF9KDXUIjsMhFAerK8jXG1_wwEOyow1wWY83MrG281Ak7flydPn5Uvm8MNjbQstOeGBfxwzFMZcDXUtZ04oRg_MwIN6X4VPnkSf4uL1UI1LU6zu24VN18tmpNTTLKCdXSZnQ-vYYrTg",
+        "signature": "PAFfARLjzJF3zHj2ochQjPj5D4ag1kzm+lNAA37koD3Xc0MfQe2mOVkV4S12XPyH1f5j8+qCUMuxOXq4kHi+Cg=="
+      }
+    },
+    {
+      "name": "act-token-expired",
+      "check": "act_token",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6b3JjaGVzdHJhdG9yLzdmM2EiLCJhdWQiOlsiZ2F0ZXdheSIsIm9yY2hlc3RyYXRvciJdLCJyb2xlIjoib3JjaGVzdHJhdG9yIiwiY25mIjp7ImprdCI6Img0REE0Sm5YUmtHVGhoMDUtNmVScUxldFp2d3FibjE3eGMzM1o3a3IwalUifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS1vcmNoZXN0cmF0b3ItYXVkIn0.RblpmxWeXqsg5mKEpS0xWaYCjJdKfPejYNxdyyR2NQ0Uc-zDVw2jYaD6UsDxikW0XJA38iWEC-EyHR1mI45W99B_XbTUQ6koDDoCq2DwdYLYiHzpSwnZpFrnNcwd_Q4Zwwjdmoy1nu_2YkfokNvVzXI44b3sh23PWBWmyHq6qI42Zu_ZfxDY0tBLho4ivbbWmHVVQP756iPRJgApNQlYaQ44W9rRfGPYQxxxRDCstpNHR6y0i8Xo5LqTfcp76dqJOkvsIQdpcZ1PXkdIQkxf_IxTFESWQXC_Zwvclc79siaZyNi4FBaFlpwLiCHxVY3VodXYIdZTbVtsaZcDuSgzhw",
+        "public_key": "NOaGWZvYphE7D7dHmbxRN4ino_Y9vtGoQxiR1LDvTpI",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool",
+        "timestamp": 1766200000,
+        "act_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6Ilh3MVp2dlZyTFk3NUxFLW5aTWs2UUNBQ21DcFNwcU52QVpocUh1bjhCYkkifQ.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJhZ2VudDo3YzFkIiwiYXVkIjoiYWVnaXMtYWdlbnRzIiwiZXhlY19pZCI6ImV4ZWMtMSIsInRlbmFudF9pZCI6InRlbmFudC1hIiwiYWN0X3N1YiI6InVzZXItNDIiLCJzY3AiOiJkZWZhdWx0Iiwic2VjdXJpdHlfY29udGV4dCI6ImRlZmF1bHQiLCJ3aWQiOiJ3LTEiLCJpYXQiOjE3NjYxOTk0MDAsImV4cCI6MTc2NjE5OTk5OX0.07U2m4fYnPbFPA4sJAFcyVRhreEuf42GWj6pou7xbP7vUMcgxn5HcdDclpmBvo3sSl-KPEU9xNieoh6UTiEHQZVukDoU_QzrKGMIgwAWMl3wjUAABzQYdbU0a3n88B9dHY-vHzl3n0xgQ7722gAkdR_QtKEltfhHWTzV9WMjhNsIvWmvuyjiPWmbrTeyQCvLQM1hnxWISYi-8tVEATo0Q9ySNH6IrRxhMvy2cE3l7O3Ge7JO9m9pak6l48UDPfmZXDt3u7VWgtdMK7QjLuC-1WF0TmBusiPMXw0pncLSQhFZwfKp0FuCKzL6XEl5zvHlXqm58ZZeNCOIqANPuT5Pwg",
+        "signature": "sc3YYpp3sdj8rrSlaGGmt8q6enipLysw7l+tUdOh094kLd6BcKxclKYkrZ3dIStK51qmhgkXg0+fmoFYQ2gZAQ=="
+      }
+    },
+    {
+      "name": "act-token-signed-by-another-key",
+      "check": "act_token",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6b3JjaGVzdHJhdG9yLzdmM2EiLCJhdWQiOlsiZ2F0ZXdheSIsIm9yY2hlc3RyYXRvciJdLCJyb2xlIjoib3JjaGVzdHJhdG9yIiwiY25mIjp7ImprdCI6Img0REE0Sm5YUmtHVGhoMDUtNmVScUxldFp2d3FibjE3eGMzM1o3a3IwalUifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS1vcmNoZXN0cmF0b3ItYXVkIn0.RblpmxWeXqsg5mKEpS0xWaYCjJdKfPejYNxdyyR2NQ0Uc-zDVw2jYaD6UsDxikW0XJA38iWEC-EyHR1mI45W99B_XbTUQ6koDDoCq2DwdYLYiHzpSwnZpFrnNcwd_Q4Zwwjdmoy1nu_2YkfokNvVzXI44b3sh23PWBWmyHq6qI42Zu_ZfxDY0tBLho4ivbbWmHVVQP756iPRJgApNQlYaQ44W9rRfGPYQxxxRDCstpNHR6y0i8Xo5LqTfcp76dqJOkvsIQdpcZ1PXkdIQkxf_IxTFESWQXC_Zwvclc79siaZyNi4FBaFlpwLiCHxVY3VodXYIdZTbVtsaZcDuSgzhw",
+        "public_key": "NOaGWZvYphE7D7dHmbxRN4ino_Y9vtGoQxiR1LDvTpI",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool",
+        "timestamp": 1766200000,
+        "act_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6Ilh3MVp2dlZyTFk3NUxFLW5aTWs2UUNBQ21DcFNwcU52QVpocUh1bjhCYkkifQ.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJhZ2VudDo3YzFkIiwiYXVkIjoiYWVnaXMtYWdlbnRzIiwiZXhlY19pZCI6ImV4ZWMtMSIsInRlbmFudF9pZCI6InRlbmFudC1hIiwiYWN0X3N1YiI6InVzZXItNDIiLCJzY3AiOiJkZWZhdWx0Iiwic2VjdXJpdHlfY29udGV4dCI6ImRlZmF1bHQiLCJ3aWQiOiJ3LTEiLCJpYXQiOjE3NjYxOTk0MDAsImV4cCI6MTc2NjIwMzAwMH0.H4PcY8o3PDhEzG_NBB3FmUINT38gGusejIgZc8poyu8sJ0jK9Q1WTXaf8MqV_7cb7olb76eVQQYAjWe41yd18_0ZUGnDMmUO8YbF1D0NO6FvaYjM-5UnGExK-B_KyVfHL0ln9v68_6N9yc4Ebz9aetLt23Tbtjm3Y4ampzkH8dig8ALVpTa63I-iAJIzewNO0f8IdCcOPZQi_M-rT602b-XMjf-k4niKSUH_qCE8_53iwPvssgPQ7eS6QJ8HLPXL03qP0ua0H4ePVDCVINRASQT9WmD5f9v5Ek5w0PFbhZrBvs6yykeoob64_P-7ivGbwUUS_qY9RRz2Q6h1irV4fA",
+        "signature": "asxe7t8HlSh1ZLM7fevfamymkDOo10Fh24aB4Y2nKXafoXo6W5khBnfRVoEsU9lhjtTZjGWukokbiX5a1y30BA=="
+      }
+    },
+    {
+      "name": "act-token-is-a-service-token",
+      "check": "act_token",
+      "request": {
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool",
+        "body_base64": "CgZleGVjLTEQAQ=="
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6b3JjaGVzdHJhdG9yLzdmM2EiLCJhdWQiOlsiZ2F0ZXdheSIsIm9yY2hlc3RyYXRvciJdLCJyb2xlIjoib3JjaGVzdHJhdG9yIiwiY25mIjp7ImprdCI6Img0REE0Sm5YUmtHVGhoMDUtNmVScUxldFp2d3FibjE3eGMzM1o3a3IwalUifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS1vcmNoZXN0cmF0b3ItYXVkIn0.RblpmxWeXqsg5mKEpS0xWaYCjJdKfPejYNxdyyR2NQ0Uc-zDVw2jYaD6UsDxikW0XJA38iWEC-EyHR1mI45W99B_XbTUQ6koDDoCq2DwdYLYiHzpSwnZpFrnNcwd_Q4Zwwjdmoy1nu_2YkfokNvVzXI44b3sh23PWBWmyHq6qI42Zu_ZfxDY0tBLho4ivbbWmHVVQP756iPRJgApNQlYaQ44W9rRfGPYQxxxRDCstpNHR6y0i8Xo5LqTfcp76dqJOkvsIQdpcZ1PXkdIQkxf_IxTFESWQXC_Zwvclc79siaZyNi4FBaFlpwLiCHxVY3VodXYIdZTbVtsaZcDuSgzhw",
+        "public_key": "NOaGWZvYphE7D7dHmbxRN4ino_Y9vtGoQxiR1LDvTpI",
+        "payload_digest": "74dc571d81510d08b2bc699d38efea51302620f06cdda751d568d3daeb0c77f7",
+        "method": "GRPC",
+        "path_or_rpc": "/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool",
+        "timestamp": 1766200000,
+        "act_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6b3JjaGVzdHJhdG9yLzdmM2EiLCJhdWQiOlsiZ2F0ZXdheSIsIm9yY2hlc3RyYXRvciJdLCJyb2xlIjoib3JjaGVzdHJhdG9yIiwiY25mIjp7ImprdCI6Img0REE0Sm5YUmtHVGhoMDUtNmVScUxldFp2d3FibjE3eGMzM1o3a3IwalUifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS1vcmNoZXN0cmF0b3ItYXVkIn0.RblpmxWeXqsg5mKEpS0xWaYCjJdKfPejYNxdyyR2NQ0Uc-zDVw2jYaD6UsDxikW0XJA38iWEC-EyHR1mI45W99B_XbTUQ6koDDoCq2DwdYLYiHzpSwnZpFrnNcwd_Q4Zwwjdmoy1nu_2YkfokNvVzXI44b3sh23PWBWmyHq6qI42Zu_ZfxDY0tBLho4ivbbWmHVVQP756iPRJgApNQlYaQ44W9rRfGPYQxxxRDCstpNHR6y0i8Xo5LqTfcp76dqJOkvsIQdpcZ1PXkdIQkxf_IxTFESWQXC_Zwvclc79siaZyNi4FBaFlpwLiCHxVY3VodXYIdZTbVtsaZcDuSgzhw",
+        "signature": "e9nVPRra1eLTdsJBxhXK4vU9zFdi/etUYihgwKWkHJyx7dlgpck/fYQowDfttK1/NwkdpHgNGN0TGiHTdgKuAQ=="
+      }
+    }
+  ],
+  "possession": {
+    "valid": {
+      "request": {
+        "method": "POST",
+        "path_or_rpc": "/v1/seal/service-attest",
+        "body_base64": "eyJhdWRpZW5jZXMiOlsib3JjaGVzdHJhdG9yIl19"
+      },
+      "envelope": {
+        "protocol": "seal/v1",
+        "security_token": "",
+        "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+        "payload_digest": "1fd05751d22f7cbbc79e7dc9b2761f0eb1c73e1d08094afee69cc192f0c93530",
+        "method": "POST",
+        "path_or_rpc": "/v1/seal/service-attest",
+        "timestamp": 1766200000,
+        "signature": "0vRK3O+MxAzszdO2Arg7Sp4VT+NsPfyaIyGlFqcR1DHle1mDwh+JR0+NHQyZqOnVONUdQE3Omw3dPNkPvGgYDw=="
+      },
+      "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q"
+    },
+    "refused": [
+      {
+        "name": "possession-off-the-attestation-route",
+        "check": "token_signature",
+        "request": {
+          "method": "POST",
+          "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+          "body_base64": "eyJhdWRpZW5jZXMiOlsib3JjaGVzdHJhdG9yIl19"
+        },
+        "envelope": {
+          "protocol": "seal/v1",
+          "security_token": "",
+          "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+          "payload_digest": "1fd05751d22f7cbbc79e7dc9b2761f0eb1c73e1d08094afee69cc192f0c93530",
+          "method": "POST",
+          "path_or_rpc": "/aegis.execution_events.v1.ExecutionEvents/Publish",
+          "timestamp": 1766200000,
+          "signature": "f8yhW3ULvFBco1t9FLFSyyO3S4yIA7PYAikveGOVvkhv7eu7RuZ5LBrIL0RIVmI4doEJTnNzu+FqgWwHMuxuAA=="
+        }
+      },
+      {
+        "name": "possession-with-a-token",
+        "check": "token_signature",
+        "request": {
+          "method": "POST",
+          "path_or_rpc": "/v1/seal/service-attest",
+          "body_base64": "eyJhdWRpZW5jZXMiOlsib3JjaGVzdHJhdG9yIl19"
+        },
+        "envelope": {
+          "protocol": "seal/v1",
+          "security_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6InNlYWwtc2VydmljZStqd3QiLCJraWQiOiJYdzFadnZWckxZNzVMRS1uWk1rNlFDQUNtQ3BTcHFOdkFaaHFIdW44QmJJIn0.eyJpc3MiOiJodHRwczovL2FwaS5leGFtcGxlLnRlc3QiLCJzdWIiOiJzdmM6dGVtcG9yYWwtd29ya2VyLzdmM2EiLCJhdWQiOiJvcmNoZXN0cmF0b3IiLCJyb2xlIjoid29ya2VyIiwiY25mIjp7ImprdCI6ImVDWFNNQ3BpQ0p2a28tWUtFdk5rSl8zOXFWaHZCd1BLR25PeXpZUVdjZHcifSwiaWF0IjoxNzY2MTk5OTQwLCJleHAiOjE3NjYyMDM1NDAsImp0aSI6Imp0aS13b3JrZXItYmFzZSJ9.zm7l7QqvLeDMZ6Bz4dY_Zz2nItla9TK-rgEYdpoeDTDLVIkGrbjxK7hWnyudN9Fb_GYi11T0Y4b0ABMX2EtTghVF_IkFip1AjSSiMuGLv_KpeB-EizWIBPtDTUg9PGTa6sYpxAIeE3K6bAJlflDCXVsKasfEggNeFWarrJmimPAwTM9nYO5KwQW0UC1sUk0vc8ZWAJOR-7SVbveMbiXknoqniqGzqZAGdayZnSSrZHS3dBA9THPCjYQZavhbRVBrcn917t1dfXSeH8xmzsshqTRztewVEqMGh3wjVdr7gGU5-Si6QjI2DGNeLsimVttasFzhvMlrtVsS6t-Qz7hPkw",
+          "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+          "payload_digest": "1fd05751d22f7cbbc79e7dc9b2761f0eb1c73e1d08094afee69cc192f0c93530",
+          "method": "POST",
+          "path_or_rpc": "/v1/seal/service-attest",
+          "timestamp": 1766200000,
+          "signature": "yI906adngKQwY7kXwoDFhid06hW1zfPTMZGREfotFDFOQVULpb13UfE3JjQ/WqHX5/78UuUESTaMIHbCDCt3CA=="
+        }
+      },
+      {
+        "name": "possession-signed-by-another-key",
+        "check": "envelope_signature",
+        "request": {
+          "method": "POST",
+          "path_or_rpc": "/v1/seal/service-attest",
+          "body_base64": "eyJhdWRpZW5jZXMiOlsib3JjaGVzdHJhdG9yIl19"
+        },
+        "envelope": {
+          "protocol": "seal/v1",
+          "security_token": "",
+          "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+          "payload_digest": "1fd05751d22f7cbbc79e7dc9b2761f0eb1c73e1d08094afee69cc192f0c93530",
+          "method": "POST",
+          "path_or_rpc": "/v1/seal/service-attest",
+          "timestamp": 1766200000,
+          "signature": "jMU69zYFtJi95M7TPodnDGIxqduKuyoSN8wopoU39NwQyR7YX9TiQdlO2QKIunILyjUg7bTOoKKYTBKspt1eAw=="
+        }
+      },
+      {
+        "name": "possession-stale",
+        "check": "freshness",
+        "request": {
+          "method": "POST",
+          "path_or_rpc": "/v1/seal/service-attest",
+          "body_base64": "eyJhdWRpZW5jZXMiOlsib3JjaGVzdHJhdG9yIl19"
+        },
+        "envelope": {
+          "protocol": "seal/v1",
+          "security_token": "",
+          "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+          "payload_digest": "1fd05751d22f7cbbc79e7dc9b2761f0eb1c73e1d08094afee69cc192f0c93530",
+          "method": "POST",
+          "path_or_rpc": "/v1/seal/service-attest",
+          "timestamp": 1766199969,
+          "signature": "3SDA24D1aN9oyShUTP1kd8YOjd6hqXtt/JDeu7/juTC+38D8QKqQuVkkZJ5SuRzzts8i6APikxWCDVugi/mMDg=="
+        }
+      },
+      {
+        "name": "possession-of-another-body",
+        "check": "binding",
+        "request": {
+          "method": "POST",
+          "path_or_rpc": "/v1/seal/service-attest",
+          "body_base64": "eyJhdWRpZW5jZXMiOlsiZ2F0ZXdheSJdfQ=="
+        },
+        "envelope": {
+          "protocol": "seal/v1",
+          "security_token": "",
+          "public_key": "d2AekeaI1dopHNKzpsWa4ZBrk5vTbcLKOp7N6yx5S-Q",
+          "payload_digest": "1fd05751d22f7cbbc79e7dc9b2761f0eb1c73e1d08094afee69cc192f0c93530",
+          "method": "POST",
+          "path_or_rpc": "/v1/seal/service-attest",
+          "timestamp": 1766200000,
+          "signature": "0vRK3O+MxAzszdO2Arg7Sp4VT+NsPfyaIyGlFqcR1DHle1mDwh+JR0+NHQyZqOnVONUdQE3Omw3dPNkPvGgYDw=="
+        }
+      }
+    ]
+  }
+}

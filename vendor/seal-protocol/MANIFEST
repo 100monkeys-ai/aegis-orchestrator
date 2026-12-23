@@ -1,0 +1,12 @@
+# SHA-256 and path of every vendored file, relative to vendor/seal-protocol.
+# Checked by orchestrator/core/tests/vendored_seal_protocol.rs.
+a51416c040d6fe43486d250c7b1404c45408c613ece9087a935d5737a67d1790  LICENSE
+21d2e8047fdd9fdc8066b910e272c23f95d5a37b8dc2c3144ed32bea3931cbaf  rust/Cargo.toml
+509544535ec202bdb34209b26fbb0d8e5da4d8cc5662d228cb236e332fd5e168  rust/README.md
+96ec68df06b03d3d62b8c14351c2c304bce7d767f889fbd400f1200c5b70424d  rust/src/envelope.rs
+084e5dec679869ebb8844031f346a3f0f54d88424a48e7cf47d44f479fe1775e  rust/src/jwks.rs
+200c64f328b2482c8c7d87fd9d4b3dd5d734b0635a4de1d7d36ced1c252f2d40  rust/src/lib.rs
+d696194aa88c022e3738b69a8084f881c7df3eb3693bc9537b13df770100cee5  rust/src/token.rs
+9ac319c1b39ed2fda8318681915e325a4253fba7638faa04642a2c67c4228b23  rust/src/verify.rs
+6c72c6680719903b7b81ec1a507436878f28ec5e088aa74a98d96252fc7fd3a0  rust/tests/vectors.rs
+4bbd99aa8a3c761c736400a1287d25e88e9ef02871bdc1aa5abeba87654a4a77  test-vectors/service-envelope.json

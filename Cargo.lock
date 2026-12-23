@@ -119,6 +119,7 @@ dependencies = [
  "hmac 0.12.1",
  "hostname",
  "html2md",
+ "http-body-util",
  "humantime-serde",
  "hyper-util",
  "infer",
@@ -143,6 +144,7 @@ dependencies = [
  "reqwest 0.13.4",
  "schemars",
  "scopeguard",
+ "seal-protocol",
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
@@ -5312,6 +5314,19 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "seal-protocol"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "jsonwebtoken",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+]
 
 [[package]]
 name = "sec1"

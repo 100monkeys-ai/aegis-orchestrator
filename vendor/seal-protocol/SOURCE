@@ -1,0 +1,8 @@
+# What vendor/seal-protocol holds: a landed seal-protocol trunk revision,
+# byte for byte, every file MANIFEST lists. Vendor a new revision whole and
+# write its manifest; never edit a vendored file here.
+tree: aegis-architecture/repos/seal-protocol
+revision: 8136
+manifest_sha256: 5054cdb0e75228ed61aa1449bf1c134249a940f54dd48f7eed8d14d70f027915
+changeset: e0f923c6-6358-4998-b65a-14fc29207a52
+files: rust/ (without Cargo.lock), test-vectors/service-envelope.json, LICENSE

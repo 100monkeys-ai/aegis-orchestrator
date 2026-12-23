@@ -478,6 +478,7 @@ async fn start_platform_listener(
     config: &NodeConfigManifest,
     ca: Arc<aegis_orchestrator_core::infrastructure::platform_tls::ca::PlatformCa>,
     intake: Arc<aegis_orchestrator_core::application::execution_events::ExecutionEventIntake>,
+    seal_issuer: Arc<aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer>,
 ) {
     use aegis_orchestrator_core::domain::node_config::FirstCertificatesConfig;
     use aegis_orchestrator_core::infrastructure::platform_tls::token_review::{
@@ -545,11 +546,23 @@ async fn start_platform_listener(
         }
     };
     identity.clone().spawn_renewal();
-    tracing::info!(%address, "platform listener serving ExecutionEvents over mutual TLS");
+    tracing::info!(
+        %address,
+        "platform listener serving ExecutionEvents, PlatformIdentity and /v1/seal/service-attest over mutual TLS"
+    );
+    // A platform service's certificate is the first proof for its SEAL
+    // service token (AEGIS ADR-167 D2), signed by the SEAL issuer's key.
+    let service_attest = Arc::new(
+        aegis_orchestrator_core::infrastructure::seal::service::ServiceAttest::new(
+            seal_issuer,
+            platform.service_roles.clone(),
+        ),
+    );
     tokio::spawn(async move {
         let services = PlatformServices {
             execution_events: Some(ExecutionEventsService::new(intake)),
             platform_identity,
+            service_attest: Some(service_attest),
         };
         if let Err(e) = serve_platform(tcp, identity, services).await {
             tracing::error!("{e}");
@@ -2353,7 +2366,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     );
     let token_issuer: Arc<
         dyn aegis_orchestrator_core::application::ports::SecurityTokenIssuerPort,
-    > = seal_issuer;
+    > = seal_issuer.clone();
     // Carbon Forge ADR-0222 D5: the same SEAL key signs each run's mint
     // attestation, so its JWKS is the one key set a gate verifies.
     let mint_attestation_issuer = token_issuer.clone();
@@ -2578,6 +2591,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 event_bus.clone(),
             ),
         ),
+        seal_issuer.clone(),
     )
     .await;
     }
