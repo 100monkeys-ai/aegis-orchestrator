@@ -666,7 +666,7 @@ impl EphemeralWorkflowVersions for StandardRegisterWorkflowUseCase {
             engine
                 .register_workflow(&temporal_definition)
                 .await
-                .map_err(|e| unavailable(&format!("{e:#}")))?;
+                .map_err(EphemeralRefusal::from_worker)?;
         } else {
             self.give_worker(tenant_id, &stored.workflow).await?;
         }
@@ -957,6 +957,56 @@ spec:
             _params: crate::application::ports::StartWorkflowParams<'_>,
         ) -> Result<String> {
             Ok("unused".to_string())
+        }
+    }
+
+    /// The engine's worker reads every definition and refuses it.
+    struct RefusingEngine;
+
+    #[async_trait]
+    impl WorkflowEnginePort for RefusingEngine {
+        async fn register_workflow(&self, _definition: &TemporalWorkflowDefinition) -> Result<()> {
+            Err(crate::application::ports::WorkflowDefinitionRefused {
+                status: "400 Bad Request".to_string(),
+                body: "Invalid workflow definition".to_string(),
+            }
+            .into())
+        }
+
+        async fn start_workflow(
+            &self,
+            _params: crate::application::ports::StartWorkflowParams<'_>,
+        ) -> Result<String> {
+            Ok("unused".to_string())
+        }
+    }
+
+    /// zaru ITEM-1342: a worker that refuses an inline spec's definition and
+    /// one that cannot be reached are two refusals, told apart by their code.
+    #[tokio::test]
+    async fn a_refused_definition_and_an_unreachable_worker_have_two_codes() {
+        let engines: [(Arc<dyn WorkflowEnginePort>, &str); 2] = [
+            (Arc::new(RefusingEngine), "definition_rejected"),
+            (Arc::new(FailingEngine), "registry_unavailable"),
+        ];
+        for (engine, code) in engines {
+            let service = StandardRegisterWorkflowUseCase::new(
+                Arc::new(InMemoryWorkflowRepository::new()),
+                Arc::new(tokio::sync::RwLock::new(Some(engine))),
+                Arc::new(EventBus::new(8)),
+                test_agent_service(),
+            );
+            let refused = service
+                .register_ephemeral(
+                    &TenantId::consumer(),
+                    &sender("pipeline-run"),
+                    VALID_WORKFLOW_YAML,
+                    EPHEMERAL_NAME,
+                    &sha256_hex(VALID_WORKFLOW_YAML),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code_and_sentence().0, code, "{refused:?}");
         }
     }
 

@@ -108,11 +108,24 @@ pub enum EphemeralRefusal {
     Conflict { name: String, version: String },
     /// A registered workflow holds the name.
     NameTaken { name: String },
+    /// The engine's worker read the definition and refused it: sent again,
+    /// it is refused again (zaru ITEM-1342).
+    Rejected(String),
     /// The registry could not be reached or written.
     Unavailable(String),
 }
 
 impl EphemeralRefusal {
+    /// The refusal of a registration that failed at the engine's worker: its
+    /// verdict on the definition, or a worker that could not be given it.
+    pub fn from_worker(error: anyhow::Error) -> Self {
+        let sentence = format!("{error:#}");
+        match error.downcast_ref::<crate::application::ports::WorkflowDefinitionRefused>() {
+            Some(_) => Self::Rejected(sentence),
+            None => Self::Unavailable(sentence),
+        }
+    }
+
     /// The refusal's code and sentence, as every surface answers them.
     pub fn code_and_sentence(&self) -> (&'static str, String) {
         let refusal = self.clone().into_refusal();
@@ -134,6 +147,13 @@ impl EphemeralRefusal {
                 "name_taken",
                 format!(
                     "The name '{name}' belongs to a registered workflow; an inline spec cannot run under it."
+                ),
+            ),
+            Self::Rejected(e) => StimulusRefusal::new(
+                422,
+                "definition_rejected",
+                format!(
+                    "The stimulus was not accepted: the workflow engine refused its workflow's definition: {e}"
                 ),
             ),
             Self::Unavailable(e) => {

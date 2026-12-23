@@ -333,11 +333,29 @@ impl TemporalClient {
                 .text()
                 .await
                 .unwrap_or_else(|_| "(no body)".to_string());
-            anyhow::bail!("Failed to register workflow with Temporal worker: {status} - {body}");
+            return Err(registration_failure(status, body));
         }
 
         Ok(())
     }
+}
+
+/// The error of a registration the worker answered without success: its
+/// refusal of the definition, or a failure of its own that another call may
+/// not meet.
+fn registration_failure(status: reqwest::StatusCode, body: String) -> anyhow::Error {
+    let passing = matches!(
+        status,
+        reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
+    );
+    if status.is_client_error() && !passing {
+        return crate::application::ports::WorkflowDefinitionRefused {
+            status: status.to_string(),
+            body,
+        }
+        .into();
+    }
+    anyhow::anyhow!("Failed to register workflow with Temporal worker: {status} - {body}")
 }
 
 #[async_trait]
@@ -581,6 +599,40 @@ impl ScheduleEnginePort for TemporalClient {
             Err(status) => Err(anyhow::anyhow!(
                 "Temporal DescribeSchedule failed: {status}"
             )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+    use crate::application::ports::WorkflowDefinitionRefused;
+
+    /// zaru ITEM-1342: the worker's 4xx is its verdict on the definition. A
+    /// 5xx, a timeout (408) and a rate limit (429) are not, and neither is
+    /// an answer that never came.
+    #[test]
+    fn only_a_verdict_on_the_definition_is_a_refusal_of_it() {
+        for (status, refused) in [
+            (400, true),
+            (409, true),
+            (422, true),
+            (408, false),
+            (429, false),
+            (500, false),
+            (503, false),
+        ] {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            let failure = registration_failure(status, "why".to_string());
+            assert_eq!(
+                failure.downcast_ref::<WorkflowDefinitionRefused>().is_some(),
+                refused,
+                "{status}"
+            );
+            assert_eq!(
+                failure.to_string(),
+                format!("Failed to register workflow with Temporal worker: {status} - why")
+            );
         }
     }
 }

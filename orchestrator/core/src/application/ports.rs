@@ -32,6 +32,17 @@ pub struct StartWorkflowParams<'a> {
     pub repositories: Option<serde_json::Value>,
 }
 
+/// The workflow engine's worker read a definition and refused it (zaru
+/// ITEM-1342): the same definition is refused again, unlike one the worker
+/// could not be given. Any other error of `register_workflow` is no verdict
+/// on the definition.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("Failed to register workflow with Temporal worker: {status} - {body}")]
+pub struct WorkflowDefinitionRefused {
+    pub status: String,
+    pub body: String,
+}
+
 #[async_trait]
 pub trait WorkflowEnginePort: Send + Sync {
     async fn register_workflow(

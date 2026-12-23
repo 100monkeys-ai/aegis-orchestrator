@@ -567,26 +567,17 @@ impl ToolInvocationService {
                 &mut input,
                 &attachments,
             ) {
-                return Ok((
-                    serde_json::json!({
-                        "tool": "aegis.workflow.run",
-                        "error": sentence
-                    }),
-                    None,
-                ));
+                return refused("invalid_run", sentence);
             }
         }
 
         let start_use_case = match &self.start_workflow_execution_use_case {
             Some(uc) => uc,
             None => {
-                return Ok((
-                    serde_json::json!({
-                        "tool": "aegis.workflow.run",
-                        "error": "Workflow execution service not configured"
-                    }),
-                    None,
-                ));
+                return refused(
+                    "not_configured",
+                    "Workflow execution service not configured".to_string(),
+                );
             }
         };
 
@@ -631,13 +622,28 @@ impl ToolInvocationService {
                     kept,
                 ))
             }
-            Err(e) => Ok((
-                serde_json::json!({
-                    "tool": "aegis.workflow.run",
-                    "error": format!("Failed to start workflow: {e}")
-                }),
-                None,
-            )),
+            Err(e) => {
+                let sentence = format!("Failed to start workflow: {e}");
+                // ADR-072 section 9: the refusal carries its limit and when
+                // its window closes.
+                let limit = e.chain().find_map(|cause| {
+                    cause.downcast_ref::<crate::domain::rate_limit::RateLimitExceeded>()
+                });
+                match limit {
+                    Some(limit) => Ok((
+                        serde_json::json!({
+                            "tool": "aegis.workflow.run",
+                            "code": "rate_limited",
+                            "error": sentence,
+                            "resource_type": limit.resource_name(),
+                            "bucket": limit.window_name(),
+                            "retry_after_seconds": limit.retry_after_seconds,
+                        }),
+                        None,
+                    )),
+                    None => refused("workflow_not_started", sentence),
+                }
+            }
         }
     }
 
@@ -3158,6 +3164,10 @@ mod workflow_run_tests {
     #[derive(Default)]
     struct Starts {
         requests: StdMutex<Vec<StartWorkflowExecutionRequest>>,
+        /// What every start fails with, when set.
+        fail: StdMutex<Option<String>>,
+        /// The rate limit every start is refused by, when set.
+        limited: StdMutex<Option<crate::domain::rate_limit::RateLimitExceeded>>,
     }
 
     #[async_trait::async_trait]
@@ -3168,6 +3178,12 @@ mod workflow_run_tests {
             request: StartWorkflowExecutionRequest,
             _: Option<&UserIdentity>,
         ) -> anyhow::Result<StartedWorkflowExecution> {
+            if let Some(limit) = self.limited.lock().unwrap().clone() {
+                return Err(limit.into());
+            }
+            if let Some(reason) = self.fail.lock().unwrap().clone() {
+                anyhow::bail!(reason);
+            }
             let workflow_id = request.workflow_id.clone();
             let workflow = format!(
                 "{}@{}",
@@ -3724,6 +3740,16 @@ mod workflow_run_tests {
                 "The stimulus was not accepted: its workflow version could not be registered: Failed to register workflow with Temporal worker: 500 Internal Server Error"
                     .to_string(),
             ),
+            // zaru ITEM-1342: a worker that read the definition and refused
+            // it is no worker that could not be reached.
+            (
+                EphemeralRefusal::Rejected(
+                    "Failed to register workflow with Temporal worker: 400 Bad Request".to_string(),
+                ),
+                "definition_rejected",
+                "The stimulus was not accepted: the workflow engine refused its workflow's definition: Failed to register workflow with Temporal worker: 400 Bad Request"
+                    .to_string(),
+            ),
         ];
         for (i, (refusal, code, sentence)) in cases.into_iter().enumerate() {
             *h.ephemeral.refuse.lock().unwrap() = Some(refusal);
@@ -3770,6 +3796,71 @@ mod workflow_run_tests {
         let elsewhere = h.workflow_run(other).await;
         assert_ne!(elsewhere["execution_id"], first["execution_id"]);
         assert_eq!(h.created(), 2);
+    }
+
+    /// zaru ITEM-1342: a run that fails after its spec is registered, or
+    /// before it is started, answers a code beside its sentence, so its
+    /// caller never has to read the sentence.
+    #[tokio::test]
+    async fn a_run_that_is_not_started_answers_a_code() {
+        let h = harness();
+        *h.starts.fail.lock().unwrap() = Some("the run's tree was not found".to_string());
+        let answer = h.workflow_run(inline("k1")).await;
+        assert_eq!(answer["code"], "workflow_not_started", "{answer}");
+        assert_eq!(
+            answer["error"], "Failed to start workflow: the run's tree was not found",
+            "{answer}"
+        );
+        *h.starts.fail.lock().unwrap() = None;
+        let started = h.workflow_run(inline("k1")).await;
+        assert_eq!(started["status"], "started", "{started}");
+
+        h.with_transcribe_audio().await;
+        let answer = h
+            .workflow_run(json!({
+                "name": "transcribe-audio",
+                "input": {"audio_path": "recording.ogg"},
+                "attachments": [attachment("DIALOGUE.ogg", "audio/ogg")],
+            }))
+            .await;
+        assert_eq!(answer["code"], "invalid_run", "{answer}");
+    }
+
+    /// ADR-072 section 9: a start a rate limit refuses answers the limit and
+    /// the seconds until its window closes as fields, so a caller knows when
+    /// asking again can help without reading the sentence.
+    #[tokio::test]
+    async fn a_rate_limited_run_answers_when_its_window_closes() {
+        use crate::domain::rate_limit::{
+            RateLimitBucket, RateLimitExceeded, RateLimitResourceType, RateLimitScope,
+        };
+        let h = harness();
+        let limit = RateLimitExceeded {
+            resource_type: RateLimitResourceType::WorkflowExecution,
+            scope: RateLimitScope::Tenant {
+                tenant_id: TenantId::for_consumer_user(OWNER).unwrap(),
+            },
+            bucket: Some(RateLimitBucket::Monthly),
+            limit: 100,
+            remaining: 0,
+            retry_after_seconds: 1_058_489,
+        };
+        *h.starts.limited.lock().unwrap() = Some(limit.clone());
+        let answer = h.workflow_run(inline("k1")).await;
+        assert_eq!(answer["code"], "rate_limited", "{answer}");
+        assert_eq!(answer["retry_after_seconds"], 1_058_489, "{answer}");
+        assert_eq!(answer["resource_type"], "workflow_execution", "{answer}");
+        assert_eq!(answer["bucket"], "monthly", "{answer}");
+        assert_eq!(
+            answer["error"],
+            format!("Failed to start workflow: {limit}"),
+            "{answer}"
+        );
+
+        // The refused call let its key go.
+        *h.starts.limited.lock().unwrap() = None;
+        let started = h.workflow_run(inline("k1")).await;
+        assert_eq!(started["status"], "started", "{started}");
     }
 
     /// U3: a key still starting answers `in_flight`; a call that started
