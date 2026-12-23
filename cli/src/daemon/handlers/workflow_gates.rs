@@ -54,7 +54,9 @@
 //! records no starter. A service account is refused (403).
 //!
 //! The answer to a gate is `POST /v1/workflows/executions/{id}/signal`,
-//! unchanged.
+//! which, as this listing does, reaches only the caller's own runs: it
+//! answers 404 unless the caller started the run or is an operator
+//! (security W93).
 
 use std::collections::HashMap;
 use std::sync::Arc;

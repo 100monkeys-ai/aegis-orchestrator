@@ -839,10 +839,29 @@ pub(crate) fn signal_answerer(identity: Option<&UserIdentity>) -> Option<String>
     })
 }
 
+/// Whether a gate's signal from `identity` reaches the run `started_by`
+/// names: its starter, or an operator identity (security W93,
+/// [`aegis_orchestrator_core::domain::gate_answer::may_answer_gate`]).
+pub(crate) fn signal_reaches_run(
+    started_by: Option<&str>,
+    identity: Option<&UserIdentity>,
+) -> bool {
+    aegis_orchestrator_core::domain::gate_answer::may_answer_gate(
+        started_by,
+        identity,
+        is_operator(identity),
+    )
+}
+
 /// POST /v1/workflows/executions/:execution_id/signal
 ///
 /// The Temporal signal names the caller as `answered_by` (see
 /// [`signal_answerer`]), beside the response and feedback.
+///
+/// Within the caller's tenant, only the person who started the run or an
+/// operator answers its gate ([`signal_reaches_run`]); anyone else, such as
+/// another member of a team tenant calling the orchestrator directly, is
+/// answered 404 as for a run they cannot see (security W93).
 pub(crate) async fn signal_workflow_execution_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
@@ -876,8 +895,12 @@ pub(crate) async fn signal_workflow_execution_handler(
         .find_by_id_for_tenant(&tenant_id, ExecutionId(exec_uuid))
         .await
     {
-        Ok(Some(_)) => {}
-        Ok(None) => {
+        Ok(Some(execution))
+            if signal_reaches_run(
+                execution.initiating_user_sub.as_deref(),
+                identity.as_ref().map(|identity| &identity.0),
+            ) => {}
+        Ok(_) => {
             return Ok((
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({"error": "workflow execution not found"})),
@@ -1003,6 +1026,59 @@ mod signal_request_tests {
             serde_json::from_value(serde_json::json!({"response": "yes"})).unwrap();
         assert_eq!(request.response, "yes");
         assert_eq!(request.feedback, None);
+    }
+
+    /// A gate's signal reaches its run only from the person who started it
+    /// or an operator (security W93): another member of the run's team
+    /// tenant, a service account, a workload and a request naming nobody do
+    /// not, and a run that records no starter is answered by an operator
+    /// alone.
+    #[test]
+    fn only_the_runs_starter_or_an_operator_reaches_its_gate() {
+        use super::signal_reaches_run;
+        use aegis_orchestrator_core::domain::iam::AegisRole;
+
+        let member = |sub: &str| {
+            identity(
+                sub,
+                IdentityKind::ConsumerUser {
+                    zaru_tier: ZaruTier::Pro,
+                    tenant_id: TenantId::for_consumer_user(sub).unwrap(),
+                },
+            )
+        };
+        let starter = member("member-a-sub");
+        let other_member = member("member-b-sub");
+        let operator = identity(
+            "operator-sub",
+            IdentityKind::Operator {
+                aegis_role: AegisRole::Operator,
+            },
+        );
+        let service_account = identity(
+            "member-a-sub",
+            IdentityKind::ServiceAccount {
+                client_id: "member-a-sub".to_string(),
+            },
+        );
+        let workload = identity(
+            "member-a-sub",
+            IdentityKind::Workload {
+                tenant_id: TenantId::for_consumer_user("member-a-sub").unwrap(),
+                binding: uuid::Uuid::nil(),
+                issuer: uuid::Uuid::nil(),
+            },
+        );
+        let started_by = Some("member-a-sub");
+
+        assert!(signal_reaches_run(started_by, Some(&starter)));
+        assert!(!signal_reaches_run(started_by, Some(&other_member)));
+        assert!(signal_reaches_run(started_by, Some(&operator)));
+        assert!(!signal_reaches_run(started_by, Some(&service_account)));
+        assert!(!signal_reaches_run(started_by, Some(&workload)));
+        assert!(!signal_reaches_run(started_by, None));
+        assert!(!signal_reaches_run(None, Some(&starter)));
+        assert!(signal_reaches_run(None, Some(&operator)));
     }
 }
 

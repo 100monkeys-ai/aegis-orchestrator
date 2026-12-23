@@ -6562,6 +6562,107 @@ async fn aegis_workflow_signal_names_who_answered() {
     }
 }
 
+/// A Human gate is answered by the person who started the run, or by an
+/// operator (security W93): in a team tenant several people share, another
+/// member's `aegis.workflow.signal` is answered as a run it cannot see, and
+/// no signal reaches the run.
+#[tokio::test]
+async fn aegis_workflow_signal_answers_only_the_runs_starter_or_an_operator() {
+    let team = TenantId::from_realm_slug(&format!("t-{}", uuid::Uuid::new_v4())).unwrap();
+    let member = |sub: &str| crate::domain::iam::UserIdentity {
+        sub: sub.to_string(),
+        realm_slug: "zaru-consumer".to_string(),
+        email: None,
+        email_verified: false,
+        name: None,
+        identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
+            zaru_tier: crate::domain::iam::ZaruTier::Pro,
+            tenant_id: TenantId::for_consumer_user(sub).unwrap(),
+        },
+    };
+    let member_a = member("member-a-sub");
+    let member_b = member("member-b-sub");
+    let operator_kind = crate::domain::iam::IdentityKind::Operator {
+        aegis_role: crate::domain::iam::AegisRole::Operator,
+    };
+    let operator = crate::domain::iam::UserIdentity {
+        sub: "operator-sub".to_string(),
+        realm_slug: "aegis-system".to_string(),
+        email: None,
+        email_verified: false,
+        name: None,
+        identity_kind: operator_kind.clone(),
+    };
+    let member_scope = || {
+        crate::domain::iam::TenantScope::new(
+            team.clone(),
+            crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::Pro,
+                tenant_id: team.clone(),
+            },
+        )
+    };
+
+    for (who, identity, scope, delivered) in [
+        ("another member", &member_b, member_scope(), false),
+        ("the run's starter", &member_a, member_scope(), true),
+        (
+            "an operator",
+            &operator,
+            crate::domain::iam::TenantScope::new(team.clone(), operator_kind.clone()),
+            true,
+        ),
+    ] {
+        let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        let workflow = build_test_workflow("gated");
+        let mut execution = crate::domain::workflow::WorkflowExecution::new(
+            &workflow,
+            ExecutionId::new(),
+            serde_json::json!({}),
+            "member-a-sub".to_string(),
+        );
+        execution.initiating_user_sub = Some("member-a-sub".to_string());
+        executions
+            .save_for_tenant(&team, &execution)
+            .await
+            .expect("workflow execution should save");
+        let signals = Arc::new(RecordedSignals::default());
+        let service = build_minimal_tool_invocation_service()
+            .with_workflow_execution_repo(executions)
+            .with_workflow_execution_control(signals.clone());
+        let mut args = serde_json::json!({
+            "execution_id": execution.id.to_string(),
+            "response": "approved",
+        });
+
+        let answer = service
+            .invoke_aegis_workflow_signal_tool(&mut args, Some(identity), &scope)
+            .await
+            .unwrap();
+
+        let ToolInvocationResult::Direct(value) = &answer else {
+            panic!("{who}: the answer is not direct: {answer:?}");
+        };
+        assert_eq!(
+            value["signalled"],
+            serde_json::json!(delivered),
+            "{who}: signalled is not {delivered}: {value}"
+        );
+        assert_eq!(
+            signals.0.lock().unwrap().len(),
+            usize::from(delivered),
+            "{who}: the signals that reached the run are wrong"
+        );
+        if !delivered {
+            assert_eq!(
+                value["error"],
+                serde_json::json!(format!("Workflow execution '{}' not found", execution.id)),
+                "{who}: the refusal must read as a run it cannot see"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn aegis_workflow_remove_rejects_cross_tenant_args() {
     let service = build_minimal_tool_invocation_service();

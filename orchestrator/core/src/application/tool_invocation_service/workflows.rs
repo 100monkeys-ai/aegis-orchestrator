@@ -1343,10 +1343,18 @@ impl ToolInvocationService {
 
         // Pre-flight tenant validation against the workflow execution
         // repository — a foreign-tenant execution must not receive a signal.
+        // Within the tenant, only the run's starter or an operator answers
+        // its gate (security W93); anyone else is answered as for a run
+        // they cannot see.
         if let Some(repo) = &self.workflow_execution_repo {
             match repo.find_by_id_for_tenant(&tenant_id, exec_id).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
+                Ok(Some(execution))
+                    if crate::domain::gate_answer::may_answer_gate(
+                        execution.initiating_user_sub.as_deref(),
+                        caller_identity,
+                        scope.is_operator(),
+                    ) => {}
+                Ok(_) => {
                     return Ok(ToolInvocationResult::Direct(serde_json::json!({
                         "tool": "aegis.workflow.signal",
                         "signalled": false,
