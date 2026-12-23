@@ -242,9 +242,7 @@ fn environment_answer(
             crate::domain::tool_approval::ENVIRONMENT_ENTER_TOOL,
         ),
         EnvironmentStep::RaisingCard => wait(CARD_RAISING_SECONDS),
-        EnvironmentStep::WaitUntil(at) => {
-            wait((at - chrono::Utc::now()).num_seconds().max(0) + 1)
-        }
+        EnvironmentStep::WaitUntil(at) => wait((at - chrono::Utc::now()).num_seconds().max(0) + 1),
         EnvironmentStep::Refused(sentence) => HostActionAnswer::refused(sentence),
     }
 }
@@ -340,7 +338,10 @@ impl ToolInvocationService {
             Ok(Value::Object(m)) => m,
             _ => return HostActionAnswer::refused("the action's arguments are not a JSON object"),
         };
-        if let Some(refused) = self.host_action_environment(tenant, run, state, action).await {
+        if let Some(refused) = self
+            .host_action_environment(tenant, run, state, action)
+            .await
+        {
             return refused;
         }
         super::storage::RUN_STEP

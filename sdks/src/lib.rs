@@ -29,9 +29,10 @@ pub mod types;
 // Re-export core domain types for manifest (single source of truth)
 pub use aegis_orchestrator_core::domain::agent::{
     AdvancedConfig, AgentManifest, AgentSpec, ContextItem, DeliveryConfig, DeliveryDestination,
-    ExecutionStrategy, FilesystemPolicy, ManifestMetadata, NetworkPolicy, ResourceLimits,
-    RuntimeConfig, SecurityConfig, TaskConfig, ValidationConfig, ValidatorSpec,
+    ExecutionStrategy, FilesystemPolicy, ManifestMetadata, ResourceLimits, RuntimeConfig,
+    SecurityConfig, TaskConfig, ValidationConfig, ValidatorSpec,
 };
+pub use aegis_orchestrator_core::domain::network_policy::NetworkPolicy;
 
 pub use client::AegisClient;
 pub use types::*;

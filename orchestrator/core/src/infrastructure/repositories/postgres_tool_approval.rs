@@ -1059,9 +1059,7 @@ impl ToolApprovalRepository for InMemoryToolApprovalRepository {
                 .values()
                 .filter(|r| {
                     r.belongs_to(tenant_id, user_sub)
-                        || (workloads
-                            && &r.tenant_id == tenant_id
-                            && r.is_answered_by_approvers())
+                        || (workloads && &r.tenant_id == tenant_id && r.is_answered_by_approvers())
                 })
                 .filter(|r| status.is_none_or(|s| r.status == s))
                 .cloned()

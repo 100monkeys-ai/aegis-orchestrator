@@ -834,10 +834,8 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                                         read_only = vm.read_only,
                                         "Configured gRPC FUSE mount for container step"
                                     );
-                                    grpc_mounted_volumes.push((
-                                        mounts.0.to_string(),
-                                        volume_id.0.to_string(),
-                                    ));
+                                    grpc_mounted_volumes
+                                        .push((mounts.0.to_string(), volume_id.0.to_string()));
                                     grpc_mounts.push(Mount {
                                         target: Some(vm.mount_path.clone()),
                                         source: Some(mountpoint),

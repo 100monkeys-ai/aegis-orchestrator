@@ -273,9 +273,7 @@ async fn may_read_secrets(
 /// The runs' deploy environments, shared with the network layer's reads,
 /// which are wired before them.
 type SharedEnvironments = Arc<
-    std::sync::OnceLock<
-        Arc<dyn crate::application::deploy_environment_service::StateEnvironments>,
-    >,
+    std::sync::OnceLock<Arc<dyn crate::application::deploy_environment_service::StateEnvironments>>,
 >;
 
 /// The secret paths `policy` has the network layer inject (AEGIS ADR-172

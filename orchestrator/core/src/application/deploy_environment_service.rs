@@ -100,12 +100,8 @@ pub trait StateEnvironments: Send + Sync {
     /// Refuse the secret path `path` to `run`, for a read that knows its run
     /// and not its state (the network layer's injection), when it is scoped
     /// to environments none of which `run` has entered.
-    async fn check_run_scope(
-        &self,
-        tenant: &TenantId,
-        run: Uuid,
-        path: &str,
-    ) -> Result<(), String>;
+    async fn check_run_scope(&self, tenant: &TenantId, run: Uuid, path: &str)
+        -> Result<(), String>;
 }
 
 /// The gate over the tenant's environments and the runs' records.

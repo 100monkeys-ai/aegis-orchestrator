@@ -358,8 +358,7 @@ async fn a_publish_binding_change_is_refused_to_another_person_and_when_malforme
 /// answer the workspace's reviews is refused.
 #[tokio::test]
 async fn an_environment_is_put_listed_and_deleted_by_its_person() {
-    let repo =
-        Arc::new(crate::domain::deploy_environment::InMemoryEnvironmentRepository::new());
+    let repo = Arc::new(crate::domain::deploy_environment::InMemoryEnvironmentRepository::new());
     let f = fixture().await;
     let service = f.service.with_environments(repo.clone());
     let args = json!({

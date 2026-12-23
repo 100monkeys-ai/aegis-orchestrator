@@ -1095,8 +1095,7 @@ mod global_scope_tests {
     #[test]
     fn a_readonly_operator_registers_no_global_workflow() {
         assert_refused(
-            register_target(Some("global"), Some(&readonly_operator()), None)
-                .expect_err("refused"),
+            register_target(Some("global"), Some(&readonly_operator()), None).expect_err("refused"),
         );
         let (_, scope) =
             register_target(None, Some(&readonly_operator()), None).expect("own tenant");

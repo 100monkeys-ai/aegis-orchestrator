@@ -148,7 +148,10 @@ fn a_scoped_secret_is_read_only_in_its_environment() {
     let environments = [record(spec()), record(staging)];
     let refusal = |entered: Option<&str>, path: &str| scope_refusal(&environments, entered, path);
 
-    assert_eq!(refusal(Some("production"), "nuclear-notes/production"), None);
+    assert_eq!(
+        refusal(Some("production"), "nuclear-notes/production"),
+        None
+    );
     assert_eq!(
         refusal(Some("production"), "nuclear-notes/production/db"),
         None

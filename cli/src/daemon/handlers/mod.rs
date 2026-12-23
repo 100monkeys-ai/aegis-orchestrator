@@ -615,9 +615,7 @@ pub(crate) mod global_scope_identities {
     /// writes its own tenant.
     #[test]
     fn a_readonly_operator_writes_no_global_definition() {
-        assert_refused(
-            refuse_global_write(true, Some(&readonly_operator())).expect_err("refused"),
-        );
+        assert_refused(refuse_global_write(true, Some(&readonly_operator())).expect_err("refused"));
         for role in [AegisRole::Admin, AegisRole::Operator] {
             let who = identity(IdentityKind::Operator {
                 aegis_role: role.clone(),

@@ -756,7 +756,7 @@ impl EnvironmentRepository for InMemoryEnvironmentRepository {
             })
             .cloned()
             .collect();
-        out.sort_by(|a, b| b.settled_at.cmp(&a.settled_at));
+        out.sort_by_key(|e| std::cmp::Reverse(e.settled_at));
         out.truncate(usize::try_from(limit).unwrap_or_default());
         Ok(out)
     }

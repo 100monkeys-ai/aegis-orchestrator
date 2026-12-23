@@ -577,6 +577,20 @@ pub(crate) struct SshTestServer {
     child: std::process::Child,
 }
 
+/// Whether an SSH server answers on `port`: it sends its greeting. A
+/// connection alone does not show it, since one made to a free loopback port
+/// can be given that same port as its own and connect to itself.
+fn greets_as_ssh(port: u16) -> bool {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let wait = Some(std::time::Duration::from_secs(1));
+    let mut greeting = [0u8; 4];
+    stream.set_read_timeout(wait).is_ok()
+        && std::io::Read::read_exact(&mut stream, &mut greeting).is_ok()
+        && &greeting == b"SSH-"
+}
+
 impl SshTestServer {
     /// Start a server, or `None` when there is no `sshd` and none is
     /// required. Where `AEGIS_TEST_SSHD` is set (CI sets it) a missing or
@@ -671,7 +685,7 @@ impl SshTestServer {
             child,
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        while !greets_as_ssh(port) {
             if std::time::Instant::now() > deadline {
                 panic!(
                     "{test}: sshd did not listen within 10s: {}",

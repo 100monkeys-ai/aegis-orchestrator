@@ -5019,7 +5019,10 @@ goals:
         assert_eq!(more.capacity, 5000);
         more.validate().unwrap();
         for capacity in [0, 100, 999, 100_001] {
-            assert!(EventBusConfig { capacity }.validate().is_err(), "{capacity}");
+            assert!(
+                EventBusConfig { capacity }.validate().is_err(),
+                "{capacity}"
+            );
         }
     }
 

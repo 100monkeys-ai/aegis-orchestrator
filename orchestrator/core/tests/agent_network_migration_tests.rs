@@ -93,10 +93,10 @@ fn an_entry_no_rule_can_name_is_left_out_and_reported() {
     let done = rewrite_manifest(&mut manifest);
     assert_eq!(done.hosts, vec!["pypi.org"]);
     assert_eq!(done.unmapped.len(), 3, "{:?}", done.unmapped);
-    for (sentence, entry) in done
-        .unmapped
-        .iter()
-        .zip(["\"*\"", "\"10.0.0.5\"", "\"https://pypi.org/simple\""])
+    for (sentence, entry) in
+        done.unmapped
+            .iter()
+            .zip(["\"*\"", "\"10.0.0.5\"", "\"https://pypi.org/simple\""])
     {
         assert!(sentence.contains(entry), "{sentence} does not name {entry}");
     }

@@ -225,8 +225,8 @@ struct World {
 /// plain members; with `wired` false the service has no team store, as a
 /// node whose memberships cannot be read.
 fn world(wired: bool) -> World {
-    let team = Team::provision("Night Shift".into(), ALICE.into(), TenantTier::Business)
-        .expect("a team");
+    let team =
+        Team::provision("Night Shift".into(), ALICE.into(), TenantTier::Business).expect("a team");
     let tenant = team.tenant_id.clone();
     let members = TeamMembers(vec![
         Membership::new_active(team.id, ALICE.into(), MembershipRole::Owner),

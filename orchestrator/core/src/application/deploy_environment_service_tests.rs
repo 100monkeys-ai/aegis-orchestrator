@@ -229,11 +229,7 @@ async fn a_state_naming_no_environment_of_the_workspace_is_refused() {
     f.environment(json!({ "status": "disabled" })).await;
     let disabled = refusal(f.enter(run, "MIGRATE").await);
     assert!(disabled.contains("no active environment"), "{disabled}");
-    assert!(f
-        .gate
-        .admitted(&f.tenant, run, "MIGRATE")
-        .await
-        .is_err());
+    assert!(f.gate.admitted(&f.tenant, run, "MIGRATE").await.is_err());
 }
 
 /// Carbon Forge ADR-0217 D2.4 and ADR-0229 D1.3: a proposed run, and a run
@@ -251,11 +247,7 @@ async fn a_proposed_or_shadow_run_is_given_no_environment() {
     ];
     for run in runs {
         refusal(f.enter(run, "MIGRATE").await);
-        assert!(f
-            .gate
-            .admitted(&f.tenant, run, "MIGRATE")
-            .await
-            .is_err());
+        assert!(f.gate.admitted(&f.tenant, run, "MIGRATE").await.is_err());
         assert!(f
             .environments
             .entry(&f.tenant, run, "production")
@@ -282,11 +274,7 @@ async fn with_no_reviewer_and_no_timer_a_run_enters_at_once_and_is_history() {
     let f = fixture().await;
     f.environment(json!({})).await;
     let run = f.cut_run().await;
-    assert!(f
-        .gate
-        .admitted(&f.tenant, run, "MIGRATE")
-        .await
-        .is_err());
+    assert!(f.gate.admitted(&f.tenant, run, "MIGRATE").await.is_err());
     assert!(is_entered(&f.enter(run, "MIGRATE").await));
     assert_eq!(
         f.gate.admitted(&f.tenant, run, "DEPLOY").await,
@@ -306,13 +294,13 @@ async fn a_run_waits_for_a_reviewer_and_one_answer_lets_all_its_states_in() {
     f.environment(json!({ "reviewers": [REVIEWER] })).await;
     let run = f.cut_run().await;
     let card = f.card(run, "MIGRATE").await;
-    assert_eq!(f.card(run, "MIGRATE").await, card, "a second card was raised");
+    assert_eq!(
+        f.card(run, "MIGRATE").await,
+        card,
+        "a second card was raised"
+    );
     assert_eq!(f.card(run, "DEPLOY").await, card);
-    assert!(f
-        .gate
-        .admitted(&f.tenant, run, "MIGRATE")
-        .await
-        .is_err());
+    assert!(f.gate.admitted(&f.tenant, run, "MIGRATE").await.is_err());
 
     // A manager who is no reviewer, and a person of no workspace role, do
     // not answer it; no one answers it for good.
@@ -359,11 +347,7 @@ async fn a_denied_review_refuses_every_state_of_the_run() {
     let denied = refusal(f.enter(run, "MIGRATE").await);
     assert!(denied.contains("denied"), "{denied}");
     refusal(f.enter(run, "DEPLOY").await);
-    assert!(f
-        .gate
-        .admitted(&f.tenant, run, "DEPLOY")
-        .await
-        .is_err());
+    assert!(f.gate.admitted(&f.tenant, run, "DEPLOY").await.is_err());
 }
 
 /// A person's own run: another reviewer sees and answers its card, and its
@@ -410,11 +394,7 @@ async fn a_run_waits_for_the_timer_after_its_review() {
     };
     let minutes = (ready_at - Utc::now()).num_minutes();
     assert!((8..=10).contains(&minutes), "{minutes}");
-    assert!(f
-        .gate
-        .admitted(&f.tenant, run, "MIGRATE")
-        .await
-        .is_err());
+    assert!(f.gate.admitted(&f.tenant, run, "MIGRATE").await.is_err());
 }
 
 #[tokio::test]

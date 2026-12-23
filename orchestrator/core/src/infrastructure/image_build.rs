@@ -91,7 +91,7 @@ pub fn engine_mode(security_options: Option<&[String]>) -> EngineMode {
 /// never told to pull. `networkmode` holds one of Podman's own words, for it
 /// reads any other, `none` and a network's name among them, as its default;
 /// an engine that is not Podman knows no network of that name and fails the
-/// build. Where they are attached is [`network_query`]'s.
+/// build. Where they are attached is `network_query`'s.
 pub fn build_options(build: &EngineBuild, dockerfile: &str) -> BuildImageOptions {
     let network = match &build.network {
         BuildNetwork::None => "NetworkDisabled",
@@ -149,7 +149,10 @@ fn network_query(held: Option<&HeldNamespace>) -> String {
 /// `request` with `query` joined to its own.
 fn with_query<B>(mut request: hyper::Request<B>, query: &str) -> hyper::Request<B> {
     let mut parts = request.uri().clone().into_parts();
-    let own = parts.path_and_query.as_ref().map_or("/", |own| own.as_str());
+    let own = parts
+        .path_and_query
+        .as_ref()
+        .map_or("/", |own| own.as_str());
     let separator = if own.contains('?') { '&' } else { '?' };
     let joined = format!("{own}{separator}{query}");
     parts.path_and_query = Some(joined.parse().expect("an encoded query is a valid one"));
@@ -857,8 +860,7 @@ mod tests {
         let address = format!("http://{}", listener.local_addr().unwrap());
         let app = axum::Router::new().fallback(answer);
         tokio::spawn(async move { axum::serve(listener, app).await });
-        let docker =
-            Docker::connect_with_http(&address, 10, bollard::API_DEFAULT_VERSION).unwrap();
+        let docker = Docker::connect_with_http(&address, 10, bollard::API_DEFAULT_VERSION).unwrap();
         (NodeImageEngine::new(docker, "holder-image:1"), sent)
     }
 
@@ -934,7 +936,9 @@ mod tests {
             "{result:?}"
         );
         let sent = sent.lock().unwrap();
-        assert!(sent.iter().all(|(_, path, _, _)| !path.contains("/containers/")));
+        assert!(sent
+            .iter()
+            .all(|(_, path, _, _)| !path.contains("/containers/")));
         let (_, _, query, _) = sent
             .iter()
             .find(|(_, path, _, _)| path.ends_with("/build"))

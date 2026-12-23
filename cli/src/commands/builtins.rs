@@ -871,9 +871,9 @@ mod tests {
             doc["spec"]["security"]["resources"]["timeout"].as_str(),
             Some("300s")
         );
-        assert_eq!(
-            doc["spec"]["security"]["network"]["mode"].as_str(),
-            Some("none")
+        assert!(
+            doc["spec"]["security"]["network"].is_null(),
+            "goal-judge declares no network policy, so it has no egress (AEGIS ADR-169 D10)"
         );
         let tools: Vec<&str> = doc["spec"]["tools"]
             .as_sequence()

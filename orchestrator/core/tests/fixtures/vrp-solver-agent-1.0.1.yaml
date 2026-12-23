@@ -38,8 +38,6 @@ spec:
       - Verify feasibility rigorously (each stop within its window, capacity never exceeded, all clinics served) and report the verification.
       - Write the final itinerary to /workspace/itinerary.md and also print it.
   security:
-    network:
-      mode: ''
     filesystem:
       read:
       - /workspace
