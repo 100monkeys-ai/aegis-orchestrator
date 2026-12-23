@@ -3400,6 +3400,141 @@ async fn record_subscription_from_prices(
     Some((tenant_id, tier))
 }
 
+/// What an event about one Stripe subscription means for the stored row. A
+/// person can hold two, and only one is stored (aa ITEM-353).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventOn {
+    /// It is the stored one, or none is stored.
+    Stored,
+    /// Another one: what the row says still holds.
+    Surplus,
+    /// Another one that runs, while the stored one has ended.
+    Successor,
+}
+
+fn event_on(
+    stored: &TenantSubscription,
+    subscription_id: &str,
+    status: &SubscriptionStatus,
+) -> EventOn {
+    use SubscriptionStatus::{Active, Canceled, None as NoSubscription, Trialing};
+    let known = stored.stripe_subscription_id.as_deref();
+    if subscription_id.is_empty() || known.is_none_or(|known| known == subscription_id) {
+        EventOn::Stored
+    } else if matches!(stored.status, Canceled | NoSubscription)
+        && matches!(status, Active | Trialing)
+    {
+        EventOn::Successor
+    } else {
+        EventOn::Surplus
+    }
+}
+
+/// A subscription a customer holds at Stripe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeldSubscription {
+    id: String,
+    tier: TenantTier,
+    seats: u32,
+    status: SubscriptionStatus,
+    current_period_end: Option<chrono::DateTime<chrono::Utc>>,
+    cancel_at_period_end: bool,
+}
+
+impl HeldSubscription {
+    /// `None` when it sells no plan, or no longer runs.
+    fn of(sub: &stripe_billing::Subscription) -> Option<Self> {
+        use SubscriptionStatus::{Active, PastDue, Trialing};
+        let (tier, seats) = plan_from_lines(&plan_lines_from_typed(sub))?;
+        let status = SubscriptionStatus::from_stripe(sub.status.as_str());
+        matches!(status, Active | Trialing | PastDue).then(|| Self {
+            id: sub.id.to_string(),
+            tier,
+            seats,
+            status,
+            current_period_end: current_sub_items_from(sub)
+                .current_period_end
+                .and_then(unix_to_utc),
+            cancel_at_period_end: sub.cancel_at_period_end,
+        })
+    }
+}
+
+/// The one that gives the most: paid before behind, then the higher plan.
+fn best_held(held: impl Iterator<Item = HeldSubscription>) -> Option<HeldSubscription> {
+    held.max_by_key(|sub| (sub.status != SubscriptionStatus::PastDue, sub.tier.rank()))
+}
+
+/// What the customer still holds at Stripe beside the subscription that
+/// ended. When Stripe does not say, nothing is found; the next event of
+/// another one stores it ([`EventOn::Successor`]).
+async fn held_beside(
+    state: &AppState,
+    customer_id: &str,
+    ended_id: &str,
+) -> Option<HeldSubscription> {
+    let stripe = stripe_client_from_config(state.billing_config.as_ref()?)?;
+    let request = stripe_billing::subscription::ListSubscription::new()
+        .customer(customer_id.to_string())
+        .limit(100);
+    let limit = std::time::Duration::from_secs(20);
+    let Ok(listed) = tokio::time::timeout(limit, request.send(&stripe)).await else {
+        warn!("Stripe did not say in time what else a customer holds");
+        return None;
+    };
+    match listed {
+        Ok(subs) => best_held(
+            subs.data
+                .iter()
+                .filter(|sub| sub.id.as_str() != ended_id)
+                .filter_map(HeldSubscription::of),
+        ),
+        Err(e) => {
+            warn!(error = %e, "Failed to list what else a customer holds at Stripe");
+            None
+        }
+    }
+}
+
+/// Store that the subscription of `sub` has ended, and in its place the
+/// `other` the person still holds, if any. Answers the tier that is left.
+async fn end_stored_subscription(
+    billing_repo: &dyn BillingRepository,
+    sub: &TenantSubscription,
+    other: Option<HeldSubscription>,
+) -> Result<TenantTier, aegis_orchestrator_core::domain::repository::RepositoryError> {
+    let Some(other) = other else {
+        let (tier, status) = (TenantTier::Free, SubscriptionStatus::Canceled);
+        billing_repo
+            .update_tier(&sub.tenant_id, &tier, &status, None)
+            .await?;
+        return Ok(tier);
+    };
+    let tier = other.tier;
+    billing_repo
+        .upsert_subscription(&TenantSubscription {
+            stripe_subscription_id: Some(other.id),
+            tier: other.tier,
+            status: other.status,
+            seat_count: other.seats,
+            current_period_end: other.current_period_end,
+            cancel_at_period_end: other.cancel_at_period_end,
+            updated_at: chrono::Utc::now(),
+            ..sub.clone()
+        })
+        .await?;
+    Ok(tier)
+}
+
+/// The subscription an invoice bills, in the form of Stripe's API since
+/// 2025-03-31 or the one before it.
+fn invoiced_subscription(invoice: &serde_json::Value) -> Option<&str> {
+    invoice
+        .pointer("/parent/subscription_details/subscription")
+        .or_else(|| invoice.get("subscription"))
+        .and_then(|id| id.as_str())
+}
+
 /// Self-healing lookup for webhook-driven subscription events.
 ///
 /// The webhook carries both a `customer` id and the subscription `id`. The
@@ -3532,6 +3667,33 @@ async fn handle_subscription_updated(
         .get("current_period_end")
         .and_then(|v| v.as_i64())
         .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0));
+
+    match event_on(&sub, subscription_id, &status) {
+        EventOn::Stored => {}
+        EventOn::Surplus => {
+            warn!(
+                tenant_id = %sub.tenant_id,
+                subscription_id,
+                "A customer holds a subscription beside the stored one; not recorded"
+            );
+            return;
+        }
+        // The stored one has ended: this is what the person has now.
+        EventOn::Successor => {
+            let lines = plan_lines_from_json(obj);
+            let recorded = record_subscription_from_prices(
+                billing_repo,
+                obj,
+                subscription_id,
+                status.clone(),
+                &lines,
+            )
+            .await;
+            if recorded.is_none() {
+                return;
+            }
+        }
+    }
 
     // Determine tier from the base-plan price (aa ITEM-181: Free without one)
     let tier = tier_after_subscription_update(obj, sub.tier);
@@ -3822,29 +3984,34 @@ async fn handle_subscription_deleted(
         None => return,
     };
 
-    // Downgrade to Free
-    if let Err(e) = billing_repo
-        .update_tier(
-            &sub.tenant_id,
-            &TenantTier::Free,
-            &SubscriptionStatus::Canceled,
-            None,
-        )
-        .await
-    {
-        warn!(error = %e, "Failed to downgrade subscription");
+    if event_on(&sub, subscription_id, &SubscriptionStatus::Canceled) == EventOn::Surplus {
+        info!(
+            subscription_id,
+            "A surplus subscription ended; the stored one stands"
+        );
         return;
     }
 
-    sync_tier(state, &sub.tenant_id, &TenantTier::Free).await;
+    // Down to what the person still pays for at Stripe, or to Free.
+    let other = held_beside(state, &sub.stripe_customer_id, subscription_id).await;
+    let tier = match end_stored_subscription(billing_repo, &sub, other).await {
+        Ok(tier) => tier,
+        Err(e) => {
+            warn!(error = %e, "Failed to downgrade subscription");
+            return;
+        }
+    };
 
-    // Colony suspension: deletion drops the tenant to Free, which cannot own
+    sync_tier(state, &sub.tenant_id, &tier).await;
+
+    // Colony suspension: deletion can drop the tenant to Free, which cannot own
     // a colony. Suspend the team so team-context requests are rejected.
-    reconcile_team_suspension(state, &sub.tenant_id, &TenantTier::Free).await;
+    reconcile_team_suspension(state, &sub.tenant_id, &tier).await;
 
     info!(
         tenant_id = %sub.tenant_id,
-        "Subscription deleted — downgraded to free"
+        tier = tier_to_str(&tier),
+        "Subscription deleted"
     );
 }
 
@@ -3983,6 +4150,14 @@ async fn handle_payment_failed(billing_repo: &dyn BillingRepository, payload: &s
             return;
         }
     };
+    let invoiced = invoiced_subscription(obj).unwrap_or_default();
+    if event_on(&sub, invoiced, &SubscriptionStatus::PastDue) == EventOn::Surplus {
+        info!(
+            subscription_id = invoiced,
+            "A surplus subscription's payment failed; the stored one stands"
+        );
+        return;
+    }
 
     if let Err(e) = billing_repo
         .update_tier(
@@ -5512,11 +5687,17 @@ mod tests {
             }
             async fn update_tier(
                 &self,
-                _tenant_id: &TenantId,
-                _tier: &TenantTier,
-                _status: &SubscriptionStatus,
-                _period_end: Option<chrono::DateTime<chrono::Utc>>,
+                tenant_id: &TenantId,
+                tier: &TenantTier,
+                status: &SubscriptionStatus,
+                period_end: Option<chrono::DateTime<chrono::Utc>>,
             ) -> Result<(), RepositoryError> {
+                let mut map = self.by_tenant.lock().unwrap();
+                if let Some(sub) = map.get_mut(tenant_id.as_str()) {
+                    sub.tier = *tier;
+                    sub.status = status.clone();
+                    sub.current_period_end = period_end;
+                }
                 Ok(())
             }
             async fn update_seat_count_by_customer(
@@ -5769,6 +5950,95 @@ mod tests {
             assert_eq!(recorded, None);
             let tenant_id = TenantId::from_string(tenant).unwrap();
             assert!(repo.get_subscription(&tenant_id).await.unwrap().is_none());
+        }
+
+        const PERSON: &str = "u-d7f8170035d349b6b237c391ccc19035";
+
+        fn held(id: &str, tier: TenantTier, status: SubscriptionStatus) -> HeldSubscription {
+            HeldSubscription {
+                id: id.to_string(),
+                tier,
+                seats: 7,
+                status,
+                current_period_end: None,
+                cancel_at_period_end: false,
+            }
+        }
+
+        async fn stored(repo: &InMemoryBillingRepo) -> TenantSubscription {
+            let tenant = TenantId::from_string(PERSON).unwrap();
+            repo.get_subscription(&tenant).await.unwrap().unwrap()
+        }
+
+        /// A person holds two subscriptions and `sub_2` is stored. An event
+        /// about the other one changes nothing while `sub_2` runs, paid or
+        /// behind; once it has ended, a running one takes its place (aa
+        /// ITEM-353).
+        #[test]
+        fn an_event_of_another_subscription_leaves_the_stored_one() {
+            use SubscriptionStatus::{Active, Canceled, PastDue};
+            for (stored, event, status, expected) in [
+                (Active, "sub_2", Canceled, EventOn::Stored),
+                (Active, "sub_1", Canceled, EventOn::Surplus),
+                (Active, "sub_1", Active, EventOn::Surplus),
+                (PastDue, "sub_1", Canceled, EventOn::Surplus),
+                (Canceled, "sub_1", Canceled, EventOn::Surplus),
+                (Canceled, "sub_1", Active, EventOn::Successor),
+            ] {
+                let case = format!("{stored:?}, {event} {status:?}");
+                let mut row = mk_sub(PERSON, "cus_1", Some("sub_2"));
+                row.status = stored;
+                assert_eq!(event_on(&row, event, &status), expected, "{case}");
+            }
+            let unknown = mk_sub(PERSON, "cus_1", None);
+            assert_eq!(event_on(&unknown, "sub_1", &Canceled), EventOn::Stored);
+        }
+
+        /// The stored subscription ends and the person still pays for
+        /// another: they keep that one's plan (aa ITEM-353).
+        #[tokio::test]
+        async fn the_end_of_one_subscription_leaves_the_plan_of_the_other() {
+            use SubscriptionStatus::{Active, Canceled, PastDue};
+            use TenantTier::{Business, Enterprise, Free, Pro};
+            let others = [
+                held("sub_late", Enterprise, PastDue),
+                held("sub_team", Business, Active),
+                held("sub_solo", Pro, Active),
+            ];
+            let best = best_held(others.into_iter());
+            assert_eq!(best.as_ref().map(|sub| sub.id.as_str()), Some("sub_team"));
+
+            for (other, tier, status, id) in [
+                (best, Business, Active, "sub_team"),
+                (None, Free, Canceled, "sub_ended"),
+            ] {
+                let repo = InMemoryBillingRepo::default();
+                let row = mk_sub(PERSON, "cus_1", Some("sub_ended"));
+                repo.insert(row.clone());
+                let left = end_stored_subscription(&repo, &row, other).await.unwrap();
+                let now = stored(&repo).await;
+                assert_eq!((left, now.tier, now.status), (tier, tier, status));
+                assert_eq!(now.stripe_subscription_id.as_deref(), Some(id));
+            }
+        }
+
+        /// A failed payment of a surplus subscription does not put the one
+        /// that is paid behind (aa ITEM-353).
+        #[tokio::test]
+        async fn a_failed_payment_counts_only_for_the_stored_subscription() {
+            use SubscriptionStatus::{Active, PastDue};
+            let of = |id: &str| serde_json::json!({"subscription_details": {"subscription": id}});
+            for (invoice, expected) in [
+                (serde_json::json!({"customer": "cus_1", "parent": of("sub_1")}), Active),
+                (serde_json::json!({"customer": "cus_1", "subscription": "sub_1"}), Active),
+                (serde_json::json!({"customer": "cus_1", "parent": of("sub_2")}), PastDue),
+                (serde_json::json!({"customer": "cus_1"}), PastDue),
+            ] {
+                let repo = InMemoryBillingRepo::default();
+                repo.insert(mk_sub(PERSON, "cus_1", Some("sub_2")));
+                handle_payment_failed(&repo, &invoice).await;
+                assert_eq!(stored(&repo).await.status, expected, "{invoice}");
+            }
         }
 
         /// When the cached `stripe_customer_id` has drifted away (Stripe
