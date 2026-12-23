@@ -13,7 +13,7 @@
 
 use aegis_orchestrator::daemon::migrations::{
     apply_migrations, apply_migrations_waiting_at_most, refused_in_a_transaction, MigrationError,
-    MIGRATOR,
+    DROPPED_BY_MIGRATION_1, MIGRATOR,
 };
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
@@ -94,6 +94,137 @@ async fn two_processes_that_migrate_at_once_both_carry_on() {
         failures.is_empty(),
         "two processes that migrated at once did not both carry on: {failures:?}"
     );
+}
+
+/// Creates a database on the test PostgreSQL and connects to it: the server,
+/// the new database's name, and a pool on it.
+async fn new_database(postgres: &str) -> (PgPool, String, PgPool) {
+    let server = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(postgres)
+        .await
+        .expect("connect to the test PostgreSQL");
+    let name = format!("aegis_migrate_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&server)
+        .await
+        .expect("create the test database");
+    let options = postgres
+        .parse::<PgConnectOptions>()
+        .expect("the PostgreSQL URL parses")
+        .database(&name);
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("connect to the test database");
+    (server, name, pool)
+}
+
+async fn drop_database(server: PgPool, name: &str, pool: PgPool) {
+    pool.close().await;
+    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .execute(&server)
+        .await
+        .expect("drop the test database");
+}
+
+/// What a start says when migration 1 would drop a table that holds data.
+const NO_RECORD: &str = "no record that migration 1 was applied";
+
+/// zaru ITEM-1460: `001_initial.sql` drops the core tables before it creates
+/// them. A migrated database whose `_sqlx_migrations` was emptied is refused
+/// with a sentence saying so, and keeps its rows.
+#[tokio::test]
+async fn a_database_that_lost_its_migration_record_is_refused_and_keeps_its_rows() {
+    let Some(postgres) = url("AEGIS_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let (server, name, pool) = new_database(&postgres).await;
+    apply_migrations(&pool).await.expect("the first start");
+    let count = "SELECT count(*) FROM tenants";
+    let before: i64 = sqlx::query_scalar(count).fetch_one(&pool).await.unwrap();
+    sqlx::query("TRUNCATE _sqlx_migrations")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let again = apply_migrations(&pool).await.map_err(|e| e.to_string());
+    let after: i64 = sqlx::query_scalar(count)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(-1);
+    drop_database(server, &name, pool).await;
+
+    assert!(before > 0, "the migrations seed tenants");
+    assert_eq!(after, before, "tenants were lost: {again:?}");
+    assert!(
+        matches!(&again, Err(e) if e.contains(NO_RECORD) && e.contains("tenants")),
+        "the start does not say why it refused: {again:?}"
+    );
+}
+
+/// The same, where nothing later in migration 1 fails: a database holding
+/// only a core table and no `_sqlx_migrations`, as a partial restore leaves.
+#[tokio::test]
+async fn a_core_table_with_a_row_is_never_dropped() {
+    let Some(postgres) = url("AEGIS_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let (server, name, pool) = new_database(&postgres).await;
+    sqlx::query("CREATE TABLE tenants (slug TEXT PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tenants (slug) VALUES ('kept')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let started = apply_migrations(&pool).await.map_err(|e| e.to_string());
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM tenants WHERE slug = 'kept'")
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(-1);
+    drop_database(server, &name, pool).await;
+
+    assert_eq!(kept, 1, "the tenant was dropped: {started:?}");
+    assert!(
+        matches!(&started, Err(e) if e.contains(NO_RECORD)),
+        "the start does not say why it refused: {started:?}"
+    );
+}
+
+/// An empty core table holds nothing to lose, so the start goes on.
+#[tokio::test]
+async fn an_empty_core_table_does_not_stop_the_first_start() {
+    let Some(postgres) = url("AEGIS_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let (server, name, pool) = new_database(&postgres).await;
+    sqlx::query("CREATE TABLE tenants (slug TEXT PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let started = apply_migrations(&pool).await.map_err(|e| e.to_string());
+    drop_database(server, &name, pool).await;
+    assert_eq!(started, Ok(()));
+}
+
+/// The tables the start checks are the ones migration 1 drops, in its order.
+#[test]
+fn the_tables_checked_are_the_ones_migration_1_drops() {
+    let first = MIGRATOR
+        .iter()
+        .find(|m| m.version == 1)
+        .expect("migration 1 is shipped");
+    let dropped: Vec<&str> = first
+        .sql
+        .lines()
+        .filter_map(|line| line.strip_prefix("DROP TABLE IF EXISTS "))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .collect();
+    assert_eq!(dropped, DROPPED_BY_MIGRATION_1);
 }
 
 /// Every migration is applied inside one transaction (so that one lock

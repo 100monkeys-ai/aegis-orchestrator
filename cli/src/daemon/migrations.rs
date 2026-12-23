@@ -23,10 +23,16 @@
 //! [`MigrationError::Busy`], having applied nothing. Because all the
 //! migrations run in one transaction, none may hold a statement PostgreSQL
 //! refuses inside one ([`refused_in_a_transaction`]).
+//!
+//! Migration 1 drops the core tables before it creates them. It is applied,
+//! so its text cannot change: sqlx compares each applied migration's checksum
+//! with the shipped one and refuses to start when they differ. Instead, a
+//! database with no record of migration 1 that holds a row in one of those
+//! tables is refused ([`MigrationError::WouldDropData`]).
 
 use sqlx::error::BoxDynError;
 use sqlx::migrate::{MigrateError, Migration, MigrationSource, Migrator};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -57,8 +63,64 @@ pub enum MigrationError {
         version: i64,
         statement: &'static str,
     },
+    /// Migration 1 is not recorded as applied, and a table it drops holds
+    /// data (zaru ITEM-1460).
+    #[error(
+        "the table {table} holds data, but this database has no record that migration 1 was \
+         applied, and migration 1 drops that table; no migration was applied. Restore \
+         _sqlx_migrations before starting again"
+    )]
+    WouldDropData { table: &'static str },
     #[error(transparent)]
     Migrate(#[from] MigrateError),
+}
+
+/// The tables migration 1 (`001_initial.sql`) drops before it creates them.
+pub const DROPPED_BY_MIGRATION_1: [&str; 7] = [
+    "workflow_executions",
+    "workflows",
+    "executions",
+    "agents",
+    "volumes",
+    "workflow_definitions",
+    "tenants",
+];
+
+/// The first table migration 1 would drop with a row in it, on a database
+/// that does not record migration 1 as applied.
+async fn data_migration_1_would_drop(
+    conn: &mut PgConnection,
+) -> Result<Option<&'static str>, sqlx::Error> {
+    if table_exists(conn, "_sqlx_migrations").await? {
+        let recorded: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 1)")
+                .fetch_one(&mut *conn)
+                .await?;
+        if recorded {
+            return Ok(None);
+        }
+    }
+    for table in DROPPED_BY_MIGRATION_1 {
+        if !table_exists(conn, table).await? {
+            continue;
+        }
+        let holds_a_row: bool =
+            sqlx::query_scalar(&format!("SELECT EXISTS (SELECT 1 FROM {table})"))
+                .fetch_one(&mut *conn)
+                .await?;
+        if holds_a_row {
+            return Ok(Some(table));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `table` is found on the search path, as a DROP would find it.
+async fn table_exists(conn: &mut PgConnection, table: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(table)
+        .fetch_one(&mut *conn)
+        .await
 }
 
 /// How long a process waits for another that is applying migrations.
@@ -187,6 +249,12 @@ pub async fn apply_migrations_waiting_at_most(
         .execute(&mut *tx)
         .await
         .map_err(MigrateError::from)?;
+    if let Some(table) = data_migration_1_would_drop(&mut tx)
+        .await
+        .map_err(MigrateError::from)?
+    {
+        return Err(MigrationError::WouldDropData { table });
+    }
     // The lock above holds for the whole transaction; sqlx's own lock would
     // be a second, session-level one.
     let mut migrator = Migrator::new(Shipped).await?;
