@@ -1263,7 +1263,13 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
 
         let duration_ms = start.elapsed().as_millis() as u64;
 
-        self.settle(&config, &container_id, capture_result, collected, duration_ms)
+        self.settle(
+            &config,
+            &container_id,
+            capture_result,
+            collected,
+            duration_ms,
+        )
     }
 
     async fn find_step(
@@ -2298,9 +2304,10 @@ impl ContainerStepRunnerImpl {
 #[cfg(test)]
 mod tests {
     use super::{
-        capture_logs_and_wait, is_orphaned_step, parse_memory_string, step_capabilities,
-        step_container_identity, unrecognised_registry_credentials_message,
-        ContainerStepRunnerConfig, ListedContainer, STEP_CONTAINER_PREFIX,
+        capture_logs_and_wait, first_file, is_orphaned_step, parse_memory_string,
+        step_capabilities, step_container_identity, trust_bundle,
+        unrecognised_registry_credentials_message, ContainerStepRunnerConfig, ListedContainer,
+        STEP_CONTAINER_PREFIX,
     };
 
     /// An engine that answers a followed log request only when the
@@ -2541,12 +2548,6 @@ mod tests {
         assert!(other_left, "a container not named as a step was removed");
     }
 
-    /// A ContainerRun step's FUSE mount request names the identity its
-    /// container's process has in its own namespace: the step's `run_as_user`,
-    /// else the user its image runs as, root when neither names one (the
-    /// intent pipeline's python:3.11-slim and node:20-alpine). It named the
-    /// registered 1000:1000, which no such process is. A user given by name is
-    /// not resolved and keeps the registered identity.
     #[test]
     fn a_trust_bundle_is_the_images_roots_then_the_runs_ca() {
         assert_eq!(trust_bundle(b"ROOTS".to_vec(), b"CA\n"), b"ROOTS\nCA\n");
@@ -2571,10 +2572,19 @@ mod tests {
             }
             builder.into_inner().unwrap()
         };
-        assert_eq!(first_file(&archive(false)).unwrap(), Some(b"ROOTS".to_vec()));
+        assert_eq!(
+            first_file(&archive(false)).unwrap(),
+            Some(b"ROOTS".to_vec())
+        );
         assert_eq!(first_file(&archive(true)).unwrap(), None);
     }
 
+    /// A ContainerRun step's FUSE mount request names the identity its
+    /// container's process has in its own namespace: the step's `run_as_user`,
+    /// else the user its image runs as, root when neither names one (the
+    /// intent pipeline's python:3.11-slim and node:20-alpine). It named the
+    /// registered 1000:1000, which no such process is. A user given by name is
+    /// not resolved and keeps the registered identity.
     #[test]
     fn step_mount_identity_is_the_step_containers_process() {
         let registered = (1000, 1000);

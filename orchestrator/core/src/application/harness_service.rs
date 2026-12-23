@@ -188,7 +188,10 @@ impl HarnessRoots for RecordedHarnessRoots {
                 if let Some(run) = execution.input.workflow_execution_id {
                     return self.root_of_run(tenant_id, run).await;
                 }
-                let person = match (execution.initiating_user_sub, execution.initiating_user_kind) {
+                let person = match (
+                    execution.initiating_user_sub,
+                    execution.initiating_user_kind,
+                ) {
                     (Some(sub), Some(identity_kind)) => Some(UserIdentity {
                         sub,
                         realm_slug: String::new(),
@@ -363,7 +366,11 @@ impl HarnessService {
         };
         let root = deps
             .roots
-            .root_of(&request.tenant_id, &request.parent, request.starter.as_ref())
+            .root_of(
+                &request.tenant_id,
+                &request.parent,
+                request.starter.as_ref(),
+            )
             .await?;
 
         let id = HarnessExecutionId::new();

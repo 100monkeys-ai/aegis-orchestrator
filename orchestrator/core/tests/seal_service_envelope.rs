@@ -102,6 +102,7 @@ async fn worker_token(issuer: &Arc<SecurityTokenIssuer>) -> String {
         )
         .unwrap()
         .service_token
+        .expose_owned()
 }
 
 fn publish_message() -> Vec<u8> {
@@ -365,12 +366,12 @@ async fn the_attestation_takes_identity_from_the_certificate_and_audiences_by_ro
     assert_eq!(issued.role, "worker");
     assert_eq!(issued.aud, vec!["orchestrator".to_string()]);
     assert_eq!(issued.expires_at, NOW + 3600);
-    let header = jsonwebtoken::decode_header(&issued.service_token).unwrap();
+    let header = jsonwebtoken::decode_header(issued.service_token.expose()).unwrap();
     assert_eq!(header.typ.as_deref(), Some("seal-service+jwt"));
     assert_eq!(header.kid.as_deref(), Some(issuer.kid()));
     let claims: serde_json::Value = serde_json::from_slice(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(issued.service_token.split('.').nth(1).unwrap())
+            .decode(issued.service_token.expose().split('.').nth(1).unwrap())
             .unwrap(),
     )
     .unwrap();
@@ -615,8 +616,10 @@ async fn the_platform_listener_attests_the_worker_over_mutual_tls() {
 #[test]
 fn the_service_role_table_defaults_to_the_worker() {
     let platform: aegis_orchestrator_core::domain::node_config::PlatformConfig =
-        serde_yaml::from_str("ca_key: { source: transit }\nfirst_certificates: { source: token_review }")
-            .unwrap();
+        serde_yaml::from_str(
+            "ca_key: { source: transit }\nfirst_certificates: { source: token_review }",
+        )
+        .unwrap();
     assert_eq!(
         platform.service_roles,
         BTreeMap::from([("temporal-worker".to_string(), "worker".to_string())])

@@ -380,14 +380,12 @@ impl NetworkDecision for NetworkPolicy {
                 }
                 self.admit_name(&sni, port, &[Protocol::Tls], TlsMode::Terminate)
             }
-            ConnectTarget::Http { host, port } => {
-                self.admit_name(
-                    &normalise(host),
-                    *port,
-                    &[Protocol::Http],
-                    TlsMode::Passthrough,
-                )
-            }
+            ConnectTarget::Http { host, port } => self.admit_name(
+                &normalise(host),
+                *port,
+                &[Protocol::Http],
+                TlsMode::Passthrough,
+            ),
             ConnectTarget::Connect { host, port } => self.admit_name(
                 &normalise(host),
                 *port,

@@ -224,9 +224,7 @@ async fn may_read_secrets(
         Ok(Some(refusal)) => return Err(refusal.to_string()),
         Err(e) => {
             warn!(error = %e, "a step's run could not be read as proposed or not");
-            return Err(
-                "the step's run could not be read, so its ((secret.…)) is not read".into(),
-            );
+            return Err("the step's run could not be read, so its ((secret.…)) is not read".into());
         }
     }
     if tenant.is_system() || !(tenant.is_team() || tenant.as_str().starts_with("u-")) {

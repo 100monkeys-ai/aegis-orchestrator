@@ -277,7 +277,7 @@ impl<F: Fn() -> String + Send + Sync> ServiceTokenSource for F {
 /// A run's security token a call is made for: put it in the request's
 /// extensions and [`SealClientLayer`] signs it in as `act_token`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActToken(pub String);
+pub struct ActToken(pub crate::domain::secrets::SensitiveString);
 
 /// The caller's tower layer: see the module documentation.
 #[derive(Clone)]
@@ -334,7 +334,10 @@ pub async fn sign_request(
         .to_bytes();
     let message = grpc_message(&bytes)?;
     let token = layer.token.service_token();
-    let act = parts.extensions.get::<ActToken>().map(|act| act.0.clone());
+    let act = parts
+        .extensions
+        .get::<ActToken>()
+        .map(|act| act.0.expose().to_string());
     let envelope = ServiceEnvelope::sign(
         &layer.key,
         SignedRequest {
@@ -398,7 +401,7 @@ pub struct ServiceAttestRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceAttestResponse {
     /// The service token, `typ` `seal-service+jwt`.
-    pub service_token: String,
+    pub service_token: crate::domain::secrets::SensitiveString,
     pub sub: String,
     pub role: String,
     pub aud: Vec<String>,
@@ -587,7 +590,7 @@ impl ServiceAttest {
             "issued a SEAL service token"
         );
         Ok(ServiceAttestResponse {
-            service_token: token,
+            service_token: token.into(),
             sub: claims.sub,
             role: claims.role,
             aud: request.audiences,

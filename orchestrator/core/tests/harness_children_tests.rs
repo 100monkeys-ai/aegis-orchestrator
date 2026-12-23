@@ -765,7 +765,10 @@ async fn a_child_still_running_after_a_restart_is_taken_up_and_not_run_again() {
     assert_eq!(resumed[0].0, "container-1");
     // Its hour runs from its spawn.
     let left_to_run = resumed[0].1.resources.as_ref().unwrap().timeout.unwrap();
-    assert!(left_to_run <= Duration::from_secs(50 * 60), "{left_to_run:?}");
+    assert!(
+        left_to_run <= Duration::from_secs(50 * 60),
+        "{left_to_run:?}"
+    );
 }
 
 #[tokio::test]
