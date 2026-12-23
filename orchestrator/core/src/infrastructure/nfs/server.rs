@@ -179,6 +179,111 @@ fn fileid_for_path(
     )
 }
 
+/// The fileid of the virtual root, `NFSFileSystem::root_dir`.
+const ROOT_FILEID: fileid3 = 1;
+/// A wire handle: the generation (8 bytes), the fileid (8) and the tag (16).
+const WIRE_HANDLE_LEN: usize = 32;
+
+/// What makes a wire handle unforgeable (zaru ITEM-1481, ADR-036 FileHandle
+/// authorization, DEC-36 CLAUSE-496). nfsserve's default handle is the
+/// server's generation and the fileid alone, and fileids count up from 2, so
+/// any client that had mounted could name every file of every registered
+/// volume. A handle here also carries a tag: HMAC-SHA256, under a key drawn
+/// at each server start, over the generation, the fileid and the handle the
+/// table holds for that fileid (its execution, volume and path), truncated to
+/// 16 bytes. `verify` runs on every operation, since nfsserve converts every
+/// handle a client sends through `fh_to_id`; it refuses a handle it did not
+/// issue, one moved onto another fileid, and one from an earlier start.
+struct HandleSigner {
+    key: [u8; 32],
+    generation: u64,
+}
+
+impl HandleSigner {
+    fn new() -> Self {
+        use rand_core::{OsRng, RngCore};
+        let mut key = [0u8; 32];
+        OsRng.fill_bytes(&mut key);
+        let generation = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or_default();
+        Self { key, generation }
+    }
+
+    /// The tag of `id` at `generation`, bound to the table's handle for it
+    /// (`None` for the virtual root and when the handle cannot be encoded,
+    /// which no issued handle then verifies against).
+    fn tag(&self, generation: u64, id: fileid3, bound: Option<&AegisFileHandle>) -> [u8; 16] {
+        use hmac::{Hmac, Mac};
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&self.key)
+            .expect("HMAC accepts any key length");
+        mac.update(&generation.to_le_bytes());
+        mac.update(&id.to_le_bytes());
+        match bound.map(super::file_handle::encode_file_handle) {
+            Some(Ok(encoded)) => {
+                mac.update(&[1]);
+                mac.update(&encoded);
+            }
+            Some(Err(_)) => mac.update(&[2]),
+            None => mac.update(&[0]),
+        }
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&mac.finalize().into_bytes()[..16]);
+        tag
+    }
+
+    /// The wire handle of `id`, bound to `bound`, the table's handle for it.
+    fn wire_handle(&self, id: fileid3, bound: Option<&AegisFileHandle>) -> nfsserve::nfs::nfs_fh3 {
+        let mut data = Vec::with_capacity(WIRE_HANDLE_LEN);
+        data.extend_from_slice(&self.generation.to_le_bytes());
+        data.extend_from_slice(&id.to_le_bytes());
+        data.extend_from_slice(&self.tag(self.generation, id, bound));
+        nfsserve::nfs::nfs_fh3 { data }
+    }
+
+    /// The fileid a client's wire handle names, when this server start issued
+    /// it for the handle `bound_to` answers for that fileid now.
+    fn verify(
+        &self,
+        data: &[u8],
+        bound_to: impl Fn(fileid3) -> Option<AegisFileHandle>,
+    ) -> Result<fileid3, nfsserve::nfs::nfsstat3> {
+        use nfsserve::nfs::nfsstat3;
+        use subtle::ConstantTimeEq;
+        if data.len() != WIRE_HANDLE_LEN {
+            return Err(nfsstat3::NFS3ERR_BADHANDLE);
+        }
+        let generation = u64::from_le_bytes(data[0..8].try_into().expect("8 bytes"));
+        let id = u64::from_le_bytes(data[8..16].try_into().expect("8 bytes"));
+        match generation.cmp(&self.generation) {
+            std::cmp::Ordering::Less => return Err(nfsstat3::NFS3ERR_STALE),
+            std::cmp::Ordering::Greater => return Err(nfsstat3::NFS3ERR_BADHANDLE),
+            std::cmp::Ordering::Equal => {}
+        }
+        let bound = if id == ROOT_FILEID {
+            None
+        } else {
+            Some(bound_to(id).ok_or(nfsstat3::NFS3ERR_STALE)?)
+        };
+        let expected = self.tag(generation, id, bound.as_ref());
+        if bool::from(expected.as_slice().ct_eq(&data[16..])) {
+            Ok(id)
+        } else {
+            Err(nfsstat3::NFS3ERR_BADHANDLE)
+        }
+    }
+}
+
+/// Whether `requested`, the `/aegis/volumes/{tenant}/{volume}` a LOOKUP
+/// walked, is the registered volume's own `remote_path`, tenant segment
+/// included (zaru ITEM-1481). A registration with no remote path is found
+/// under none.
+fn export_path_is_the_volumes(remote_path: &str, requested: &str) -> bool {
+    let remote_path = remote_path.trim_end_matches('/');
+    !remote_path.is_empty() && remote_path == requested
+}
+
 /// NFS File System Adapter for AegisFSAL
 ///
 /// Maps NFSv3 protocol operations to AegisFSAL domain methods.
@@ -189,6 +294,8 @@ struct AegisFsalAdapter {
     volume_registry: Arc<RwLock<HashMap<VolumeId, NfsVolumeContext>>>,
     /// FileHandle mapping table (fileid3 <-> AegisFileHandle)
     handle_table: Arc<FileHandleTable>,
+    /// Signs and verifies every wire handle (zaru ITEM-1481).
+    signer: HandleSigner,
 }
 
 impl AegisFsalAdapter {
@@ -200,6 +307,7 @@ impl AegisFsalAdapter {
             fsal,
             volume_registry,
             handle_table: Arc::new(FileHandleTable::new()),
+            signer: HandleSigner::new(),
         }
     }
 
@@ -355,6 +463,20 @@ impl NFSFileSystem for AegisFsalAdapter {
         nfsserve::vfs::VFSCapabilities::ReadWrite
     }
 
+    /// A wire handle signed for the handle the table holds for `id` (zaru
+    /// ITEM-1481); nfsserve's default is the generation and the id alone.
+    fn id_to_fh(&self, id: fileid3) -> nfsserve::nfs::nfs_fh3 {
+        let bound = self.handle_table.lookup(id).map(|(handle, _)| handle);
+        self.signer.wire_handle(id, bound.as_ref())
+    }
+
+    /// Every handle a client sends, verified against its tag (zaru ITEM-1481).
+    fn fh_to_id(&self, fh: &nfsserve::nfs::nfs_fh3) -> Result<fileid3, nfsserve::nfs::nfsstat3> {
+        self.signer.verify(&fh.data, |id| {
+            self.handle_table.lookup(id).map(|(handle, _)| handle)
+        })
+    }
+
     async fn lookup(
         &self,
         dirid: fileid3,
@@ -421,6 +543,18 @@ impl NFSFileSystem for AegisFsalAdapter {
 
                     // Retrieve context ensuring it exists
                     let context = self.get_context(volume_id)?;
+
+                    // The tenant segment walked must be the volume's own
+                    // (zaru ITEM-1481): a registered volume is not found
+                    // under another tenant's directory.
+                    let requested = format!("{parent_path}/{name}");
+                    if !export_path_is_the_volumes(&context.remote_path, &requested) {
+                        warn!(
+                            "NFS LOOKUP of volume {} under a path that is not its own: {}",
+                            volume_id, requested
+                        );
+                        return Err(nfsserve::nfs::nfsstat3::NFS3ERR_NOENT);
+                    }
 
                     // Now we have a real volume! Create the proper root handle for it.
                     let child_path = "/".to_string();
@@ -1323,6 +1457,118 @@ mod tests {
             "the same path keeps its fileid"
         );
         assert_eq!(fileid_for_path(&table, None, path, volume), 0);
+    }
+
+    /// zaru ITEM-1481 (ADR-036 FileHandle authorization, DEC-36 CLAUSE-496):
+    /// a wire handle is the server's generation, the fileid, and a tag keyed
+    /// per server start over both and over the handle's execution, volume and
+    /// path. nfsserve's own handle was the generation and the fileid alone,
+    /// and fileids count up from 2, so a client that had mounted could forge
+    /// the handle of any file in any tenant's registered volume.
+    #[test]
+    fn a_forged_wire_handle_is_refused() {
+        use super::{FileHandleTable, HandleSigner};
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::fsal::AegisFileHandle;
+        use crate::domain::volume::VolumeId;
+        use nfsserve::nfs::nfsstat3;
+
+        let table = FileHandleTable::new();
+        let id = table.register(
+            AegisFileHandle::new(
+                ExecutionId(uuid::Uuid::new_v4()),
+                VolumeId::new(),
+                "/secret.txt",
+            ),
+            "/secret.txt".to_string(),
+        );
+        let bound = |id| table.lookup(id).map(|(handle, _)| handle);
+        let signer = HandleSigner::new();
+
+        let issued = signer.wire_handle(id, bound(id).as_ref());
+        assert!(
+            matches!(signer.verify(&issued.data, &bound), Ok(got) if got == id),
+            "the handle the server issued is refused"
+        );
+
+        // nfsserve's own handle for the id: the generation and the id alone.
+        let mut forged = issued.data[..16].to_vec();
+        assert!(matches!(
+            signer.verify(&forged, &bound),
+            Err(nfsstat3::NFS3ERR_BADHANDLE)
+        ));
+        // The right length, with a guessed tag.
+        forged.extend_from_slice(&[0u8; 16]);
+        assert!(matches!(
+            signer.verify(&forged, &bound),
+            Err(nfsstat3::NFS3ERR_BADHANDLE)
+        ));
+        // Another server start's key does not verify here.
+        let elsewhere = HandleSigner::new().wire_handle(id, bound(id).as_ref());
+        assert!(signer.verify(&elsewhere.data, &bound).is_err());
+    }
+
+    /// zaru ITEM-1481: an issued handle's tag does not open another
+    /// execution's file. Moved onto the fileid counted next, which another
+    /// execution's file holds, it is refused; an id the table never issued
+    /// is refused; the virtual root verifies with no binding.
+    #[test]
+    fn an_issued_tag_does_not_open_another_executions_file() {
+        use super::{FileHandleTable, HandleSigner};
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::fsal::AegisFileHandle;
+        use crate::domain::volume::VolumeId;
+        use nfsserve::nfs::nfsstat3;
+
+        let table = FileHandleTable::new();
+        let mine = table.register(
+            AegisFileHandle::new(ExecutionId(uuid::Uuid::new_v4()), VolumeId::new(), "/a"),
+            "/a".to_string(),
+        );
+        let theirs = table.register(
+            AegisFileHandle::new(ExecutionId(uuid::Uuid::new_v4()), VolumeId::new(), "/b"),
+            "/b".to_string(),
+        );
+        let bound = |id| table.lookup(id).map(|(handle, _)| handle);
+        let signer = HandleSigner::new();
+        let issued = signer.wire_handle(mine, bound(mine).as_ref());
+
+        let mut moved = issued.data.clone();
+        moved[8..16].copy_from_slice(&theirs.to_le_bytes());
+        assert!(matches!(
+            signer.verify(&moved, &bound),
+            Err(nfsstat3::NFS3ERR_BADHANDLE)
+        ));
+
+        let mut unknown = issued.data.clone();
+        unknown[8..16].copy_from_slice(&(theirs + 100).to_le_bytes());
+        assert!(signer.verify(&unknown, &bound).is_err());
+
+        let root = signer.wire_handle(1, None);
+        assert!(matches!(signer.verify(&root.data, &bound), Ok(1)));
+    }
+
+    /// zaru ITEM-1481: the `{tenant}` segment of
+    /// `/aegis/volumes/{tenant}/{volume}` must be the volume's own. A LOOKUP
+    /// naming a registered volume under another tenant found it, because the
+    /// segment was never compared.
+    #[test]
+    fn a_volume_is_found_only_under_its_own_tenant() {
+        use super::export_path_is_the_volumes;
+        let volume = uuid::Uuid::new_v4();
+        let remote = format!("/aegis/volumes/tenant-a/{volume}");
+        assert!(export_path_is_the_volumes(
+            &remote,
+            &format!("/aegis/volumes/tenant-a/{volume}")
+        ));
+        assert!(!export_path_is_the_volumes(
+            &remote,
+            &format!("/aegis/volumes/tenant-b/{volume}")
+        ));
+        assert!(!export_path_is_the_volumes(
+            "",
+            &format!("/aegis/volumes/tenant-a/{volume}")
+        ));
     }
 
     #[test]
