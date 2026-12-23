@@ -164,6 +164,11 @@ pub enum StorageEvent {
     FileRead {
         execution_id: Option<ExecutionId>,
         workflow_execution_id: Option<uuid::Uuid>,
+        /// The person whose operation on their own volume this was (AEGIS
+        /// ADR-079 SD2: `AegisFSAL`'s `*_for_user` operations), with both
+        /// execution ids `None`; `None` for an execution's operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
         volume_id: VolumeId,
         path: String,
         offset: u64,
@@ -203,6 +208,11 @@ pub enum StorageEvent {
     DirectoryListed {
         execution_id: Option<ExecutionId>,
         workflow_execution_id: Option<uuid::Uuid>,
+        /// The person whose operation on their own volume this was (AEGIS
+        /// ADR-079 SD2: `AegisFSAL`'s `*_for_user` operations), with both
+        /// execution ids `None`; `None` for an execution's operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
         volume_id: VolumeId,
         path: String,
         entry_count: usize,
@@ -215,6 +225,11 @@ pub enum StorageEvent {
     FileCreated {
         execution_id: Option<ExecutionId>,
         workflow_execution_id: Option<uuid::Uuid>,
+        /// The person whose operation on their own volume this was (AEGIS
+        /// ADR-079 SD2: `AegisFSAL`'s `*_for_user` operations), with both
+        /// execution ids `None`; `None` for an execution's operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
         volume_id: VolumeId,
         path: String,
         created_at: DateTime<Utc>,

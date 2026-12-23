@@ -95,6 +95,10 @@ impl PostgresStorageEventRepository {
                 Ok(StorageEvent::FileRead {
                     execution_id: exec_id,
                     workflow_execution_id,
+                    user_id: details
+                        .get("user_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
                     volume_id,
                     path,
                     offset,
@@ -145,6 +149,10 @@ impl PostgresStorageEventRepository {
                 Ok(StorageEvent::DirectoryListed {
                     execution_id: exec_id,
                     workflow_execution_id,
+                    user_id: details
+                        .get("user_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
                     volume_id,
                     path,
                     entry_count,
@@ -156,6 +164,10 @@ impl PostgresStorageEventRepository {
             "FileCreated" => Ok(StorageEvent::FileCreated {
                 execution_id: exec_id,
                 workflow_execution_id,
+                user_id: details
+                    .get("user_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
                 volume_id,
                 path,
                 created_at: parse_timestamp("timestamp"),
@@ -271,6 +283,7 @@ impl PostgresStorageEventRepository {
                 StorageEvent::FileRead {
                     execution_id,
                     workflow_execution_id,
+                    user_id,
                     volume_id,
                     path,
                     offset,
@@ -286,6 +299,7 @@ impl PostgresStorageEventRepository {
                     *volume_id,
                     path.clone(),
                     serde_json::json!({
+                        "user_id": user_id,
                         "offset": offset,
                         "bytes_read": bytes_read,
                         "duration_ms": duration_ms,
@@ -343,6 +357,7 @@ impl PostgresStorageEventRepository {
                 StorageEvent::DirectoryListed {
                     execution_id,
                     workflow_execution_id,
+                    user_id,
                     volume_id,
                     path,
                     entry_count,
@@ -356,6 +371,7 @@ impl PostgresStorageEventRepository {
                     *volume_id,
                     path.clone(),
                     serde_json::json!({
+                        "user_id": user_id,
                         "entry_count": entry_count,
                         "timestamp": listed_at.to_rfc3339(),
                         "caller_node_id": caller_node_id,
@@ -365,6 +381,7 @@ impl PostgresStorageEventRepository {
                 StorageEvent::FileCreated {
                     execution_id,
                     workflow_execution_id,
+                    user_id,
                     volume_id,
                     path,
                     created_at,
@@ -377,6 +394,7 @@ impl PostgresStorageEventRepository {
                     *volume_id,
                     path.clone(),
                     serde_json::json!({
+                        "user_id": user_id,
                         "timestamp": created_at.to_rfc3339(),
                         "caller_node_id": caller_node_id,
                         "host_node_id": host_node_id,
@@ -486,8 +504,8 @@ impl PostgresStorageEventRepository {
             };
 
         // Insert into database. Exactly one of execution_id,
-        // workflow_execution_id and git_step_id is set (the CHECK of
-        // migration 082).
+        // workflow_execution_id, git_step_id and user_id is set (the CHECK of
+        // migrations 082 and 111).
         // A git step's events name the step, which is no execution of the
         // `executions` table: its id goes to `git_step_id` (migration 082).
         let (execution_id, git_step_id) = if git_step {
@@ -495,15 +513,23 @@ impl PostgresStorageEventRepository {
         } else {
             (execution_id, None)
         };
+        // A person's operation on their own volume (`AegisFSAL`'s
+        // `*_for_user`, ITEM-177) is owned by the person: its user id, kept
+        // in the details, goes to `user_id` (migration 111).
+        let user_id: Option<String> = details
+            .get("user_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         sqlx::query(
             r#"
-            INSERT INTO storage_events (execution_id, workflow_execution_id, git_step_id, volume_id, event_type, path, operation_details)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            INSERT INTO storage_events (execution_id, workflow_execution_id, git_step_id, user_id, volume_id, event_type, path, operation_details)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             "#,
         )
         .bind(execution_id)
         .bind(workflow_execution_id)
         .bind(git_step_id)
+        .bind(user_id)
         .bind(volume_id.0)
         .bind(event_type)
         .bind(path)
@@ -687,6 +713,7 @@ mod tests {
         let wf_event = StorageEvent::FileRead {
             execution_id: None,
             workflow_execution_id: Some(wf_id),
+            user_id: None,
             volume_id: vol_id,
             path: "/workspace/data.txt".to_string(),
             offset: 0,
@@ -713,6 +740,7 @@ mod tests {
         let agent_event = StorageEvent::FileRead {
             execution_id: Some(exec_id),
             workflow_execution_id: None,
+            user_id: None,
             volume_id: vol_id,
             path: "/workspace/data.txt".to_string(),
             offset: 0,

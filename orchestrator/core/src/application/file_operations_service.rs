@@ -253,6 +253,25 @@ impl FileOperationsService {
         }
     }
 
+    /// The answer for `error`, an FSAL failure of a person's operation at
+    /// `routed`: a storage failure is answered by [`Self::storage_failure`],
+    /// any other as the FSAL's own.
+    async fn fsal_failure(
+        &self,
+        requested: &str,
+        routed: &str,
+        expected: Expected,
+        error: FsalError,
+    ) -> FileOperationsError {
+        match error {
+            FsalError::Storage(error) => {
+                self.storage_failure(requested, routed, expected, error)
+                    .await
+            }
+            other => other.into(),
+        }
+    }
+
     pub async fn list_directory(
         &self,
         volume_id: &VolumeId,
@@ -265,29 +284,29 @@ impl FileOperationsService {
             .authorize_for_user(tenant_id, owner, volume_id)
             .await?;
         let full_path = self.sanitize_and_resolve(path, &volume)?;
-        let storage = self.fsal.storage_provider();
 
         // The entry's kind decides a listing of a file, before anything is
         // listed: a provider's listing of a file fails in its own way (the
         // SeaweedFS filer answers the file's content), or, for a file that
-        // is itself JSON, may decode as an empty listing.
-        match storage.stat(&full_path).await {
+        // is itself JSON, may decode as an empty listing. Both go through
+        // the FSAL (ADR-079 SD2; ITEM-177).
+        match self.fsal.getattr_for_user(&volume, path).await {
             Ok(attrs) if attrs.file_type == FileType::File => {
                 return Err(FileOperationsError::NotADirectory(path.to_string()));
             }
             Ok(_) => {}
             Err(e) => {
                 return Err(self
-                    .storage_failure(path, &full_path, Expected::Directory, e)
+                    .fsal_failure(path, &full_path, Expected::Directory, e)
                     .await);
             }
         }
 
-        let entries = match storage.readdir(&full_path).await {
+        let entries = match self.fsal.readdir_for_user(&volume, owner, path).await {
             Ok(entries) => entries,
             Err(e) => {
                 return Err(self
-                    .storage_failure(path, &full_path, Expected::Directory, e)
+                    .fsal_failure(path, &full_path, Expected::Directory, e)
                     .await)
             }
         };
@@ -317,41 +336,25 @@ impl FileOperationsService {
             .await?;
         let full_path = self.sanitize_and_resolve(path, &volume)?;
 
-        let storage = self.fsal.storage_provider();
-
         // The entry's kind decides a read of a directory, before it is
         // opened: a provider may open a directory and read its listing as
-        // the file's content.
-        let attrs = match storage.stat(&full_path).await {
+        // the file's content. Both go through the FSAL (ADR-079 SD2;
+        // ITEM-177).
+        let attrs = match self.fsal.getattr_for_user(&volume, path).await {
             Ok(attrs) if attrs.file_type == FileType::Directory => {
                 return Err(FileOperationsError::IsDirectory(path.to_string()));
             }
             Ok(attrs) => attrs,
-            Err(e) => {
-                return Err(self
-                    .storage_failure(path, &full_path, Expected::File, e)
-                    .await)
-            }
+            Err(e) => return Err(self.fsal_failure(path, &full_path, Expected::File, e).await),
         };
 
-        let handle = match storage.open_file(&full_path, OpenMode::ReadOnly).await {
-            Ok(handle) => handle,
-            Err(e) => {
-                return Err(self
-                    .storage_failure(path, &full_path, Expected::File, e)
-                    .await)
-            }
-        };
-
-        let read = storage.read_at(&handle, 0, attrs.size as usize).await;
-        let _ = storage.close_file(&handle).await;
-        let data = match read {
+        let data = match self
+            .fsal
+            .read_for_user(&volume, owner, path, 0, attrs.size as usize)
+            .await
+        {
             Ok(data) => data,
-            Err(e) => {
-                return Err(self
-                    .storage_failure(path, &full_path, Expected::File, e)
-                    .await)
-            }
+            Err(e) => return Err(self.fsal_failure(path, &full_path, Expected::File, e).await),
         };
 
         let content_type = guess_content_type(path);
@@ -388,14 +391,18 @@ impl FileOperationsService {
             .admit_user_write(&volume, &full_path, data.len() as u64)
             .await?;
 
-        // Ensure parent directory exists
-        if let Some(parent) = std::path::Path::new(&full_path).parent() {
-            let parent_str = parent.to_string_lossy();
-            if !parent_str.is_empty() && parent_str != "/" {
+        // Ensure the parent directory exists, created through the FSAL
+        // (ADR-079 SD2; ITEM-177) only when it is missing.
+        let local = self.sanitize(path)?;
+        if let Some(parent) = std::path::Path::new(&local).parent() {
+            let parent = parent.to_string_lossy();
+            if !parent.is_empty()
+                && parent != "/"
+                && self.fsal.getattr_for_user(&volume, &parent).await.is_err()
+            {
                 let _ = self
                     .fsal
-                    .storage_provider()
-                    .create_directory(&parent_str)
+                    .create_directory_for_user(&volume, owner, &parent)
                     .await;
             }
         }
@@ -492,13 +499,12 @@ impl FileOperationsService {
 
         match self
             .fsal
-            .storage_provider()
-            .create_directory(&full_path)
+            .create_directory_for_user(&volume, owner, path)
             .await
         {
             Ok(()) => Ok(()),
             Err(e) => Err(self
-                .storage_failure(path, &full_path, Expected::NewDirectory, e)
+                .fsal_failure(path, &full_path, Expected::NewDirectory, e)
                 .await),
         }
     }
@@ -547,11 +553,11 @@ impl FileOperationsService {
             .await?;
         let full_path = self.sanitize_and_resolve(path, &volume)?;
 
-        let attrs = match self.fsal.storage_provider().stat(&full_path).await {
+        let attrs = match self.fsal.getattr_for_user(&volume, path).await {
             Ok(attrs) => attrs,
             Err(e) => {
                 return Err(self
-                    .storage_failure(path, &full_path, Expected::Existing, e)
+                    .fsal_failure(path, &full_path, Expected::Existing, e)
                     .await)
             }
         };
@@ -1063,5 +1069,31 @@ mod tests {
         ));
         assert!(!super::stays_under("/aegis/volumes/v10/f", root));
         assert!(!super::stays_under("/../../etc", root));
+    }
+
+    /// AEGIS ADR-079 SD2 (DEC-79 CLAUSE-722; aegis-architecture ITEM-177): a
+    /// person's listing, read, stat and mkdir go through the FSAL's person
+    /// operations, never straight to the storage provider, so each is
+    /// sanitized, served from the write-back queue and recorded as a storage
+    /// event naming the person.
+    #[test]
+    fn a_persons_listings_reads_stats_and_mkdirs_go_through_the_fsal() {
+        let source = include_str!("file_operations_service.rs");
+        for name in [
+            "list_directory",
+            "read_file",
+            "create_directory",
+            "get_attributes",
+        ] {
+            let start = source
+                .find(&format!("pub async fn {name}("))
+                .unwrap_or_else(|| panic!("no `{name}` in FileOperationsService"));
+            let rest = &source[start + 1..];
+            let body = &rest[..rest.find("pub async fn ").unwrap_or(rest.len())];
+            assert!(
+                !body.contains("storage_provider()"),
+                "`{name}` calls the storage provider directly, not the FSAL"
+            );
+        }
     }
 }

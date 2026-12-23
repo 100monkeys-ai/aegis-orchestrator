@@ -68,6 +68,18 @@ impl From<FilesystemPolicy> for FsalAccessPolicy {
 }
 
 impl FsalAccessPolicy {
+    /// The policy a person's operation on their own volume is held to (AEGIS
+    /// ADR-079 SD2; aegis-architecture ITEM-177): the owner reads and writes
+    /// the whole volume. `AegisFSAL::authorize_for_user` has already held the
+    /// volume to its owner, so this narrows nothing; it is named so a
+    /// person's operations pass the same policy check an execution's do.
+    pub fn volume_owner() -> Self {
+        Self {
+            read: vec!["/**".to_string()],
+            write: vec!["/**".to_string()],
+        }
+    }
+
     /// The policy an agent's volume mounted at `mount_point` is registered
     /// with (ADR-036): the paths the agent's manifest declares in
     /// `spec.security.filesystem` that fall in that volume, made
@@ -973,6 +985,209 @@ impl AegisFSAL {
         self.usage.forget(&self.routed_usage_path(volume));
     }
 
+    // ── A person's operations on their own volume (AEGIS ADR-079 SD2) ──────
+    //
+    // `FileOperationsService` performs every file operation through the FSAL
+    // (DEC-79 CLAUSE-722; aegis-architecture ITEM-177). A person's request
+    // carries neither an execution nor a manifest policy, so these take the
+    // volume `authorize_for_user` answered and the person's user id: the path
+    // is sanitized as an execution's is, held to the owner policy over the
+    // whole volume, routed under the volume's own root, served from the
+    // write-back queue where the volume has one, and each emits the storage
+    // event an execution's operation emits, naming the person in `user_id`
+    // with neither execution id set.
+
+    /// A person's path in their own volume: sanitized from the volume's root
+    /// and held to [`FsalAccessPolicy::volume_owner`].
+    fn user_path(&self, path: &str, write: bool) -> Result<String, FsalError> {
+        let canonical = self.path_sanitizer.canonicalize(path, Some("/"))?;
+        let path = canonical.to_string_lossy().replace('\\', "/");
+        let policy = FsalAccessPolicy::volume_owner();
+        if write {
+            self.enforce_write_policy(&policy, &path)?;
+        } else {
+            self.enforce_read_policy(&policy, &path)?;
+        }
+        Ok(path)
+    }
+
+    /// `path` in `volume` under the volume's own root. A person's volume is
+    /// addressed from its root whatever an execution registered it with.
+    fn routed_own_path(&self, volume: &Volume, path: &str) -> String {
+        match &volume.backend {
+            crate::domain::volume::VolumeBackend::SeaweedFS { remote_path, .. } => {
+                format!("{}/{}", remote_path, path.trim_start_matches('/'))
+            }
+            _ => self.routed_storage_path(volume, path),
+        }
+    }
+
+    /// Read `length` bytes at `offset` of the file at `path` in `volume`, a
+    /// person's own volume as [`Self::authorize_for_user`] answered it, as
+    /// [`Self::read`] reads an execution's. Emits `FileRead` naming `user_id`.
+    pub async fn read_for_user(
+        &self,
+        volume: &Volume,
+        user_id: &str,
+        path: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<Vec<u8>, FsalError> {
+        let start = std::time::Instant::now();
+        let path = self.user_path(path, false)?;
+        let full_path = self.routed_own_path(volume, &path);
+
+        let queued = match self.write_back_gate(volume).await? {
+            Some(mut gate) => gate.read(&full_path, offset, length),
+            None => None,
+        };
+        let data = match queued {
+            Some(data) => data,
+            None => {
+                let storage_handle = self
+                    .storage_provider
+                    .open_file(&full_path, OpenMode::ReadOnly)
+                    .await?;
+                let read = self
+                    .storage_provider
+                    .read_at(&storage_handle, offset, length)
+                    .await;
+                let _ = self.storage_provider.close_file(&storage_handle).await;
+                read?
+            }
+        };
+
+        self.event_publisher
+            .publish_storage_event(StorageEvent::FileRead {
+                execution_id: None,
+                workflow_execution_id: None,
+                user_id: Some(user_id.to_string()),
+                volume_id: volume.id,
+                path,
+                offset,
+                bytes_read: data.len() as u64,
+                duration_ms: start.elapsed().as_millis() as u64,
+                read_at: Utc::now(),
+                caller_node_id: None,
+                host_node_id: None,
+            })
+            .await;
+
+        Ok(data)
+    }
+
+    /// The attributes of `path` in a person's own `volume`, as
+    /// [`Self::getattr`] reads an execution's, with storage's own owner (no
+    /// container to squash to). Emits no event, as `getattr` emits none.
+    pub async fn getattr_for_user(
+        &self,
+        volume: &Volume,
+        path: &str,
+    ) -> Result<FileAttributes, FsalError> {
+        let path = self.user_path(path, false)?;
+        let full_path = self.routed_own_path(volume, &path);
+        let queued = match self.write_back_gate(volume).await? {
+            Some(mut gate) => gate.stat(&full_path),
+            None => None,
+        };
+        match queued {
+            Some(attrs) => Ok(attrs?),
+            None => Ok(self.storage_provider.stat(&full_path).await?),
+        }
+    }
+
+    /// List `path` in a person's own `volume`, as [`Self::readdir`] lists an
+    /// execution's. Emits `DirectoryListed` naming `user_id`.
+    pub async fn readdir_for_user(
+        &self,
+        volume: &Volume,
+        user_id: &str,
+        path: &str,
+    ) -> Result<Vec<DirEntry>, FsalError> {
+        let path = self.user_path(path, false)?;
+        let full_path = self.routed_own_path(volume, &path);
+
+        let entries = match self.write_back_gate(volume).await? {
+            Some(mut gate) => match gate.readdir(&full_path) {
+                Some(entries) => entries,
+                None => {
+                    let entries = self.storage_provider.readdir(&full_path).await?;
+                    gate.listed(&full_path, &entries);
+                    entries
+                }
+            },
+            None => self.storage_provider.readdir(&full_path).await?,
+        };
+
+        self.event_publisher
+            .publish_storage_event(StorageEvent::DirectoryListed {
+                execution_id: None,
+                workflow_execution_id: None,
+                user_id: Some(user_id.to_string()),
+                volume_id: volume.id,
+                path,
+                entry_count: entries.len(),
+                listed_at: Utc::now(),
+                caller_node_id: None,
+                host_node_id: None,
+            })
+            .await;
+
+        Ok(entries)
+    }
+
+    /// Create the directory `path` in a person's own `volume`, as
+    /// [`Self::create_directory`] creates an execution's, through the
+    /// write-back queue where the volume has one. Emits `FileCreated` naming
+    /// `user_id`.
+    pub async fn create_directory_for_user(
+        &self,
+        volume: &Volume,
+        user_id: &str,
+        path: &str,
+    ) -> Result<(), FsalError> {
+        let path = self.user_path(path, true)?;
+        let full_path = self.routed_own_path(volume, &path);
+
+        let mut gate = self.write_back_gate(volume).await?;
+        let queued = match gate.as_mut() {
+            Some(gate) => {
+                if let Some((parent, _)) = full_path.rsplit_once('/') {
+                    if !parent.is_empty() {
+                        self.learn_directory(gate, parent).await;
+                    }
+                }
+                gate.try_create_directory(&full_path)
+            }
+            None => false,
+        };
+        if !queued {
+            if let Some(gate) = gate.as_mut() {
+                gate.barrier().await?;
+            }
+            self.storage_provider.create_directory(&full_path).await?;
+            if let Some(gate) = gate.as_mut() {
+                gate.created(&full_path, crate::domain::storage::FileType::Directory);
+            }
+        }
+        drop(gate);
+
+        self.event_publisher
+            .publish_storage_event(StorageEvent::FileCreated {
+                execution_id: None,
+                workflow_execution_id: None,
+                user_id: Some(user_id.to_string()),
+                volume_id: volume.id,
+                path,
+                created_at: Utc::now(),
+                caller_node_id: None,
+                host_node_id: None,
+            })
+            .await;
+
+        Ok(())
+    }
+
     /// Enforce filesystem policy for read operation
     fn enforce_read_policy(&self, policy: &FsalAccessPolicy, path: &str) -> Result<(), FsalError> {
         // Check if path matches any read allowlist pattern
@@ -1157,6 +1372,7 @@ impl AegisFSAL {
             .publish_storage_event(StorageEvent::FileRead {
                 execution_id: handle.execution_id().copied(),
                 workflow_execution_id: handle.workflow_execution_id(),
+                user_id: None,
                 volume_id: handle.volume_id,
                 path: path_str.to_string(),
                 offset,
@@ -1625,6 +1841,7 @@ impl AegisFSAL {
                         Some(execution_id)
                     },
                     workflow_execution_id,
+                    user_id: None,
                     volume_id,
                     path: path_str.to_string(),
                     created_at: Utc::now(),
@@ -1747,6 +1964,7 @@ impl AegisFSAL {
                     Some(execution_id)
                 },
                 workflow_execution_id,
+                user_id: None,
                 volume_id,
                 path: path_str.to_string(),
                 entry_count: entries.len(),
@@ -1838,6 +2056,7 @@ impl AegisFSAL {
                     Some(execution_id)
                 },
                 workflow_execution_id,
+                user_id: None,
                 volume_id,
                 path: path_str.to_string(),
                 created_at: Utc::now(),
@@ -2124,6 +2343,7 @@ impl AegisFSAL {
                     Some(execution_id)
                 },
                 workflow_execution_id,
+                user_id: None,
                 volume_id,
                 path: to_str.to_string(),
                 created_at: Utc::now(),
@@ -2207,6 +2427,7 @@ impl AegisFSAL {
             .publish_storage_event(StorageEvent::FileRead {
                 execution_id: Some(execution_id),
                 workflow_execution_id: None,
+                user_id: None,
                 volume_id,
                 path: path.to_string(),
                 offset,
@@ -4233,5 +4454,130 @@ mod manifest_policy_tests {
             lines.is_empty(),
             "execution.rs registers a `/*` write policy at lines {lines:?}"
         );
+    }
+
+    // ── A person's operations on their own volume (ITEM-177) ───────────────
+
+    /// Every storage event the FSAL publishes, in order.
+    #[derive(Default)]
+    struct CapturingPublisher(parking_lot::Mutex<Vec<StorageEvent>>);
+
+    #[async_trait::async_trait]
+    impl EventPublisher for CapturingPublisher {
+        async fn publish_storage_event(&self, event: StorageEvent) {
+            self.0.lock().push(event);
+        }
+    }
+
+    async fn make_fsal_for_person(
+        vol: &crate::domain::volume::Volume,
+        publisher: Arc<CapturingPublisher>,
+    ) -> AegisFSAL {
+        use parking_lot::RwLock;
+        use std::collections::HashMap;
+
+        let repo = Arc::new(InMemoryVolumeRepository::new());
+        repo.save(vol).await.unwrap();
+
+        AegisFSAL::new(
+            Arc::new(NoopStorage),
+            repo as Arc<dyn crate::domain::repository::VolumeRepository>,
+            Arc::new(RwLock::new(HashMap::new())),
+            publisher,
+        )
+    }
+
+    /// AEGIS ADR-079 SD2 (DEC-79 CLAUSE-722): a person's read, listing and
+    /// mkdir on their own volume go through the FSAL, and each emits the
+    /// storage event an execution's emits, naming the person in `user_id`
+    /// with neither execution id set.
+    #[tokio::test]
+    async fn a_persons_read_listing_and_mkdir_emit_events_naming_the_person() {
+        let vol = make_available_persistent_volume("alice");
+        let publisher = Arc::new(CapturingPublisher::default());
+        let fsal = make_fsal_for_person(&vol, publisher.clone()).await;
+        let volume = fsal
+            .authorize_for_user(&vol.tenant_id, "alice", &vol.id)
+            .await
+            .unwrap();
+
+        fsal.read_for_user(&volume, "alice", "/notes/a.txt", 0, 16)
+            .await
+            .unwrap();
+        fsal.readdir_for_user(&volume, "alice", "/notes")
+            .await
+            .unwrap();
+        fsal.create_directory_for_user(&volume, "alice", "/notes/new")
+            .await
+            .unwrap();
+
+        let events = publisher.0.lock().clone();
+        assert_eq!(events.len(), 3, "{events:?}");
+        for event in &events {
+            let (execution_id, workflow_execution_id, user_id, volume_id) = match event {
+                StorageEvent::FileRead {
+                    execution_id,
+                    workflow_execution_id,
+                    user_id,
+                    volume_id,
+                    ..
+                }
+                | StorageEvent::DirectoryListed {
+                    execution_id,
+                    workflow_execution_id,
+                    user_id,
+                    volume_id,
+                    ..
+                }
+                | StorageEvent::FileCreated {
+                    execution_id,
+                    workflow_execution_id,
+                    user_id,
+                    volume_id,
+                    ..
+                } => (execution_id, workflow_execution_id, user_id, volume_id),
+                other => panic!("a person's operation emitted {other:?}"),
+            };
+            assert_eq!(user_id.as_deref(), Some("alice"), "{event:?}");
+            assert!(
+                execution_id.is_none() && workflow_execution_id.is_none(),
+                "{event:?}"
+            );
+            assert_eq!(*volume_id, vol.id);
+        }
+        assert!(
+            matches!(&events[0], StorageEvent::FileRead { path, .. } if path == "/notes/a.txt"),
+            "{events:?}"
+        );
+        assert!(
+            matches!(&events[1], StorageEvent::DirectoryListed { path, .. } if path == "/notes"),
+            "{events:?}"
+        );
+        assert!(
+            matches!(&events[2], StorageEvent::FileCreated { path, .. } if path == "/notes/new"),
+            "{events:?}"
+        );
+    }
+
+    /// A person's path is sanitized as an execution's is: a traversal is
+    /// refused before storage is reached, and nothing is recorded as read.
+    #[tokio::test]
+    async fn a_persons_traversal_is_refused_and_emits_no_read() {
+        let vol = make_available_persistent_volume("alice");
+        let publisher = Arc::new(CapturingPublisher::default());
+        let fsal = make_fsal_for_person(&vol, publisher.clone()).await;
+        let volume = fsal
+            .authorize_for_user(&vol.tenant_id, "alice", &vol.id)
+            .await
+            .unwrap();
+
+        let refused = fsal
+            .read_for_user(&volume, "alice", "../etc/passwd", 0, 16)
+            .await;
+        assert!(
+            matches!(refused, Err(FsalError::PathSanitization(_))),
+            "{refused:?}"
+        );
+        assert!(publisher.0.lock().is_empty());
     }
 }
