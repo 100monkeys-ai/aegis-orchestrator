@@ -5,7 +5,8 @@
 //!
 //! `.carbon/pipelines/ci.yaml` is `.github/workflows/pipeline.yml`'s checks
 //! translated onto AEGIS: one inline manifest that Carbon Forge dispatches
-//! on every lane, every landing and every cut. These tests read it as the
+//! on every landing and every cut, and on a lane only when asked (`on:
+//! manual`), never on each of its patches. These tests read it as the
 //! two readers that will run it read it:
 //!
 //! - the envelope (`name`, `on`, `concurrency`, `spec`) as Carbon Forge's
@@ -96,8 +97,8 @@ fn the_envelope_is_what_carbon_forge_reads() {
     );
 }
 
-/// Every lane gets a run: no `paths_ignore` on `lane.updated` (the
-/// zaru-fleet coordinator, 2026-12-22, on zaru ITEM-1089).
+/// A lane's patch starts no run: a lane is run when asked, once it is ready
+/// to land (Jeshua, 2026-12-23, zaru ITEM-1341). No trigger has a filter.
 #[test]
 fn every_lane_landing_and_cut_starts_a_run() {
     let on = match key(&ci(), "on") {
@@ -106,12 +107,12 @@ fn every_lane_landing_and_cut_starts_a_run() {
     };
     let mut events: Vec<&str> = on.keys().map(|k| k.as_str().unwrap()).collect();
     events.sort();
-    assert_eq!(events, ["cut.taken", "lane.landed", "lane.updated"]);
+    assert_eq!(events, ["cut.taken", "lane.landed", "manual"]);
     for (event, filters) in &on {
         let filters = filters.as_mapping().cloned().unwrap_or_default();
         assert!(
             filters.is_empty(),
-            "{} filters {:?}: every lane, landing and cut runs ci",
+            "{} filters {:?}: every landing and cut runs ci",
             event.as_str().unwrap(),
             filters
         );

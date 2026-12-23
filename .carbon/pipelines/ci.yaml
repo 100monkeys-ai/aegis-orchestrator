@@ -34,15 +34,15 @@
 #   keycloak  quay.io/keycloak/keycloak 26.8.0    sha256:d79bc4bf…  (AEGIS ADR-128)
 name: ci
 
-# push to main is lane.landed, a version tag is cut.taken, a pull request is
-# lane.updated: the definition is always the trunk's (ADR-0217 D2.3). Every
-# lane runs: no paths_ignore on lane.updated (the zaru-fleet coordinator,
-# 2026-12-22, on zaru ITEM-1089). merge_group is the ordered landing of lanes
-# (ITEM-223): lane.landed runs on what landed.
+# push to main is lane.landed, a version tag is cut.taken. A lane runs this
+# only when asked, once it is ready to land (pipelines.run naming the lane,
+# on: manual), never on each patch (Jeshua, 2026-12-23, zaru ITEM-1341). The
+# definition is always the trunk's (ADR-0217 D2.3). merge_group is the ordered
+# landing of lanes (ITEM-223): lane.landed runs on what landed.
 on:
-  lane.updated: {}
   lane.landed: {}
   cut.taken: {}
+  manual: {}
 
 # A trunk run's group is its revision, which no other run shares, so
 # cancel_in_progress cancels only a lane's earlier run (ADR-0217 D3.10).
