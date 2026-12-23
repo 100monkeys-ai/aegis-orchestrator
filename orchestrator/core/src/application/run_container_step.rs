@@ -118,6 +118,10 @@ pub struct RunContainerStepUseCase {
     /// Where a step's cache and artifacts are kept (AEGIS ADR-050 E7, E8).
     /// Unset: a step runs without them, and that is logged.
     files: std::sync::OnceLock<Arc<crate::application::step_files::StepFilesUseCase>>,
+    /// This node's image store, which says which run built an unpushed
+    /// image (aegis-architecture ITEM-287). Unset: a step naming an image
+    /// only the store holds is refused.
+    local_images: std::sync::OnceLock<Arc<dyn crate::domain::image_build::LocalImages>>,
 }
 
 /// The id a step's volumes are registered and mounted under, its own. The
@@ -891,7 +895,15 @@ impl RunContainerStepUseCase {
             environments: Arc::new(std::sync::OnceLock::new()),
             files: std::sync::OnceLock::new(),
             networks: std::sync::OnceLock::new(),
+            local_images: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Read which run built each unpushed image from `images`, this node's
+    /// store (aegis-architecture ITEM-287). Wired once at startup; a second
+    /// call is ignored.
+    pub fn set_local_images(&self, images: Arc<dyn crate::domain::image_build::LocalImages>) {
+        let _ = self.local_images.set(images);
     }
 
     /// Let a step mount its run's repository (AEGIS ADR-141 F6), registered
@@ -1083,6 +1095,15 @@ impl RunContainerStepUseCase {
                 "a container step names no workflow run, so it has no run network".to_string(),
             ));
         };
+        // aegis-architecture ITEM-287: an image only this node's store holds
+        // runs only for the run whose image.build tagged it there.
+        crate::domain::image_build::admit_local_image(
+            self.local_images.get().map(|images| images.as_ref()),
+            &input.image,
+            run,
+        )
+        .await
+        .map_err(RunContainerStepError::Refused)?;
         // Carbon Forge ADR-0217 D3.9: a state in an environment its run has
         // not entered is refused here, before its place, its mounts and its
         // secrets.

@@ -57,6 +57,88 @@ pub fn admit_build(
     Ok(())
 }
 
+/// The names a run owns its built images under in the build host's store,
+/// `localhost/aegis-run/<run>/` (D6; aegis-architecture ITEM-287).
+pub fn run_image_prefix(run: uuid::Uuid) -> String {
+    format!("localhost/aegis-run/{run}/")
+}
+
+/// Whether `reference` names an image only this node's store holds: a
+/// content address `sha256:<hex>`, an image id or a prefix of one (12 to 64
+/// lowercase hex), which an engine resolves in its own store, or a name a run
+/// owns its build under. A registry reference, by tag or by digest, is not.
+pub fn names_local_image(reference: &str) -> bool {
+    let reference = reference.trim();
+    let lower_hex =
+        |s: &str| !s.is_empty() && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if let Some(id) = reference.strip_prefix("sha256:") {
+        return lower_hex(id);
+    }
+    if (12..=64).contains(&reference.len()) && lower_hex(reference) {
+        return true;
+    }
+    reference.starts_with("localhost/aegis-run/")
+}
+
+/// The sentence a step or service of `run` naming `reference` is refused
+/// with, or `None` when it may use it (aegis-architecture ITEM-287). A run
+/// uses only the unpushed images its own image.build states built: an image
+/// only this node's store holds is admitted when the store's image (its
+/// `tags`, `None` when the store holds none) carries the run's own name. A
+/// registry image is never held to it. A build host's worker also takes
+/// other runs' steps, so without this a run could name another tenant's
+/// unpushed image there (CLAUSE-1003).
+pub fn local_image_refusal(
+    reference: &str,
+    run: uuid::Uuid,
+    tags: Option<&[String]>,
+) -> Option<String> {
+    if !names_local_image(reference) {
+        return None;
+    }
+    let prefix = run_image_prefix(run);
+    if tags.is_some_and(|tags| tags.iter().any(|tag| tag.starts_with(&prefix))) {
+        return None;
+    }
+    Some(format!(
+        "image {reference} names an image in this node's store that this run did not build: a run uses only the unpushed images its own image.build states built"
+    ))
+}
+
+/// This node's image store, as [`admit_local_image`] reads it.
+#[async_trait::async_trait]
+pub trait LocalImages: Send + Sync {
+    /// The tags of the image `reference` resolves to in this node's store;
+    /// `None` when the store holds none.
+    async fn tags_of(&self, reference: &str) -> Result<Option<Vec<String>>, String>;
+}
+
+/// [`local_image_refusal`] against `images`, this node's store. With no
+/// store to read, an image only the store could hold is refused: it fails
+/// closed.
+pub async fn admit_local_image(
+    images: Option<&dyn LocalImages>,
+    reference: &str,
+    run: uuid::Uuid,
+) -> Result<(), String> {
+    if !names_local_image(reference) {
+        return Ok(());
+    }
+    let Some(images) = images else {
+        return Err(format!(
+            "image {reference} names an image in this node's store, and this node cannot tell which run built it"
+        ));
+    };
+    let tags = images
+        .tags_of(reference.trim())
+        .await
+        .map_err(|e| format!("image {reference}: this node's store could not be read: {e}"))?;
+    match local_image_refusal(reference, run, tags.as_deref()) {
+        None => Ok(()),
+        Some(sentence) => Err(sentence),
+    }
+}
+
 /// Whether `reference` names an image by digest: a registry reference
 /// ending `@sha256:<64 hex>`, or a content address on the build host,
 /// `sha256:<64 hex>`, as an earlier state's output is with no binding (D6).

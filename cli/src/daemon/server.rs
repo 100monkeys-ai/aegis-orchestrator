@@ -2789,6 +2789,13 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             step_credential_resolver,
         ),
     );
+    // aegis-architecture ITEM-287: the store that says which run built each
+    // unpushed image a step or a service names.
+    let local_images: Arc<dyn aegis_orchestrator_core::domain::image_build::LocalImages> = Arc::new(
+        aegis_orchestrator_core::infrastructure::image_build::DockerLocalImages::new(
+            docker_for_steps.clone(),
+        ),
+    );
     let step_runner = Arc::new(
         aegis_orchestrator_core::infrastructure::container_step_runner::ContainerStepRunnerImpl::new(
             docker_for_steps,
@@ -2839,6 +2846,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             Arc::new(aegis_orchestrator_core::application::state_services::StatePeers::new()),
         ),
     );
+    state_services.set_local_images(local_images.clone());
     let container_step_runner: Arc<
         dyn aegis_orchestrator_core::domain::runtime::ContainerStepRunner,
     > = step_runner;
@@ -2918,6 +2926,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         )
         .with_step_files(step_files.clone()),
     );
+    run_container_step_use_case.set_local_images(local_images.clone());
     // aegis-architecture ITEM-40 (Q-52): a team's secret values reach only a
     // run its owner or an admin started, or a workload a team manager bound.
     // With no database there are no teams, and no team secret is read.

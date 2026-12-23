@@ -123,6 +123,10 @@ pub struct StateServicesUseCase {
     peers: Arc<StatePeers>,
     ready_within: Duration,
     running: tokio::sync::Mutex<HashMap<(uuid::Uuid, String), Vec<RunningService>>>,
+    /// This node's image store, which says which run built an unpushed
+    /// image (aegis-architecture ITEM-287). Unset: a service naming an image
+    /// only the store holds is refused.
+    local_images: parking_lot::RwLock<Option<Arc<dyn crate::domain::image_build::LocalImages>>>,
 }
 
 impl StateServicesUseCase {
@@ -133,7 +137,14 @@ impl StateServicesUseCase {
             peers,
             ready_within: SERVICES_READY_WITHIN,
             running: tokio::sync::Mutex::new(HashMap::new()),
+            local_images: parking_lot::RwLock::new(None),
         }
+    }
+
+    /// Read which run built each unpushed image from `images`, this node's
+    /// store (aegis-architecture ITEM-287).
+    pub fn set_local_images(&self, images: Arc<dyn crate::domain::image_build::LocalImages>) {
+        *self.local_images.write() = Some(images);
     }
 
     /// The node's run network layer; with none, every service is refused,
@@ -183,6 +194,20 @@ impl StateServicesUseCase {
         let did_not_start = |name: &str, reason: String| {
             format!("service {name} of state {state} did not start: {reason}")
         };
+
+        // aegis-architecture ITEM-287: a service's image that only this
+        // node's store holds starts only for the run that built it, checked
+        // for every service before any starts.
+        let local_images = self.local_images.read().clone();
+        for service in services {
+            crate::domain::image_build::admit_local_image(
+                local_images.as_deref(),
+                &service.image,
+                run,
+            )
+            .await
+            .map_err(|e| did_not_start(&service.name, e))?;
+        }
 
         let mut started: Vec<RunningService> = Vec::new();
         let outcome: Result<(), String> = async {

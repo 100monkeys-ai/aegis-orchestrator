@@ -314,7 +314,10 @@ pub fn run_image_tag(run: uuid::Uuid, state: &StateName) -> String {
             }
         })
         .collect();
-    format!("localhost/aegis-run/{run}/{state}")
+    format!(
+        "{}{state}",
+        crate::domain::image_build::run_image_prefix(run)
+    )
 }
 
 /// `log`'s last [`BUILD_LOG_LIMIT`] bytes, cut at a character boundary.

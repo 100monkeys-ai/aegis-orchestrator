@@ -190,6 +190,36 @@ pub fn context_archive(context_dir: &Path, file: &Path) -> std::io::Result<(Vec<
     Ok((archive.into_inner()?, dockerfile))
 }
 
+/// The node's image store, read for the tags of an image a step or a
+/// service names (aegis-architecture ITEM-287): a run's own build carries
+/// `localhost/aegis-run/<run>/<state>`.
+pub struct DockerLocalImages {
+    docker: Docker,
+}
+
+impl DockerLocalImages {
+    pub fn new(docker: Docker) -> Self {
+        Self { docker }
+    }
+}
+
+#[async_trait]
+impl crate::domain::image_build::LocalImages for DockerLocalImages {
+    async fn tags_of(&self, reference: &str) -> Result<Option<Vec<String>>, String> {
+        match self
+            .docker
+            .inspect_image(reference, None::<InspectImageOptions>)
+            .await
+        {
+            Ok(image) => Ok(Some(image.repo_tags.unwrap_or_default())),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
 /// The node's own container engine, reached through its API socket (D1).
 /// A rootless Podman builds through Buildah inside its user namespace, with
 /// no build daemon of its own.
