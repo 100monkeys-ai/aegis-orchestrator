@@ -816,21 +816,29 @@ impl ToolInvocationService {
         };
 
         match repo.find_by_id_for_tenant(&tenant_id, execution_id).await {
-            Ok(Some(execution)) => Ok(ToolInvocationResult::Direct(serde_json::json!({
-                "tool": "aegis.workflow.executions.get",
-                "execution": {
-                    "execution_id": execution.id.to_string(),
-                    "workflow_id": execution.workflow_id.to_string(),
-                    "status": format!("{:?}", execution.status).to_lowercase(),
-                    "current_state": execution.current_state.as_str(),
-                    "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                    "input": execution.input,
-                    "blackboard": execution.blackboard.data(),
-                    "state_outputs": execution.state_outputs,
-                    "started_at": execution.started_at,
-                    "last_transition_at": execution.last_transition_at,
+            Ok(Some(execution)) => {
+                let mut answer = serde_json::json!({
+                    "tool": "aegis.workflow.executions.get",
+                    "execution": {
+                        "execution_id": execution.id.to_string(),
+                        "workflow_id": execution.workflow_id.to_string(),
+                        "status": format!("{:?}", execution.status).to_lowercase(),
+                        "current_state": execution.current_state.as_str(),
+                        "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                        "input": execution.input,
+                        "blackboard": execution.blackboard.data(),
+                        "state_outputs": execution.state_outputs,
+                        "started_at": execution.started_at,
+                        "last_transition_at": execution.last_transition_at,
+                    }
+                });
+                // The run's own, under `execution`: an `error` beside it is
+                // this call's refusal (zaru ITEM-737).
+                if let Some(reason) = failure_reason(repo.as_ref(), &execution).await {
+                    answer["execution"]["error"] = Value::String(reason);
                 }
-            }))),
+                Ok(ToolInvocationResult::Direct(answer))
+            }
             Ok(None) => Ok(ToolInvocationResult::Direct(serde_json::json!({
                 "tool": "aegis.workflow.executions.get",
                 "error": format!("Workflow execution '{execution_id_str}' not found")
@@ -978,45 +986,8 @@ impl ToolInvocationService {
                         // AEGIS ADR-005 O6 (Q6): a failed run answers why, the
                         // last WorkflowExecutionFailed event's `error` (a step
                         // refused at start says "Execution refused: ...").
-                        if execution.status == crate::domain::execution::ExecutionStatus::Failed {
-                            const PAGE: usize = 500;
-                            let mut offset = 0;
-                            let mut reason: Option<String> = None;
-                            loop {
-                                match repo
-                                    .find_events_by_execution(execution_id, PAGE, offset)
-                                    .await
-                                {
-                                    Ok(events) => {
-                                        for event in &events {
-                                            if event.event_type == "WorkflowExecutionFailed" {
-                                                if let Some(error) = event
-                                                    .payload
-                                                    .get("error")
-                                                    .and_then(Value::as_str)
-                                                {
-                                                    reason = Some(error.to_string());
-                                                }
-                                            }
-                                        }
-                                        if events.len() < PAGE {
-                                            break;
-                                        }
-                                        offset += PAGE;
-                                    }
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            workflow_execution_id = %execution_id_str,
-                                            %error,
-                                            "aegis.workflow.wait: events not read; answering no error"
-                                        );
-                                        break;
-                                    }
-                                }
-                            }
-                            if let Some(reason) = reason {
-                                answer["error"] = Value::String(reason);
-                            }
+                        if let Some(reason) = failure_reason(repo.as_ref(), &execution).await {
+                            answer["error"] = Value::String(reason);
                         }
                         return Ok(ToolInvocationResult::Direct(answer));
                     }
@@ -2655,6 +2626,47 @@ async fn read_workflow_log_page(
     })
 }
 
+/// Why `execution` failed: the `error` of the last WorkflowExecutionFailed
+/// event of its trail. `None` for a run that did not fail, and for one whose
+/// trail holds no reason or could not be read, which is logged.
+async fn failure_reason(
+    repo: &dyn crate::domain::repository::WorkflowExecutionRepository,
+    execution: &crate::domain::workflow::WorkflowExecution,
+) -> Option<String> {
+    if execution.status != crate::domain::execution::ExecutionStatus::Failed {
+        return None;
+    }
+    let mut reason = None;
+    let mut offset = 0;
+    loop {
+        let events = match repo
+            .find_events_by_execution(execution.id, WORKFLOW_LOG_COUNT_PAGE, offset)
+            .await
+        {
+            Ok(events) => events,
+            Err(error) => {
+                tracing::warn!(
+                    workflow_execution_id = %execution.id,
+                    %error,
+                    "a failed run's events were not read; its reason may be missing"
+                );
+                return reason;
+            }
+        };
+        let mut errors = events
+            .iter()
+            .filter(|event| event.event_type == "WorkflowExecutionFailed")
+            .filter_map(|event| event.payload.get("error").and_then(Value::as_str));
+        if let Some(error) = errors.next_back() {
+            reason = Some(error.to_string());
+        }
+        if events.len() < WORKFLOW_LOG_COUNT_PAGE {
+            return reason;
+        }
+        offset += WORKFLOW_LOG_COUNT_PAGE;
+    }
+}
+
 /// `aegis.workflow.run`'s refusal: its code and sentence.
 fn run_refusal(code: &str, sentence: String) -> ToolInvocationResult {
     ToolInvocationResult::Direct(serde_json::json!({
@@ -2753,10 +2765,14 @@ mod workflow_log_page_tests {
 
     /// A run's event trail of `events` events, sequences 1 to `events`; the
     /// repository pages it as the Postgres query does.
-    struct Trail(Vec<WorkflowExecutionEventRecord>);
+    /// The run itself is the second field, for a test that reads it.
+    pub(super) struct Trail(
+        pub(super) Vec<WorkflowExecutionEventRecord>,
+        pub(super) Option<WorkflowExecution>,
+    );
 
     impl Trail {
-        fn of(events: i64) -> Self {
+        pub(super) fn of(events: i64) -> Self {
             Self(
                 (1..=events)
                     .map(|sequence| WorkflowExecutionEventRecord {
@@ -2768,6 +2784,7 @@ mod workflow_log_page_tests {
                         recorded_at: chrono::Utc::now(),
                     })
                     .collect(),
+                None,
             )
         }
     }
@@ -2803,7 +2820,7 @@ mod workflow_log_page_tests {
             _: &TenantId,
             _: ExecutionId,
         ) -> Result<Option<WorkflowExecution>, RepositoryError> {
-            unreachable!("not read by the logs page")
+            Ok(self.1.clone())
         }
         async fn find_active_for_tenant(
             &self,
@@ -2955,7 +2972,7 @@ mod workflow_run_tests {
     use crate::domain::iam::{IdentityKind, TenantScope, UserIdentity, ZaruTier};
     use crate::domain::node_config::GoalsConfig;
     use crate::domain::security_context::SecurityContext;
-    use crate::domain::workflow::StateKind;
+    use crate::domain::workflow::{StateKind, WorkflowExecution};
     use crate::infrastructure::event_bus::DomainEvent;
     use crate::infrastructure::repositories::postgres_goal::InMemoryGoalRepository;
     use crate::infrastructure::repositories::{
@@ -3487,6 +3504,47 @@ mod workflow_run_tests {
         );
         let goal_row = h.goals.find_goal(goal).await.unwrap().unwrap();
         assert_eq!(goal_row.state, GoalState::Cancelled);
+    }
+
+    /// zaru ITEM-737: a failed run's status answers why it failed, wherever
+    /// in its trail the reason is, and any other run's answers no error.
+    /// Carbon Forge records its pipeline runs from this answer.
+    #[tokio::test]
+    async fn a_failed_runs_status_answers_why_it_failed() {
+        use super::workflow_log_page_tests::Trail;
+        use crate::domain::execution::ExecutionStatus;
+
+        let workflow = WorkflowParser::parse_yaml(TRANSCRIBE_AUDIO).unwrap();
+        let why = "State TEST failed: the step exited 1";
+        for (status, answered) in [
+            (ExecutionStatus::Failed, json!(why)),
+            (ExecutionStatus::Completed, Value::Null),
+        ] {
+            let mut run = WorkflowExecution::new(
+                &workflow,
+                ExecutionId::new(),
+                json!({}),
+                "zaru-free".to_string(),
+            );
+            run.status = status;
+            let id = run.id.to_string();
+            let mut trail = Trail::of(501);
+            trail.0[500].event_type = "WorkflowExecutionFailed".to_string();
+            trail.0[500].payload = json!({ "error": why });
+            trail.1 = Some(run);
+            let service = harness()
+                .service
+                .with_workflow_execution_repo(Arc::new(trail));
+
+            let mut args = json!({ "execution_id": id });
+            let answer = service
+                .invoke_aegis_workflow_status_tool(&mut args, &scope(OWNER))
+                .await
+                .unwrap();
+            let answer = direct(answer);
+            assert_eq!(answer["execution"]["error"], answered, "{answer}");
+            assert!(answer.get("error").is_none(), "{answer}");
+        }
     }
 
     /// S7a: `audio_path` left out, with exactly one attachment, names that
