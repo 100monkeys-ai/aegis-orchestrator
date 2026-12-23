@@ -140,6 +140,30 @@ async fn on_rootless_podman_a_run_container_cannot_reach_the_internet_directly()
     .await;
 }
 
+/// D7: a run's container asks the network layer for names. Podman's own name
+/// server on the network would ask in its place, from an address of its own.
+#[tokio::test]
+async fn on_rootless_podman_a_run_network_has_no_name_server_of_podmans_own() {
+    let test = "on_rootless_podman_a_run_network_has_no_name_server_of_podmans_own";
+    let Some(engine) = Runtime::Podman.engine(test) else {
+        return;
+    };
+    let socket = std::env::var("AEGIS_TEST_PODMAN_SOCKET").unwrap();
+    let provider = EngineRunNetworkProvider::new(engine).with_podman_api(Some(socket.into()));
+    let network = provider
+        .create(uuid::Uuid::new_v4(), RunNetworkKind::Steps, None)
+        .await
+        .unwrap_or_else(|e| panic!("{test}: the run network was not created: {e}"));
+    let out = Command::new("podman")
+        .args(["network", "inspect", &network.name])
+        .output()
+        .unwrap();
+    provider.destroy(&network).await.ok();
+    let said: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(said[0]["dns_enabled"], false, "{said}");
+    assert_eq!(said[0]["internal"], true, "{said}");
+}
+
 /// D8: a tenant container is on its run's network alone, never the host's,
 /// not privileged, with every capability dropped and no new privileges.
 #[test]

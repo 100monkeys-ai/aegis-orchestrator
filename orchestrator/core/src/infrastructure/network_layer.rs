@@ -3,6 +3,7 @@
 pub mod dns;
 pub mod forwarder;
 pub mod nal;
+mod podman_api;
 pub mod proxy_protocol;
 pub mod run;
 pub mod steps;
@@ -20,6 +21,7 @@ use bollard::models::{
 use bollard::Docker;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 
 /// The label a run network carries: the execution it belongs to.
 pub const RUN_NETWORK_EXECUTION_LABEL: &str = "aegis.ai/execution";
@@ -33,11 +35,24 @@ pub const RUN_NETWORK_KIND_LABEL: &str = "aegis.ai/run-network";
 /// NAT, so a container on it has no route off the host. IPv6 is off.
 pub struct EngineRunNetworkProvider {
     docker: Docker,
+    podman_socket: Option<PathBuf>,
 }
 
 impl EngineRunNetworkProvider {
     pub fn new(docker: Docker) -> Self {
-        Self { docker }
+        Self {
+            docker,
+            podman_socket: None,
+        }
+    }
+
+    /// Ask the engine at `socket` for a run's networks through Podman's own
+    /// API first, so that a container on one asks the network layer itself
+    /// for names. Docker, which has no such API, is asked as before; so is
+    /// every engine when `socket` is `None`.
+    pub fn with_podman_api(mut self, socket: Option<PathBuf>) -> Self {
+        self.podman_socket = socket;
+        self
     }
 }
 
@@ -51,6 +66,16 @@ impl RunNetworkProvider for EngineRunNetworkProvider {
     ) -> Result<RunNetwork, RunNetworkError> {
         let request = network_request(execution_id, kind, subnet);
         let name = request.name.clone();
+        if let Some(socket) = &self.podman_socket {
+            if podman_api::create_network(socket, &request).await? {
+                return Ok(RunNetwork {
+                    name,
+                    execution_id,
+                    kind,
+                    subnet,
+                });
+            }
+        }
         match self.docker.create_network(request).await {
             // Podman's compatible API answers a create with `"Warning": null`,
             // which the Docker API's response type cannot read. bollard reads

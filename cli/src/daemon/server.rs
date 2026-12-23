@@ -2964,6 +2964,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         config.spec.security_contexts.as_ref(),
         connect_container_runtime(config.spec.runtime.container_socket_path.as_deref())
             .context("Failed to connect container runtime for the run network layer")?,
+        config.spec.runtime.container_socket_path.as_deref(),
         db_pool.as_ref(),
         workflow_execution_repo.clone(),
         workflow_repo.clone(),

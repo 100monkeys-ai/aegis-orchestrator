@@ -171,10 +171,12 @@ async fn report_unknown_grant_contexts(
     Ok(())
 }
 
-/// The node's run network layer, from `config`.
+/// The node's run network layer, from `config`, on the engine `docker` asks.
+/// `engine_socket` is that engine's Unix socket, where the node names one.
 pub async fn run_network_layer(
     config: &NetworkLayerConfig,
     docker: Docker,
+    engine_socket: Option<&str>,
 ) -> Result<Arc<RunNetworkLayer>> {
     let pool = SubnetPool::new(
         Subnet::parse(&config.subnet_pool)
@@ -201,7 +203,11 @@ pub async fn run_network_layer(
         ),
     };
     Ok(Arc::new(RunNetworkLayer::new(
-        Arc::new(EngineRunNetworkProvider::new(docker)),
+        Arc::new(
+            EngineRunNetworkProvider::new(docker).with_podman_api(
+                engine_socket.map(|path| path.strip_prefix("unix://").unwrap_or(path).into()),
+            ),
+        ),
         sidecars,
         attachment,
         pool,
@@ -220,6 +226,7 @@ pub async fn wire(
     config: Option<&NetworkLayerConfig>,
     contexts: Option<&Vec<SecurityContextDefinition>>,
     docker: Docker,
+    engine_socket: Option<&str>,
     db: Option<&PgPool>,
     executions: Arc<dyn WorkflowExecutionRepository>,
     workflows: Arc<dyn WorkflowRepository>,
@@ -236,7 +243,7 @@ pub async fn wire(
         );
         return Ok(Arc::new(NoStepNetworks));
     };
-    let layer = run_network_layer(config, docker).await?;
+    let layer = run_network_layer(config, docker, engine_socket).await?;
     // zaru ITEM-1946: the networks of runs the last process did not end are
     // on the engine still, so none of their subnets is given to another run.
     match layer.claim_left().await {
