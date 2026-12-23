@@ -68,6 +68,28 @@ where
     }
 }
 
+/// What is said of a pull the registry or the engine refused: its own words,
+/// then what to do about them.
+fn pull_failed_message(image: &str, cause: &str) -> String {
+    let words = cause.to_lowercase();
+    let says = |any: &[&str]| any.iter().any(|word| words.contains(word));
+    // A registry answers a private image it does not show with a refusal, so
+    // the refusal is read first and names both.
+    let act = if says(&["unauthorized", "denied", "authentication required"]) {
+        "The registry refused it: check that the image exists there, and check the credential it \
+         is pulled with"
+    } else if says(&["not found", "manifest unknown", "no such image"]) {
+        "The registry has no such image. Check its name, tag and digest"
+    } else {
+        "Run it again; if it fails again, an operator of AEGIS checks the connection of the node \
+         it ran on to the registry"
+    };
+    format!(
+        "Failed to pull image {image}: {}. {act}",
+        cause.trim_end_matches('.')
+    )
+}
+
 // ── CredentialResolver ────────────────────────────────────────────────────────
 
 /// Resolves registry credentials for a given image reference.
@@ -270,17 +292,10 @@ impl DockerImageManager for StandardDockerImageManager {
                         }
                     }
                     Err(e) => {
-                        let error_msg = format!(
-                            "Failed to pull image {image_owned}: {e}\n\n\
-                             Common causes:\n\
-                             - Docker daemon not responding (connection issue)\n\
-                             - No internet connectivity to Docker Hub\n\
-                             - Image name is incorrect or doesn't exist\n\
-                             - Corporate proxy/firewall blocking Docker Hub\n\
-                             - Registry authentication required\n\n\
-                             Try manually: docker pull {image_owned}"
-                        );
-                        return Err(RuntimeError::SpawnFailed(error_msg));
+                        return Err(RuntimeError::SpawnFailed(pull_failed_message(
+                            &image_owned,
+                            &e.to_string(),
+                        )));
                     }
                 }
             }
@@ -320,6 +335,31 @@ impl DockerImageManager for StandardDockerImageManager {
 mod tests {
     use super::*;
     use std::future::pending;
+
+    /// A failed pull tells the reader what to do about that failure, not a
+    /// list of guesses about another registry.
+    #[test]
+    fn a_failed_pull_says_what_to_do() {
+        let image = "ghcr.io/acme/node@sha256:0";
+        for (cause, act) in [
+            (
+                "unauthorized: authentication required",
+                "check the credential",
+            ),
+            ("denied: requested access is denied", "check the credential"),
+            ("manifest unknown", "Check its name, tag and digest"),
+            ("no such image: not found", "Check its name, tag and digest"),
+            ("connection reset by peer", "Run it again"),
+        ] {
+            let said = pull_failed_message(image, cause);
+            assert!(
+                said.starts_with(&format!("Failed to pull image {image}: {cause}. ")),
+                "{said}"
+            );
+            assert!(said.contains(act), "{cause}: {said}");
+            assert!(!said.contains("Docker Hub"), "{said}");
+        }
+    }
 
     #[tokio::test]
     async fn run_pull_with_timeout_returns_ok_when_future_completes() {

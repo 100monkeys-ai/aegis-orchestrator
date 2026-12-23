@@ -46,7 +46,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::time::{timeout, Duration};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 // 1 MiB cap per stream (stdout/stderr) to prevent runaway output from flooding memory.
 const STREAM_BYTES_CAP: usize = 1_048_576;
@@ -422,6 +422,33 @@ pub(crate) struct ListedContainer {
     pub ended_at: Option<chrono::DateTime<Utc>>,
 }
 
+/// Why a step's volume that its run does not hold was not mounted.
+const NO_SUCH_VOLUME: &str = "its run has no such volume. A step names its run's tree, \
+     repository or attachments, its workspace, or a volume of spec.storage.shared_volumes";
+
+/// Why the node did not mount a step's volume: `cause`, and what to do.
+fn node_did_not_mount(cause: &str) -> String {
+    format!(
+        "{}. Run it again; if it fails again, an operator of AEGIS checks the FUSE daemon of \
+         the node it ran on",
+        cause.trim_end_matches('.')
+    )
+}
+
+/// What a step's reader is told of an image that was not pulled.
+fn pull_failure(error: &crate::domain::runtime::RuntimeError) -> String {
+    use crate::domain::runtime::RuntimeError;
+    match error {
+        RuntimeError::ImagePullTimeout { timeout_secs, .. } => format!(
+            "it was not pulled within {timeout_secs} s. Run it again; if it takes too long \
+             again, use a smaller image, or an operator of AEGIS checks the connection of the \
+             node it ran on to the registry"
+        ),
+        RuntimeError::SpawnFailed(message) => message.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// Whether `container` is a step container whose runner is gone: its name
 /// starts with `prefix`, it is not running, and it stopped (or, never
 /// started, was created) before `cutoff`. A running one is left: it may be
@@ -606,7 +633,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         {
             let error = ContainerStepError::ImagePullFailed {
                 image: config.image.clone(),
-                error: e.to_string(),
+                error: pull_failure(&e),
             };
             self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
             return Err(error);
@@ -770,11 +797,8 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                         let volume_id = match uuid::Uuid::parse_str(&vm.name) {
                             Ok(uuid) => VolumeId(uuid),
                             Err(_) => {
-                                warn!(
-                                    volume_name = %vm.name,
-                                    "Cannot parse volume name as UUID — skipping gRPC FUSE mount"
-                                );
-                                continue;
+                                self.unmount_remote(&grpc_mounted_volumes).await;
+                                return Err(self.mount_failed(&config, vm, NO_SUCH_VOLUME));
                             }
                         };
 
@@ -785,11 +809,8 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                         ) {
                             Some(ctx) => ctx,
                             None => {
-                                warn!(
-                                    volume_name = %vm.name,
-                                    "Volume not found in registry — skipping gRPC FUSE mount"
-                                );
-                                continue;
+                                self.unmount_remote(&grpc_mounted_volumes).await;
+                                return Err(self.mount_failed(&config, vm, NO_SUCH_VOLUME));
                             }
                         };
 
@@ -817,11 +838,16 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                         match tokio::time::timeout(FUSE_GRPC_TIMEOUT, client.mount(grpc_req)).await
                         {
                             Err(_elapsed) => {
-                                warn!(
-                                    volume_name = %vm.name,
-                                    timeout_secs = FUSE_GRPC_TIMEOUT.as_secs(),
-                                    "gRPC FUSE mount timed out — volume will not be available"
-                                );
+                                // The daemon may still finish it, so it is
+                                // unmounted with the others.
+                                grpc_mounted_volumes
+                                    .push((mounts.0.to_string(), volume_id.0.to_string()));
+                                self.unmount_remote(&grpc_mounted_volumes).await;
+                                let why = node_did_not_mount(&format!(
+                                    "the node did not mount it within {} s",
+                                    FUSE_GRPC_TIMEOUT.as_secs()
+                                ));
+                                return Err(self.mount_failed(&config, vm, &why));
                             }
                             Ok(mount_result) => match mount_result {
                                 Ok(resp) => {
@@ -845,11 +871,9 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                                     });
                                 }
                                 Err(e) => {
-                                    warn!(
-                                        error = %e,
-                                        volume_name = %vm.name,
-                                        "gRPC FUSE mount failed — volume will not be available"
-                                    );
+                                    self.unmount_remote(&grpc_mounted_volumes).await;
+                                    let why = node_did_not_mount(e.message());
+                                    return Err(self.mount_failed(&config, vm, &why));
                                 }
                             },
                         }
@@ -871,29 +895,30 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                     // We collect (handle, mount) pairs so the FuseMountHandle values
                     // are kept alive until the container exits. Dropping a handle
                     // triggers an unmount, so they must outlive the container.
-                    let fuse_pairs: Vec<(
+                    // The first volume that does not mount ends the step; the
+                    // handles before it are dropped, and so unmounted.
+                    type MountedVolume = (
                         crate::infrastructure::fuse::daemon::FuseMountHandle,
                         Mount,
-                    )> = config
+                    );
+                    let mounted: Result<Vec<MountedVolume>, (usize, String)> = config
                         .volumes
                         .iter()
-                        .filter_map(|vm| {
+                        .enumerate()
+                        .map(|(index, vm)| -> Result<MountedVolume, (usize, String)> {
                             let volume_id = match uuid::Uuid::parse_str(&vm.name) {
                                 Ok(uuid) => VolumeId(uuid),
-                                Err(_) => {
-                                    warn!(
-                                        volume_name = %vm.name,
-                                        "Cannot parse volume name as UUID — skipping FUSE mount"
-                                    );
-                                    return None;
-                                }
+                                Err(_) => return Err((index, NO_SUCH_VOLUME.to_string())),
                             };
 
-                            let existing_ctx = self.volume_registry.registration_for_step(
-                                volume_id,
-                                mounts,
-                                config.workflow_execution_id,
-                            )?;
+                            let existing_ctx = self
+                                .volume_registry
+                                .registration_for_step(
+                                    volume_id,
+                                    mounts,
+                                    config.workflow_execution_id,
+                                )
+                                .ok_or_else(|| (index, NO_SUCH_VOLUME.to_string()))?;
                             let policy = FsalAccessPolicy::for_step_volume(vm.read_only);
 
                             let mountpoint_path =
@@ -931,7 +956,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                                         "Configured FUSE bind mount for container step"
                                     );
 
-                                    Some((
+                                    Ok((
                                         handle,
                                         Mount {
                                             target: Some(vm.mount_path.clone()),
@@ -942,17 +967,16 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                                         },
                                     ))
                                 }
-                                Err(e) => {
-                                    warn!(
-                                        error = %e,
-                                        volume_name = %vm.name,
-                                        "FUSE mount failed — volume will not be available"
-                                    );
-                                    None
-                                }
+                                Err(e) => Err((index, node_did_not_mount(&e.to_string()))),
                             }
                         })
                         .collect();
+                    let fuse_pairs = match mounted {
+                        Ok(pairs) => pairs,
+                        Err((index, why)) => {
+                            return Err(self.mount_failed(&config, &config.volumes[index], &why));
+                        }
+                    };
 
                     // Split into handles (kept alive) and mounts (passed to Docker).
                     let (fuse_handles, mounts): (Vec<_>, Vec<_>) = fuse_pairs.into_iter().unzip();
@@ -1358,6 +1382,35 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
 }
 
 impl ContainerStepRunnerImpl {
+    /// The failure of a step whose `volume` was not mounted, logged and
+    /// published: the step is not run without it, for its command would fail
+    /// as if the volume were empty (zaru ITEM-1341).
+    fn mount_failed(
+        &self,
+        config: &ContainerStepConfig,
+        volume: &ContainerVolumeMount,
+        why: &str,
+    ) -> ContainerStepError {
+        let failure = ContainerStepError::VolumeMountFailed {
+            volume: volume.name.clone(),
+            error: format!(
+                "{} is not there, so the step was not run: {}",
+                volume.mount_path,
+                why.trim_end_matches('.')
+            ),
+        };
+        error!(
+            execution_id = %config.execution_id,
+            step_name = %config.name,
+            volume_name = %volume.name,
+            mount_path = %volume.mount_path,
+            error = %failure,
+            "a step's volume was not mounted; the step is not run"
+        );
+        self.publish_failed_event(config, Self::failure_reason_for_error(&failure));
+        failure
+    }
+
     /// Unmount each `(execution, volume)` the host's FUSE daemon mounted for
     /// a step: the mounts live in that daemon, so nothing here drops them.
     async fn unmount_remote(&self, mounted: &[(String, String)]) {
@@ -2384,6 +2437,279 @@ mod tests {
             }
         });
         socket
+    }
+
+    /// A container engine stand-in that has every image and records each
+    /// container it is asked to create.
+    async fn recording_engine(
+        socket: std::path::PathBuf,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        use axum::http::{Method, StatusCode, Uri};
+        let creates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = creates.clone();
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let seen = seen.clone();
+            async move {
+                let path = uri.path().to_string();
+                if method == Method::GET && path.contains("/images/") {
+                    return (
+                        StatusCode::OK,
+                        r#"{"Id":"sha256:0","Config":{"User":""}}"#.to_string(),
+                    );
+                }
+                if path.ends_with("/containers/create") {
+                    seen.lock().unwrap().push(path);
+                }
+                (
+                    StatusCode::NOT_FOUND,
+                    r#"{"message":"not in the stand-in"}"#.to_string(),
+                )
+            }
+        });
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        creates
+    }
+
+    /// A FUSE daemon stand-in: mounts every volume but `failing` and records
+    /// each unmount.
+    struct FailingFuseDaemon {
+        failing: String,
+        unmounts: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::infrastructure::aegis_runtime_proto::fuse_mount_service_server::FuseMountService
+        for FailingFuseDaemon
+    {
+        async fn mount(
+            &self,
+            request: tonic::Request<crate::infrastructure::aegis_runtime_proto::FuseMountRequest>,
+        ) -> Result<
+            tonic::Response<crate::infrastructure::aegis_runtime_proto::FuseMountResponse>,
+            tonic::Status,
+        > {
+            let req = request.into_inner();
+            if req.volume_id == self.failing {
+                return Err(tonic::Status::internal(
+                    "fusermount3: failed to access mountpoint",
+                ));
+            }
+            Ok(tonic::Response::new(
+                crate::infrastructure::aegis_runtime_proto::FuseMountResponse {
+                    mountpoint: format!("/tmp/aegis-fuse-mounts/{}", req.volume_id),
+                },
+            ))
+        }
+
+        async fn unmount(
+            &self,
+            request: tonic::Request<crate::infrastructure::aegis_runtime_proto::FuseUnmountRequest>,
+        ) -> Result<
+            tonic::Response<crate::infrastructure::aegis_runtime_proto::FuseUnmountResponse>,
+            tonic::Status,
+        > {
+            let req = request.into_inner();
+            self.unmounts
+                .lock()
+                .unwrap()
+                .push((req.execution_id, req.volume_id));
+            Ok(tonic::Response::new(
+                crate::infrastructure::aegis_runtime_proto::FuseUnmountResponse { unmounted: true },
+            ))
+        }
+
+        async fn health(
+            &self,
+            _request: tonic::Request<crate::infrastructure::aegis_runtime_proto::FuseHealthRequest>,
+        ) -> Result<
+            tonic::Response<crate::infrastructure::aegis_runtime_proto::FuseHealthResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("not in the stand-in"))
+        }
+    }
+
+    /// A step whose volume did not mount ran without it: the mount's failure
+    /// was only a warning in the node's log, and the step's `cp /workspace/.`
+    /// failed as if its tree were missing (zaru ITEM-1341). It now fails
+    /// before any container, says which path is not there, why and what to
+    /// do, and unmounts what it had mounted. So does one that names a volume
+    /// its run does not have.
+    #[tokio::test]
+    async fn a_step_whose_volume_did_not_mount_is_not_run_and_says_so() {
+        use super::ContainerStepRunnerImpl;
+        use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::fsal::FsalAccessPolicy;
+        use crate::domain::runtime::{
+            ContainerStepConfig, ContainerStepError, ContainerStepRunner, ContainerVolumeMount,
+        };
+        use crate::domain::shared_kernel::ImagePullPolicy;
+        use crate::domain::volume::VolumeId;
+        use crate::domain::workflow::StateName;
+        use crate::infrastructure::aegis_runtime_proto::fuse_mount_service_client::FuseMountServiceClient;
+        use crate::infrastructure::aegis_runtime_proto::fuse_mount_service_server::FuseMountServiceServer;
+        use crate::infrastructure::event_bus::EventBus;
+        use crate::infrastructure::image_manager::{
+            NodeConfigCredentialResolver, StandardDockerImageManager,
+        };
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let creates = recording_engine(socket.clone()).await;
+        let docker = bollard::Docker::connect_with_unix(
+            socket.to_str().expect("a UTF-8 socket path"),
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("a client on the engine socket");
+
+        let mounted = VolumeId::new();
+        let failing = VolumeId::new();
+        let unmounts = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daemon = listener.local_addr().unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(FuseMountServiceServer::new(FailingFuseDaemon {
+                    failing: failing.0.to_string(),
+                    unmounts: unmounts.clone(),
+                }))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+
+        let bus = Arc::new(EventBus::new(64));
+        let mut events = bus.subscribe();
+        let registry = Arc::new(NfsVolumeRegistry::new());
+        let execution_id = ExecutionId::new();
+        for volume_id in [mounted, failing] {
+            registry.register(VolumeRegistration {
+                volume_id,
+                execution_id,
+                workflow_execution_id: None,
+                run_repository: None,
+                container_uid: 1000,
+                container_gid: 1000,
+                policy: FsalAccessPolicy::for_step_volume(true),
+                mount_point: std::path::PathBuf::from("/workspace"),
+                remote_path: format!("/volumes/{}", volume_id.0),
+            });
+        }
+        let runner = ContainerStepRunnerImpl::new(
+            docker.clone(),
+            Arc::new(StandardDockerImageManager::new(
+                docker,
+                Arc::new(NodeConfigCredentialResolver::new(vec![])),
+            )),
+            ContainerStepRunnerConfig {
+                network_mode: None,
+                fuse_daemon: None,
+                fuse_mount_prefix: "/tmp/aegis-fuse-mounts".to_string(),
+                fuse_mount_client: Some(
+                    FuseMountServiceClient::connect(format!("http://{daemon}"))
+                        .await
+                        .unwrap(),
+                ),
+            },
+            bus.clone(),
+            Arc::new(SecretsManager::from_store(
+                Arc::new(TestSecretStore::new()),
+                bus.clone(),
+            )),
+            registry,
+            None,
+        );
+        let step = |volumes: Vec<(String, &str)>| ContainerStepConfig {
+            name: "lint".to_string(),
+            image: "node:24-slim".to_string(),
+            image_pull_policy: ImagePullPolicy::IfNotPresent,
+            entrypoint: None,
+            command: vec!["true".to_string()],
+            stdin: None,
+            env: HashMap::new(),
+            workdir: None,
+            volumes: volumes
+                .into_iter()
+                .map(|(name, mount_path)| ContainerVolumeMount {
+                    name,
+                    mount_path: mount_path.to_string(),
+                    read_only: true,
+                })
+                .collect(),
+            resources: None,
+            registry_credentials: None,
+            tenant_id: None,
+            execution_id,
+            state_name: StateName::new("LINT").unwrap(),
+            read_only_root_filesystem: false,
+            run_as_user: None,
+            network_mode: None,
+            run_endpoint: None,
+            workflow_execution_id: None,
+            files: Vec::new(),
+            restore: Vec::new(),
+            collect: Vec::new(),
+        };
+
+        let stranger = VolumeId::new().0.to_string();
+        let cases = [
+            (failing.0.to_string(), "failed to access mountpoint"),
+            ("no-such-volume".to_string(), "its run has no such volume"),
+            (stranger, "its run has no such volume"),
+        ];
+        for (name, why) in cases {
+            unmounts.lock().unwrap().clear();
+            let result = runner
+                .run_step(step(vec![
+                    (mounted.0.to_string(), "/cache"),
+                    (name.clone(), "/workspace"),
+                ]))
+                .await;
+            match result {
+                Err(ContainerStepError::VolumeMountFailed { volume, error }) => {
+                    assert_eq!(volume, name);
+                    assert!(error.contains("/workspace"), "the path is named: {error}");
+                    assert!(error.contains("was not run"), "{error}");
+                    assert!(error.contains(why), "{error}");
+                }
+                other => panic!("expected VolumeMountFailed for {name}, got {other:?}"),
+            }
+            assert_eq!(
+                *unmounts.lock().unwrap(),
+                vec![(execution_id.0.to_string(), mounted.0.to_string())],
+                "the volume already mounted is unmounted"
+            );
+            let mut published = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                published.push(serde_json::to_string(&event).unwrap_or_default());
+            }
+            assert!(
+                published.iter().any(|event| event.contains("was not run")),
+                "the step's failure is published: {published:?}"
+            );
+        }
+        assert!(
+            creates.lock().unwrap().is_empty(),
+            "no container may be created"
+        );
+    }
+
+    /// A pull that ran out of time says how long it had and what to do.
+    #[test]
+    fn a_pull_out_of_time_says_what_to_do() {
+        let said = super::pull_failure(&crate::domain::runtime::RuntimeError::ImagePullTimeout {
+            image: "ghcr.io/acme/node:24".to_string(),
+            timeout_secs: 180,
+        });
+        assert!(said.contains("180 s"), "{said}");
+        assert!(said.contains("Run it again"), "{said}");
+        let other = super::pull_failure(&crate::domain::runtime::RuntimeError::SpawnFailed(
+            "Failed to pull image x: denied".to_string(),
+        ));
+        assert_eq!(other, "Failed to pull image x: denied");
     }
 
     /// A step that writes nothing for longer than the engine client's

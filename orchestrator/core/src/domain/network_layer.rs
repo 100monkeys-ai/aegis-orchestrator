@@ -230,7 +230,10 @@ pub enum RunNetworkError {
     #[error("the run ended while the step waited for an address on run network {0}")]
     RunEnded(String),
     /// The container runtime refused, in its own words.
-    #[error("the container runtime refused the run network: {0}")]
+    #[error(
+        "the container runtime refused the run network: {0}. Run the workflow again; if it fails \
+         again, an operator of AEGIS checks the container runtime of the node it ran on"
+    )]
     Runtime(String),
 }
 
@@ -275,6 +278,13 @@ pub trait RunNetworkProvider: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_network_the_runtime_refused_says_what_to_do() {
+        let said = RunNetworkError::Runtime("network name already used".to_string()).to_string();
+        assert!(said.contains("network name already used"), "{said}");
+        assert!(said.contains("Run the workflow again"), "{said}");
+    }
 
     #[test]
     fn a_subnets_containers_are_given_every_host_past_the_network_layers() {
