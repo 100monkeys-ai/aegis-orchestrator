@@ -36,10 +36,10 @@ use ed25519_dalek::SigningKey;
 use http_body_util::{BodyExt as _, Full, Limited};
 use jsonwebtoken::DecodingKey;
 use seal_protocol::{
-    ed25519_thumbprint, Audience, Confirmation, IssuerKeys, JwksCache, MemoryReplayStore,
-    Refusal, Request, RoleTable, ServiceClaims, ServiceEnvelope, SignedRequest, Verifier,
-    VerifierConfig, GRPC_METADATA_KEY, GRPC_METHOD, HTTP_HEADER, MAX_TOKEN_LIFETIME_SECONDS,
-    SERVICE_ATTEST_PATH, SERVICE_TOKEN_TYP,
+    ed25519_thumbprint, Audience, Confirmation, IssuerKeys, JwksCache, MemoryReplayStore, Refusal,
+    Request, RoleTable, ServiceClaims, ServiceEnvelope, SignedRequest, Verifier, VerifierConfig,
+    GRPC_METADATA_KEY, GRPC_METHOD, HTTP_HEADER, MAX_TOKEN_LIFETIME_SECONDS, SERVICE_ATTEST_PATH,
+    SERVICE_TOKEN_TYP,
 };
 use serde::{Deserialize, Serialize};
 use tonic::body::Body;
@@ -225,7 +225,10 @@ pub async fn admit(
         now,
     )?;
     parts.extensions.insert(caller);
-    Ok(http::Request::from_parts(parts, Body::new(Full::new(bytes))))
+    Ok(http::Request::from_parts(
+        parts,
+        Body::new(Full::new(bytes)),
+    ))
 }
 
 impl<S, ResBody> Service<http::Request<Body>> for SealService<S>
@@ -347,7 +350,10 @@ pub async fn sign_request(
         GRPC_METADATA_KEY,
         http::HeaderValue::from_str(&STANDARD_NO_PAD.encode(envelope.to_json()))?,
     );
-    Ok(http::Request::from_parts(parts, Body::new(Full::new(bytes))))
+    Ok(http::Request::from_parts(
+        parts,
+        Body::new(Full::new(bytes)),
+    ))
 }
 
 impl<S, ResBody> Service<http::Request<Body>> for SealClient<S>
@@ -421,9 +427,10 @@ pub enum AttestRefusal {
 impl IntoResponse for AttestRefusal {
     fn into_response(self) -> axum::response::Response {
         let (status, message) = match &self {
-            AttestRefusal::Unauthenticated(_) => {
-                (http::StatusCode::UNAUTHORIZED, "unauthenticated".to_string())
-            }
+            AttestRefusal::Unauthenticated(_) => (
+                http::StatusCode::UNAUTHORIZED,
+                "unauthenticated".to_string(),
+            ),
             AttestRefusal::Forbidden(m) => (http::StatusCode::FORBIDDEN, m.clone()),
             AttestRefusal::BadRequest(m) => (http::StatusCode::BAD_REQUEST, m.clone()),
             AttestRefusal::Internal(_) => (
@@ -504,9 +511,8 @@ impl ServiceAttest {
         let role = self.roles.get(service.name()).ok_or_else(|| {
             AttestRefusal::Unauthenticated(format!("SAN {san} has no service role"))
         })?;
-        let (_, parsed) = x509_parser::parse_x509_certificate(der).map_err(|_| {
-            AttestRefusal::Unauthenticated("the certificate does not parse".into())
-        })?;
+        let (_, parsed) = x509_parser::parse_x509_certificate(der)
+            .map_err(|_| AttestRefusal::Unauthenticated("the certificate does not parse".into()))?;
         let instance = hex(parsed.tbs_certificate.raw_serial());
 
         let envelope = envelope

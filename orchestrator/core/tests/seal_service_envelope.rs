@@ -43,7 +43,9 @@ const TEST_RSA_PRIVATE_PEM: &str = include_str!("fixtures/seal-test-rsa.pem");
 const TEST_RSA_PUBLIC_PEM: &str = include_str!("fixtures/seal-test-rsa.pub.pem");
 
 fn issuer() -> Arc<SecurityTokenIssuer> {
-    Arc::new(SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, ISSUER, &SealConfig::default()).unwrap())
+    Arc::new(
+        SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, ISSUER, &SealConfig::default()).unwrap(),
+    )
 }
 
 async fn certificate(service: PlatformService) -> (tempfile::TempDir, IssuedKeyPair) {
@@ -171,9 +173,16 @@ async fn a_worker_call_signed_by_the_client_layer_is_admitted_with_its_caller() 
         .layer(receiver);
 
     let message = publish_message();
-    let response = client.oneshot(grpc_request(PUBLISH, &message)).await.unwrap();
+    let response = client
+        .oneshot(grpc_request(PUBLISH, &message))
+        .await
+        .unwrap();
     assert_eq!(grpc_status(&response), None, "the call was refused");
-    let (caller, body) = seen.lock().unwrap().take().expect("the call reached the service");
+    let (caller, body) = seen
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the call reached the service");
     let caller = caller.expect("no verified caller in the request's extensions");
     assert_eq!(caller.claims.role, "worker");
     assert!(caller.claims.sub.starts_with("svc:temporal-worker/"));
@@ -225,16 +234,32 @@ async fn the_digest_is_over_the_wire_bytes_with_an_unknown_field_not_a_re_encodi
         http::HeaderValue::from_str(&STANDARD_NO_PAD.encode(over_reencoding.to_json())).unwrap(),
     );
     let seen: Seen = Arc::default();
-    let response = receiver(&issuer, seen.clone()).oneshot(request).await.unwrap();
+    let response = receiver(&issuer, seen.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
     assert_eq!(grpc_status(&response).as_deref(), Some("16"));
-    assert!(seen.lock().unwrap().is_none(), "a refused call reached the service");
+    assert!(
+        seen.lock().unwrap().is_none(),
+        "a refused call reached the service"
+    );
 }
 
 async fn refused(issuer: &SecurityTokenIssuer, request: http::Request<Body>) {
     let seen: Seen = Arc::default();
-    let response = receiver(issuer, seen.clone()).oneshot(request).await.unwrap();
-    assert_eq!(grpc_status(&response).as_deref(), Some("16"), "not UNAUTHENTICATED");
-    assert!(seen.lock().unwrap().is_none(), "a refused call reached the service");
+    let response = receiver(issuer, seen.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(
+        grpc_status(&response).as_deref(),
+        Some("16"),
+        "not UNAUTHENTICATED"
+    );
+    assert!(
+        seen.lock().unwrap().is_none(),
+        "a refused call reached the service"
+    );
 }
 
 fn signed(token: &str, path: &str, message: &[u8]) -> http::Request<Body> {
@@ -269,7 +294,11 @@ async fn the_receiver_refuses_no_envelope_an_empty_token_another_rpc_and_a_repla
     refused(&issuer, signed("", PUBLISH, &message)).await;
     refused(
         &issuer,
-        signed(&token, "/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool", &message),
+        signed(
+            &token,
+            "/aegis.seal_gateway.v1.GatewayInvocationService/InvokeTool",
+            &message,
+        ),
     )
     .await;
 
@@ -285,7 +314,11 @@ async fn the_receiver_refuses_no_envelope_an_empty_token_another_rpc_and_a_repla
         .oneshot(signed(&token, PUBLISH, &message))
         .await
         .unwrap();
-    assert_eq!(grpc_status(&replay).as_deref(), Some("16"), "the replay was admitted");
+    assert_eq!(
+        grpc_status(&replay).as_deref(),
+        Some("16"),
+        "the replay was admitted"
+    );
 }
 
 /// A service token is no session token: the session verifier refuses it.
@@ -293,8 +326,12 @@ async fn the_receiver_refuses_no_envelope_an_empty_token_another_rpc_and_a_repla
 async fn a_service_token_is_not_a_session_token() {
     let issuer = issuer();
     let token = worker_token(&issuer).await;
-    let verifier = SecurityTokenVerifier::new(TEST_RSA_PUBLIC_PEM, ISSUER, &["orchestrator"]).unwrap();
-    assert!(verifier.verify(&token).is_err(), "a service token passed as a session token");
+    let verifier =
+        SecurityTokenVerifier::new(TEST_RSA_PUBLIC_PEM, ISSUER, &["orchestrator"]).unwrap();
+    assert!(
+        verifier.verify(&token).is_err(),
+        "a service token passed as a session token"
+    );
 }
 
 /// The attestation: the role from the certificate's SAN, the instance from
@@ -397,7 +434,13 @@ async fn the_attestation_refuses_an_unknown_caller_and_a_bad_proof() {
         &body,
         NOW,
     ));
-    unauthenticated(attest.attest(Some(&worker.certificate.der), None, SERVICE_ATTEST_PATH, &body, NOW));
+    unauthenticated(attest.attest(
+        Some(&worker.certificate.der),
+        None,
+        SERVICE_ATTEST_PATH,
+        &body,
+        NOW,
+    ));
 
     let with_token = ServiceEnvelope::sign(
         &worker_key(),
@@ -418,7 +461,8 @@ async fn the_attestation_refuses_an_unknown_caller_and_a_bad_proof() {
         &body,
         NOW,
     ));
-    let mut forged = ServiceEnvelope::from_header(&possession(&worker_key(), &body, NOW + 1)).unwrap();
+    let mut forged =
+        ServiceEnvelope::from_header(&possession(&worker_key(), &body, NOW + 1)).unwrap();
     forged.public_key = ServiceEnvelope::from_header(&possession(
         &SigningKey::from_bytes(&[7; 32]),
         &body,
@@ -454,9 +498,7 @@ async fn the_platform_listener_attests_the_worker_over_mutual_tls() {
     use aegis_orchestrator_core::infrastructure::repositories::{
         InMemoryExecutionEventReceipts, InMemoryWorkflowExecutionRepository,
     };
-    use aegis_orchestrator_core::infrastructure::seal::service::{
-        unix_now, ServiceAttestResponse,
-    };
+    use aegis_orchestrator_core::infrastructure::seal::service::{unix_now, ServiceAttestResponse};
     use aegis_orchestrator_core::infrastructure::TemporalEventListener;
     use aegis_orchestrator_core::presentation::grpc::execution_events::ExecutionEventsService;
     use aegis_orchestrator_core::presentation::grpc::platform_identity::{
@@ -482,7 +524,11 @@ async fn the_platform_listener_attests_the_worker_over_mutual_tls() {
         .await
         .unwrap(),
     );
-    let identity = Arc::new(ServerIdentity::issue(ca.clone(), SystemTime::now()).await.unwrap());
+    let identity = Arc::new(
+        ServerIdentity::issue(ca.clone(), SystemTime::now())
+            .await
+            .unwrap(),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let server = tokio::spawn(serve_platform(
@@ -506,7 +552,9 @@ async fn the_platform_listener_attests_the_worker_over_mutual_tls() {
         let config = client_config(
             ca.root_der(),
             PlatformService::Orchestrator,
-            identity.as_ref().map(|(der, key)| (der.as_slice(), key.as_str())),
+            identity
+                .as_ref()
+                .map(|(der, key)| (der.as_slice(), key.as_str())),
         )
         .unwrap();
         let address = address.clone();
@@ -531,7 +579,10 @@ async fn the_platform_listener_attests_the_worker_over_mutual_tls() {
                 .method("POST")
                 .uri(format!("http://platform{SERVICE_ATTEST_PATH}"))
                 .header("content-type", "application/json")
-                .header("seal-envelope", possession(&worker_key(), &body, unix_now()))
+                .header(
+                    "seal-envelope",
+                    possession(&worker_key(), &body, unix_now()),
+                )
                 .body(Body::new(Full::new(bytes::Bytes::from(body))))
                 .unwrap();
             let response = channel.oneshot(request).await.unwrap();
@@ -546,7 +597,12 @@ async fn the_platform_listener_attests_the_worker_over_mutual_tls() {
         worker.key_pem.clone(),
     )))
     .await;
-    assert_eq!(status, http::StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        status,
+        http::StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
     let issued: ServiceAttestResponse = serde_json::from_slice(&body).unwrap();
     assert_eq!(issued.role, "worker");
     assert!(issued.sub.starts_with("svc:temporal-worker/"));

@@ -20,9 +20,16 @@ fn files(dir: &Path, root: &Path, out: &mut BTreeMap<String, String>) {
         if path.is_dir() {
             files(&path, root, out);
         } else {
-            let relative = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
             let digest = Sha256::digest(std::fs::read(&path).unwrap());
-            out.insert(relative, digest.iter().map(|b| format!("{b:02x}")).collect());
+            out.insert(
+                relative,
+                digest.iter().map(|b| format!("{b:02x}")).collect(),
+            );
         }
     }
 }
@@ -32,7 +39,8 @@ fn the_vendored_seal_protocol_is_the_revision_its_manifest_names() {
     let root = vendor();
     let source = std::fs::read_to_string(root.join("SOURCE")).expect("vendor/seal-protocol/SOURCE");
     assert!(
-        source.contains("tree: aegis-architecture/repos/seal-protocol") && source.contains("revision: "),
+        source.contains("tree: aegis-architecture/repos/seal-protocol")
+            && source.contains("revision: "),
         "SOURCE names no seal-protocol revision:\n{source}"
     );
     let manifest: BTreeMap<String, String> = std::fs::read_to_string(root.join("MANIFEST"))
@@ -40,7 +48,9 @@ fn the_vendored_seal_protocol_is_the_revision_its_manifest_names() {
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(|line| {
-            let (digest, path) = line.split_once("  ").expect("MANIFEST lines are `<sha256>  <path>`");
+            let (digest, path) = line
+                .split_once("  ")
+                .expect("MANIFEST lines are `<sha256>  <path>`");
             (path.to_string(), digest.to_string())
         })
         .collect();
@@ -48,5 +58,8 @@ fn the_vendored_seal_protocol_is_the_revision_its_manifest_names() {
     files(&root, &root, &mut present);
     present.remove("SOURCE");
     present.remove("MANIFEST");
-    assert_eq!(present, manifest, "vendor/seal-protocol differs from its MANIFEST");
+    assert_eq!(
+        present, manifest,
+        "vendor/seal-protocol differs from its MANIFEST"
+    );
 }
