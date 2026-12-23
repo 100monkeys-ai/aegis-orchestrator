@@ -11,7 +11,10 @@
 //! call goes on carrying the value's length, its SHA-256 fingerprint and the
 //! hold's id. A write or a delete runs only on its person's answer to
 //! its approval request, or their standing allow for it, from the stored
-//! request: reached any other way it changes nothing.
+//! request: reached any other way it changes nothing. In a team's
+//! workspace that answer must be an active Owner's or Admin's of the team:
+//! a Member's own answer to their card, or their own standing allow,
+//! changes nothing, as the `/v1/workspace-secrets` route refuses them.
 
 use super::*;
 use crate::application::secret_write_service::{
@@ -206,6 +209,24 @@ impl ToolInvocationService {
     ) -> std::result::Result<Value, String> {
         let args = &request.arguments;
         let tenant = &request.tenant_id;
+        // In a team's workspace only an active Owner's or Admin's answer
+        // changes a secret (AEGIS ADR-166 R4; aegis-architecture ITEM-206):
+        // the person who answered the card, else, for a call their standing
+        // allow let through, its own person. A refused write's held value is
+        // dropped with it.
+        let answered_by = request
+            .decided_by
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .unwrap_or(&request.user_sub);
+        if let Err(refusal) = service.may_change(tenant, answered_by).await {
+            if let Some(hold) =
+                arg_str(args, VALUE_HOLD_ARGUMENT).and_then(|id| uuid::Uuid::parse_str(id).ok())
+            {
+                service.discard_hold(tenant, hold).await;
+            }
+            return Err(refusal);
+        }
         let store = store_of(args)?;
         let path = path_of(args)?;
         if request.tool_name == SECRET_DELETE_TOOL {

@@ -3386,11 +3386,19 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // the tenant's vault for its person's answer, so any node completes it,
     // and is deleted on every terminal outcome; the expiry duty sweeps
     // orphans.
-    let secret_writes = Arc::new(
-        aegis_orchestrator_core::application::secret_write_service::SecretWriteService::new(
-            secrets_manager.clone(),
-        ),
-    );
+    // In a team's workspace a secret changes only on an active Owner's or
+    // Admin's answer, read from the database; with no database, on no one's
+    // (aegis-architecture ITEM-206).
+    let secret_writes = {
+        let service =
+            aegis_orchestrator_core::application::secret_write_service::SecretWriteService::new(
+                secrets_manager.clone(),
+            );
+        Arc::new(match db_pool.as_ref() {
+            Some(pool) => service.with_team_managers(team_managers(pool)),
+            None => service,
+        })
+    };
     let mut tool_approvals =
         aegis_orchestrator_core::application::tool_approval_service::ToolApprovalService::new(
             tool_approval_repo,
@@ -7318,11 +7326,21 @@ mod gateway_wiring_tests;
 fn workload_approvers(
     pool: &sqlx::PgPool,
 ) -> Arc<dyn aegis_orchestrator_core::application::tool_approval_service::WorkloadApprovers> {
-    use aegis_orchestrator_core::application::workload_identity_service::{
-        MembershipTeamManagers, RegistryApprovers,
-    };
-    Arc::new(RegistryApprovers {
-        managers: Arc::new(MembershipTeamManagers {
+    Arc::new(
+        aegis_orchestrator_core::application::workload_identity_service::RegistryApprovers {
+            managers: team_managers(pool),
+        },
+    )
+}
+
+/// Who manages each team (its active owners and admins), read from the
+/// database: who answers a team's workloads' calls and whose answer changes
+/// a team's secrets.
+fn team_managers(
+    pool: &sqlx::PgPool,
+) -> Arc<dyn aegis_orchestrator_core::application::workload_identity_service::TeamManagers> {
+    Arc::new(
+        aegis_orchestrator_core::application::workload_identity_service::MembershipTeamManagers {
             teams: Arc::new(
                 aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
                     pool.clone(),
@@ -7333,8 +7351,8 @@ fn workload_approvers(
                     pool.clone(),
                 ),
             ),
-        }),
-    })
+        },
+    )
 }
 
 /// A workload's standing, read from `registry` and the profiles in `pool`.

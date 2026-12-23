@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::application::tool_approval_service::HeldValues;
+use crate::application::workload_identity_service::TeamManagers;
 use crate::domain::secrets::{
     AccessContext, SecretPath, SecretStore, SecretsError, SensitiveString,
 };
@@ -41,6 +42,15 @@ pub const VALUE_HOLD_ARGUMENT: &str = "value_hold";
 pub const MAX_SECRET_VALUE_BYTES: usize = 64 * 1024;
 
 const ACCESS: &str = "aegis-secret-tools";
+
+/// The refusal of a team secret's write or delete that no active Owner or
+/// Admin of the team answered, the code and sentence the
+/// `/v1/workspace-secrets` route refuses a Member with.
+pub const SECRET_ROLE_REFUSED: &str = "workspace_secret_role: Only the team's owner or an admin can write or delete a team secret; nothing was changed.";
+
+/// The refusal of a team secret's write or delete when the answering
+/// person's role in the team cannot be read: it fails closed.
+pub const SECRET_ROLE_UNREADABLE: &str = "membership_unavailable: Your role in this team could not be read, so the secret was not changed.";
 
 /// Which of a tenant's two secret stores a call names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +159,9 @@ const STAGED_AT: &str = "held_at";
 pub struct SecretWriteService {
     secrets: Arc<SecretsManager>,
     hold_for: chrono::Duration,
+    /// Who manages each team: the only people whose answer changes a
+    /// team's secret. Unset, a team's secret changes on no one's answer.
+    team_managers: Option<Arc<dyn TeamManagers>>,
 }
 
 impl SecretWriteService {
@@ -156,6 +169,36 @@ impl SecretWriteService {
         Self {
             secrets,
             hold_for: chrono::Duration::hours(PENDING_APPROVAL_TTL_HOURS),
+            team_managers: None,
+        }
+    }
+
+    /// Who manages each team (its active owners and admins), read when a
+    /// team's secret is to change.
+    pub fn with_team_managers(mut self, managers: Arc<dyn TeamManagers>) -> Self {
+        self.team_managers = Some(managers);
+        self
+    }
+
+    /// Whether `person`'s answer may change a secret of `tenant`. In a
+    /// person's own workspace it may, as before. In a team's, only an active
+    /// Owner or Admin of the team may write or delete its secrets, as the
+    /// `/v1/workspace-secrets` route admits: a Member's own answer changes
+    /// nothing. Fails closed when the role cannot be read.
+    pub async fn may_change(&self, tenant: &TenantId, person: &str) -> Result<(), String> {
+        if !tenant.is_team() {
+            return Ok(());
+        }
+        if person.is_empty() {
+            return Err(SECRET_ROLE_REFUSED.to_string());
+        }
+        let Some(managers) = self.team_managers.as_ref() else {
+            return Err(SECRET_ROLE_UNREADABLE.to_string());
+        };
+        match managers.manages(tenant, person).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(SECRET_ROLE_REFUSED.to_string()),
+            Err(_) => Err(SECRET_ROLE_UNREADABLE.to_string()),
         }
     }
 

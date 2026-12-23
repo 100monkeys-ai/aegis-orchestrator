@@ -587,17 +587,19 @@ async fn harness_built(
         Arc::new(NoOpPublisher),
     ));
     let event_bus = Arc::new(EventBus::new(1024));
+    // AEGIS ADR-164 W9: a workload's call is answered by whom `authorize`
+    // admits, over the harness's team managers; the same managers alone
+    // change a team's secrets (aegis-architecture ITEM-206).
+    let team_managers = Arc::new(FakeTeamManagers::default());
     let secret_writes = Arc::new(
         crate::application::secret_write_service::SecretWriteService::new(Arc::new(
             crate::infrastructure::secrets_manager::SecretsManager::from_store(
                 secret_store.clone(),
                 event_bus.clone(),
             ),
-        )),
+        ))
+        .with_team_managers(team_managers.clone()),
     );
-    // AEGIS ADR-164 W9: a workload's call is answered by whom `authorize`
-    // admits, over the harness's team managers.
-    let team_managers = Arc::new(FakeTeamManagers::default());
     let approvals = Arc::new(
         ToolApprovalService::new(repo.clone(), event_bus.clone())
             .with_held_values(secret_writes.clone())
@@ -2553,6 +2555,259 @@ async fn a_write_without_its_persons_answer_changes_nothing() {
         h.rows().await.is_empty(),
         "a refused write asked its person"
     );
+}
+
+// ---------------------------------------------------------------------------
+// A team's secret changes only on the answer of an active Owner or Admin of
+// the team: a Member's own answer to their card, or their own standing
+// allow, writes and deletes nothing, as the `/v1/workspace-secrets` route
+// refuses them (AEGIS ADR-166 R4, Update of 2026-12-23;
+// aegis-architecture ITEM-206)
+// ---------------------------------------------------------------------------
+
+const SECRET_DELETE: &str = "aegis.secret.delete";
+const TEAM_TENANT: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+
+fn team() -> TenantId {
+    TenantId::new(TEAM_TENANT).unwrap()
+}
+
+fn secret_delete_args() -> Value {
+    json!({ "store": "host_state", "path": "edge-hub" })
+}
+
+impl Harness {
+    /// The fields stored at `host-states/<path>` in `tenant`.
+    async fn stored_secret_in(
+        &self,
+        tenant: &TenantId,
+        path: &str,
+    ) -> Option<HashMap<String, String>> {
+        use crate::domain::secrets::SecretStore;
+        let at = crate::application::host_state_service::host_state_secret_path(tenant, path);
+        self.secret_store
+            .read(&at.effective_mount(), at.path())
+            .await
+            .ok()
+            .map(|fields| {
+                fields
+                    .into_iter()
+                    .map(|(k, v)| (k, v.expose().to_string()))
+                    .collect()
+            })
+    }
+
+    /// One call of the secret tool `tool` by `USER` in `tenant`, through the
+    /// invoke route: its answer.
+    async fn secret_call_in(&self, tenant: &TenantId, tool: &str, args: Value) -> Value {
+        let token = self.session_in_tenant(tenant).await;
+        self.route_tool(&token, tool, args, None)
+            .await
+            .expect("the call answers")
+    }
+
+    /// `USER`'s own answer in `tenant` to the request `value` waits on.
+    async fn answer_in(
+        &self,
+        tenant: &TenantId,
+        value: &Value,
+        decision: ToolApprovalDecision,
+    ) -> ToolApprovalRequest {
+        let id = ToolApprovalId::from_string(value["approval_id"].as_str().unwrap_or_default())
+            .unwrap_or_else(|_| panic!("the call waits for its person: {value}"));
+        self.approvals
+            .decide(id, tenant, USER, decision, &self.service)
+            .await
+            .expect("the answer is taken")
+    }
+}
+
+#[tokio::test]
+async fn a_team_members_own_answer_to_their_secret_write_writes_nothing() {
+    let h = harness().await;
+    let team = team();
+
+    let value = h.secret_call_in(&team, SECRET_WRITE, secret_args()).await;
+    assert_eq!(value["status"], "approval_pending", "{value}");
+    let decided = h.answer_in(&team, &value, ToolApprovalDecision::Once).await;
+
+    assert_eq!(
+        h.stored_secret_in(&team, "edge-hub").await,
+        None,
+        "a Member's own answer wrote a team secret: {decided:?}"
+    );
+    assert!(
+        decided
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("workspace_secret_role"),
+        "{decided:?}"
+    );
+    assert_eq!(
+        h.secret_writes.held_count(&team).await,
+        0,
+        "a refused write's value is still held"
+    );
+    assert!(
+        !format!("{decided:?}").contains(SECRET_VALUE),
+        "the value leaked: {decided:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_team_members_own_answer_to_their_secret_delete_deletes_nothing() {
+    let h = harness().await;
+    let team = team();
+    h.secret_writes
+        .write(
+            &team,
+            crate::application::secret_write_service::SecretStoreKind::HostState,
+            "edge-hub",
+            "ssh_private_key",
+            "kept".to_string().into(),
+        )
+        .await
+        .expect("a team secret already stored");
+
+    let value = h
+        .secret_call_in(&team, SECRET_DELETE, secret_delete_args())
+        .await;
+    assert_eq!(value["status"], "approval_pending", "{value}");
+    let decided = h.answer_in(&team, &value, ToolApprovalDecision::Once).await;
+
+    let stored = h.stored_secret_in(&team, "edge-hub").await;
+    assert_eq!(
+        stored
+            .as_ref()
+            .and_then(|fields| fields.get("ssh_private_key"))
+            .map(String::as_str),
+        Some("kept"),
+        "a Member's own answer deleted a team secret: {decided:?}"
+    );
+    assert!(
+        decided
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("workspace_secret_role"),
+        "{decided:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_team_members_standing_allow_writes_no_team_secret() {
+    let h = harness().await;
+    let team = team();
+    h.repo
+        .insert_policy(&crate::domain::tool_approval::ToolApprovalPolicy {
+            id: crate::domain::tool_approval::ToolApprovalPolicyId::new(),
+            tenant_id: team.clone(),
+            user_sub: USER.to_string(),
+            tool_name: SECRET_WRITE.to_string(),
+            binding_id: None,
+            profile_id: None,
+            effect: ToolApprovalPolicyEffect::Allow,
+            created_at: chrono::Utc::now(),
+            created_by: USER.to_string(),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+    let value = h.secret_call_in(&team, SECRET_WRITE, secret_args()).await;
+
+    assert_ne!(value["status"], "approval_pending", "{value}");
+    assert_eq!(
+        h.stored_secret_in(&team, "edge-hub").await,
+        None,
+        "a Member's standing allow wrote a team secret: {value}"
+    );
+    assert!(
+        value["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("workspace_secret_role"),
+        "{value}"
+    );
+    assert_eq!(
+        h.secret_writes.held_count(&team).await,
+        0,
+        "a refused write's value is still held"
+    );
+}
+
+/// The rule's other half: an active Owner's or Admin's own answer writes and
+/// deletes the team's secret as before.
+#[tokio::test]
+async fn a_team_owners_or_admins_own_answer_writes_and_deletes_the_team_secret() {
+    let h = harness().await;
+    let team = team();
+    h.team_managers.set(&team, USER);
+
+    let value = h.secret_call_in(&team, SECRET_WRITE, secret_args()).await;
+    let decided = h.answer_in(&team, &value, ToolApprovalDecision::Once).await;
+    assert_eq!(
+        decided.result.clone().unwrap_or_default()["written"],
+        json!(true),
+        "{decided:?}"
+    );
+    assert_eq!(
+        h.stored_secret_in(&team, "edge-hub")
+            .await
+            .and_then(|fields| fields.get("ssh_private_key").cloned())
+            .as_deref(),
+        Some(SECRET_VALUE)
+    );
+
+    let value = h
+        .secret_call_in(&team, SECRET_DELETE, secret_delete_args())
+        .await;
+    let decided = h.answer_in(&team, &value, ToolApprovalDecision::Once).await;
+    assert_eq!(
+        decided.result.clone().unwrap_or_default()["deleted"],
+        json!(true),
+        "{decided:?}"
+    );
+    assert_eq!(h.stored_secret_in(&team, "edge-hub").await, None);
+}
+
+/// A team store that cannot be read.
+struct UnreadableTeams;
+
+#[async_trait]
+impl crate::application::workload_identity_service::TeamManagers for UnreadableTeams {
+    async fn manages(&self, _: &TenantId, _: &str) -> anyhow::Result<bool> {
+        Err(anyhow::anyhow!("the membership store is down"))
+    }
+}
+
+/// Fail closed: when no one's role in the team can be read, a team secret
+/// changes on no one's answer; a person's own workspace needs no team role.
+#[tokio::test]
+async fn a_team_secret_changes_on_no_ones_answer_when_the_role_cannot_be_read() {
+    use crate::application::secret_write_service::{SecretWriteService, SECRET_ROLE_UNREADABLE};
+    let service = || {
+        SecretWriteService::new(Arc::new(
+            crate::infrastructure::secrets_manager::SecretsManager::from_store(
+                Arc::new(crate::infrastructure::secrets_manager::TestSecretStore::new()),
+                Arc::new(EventBus::new(16)),
+            ),
+        ))
+    };
+    let team = team();
+
+    let unwired = service().may_change(&team, USER).await;
+    assert_eq!(unwired, Err(SECRET_ROLE_UNREADABLE.to_string()));
+
+    let unreadable = service()
+        .with_team_managers(Arc::new(UnreadableTeams))
+        .may_change(&team, USER)
+        .await;
+    assert_eq!(unreadable, Err(SECRET_ROLE_UNREADABLE.to_string()));
+
+    let own = TenantId::for_consumer_user(USER).unwrap();
+    assert_eq!(service().may_change(&own, USER).await, Ok(()));
 }
 
 // ---------------------------------------------------------------------------
