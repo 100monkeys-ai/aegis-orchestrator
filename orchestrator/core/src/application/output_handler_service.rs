@@ -105,6 +105,17 @@ pub struct StandardOutputHandlerService {
     execution_service: Arc<dyn ExecutionService>,
     agent_lifecycle_service: Arc<dyn AgentLifecycleService>,
     event_bus: Arc<crate::infrastructure::event_bus::EventBus>,
+    /// Where a webhook header's `${secret:PATH#FIELD}` is read (zaru
+    /// ITEM-1473). Unset: a header naming one is refused.
+    header_secrets: Option<HeaderSecrets>,
+}
+
+/// The run's workspace secrets a webhook header reads, and who may read
+/// them (zaru ITEM-1473; aegis-architecture ITEM-40).
+struct HeaderSecrets {
+    store: Arc<crate::infrastructure::secrets_manager::SecretsManager>,
+    proposed: Arc<dyn crate::domain::proposed_run::ProposedRuns>,
+    readers: Arc<dyn crate::domain::workspace_secrets::SecretReaders>,
 }
 
 impl StandardOutputHandlerService {
@@ -117,8 +128,266 @@ impl StandardOutputHandlerService {
             execution_service,
             agent_lifecycle_service,
             event_bus,
+            header_secrets: None,
         }
     }
+
+    /// Read a webhook header's `${secret:PATH#FIELD}` from the run's own
+    /// workspace secrets (zaru ITEM-1473): never in a proposed or shadow
+    /// run, and in a team's workspace only in a run its owner or an admin
+    /// started (aegis-architecture ITEM-40).
+    pub fn with_header_secrets(
+        mut self,
+        store: Arc<crate::infrastructure::secrets_manager::SecretsManager>,
+        proposed: Arc<dyn crate::domain::proposed_run::ProposedRuns>,
+        readers: Arc<dyn crate::domain::workspace_secrets::SecretReaders>,
+    ) -> Self {
+        self.header_secrets = Some(HeaderSecrets {
+            store,
+            proposed,
+            readers,
+        });
+        self
+    }
+
+    /// Deliver a webhook handler (ADR-103 D2; zaru ITEM-1473). The URL's host
+    /// must be one the declaring agent lists in its manifest's network
+    /// allowlist, which denies by default (ADR-169 D1). Header secrets are
+    /// read at delivery. Every refusal comes before any connection.
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_webhook_output(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &std::collections::HashMap<String, String>,
+        body_template: Option<&str>,
+        final_output: &str,
+        timeout_seconds: Option<u64>,
+        parent_execution_id: Option<&ExecutionId>,
+        tenant_id: &TenantId,
+        workflow_execution_id: Option<uuid::Uuid>,
+    ) -> anyhow::Result<Option<String>> {
+        let allowlist = self
+            .declaring_agent_allowlist(parent_execution_id, tenant_id)
+            .await?;
+        webhook_host_allowed(url, &allowlist)?;
+        let (headers, values) = self
+            .resolve_header_secrets(headers, tenant_id, workflow_execution_id)
+            .await?;
+        invoke_webhook_handler(
+            url,
+            method,
+            &headers,
+            body_template,
+            final_output,
+            timeout_seconds,
+        )
+        .await
+        .map_err(|e| {
+            anyhow!(
+                "{}",
+                crate::domain::workspace_secrets::scrub(&e.to_string(), &values)
+            )
+        })
+    }
+
+    /// The network allowlist of the agent whose execution produced the
+    /// output; empty when there is none, so nothing is allowed.
+    async fn declaring_agent_allowlist(
+        &self,
+        parent_execution_id: Option<&ExecutionId>,
+        tenant_id: &TenantId,
+    ) -> anyhow::Result<Vec<String>> {
+        let Some(parent) = parent_execution_id else {
+            return Ok(Vec::new());
+        };
+        let execution = self
+            .execution_service
+            .get_execution_for_tenant(tenant_id, *parent)
+            .await
+            .map_err(|e| {
+                anyhow!("the execution whose output this webhook delivers could not be read: {e}")
+            })?;
+        let agent = self
+            .agent_lifecycle_service
+            .get_agent_for_tenant(tenant_id, execution.agent_id)
+            .await
+            .map_err(|e| anyhow!("the agent that declares this webhook could not be read: {e}"))?;
+        Ok(agent
+            .manifest
+            .spec
+            .security
+            .map(|security| security.network.allowlist)
+            .unwrap_or_default())
+    }
+
+    /// The headers with each `${secret:PATH#FIELD}` filled in from the
+    /// run's workspace secrets, and the values read, so a refusal can be
+    /// scrubbed of them. A header naming none is sent as declared.
+    #[allow(clippy::type_complexity)]
+    async fn resolve_header_secrets(
+        &self,
+        headers: &std::collections::HashMap<String, String>,
+        tenant_id: &TenantId,
+        run: Option<uuid::Uuid>,
+    ) -> anyhow::Result<(
+        std::collections::HashMap<String, String>,
+        std::collections::HashMap<crate::domain::workspace_secrets::SecretRef, String>,
+    )> {
+        let mut wanted = Vec::new();
+        for value in headers.values() {
+            wanted.extend(header_secret_references(value)?.into_iter().map(|(_, r)| r));
+        }
+        let mut values = std::collections::HashMap::new();
+        if wanted.is_empty() {
+            return Ok((headers.clone(), values));
+        }
+        let Some(secrets) = self.header_secrets.as_ref() else {
+            return Err(anyhow!(
+                "this node has no secret store for a webhook header's secret reference"
+            ));
+        };
+        let Some(run) = run else {
+            return Err(anyhow!(
+                "a webhook outside a workflow run reads no secret for its headers"
+            ));
+        };
+        match secrets.proposed.vault_refusal(tenant_id, run).await {
+            Ok(None) => {}
+            Ok(Some(refusal)) => return Err(anyhow!("{refusal}")),
+            Err(_) => {
+                return Err(anyhow!(
+                    "the webhook's run could not be read, so no secret is read for its headers"
+                ))
+            }
+        }
+        if tenant_id.is_system() || !(tenant_id.is_team() || tenant_id.as_str().starts_with("u-")) {
+            return Err(anyhow!(
+                "only a workspace's own run may name a secret in a webhook header"
+            ));
+        }
+        if tenant_id.is_team() {
+            match secrets.readers.read_refusal(tenant_id, run).await {
+                Ok(None) => {}
+                Ok(Some(refusal)) => return Err(anyhow!("{refusal}")),
+                Err(_) => {
+                    return Err(anyhow!(
+                        "who started the webhook's run could not be read, so no secret is read for its headers"
+                    ))
+                }
+            }
+        }
+        for r in wanted {
+            if values.contains_key(&r) {
+                continue;
+            }
+            let at = r.location(tenant_id);
+            let read = secrets
+                .store
+                .read_secret_field(
+                    &at.effective_mount(),
+                    &at.path,
+                    &r.field,
+                    &crate::domain::secrets::AccessContext::system("aegis-webhook-header-secrets"),
+                )
+                .await
+                .map_err(|_| {
+                    anyhow!(
+                        "the webhook header's secret {}#{} could not be read from the workspace's secrets/",
+                        r.path,
+                        r.field
+                    )
+                })?;
+            values.insert(r, read.expose().to_string());
+        }
+        let mut rendered = std::collections::HashMap::new();
+        for (name, value) in headers {
+            rendered.insert(name.clone(), render_header_secrets(value, &values)?);
+        }
+        Ok((rendered, values))
+    }
+}
+
+/// Whether the webhook's host is one `allowlist` names (zaru ITEM-1473):
+/// an exact host, or `*.domain` for any subdomain of it (never the bare
+/// domain), compared without case. An empty allowlist allows nothing.
+pub(crate) fn webhook_host_allowed(url: &str, allowlist: &[String]) -> anyhow::Result<()> {
+    let shown = sanitize_url(url);
+    let parsed =
+        reqwest::Url::parse(url).map_err(|e| anyhow!("Webhook URL '{shown}' is not a URL: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("Webhook URL '{shown}' refused: it names no host"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let patterns: Vec<String> = allowlist
+        .iter()
+        .map(|pattern| pattern.trim().to_ascii_lowercase())
+        .filter(|pattern| !pattern.is_empty())
+        .collect();
+    let policy = crate::domain::policy::NetworkPolicy::new(
+        crate::domain::policy::PolicyMode::Allow,
+        patterns,
+    );
+    if policy.allows(&host) {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "Webhook host '{host}' refused: the agent that declares this webhook does not list it in spec.security.network.allowlist, and a webhook is delivered only to a host its agent declares"
+        ))
+    }
+}
+
+/// Every `${secret:PATH#FIELD}` in a webhook header value, with its byte
+/// range; a malformed reference is an error naming it (zaru ITEM-1473).
+fn header_secret_references(
+    text: &str,
+) -> anyhow::Result<
+    Vec<(
+        std::ops::Range<usize>,
+        crate::domain::workspace_secrets::SecretRef,
+    )>,
+> {
+    const OPEN: &str = "${secret:";
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(open) = text[from..].find(OPEN).map(|i| i + from) {
+        let Some(close) = text[open..].find('}').map(|i| i + open) else {
+            return Err(anyhow!("a webhook header's secret reference is not closed"));
+        };
+        let inner = text[open + OPEN.len()..close].trim();
+        let r = crate::domain::workspace_secrets::SecretRef::parse(inner).ok_or_else(|| {
+            anyhow!(
+                "the webhook header's secret reference '{inner}' must be PATH#FIELD, the path under the workspace's secrets/"
+            )
+        })?;
+        out.push((open..close + 1, r));
+        from = close + 1;
+    }
+    Ok(out)
+}
+
+/// `text` with each `${secret:PATH#FIELD}` replaced by its value.
+fn render_header_secrets(
+    text: &str,
+    values: &std::collections::HashMap<crate::domain::workspace_secrets::SecretRef, String>,
+) -> anyhow::Result<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (range, r) in header_secret_references(text)? {
+        out.push_str(&text[last..range.start]);
+        out.push_str(values.get(&r).ok_or_else(|| {
+            anyhow!(
+                "the webhook header's secret {}#{} was not read",
+                r.path,
+                r.field
+            )
+        })?);
+        last = range.end;
+    }
+    out.push_str(&text[last..]);
+    Ok(out)
 }
 
 #[async_trait]
@@ -191,16 +460,20 @@ impl OutputHandlerService for StandardOutputHandlerService {
                 body_template,
                 timeout_seconds,
                 ..
-            } => invoke_webhook_handler(
-                url,
-                method,
-                headers,
-                body_template.as_deref(),
-                final_output,
-                *timeout_seconds,
-            )
-            .await
-            .map_err(OutputHandlerError::from),
+            } => self
+                .deliver_webhook_output(
+                    url,
+                    method,
+                    headers,
+                    body_template.as_deref(),
+                    final_output,
+                    *timeout_seconds,
+                    parent_execution_id,
+                    tenant_id,
+                    workflow_execution_id,
+                )
+                .await
+                .map_err(OutputHandlerError::from),
         };
 
         match &result {
@@ -664,7 +937,7 @@ mod tests {
             unimplemented!("not exercised")
         }
         async fn get_agent_for_tenant(&self, _tenant_id: &TenantId, _id: AgentId) -> Result<Agent> {
-            unimplemented!("not exercised")
+            Ok(self.agent.clone())
         }
         async fn update_agent_for_tenant(
             &self,
@@ -1239,6 +1512,253 @@ mod tests {
     /// recorded on the workflow run the request names, whether the state had
     /// an agent execution of its own or none and whether the handler ran or
     /// failed, so the run's logs say what its handler did.
+    // ── zaru ITEM-1473: the webhook's egress allowlist and header secrets ──
+    //
+    // ADR-103 D2 (CLAUSE-857): a webhook is POSTed only to a URL the
+    // tenant's egress policy allows, refused at dispatch otherwise. That
+    // policy is the declaring agent's manifest network allowlist, deny by
+    // default (ADR-169 D1 rule 1; practice triage batch 0 §2.13). A header's
+    // `${secret:PATH#FIELD}` is read from the run's workspace secrets at
+    // delivery, only for a run its owner or an admin started (Q-52), and
+    // never logged. Red first: on trunk none of these is checked, so each
+    // webhook below fails only on DNS (`.test` resolves nowhere), and no
+    // refusal names the allowlist or the secret.
+
+    /// A service whose output handler's parent execution ran an agent
+    /// declaring `allowlist` (`None`: no `spec.security`).
+    fn webhook_service(
+        allowlist: Option<Vec<&str>>,
+    ) -> (StandardOutputHandlerService, TenantId, ExecutionId) {
+        let tenant = TenantId::from_string("u-test-tenant-12345").expect("valid tenant");
+        let mut agent = test_agent("hook-declarer");
+        agent.manifest.spec.security = allowlist.map(|hosts| {
+            serde_json::from_value(serde_json::json!({
+                "network": { "mode": "allow", "allowlist": hosts }
+            }))
+            .unwrap()
+        });
+        let executions = Arc::new(CapturingExecutionService::new(tenant.clone()));
+        *executions.agent_id.lock().unwrap() = Some(agent.id);
+        let service = StandardOutputHandlerService::new(
+            executions,
+            Arc::new(OneAgentLifecycle {
+                agent,
+                only_for: None,
+            }),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+        );
+        (service, tenant, ExecutionId::new())
+    }
+
+    fn webhook(url: &str, headers: &[(&str, &str)]) -> OutputHandlerConfig {
+        OutputHandlerConfig::Webhook {
+            url: url.to_string(),
+            method: "POST".to_string(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body_template: None,
+            timeout_seconds: Some(2),
+            retry: None,
+            required: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_webhook_to_a_host_its_agent_does_not_declare_is_refused_at_dispatch() {
+        for (allowlist, parent) in [
+            (Some(vec!["hooks.allowed.test"]), true),
+            (Some(vec![]), true),
+            (None, true),
+            (Some(vec!["hooks.other.test"]), false),
+        ] {
+            let (service, tenant, exec) = webhook_service(allowlist.clone());
+            let err = service
+                .invoke(
+                    &webhook("https://hooks.other.test/aegis", &[]),
+                    "the output",
+                    parent.then_some(&exec),
+                    &tenant,
+                    None,
+                    None,
+                )
+                .await
+                .expect_err("an undeclared webhook host must be refused");
+            assert!(
+                err.to_string().contains("allowlist"),
+                "allowlist {allowlist:?}, parent {parent}: refused for another reason: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_the_agent_declares_passes_the_allowlist() {
+        for (allowlist, url) in [
+            (
+                vec!["hooks.allowed.test"],
+                "https://hooks.allowed.test/aegis",
+            ),
+            (vec!["*.allowed.test"], "https://a.allowed.test/aegis"),
+            (
+                vec!["HOOKS.Allowed.test"],
+                "https://hooks.allowed.test/aegis",
+            ),
+        ] {
+            let (service, tenant, exec) = webhook_service(Some(allowlist.clone()));
+            let result = service
+                .invoke(
+                    &webhook(url, &[]),
+                    "the output",
+                    Some(&exec),
+                    &tenant,
+                    None,
+                    None,
+                )
+                .await;
+            if let Err(err) = result {
+                assert!(
+                    !err.to_string().contains("allowlist"),
+                    "{url} under {allowlist:?} was refused by the allowlist: {err}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_header_secret_outside_an_owner_or_admin_run_is_never_sent() {
+        let (service, tenant, exec) = webhook_service(Some(vec!["hooks.allowed.test"]));
+        let err = service
+            .invoke(
+                &webhook(
+                    "https://hooks.allowed.test/aegis",
+                    &[("Authorization", "Bearer ${secret:hooks/aegis#token}")],
+                ),
+                "the output",
+                Some(&exec),
+                &tenant,
+                None,
+                None,
+            )
+            .await
+            .expect_err("a header secret outside a run must be refused");
+        assert!(
+            err.to_string().contains("secret"),
+            "the header's secret reference was not refused: {err}"
+        );
+    }
+
+    struct NotProposed;
+
+    #[async_trait]
+    impl crate::domain::proposed_run::ProposedRuns for NotProposed {
+        async fn vault_refusal(
+            &self,
+            _tenant: &TenantId,
+            _run: uuid::Uuid,
+        ) -> anyhow::Result<Option<&'static str>> {
+            Ok(None)
+        }
+    }
+
+    struct Readers(Option<&'static str>);
+
+    #[async_trait]
+    impl crate::domain::workspace_secrets::SecretReaders for Readers {
+        async fn read_refusal(
+            &self,
+            _team: &TenantId,
+            _run: uuid::Uuid,
+        ) -> anyhow::Result<Option<&'static str>> {
+            Ok(self.0)
+        }
+    }
+
+    /// zaru ITEM-1473: a header's `${secret:PATH#FIELD}` is filled in from
+    /// the run's own workspace; a team Member's run reads none (ITEM-40);
+    /// a malformed reference is refused naming it, never a value.
+    #[tokio::test]
+    async fn a_header_secret_is_read_from_the_runs_workspace_and_only_by_its_owner_or_admin() {
+        use crate::domain::secrets::{AccessContext, SensitiveString};
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        let store = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+        ));
+        let person = TenantId::from_string("u-test-tenant-12345").expect("valid tenant");
+        let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        for tenant in [&person, &team] {
+            let at = crate::domain::workspace_secrets::SecretRef::parse("hooks/aegis#token")
+                .unwrap()
+                .location(tenant);
+            store
+                .write_secret(
+                    &at.effective_mount(),
+                    &at.path,
+                    std::collections::HashMap::from([(
+                        "token".to_string(),
+                        SensitiveString::new("h00k-T0K3N"),
+                    )]),
+                    &AccessContext::system("test"),
+                )
+                .await
+                .unwrap();
+        }
+        let headers = std::collections::HashMap::from([(
+            "Authorization".to_string(),
+            "Bearer ${secret:hooks/aegis#token}".to_string(),
+        )]);
+        let run = uuid::Uuid::new_v4();
+        for (tenant, readers, expected) in [
+            (&person, None, Ok("Bearer h00k-T0K3N")),
+            (&team, None, Ok("Bearer h00k-T0K3N")),
+            (
+                &team,
+                Some(crate::domain::workspace_secrets::MEMBER_RUN_READS_NO_TEAM_SECRET),
+                Err(crate::domain::workspace_secrets::MEMBER_RUN_READS_NO_TEAM_SECRET),
+            ),
+        ] {
+            let (service, _, _) = webhook_service(Some(vec!["hooks.allowed.test"]));
+            let service = service.with_header_secrets(
+                store.clone(),
+                Arc::new(NotProposed),
+                Arc::new(Readers(readers)),
+            );
+            let got = service
+                .resolve_header_secrets(&headers, tenant, Some(run))
+                .await;
+            match expected {
+                Ok(value) => assert_eq!(got.unwrap().0["Authorization"], value),
+                Err(sentence) => {
+                    let err = got
+                        .expect_err("a member's run read a team secret")
+                        .to_string();
+                    assert_eq!(err, sentence);
+                    assert!(!err.contains("h00k-T0K3N"));
+                }
+            }
+        }
+        let (service, tenant, _) = webhook_service(None);
+        let service =
+            service.with_header_secrets(store, Arc::new(NotProposed), Arc::new(Readers(None)));
+        let bad =
+            std::collections::HashMap::from([("X".to_string(), "${secret:../etc}".to_string())]);
+        let err = service
+            .resolve_header_secrets(&bad, &tenant, Some(run))
+            .await
+            .expect_err("a malformed reference must be refused");
+        assert!(err.to_string().contains("PATH#FIELD"), "{err}");
+        let plain = std::collections::HashMap::from([("X".to_string(), "plain".to_string())]);
+        assert_eq!(
+            service
+                .resolve_header_secrets(&plain, &tenant, None)
+                .await
+                .unwrap()
+                .0["X"],
+            "plain"
+        );
+    }
+
     #[tokio::test]
     async fn an_output_handlers_start_and_outcome_are_recorded_on_its_workflow_run() {
         let tenant = TenantId::from_string("u-test-tenant-12345").expect("valid tenant");

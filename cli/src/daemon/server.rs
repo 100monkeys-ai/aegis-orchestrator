@@ -4690,13 +4690,47 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     > = volume_service.clone();
     let output_handler_service: Arc<
         dyn aegis_orchestrator_core::application::output_handler_service::OutputHandlerService,
-    > = Arc::new(
-        aegis_orchestrator_core::application::output_handler_service::StandardOutputHandlerService::new(
-            execution_service.clone(),
-            agent_service.clone(),
-            event_bus.clone(),
-        ),
-    );
+    > = {
+        let service =
+            aegis_orchestrator_core::application::output_handler_service::StandardOutputHandlerService::new(
+                execution_service.clone(),
+                agent_service.clone(),
+                event_bus.clone(),
+            );
+        // zaru ITEM-1473: a webhook header's `${secret:PATH#FIELD}` is read
+        // from the run's workspace secrets, as a step's are (ITEM-40). With
+        // no database there are no runs to read them for, and none is read.
+        match db_pool.as_ref() {
+            Some(pool) => Arc::new(service.with_header_secrets(
+                secrets_manager.clone(),
+                Arc::new(
+                    aegis_orchestrator_core::application::run_container_step::RecordedProposedRuns::new(
+                        workflow_execution_repo.clone(),
+                    ),
+                ),
+                Arc::new(
+                    aegis_orchestrator_core::application::run_container_step::RecordedSecretReaders::new(
+                        workflow_execution_repo.clone(),
+                        Arc::new(
+                            aegis_orchestrator_core::application::run_container_step::RepositoryTeamRoles::new(
+                                Arc::new(
+                                    aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
+                                        pool.clone(),
+                                    ),
+                                ),
+                                Arc::new(
+                                    aegis_orchestrator_core::infrastructure::repositories::PgMembershipRepository::new(
+                                        pool.clone(),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            )),
+            None => Arc::new(service),
+        }
+    };
     let grpc_auth = match (&iam_service, config.spec.grpc_auth.clone()) {
         (Some(iam), Some(grpc_auth)) if grpc_auth.enabled => Some(
             aegis_orchestrator_core::presentation::grpc::auth_interceptor::GrpcIamAuthInterceptor::new(
