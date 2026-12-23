@@ -6,20 +6,26 @@
 # record their calls.
 
 setup() {
-  export CALLS="$BATS_TEST_TMPDIR/calls"
-  mkdir "$BATS_TEST_TMPDIR/bin"
-  cat >"$BATS_TEST_TMPDIR/bin/engine" <<'SH'
+  # Not $BATS_TEST_TMPDIR, which the bats of CI's ubuntu-22.04 (1.2.1) lacks.
+  dir="$(mktemp -d)"
+  export CALLS="$dir/calls"
+  mkdir "$dir/bin"
+  cat >"$dir/bin/engine" <<'SH'
 #!/usr/bin/env bash
 [ "$1" = run ] && echo "run $4" >>"$CALLS"
 exit 0
 SH
-  cat >"$BATS_TEST_TMPDIR/bin/curl" <<'SH'
+  cat >"$dir/bin/curl" <<'SH'
 #!/usr/bin/env bash
 echo "ask ${*: -1}" >>"$CALLS"
 echo '{"fid":"1,01"}'
 SH
-  chmod +x "$BATS_TEST_TMPDIR"/bin/*
-  export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+  chmod +x "$dir"/bin/*
+  export PATH="$dir/bin:$PATH"
+}
+
+teardown() {
+  rm -rf "$dir"
 }
 
 # Pipeline run 51312711811: both filers were started at once, both found no
