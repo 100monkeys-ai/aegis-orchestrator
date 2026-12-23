@@ -41,4 +41,9 @@ pub mod domain;
 pub mod infrastructure;
 pub mod presentation;
 
+/// The Temporal worker's template helpers, shared with the integration tests.
+#[cfg(test)]
+#[path = "../tests/worker_templates/mod.rs"]
+mod worker_templates;
+
 pub use domain::*;

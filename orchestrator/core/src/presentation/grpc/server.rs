@@ -5918,58 +5918,12 @@ mod tests {
             out
         }
 
-        /// The worker's `json` helper, `JSON.stringify(value)`
-        /// (`aegis-temporal-worker` `ad1ba6c` `aegis-workflow.ts` 74).
-        pub(super) fn worker_json<'reg, 'rc>(
-            h: &handlebars::Helper<'rc>,
-            _: &'reg handlebars::Handlebars<'reg>,
-            _: &'rc handlebars::Context,
-            _: &mut handlebars::RenderContext<'reg, 'rc>,
-            out: &mut dyn handlebars::Output,
-        ) -> handlebars::HelperResult {
-            let value = h
-                .param(0)
-                .map(|p| p.value().clone())
-                .unwrap_or(serde_json::Value::Null);
-            out.write(&serde_json::to_string(&value).expect("a JSON value serializes"))?;
-            Ok(())
-        }
-
-        /// The worker's `keys` helper (`aegis-workflow.ts` 81-95 at `ad1ba6c`):
-        /// a JSON string is parsed first; an object's keys as a JSON array,
-        /// anything else "[]".
-        fn worker_keys<'reg, 'rc>(
-            h: &handlebars::Helper<'rc>,
-            _: &'reg handlebars::Handlebars<'reg>,
-            _: &'rc handlebars::Context,
-            _: &mut handlebars::RenderContext<'reg, 'rc>,
-            out: &mut dyn handlebars::Output,
-        ) -> handlebars::HelperResult {
-            let mut value = h
-                .param(0)
-                .map(|p| p.value().clone())
-                .unwrap_or(serde_json::Value::Null);
-            if let serde_json::Value::String(text) = &value {
-                value = serde_json::from_str(text).unwrap_or(serde_json::Value::Null);
-            }
-            let keys = match &value {
-                serde_json::Value::Object(map) => {
-                    serde_json::to_string(&map.keys().cloned().collect::<Vec<String>>())
-                        .expect("keys serialize")
-                }
-                _ => "[]".to_string(),
-            };
-            out.write(&keys)?;
-            Ok(())
-        }
-
         /// The worker's `renderTemplate`: the blackboard is also exposed
         /// under `blackboard`, and a missing path renders as "".
         pub(super) fn render_like_worker(template: &str, blackboard: &serde_json::Value) -> String {
             let mut handlebars = handlebars::Handlebars::new();
             handlebars.register_escape_fn(worker_escape);
-            handlebars.register_helper("json", Box::new(worker_json));
-            handlebars.register_helper("keys", Box::new(worker_keys));
+            crate::worker_templates::register_worker_helpers(&mut handlebars);
             let mut context = blackboard.clone();
             context["blackboard"] = blackboard.clone();
             handlebars

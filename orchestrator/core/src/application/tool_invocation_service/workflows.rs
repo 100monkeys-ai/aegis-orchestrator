@@ -3500,10 +3500,12 @@ mod workflow_run_tests {
                 _ => None,
             })
             .expect("transcribe-audio has its model step");
+        let mut worker = handlebars::Handlebars::new();
+        crate::worker_templates::register_worker_helpers(&mut worker);
         let rendered: Vec<String> = command
             .iter()
             .map(|arg| {
-                handlebars::Handlebars::new()
+                worker
                     .render_template(arg, &json!({ "input": input }))
                     .unwrap()
             })

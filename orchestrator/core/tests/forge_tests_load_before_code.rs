@@ -18,6 +18,8 @@
 //! from the template, under `sh` against the suite outputs Python's unittest
 //! and pytest print.
 
+mod worker_templates;
+
 use aegis_orchestrator_core::domain::agent::{
     ExecutionMode, ExecutionStrategy, ImagePullPolicy, ValidatorSpec,
 };
@@ -577,7 +579,9 @@ fn failed_sentence(blackboard: serde_json::Value) -> String {
         panic!("FAILED is an Action state");
     };
     let template = args.get("sentence").expect("FAILED writes a sentence");
-    handlebars::Handlebars::new()
+    let mut worker = handlebars::Handlebars::new();
+    worker_templates::register_worker_helpers(&mut worker);
+    worker
         .render_template(template, &blackboard)
         .unwrap_or_else(|e| panic!("FAILED's sentence does not render: {e}"))
 }

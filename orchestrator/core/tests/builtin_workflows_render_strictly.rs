@@ -16,96 +16,21 @@
 //! (`aegis-temporal-worker` `src/workflows/aegis-workflow.ts`), so a field
 //! that only some answers carry is missing here.
 
+mod worker_templates;
+
 use aegis_orchestrator_core::infrastructure::prompt_template_engine::render_error_placeholder;
-use handlebars::{Context, Handlebars, Helper, HelperResult, JsonRender, Output, RenderContext};
+use handlebars::Handlebars;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashSet};
 
 const ERROR: &str = "{{ ERROR";
 
-/// A helper's parameter, null when its path is missing.
-fn param(h: &Helper<'_>, index: usize) -> Value {
-    h.param(index)
-        .map(|p| p.value().clone())
-        .unwrap_or(Value::Null)
-}
-
-fn default_helper(
-    h: &Helper<'_>,
-    _: &Handlebars<'_>,
-    _: &Context,
-    _: &mut RenderContext<'_, '_>,
-    out: &mut dyn Output,
-) -> HelperResult {
-    let value = param(h, 0);
-    let chosen = if value.is_null() || value == "" {
-        param(h, 1)
-    } else {
-        value
-    };
-    out.write(&chosen.render())?;
-    Ok(())
-}
-
-fn json_helper(
-    h: &Helper<'_>,
-    _: &Handlebars<'_>,
-    _: &Context,
-    _: &mut RenderContext<'_, '_>,
-    out: &mut dyn Output,
-) -> HelperResult {
-    out.write(&param(h, 0).to_string())?;
-    Ok(())
-}
-
-fn first_line_helper(
-    h: &Helper<'_>,
-    _: &Handlebars<'_>,
-    _: &Context,
-    _: &mut RenderContext<'_, '_>,
-    out: &mut dyn Output,
-) -> HelperResult {
-    let text = param(h, 0).render();
-    out.write(text.lines().next().unwrap_or_default().trim())?;
-    Ok(())
-}
-
-fn trim_helper(
-    h: &Helper<'_>,
-    _: &Handlebars<'_>,
-    _: &Context,
-    _: &mut RenderContext<'_, '_>,
-    out: &mut dyn Output,
-) -> HelperResult {
-    out.write(param(h, 0).render().trim())?;
-    Ok(())
-}
-
-fn keys_helper(
-    h: &Helper<'_>,
-    _: &Handlebars<'_>,
-    _: &Context,
-    _: &mut RenderContext<'_, '_>,
-    out: &mut dyn Output,
-) -> HelperResult {
-    let keys: Vec<String> = param(h, 0)
-        .as_object()
-        .map(|object| object.keys().cloned().collect())
-        .unwrap_or_default();
-    out.write(&json!(keys).to_string())?;
-    Ok(())
-}
-
-/// The worker's engine: strict, with the worker's helpers the built-ins use.
+/// The worker's engine: strict, with the worker's helpers.
 /// A helper it does not register fails its template.
 fn engine() -> Handlebars<'static> {
     let mut engine = Handlebars::new();
     engine.set_strict_mode(true);
-    engine.register_helper("default", Box::new(default_helper));
-    engine.register_helper("json", Box::new(json_helper));
-    engine.register_helper("first_line", Box::new(first_line_helper));
-    engine.register_helper("trim", Box::new(trim_helper));
-    engine.register_helper("keys", Box::new(keys_helper));
+    worker_templates::register_worker_helpers(&mut engine);
     engine
 }
 
