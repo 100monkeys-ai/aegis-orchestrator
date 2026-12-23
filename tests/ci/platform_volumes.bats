@@ -37,9 +37,11 @@ SH
 echo "chown $*" >>"$CALLS"
 case "$*" in *temporal-worker*) exit "${CHOWN_STATUS:-0}" ;; esac
 SH
-  cat >"$dir/bin/su" <<'SH'
+  # Asked to run `true`, it answers whether the container has the right.
+  cat >"$dir/bin/setpriv" <<'SH'
 #!/bin/sh
-echo "su" >>"$CALLS"
+case "$*" in *" true") exit "${SETPRIV_STATUS:-0}" ;; esac
+echo "$HOME $USER $LOGNAME $SHELL: setpriv $*" >>"$CALLS"
 SH
   for name in getent groupadd usermod; do
     printf '#!/bin/sh\nexit 0\n' >"$dir/bin/$name"
@@ -61,7 +63,7 @@ platform_chowns() {
   run sh "$dir/entrypoint.sh"
   [ "$status" -eq 0 ]
   [ "$(platform_chowns)" = "chown -h 54321:54321 $volume" ]
-  [ "$(tail -n 1 "$CALLS")" = "su" ]
+  [[ "$(tail -n 1 "$CALLS")" == *" setpriv "* ]]
   [[ "$output" == *"$volume"*"now belongs to aegis"* ]]
 }
 
@@ -103,7 +105,24 @@ platform_chowns() {
   run sh "$dir/entrypoint.sh"
   [ "$status" -eq 0 ]
   [[ "$output" == *"could not give $volume"* ]]
-  [ "$(tail -n 1 "$CALLS")" = "su" ]
+  [[ "$(tail -n 1 "$CALLS")" == *" setpriv "* ]]
+}
+
+# The runtime listens on 53 and on the ports a run's network rules name, in
+# its container's own network, where ports below 1024 are root's.
+@test "the runtime is aegis, with the right to listen below 1024 and no other" {
+  run sh "$dir/entrypoint.sh" /usr/local/bin/aegis-runtime --daemon
+  [ "$status" -eq 0 ]
+  [ "$(tail -n 1 "$CALLS")" = "/home/aegis aegis aegis /bin/sh: setpriv --reuid=aegis --regid=aegis --init-groups --inh-caps=-all,+net_bind_service --ambient-caps=-all,+net_bind_service -- /usr/local/bin/aegis-runtime --daemon" ]
+  [[ "$output" != *"NET_BIND_SERVICE"* ]]
+}
+
+@test "in a container without that right the runtime still starts, with none, and says so" {
+  export SETPRIV_STATUS=1
+  run sh "$dir/entrypoint.sh" /usr/local/bin/aegis-runtime --daemon
+  [ "$status" -eq 0 ]
+  [ "$(tail -n 1 "$CALLS")" = "/home/aegis aegis aegis /bin/sh: setpriv --reuid=aegis --regid=aegis --init-groups --inh-caps=-all --ambient-caps=-all -- /usr/local/bin/aegis-runtime --daemon" ]
+  [[ "$output" == *"this container has no NET_BIND_SERVICE"* ]]
 }
 
 @test "every runtime image has the worker's volume folder, made before /app is given to aegis" {

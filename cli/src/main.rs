@@ -45,6 +45,7 @@ use tracing_subscriber::{filter::FilterExt, layer::SubscriberExt, util::Subscrib
 mod auth;
 mod commands;
 mod daemon;
+mod low_ports;
 mod output;
 mod util;
 
@@ -295,8 +296,13 @@ enum Commands {
     },
 }
 
+fn main() -> Result<()> {
+    low_ports::keep_from_children();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     if let Some(workspace) = cli.workspace.clone() {
         auth::set_workspace_flag(workspace);

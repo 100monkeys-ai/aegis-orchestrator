@@ -84,6 +84,19 @@ give_platform_volumes() {
 }
 give_platform_volumes
 
-# Drop root privileges and run runtime in foreground as PID 1 child under tini.
-# With `sh -c`, first arg after `--` becomes $0, so exec must include $0.
-exec su -s /bin/sh aegis -c 'exec "$0" "$@"' -- "$@"
+# Run the runtime in the foreground as aegis, as tini's own child: tini's
+# signals reach it directly, and it has the whole stop time to end in.
+#
+# It listens on ports below 1024 in its container's network, which Linux keeps
+# for root: 53, and the ports a run's network rules name. So of root's
+# capabilities it keeps that one, NET_BIND_SERVICE, and no other. A container
+# that was not given it starts the runtime without it.
+kept=-all,+net_bind_service
+if ! setpriv --inh-caps="$kept" --ambient-caps="$kept" true 2>/dev/null; then
+  echo "runtime-entrypoint: this container has no NET_BIND_SERVICE, so the runtime cannot listen on ports below 1024 unless net.ipv4.ip_unprivileged_port_start allows it" >&2
+  kept=-all
+fi
+# setpriv leaves the environment as it is.
+export HOME=/home/aegis SHELL=/bin/sh USER=aegis LOGNAME=aegis
+exec setpriv --reuid=aegis --regid=aegis --init-groups \
+  --inh-caps="$kept" --ambient-caps="$kept" -- "$@"
