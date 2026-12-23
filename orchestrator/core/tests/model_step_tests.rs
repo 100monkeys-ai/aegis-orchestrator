@@ -516,6 +516,37 @@ fn the_pipeline_publishes_the_tdrz_tag_with_its_build_arguments() {
     }
 }
 
+/// A model image that fails to build holds up no deploy of the core (ci
+/// 51322446175): no job the `deploy` job needs, directly or through another,
+/// builds one.
+#[test]
+fn the_deploy_job_waits_for_no_model_image() {
+    let pipeline: serde_yaml::Value = serde_yaml::from_str(
+        &std::fs::read_to_string(repo_root().join(".github/workflows/pipeline.yml")).unwrap(),
+    )
+    .unwrap();
+    let mut waiting = vec!["deploy".to_string()];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(name) = waiting.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let job = &pipeline["jobs"][name.as_str()];
+        assert!(job.is_mapping(), "pipeline.yml has no job {name}");
+        for need in job["needs"].as_sequence().into_iter().flatten() {
+            waiting.push(need.as_str().unwrap().to_string());
+        }
+        for step in job["steps"].as_sequence().into_iter().flatten() {
+            let run = step["run"].as_str().unwrap_or_default();
+            assert!(
+                !run.contains("docker/Dockerfile.model-whisper"),
+                "the core's deploy waits for job {name}, which builds a model image"
+            );
+        }
+    }
+    assert!(seen.len() > 2, "the deploy job needs nothing: {seen:?}");
+}
+
 /// G1, M4: the whisper image is a CPU build whose base is pinned by digest and
 /// whose engine source and weights are checked by `sha256sum -c`.
 #[test]

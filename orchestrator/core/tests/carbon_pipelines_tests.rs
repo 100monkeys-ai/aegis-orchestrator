@@ -35,6 +35,10 @@ const NOT_YET: &[(&str, &str)] = &[
         "publishing the image waits for the cutover (ADR-0229 D2)",
     ),
     (
+        "model-images",
+        "publishing the model images waits for the cutover, as build-deploy does",
+    ),
+    (
         "deploy",
         "becomes a Subworkflow of the registered aegis-deploy workflow at the cutover",
     ),

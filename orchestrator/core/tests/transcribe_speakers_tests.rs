@@ -379,8 +379,9 @@ fn the_image_records_its_model_name() {
 }
 
 /// S8a: the weights' location is a build argument, `WHISPER_MODEL_URL`, whose
-/// default is the location the base model has always been fetched from; the
-/// base defaults are unchanged.
+/// default is the base model in whisper.cpp's own repository, at a pinned
+/// revision; the weights are fetched with curl, which goes on with a transfer
+/// that stopped (ADD kept a partial one); the base defaults are unchanged.
 #[test]
 fn the_dockerfile_takes_its_model_url_by_build_argument() {
     let dockerfile = dockerfile();
@@ -388,14 +389,19 @@ fn the_dockerfile_takes_its_model_url_by_build_argument() {
     for expected in [
         "ARG WHISPER_MODEL=base",
         "ARG WHISPER_MODEL_SHA256=60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
-        "ARG WHISPER_MODEL_URL=https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${WHISPER_MODEL}.bin",
-        "ADD ${WHISPER_MODEL_URL} /tmp/ggml-model.bin",
+        "ARG WHISPER_MODEL_URL=https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-${WHISPER_MODEL}.bin",
     ] {
         assert!(
             lines.contains(&expected),
             "the Dockerfile has no line {expected:?}"
         );
     }
+    assert!(
+        dockerfile.contains("until curl -fsSL -C - ")
+            && dockerfile.contains(r#"-o /tmp/ggml-model.bin "${WHISPER_MODEL_URL}""#)
+            && !lines.iter().any(|line| line.starts_with("ADD ")),
+        "the weights are not fetched by a transfer that goes on after a stop"
+    );
     assert!(
         dockerfile
             .contains(r#"echo "${WHISPER_MODEL_SHA256}  /tmp/ggml-model.bin" | sha256sum -c -"#),

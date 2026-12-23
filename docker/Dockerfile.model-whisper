@@ -63,9 +63,19 @@ ARG WHISPER_CPP_VERSION=1.9.4
 ARG WHISPER_CPP_SHA256=57e280cee375ab02425b806ad5146b99f6eb9357e3c2b31357c8a6af2e2e44ae
 ARG WHISPER_MODEL=base
 ARG WHISPER_MODEL_SHA256=60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe
-ARG WHISPER_MODEL_URL=https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${WHISPER_MODEL}.bin
-ADD https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v${WHISPER_CPP_VERSION}.tar.gz /tmp/whisper-cpp.tar.gz
-ADD ${WHISPER_MODEL_URL} /tmp/ggml-model.bin
+ARG WHISPER_MODEL_URL=https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-${WHISPER_MODEL}.bin
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+# curl and not ADD: ADD kept a transfer of the weights that was cut short and
+# tried it no second time (ci 51322446175). A stalled transfer of the weights
+# goes on from where it stopped, up to 20 times; the sums below still decide.
+RUN curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --speed-limit 10240 --speed-time 30 \
+        -o /tmp/whisper-cpp.tar.gz "https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v${WHISPER_CPP_VERSION}.tar.gz" \
+    && n=0 \
+    && until curl -fsSL -C - --connect-timeout 20 --speed-limit 10240 --speed-time 30 -o /tmp/ggml-model.bin "${WHISPER_MODEL_URL}"; do \
+        n=$((n + 1)); [ "$n" -lt 20 ] || exit 1; sleep 3; \
+    done
 RUN echo "${WHISPER_CPP_SHA256}  /tmp/whisper-cpp.tar.gz" | sha256sum -c - \
     && echo "${WHISPER_MODEL_SHA256}  /tmp/ggml-model.bin" | sha256sum -c -
 RUN apt-get update \
