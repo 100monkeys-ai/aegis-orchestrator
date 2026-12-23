@@ -32,6 +32,7 @@ use aegis_orchestrator_core::infrastructure::network_layer::run::{NalAttachment,
 use aegis_orchestrator_core::infrastructure::network_layer::steps::{
     RecordRunContexts, RunStepNetworks,
 };
+use aegis_orchestrator_core::infrastructure::network_layer::terminate::NodeTermination;
 use aegis_orchestrator_core::infrastructure::network_layer::{
     EngineRunNetworkProvider, EngineSidecars,
 };
@@ -64,6 +65,25 @@ pub fn ceilings_of(
             )
         })
         .collect()
+}
+
+/// The node's own CA bundle, which the network layer trusts an upstream by
+/// beside the Mozilla roots (D3): the file `SSL_CERT_FILE` names, else the
+/// distribution's. A bundle the node names and cannot read is an error; a
+/// node with none has the Mozilla roots alone.
+fn node_ca_bundle() -> Result<Option<Vec<u8>>> {
+    if let Some(path) = std::env::var_os("SSL_CERT_FILE") {
+        let path = std::path::PathBuf::from(path);
+        return std::fs::read(&path)
+            .map(Some)
+            .with_context(|| format!("reading SSL_CERT_FILE {}", path.display()));
+    }
+    Ok([
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    ]
+    .iter()
+    .find_map(|path| std::fs::read(path).ok()))
 }
 
 /// The network layer's events, logged (D11's record is the bus and
@@ -201,6 +221,12 @@ pub async fn wire(
         return Ok(Arc::new(NoStepNetworks));
     };
     let layer = run_network_layer(config, docker).await?;
+    // A `tls: terminate` rule's secret is read as a step's own is (D3, AEGIS
+    // ADR-172 D3).
+    layer.set_termination(
+        NodeTermination::new(node_ca_bundle()?.as_deref(), steps.run_secrets())
+            .map_err(|e| anyhow!("the network layer's TLS termination: {e}"))?,
+    );
     let presets = PresetCatalog::with_operator(&config.presets)
         .map_err(|e| anyhow!("spec.network_layer.presets: {e}"))?;
     let ceilings = ceilings_of(contexts);

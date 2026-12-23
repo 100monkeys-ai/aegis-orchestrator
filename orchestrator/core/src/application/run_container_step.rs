@@ -18,6 +18,7 @@ use crate::domain::shared_kernel::VolumeId;
 pub use crate::domain::workflow::RUN_ATTACHMENTS_VOLUME;
 use crate::domain::workflow::{run_repository_volume, RUN_REPOSITORY_VOLUME};
 use crate::domain::workflow::{ContainerRunConfig, ParallelCompletionStrategy, StateName};
+use crate::domain::workspace_secrets::{RunSecrets, SecretRef};
 use crate::infrastructure::event_bus::EventBus;
 use chrono::Utc;
 use std::sync::Arc;
@@ -136,6 +137,16 @@ pub trait StepNetworks: Send + Sync {
     ) -> Result<crate::domain::runtime::RunEndpoint, String>;
     /// Unbind a step at its end.
     async fn release_step(&self, run: uuid::Uuid, endpoint: &crate::domain::runtime::RunEndpoint);
+    /// The run's CA certificate, in PEM, for the container at `endpoint`,
+    /// where one of its rules has the network layer end TLS (D3). By
+    /// default, none.
+    async fn run_ca(
+        &self,
+        _run: uuid::Uuid,
+        _endpoint: &crate::domain::runtime::RunEndpoint,
+    ) -> Option<String> {
+        None
+    }
     /// Place an image build of `state` on the run's step network, bound to
     /// `declared` as a step is (AEGIS ADR-174 D5). The engine addresses the
     /// build's `RUN` containers itself, so a layer that knows a container by
@@ -152,6 +163,117 @@ pub trait StepNetworks: Send + Sync {
     /// Unbind an image build at its end. By default, as a step.
     async fn release_build(&self, run: uuid::Uuid, endpoint: &crate::domain::runtime::RunEndpoint) {
         self.release_step(run, endpoint).await
+    }
+}
+
+/// The CA a step with a `tls: terminate` rule verifies that host by (AEGIS
+/// ADR-169 D3); none for a step without one. A step that cannot be given it
+/// could reach the host only by not verifying it, so it is refused.
+async fn step_run_ca(
+    networks: &dyn StepNetworks,
+    run: uuid::Uuid,
+    input: &RunContainerStepInput,
+    endpoint: &crate::domain::runtime::RunEndpoint,
+) -> Result<Option<String>, String> {
+    let Some(rule) = input.network.terminate_rule() else {
+        return Ok(None);
+    };
+    if input.read_only_root_filesystem {
+        return Err(format!(
+            "egress rule {rule} cannot be served: a step with a read-only root filesystem cannot be given the run's CA"
+        ));
+    }
+    match networks.run_ca(run, endpoint).await {
+        Some(ca) => Ok(Some(ca)),
+        None => Err(format!(
+            "egress rule {rule} cannot be served: the run has no CA to end TLS with"
+        )),
+    }
+}
+
+/// Whether `run` of `tenant` may read a `((secret.…))` of its workspace; the
+/// refusal is a sentence.
+async fn may_read_secrets(
+    proposed: &dyn crate::domain::proposed_run::ProposedRuns,
+    readers: Option<&Arc<dyn crate::domain::workspace_secrets::SecretReaders>>,
+    tenant: &crate::domain::tenant::TenantId,
+    run: uuid::Uuid,
+) -> Result<(), String> {
+    // Carbon Forge ADR-0217 D2.4 and ADR-0229 D1.3: a proposed run and a
+    // shadow run read no vault, and a run whose record cannot be read is
+    // not taken for one that may.
+    match proposed.vault_refusal(tenant, run).await {
+        Ok(None) => {}
+        Ok(Some(refusal)) => return Err(refusal.to_string()),
+        Err(e) => {
+            warn!(error = %e, "a step's run could not be read as proposed or not");
+            return Err(
+                "the step's run could not be read, so its ((secret.…)) is not read".into(),
+            );
+        }
+    }
+    if tenant.is_system() || !(tenant.is_team() || tenant.as_str().starts_with("u-")) {
+        return Err("only a workspace's own run may name ((secret.…)) in a step's env".into());
+    }
+    // aegis-architecture ITEM-40 (Jeshua, Q-52): a team's secret values
+    // reach only a run its owner or an admin started, or a workload a
+    // team manager bound; when that cannot be read, none.
+    if tenant.is_team() {
+        let Some(readers) = readers else {
+            return Err(
+                "this node cannot read who started the run, so a team's ((secret.…)) is not read"
+                    .into(),
+            );
+        };
+        match readers.read_refusal(tenant, run).await {
+            Ok(None) => {}
+            Ok(Some(refusal)) => return Err(refusal.to_string()),
+            Err(e) => {
+                warn!(error = %e, "who started a step's run could not be read");
+                return Err(
+                    "who started the step's run could not be read, so its ((secret.…)) is not read"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`RunSecrets`] over the workspace store a step's own secrets are read
+/// from.
+struct InjectedSecrets {
+    secrets: Arc<crate::infrastructure::secrets_manager::SecretsManager>,
+    proposed: Arc<dyn crate::domain::proposed_run::ProposedRuns>,
+    readers: Option<Arc<dyn crate::domain::workspace_secrets::SecretReaders>>,
+}
+
+#[async_trait::async_trait]
+impl RunSecrets for InjectedSecrets {
+    async fn read(
+        &self,
+        tenant: &crate::domain::tenant::TenantId,
+        run: uuid::Uuid,
+        reference: &SecretRef,
+    ) -> Result<crate::domain::secrets::SensitiveString, String> {
+        may_read_secrets(self.proposed.as_ref(), self.readers.as_ref(), tenant, run).await?;
+        let at = reference.location(tenant);
+        // Never the read cache: a revoked key stops at the next connection.
+        self.secrets
+            .read_secret_live(
+                &at.effective_mount(),
+                at.path(),
+                &crate::domain::secrets::AccessContext::system("aegis-network-layer"),
+            )
+            .await
+            .ok()
+            .and_then(|mut fields| fields.remove(&reference.field))
+            .ok_or_else(|| {
+                format!(
+                    "the secret {}#{} could not be read from the workspace's secrets/",
+                    reference.path, reference.field
+                )
+            })
     }
 }
 
@@ -800,56 +922,15 @@ impl RunContainerStepUseCase {
                 "this node has no secret store for a step's ((secret.…))".into(),
             ));
         };
-        // Carbon Forge ADR-0217 D2.4 and ADR-0229 D1.3: a proposed run and a
-        // shadow run read no vault, and a run whose record cannot be read is
-        // not taken for one that may.
         let Some(run) = input.workflow_execution_id else {
             return Err(RunContainerStepError::Refused(
                 "a step that names no workflow run reads no ((secret.…))".into(),
             ));
         };
-        match proposed.vault_refusal(&input.tenant_id, run).await {
-            Ok(None) => {}
-            Ok(Some(refusal)) => {
-                return Err(RunContainerStepError::Refused(refusal.to_string()));
-            }
-            Err(e) => {
-                warn!(error = %e, "a step's run could not be read as proposed or not");
-                return Err(RunContainerStepError::Refused(
-                    "the step's run could not be read, so its ((secret.…)) is not read".into(),
-                ));
-            }
-        }
         let tenant = &input.tenant_id;
-        if tenant.is_system() || !(tenant.is_team() || tenant.as_str().starts_with("u-")) {
-            return Err(RunContainerStepError::Refused(
-                "only a workspace's own run may name ((secret.…)) in a step's env".into(),
-            ));
-        }
-        // aegis-architecture ITEM-40 (Jeshua, Q-52): a team's secret values
-        // reach only a run its owner or an admin started, or a workload a
-        // team manager bound; when that cannot be read, none.
-        if tenant.is_team() {
-            let Some(readers) = self.readers.get() else {
-                return Err(RunContainerStepError::Refused(
-                    "this node cannot read who started the run, so a team's ((secret.…)) is not read"
-                        .into(),
-                ));
-            };
-            match readers.read_refusal(tenant, run).await {
-                Ok(None) => {}
-                Ok(Some(refusal)) => {
-                    return Err(RunContainerStepError::Refused(refusal.to_string()));
-                }
-                Err(e) => {
-                    warn!(error = %e, "who started a step's run could not be read");
-                    return Err(RunContainerStepError::Refused(
-                        "who started the step's run could not be read, so its ((secret.…)) is not read"
-                            .into(),
-                    ));
-                }
-            }
-        }
+        may_read_secrets(proposed.as_ref(), self.readers.get(), tenant, run)
+            .await
+            .map_err(RunContainerStepError::Refused)?;
         for r in wanted {
             if values.contains_key(&r) {
                 continue;
@@ -875,6 +956,18 @@ impl RunContainerStepUseCase {
             *value = render(value, &values).map_err(RunContainerStepError::Refused)?;
         }
         Ok(values)
+    }
+
+    /// Where the network layer reads a secret it injects for a run (AEGIS
+    /// ADR-172 D3): the store a step's own `((secret.…))` is read from, under
+    /// the same refusals. None where the node has no secret store.
+    pub fn run_secrets(&self) -> Option<Arc<dyn RunSecrets>> {
+        let (secrets, proposed) = self.secrets.get()?;
+        Some(Arc::new(InjectedSecrets {
+            secrets: secrets.clone(),
+            proposed: proposed.clone(),
+            readers: self.readers.get().cloned(),
+        }))
     }
 
     /// Place every step on its run's step network (AEGIS ADR-169 D8).
@@ -913,7 +1006,10 @@ impl RunContainerStepUseCase {
             .place_step(run, &input.tenant_id, &input.state_name, &input.network)
             .await
             .map_err(RunContainerStepError::Refused)?;
-        let result = self.run_placed(input, endpoint.clone()).await;
+        let result = match step_run_ca(networks.as_ref(), run, &input, &endpoint).await {
+            Ok(run_ca) => self.run_placed(input, endpoint.clone(), run_ca).await,
+            Err(refusal) => Err(RunContainerStepError::Refused(refusal)),
+        };
         networks.release_step(run, &endpoint).await;
         result
     }
@@ -922,6 +1018,7 @@ impl RunContainerStepUseCase {
         &self,
         mut input: RunContainerStepInput,
         endpoint: crate::domain::runtime::RunEndpoint,
+        run_ca: Option<String>,
     ) -> Result<RunContainerStepOutput, RunContainerStepError> {
         let step = input.execution_id;
         self.mount_run_volumes(&input).await?;
@@ -965,7 +1062,9 @@ impl RunContainerStepUseCase {
             Some(plan) => (plan.restore.clone(), plan.collect.clone()),
             None => (Vec::new(), Vec::new()),
         };
-        let result = self.execute_with(input, endpoint, restore, collect).await;
+        let result = self
+            .execute_with(input, endpoint, restore, collect, run_ca)
+            .await;
         self.put_back(step);
         self.remove_attachments(staged).await;
         // The run's record and the workflow never see a secret's value.
@@ -1366,7 +1465,7 @@ impl RunContainerStepUseCase {
         input: RunContainerStepInput,
         endpoint: crate::domain::runtime::RunEndpoint,
     ) -> Result<RunContainerStepOutput, ContainerStepError> {
-        self.execute_with(input, endpoint, Vec::new(), Vec::new())
+        self.execute_with(input, endpoint, Vec::new(), Vec::new(), None)
             .await
     }
 
@@ -1376,6 +1475,7 @@ impl RunContainerStepUseCase {
         endpoint: crate::domain::runtime::RunEndpoint,
         restore: Vec<crate::domain::runtime::RestoreArchive>,
         collect: Vec<crate::domain::runtime::CollectRequest>,
+        run_ca: Option<String>,
     ) -> Result<RunContainerStepOutput, ContainerStepError> {
         let max_attempts = input.max_attempts.max(1);
         // A reference reaches here only on a path that did not resolve it
@@ -1437,6 +1537,10 @@ impl RunContainerStepUseCase {
                 files: Vec::new(),
                 restore: restore.clone(),
                 collect: collect.clone(),
+            };
+            let config = match &run_ca {
+                Some(ca) => config.trusting_run_ca(ca.clone()),
+                None => config,
             };
 
             match self.runner.run_step(config).await {
@@ -1894,6 +1998,168 @@ mod tests {
             placed(runner.clone()).run(shared).await,
             Err(RunContainerStepError::Refused(_))
         ));
+    }
+
+    /// A run network whose run has a CA.
+    struct TerminatingNetwork;
+
+    #[async_trait]
+    impl StepNetworks for TerminatingNetwork {
+        async fn place_step(
+            &self,
+            _run: uuid::Uuid,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _state: &StateName,
+            _declared: &crate::domain::network_policy::NetworkPolicy,
+        ) -> Result<crate::domain::runtime::RunEndpoint, String> {
+            Ok(endpoint())
+        }
+
+        async fn release_step(
+            &self,
+            _run: uuid::Uuid,
+            _endpoint: &crate::domain::runtime::RunEndpoint,
+        ) {
+        }
+
+        async fn run_ca(
+            &self,
+            _run: uuid::Uuid,
+            _endpoint: &crate::domain::runtime::RunEndpoint,
+        ) -> Option<String> {
+            Some("RUN-CA".to_string())
+        }
+    }
+
+    /// AEGIS ADR-169 D3, ADR-172 D3: a step whose policy terminates TLS is
+    /// given the run's CA in a file its trust variables name, and the secret
+    /// the network layer injects is in neither its environment nor its files.
+    #[tokio::test]
+    async fn only_a_step_with_a_terminate_rule_trusts_the_runs_ca() {
+        use crate::domain::runtime::{RUN_TRUST_ENV, RUN_TRUST_FILE};
+        let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+            "harness".to_string(),
+            vec![
+                StubOutcome::Success(ok_result(0)),
+                StubOutcome::Success(ok_result(0)),
+            ],
+        )]));
+        let use_case = RunContainerStepUseCase::new(runner.clone());
+        use_case.set_step_networks(Arc::new(TerminatingNetwork));
+        let terminating = || -> crate::domain::network_policy::NetworkPolicy {
+            serde_yaml::from_str(
+                "egress:\n  - host: api.model.example\n    ports: [443]\n    protocol: http\n    tls: terminate\n    inject: {header: x-api-key, secret: \"((secret.model/api#key))\"}\n",
+            )
+            .unwrap()
+        };
+        let mut input = make_input("harness");
+        input.network = terminating();
+        input
+            .env
+            .insert("CURL_CA_BUNDLE".into(), "/own/bundle.pem".into());
+        use_case.run(input).await.unwrap();
+        use_case.run(make_input("harness")).await.unwrap();
+
+        let recorded = runner.recorded_configs();
+        assert_eq!(recorded[0].files.len(), 1);
+        assert_eq!(recorded[0].files[0].path, RUN_TRUST_FILE);
+        assert_eq!(recorded[0].files[0].content, b"RUN-CA");
+        assert_eq!(recorded[0].files[0].mode, 0o444);
+        for key in RUN_TRUST_ENV {
+            let expected = if key == "CURL_CA_BUNDLE" {
+                "/own/bundle.pem"
+            } else {
+                RUN_TRUST_FILE
+            };
+            assert_eq!(
+                recorded[0].env.get(key).map(String::as_str),
+                Some(expected),
+                "{key}"
+            );
+            assert_eq!(recorded[1].env.get(key), None, "{key}");
+        }
+        assert!(!format!("{:?}", recorded[0].env).contains("secret"));
+        assert!(recorded[1].files.is_empty());
+
+        // The CA cannot be put in a read-only root, and a network with no CA
+        // cannot serve the rule: both are refused before any container.
+        let mut read_only = make_input("harness");
+        read_only.network = terminating();
+        read_only.read_only_root_filesystem = true;
+        let refused = use_case.run(read_only).await.err().unwrap().to_string();
+        assert!(refused.contains("read-only root filesystem"), "{refused}");
+        let mut no_ca = make_input("harness");
+        no_ca.network = terminating();
+        let refused = placed(runner.clone())
+            .run(no_ca)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(refused.contains("api.model.example"), "{refused}");
+        assert_eq!(runner.recorded_configs().len(), 2);
+    }
+
+    /// AEGIS ADR-172 D3: what the network layer injects is read as the step's
+    /// own `((secret.…))` is: from the run's workspace, never for a proposed
+    /// run, and never from the read cache.
+    #[tokio::test]
+    async fn an_injected_secret_is_read_under_the_steps_own_rules() {
+        use crate::domain::secrets::{AccessContext, SensitiveString};
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        let team =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let store = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+        ));
+        let reference = SecretRef::parse("model/api#key").unwrap();
+        let at = reference.location(&team);
+        store
+            .write_secret(
+                &at.effective_mount(),
+                at.path(),
+                HashMap::from([("key".to_string(), SensitiveString::new("sk-model"))]),
+                &AccessContext::system("test"),
+            )
+            .await
+            .unwrap();
+        let runner = || Arc::new(StubContainerStepRunner::default());
+        assert!(placed(runner()).run_secrets().is_none());
+
+        let use_case = placed(runner()).with_secrets(store.clone(), Arc::new(Proposed(false)));
+        use_case.set_secret_readers(Arc::new(Readers(None)));
+        let secrets = use_case.run_secrets().unwrap();
+        let read = secrets
+            .read(&team, uuid::Uuid::nil(), &reference)
+            .await
+            .unwrap();
+        assert_eq!(read.expose(), "sk-model");
+        let absent = SecretRef::parse("model/api#other").unwrap();
+        let refused = secrets
+            .read(&team, uuid::Uuid::nil(), &absent)
+            .await
+            .err()
+            .unwrap();
+        assert!(refused.contains("model/api#other"), "{refused}");
+        let system = crate::domain::tenant::TenantId::system();
+        assert!(secrets
+            .read(&system, uuid::Uuid::nil(), &reference)
+            .await
+            .is_err());
+
+        let proposed = placed(runner()).with_secrets(store, Arc::new(Proposed(true)));
+        proposed.set_secret_readers(Arc::new(Readers(None)));
+        assert_eq!(
+            proposed
+                .run_secrets()
+                .unwrap()
+                .read(&team, uuid::Uuid::nil(), &reference)
+                .await
+                .err()
+                .unwrap(),
+            crate::domain::proposed_run::PROPOSED_RUN_READS_NO_VAULT
+        );
     }
 
     /// zaru ITEM-1682: a step reaches its own loopback and its state's

@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::IpAddr;
 
+use crate::domain::workspace_secrets::references;
+
 /// A workload's network policy (ADR-169 D1).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(try_from = "NetworkPolicySpec", into = "NetworkPolicySpec")]
@@ -107,7 +109,8 @@ pub struct PathRule {
 #[serde(deny_unknown_fields)]
 pub struct SecretInjection {
     pub header: String,
-    /// A `((secret.PATH#FIELD))` reference.
+    /// The header's value, naming the secret as `((secret.PATH#FIELD))`; text
+    /// around the reference is kept, as in `Bearer ((secret.PATH#FIELD))`.
     pub secret: String,
 }
 
@@ -292,11 +295,7 @@ impl TryFrom<EgressRuleSpec> for EgressRule {
             .map(|p| parse_path_rule(&raw, p))
             .collect::<Result<Vec<_>, _>>()?;
         if let Some(inject) = &spec.inject {
-            if inject.header.trim().is_empty() || inject.secret.trim().is_empty() {
-                return Err(format!(
-                    "egress rule for {raw}: inject names a header and a ((secret.PATH#FIELD))"
-                ));
-            }
+            check_injection(&raw, &host, inject)?;
         }
         Ok(EgressRule {
             target: EgressTarget::Host(host),
@@ -337,6 +336,21 @@ impl NetworkPolicy {
     /// Read a policy from its manifest form, with D1's refusals.
     pub fn from_spec(spec: NetworkPolicySpec) -> Result<Self, String> {
         Self::try_from(spec)
+    }
+
+    /// The first rule that has its host's TLS ended at the network layer.
+    pub fn terminate_rule(&self) -> Option<&EgressRule> {
+        self.egress.iter().find(|r| r.tls == TlsMode::Terminate)
+    }
+
+    /// The `tls: terminate` rules that hold `host` on `port`, in order.
+    pub fn terminate_rules(&self, host: &str, port: u16) -> Vec<EgressRule> {
+        self.egress
+            .iter()
+            .filter(|rule| rule.tls == TlsMode::Terminate && rule.ports.contains(&port))
+            .filter(|rule| matches!(&rule.target, EgressTarget::Host(h) if h.matches(host)))
+            .cloned()
+            .collect()
     }
 
     /// True when the policy admits no egress and no peer.
@@ -480,6 +494,14 @@ impl NetworkPolicy {
 }
 
 impl EgressRule {
+    /// True when a terminated request of `method` to `path` is within this
+    /// rule's `paths` (D3). A path the upstream could read as another one, by
+    /// a dot segment or an encoded separator, is within none.
+    pub fn admits_request(&self, method: &str, path: &str) -> bool {
+        self.paths.is_empty()
+            || (is_plain_path(path) && self.paths.iter().any(|p| p.admits(method, path)))
+    }
+
     /// True when this rule admits every connection `narrower` admits.
     pub fn covers(&self, narrower: &EgressRule) -> bool {
         let ports = narrower.ports.iter().all(|p| self.ports.contains(p));
@@ -598,6 +620,10 @@ impl fmt::Display for EgressRule {
                 if self.tls == TlsMode::Terminate {
                     f.write_str(" terminated")?;
                 }
+                // The reference, never the value.
+                if let Some(inject) = &self.inject {
+                    write!(f, " injecting {} from {}", inject.header, inject.secret)?;
+                }
                 Ok(())
             }
         }
@@ -614,6 +640,58 @@ impl fmt::Display for PeerRule {
             .join(",");
         write!(f, "{}:{ports}", self.service)
     }
+}
+
+/// The headers `inject` cannot set: each is the connection's own, or says
+/// where the request goes.
+const UNINJECTABLE_HEADERS: &[&str] = &[
+    "connection",
+    "content-length",
+    "expect",
+    "host",
+    "keep-alive",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// An injection's refusals (D3): it is for one named host, sets a header a
+/// request can carry, and names its secret by reference. No refusal repeats
+/// what was written where the reference belongs, which may be a secret.
+fn check_injection(raw: &str, host: &HostPattern, inject: &SecretInjection) -> Result<(), String> {
+    if !matches!(host, HostPattern::Exact(_)) {
+        return Err(format!(
+            "egress rule for {raw}: inject names one host; a wildcard would send the secret to every host it covers"
+        ));
+    }
+    let header = inject.header.trim();
+    let named = references(&inject.secret).is_ok_and(|found| !found.is_empty());
+    if header.is_empty() || !named {
+        return Err(format!(
+            "egress rule for {raw}: inject names a header and a ((secret.PATH#FIELD))"
+        ));
+    }
+    let token = header
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !token || UNINJECTABLE_HEADERS.contains(&header.to_ascii_lowercase().as_str()) {
+        return Err(format!(
+            "egress rule for {raw}: {header:?} is not a header inject can set"
+        ));
+    }
+    Ok(())
+}
+
+/// True when every reader of `path` reads the same one.
+fn is_plain_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    !["%2e", "%2f", "%5c", "\\"]
+        .iter()
+        .any(|encoded| lower.contains(encoded))
+        && !path.split('/').any(|segment| matches!(segment, "." | ".."))
 }
 
 fn checked_ports(ports: &[u16], what: &str) -> Result<Vec<u16>, String> {

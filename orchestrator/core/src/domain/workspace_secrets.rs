@@ -102,6 +102,21 @@ pub fn scrub(text: &str, values: &std::collections::HashMap<SecretRef, String>) 
     s
 }
 
+/// Where the network layer reads a secret it injects (AEGIS ADR-169 D3,
+/// ADR-172 D3): the run's own workspace, under the rules a step's
+/// `((secret.PATH#FIELD))` is read by.
+#[async_trait::async_trait]
+pub trait RunSecrets: Send + Sync {
+    /// `reference`'s value now, read as `run` of `tenant`, never from a
+    /// cache; the refusal is a sentence naming the reference.
+    async fn read(
+        &self,
+        tenant: &TenantId,
+        run: uuid::Uuid,
+        reference: &SecretRef,
+    ) -> Result<crate::domain::secrets::SensitiveString, String>;
+}
+
 /// The refusal of a team's secret to a run a team Member started
 /// (aegis-architecture ITEM-40; Jeshua, Q-52): a team's secret values are
 /// read only by a run its owner or an admin started, as reveal is theirs

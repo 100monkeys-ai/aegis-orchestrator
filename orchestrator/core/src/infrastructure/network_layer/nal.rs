@@ -19,6 +19,7 @@
 use super::dns;
 use super::forwarder::Listen;
 use super::proxy_protocol::{read_header, Transport};
+use super::terminate::{Counts, RunTermination, Terminated};
 use super::tls::{read_client_hello, HANDSHAKE};
 use crate::domain::network_decision::{
     pin_address, ConnectTarget, Decision, DenyReason, Destination, InternalHosts, NetworkDecision,
@@ -91,7 +92,7 @@ impl Dialer for DirectDialer {
 /// Which frontend a listening port serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Frontend {
-    /// TLS, routed by SNI and passed through.
+    /// TLS, routed by SNI, and passed through or terminated as its rule says.
     Tls,
     /// Plain HTTP, routed by `Host`.
     Http,
@@ -136,6 +137,9 @@ struct Inner {
     internal: InternalHosts,
     sink: Arc<dyn NetworkEventSink>,
     dns_denied: Mutex<HashMap<String, u64>>,
+    /// The run's CA and what its terminated connections need (D3). Unset, a
+    /// `tls: terminate` rule admits nothing.
+    termination: std::sync::OnceLock<Arc<RunTermination>>,
 }
 
 impl RunNal {
@@ -158,8 +162,25 @@ impl RunNal {
                 internal,
                 sink,
                 dns_denied: Mutex::new(HashMap::new()),
+                termination: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Terminate TLS for this run's `tls: terminate` rules (D3). Set once,
+    /// before any container is bound; a second call is ignored.
+    pub fn set_termination(&self, termination: RunTermination) {
+        let _ = self.inner.termination.set(Arc::new(termination));
+    }
+
+    /// The run's CA certificate, in PEM, for the container at `source`; none
+    /// for a container none of whose rules terminates TLS.
+    pub fn run_ca_for(&self, source: IpAddr) -> Option<String> {
+        let termination = self.inner.termination.get()?;
+        self.binding(source)?
+            .policy
+            .terminate_rule()
+            .map(|_| termination.ca_pem().to_string())
     }
 
     /// Whether `address` accepts a TCP connection from the network layer,
@@ -714,6 +735,19 @@ impl RunNal {
                 }
             }
         };
+        if tls == TlsMode::Terminate {
+            self.terminate(
+                stream,
+                binding,
+                rule,
+                host.to_string(),
+                address,
+                port,
+                replay,
+            )
+            .await;
+            return;
+        }
         self.splice(
             stream,
             binding,
@@ -726,6 +760,86 @@ impl RunNal {
             replay,
         )
         .await;
+    }
+
+    /// End an admitted connection's TLS here and carry its requests, each
+    /// held to the policy's terminate rules for the host (D3).
+    #[allow(clippy::too_many_arguments)]
+    async fn terminate<S>(
+        &self,
+        stream: S,
+        binding: &ContainerBinding,
+        rule: String,
+        host: String,
+        address: IpAddr,
+        port: u16,
+        replay: Vec<u8>,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        let Some(run) = self.inner.termination.get().cloned() else {
+            self.denied(
+                binding,
+                Some(host),
+                port,
+                Some(Protocol::Http),
+                DenyReason::NotInPolicy,
+            );
+            return;
+        };
+        let connection_id = uuid::Uuid::new_v4();
+        self.record(NetworkEvent::NetworkConnectionAllowed {
+            context: binding.context.clone(),
+            connection_id,
+            rule,
+            host: host.clone(),
+            port,
+            protocol: Some(Protocol::Http),
+            resolved_address: address,
+            tls: TlsMode::Terminate,
+            at: Utc::now(),
+        });
+        let started = Instant::now();
+        let counts = Arc::new(Counts::default());
+        let denied = {
+            let nal = self.clone();
+            let context = binding.context.clone();
+            let host = host.clone();
+            move |reason: DenyReason| {
+                nal.record(NetworkEvent::NetworkConnectionDenied {
+                    context: context.clone(),
+                    host: Some(host.clone()),
+                    port,
+                    protocol: Some(Protocol::Http),
+                    reason,
+                    at: Utc::now(),
+                })
+            }
+        };
+        let close_reason = Terminated {
+            run,
+            dialer: self.inner.dialer.clone(),
+            address: SocketAddr::new(address, port),
+            host: host.clone(),
+            rules: binding.policy.terminate_rules(&host, port),
+            tenant_id: binding.context.tenant_id.clone(),
+            execution_id: binding.context.execution_id,
+            denied: Arc::new(denied),
+            counts: counts.clone(),
+        }
+        .serve(stream, replay)
+        .await;
+        self.record(NetworkEvent::NetworkConnectionClosed {
+            context: binding.context.clone(),
+            connection_id,
+            host,
+            port,
+            bytes_in: counts.received(),
+            bytes_out: counts.sent(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            close_reason,
+            at: Utc::now(),
+        });
     }
 
     async fn carry_peer<S>(
@@ -937,6 +1051,7 @@ fn frontend_of(policy: &NetworkPolicy, port: u16) -> Option<Frontend> {
         }
         match (rule.protocol, &rule.target) {
             (Some(Protocol::Tls), _) => Some(Frontend::Tls),
+            (Some(Protocol::Http), _) if rule.tls == TlsMode::Terminate => Some(Frontend::Tls),
             (Some(Protocol::Http), _) => Some(Frontend::Http),
             (Some(Protocol::Tcp | Protocol::Ssh), _) => Some(Frontend::Stream),
             // A preset's hosts are on 443 tls.

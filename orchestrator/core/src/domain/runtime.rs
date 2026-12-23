@@ -671,6 +671,39 @@ pub struct ContainerStepConfig {
     pub collect: Vec<CollectRequest>,
 }
 
+/// Where a container that trusts its run's CA finds it (AEGIS ADR-169 D3):
+/// the image's own roots, then the CA.
+pub const RUN_TRUST_FILE: &str = "/etc/aegis/trust/ca-bundle.pem";
+
+/// The variables that point a TLS client at [`RUN_TRUST_FILE`].
+pub const RUN_TRUST_ENV: [&str; 5] = [
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+];
+
+impl ContainerStepConfig {
+    /// Have the container trust its run's CA, `ca_pem` (AEGIS ADR-169 D3): a
+    /// file only root could write, which the runner puts the image's own
+    /// roots in front of, named by each of [`RUN_TRUST_ENV`] the step does
+    /// not set itself. The image's bundle is left as it is.
+    pub fn trusting_run_ca(mut self, ca_pem: String) -> Self {
+        self.files.push(ContainerStepFile {
+            path: RUN_TRUST_FILE.to_string(),
+            content: ca_pem.into_bytes(),
+            mode: 0o444,
+        });
+        for key in RUN_TRUST_ENV {
+            self.env
+                .entry(key.to_string())
+                .or_insert_with(|| RUN_TRUST_FILE.to_string());
+        }
+        self
+    }
+}
+
 /// An archive of one path, put into a step's container before it starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreArchive {

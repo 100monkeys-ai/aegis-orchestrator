@@ -121,6 +121,7 @@ dependencies = [
  "html2md",
  "http-body-util",
  "humantime-serde",
+ "hyper",
  "hyper-util",
  "infer",
  "jiff",

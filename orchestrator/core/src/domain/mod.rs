@@ -80,6 +80,7 @@ pub mod image_build;
 pub mod llm;
 pub mod machine_read;
 pub mod mcp;
+pub mod model_api;
 pub mod network_decision;
 pub mod network_event;
 pub mod network_layer;

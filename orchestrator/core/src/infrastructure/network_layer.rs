@@ -6,6 +6,7 @@ pub mod nal;
 pub mod proxy_protocol;
 pub mod run;
 pub mod steps;
+pub mod terminate;
 pub mod tls;
 pub mod wire;
 

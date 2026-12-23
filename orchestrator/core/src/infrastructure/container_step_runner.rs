@@ -1110,22 +1110,25 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         // ─── 6c. Place the step's files before the process starts ────────────
         // (AEGIS ADR-005 O7c: an agent's program and its sample input.)
         if !config.files.is_empty() {
-            let placed =
-                match crate::infrastructure::runtime::container_files_archive(&config.files) {
-                    Ok(archive) => self
-                        .docker
-                        .upload_to_container(
-                            &container_id,
-                            Some(UploadToContainerOptions {
-                                path: "/".to_string(),
-                                ..Default::default()
-                            }),
-                            bollard::body_full(archive.into()),
-                        )
-                        .await
-                        .map_err(|e| format!("upload_to_container: {e}")),
-                    Err(e) => Err(e),
-                };
+            let archive = self
+                .with_image_roots(&container_id, &config.files)
+                .await
+                .and_then(|files| crate::infrastructure::runtime::container_files_archive(&files));
+            let placed = match archive {
+                Ok(archive) => self
+                    .docker
+                    .upload_to_container(
+                        &container_id,
+                        Some(UploadToContainerOptions {
+                            path: "/".to_string(),
+                            ..Default::default()
+                        }),
+                        bollard::body_full(archive.into()),
+                    )
+                    .await
+                    .map_err(|e| format!("upload_to_container: {e}")),
+                Err(e) => Err(e),
+            };
             if let Err(e) = placed {
                 self.remove_after_failure(&container_id).await;
                 container_guard.disarm();
@@ -1692,7 +1695,106 @@ pub(crate) async fn detach_after_step(
     }
 }
 
+/// Where an image keeps its root certificates, by distribution: Debian and
+/// Alpine, Fedora and RHEL, openSUSE, then OpenSSL's own.
+const IMAGE_ROOTS: [&str; 4] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/var/lib/ca-certificates/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+/// The most an image's root certificates may be.
+const MAX_IMAGE_ROOTS: usize = 4 * 1024 * 1024;
+
+/// The first regular file of `archive`, as an engine answers a path; `None`
+/// for a path that is a link or a directory.
+fn first_file(archive: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    let mut archive = tar::Archive::new(archive);
+    let Some(entry) = archive.entries().map_err(|e| e.to_string())?.next() else {
+        return Ok(None);
+    };
+    let mut entry = entry.map_err(|e| e.to_string())?;
+    if !entry.header().entry_type().is_file() {
+        return Ok(None);
+    }
+    let mut content = Vec::new();
+    entry.read_to_end(&mut content).map_err(|e| e.to_string())?;
+    Ok(Some(content))
+}
+
+/// `roots`, then `run_ca`, each ending its line.
+fn trust_bundle(mut roots: Vec<u8>, run_ca: &[u8]) -> Vec<u8> {
+    if !roots.is_empty() && !roots.ends_with(b"\n") {
+        roots.push(b'\n');
+    }
+    roots.extend_from_slice(run_ca);
+    roots
+}
+
 impl ContainerStepRunnerImpl {
+    /// `files`, with the image's own root certificates put in front of the
+    /// run's CA in [`crate::domain::runtime::RUN_TRUST_FILE`] (AEGIS ADR-169
+    /// D3), so a client that reads that file alone still verifies every host
+    /// it did before. The image's bundle is read, never changed.
+    async fn with_image_roots(
+        &self,
+        container_id: &str,
+        files: &[crate::domain::runtime::ContainerStepFile],
+    ) -> Result<Vec<crate::domain::runtime::ContainerStepFile>, String> {
+        let mut files = files.to_vec();
+        for file in &mut files {
+            if file.path != crate::domain::runtime::RUN_TRUST_FILE {
+                continue;
+            }
+            let roots = self
+                .image_roots(container_id)
+                .await
+                .map_err(|e| format!("the image's root certificates could not be read: {e}"))?;
+            file.content = trust_bundle(roots, &file.content);
+        }
+        Ok(files)
+    }
+
+    /// The root certificates of the created container's image; empty for an
+    /// image that has none.
+    async fn image_roots(&self, container_id: &str) -> Result<Vec<u8>, String> {
+        for path in IMAGE_ROOTS {
+            let mut stream = self.docker.download_from_container(
+                container_id,
+                Some(bollard::query_parameters::DownloadFromContainerOptions {
+                    path: path.to_string(),
+                }),
+            );
+            let mut archive = Vec::new();
+            let mut absent = false;
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(chunk) => archive.extend_from_slice(&chunk),
+                    Err(bollard::errors::Error::DockerResponseServerError {
+                        status_code: 404,
+                        ..
+                    }) => {
+                        absent = true;
+                        break;
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+                if archive.len() > MAX_IMAGE_ROOTS {
+                    return Err(format!("{path} is larger than {MAX_IMAGE_ROOTS} bytes"));
+                }
+            }
+            if absent {
+                continue;
+            }
+            if let Some(roots) = first_file(&archive)? {
+                return Ok(roots);
+            }
+        }
+        Ok(Vec::new())
+    }
+
     /// Put `archive` into the created container at its parent, making the
     /// parent's directories first, since the image may not have them.
     async fn restore_archive(
@@ -2358,6 +2460,34 @@ mod tests {
     /// intent pipeline's python:3.11-slim and node:20-alpine). It named the
     /// registered 1000:1000, which no such process is. A user given by name is
     /// not resolved and keeps the registered identity.
+    #[test]
+    fn a_trust_bundle_is_the_images_roots_then_the_runs_ca() {
+        assert_eq!(trust_bundle(b"ROOTS".to_vec(), b"CA\n"), b"ROOTS\nCA\n");
+        assert_eq!(trust_bundle(b"ROOTS\n".to_vec(), b"CA\n"), b"ROOTS\nCA\n");
+        assert_eq!(trust_bundle(Vec::new(), b"CA\n"), b"CA\n");
+
+        let archive = |link: bool| {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            if link {
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                builder
+                    .append_link(&mut header, "cert.pem", "certs/ca-certificates.crt")
+                    .unwrap();
+            } else {
+                header.set_size(5);
+                builder
+                    .append_data(&mut header, "ca-certificates.crt", &b"ROOTS"[..])
+                    .unwrap();
+            }
+            builder.into_inner().unwrap()
+        };
+        assert_eq!(first_file(&archive(false)).unwrap(), Some(b"ROOTS".to_vec()));
+        assert_eq!(first_file(&archive(true)).unwrap(), None);
+    }
+
     #[test]
     fn step_mount_identity_is_the_step_containers_process() {
         let registered = (1000, 1000);

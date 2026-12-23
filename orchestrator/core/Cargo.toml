@@ -65,6 +65,10 @@ aegis_orchestrator_proto = { path = "../../vendor/aegis-proto", package = "aegis
 seal-protocol = { path = "../../vendor/seal-protocol/rust" }
 # The service envelope layers read and rebuild a request body.
 http-body-util = "0.1"
+# The network layer's TLS termination (AEGIS ADR-169 D3) serves the
+# container's HTTP and speaks it to the upstream.
+hyper = { workspace = true, features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 tonic = { workspace = true }
 prost = { workspace = true }
 bytes = { workspace = true }
@@ -149,8 +153,6 @@ tokio-test = "0.4"
 tempfile = "3.27"
 mockito = "1"
 tower = { version = "0.4", features = ["util"] }
-# The client side of the platform listener's tests (platform_tls/tests.rs).
-hyper-util = { version = "0.1", features = ["tokio"] }
 # Captures the log lines a test asserts a secret value never reaches.
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 

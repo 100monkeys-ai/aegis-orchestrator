@@ -378,15 +378,21 @@ impl NetworkDecision for NetworkPolicy {
                         return deny(Some(sni), port, DenyReason::SniMismatch);
                     }
                 }
-                self.admit_name(&sni, port, &[Protocol::Tls])
+                self.admit_name(&sni, port, &[Protocol::Tls], TlsMode::Terminate)
             }
             ConnectTarget::Http { host, port } => {
-                self.admit_name(&normalise(host), *port, &[Protocol::Http])
+                self.admit_name(
+                    &normalise(host),
+                    *port,
+                    &[Protocol::Http],
+                    TlsMode::Passthrough,
+                )
             }
             ConnectTarget::Connect { host, port } => self.admit_name(
                 &normalise(host),
                 *port,
                 &[Protocol::Tcp, Protocol::Ssh, Protocol::Http],
+                TlsMode::Passthrough,
             ),
             ConnectTarget::Stream { port } => self.admit_stream(*port),
         }
@@ -437,13 +443,24 @@ impl NetworkPolicy {
         ports
     }
 
-    fn admit_name(&self, name: &str, port: u16, protocols: &[Protocol]) -> Decision {
+    /// The first rule that admits `name` on `port` by one of `protocols`. A
+    /// `tls: terminate` rule admits a TLS stream alone, which is what
+    /// `TlsMode::Terminate` says the caller has: its host is never reached in
+    /// the clear.
+    fn admit_name(
+        &self,
+        name: &str,
+        port: u16,
+        protocols: &[Protocol],
+        stream: TlsMode,
+    ) -> Decision {
         for rule in &self.egress {
             if !rule.ports.contains(&port) {
                 continue;
             }
             let protocol_fits = match rule.protocol {
                 None => rule.target == EgressTarget::AnyPublicHost,
+                Some(_) if rule.tls == TlsMode::Terminate => stream == TlsMode::Terminate,
                 Some(p) => protocols.contains(&p),
             };
             if !protocol_fits {

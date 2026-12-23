@@ -144,7 +144,22 @@ impl RunStepNetworks {
             .contexts
             .any_public_host_grant(&context, workflow_id)
             .await?;
-        ceiling.bound(&context, granted, &expanded)
+        let bounded = ceiling.bound(&context, granted, &expanded)?;
+        self.layer
+            .check_termination(tenant_id, run, &bounded)
+            .await?;
+        Ok(bounded)
+    }
+}
+
+/// Refuse a `tls: terminate` rule of a container that is not given the run's
+/// CA, so could verify no terminated host (D3).
+fn refuse_termination(declared: &NetworkPolicy, what: &str) -> Result<(), String> {
+    match declared.terminate_rule() {
+        Some(rule) => Err(format!(
+            "egress rule {rule} cannot be served: {what} is not given the run's CA, so it takes no tls: terminate rule"
+        )),
+        None => Ok(()),
     }
 }
 
@@ -186,6 +201,10 @@ impl StepNetworks for RunStepNetworks {
         self.layer.release(run, endpoint.address).await;
     }
 
+    async fn run_ca(&self, run: uuid::Uuid, endpoint: &RunEndpoint) -> Option<String> {
+        self.layer.run_ca(run, endpoint.address).await
+    }
+
     async fn place_build(
         &self,
         run: uuid::Uuid,
@@ -195,6 +214,7 @@ impl StepNetworks for RunStepNetworks {
     ) -> Result<RunEndpoint, String> {
         // The state's policy, bounded by the run's context, as a step's
         // (AEGIS ADR-174 D5); a build has no services, so no peers.
+        refuse_termination(declared, "an image build")?;
         let policy = self.effective(tenant_id, run, declared).await?;
         let binding = ContainerBinding {
             policy,
@@ -239,6 +259,7 @@ impl ServiceNetworks for RunStepNetworks {
             .network
             .clone()
             .unwrap_or_else(NetworkPolicy::deny_all);
+        refuse_termination(&declared, "a service")?;
         let policy = self.effective(tenant_id, run, &declared).await?;
         let binding = ContainerBinding {
             policy,

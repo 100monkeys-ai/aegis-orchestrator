@@ -26,11 +26,13 @@
 
 use super::forwarder::{self, Listen, CONN_SOCKET, CONTROL_SOCKET, DIAL_SOCKET};
 use super::nal::{ContainerBinding, Dialer, DirectDialer, Resolver, RunNal, Upstream};
+use super::terminate::{NodeTermination, RunTermination};
 use crate::domain::network_decision::InternalHosts;
 use crate::domain::network_event::NetworkEventSink;
 use crate::domain::network_layer::{
     RunNetwork, RunNetworkError, RunNetworkKind, RunNetworkProvider, Subnet, SubnetPool,
 };
+use crate::domain::network_policy::NetworkPolicy;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
@@ -120,6 +122,9 @@ pub struct RunNetworkLayer {
     resolver: Arc<dyn Resolver>,
     internal: InternalHosts,
     sink: Arc<dyn NetworkEventSink>,
+    /// How the node terminates TLS (D3). Unset, a `tls: terminate` rule is
+    /// refused.
+    termination: std::sync::OnceLock<NodeTermination>,
     runs: tokio::sync::Mutex<HashMap<uuid::Uuid, Arc<Run>>>,
 }
 
@@ -197,8 +202,42 @@ impl RunNetworkLayer {
             resolver,
             internal,
             sink,
+            termination: std::sync::OnceLock::new(),
             runs: tokio::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Terminate TLS for the node's runs with `termination` (D3). Wired once
+    /// at startup, before any run; a second call is ignored.
+    pub fn set_termination(&self, termination: NodeTermination) {
+        let _ = self.termination.set(termination);
+    }
+
+    /// Whether the layer can serve every `tls: terminate` rule of `policy`
+    /// for `execution_id`, its secrets readable now. The refusal names the
+    /// rule it cannot serve.
+    pub async fn check_termination(
+        &self,
+        tenant_id: &crate::domain::tenant::TenantId,
+        execution_id: uuid::Uuid,
+        policy: &NetworkPolicy,
+    ) -> Result<(), String> {
+        let Some(rule) = policy.terminate_rule() else {
+            return Ok(());
+        };
+        match self.termination.get() {
+            Some(node) => node.check(tenant_id, execution_id, policy).await,
+            None => Err(format!(
+                "egress rule {rule} cannot be served: this node's network layer does not terminate TLS"
+            )),
+        }
+    }
+
+    /// `execution_id`'s CA certificate, in PEM, for its container at
+    /// `address`; none for a container none of whose rules terminates TLS.
+    pub async fn run_ca(&self, execution_id: uuid::Uuid, address: Ipv4Addr) -> Option<String> {
+        let run = self.runs.lock().await.get(&execution_id).cloned()?;
+        run.nal.run_ca_for(IpAddr::V4(address))
     }
 
     /// Place a container of `execution_id` on its `kind` network, bound to
@@ -483,6 +522,14 @@ impl RunNetworkLayer {
                 return Err(e);
             }
         };
+        // The run's CA is made with the run, and goes with it (D3). Without
+        // one, a terminate rule's step is refused before its container.
+        if let Some(node) = self.termination.get() {
+            match RunTermination::mint(execution_id, node.clone()) {
+                Ok(termination) => nal.set_termination(termination),
+                Err(e) => warn!(execution_id = %execution_id, error = %e, "the run has no CA"),
+            }
+        }
         info!(
             execution_id = %execution_id,
             steps = %steps.name,
