@@ -112,8 +112,9 @@ pub(crate) struct ExecuteAgentQuery {
 }
 
 /// A manifest sent as JSON, refusing the retired `spec.schedule` (AEGIS
-/// ADR-139 N12) rather than dropping it unread; anything else deserializes
-/// as the typed body did.
+/// ADR-139 N12) and a field `spec.security` does not have (AEGIS ADR-169 D1)
+/// rather than dropping them unread; anything else deserializes as the typed
+/// body did.
 fn manifest_refusing_spec_schedule(
     raw: serde_json::Value,
 ) -> Result<aegis_orchestrator_sdk::AgentManifest, (StatusCode, Json<serde_json::Value>)> {
@@ -123,6 +124,19 @@ fn manifest_refusing_spec_schedule(
             Json(serde_json::json!({
                 "error": aegis_orchestrator_core::domain::schedule::SPEC_SCHEDULE_REFUSAL
             })),
+        ));
+    }
+    let security = raw
+        .get("spec")
+        .and_then(|spec| spec.get("security"))
+        .and_then(serde_json::Value::as_object);
+    let named = security
+        .into_iter()
+        .flat_map(|fields| fields.keys().map(String::as_str));
+    if let Some(refusal) = aegis_orchestrator_core::domain::agent::unknown_security_field(named) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": refusal })),
         ));
     }
     serde_json::from_value(raw).map_err(|e| {
@@ -1260,6 +1274,14 @@ mod tests {
             ),
             "the refusal of spec.schedule"
         );
+        // Nor is a field `spec.security` does not have (AEGIS ADR-169 D1).
+        let (status, body) = manifest_refusing_spec_schedule(manifest(serde_json::json!({
+            "security": { "network_policy": { "egress": [] } }
+        })))
+        .expect_err("a manifest with spec.security.network_policy deserialized");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let why = body.0["error"].to_string();
+        assert!(why.contains("spec.security.network_policy"), "{why}");
         let kept = manifest_refusing_spec_schedule(manifest(serde_json::json!({
             "default_schedule": { "cron": "0 15 * * 1-5" }
         })))

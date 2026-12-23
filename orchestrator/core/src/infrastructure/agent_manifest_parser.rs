@@ -50,6 +50,17 @@ impl AgentManifestParser {
         let raw: serde_yaml::Value =
             serde_yaml::from_str(yaml).context("Failed to parse YAML manifest")?;
         crate::domain::schedule::refuse_spec_schedule(&raw).map_err(|refusal| anyhow!(refusal))?;
+        // Nor is a field `spec.security` does not have (AEGIS ADR-169 D1).
+        let security = raw
+            .get("spec")
+            .and_then(|spec| spec.get("security"))
+            .and_then(serde_yaml::Value::as_mapping);
+        let named = security
+            .into_iter()
+            .flat_map(|fields| fields.keys().filter_map(serde_yaml::Value::as_str));
+        if let Some(refusal) = unknown_security_field(named) {
+            return Err(anyhow!(refusal));
+        }
         let mut manifest: AgentManifest =
             serde_yaml::from_value(raw).context("Failed to parse YAML manifest")?;
 
@@ -252,6 +263,49 @@ spec:
             .unwrap_err()
             .to_string()
             .contains("non-empty task.instruction"));
+    }
+
+    /// AEGIS ADR-169 D1: registration refuses a field `spec.security` does
+    /// not have, so a network written under another name is never taken as
+    /// none in silence.
+    #[test]
+    fn a_field_spec_security_does_not_have_is_refused_naming_it() {
+        let manifest = |field: &str| {
+            format!(
+                r#"
+apiVersion: 100monkeys.ai/v1
+kind: Agent
+metadata:
+  name: test-agent
+  version: "1.0.0"
+spec:
+  runtime:
+    language: python
+    version: "3.11"
+  task:
+    instruction: "Do something useful"
+  security:
+    {field}:
+      egress:
+        - host: api.github.com
+          ports: [443]
+          protocol: tls
+"#
+            )
+        };
+        AgentManifestParser::parse_yaml(&manifest("network"))
+            .expect("spec.security.network parses");
+        let why = AgentManifestParser::parse_yaml(&manifest("network_policy"))
+            .expect_err("spec.security.network_policy is refused")
+            .to_string();
+        assert!(
+            why.contains("spec.security.network_policy") && why.contains("spec.security.network,"),
+            "{why}"
+        );
+        let why = AgentManifestParser::parse_yaml(&manifest("firewall"))
+            .expect_err("spec.security.firewall is refused")
+            .to_string();
+        assert!(why.contains("spec.security.firewall"), "{why}");
     }
 
     #[test]

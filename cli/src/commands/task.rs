@@ -246,8 +246,10 @@ async fn execute_daemon(
                     .await
                     .with_context(|| format!("Failed to read manifest: {manifest_path:?}"))?;
 
-                let agent_manifest: aegis_orchestrator_sdk::AgentManifest =
-                    serde_yaml::from_str(&manifest_content).context("Failed to parse manifest")?;
+                let agent_manifest =
+                    aegis_orchestrator_core::infrastructure::agent_manifest_parser::AgentManifestParser::parse_yaml(
+                        &manifest_content,
+                    )?;
 
                 // Deploy (will fail if name exists, so user sees error, which is good)
                 match client.deploy_agent(agent_manifest, false, None).await {

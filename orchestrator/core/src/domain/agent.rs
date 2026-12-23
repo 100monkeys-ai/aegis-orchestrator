@@ -1151,8 +1151,35 @@ pub struct SmsConfig {
     pub message: String,
 }
 
+/// The fields of `spec.security`, as [`SecurityConfig`] reads them.
+const SECURITY_FIELDS: [&str; 3] = ["network", "filesystem", "resources"];
+
+/// Why a manifest whose `spec.security` has the fields `named` is refused at
+/// registration (AEGIS ADR-169 D1), or `None` when each is one of its own. A
+/// network written under another name would otherwise be taken as none.
+///
+/// It is asked where a manifest is registered and not where one is read back:
+/// a stored agent stays readable.
+pub fn unknown_security_field<'a>(named: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let unknown = named
+        .into_iter()
+        .find(|field| !SECURITY_FIELDS.contains(field))?;
+    Some(if unknown.contains("network") || unknown == "egress" {
+        format!(
+            "spec.security.{unknown} is not a field: what the agent may reach is spec.security.network, {{egress: [...]}}"
+        )
+    } else {
+        format!(
+            "spec.security.{unknown} is not a field: spec.security takes {}",
+            SECURITY_FIELDS.join(", ")
+        )
+    })
+}
+
 /// Security configuration (renamed from PermissionsConfig to match spec)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+// A manifest checked before it is registered gets registration's answer.
+#[schemars(deny_unknown_fields)]
 pub struct SecurityConfig {
     /// What the agent's own processes may reach through the network layer:
     /// hosts, ports and protocols. No block means no egress. The

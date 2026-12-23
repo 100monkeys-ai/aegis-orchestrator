@@ -422,14 +422,12 @@ async fn deploy_agent(
         .await
         .with_context(|| format!("Failed to read manifest: {manifest:?}"))?;
 
-    // Parse with SDK types (now using core domain re-exports)
-    let agent_manifest: aegis_orchestrator_sdk::AgentManifest =
-        serde_yaml::from_str(&manifest_content).context("Failed to parse manifest YAML")?;
-
-    // Use domain validation (comprehensive checks including DNS labels, timeouts, etc.)
-    agent_manifest
-        .validate()
-        .map_err(|e| anyhow::anyhow!("Manifest validation failed: {e}"))?;
+    // Read as the daemon reads one: a field it would refuse is refused here,
+    // where the file still holds it.
+    let agent_manifest =
+        aegis_orchestrator_core::infrastructure::agent_manifest_parser::AgentManifestParser::parse_yaml(
+            &manifest_content,
+        )?;
 
     if validate_only {
         let runtime = format!(

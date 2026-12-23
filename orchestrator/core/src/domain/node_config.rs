@@ -3235,11 +3235,35 @@ impl Default for NodeConfigManifest {
     }
 }
 
+/// The keys of `file`'s `spec.runtime` that `runtime`, read from it, does not
+/// hold: settings this version has none of, a removed one included.
+fn unread_runtime_settings(file: &serde_json::Value, runtime: &RuntimeConfig) -> Vec<String> {
+    let Ok(read) = serde_json::to_value(runtime) else {
+        return Vec::new();
+    };
+    file.pointer("/spec/runtime")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+        // A null is a setting left at its default, which is not written back.
+        .filter(|(key, value)| !value.is_null() && read.get(key.as_str()).is_none())
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
 impl NodeConfigManifest {
     /// Load configuration from YAML file
     pub fn from_yaml_file(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        let config = serde_yaml::from_str(&content)?;
+        let config: Self = serde_yaml::from_str(&content)?;
+        // A file JSON cannot hold is only not looked through for them.
+        if let Ok(file) = serde_yaml::from_str(&content) {
+            for key in unread_runtime_settings(&file, &config.spec.runtime) {
+                tracing::warn!(
+                    "spec.runtime.{key} is not a setting of this version and changes nothing; remove it. What agents and steps may reach is their manifests' `network`, through spec.network_layer"
+                );
+            }
+        }
         Ok(config)
     }
 
@@ -5298,6 +5322,27 @@ goals:
             .validate()
             .expect_err("a production node with no IAM");
         assert!(!err.to_string().contains("spec.seal"), "{err}");
+    }
+
+    /// A `spec.runtime` key nothing reads is named at the node's start, so an
+    /// operator learns that it changes nothing.
+    #[test]
+    fn a_runtime_setting_nothing_reads_is_named() {
+        let unread = |runtime: serde_json::Value| {
+            let read: RuntimeConfig =
+                serde_json::from_value(runtime.clone()).expect("spec.runtime reads");
+            unread_runtime_settings(&serde_json::json!({ "spec": { "runtime": runtime } }), &read)
+        };
+        assert_eq!(
+            unread(serde_json::json!({
+                "nfs_port": 2050, "nfs_server_host": "127.0.0.1", "container_socket_path": null
+            })),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            unread(serde_json::json!({ "docker_network_mode": "aegis-network", "nfs_port": 2049 })),
+            vec!["docker_network_mode".to_string()]
+        );
     }
 
     /// `spec.network_layer.attach` is written as AEGIS ADR-169 D8 writes it:
