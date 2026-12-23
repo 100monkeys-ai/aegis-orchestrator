@@ -112,6 +112,9 @@ pub struct RunContainerStepUseCase {
     /// Who may read a team's secret values (aegis-architecture ITEM-40).
     /// Unset: no step of a team's run reads one.
     readers: std::sync::OnceLock<Arc<dyn crate::domain::workspace_secrets::SecretReaders>>,
+    /// The deploy environments the runs' states name (Carbon Forge ADR-0217
+    /// D3.9). The daemon always sets it. Unset: no step is held to one.
+    environments: SharedEnvironments,
     /// Where a step's cache and artifacts are kept (AEGIS ADR-050 E7, E8).
     /// Unset: a step runs without them, and that is logged.
     files: std::sync::OnceLock<Arc<crate::application::step_files::StepFilesUseCase>>,
@@ -268,9 +271,34 @@ async fn may_read_secrets(
     Ok(())
 }
 
+/// The runs' deploy environments, shared with the network layer's reads,
+/// which are wired before them.
+type SharedEnvironments = Arc<
+    std::sync::OnceLock<
+        Arc<dyn crate::application::deploy_environment_service::StateEnvironments>,
+    >,
+>;
+
+/// The secret paths `policy` has the network layer inject (AEGIS ADR-172
+/// D3).
+fn injected_paths(
+    policy: &crate::domain::network_policy::NetworkPolicy,
+) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    for inject in policy.egress.iter().filter_map(|rule| rule.inject.as_ref()) {
+        paths.extend(
+            crate::domain::workspace_secrets::references(&inject.secret)?
+                .into_iter()
+                .map(|(_, r)| r.path),
+        );
+    }
+    Ok(paths)
+}
+
 /// [`RunSecrets`] over the workspace store a step's own secrets are read
 /// from.
 struct InjectedSecrets {
+    environments: SharedEnvironments,
     secrets: Arc<crate::infrastructure::secrets_manager::SecretsManager>,
     proposed: Arc<dyn crate::domain::proposed_run::ProposedRuns>,
     readers: Option<Arc<dyn crate::domain::workspace_secrets::SecretReaders>>,
@@ -285,6 +313,13 @@ impl RunSecrets for InjectedSecrets {
         reference: &SecretRef,
     ) -> Result<crate::domain::secrets::SensitiveString, String> {
         may_read_secrets(self.proposed.as_ref(), self.readers.as_ref(), tenant, run).await?;
+        // Carbon Forge ADR-0217 D3.9: an environment's scoped secret is
+        // injected only for a run that entered it.
+        if let Some(environments) = self.environments.get() {
+            environments
+                .check_run_scope(tenant, run, &reference.path)
+                .await?;
+        }
         let at = reference.location(tenant);
         // Never the read cache: a revoked key stops at the next connection.
         self.secrets
@@ -856,6 +891,7 @@ impl RunContainerStepUseCase {
             volumes: std::sync::OnceLock::new(),
             secrets: std::sync::OnceLock::new(),
             readers: std::sync::OnceLock::new(),
+            environments: Arc::new(std::sync::OnceLock::new()),
             files: std::sync::OnceLock::new(),
             networks: std::sync::OnceLock::new(),
         }
@@ -920,6 +956,15 @@ impl RunContainerStepUseCase {
         let _ = self.readers.set(readers);
     }
 
+    /// Hold every step to its state's deploy environment (Carbon Forge
+    /// ADR-0217 D3.9). Wired once at startup; a second call is ignored.
+    pub fn set_state_environments(
+        &self,
+        environments: Arc<dyn crate::application::deploy_environment_service::StateEnvironments>,
+    ) {
+        let _ = self.environments.set(environments);
+    }
+
     /// Read each `((secret.PATH#FIELD))` in the step's env from the run's own
     /// workspace and fill it in. A system or shared tenant names none; a
     /// reference that cannot be read refuses the step, naming it, never a
@@ -927,6 +972,7 @@ impl RunContainerStepUseCase {
     async fn resolve_step_secrets(
         &self,
         input: &mut RunContainerStepInput,
+        environment: Option<&str>,
     ) -> Result<
         std::collections::HashMap<crate::domain::workspace_secrets::SecretRef, String>,
         RunContainerStepError,
@@ -959,6 +1005,15 @@ impl RunContainerStepUseCase {
         may_read_secrets(proposed.as_ref(), self.readers.get(), tenant, run)
             .await
             .map_err(RunContainerStepError::Refused)?;
+        // Carbon Forge ADR-0217 D3.9: an environment's scoped secrets are
+        // read only by a state that entered it.
+        if let Some(environments) = self.environments.get() {
+            let paths: Vec<String> = wanted.iter().map(|r| r.path.clone()).collect();
+            environments
+                .check_scopes(tenant, environment, &paths)
+                .await
+                .map_err(RunContainerStepError::Refused)?;
+        }
         for r in wanted {
             if values.contains_key(&r) {
                 continue;
@@ -992,6 +1047,7 @@ impl RunContainerStepUseCase {
     pub fn run_secrets(&self) -> Option<Arc<dyn RunSecrets>> {
         let (secrets, proposed) = self.secrets.get()?;
         Some(Arc::new(InjectedSecrets {
+            environments: self.environments.clone(),
             secrets: secrets.clone(),
             proposed: proposed.clone(),
             readers: self.readers.get().cloned(),
@@ -1030,12 +1086,36 @@ impl RunContainerStepUseCase {
                 "a container step names no workflow run, so it has no run network".to_string(),
             ));
         };
+        // Carbon Forge ADR-0217 D3.9: a state in an environment its run has
+        // not entered is refused here, before its place, its mounts and its
+        // secrets.
+        let environment = match self.environments.get() {
+            Some(environments) => {
+                let entered = environments
+                    .admitted(&input.tenant_id, run, input.state_name.as_str())
+                    .await
+                    .map_err(RunContainerStepError::Refused)?;
+                let injected =
+                    injected_paths(&input.network).map_err(RunContainerStepError::Refused)?;
+                if !injected.is_empty() {
+                    environments
+                        .check_scopes(&input.tenant_id, entered.as_deref(), &injected)
+                        .await
+                        .map_err(RunContainerStepError::Refused)?;
+                }
+                entered
+            }
+            None => None,
+        };
         let endpoint = networks
             .place_step(run, &input.tenant_id, &input.state_name, &input.network)
             .await
             .map_err(RunContainerStepError::Refused)?;
         let result = match step_run_ca(networks.as_ref(), run, &input, &endpoint).await {
-            Ok(run_ca) => self.run_placed(input, endpoint.clone(), run_ca).await,
+            Ok(run_ca) => {
+                self.run_placed(input, endpoint.clone(), run_ca, environment.as_deref())
+                    .await
+            }
             Err(refusal) => Err(RunContainerStepError::Refused(refusal)),
         };
         networks.release_step(run, &endpoint).await;
@@ -1047,6 +1127,7 @@ impl RunContainerStepUseCase {
         mut input: RunContainerStepInput,
         endpoint: crate::domain::runtime::RunEndpoint,
         run_ca: Option<String>,
+        environment: Option<&str>,
     ) -> Result<RunContainerStepOutput, RunContainerStepError> {
         let step = mount_id_of(&input);
         self.mount_run_volumes(&input, step).await?;
@@ -1058,7 +1139,7 @@ impl RunContainerStepUseCase {
             self.put_back(step);
             return Err(refused);
         }
-        let secrets = match self.resolve_step_secrets(&mut input).await {
+        let secrets = match self.resolve_step_secrets(&mut input, environment).await {
             Ok(values) => values,
             Err(refused) => {
                 self.put_back(step);
@@ -2288,6 +2369,126 @@ spec:
       command: ["true"]
       transitions: []
 "#;
+
+    /// A state's environment, as the test says: the one it entered, or why
+    /// it is refused; and the one secret path that is scoped to it.
+    struct InEnvironment(Result<Option<&'static str>, &'static str>);
+
+    #[async_trait]
+    impl crate::application::deploy_environment_service::StateEnvironments for InEnvironment {
+        async fn admitted(
+            &self,
+            _tenant: &crate::domain::tenant::TenantId,
+            _run: uuid::Uuid,
+            _state: &str,
+        ) -> Result<Option<String>, String> {
+            self.0
+                .map(|name| name.map(str::to_string))
+                .map_err(str::to_string)
+        }
+
+        async fn check_scopes(
+            &self,
+            _tenant: &crate::domain::tenant::TenantId,
+            entered: Option<&str>,
+            paths: &[String],
+        ) -> Result<(), String> {
+            if entered.is_none() && paths.iter().any(|path| path == "cloudflare/zaru") {
+                return Err("read only in the environment production".to_string());
+            }
+            Ok(())
+        }
+
+        async fn check_run_scope(
+            &self,
+            _tenant: &crate::domain::tenant::TenantId,
+            _run: uuid::Uuid,
+            _path: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Carbon Forge ADR-0217 D3.9: a step outside an environment does not
+    /// have its scoped secret injected into its requests either (AEGIS
+    /// ADR-172 D3); no container runs.
+    #[tokio::test]
+    async fn a_step_outside_an_environment_has_no_scoped_secret_injected() {
+        let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+            "deploy".to_string(),
+            vec![StubOutcome::Success(ok_result(0))],
+        )]));
+        let uc = placed(runner.clone());
+        uc.set_state_environments(Arc::new(InEnvironment(Ok(None))));
+        let mut input = make_input("deploy");
+        input.network = serde_json::from_value(serde_json::json!({
+            "egress": [{
+                "host": "api.cloudflare.com",
+                "ports": [443],
+                "protocol": "http",
+                "tls": "terminate",
+                "inject": {
+                    "header": "Authorization",
+                    "secret": "Bearer ((secret.cloudflare/zaru#api_token))",
+                },
+            }],
+        }))
+        .expect("the policy reads");
+        let refused = uc.run(input).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(RunContainerStepError::Refused(sentence))
+                    if sentence.as_str() == "read only in the environment production"
+            ),
+            "the step was not refused for its injected secret"
+        );
+        assert!(runner.recorded_configs().is_empty());
+    }
+
+    /// Carbon Forge ADR-0217 D3.9: a step whose run has not entered its
+    /// state's environment is refused before its secrets, naming one or not,
+    /// and so is a step outside it that reads its scoped secret; no
+    /// container runs.
+    #[tokio::test]
+    async fn a_step_outside_its_environment_runs_nothing_and_reads_no_secret() {
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        let team =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        for (environment, names_a_secret, expected) in [
+            (Err("not entered"), false, "not entered"),
+            (Err("not entered"), true, "not entered"),
+            (Ok(None), true, "read only in the environment production"),
+        ] {
+            let store = Arc::new(SecretsManager::from_store(
+                Arc::new(TestSecretStore::new()),
+                Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+            ));
+            let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+                "deploy".to_string(),
+                vec![StubOutcome::Success(ok_result(0))],
+            )]));
+            let uc = placed(runner.clone()).with_secrets(store, Arc::new(Proposed(false)));
+            uc.set_secret_readers(Arc::new(Readers(None)));
+            uc.set_state_environments(Arc::new(InEnvironment(environment)));
+            let mut input = make_input("deploy");
+            input.tenant_id = team.clone();
+            if names_a_secret {
+                input
+                    .env
+                    .insert("T".into(), "((secret.cloudflare/zaru#api_token))".into());
+            }
+            let refused = uc.run(input).await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(RunContainerStepError::Refused(sentence)) if sentence.as_str() == expected
+                ),
+                "the step was not refused with {expected:?}"
+            );
+            assert!(runner.recorded_configs().is_empty());
+        }
+    }
 
     /// Carbon Forge ADR-0229 D1.3: a shadow run, an automatic run of a tree
     /// that has not cut over, is held to a proposed run's restrictions

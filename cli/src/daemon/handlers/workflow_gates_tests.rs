@@ -213,6 +213,7 @@ fn forge() -> Workflow {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     states.insert(
@@ -232,6 +233,7 @@ fn forge() -> Workflow {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     Workflow::new(

@@ -641,7 +641,8 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         let rows = sqlx::query(&format!(
             "SELECT {READ_COLUMNS} FROM tool_approval_requests \
              WHERE tenant_id = $1 \
-             AND (user_sub = $2 OR ($7 AND workload_initiator IS NOT NULL)) \
+             AND (user_sub = $2 \
+             OR ($7 AND (workload_initiator IS NOT NULL OR tool_name = $8))) \
              AND ($3::TEXT IS NULL OR status = $3) \
              AND ($4::TIMESTAMPTZ IS NULL OR (created_at, id) < ($4, $5)) \
              ORDER BY created_at DESC, id DESC LIMIT $6"
@@ -653,6 +654,7 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         .bind(before_id)
         .bind(limit)
         .bind(workloads)
+        .bind(crate::domain::tool_approval::ENVIRONMENT_ENTER_TOOL)
         .fetch_all(&self.pool)
         .await?;
         let stored = rows.iter().map(hydrate_request).collect::<Result<_, _>>()?;
@@ -1057,7 +1059,9 @@ impl ToolApprovalRepository for InMemoryToolApprovalRepository {
                 .values()
                 .filter(|r| {
                     r.belongs_to(tenant_id, user_sub)
-                        || (workloads && &r.tenant_id == tenant_id && r.is_workloads())
+                        || (workloads
+                            && &r.tenant_id == tenant_id
+                            && r.is_answered_by_approvers())
                 })
                 .filter(|r| status.is_none_or(|s| r.status == s))
                 .cloned()

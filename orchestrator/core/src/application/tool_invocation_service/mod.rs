@@ -298,6 +298,9 @@ pub struct ToolInvocationService {
     /// kept when its `archive_render` step renders its cut. `None` keeps
     /// none, and the run's images are pushed by digest alone.
     run_archive_renders: Option<Arc<dyn crate::domain::publish_binding::RunArchiveRenders>>,
+    /// Carbon Forge ADR-0217 D3.9: where a run's state enters the deploy
+    /// environment it names. `None` refuses the entry of every one.
+    environment_gate: Option<Arc<crate::application::deploy_environment_service::EnvironmentGate>>,
     /// ADR-157 D11: the provider states a workflow plans and applies.
     provider_state_service:
         Option<Arc<crate::application::provider_state_service::ProviderStateService>>,

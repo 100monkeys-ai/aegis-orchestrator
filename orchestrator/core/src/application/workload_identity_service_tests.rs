@@ -351,3 +351,66 @@ async fn a_publish_binding_change_is_refused_to_another_person_and_when_malforme
         "{refused}"
     );
 }
+
+/// Carbon Forge ADR-0217 D3.9: an environment is put, listed with its
+/// history and deleted by the workspace's person, checked as the call
+/// arrives and again when it is applied, and audited. A reviewer who may not
+/// answer the workspace's reviews is refused.
+#[tokio::test]
+async fn an_environment_is_put_listed_and_deleted_by_its_person() {
+    let repo =
+        Arc::new(crate::domain::deploy_environment::InMemoryEnvironmentRepository::new());
+    let f = fixture().await;
+    let service = f.service.with_environments(repo.clone());
+    let args = json!({
+        "name": "production",
+        "reviewers": [PERSON],
+        "deploys_from": ["cut:*"],
+        "secret_paths": ["app/production"],
+    });
+    let put = RegistryChangeKind::EnvironmentPut;
+    let delete = RegistryChangeKind::EnvironmentDelete;
+    assert_eq!(
+        service.admit(put, &f.tenant, PERSON, &args).await.unwrap(),
+        Value::Null
+    );
+    let answer = service
+        .apply(put, &f.tenant, PERSON, &args)
+        .await
+        .expect("put");
+    assert_eq!(answer["after"]["revision"], 1);
+    let listed = service.environments(&f.tenant).await.unwrap();
+    assert_eq!(listed[0]["name"], "production");
+    assert_eq!(listed[0]["deployments"], json!([]));
+
+    assert!(service
+        .admit(put, &f.tenant, "someone-else", &args)
+        .await
+        .is_err());
+    let mut stranger = args.clone();
+    stranger["reviewers"] = json!(["someone-else"]);
+    let refused = service
+        .admit(put, &f.tenant, PERSON, &stranger)
+        .await
+        .expect_err("a stranger was made a reviewer");
+    assert!(refused.contains("someone-else"), "{refused}");
+    let mut malformed = args.clone();
+    malformed["deploys_from"] = json!([]);
+    assert!(service
+        .admit(put, &f.tenant, PERSON, &malformed)
+        .await
+        .is_err());
+
+    let named = json!({ "name": "production" });
+    let current = service
+        .admit(delete, &f.tenant, PERSON, &named)
+        .await
+        .expect("the environment exists");
+    assert_eq!(current["name"], "production");
+    service
+        .apply(delete, &f.tenant, PERSON, &named)
+        .await
+        .expect("deleted");
+    assert!(service.environments(&f.tenant).await.unwrap().is_empty());
+    assert_eq!(repo.audit_rows().len(), 2);
+}

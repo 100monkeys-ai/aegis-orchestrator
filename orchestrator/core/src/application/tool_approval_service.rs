@@ -36,7 +36,7 @@ use crate::domain::tenant::TenantId;
 use crate::domain::tool_approval::{
     AdmittedBy, ApprovalContract, RequestFields, RequestPage, ToolApprovalDecision, ToolApprovalId,
     ToolApprovalPolicy, ToolApprovalPolicyEffect, ToolApprovalPolicyId, ToolApprovalRepository,
-    ToolApprovalRequest, ToolApprovalStatus, PENDING_APPROVAL_TTL_HOURS,
+    ToolApprovalRequest, ToolApprovalStatus, ENVIRONMENT_ENTER_TOOL, PENDING_APPROVAL_TTL_HOURS,
 };
 use crate::infrastructure::event_bus::EventBus;
 
@@ -100,6 +100,11 @@ pub enum ToolApprovalError {
     /// answers; nothing was decided.
     #[error("{0}")]
     EachCall(String),
+    /// An answer to an environment's review by someone who is not its
+    /// reviewer, or may not review their own run (Carbon Forge ADR-0217
+    /// D3.9); nothing was decided.
+    #[error("{0}")]
+    NotReviewer(String),
     #[error("approval store: {0}")]
     Repository(#[from] RepositoryError),
 }
@@ -480,7 +485,7 @@ impl ToolApprovalService {
         // approvers. The owner's read above opens nothing for them.
         if self.answers_workloads(tenant_id, user_sub).await {
             if let Some(request) = self.repo.find_request(id).await? {
-                if request.is_workloads() && &request.tenant_id == tenant_id {
+                if request.is_answered_by_approvers() && &request.tenant_id == tenant_id {
                     return Ok(request);
                 }
             }
@@ -593,9 +598,30 @@ impl ToolApprovalService {
         if decision.policy_effect().is_some()
             && !crate::domain::tool_approval::takes_standing_choice(&request.tool_name)
         {
-            return Err(ToolApprovalError::EachCall(
-                crate::domain::tool_approval::CONSENT_IS_EACH_CALL.to_string(),
-            ));
+            let sentence = if request.tool_name == ENVIRONMENT_ENTER_TOOL {
+                crate::domain::tool_approval::REVIEW_IS_EACH_RUN
+            } else {
+                crate::domain::tool_approval::CONSENT_IS_EACH_CALL
+            };
+            return Err(ToolApprovalError::EachCall(sentence.to_string()));
+        }
+        // Carbon Forge ADR-0217 D3.9: a run enters an environment on the
+        // answer of one of its reviewers, who is still an approver of the
+        // workspace, and not on its own person's where that is prevented.
+        if request.tool_name == ENVIRONMENT_ENTER_TOOL {
+            if !self.answers_workloads(tenant_id, user_sub).await {
+                return Err(ToolApprovalError::NotReviewer(
+                    "Only a reviewer of this environment who may answer this workspace's workloads answers this.".to_string(),
+                ));
+            }
+            let starter = (!request.is_workloads()).then_some(request.user_sub.as_str());
+            if let Some(refusal) = crate::domain::deploy_environment::review_refusal(
+                &request.arguments,
+                starter,
+                user_sub,
+            ) {
+                return Err(ToolApprovalError::NotReviewer(refusal));
+            }
         }
         // AEGIS ADR-164, Update of 2026-12-16, items 3 and 4: a workload's
         // call is answered by the tenant's approvers alone, never by the

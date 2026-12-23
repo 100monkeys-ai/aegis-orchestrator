@@ -185,6 +185,11 @@ pub struct WorkflowStateYaml {
     /// A `ContainerRun` state's run artifacts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<crate::domain::workflow::StepArtifacts>,
+    // Carbon Forge ADR-0217 D3.9.
+    /// The workspace's deploy environment the state runs in, by name: it
+    /// starts once a reviewer let its run in and the wait timer ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -567,6 +572,7 @@ impl WorkflowParser {
                     services: state_yaml.services,
                     cache: state_yaml.cache,
                     artifacts: state_yaml.artifacts,
+                    environment: state_yaml.environment,
                 },
             );
         }
@@ -901,6 +907,7 @@ impl WorkflowParser {
                     services: state.services.clone(),
                     cache: state.cache.clone(),
                     artifacts: state.artifacts.clone(),
+                    environment: state.environment.clone(),
                 },
             );
         }
@@ -2017,6 +2024,64 @@ spec:
         let diamond = WorkflowParser::parse_yaml(A_DIAMOND).expect("a diamond parses");
         let diamond_yaml = WorkflowParser::to_yaml(&diamond).expect("serialises");
         assert!(!diamond_yaml.contains("concurrency"), "{diamond_yaml}");
+    }
+
+    /// `A_DEPLOY` with its MIGRATE state in the environment `value` gives.
+    fn a_deploy_in(value: &str) -> String {
+        A_DEPLOY.replace(
+            "      concurrency: { group: deploy-production }\n",
+            &format!("      environment: {value}\n"),
+        )
+    }
+
+    /// Carbon Forge ADR-0217 D3.9: a state names its environment, which the
+    /// worker is sent and a state naming none does not carry.
+    #[test]
+    fn a_state_names_its_environment() {
+        let workflow =
+            WorkflowParser::parse_yaml(&a_deploy_in("production")).expect("the deploy parses");
+        let migrate = StateName::new("MIGRATE").expect("state name");
+        assert_eq!(
+            workflow.spec.states[&migrate].environment.as_deref(),
+            Some("production")
+        );
+        let yaml = WorkflowParser::to_yaml(&workflow).expect("serialises");
+        let again = WorkflowParser::parse_yaml(&yaml).expect("re-parses");
+        assert_eq!(
+            again.spec.states[&migrate].environment.as_deref(),
+            Some("production")
+        );
+        let sent = |workflow: &Workflow| {
+            serde_json::to_value(
+                crate::application::temporal_mapper::TemporalWorkflowMapper::to_temporal_definition(
+                    workflow,
+                    &crate::domain::tenant::TenantId::consumer(),
+                )
+                .expect("maps"),
+            )
+            .expect("json")
+        };
+        assert_eq!(
+            sent(&workflow)["states"]["MIGRATE"]["environment"],
+            "production"
+        );
+        let diamond = WorkflowParser::parse_yaml(A_DIAMOND).expect("a diamond parses");
+        let diamond_yaml = WorkflowParser::to_yaml(&diamond).expect("serialises");
+        assert!(!diamond_yaml.contains("environment"), "{diamond_yaml}");
+        assert!(sent(&diamond)["states"]["A"].get("environment").is_none());
+    }
+
+    /// An environment is a literal name: a template, or a name no
+    /// environment can have, is refused at registration.
+    #[test]
+    fn an_environment_that_is_no_name_is_refused_at_registration() {
+        for bad in ["\"\"", "\"{{input.environment}}\"", "\"prod uction\""] {
+            let refused = WorkflowParser::parse_yaml(&a_deploy_in(bad))
+                .expect_err("a malformed environment was registered")
+                .to_string();
+            assert!(refused.contains("environment"), "{refused}");
+            assert!(refused.contains("MIGRATE"), "{refused}");
+        }
     }
 
     #[test]

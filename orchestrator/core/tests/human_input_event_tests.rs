@@ -222,6 +222,7 @@ fn gated_workflow() -> Workflow {
             services: Vec::new(),
             cache: None,
             artifacts: None,
+            environment: None,
         },
     );
     states.insert(
@@ -241,6 +242,7 @@ fn gated_workflow() -> Workflow {
             services: Vec::new(),
             cache: None,
             artifacts: None,
+            environment: None,
         },
     );
     Workflow::new(

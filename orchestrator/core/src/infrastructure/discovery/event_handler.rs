@@ -978,6 +978,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
 

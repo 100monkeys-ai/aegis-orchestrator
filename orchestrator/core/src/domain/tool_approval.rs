@@ -55,22 +55,39 @@ pub const IDENTITY_WARNED_TOOLS: [&str; 4] = [
 pub const PUBLISH_WARNED_TOOLS: [&str; 2] =
     ["aegis.publish.binding.put", "aegis.publish.binding.delete"];
 
+/// The tools whose standing allow lets a deploy environment change with no
+/// one asked: who reviews a deploy, what may deploy and which secrets are
+/// its own (Carbon Forge ADR-0217 D3.9).
+pub const ENVIRONMENT_WARNED_TOOLS: [&str; 2] =
+    ["aegis.environment.put", "aegis.environment.delete"];
+
+/// The card a run raises to the reviewers of the deploy environment one of
+/// its states names (Carbon Forge ADR-0217 D3.9). It is the platform's own
+/// question, never a tool a caller names.
+pub const ENVIRONMENT_ENTER_TOOL: &str = "aegis.environment.enter";
+
 /// The card an agent's registration of a manifest declaring `approval:
 /// unattended` raises to its person: approving it is the consent to that one
 /// manifest, and registers it (AEGIS ADR-164, Update of 2026-12-16, item 3).
 pub const REGISTRATION_CONSENT_TOOL: &str = "aegis.workflow.register_unattended";
 
 /// Whether a person's standing choice may decide calls of `tool_name`. A
-/// registration's consent card is consent to one manifest, so no standing
-/// choice answers it and "always" is no answer to it.
+/// registration's consent card is consent to one manifest, and an
+/// environment's review is of one run, so no standing choice answers either
+/// and "always" is no answer to it.
 pub fn takes_standing_choice(tool_name: &str) -> bool {
-    tool_name != REGISTRATION_CONSENT_TOOL
+    tool_name != REGISTRATION_CONSENT_TOOL && tool_name != ENVIRONMENT_ENTER_TOOL
 }
 
 /// The refusal of "always allow" or "always deny" on a registration's
 /// consent card.
 pub const CONSENT_IS_EACH_CALL: &str =
     "this card is consent to one manifest: approve it or decline it; no standing choice answers it";
+
+/// The refusal of "always allow" or "always deny" on an environment's
+/// review.
+pub const REVIEW_IS_EACH_RUN: &str =
+    "this card reviews one run: approve it or decline it; no standing choice answers it";
 
 /// The tools whose standing allow lets secrets change with no one asked:
 /// what every later run reads.
@@ -110,6 +127,10 @@ pub fn standing_allow_warning(tool_name: &str, in_profile: bool) -> Option<Strin
     } else if PUBLISH_WARNED_TOOLS.contains(&tool_name) {
         Some(format!(
             "This lets every future {tool_name} call{scope} change which of your Carbon trees' pipelines push images, to which registry and with which credential, without asking you. We strongly advise approving each call."
+        ))
+    } else if ENVIRONMENT_WARNED_TOOLS.contains(&tool_name) {
+        Some(format!(
+            "This lets every future {tool_name} call{scope} change who reviews your deploys, what may deploy to an environment and which secrets are its own, without asking you. We strongly advise approving each call."
         ))
     } else {
         None
@@ -385,6 +406,14 @@ impl ToolApprovalRequest {
     /// Whether a workload's call waits on this request (AEGIS ADR-164 W9).
     pub fn is_workloads(&self) -> bool {
         self.workload_initiator.is_some()
+    }
+
+    /// Whether the tenant's approvers read this request and answer it: a
+    /// workload's call, or the review of a run entering a deploy
+    /// environment, whoever started it (Carbon Forge ADR-0217 D3.9), which
+    /// one of them who is the environment's reviewer answers.
+    pub fn is_answered_by_approvers(&self) -> bool {
+        self.is_workloads() || self.tool_name == ENVIRONMENT_ENTER_TOOL
     }
 
     /// Whether `user_sub` in `tenant_id` is this request's user.

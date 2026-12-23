@@ -120,6 +120,7 @@ fn state(target: Option<&str>) -> WorkflowState {
         services: Vec::new(),
         artifacts: None,
         cache: None,
+        environment: None,
     }
 }
 

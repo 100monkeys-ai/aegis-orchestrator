@@ -47,6 +47,7 @@ fn build_workflow_with_description(name: &str, description: Option<&str>) -> Wor
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     states.insert(
@@ -66,6 +67,7 @@ fn build_workflow_with_description(name: &str, description: Option<&str>) -> Wor
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
 

@@ -203,6 +203,52 @@ impl HostActionAnswer {
 /// outcome (ADR-126 D4); a workflow never names it.
 const HOST_ACTION_OUTCOME: &str = "host_action_outcome";
 
+/// The internal action by which a run enters the deploy environment its
+/// state names (Carbon Forge ADR-0217 D3.9); a workflow never names it.
+const ENVIRONMENT_ENTER: &str = "environment_enter";
+
+/// How long a run waits before it asks again while another of its states
+/// raises its environment's review.
+const CARD_RAISING_SECONDS: i64 = 5;
+
+/// Where a run stands at its state's environment, as its worker reads it:
+/// `ok` lets the state start; `approval_pending` names the review to wait
+/// for and `wait_seconds` how long to wait, after which it asks again; a
+/// sentence alone refuses the state.
+fn environment_answer(
+    step: crate::application::deploy_environment_service::EnvironmentStep,
+) -> HostActionAnswer {
+    use crate::application::deploy_environment_service::EnvironmentStep;
+    let wait = |seconds: i64| HostActionAnswer {
+        ok: false,
+        result: json!({ "wait_seconds": seconds }),
+        sentence: None,
+    };
+    match step {
+        EnvironmentStep::NotNamed => HostActionAnswer {
+            ok: true,
+            ..Default::default()
+        },
+        EnvironmentStep::Entered {
+            environment,
+            reviewed_by,
+        } => HostActionAnswer {
+            ok: true,
+            result: json!({ "environment": environment, "reviewed_by": reviewed_by }),
+            sentence: None,
+        },
+        EnvironmentStep::AwaitingReview { approval_id } => awaiting_approval(
+            &approval_id,
+            crate::domain::tool_approval::ENVIRONMENT_ENTER_TOOL,
+        ),
+        EnvironmentStep::RaisingCard => wait(CARD_RAISING_SECONDS),
+        EnvironmentStep::WaitUntil(at) => {
+            wait((at - chrono::Utc::now()).num_seconds().max(0) + 1)
+        }
+        EnvironmentStep::Refused(sentence) => HostActionAnswer::refused(sentence),
+    }
+}
+
 /// The changing host actions and the tool each waits at the approval gate
 /// as, so a person's "always allow" for that tool lets their deploys run.
 const HOST_ACTION_GATE_TOOLS: [(&str, &str); 3] = [
@@ -294,6 +340,9 @@ impl ToolInvocationService {
             Ok(Value::Object(m)) => m,
             _ => return HostActionAnswer::refused("the action's arguments are not a JSON object"),
         };
+        if let Some(refused) = self.host_action_environment(tenant, run, state, action).await {
+            return refused;
+        }
         super::storage::RUN_STEP
             .scope(
                 super::storage::RunStep {
@@ -304,6 +353,46 @@ impl ToolInvocationService {
                 self.host_action_of_step(tenant, run, action, args),
             )
             .await
+    }
+
+    /// Enter deploy environments through `gate` (Carbon Forge ADR-0217
+    /// D3.9).
+    pub fn with_environment_gate(
+        mut self,
+        gate: Arc<crate::application::deploy_environment_service::EnvironmentGate>,
+    ) -> Self {
+        self.environment_gate = Some(gate);
+        self
+    }
+
+    /// The answer of a run's [`ENVIRONMENT_ENTER`], or the refusal of a host
+    /// action whose state's environment the run has not entered (Carbon
+    /// Forge ADR-0217 D3.9); `None` lets the action go on.
+    async fn host_action_environment(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        run: uuid::Uuid,
+        state: Option<&str>,
+        action: &str,
+    ) -> Option<HostActionAnswer> {
+        use crate::application::deploy_environment_service::StateEnvironments;
+        if action == ENVIRONMENT_ENTER {
+            let (Some(gate), Some(state)) = (self.environment_gate.as_ref(), state) else {
+                return Some(HostActionAnswer::refused(
+                    "this node has no deploy environments, so a state that names one is not run",
+                ));
+            };
+            return Some(environment_answer(gate.enter(tenant, run, state).await));
+        }
+        // The outcome of a review is read before its run has entered.
+        if action == HOST_ACTION_OUTCOME {
+            return None;
+        }
+        let (gate, state) = (self.environment_gate.as_ref()?, state?);
+        gate.admitted(tenant, run, state)
+            .await
+            .err()
+            .map(HostActionAnswer::refused)
     }
 
     async fn host_action_of_step(
@@ -609,6 +698,16 @@ impl ToolInvocationService {
         &self,
         request: &crate::domain::tool_approval::ToolApprovalRequest,
     ) -> Option<Result<Value, String>> {
+        // Carbon Forge ADR-0217 D3.9: a reviewed run enters its environment
+        // when it asks again; the answer itself runs nothing.
+        if request.tool_name == crate::domain::tool_approval::ENVIRONMENT_ENTER_TOOL {
+            return Some(Ok(HostActionAnswer {
+                ok: true,
+                result: json!({ "environment": request.arguments.get("environment") }),
+                sentence: None,
+            }
+            .to_value()));
+        }
         let action = HOST_ACTION_GATE_TOOLS
             .iter()
             .find(|(_, tool)| *tool == request.tool_name)

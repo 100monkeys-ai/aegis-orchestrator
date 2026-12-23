@@ -475,6 +475,7 @@ fn one_state_workflow(name: &str) -> Workflow {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     Workflow::new(

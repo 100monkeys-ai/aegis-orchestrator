@@ -257,6 +257,11 @@ pub struct TemporalWorkflowState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<crate::domain::workflow::StepArtifacts>,
 
+    /// The deploy environment the state's run enters before it starts
+    /// (Carbon Forge ADR-0217 D3.9); sent only when the state names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+
     // Transitions
     pub transitions: Vec<TemporalTransitionRule>,
 }
@@ -343,6 +348,7 @@ impl TemporalWorkflowMapper {
             temporal_state.services = state.services.iter().map(service_wire_json).collect();
             temporal_state.cache = state.cache.clone();
             temporal_state.artifacts = state.artifacts.clone();
+            temporal_state.environment = state.environment.clone();
             temporal_states.insert(state_name.as_str().to_string(), temporal_state);
         }
 
@@ -506,6 +512,7 @@ impl TemporalWorkflowMapper {
                     services: Vec::new(),
                     cache: None,
                     artifacts: None,
+                    environment: None,
                 })
             }
 
@@ -563,6 +570,7 @@ impl TemporalWorkflowMapper {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             }),
 
             // The worker dispatches on `action` and renders `args`
@@ -617,6 +625,7 @@ impl TemporalWorkflowMapper {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             }),
 
             StateKind::Human {
@@ -672,6 +681,7 @@ impl TemporalWorkflowMapper {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             }),
 
             StateKind::ParallelAgents {
@@ -763,6 +773,7 @@ impl TemporalWorkflowMapper {
                     services: Vec::new(),
                     cache: None,
                     artifacts: None,
+                    environment: None,
                 })
             }
 
@@ -851,6 +862,7 @@ impl TemporalWorkflowMapper {
                     services: Vec::new(),
                     cache: None,
                     artifacts: None,
+                    environment: None,
                 })
             }
 
@@ -930,6 +942,7 @@ impl TemporalWorkflowMapper {
                     services: Vec::new(),
                     cache: None,
                     artifacts: None,
+                    environment: None,
                 })
             }
 
@@ -1014,6 +1027,7 @@ impl TemporalWorkflowMapper {
                     services: Vec::new(),
                     cache: None,
                     artifacts: None,
+                    environment: None,
                 })
             }
 
@@ -1086,6 +1100,7 @@ impl TemporalWorkflowMapper {
                     services: Vec::new(),
                     cache: None,
                     artifacts: None,
+                    environment: None,
                 })
             }
         }
@@ -1425,6 +1440,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
         states.insert(
@@ -1444,6 +1460,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
 
@@ -1519,6 +1536,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
 
@@ -1589,6 +1607,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
 
@@ -1663,6 +1682,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
 

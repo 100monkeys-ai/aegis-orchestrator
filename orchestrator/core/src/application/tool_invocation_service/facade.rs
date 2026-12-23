@@ -322,6 +322,7 @@ impl ToolInvocationService {
             secret_writes: None,
             workload_identity: None,
             run_archive_renders: None,
+            environment_gate: None,
             provider_state_service: None,
             spoke_service: None,
             ring_service: None,

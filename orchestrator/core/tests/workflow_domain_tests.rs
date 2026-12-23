@@ -63,6 +63,7 @@ fn single_system_state_spec(state_name: &str) -> WorkflowSpec {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     WorkflowSpec {
@@ -107,6 +108,7 @@ fn two_state_spec(from: &str, to: &str) -> WorkflowSpec {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     states.insert(
@@ -126,6 +128,7 @@ fn two_state_spec(from: &str, to: &str) -> WorkflowSpec {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     WorkflowSpec {
@@ -248,6 +251,7 @@ fn workflow_rejects_missing_initial_state() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -293,6 +297,7 @@ fn workflow_rejects_transition_to_nonexistent_state() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -336,6 +341,7 @@ fn workflow_allows_duplicate_state_name_inserts_overwrite_in_hashmap() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     states.insert(
@@ -355,6 +361,7 @@ fn workflow_allows_duplicate_state_name_inserts_overwrite_in_hashmap() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let wf = Workflow::new(
@@ -604,6 +611,7 @@ fn workflow_validates_all_transition_targets() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     states.insert(
@@ -623,6 +631,7 @@ fn workflow_validates_all_transition_targets() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
 
@@ -1099,6 +1108,7 @@ fn container_run_rejects_empty_name() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1136,6 +1146,7 @@ fn container_run_rejects_empty_image() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1173,6 +1184,7 @@ fn container_run_rejects_empty_command() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1219,6 +1231,7 @@ fn container_run_rejects_non_absolute_mount_path() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1265,6 +1278,7 @@ fn container_run_accepts_valid_mount() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1308,6 +1322,7 @@ fn parallel_container_run_rejects_empty_steps() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1364,6 +1379,7 @@ fn parallel_container_run_rejects_duplicate_step_names() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1423,6 +1439,7 @@ fn parallel_container_run_rejects_non_absolute_step_mount() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1478,6 +1495,7 @@ fn parallel_container_run_rejects_empty_step_image() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1533,6 +1551,7 @@ fn parallel_container_run_rejects_empty_step_command() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1579,6 +1598,7 @@ fn subworkflow_blocking_requires_result_key() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1621,6 +1641,7 @@ fn subworkflow_fire_and_forget_forbids_result_key() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1663,6 +1684,7 @@ fn subworkflow_rejects_empty_workflow_id() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1705,6 +1727,7 @@ fn subworkflow_blocking_with_result_key_accepted() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1746,6 +1769,7 @@ fn subworkflow_fire_and_forget_without_result_key_accepted() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1795,6 +1819,7 @@ fn volume_mount_rejects_undeclared_volume() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1849,6 +1874,7 @@ fn volume_mount_accepts_declared_volume() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1902,6 +1928,7 @@ fn volume_mount_skips_validation_when_no_volumes_declared() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {
@@ -1960,6 +1987,7 @@ fn parallel_container_run_mount_rejects_undeclared_volume() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
     let spec = WorkflowSpec {

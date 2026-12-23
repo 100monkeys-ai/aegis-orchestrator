@@ -58,6 +58,7 @@ pub mod postgres_mcp_connection;
 pub use postgres_billing::{BillingRepository, PostgresBillingRepository};
 pub mod postgres_canvas;
 pub mod postgres_credential;
+pub mod postgres_deploy_environment;
 pub mod postgres_execution;
 pub mod postgres_execution_event_receipts;
 pub use postgres_execution_event_receipts::InMemoryExecutionEventReceipts;

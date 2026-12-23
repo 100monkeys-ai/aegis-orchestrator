@@ -280,6 +280,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
         states.insert(
@@ -299,6 +300,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
 

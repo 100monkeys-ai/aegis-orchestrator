@@ -151,6 +151,12 @@ fn from_service_error(e: ToolApprovalError) -> Refusal {
             StatusCode::CONFLICT,
             Json(json!({ "error": "each_call", "message": e.to_string() })),
         ),
+        // Carbon Forge ADR-0217 D3.9: an environment's reviewers alone let a
+        // run in.
+        ToolApprovalError::NotReviewer(_) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "not_reviewer", "message": e.to_string() })),
+        ),
         ToolApprovalError::RequiresUser(_) | ToolApprovalError::Repository(_) => {
             tracing::error!(error = %e, "Tool approval store failed");
             refusal(

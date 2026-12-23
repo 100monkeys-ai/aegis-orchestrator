@@ -45,6 +45,7 @@ pub mod canvas_service;
 pub mod cluster;
 pub mod correlated_activity_stream;
 pub mod credential_service;
+pub mod deploy_environment_service;
 pub mod discovery_service;
 pub mod dispatch_capability;
 pub mod edge;

@@ -7,7 +7,9 @@
 //! (AEGIS ADR-174 D6, Update of 2026-12-22), `aegis.publish.binding.list`
 //! and its two changes, `aegis.publish.binding.put` and
 //! `aegis.publish.binding.delete`, kept beside the registry and changed
-//! through the same gate by the same people.
+//! through the same gate by the same people; and the tenant's deploy
+//! environments (Carbon Forge ADR-0217 D3.9), `aegis.environment.list`,
+//! `aegis.environment.put` and `aegis.environment.delete`, likewise.
 //!
 //! A change is a person's own call through their session. It is checked as
 //! it arrives (the caller's role, and every rule a record must meet), and
@@ -35,8 +37,11 @@ pub(super) const BINDING_DELETE_TOOL: &str = "aegis.identity.binding.delete";
 pub(super) const PUBLISH_BINDING_LIST_TOOL: &str = "aegis.publish.binding.list";
 pub(super) const PUBLISH_BINDING_PUT_TOOL: &str = "aegis.publish.binding.put";
 pub(super) const PUBLISH_BINDING_DELETE_TOOL: &str = "aegis.publish.binding.delete";
+pub(super) const ENVIRONMENT_LIST_TOOL: &str = "aegis.environment.list";
+pub(super) const ENVIRONMENT_PUT_TOOL: &str = "aegis.environment.put";
+pub(super) const ENVIRONMENT_DELETE_TOOL: &str = "aegis.environment.delete";
 
-pub(super) const IDENTITY_TOOLS: [&str; 8] = [
+pub(super) const IDENTITY_TOOLS: [&str; 11] = [
     IDENTITY_LIST_TOOL,
     ISSUER_PUT_TOOL,
     ISSUER_DELETE_TOOL,
@@ -45,6 +50,9 @@ pub(super) const IDENTITY_TOOLS: [&str; 8] = [
     PUBLISH_BINDING_LIST_TOOL,
     PUBLISH_BINDING_PUT_TOOL,
     PUBLISH_BINDING_DELETE_TOOL,
+    ENVIRONMENT_LIST_TOOL,
+    ENVIRONMENT_PUT_TOOL,
+    ENVIRONMENT_DELETE_TOOL,
 ];
 
 const NO_IDENTITY: &str = "Workload identity is not available on this node.";
@@ -58,6 +66,8 @@ pub(super) fn identity_change(tool_name: &str) -> Option<RegistryChangeKind> {
         BINDING_DELETE_TOOL => Some(RegistryChangeKind::BindingDelete),
         PUBLISH_BINDING_PUT_TOOL => Some(RegistryChangeKind::PublishBindingPut),
         PUBLISH_BINDING_DELETE_TOOL => Some(RegistryChangeKind::PublishBindingDelete),
+        ENVIRONMENT_PUT_TOOL => Some(RegistryChangeKind::EnvironmentPut),
+        ENVIRONMENT_DELETE_TOOL => Some(RegistryChangeKind::EnvironmentDelete),
         _ => None,
     }
 }
@@ -153,6 +163,14 @@ impl ToolInvocationService {
                     json!({
                         "tenant": tenant.as_str(),
                         "publish_bindings": bindings,
+                    })
+                })
+            }
+            (ENVIRONMENT_LIST_TOOL, Some(service)) => {
+                service.environments(tenant).await.map(|environments| {
+                    json!({
+                        "tenant": tenant.as_str(),
+                        "environments": environments,
                     })
                 })
             }

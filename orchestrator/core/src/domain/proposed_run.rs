@@ -11,8 +11,10 @@
 //!   start. A step of the run that comes to name a `((secret.…))` at run
 //!   time, a template rendering one, is refused before any value is read
 //!   ([`PROPOSED_RUN_READS_NO_VAULT`]).
-//! - **No environment.** AEGIS has no deployment environment a run can
-//!   name (ADR-0217 D3.9 is not built), so none is ever given to one.
+//! - **No environment.** A workflow with a state that names a deploy
+//!   environment (ADR-0217 D3.9) is refused at its start, and no state of a
+//!   proposed run enters one
+//!   ([`PROPOSED_RUN_HAS_NO_ENVIRONMENT`](crate::domain::deploy_environment::PROPOSED_RUN_HAS_NO_ENVIRONMENT)).
 //! - **A read-only token.** Its execution token's reach is read tools only
 //!   ([`PROPOSED_RUN_TOOLS`]). A workflow whose declared reach holds any
 //!   other Carbon Forge tool is refused at its start, so the token reads
@@ -148,6 +150,20 @@ pub fn start_refusal(workflow: &Workflow, tree_server: Option<&str>) -> Option<S
         return Some(format!(
             "This run is a proposed change, and a proposed run's token reads its lane and writes nothing: its workflow '{name}' calls {}, so it was not started.",
             writes.join(", ")
+        ));
+    }
+    let mut in_environments: Vec<&str> = workflow
+        .spec
+        .states
+        .iter()
+        .filter(|(_, state)| state.environment.is_some())
+        .map(|(state, _)| state.as_str())
+        .collect();
+    in_environments.sort_unstable();
+    if !in_environments.is_empty() {
+        return Some(format!(
+            "This run is a proposed change, and a proposed run is given no environment: its workflow '{name}' names one in {}, so it was not started.",
+            in_environments.join(", ")
         ));
     }
     let manifest = match serde_json::to_value(&workflow.spec) {
@@ -314,6 +330,20 @@ spec:
         let refusal = start_refusal(&workflow(&registry), Some("carbon-forge"))
             .expect("a proposed run with registry credentials was started");
         assert!(refusal.contains("registry_credentials"), "{refusal}");
+    }
+
+    /// No environment (Carbon Forge ADR-0217 D3.9): a workflow with a state
+    /// that names one is refused, naming the state.
+    #[test]
+    fn a_workflow_naming_an_environment_is_refused() {
+        let deploy = READS_ITS_LANE.replace(
+            "      env:\n",
+            "      environment: production\n      env:\n",
+        );
+        let refusal = start_refusal(&workflow(&deploy), Some("carbon-forge"))
+            .expect("a proposed run naming an environment was started");
+        assert!(refusal.contains("no environment"), "{refusal}");
+        assert!(refusal.contains("TEST"), "{refusal}");
     }
 
     /// Update of 2026-12-22: an agent of a proposed run starts only when it

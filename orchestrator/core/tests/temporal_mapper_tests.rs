@@ -49,6 +49,7 @@ fn test_map_100monkeys_workflow() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
 
@@ -74,6 +75,7 @@ fn test_map_100monkeys_workflow() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
 
@@ -95,6 +97,7 @@ fn test_map_100monkeys_workflow() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
 
@@ -174,6 +177,7 @@ fn test_map_workflow_defaults_missing_version_to_one_zero_zero() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
 
@@ -231,6 +235,7 @@ fn test_spec_storage_is_mapped_to_temporal_definition() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
 
@@ -333,6 +338,7 @@ fn test_scope_mapped_to_temporal_definition() {
             services: Vec::new(),
             artifacts: None,
             cache: None,
+            environment: None,
         },
     );
 

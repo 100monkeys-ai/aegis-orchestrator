@@ -517,6 +517,10 @@ impl Workflow {
         // 2026-12-21, E7 and E8)
         validate_step_files(&spec)?;
 
+        // Validate: a state's environment is a name (Carbon Forge ADR-0217
+        // D3.9)
+        validate_environments(&spec)?;
+
         // Validate: only a terminal state may end the run failed
         for (state_name, state) in &spec.states {
             if state.outcome == StateOutcome::Failed && !state.transitions.is_empty() {
@@ -1562,6 +1566,11 @@ pub struct WorkflowState {
     /// A `ContainerRun` state's run artifacts (E8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<StepArtifacts>,
+
+    /// The tenant's deploy environment this state runs in (Carbon Forge
+    /// ADR-0217 D3.9): it starts once its run has entered it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
 }
 
 // AEGIS ADR-050, Update of 2026-12-21, E7 item 1.
@@ -1638,6 +1647,28 @@ fn step_paths_refusal(what: &str, paths: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// Registration refuses a state whose `environment` no environment can be
+/// named, a template among them: what a state deploys to is read in its
+/// manifest (Carbon Forge ADR-0217 D3.9).
+fn validate_environments(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
+    let mut names: Vec<&StateName> = spec.states.keys().collect();
+    names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    for name in names {
+        let Some(environment) = spec.states[name].environment.as_deref() else {
+            continue;
+        };
+        if !crate::domain::deploy_environment::is_environment_name(environment) {
+            return Err(WorkflowError::InvalidContainerState {
+                state: name.clone(),
+                detail: format!(
+                    "environment {environment:?} is not 1 to 64 letters, digits, '-', '_' or '.'"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Registration refuses a cache or artifacts it cannot keep, either on a
@@ -3466,6 +3497,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
         Workflow::new(
@@ -3632,6 +3664,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
         states.insert(
@@ -3676,6 +3709,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
 
@@ -3786,6 +3820,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
 
@@ -3853,6 +3888,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
         let spec = WorkflowSpec {
@@ -3939,6 +3975,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
         let spec = WorkflowSpec {
@@ -4009,6 +4046,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
         let spec = WorkflowSpec {
@@ -4064,6 +4102,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
         let spec = WorkflowSpec {
@@ -4120,6 +4159,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
         let spec = WorkflowSpec {
@@ -4176,6 +4216,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
         let spec = WorkflowSpec {
@@ -4227,6 +4268,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
         let spec = WorkflowSpec {
@@ -4282,6 +4324,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
 
@@ -4345,6 +4388,7 @@ mod tests {
                 services: Vec::new(),
                 cache: None,
                 artifacts: None,
+                environment: None,
             },
         );
 

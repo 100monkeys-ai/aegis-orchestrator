@@ -20,6 +20,9 @@ use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 
 use crate::application::person_tier::PersonTiers;
+use crate::domain::deploy_environment::{
+    validate_environment, EnvironmentRecord, EnvironmentRepository, EnvironmentSpec,
+};
 use crate::domain::profile::{ProfileId, ProfileRepository};
 use crate::domain::publish_binding::{
     validate_publish_binding, PublishBindingRecord, PublishBindingRepository, PublishBindingSpec,
@@ -44,6 +47,11 @@ const NOT_CONFIGURED: &str =
 
 const NO_PUBLISH_BINDINGS: &str =
     "Publish bindings are not available on this node: it has no database to keep them in.";
+
+const NO_ENVIRONMENTS: &str = "Deploy environments are not available on this node.";
+
+/// How many of the runs that last entered an environment its listing shows.
+const LISTED_DEPLOYMENTS: i64 = 10;
 
 /// Whether a person manages the team whose tenant is given.
 #[async_trait]
@@ -131,6 +139,10 @@ pub enum RegistryChangeKind {
     /// binding, put or deleted by the same people, through the same gate.
     PublishBindingPut,
     PublishBindingDelete,
+    /// Carbon Forge ADR-0217 D3.9: a deploy environment, put or deleted by
+    /// the same people, through the same gate.
+    EnvironmentPut,
+    EnvironmentDelete,
 }
 
 /// The tenant's issuers and bindings, and every change to them.
@@ -148,6 +160,9 @@ pub struct WorkloadIdentityService {
     /// The tenant's publish bindings (AEGIS ADR-174 D6, Update of
     /// 2026-12-22); `None` refuses every publish binding change.
     publish: Option<Arc<dyn PublishBindingRepository>>,
+    /// The tenant's deploy environments (Carbon Forge ADR-0217 D3.9); `None`
+    /// refuses every environment change.
+    environments: Option<Arc<dyn EnvironmentRepository>>,
 }
 
 fn arg_str<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -185,6 +200,7 @@ impl WorkloadIdentityService {
             api_origin: api_origin.map(|o| o.trim_end_matches('/').to_string()),
             tiers: None,
             publish: None,
+            environments: None,
         }
     }
 
@@ -222,6 +238,51 @@ impl WorkloadIdentityService {
             .await
             .map_err(store_failed)?
             .ok_or_else(|| format!("This workspace has no publish binding {name:?}."))
+    }
+
+    /// Keep the tenant's deploy environments in `repo` (Carbon Forge
+    /// ADR-0217 D3.9), changed through the same gate as the registry's
+    /// bindings.
+    pub fn with_environments(mut self, repo: Arc<dyn EnvironmentRepository>) -> Self {
+        self.environments = Some(repo);
+        self
+    }
+
+    fn environment_repo(&self) -> Result<&Arc<dyn EnvironmentRepository>, String> {
+        self.environments
+            .as_ref()
+            .ok_or_else(|| NO_ENVIRONMENTS.to_string())
+    }
+
+    /// An environment as a put gives it, every rule checked: a reviewer is a
+    /// person who may answer this tenant's workloads.
+    async fn parse_environment(
+        &self,
+        tenant: &TenantId,
+        args: &Value,
+    ) -> Result<EnvironmentSpec, String> {
+        let spec: EnvironmentSpec = serde_json::from_value(without(args, &[CURRENT_ARGUMENT]))
+            .map_err(|e| format!("The environment is malformed: {e}"))?;
+        validate_environment(&spec)?;
+        for reviewer in &spec.reviewers {
+            self.authorize(tenant, reviewer).await.map_err(|why| {
+                format!("`reviewers` {reviewer:?} may not review this workspace's deploys: {why}")
+            })?;
+        }
+        Ok(spec)
+    }
+
+    async fn environment_of(
+        &self,
+        tenant: &TenantId,
+        args: &Value,
+    ) -> Result<EnvironmentRecord, String> {
+        let name = arg_str(args, "name")?;
+        self.environment_repo()?
+            .find(tenant, name)
+            .await
+            .map_err(store_failed)?
+            .ok_or_else(|| format!("This workspace has no environment {name:?}."))
     }
 
     /// Read each person's tier from `tiers`, to cap the context of a binding
@@ -354,6 +415,17 @@ impl WorkloadIdentityService {
             RegistryChangeKind::PublishBindingDelete => {
                 Some(json!(self.publish_binding_of(tenant, args).await?))
             }
+            RegistryChangeKind::EnvironmentPut => {
+                let spec = self.parse_environment(tenant, args).await?;
+                self.environment_repo()?
+                    .find(tenant, &spec.name)
+                    .await
+                    .map_err(store_failed)?
+                    .map(|e| json!(e))
+            }
+            RegistryChangeKind::EnvironmentDelete => {
+                Some(json!(self.environment_of(tenant, args).await?))
+            }
         };
         Ok(current.unwrap_or(Value::Null))
     }
@@ -447,6 +519,25 @@ impl WorkloadIdentityService {
                     .ok_or_else(|| format!("The publish binding {name:?} was already deleted."))?;
                 json!({ "deleted": true, "before": change.before })
             }
+            RegistryChangeKind::EnvironmentPut => {
+                let spec = self.parse_environment(tenant, args).await?;
+                let change = self
+                    .environment_repo()?
+                    .put(tenant, &spec, user_sub)
+                    .await
+                    .map_err(store_failed)?;
+                json!({ "before": change.before, "after": change.after })
+            }
+            RegistryChangeKind::EnvironmentDelete => {
+                let name = arg_str(args, "name")?;
+                let change = self
+                    .environment_repo()?
+                    .delete(tenant, name, user_sub)
+                    .await
+                    .map_err(store_failed)?
+                    .ok_or_else(|| format!("The environment {name:?} was already deleted."))?;
+                json!({ "deleted": true, "before": change.before })
+            }
         };
         Ok(answer)
     }
@@ -461,6 +552,23 @@ impl WorkloadIdentityService {
             .list(tenant)
             .await
             .map_err(store_failed)
+    }
+
+    /// The tenant's deploy environments, each with `deployments`, the runs
+    /// that last entered it (Carbon Forge ADR-0217 D3.9).
+    pub async fn environments(&self, tenant: &TenantId) -> Result<Vec<Value>, String> {
+        let repo = self.environment_repo()?;
+        let mut listed = Vec::new();
+        for environment in repo.list(tenant).await.map_err(store_failed)? {
+            let deployments = repo
+                .history(tenant, &environment.spec.name, LISTED_DEPLOYMENTS)
+                .await
+                .map_err(store_failed)?;
+            let mut view = json!(environment);
+            view["deployments"] = json!(deployments);
+            listed.push(view);
+        }
+        Ok(listed)
     }
 
     /// The tenant's issuers.

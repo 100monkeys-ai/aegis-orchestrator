@@ -385,6 +385,27 @@ pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
         binding_argument: None,
         approval_summary: Some(&["name", "current"]),
     },
+    // Carbon Forge ADR-0217 D3.9: an environment change shows the whole
+    // environment, as it is put and as it stands (`current`).
+    ApprovalDeclaration {
+        tool: "aegis.environment.put",
+        binding_argument: None,
+        approval_summary: Some(&[
+            "name",
+            "reviewers",
+            "prevent_self_review",
+            "wait_minutes",
+            "deploys_from",
+            "secret_paths",
+            "status",
+            "current",
+        ]),
+    },
+    ApprovalDeclaration {
+        tool: "aegis.environment.delete",
+        binding_argument: None,
+        approval_summary: Some(&["name", "current"]),
+    },
     ApprovalDeclaration {
         tool: "mail.send",
         binding_argument: Some("mailbox"),
@@ -554,6 +575,8 @@ impl ToolInputContract {
                 "vault_path",
             ],
             "aegis.publish.binding.delete" => &["name"],
+            "aegis.environment.put" => &["name", "deploys_from"],
+            "aegis.environment.delete" => &["name"],
             "aegis.schedule.get"
             | "aegis.schedule.update"
             | "aegis.schedule.pause"

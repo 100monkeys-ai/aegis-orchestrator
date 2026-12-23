@@ -3493,6 +3493,31 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         tool_approvals = tool_approvals.with_workload_approvers(workload_approvers(pool));
     }
     let tool_approval_service = Arc::new(tool_approvals);
+    // Carbon Forge ADR-0217 D3.9: a workflow state that names a deploy
+    // environment starts once its run has entered it, on its reviewer's
+    // answer and after its timer. A node with no database holds none, so no
+    // such state runs there.
+    let deploy_environments: Arc<
+        dyn aegis_orchestrator_core::domain::deploy_environment::EnvironmentRepository,
+    > = match db_pool.as_ref() {
+        Some(pool) => Arc::new(
+            aegis_orchestrator_core::infrastructure::repositories::postgres_deploy_environment::PostgresEnvironmentRepository::new(pool.clone()),
+        ),
+        None => Arc::new(
+            aegis_orchestrator_core::domain::deploy_environment::InMemoryEnvironmentRepository::new(),
+        ),
+    };
+    let environment_gate = Arc::new(
+        aegis_orchestrator_core::application::deploy_environment_service::EnvironmentGate::new(
+            deploy_environments.clone(),
+            workflow_execution_repo.clone(),
+            workflow_repo.clone(),
+            tool_approval_service.clone(),
+        ),
+    );
+    run_container_step_use_case.set_state_environments(environment_gate.clone());
+    tool_invocation_service_builder =
+        tool_invocation_service_builder.with_environment_gate(environment_gate);
     {
         let sweeper = tool_approval_service.clone();
         duty_runner.register(
@@ -3750,7 +3775,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 // bindings, changed through the same gate.
                 .with_publish_bindings(Arc::new(
                     aegis_orchestrator_core::infrastructure::repositories::postgres_publish_binding::PostgresPublishBindingRepository::new(pool.clone()),
-                )),
+                ))
+                // Carbon Forge ADR-0217 D3.9: its deploy environments, too.
+                .with_environments(deploy_environments.clone()),
             ),
         );
     }

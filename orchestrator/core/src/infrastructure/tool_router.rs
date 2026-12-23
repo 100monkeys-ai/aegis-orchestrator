@@ -329,6 +329,9 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.publish.binding.list", "Lists your workspace's publish bindings: for each Carbon tree, the registry and the destination prefix its trunk and cut pipeline runs push images under, and the vault path of the push credential. No secret is shown.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.publish.binding.put", "Lets the image builds of one Carbon tree's trunk and cut pipeline runs push to a registry, or replaces the binding of the same name: the tree by its instance_id, workspace_id and tree_id, the registry (host[/namespace], e.g. ghcr.io/100monkeys-ai), the destination prefix its images are pushed under (ending in '/'), and the vault path in your workspace's secrets whose username and password fields are the push credential. Until a tree has one, nothing its runs build is pushed. Waits for your approval on every change; a team's managers alone may make one.").requires_approval(),
     BuiltinToolDefinition::new("aegis.publish.binding.delete", "Removes one of your workspace's publish bindings by name: the tree's runs push nothing more. Waits for your approval on every change; a team's managers alone may make one.").requires_approval(),
+    BuiltinToolDefinition::new("aegis.environment.list", "Lists your workspace's deploy environments: for each, its reviewers, wait timer, what may deploy to it, the secret paths that are its own, and the last runs that entered it. No secret is shown.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.environment.put", "Creates a deploy environment a workflow state names in its `environment`, or replaces the one of the same name: its reviewers, any one of whom lets a run in, its wait timer, what may deploy to it (trunk, cut:<glob>, lane:<glob>) and the secret paths only a state in it reads. Until an environment exists, a state naming it does not run. Waits for your approval on every change; a team's managers alone may make one.").requires_approval(),
+    BuiltinToolDefinition::new("aegis.environment.delete", "Removes one of your workspace's deploy environments by name: a state naming it no longer runs, and its secret paths are its own no more. Waits for your approval on every change; a team's managers alone may make one.").requires_approval(),
     BuiltinToolDefinition::new("aegis.schedule.runs", "Lists a schedule's runs by schedule_id, newest first: each time it fired, its outcome and the execution it started.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.execute.intent", "Starts the intent-to-execution pipeline: discovers or generates an agent, writes code, executes in a container, and returns the formatted result."),
     BuiltinToolDefinition::new("aegis.execute.status", "Returns the current status of an intent-to-execution pipeline run.").read_only().skip_judge(),
@@ -802,6 +805,27 @@ impl ToolRouter {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "The binding's name." }
+                },
+                "required": ["name"]
+            }),
+            "aegis.environment.list" => json!({ "type": "object", "properties": {} }),
+            "aegis.environment.put" => json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The environment's name, as a workflow state's `environment` gives it: letters, digits, '-', '_' or '.'." },
+                    "reviewers": { "type": "array", "items": { "type": "string" }, "description": "The user ids of up to 10 people of this workspace who may answer its workloads' calls; any one of them lets a run in. Default none: no one is asked." },
+                    "prevent_self_review": { "type": "boolean", "description": "Whether the person who started a run may not review it. Default false." },
+                    "wait_minutes": { "type": "integer", "minimum": 0, "maximum": 43200, "description": "How long a run waits from its first arrival. Default 0." },
+                    "deploys_from": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "What may deploy to it: trunk, cut:<glob> or lane:<glob>, where * matches any characters." },
+                    "secret_paths": { "type": "array", "items": { "type": "string" }, "description": "Paths in your workspace's secrets, each with everything under it, that only a state in this environment reads." },
+                    "status": { "type": "string", "enum": ["active", "disabled"], "description": "Default active." }
+                },
+                "required": ["name", "deploys_from"]
+            }),
+            "aegis.environment.delete" => json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The environment's name." }
                 },
                 "required": ["name"]
             }),
@@ -3760,6 +3784,8 @@ mod tests {
         // AEGIS ADR-174 D6, Update of 2026-12-22: a tenant's publish
         // bindings, read only.
         "aegis.publish.binding.list",
+        // Carbon Forge ADR-0217 D3.9: a tenant's environments, read only.
+        "aegis.environment.list",
     ];
 
     /// Pre-consolidation `EDGE_EXECUTOR_TOOLS` membership (frozen).
@@ -4406,6 +4432,8 @@ mod tests {
                     | "aegis.identity.binding.delete"
                     | "aegis.publish.binding.put"
                     | "aegis.publish.binding.delete"
+                    | "aegis.environment.put"
+                    | "aegis.environment.delete"
             );
             assert_eq!(
                 plain.requires_approval(def.name),
