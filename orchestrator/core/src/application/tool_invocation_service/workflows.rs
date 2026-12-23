@@ -151,6 +151,7 @@ impl ToolInvocationService {
                             "version",
                             "unattended",
                             "warnings",
+                            "force",
                             "manifest_sha256",
                         ]
                         .map(str::to_string)

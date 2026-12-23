@@ -2261,6 +2261,29 @@ impl ToolInvocationService {
             }
         }
 
+        // --- The saved state a gated apply names, read before the gate
+        // (AEGIS ADR-151) ---
+        // The stored call carries the version and the manifest as they
+        // stand, never the model's, so its person reads what a yes applies.
+        if super::host_states::SAVED_STATE_APPLIES.contains(&tool_name.as_str())
+            && self.tool_router.requires_approval(&tool_name)
+        {
+            // The tenant the apply acts in, resolved as its handler does.
+            let tenant = Self::enforce_tenant_arg(&mut args.clone(), tenant_scope)?;
+            if let Err(sentence) = self
+                .show_state_to_apply(&tool_name, &tenant, &mut args)
+                .await
+            {
+                self.publish_invocation_failed(
+                    invocation_id,
+                    execution_id,
+                    *agent_id,
+                    sentence.clone(),
+                );
+                return Err(SealSessionError::InvalidArguments(sentence));
+            }
+        }
+
         // --- Approval gate (ADR-126 D2) ---
         // After the security context allowed the call and before the
         // inner-loop judge: a call the policy forbids never reaches a person,

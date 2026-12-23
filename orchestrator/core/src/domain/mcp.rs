@@ -406,6 +406,20 @@ pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
         binding_argument: None,
         approval_summary: Some(&["name", "current"]),
     },
+    // What an apply runs is the saved state, so its card shows the version
+    // and the manifest it stands on, read before the gate (AEGIS ADR-151). A
+    // run's step that names its tree's file or sets `vars` shows those: its
+    // apply makes the version.
+    ApprovalDeclaration {
+        tool: "aegis.host_state.apply",
+        binding_argument: None,
+        approval_summary: Some(&["name", "version", "path", "vars", "manifest_yaml"]),
+    },
+    ApprovalDeclaration {
+        tool: "aegis.provider_state.apply",
+        binding_argument: None,
+        approval_summary: Some(&["name", "version", "manifest_yaml"]),
+    },
     ApprovalDeclaration {
         tool: "mail.send",
         binding_argument: Some("mailbox"),
@@ -450,6 +464,7 @@ pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
             "end",
             "attendees",
             "location",
+            "description",
         ]),
     },
     ApprovalDeclaration {
@@ -464,6 +479,8 @@ pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
             "start",
             "end",
             "attendees",
+            "location",
+            "description",
         ]),
     },
     ApprovalDeclaration {

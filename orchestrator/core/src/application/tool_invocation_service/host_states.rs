@@ -39,6 +39,68 @@ fn view(s: &crate::domain::host_state::HostState) -> Value {
     })
 }
 
+/// The gated applies of a saved state. The call names only the state, so
+/// its card shows the version and the manifest a yes applies, and the
+/// approved call applies no other (AEGIS ADR-151).
+pub(super) const SAVED_STATE_APPLIES: [&str; 2] =
+    ["aegis.host_state.apply", "aegis.provider_state.apply"];
+
+/// The version an apply's card showed, by its number and its manifest's
+/// digest; none for a call that carries none.
+pub(super) fn approved_pin(args: &Value) -> Option<HostStatePin> {
+    let version = i32::try_from(args.get("version")?.as_i64()?).ok()?;
+    let manifest = args.get("manifest_yaml")?.as_str()?;
+    Some(HostStatePin {
+        version,
+        manifest_sha256: crate::domain::host_state::manifest_sha256(manifest),
+    })
+}
+
+/// Why an apply did nothing, as its person reads it.
+fn apply_refusal(e: crate::application::host_state_service::HostStateError) -> String {
+    use crate::application::host_state_service::HostStateError;
+    match e {
+        HostStateError::Moved(_) => {
+            crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED.to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+impl ToolInvocationService {
+    /// Write the version and the manifest `args`' state stands on into
+    /// `args`, over any the caller gave, before the gate stores the call. A
+    /// state that does not exist is refused, so no person is asked about it.
+    pub(super) async fn show_state_to_apply(
+        &self,
+        tool_name: &str,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        args: &mut Value,
+    ) -> Result<(), String> {
+        let Some(name) = args.get("name").and_then(Value::as_str).map(str::to_string) else {
+            return Ok(());
+        };
+        let (version, manifest_yaml) = if tool_name == "aegis.host_state.apply" {
+            let Some(service) = self.host_state_service.as_ref() else {
+                return Ok(());
+            };
+            let state = service.get(tenant, &name).await.map_err(|e| e.to_string())?;
+            (state.version, state.manifest_yaml)
+        } else {
+            let Some(service) = self.provider_state_service.as_ref() else {
+                return Ok(());
+            };
+            let state = service.get(tenant, &name).await.map_err(|e| e.to_string())?;
+            (state.version, state.manifest_yaml)
+        };
+        if let Some(map) = args.as_object_mut() {
+            map.insert("version".to_string(), json!(version));
+            map.insert("manifest_yaml".to_string(), json!(manifest_yaml));
+        }
+        Ok(())
+    }
+}
+
 fn text_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
@@ -147,15 +209,18 @@ impl ToolInvocationService {
                     via: "seal_session",
                     reference: execution_id.to_string(),
                 };
+                let plan = tool_name == "aegis.host_state.plan";
+                let pin = if plan { None } else { approved_pin(args) };
                 let run = service
-                    .run(
+                    .run_pinned(
                         tenant,
                         text_arg(args, "name")?,
-                        tool_name == "aegis.host_state.plan",
+                        plan,
                         &principal,
+                        pin.as_ref(),
                     )
                     .await
-                    .map_err(err)?;
+                    .map_err(apply_refusal)?;
                 serde_json::to_value(run).map_err(|e| e.to_string())
             }
             other => Err(format!("unknown tool {other}")),
@@ -528,7 +593,19 @@ impl ToolInvocationService {
 
         let outcome = match &self.tool_approval_service {
             Some(approvals) if self.tool_router.requires_approval(tool) => {
-                let arguments = Value::Object(args.clone());
+                let mut arguments = Value::Object(args.clone());
+                // A step that names its tree's file or sets `vars` makes the
+                // version it applies, so its card shows those instead.
+                if action == "host_state_apply"
+                    && !args.contains_key("path")
+                    && !args.contains_key("vars")
+                {
+                    if let Err(sentence) =
+                        self.show_state_to_apply(tool, tenant, &mut arguments).await
+                    {
+                        return HostActionAnswer::refused(sentence);
+                    }
+                }
                 // The run's profile (AEGIS ADR-140 D9; Updates, 2026-12-13,
                 // D-b revised item 1 (f)).
                 let profile_id = self.profile_of_run(tenant, execution).await;
@@ -786,8 +863,15 @@ impl ToolInvocationService {
                         }
                     }
                 }
+                let plan = action == "host_state_plan";
+                // `vars` make a version of their own at the apply.
+                let pin = if plan || args.contains_key("vars") {
+                    None
+                } else {
+                    approved_pin(&Value::Object(args.clone()))
+                };
                 match service
-                    .run(tenant, name, action == "host_state_plan", principal)
+                    .run_pinned(tenant, name, plan, principal, pin.as_ref())
                     .await
                 {
                     Ok(r) => HostActionAnswer {
@@ -795,7 +879,7 @@ impl ToolInvocationService {
                         result: serde_json::to_value(&r).unwrap_or(Value::Null),
                         sentence: None,
                     },
-                    Err(e) => HostActionAnswer::refused(e.to_string()),
+                    Err(e) => HostActionAnswer::refused(apply_refusal(e)),
                 }
             }
             "edge_fleet_invoke" => {
@@ -1196,7 +1280,7 @@ impl ToolInvocationService {
                 crate::domain::execution::ExecutionId(run),
                 &person,
                 "aegis.provider_state.apply",
-                json!({ "name": name, "version": version }),
+                json!({ "name": name, "version": version, "manifest_yaml": state.manifest_yaml }),
                 go,
             )
             .await

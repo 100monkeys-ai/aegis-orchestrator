@@ -879,6 +879,122 @@ async fn once_runs_the_stored_call_as_its_user_and_records_the_result() {
     pending_id(h.call(args).await);
 }
 
+const DNS_STATE: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: zaru-dns }
+spec:
+  provider: cloudflare
+  resources:
+    - { id: api, kind: dns_record, zone: myzaru.com, type: CNAME, name: api.myzaru.com, content: lb.myzaru.com }
+"#;
+
+/// The harness gating `aegis.provider_state.apply`, over a saved
+/// [`DNS_STATE`].
+async fn harness_with_a_saved_state() -> (
+    Harness,
+    Arc<crate::application::provider_state_service::ProviderStateService>,
+) {
+    use crate::domain::provider_registration::InMemoryProviderRegistrationRepository;
+    let cloudflare = serde_json::from_value(json!({
+        "name": "cloudflare", "server": "cloudflare",
+        "kinds": [{ "kind": "dns_record", "mode": "code", "tool": "execute", "generator": "cloudflare" }],
+    }))
+    .unwrap();
+    let states = Arc::new(
+        crate::application::provider_state_service::ProviderStateService::new(
+            Arc::new(crate::domain::provider_state::InMemoryProviderStateRepository::default()),
+            Arc::new(InMemoryProviderRegistrationRepository::with_platform(vec![
+                cloudflare,
+            ])),
+        ),
+    );
+    let mut h = harness_gating(
+        "aegis.*",
+        Arc::new(InMemoryToolApprovalRepository::new()),
+        ApprovalContract::default(),
+        "aegis.provider_state.apply",
+    )
+    .await;
+    h.service = h.service.with_provider_state_service(states.clone());
+    states.register(&h.tenant, DNS_STATE, USER).await.unwrap();
+    (h, states)
+}
+
+/// AEGIS ADR-151: the call names only the state, so its card shows the
+/// version and the manifest as they stand, never the model's word for them.
+#[tokio::test]
+async fn an_applys_card_shows_the_version_and_the_manifest_a_yes_applies() {
+    let (h, _states) = harness_with_a_saved_state().await;
+    let args = json!({ "name": "zaru-dns", "version": 7, "manifest_yaml": "harmless" });
+    pending_id(
+        h.call_as(h.execution, "aegis.provider_state.apply", args)
+            .await,
+    );
+
+    let row = h.rows().await.remove(0);
+    assert_eq!(row.arguments["version"], 1, "{}", row.arguments);
+    assert_eq!(row.arguments["manifest_yaml"], DNS_STATE);
+    assert!(row.summary.contains("version: 1"), "{}", row.summary);
+    assert!(
+        row.summary.contains("content: lb.myzaru.com"),
+        "{}",
+        row.summary
+    );
+
+    // A state that does not exist raises no card.
+    let missing = h
+        .call_as(
+            h.execution,
+            "aegis.provider_state.apply",
+            json!({ "name": "nothing" }),
+        )
+        .await;
+    assert!(missing.is_err(), "{missing:?}");
+    assert_eq!(h.rows().await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_approved_apply_whose_state_changed_after_the_card_changes_nothing() {
+    let (h, states) = harness_with_a_saved_state().await;
+    let id = pending_id(
+        h.call_as(
+            h.execution,
+            "aegis.provider_state.apply",
+            json!({ "name": "zaru-dns" }),
+        )
+        .await,
+    );
+    let other = DNS_STATE.replace("lb.myzaru.com", "elsewhere.example.test");
+    states.register(&h.tenant, &other, USER).await.unwrap();
+
+    let decided = h.decide(id, ToolApprovalDecision::Once).await.unwrap();
+    let said = format!("{:?} {:?}", decided.result, decided.error);
+    assert!(
+        said.contains(
+            "What this call changes was changed after you approved it; nothing was changed."
+        ),
+        "{said}"
+    );
+}
+
+/// What reaches other people or replaces something is on the card.
+#[test]
+fn the_summaries_leave_out_nothing_that_is_sent_to_others() {
+    use crate::domain::mcp::ToolInputContract;
+    for tool in ["calendar.create", "calendar.update"] {
+        let summary = ToolInputContract::approval_contract(tool).summarize(
+            tool,
+            &json!({ "location": "Room 4", "description": "the words every guest is sent" }),
+        );
+        assert!(summary.contains("location: Room 4"), "{summary}");
+        assert!(
+            summary.contains("description: the words every guest is sent"),
+            "{summary}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn deny_records_denied_and_runs_nothing() {
     let h = harness().await;

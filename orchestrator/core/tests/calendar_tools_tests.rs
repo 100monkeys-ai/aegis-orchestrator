@@ -3238,6 +3238,7 @@ spec:
                         "end",
                         "attendees",
                         "location",
+                        "description",
                     ],
                     true,
                 ),
@@ -3253,6 +3254,8 @@ spec:
                         "start",
                         "end",
                         "attendees",
+                        "location",
+                        "description",
                     ],
                     true,
                 ),
@@ -3545,13 +3548,13 @@ spec:
                 (
                     "calendar.create",
                     json!({"account": "Work account", "calendar_id": WORK, "title": "Plan", "start": "2026-10-09T10:00:00+02:00", "end": "2026-10-09T11:00:00+02:00", "attendees": ["ann@example.test", "bob@example.test"], "location": "Room 4"}),
-                    format!("calendar.create\naccount: {id}\ncalendar_id: {WORK}\ntitle: Plan\nstart: 2026-10-09T10:00:00+02:00\nend: 2026-10-09T11:00:00+02:00\nattendees: ann@example.test, bob@example.test\nlocation: Room 4"),
+                    format!("calendar.create\naccount: {id}\ncalendar_id: {WORK}\ntitle: Plan\nstart: 2026-10-09T10:00:00+02:00\nend: 2026-10-09T11:00:00+02:00\nattendees: ann@example.test, bob@example.test\nlocation: Room 4\ndescription: "),
                     vec![],
                 ),
                 (
                     "calendar.update",
                     json!({"account": "Work account", "calendar_id": WORK, "event_id": "mine.ics", "title": "Board review (moved)", "current_title": "Harmless", "current_start": "never"}),
-                    format!("calendar.update\naccount: {id}\nevent_id: mine.ics\ncurrent_title: Board review\ncurrent_start: 2026-10-09T10:00:00 Europe/Berlin\ntitle: Board review (moved)\nstart: \nend: \nattendees: "),
+                    format!("calendar.update\naccount: {id}\nevent_id: mine.ics\ncurrent_title: Board review\ncurrent_start: 2026-10-09T10:00:00 Europe/Berlin\ntitle: Board review (moved)\nstart: \nend: \nattendees: \nlocation: \ndescription: "),
                     vec![("current_title", json!("Board review")), ("current_start", json!("2026-10-09T10:00:00 Europe/Berlin"))],
                 ),
                 (

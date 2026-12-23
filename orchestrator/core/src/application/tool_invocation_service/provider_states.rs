@@ -215,6 +215,19 @@ impl ToolInvocationService {
                     .get(tenant, text_arg(args, "name")?)
                     .await
                     .map_err(err)?;
+                // An approved apply writes only the version its card showed.
+                let moved = !check
+                    && super::host_states::approved_pin(args).is_some_and(|pin| {
+                        pin.version != state.version
+                            || pin.manifest_sha256
+                                != crate::domain::host_state::manifest_sha256(&state.manifest_yaml)
+                    });
+                if moved {
+                    return Err(
+                        crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED
+                            .to_string(),
+                    );
+                }
                 let (server, calls) = service.calls(tenant, &state, check).await.map_err(err)?;
                 let acting = self
                     .gateway_acting(

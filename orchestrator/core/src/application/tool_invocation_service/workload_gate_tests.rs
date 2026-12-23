@@ -227,16 +227,22 @@ impl Harness {
         token
     }
 
-    /// An "always allow" of `tool` on the binding `b-1` for `user_sub`, in
-    /// `profile` or in none.
-    async fn standing_allow(&self, user_sub: &str, tool: &str, profile: Option<uuid::Uuid>) {
+    /// An "always allow" of `tool` for `user_sub`, on the binding its call
+    /// names or on none, in `profile` or in none.
+    async fn standing_allow(
+        &self,
+        user_sub: &str,
+        tool: &str,
+        binding: Option<&str>,
+        profile: Option<uuid::Uuid>,
+    ) {
         self.repo
             .insert_policy(&ToolApprovalPolicy {
                 id: ToolApprovalPolicyId::new(),
                 tenant_id: self.tenant.clone(),
                 user_sub: user_sub.to_string(),
                 tool_name: tool.to_string(),
-                binding_id: Some("b-1".to_string()),
+                binding_id: binding.map(str::to_string),
                 profile_id: profile,
                 effect: ToolApprovalPolicyEffect::Allow,
                 created_at: chrono::Utc::now(),
@@ -248,9 +254,9 @@ impl Harness {
     }
 }
 
-/// A host state's arguments, on the binding `b-1`.
+/// A host state's arguments: its name. The call acts through no binding.
 fn state_args() -> Value {
-    json!({ "name": "web", "account": "b-1" })
+    json!({ "name": "web" })
 }
 
 fn not_in_profile(answer: &Result<Value, SealSessionError>) -> bool {
@@ -356,8 +362,8 @@ async fn no_standing_allow_passes_a_workloads_gate_and_a_keys_session_proceeds_a
     let (h, w) = on_workload(gating_apply().await, &[APPLY]).await;
     let workload_sub = w.initiator().subject(&h.tenant);
     for user in [USER, "user-2", workload_sub.as_str()] {
-        h.standing_allow(user, APPLY, Some(w.profile)).await;
-        h.standing_allow(user, APPLY, None).await;
+        h.standing_allow(user, APPLY, None, Some(w.profile)).await;
+        h.standing_allow(user, APPLY, None, None).await;
     }
 
     let token = h.workload_session(&w).await;
@@ -388,7 +394,15 @@ async fn no_standing_allow_passes_a_workloads_gate_and_a_keys_session_proceeds_a
             },
         )
         .await;
-    let _ = h.route_tool(&keyed, APPLY, state_args(), None).await;
+    // Past the gate the apply itself answers: this harness has no host states.
+    let answer = h
+        .route_tool(&keyed, APPLY, state_args(), None)
+        .await
+        .expect("the key's call answers");
+    assert_eq!(
+        answer["error"], "Host state is not available on this node.",
+        "the key's call did not reach the apply: {answer}"
+    );
     let auto: Vec<_> = h
         .rows()
         .await
@@ -484,7 +498,8 @@ async fn a_gated_call_in_a_workload_started_run_is_held_with_its_card() {
     let workload = harness_workload();
     let sub = workload.subject(&h.tenant);
     for user in [USER, sub.as_str()] {
-        h.standing_allow(user, "aegis.task.execute", None).await;
+        h.standing_allow(user, "aegis.task.execute", Some("b-1"), None)
+            .await;
     }
     let held = pending_id(
         h.call_as(h.workload_execution, "aegis.task.execute", h.args("b-1"))
