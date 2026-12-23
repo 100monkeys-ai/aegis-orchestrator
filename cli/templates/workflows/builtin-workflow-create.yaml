@@ -19,7 +19,9 @@ spec:
   initial_state: CREATE
   states:
     # The manifest is checked again, judged as part of this run and
-    # registered in the run's workspace when its judges pass it.
+    # registered in the run's workspace when its judges pass it. A manifest
+    # declaring approval: unattended waits here on its person's consent card
+    # and is registered by their approval.
     CREATE:
       kind: Action
       action: workflow_create
@@ -44,7 +46,8 @@ spec:
       transitions: []
 
     # Not registered: the manifest was refused by its checks or its judges,
-    # or its registration failed. The reason says which.
+    # its person denied its consent card or the card expired, or its
+    # registration failed. The reason says which.
     NOT_CREATED:
       kind: Action
       action: update_blackboard

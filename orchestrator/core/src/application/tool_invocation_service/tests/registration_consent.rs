@@ -309,3 +309,163 @@ async fn a_manifest_that_only_asks_registers_at_once() {
     assert_eq!(payload["deployed"], true, "{payload}");
     assert_eq!(registered_version(&f).await.as_deref(), Some("1.2.0"));
 }
+
+/// A create run's step whose manifest waits on its card (AEGIS DEC-54 C3
+/// and C4, aa ITEM-74): the step is not done while the card waits, and it
+/// names the card, so the run waits on it durably (the worker's
+/// `host_action_outcome` wait, which survives a restart). The run then ends
+/// `CREATED`, with the registered workflow, when the person approves, and
+/// `NOT_CREATED` when they deny the card or it expires: the failed consent
+/// check, C3's reason. A raised card never ends the run as `created`.
+async fn create_step(
+    f: &Fixture,
+    yaml: &str,
+) -> (
+    uuid::Uuid,
+    crate::application::tool_invocation_service::host_states::HostActionAnswer,
+) {
+    let run = ExecutionId::new();
+    let builtin = f.starts.the_builtin_create_run().await;
+    f.starts
+        .record_run(&f.tenant, &builtin, run, Some(PERSON))
+        .await;
+    let request = serde_json::json!({
+        "manifest_yaml": yaml,
+        "judge_agents": ["test-agent"],
+    })
+    .to_string();
+    let step = f
+        .service
+        .run_host_action(
+            &f.tenant,
+            run.0,
+            None,
+            "workflow_create",
+            &serde_json::json!({ "request": request }).to_string(),
+        )
+        .await;
+    (run.0, step)
+}
+
+/// What the run reads while it waits on `id`, as the worker reads it.
+async fn outcome(
+    f: &Fixture,
+    run: uuid::Uuid,
+    id: ToolApprovalId,
+) -> crate::application::tool_invocation_service::host_states::HostActionAnswer {
+    f.service
+        .run_host_action(
+            &f.tenant,
+            run,
+            None,
+            "host_action_outcome",
+            &serde_json::json!({ "approval_id": id.to_string() }).to_string(),
+        )
+        .await
+}
+
+fn card_the_run_waits_on(
+    step: &crate::application::tool_invocation_service::host_states::HostActionAnswer,
+) -> ToolApprovalId {
+    assert!(
+        !step.ok,
+        "a step whose card still waits is done, so the run ends CREATED with no workflow: {:?}",
+        step.result
+    );
+    let id = step.result["approval_pending"]["approval_id"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!(
+                "the step names no card for the run to wait on: {:?}",
+                step.result
+            )
+        });
+    assert_eq!(
+        step.result["approval_pending"]["tool"], REGISTRATION_CONSENT_TOOL,
+        "{:?}",
+        step.result
+    );
+    ToolApprovalId::from_string(id).expect("a valid approval id")
+}
+
+#[tokio::test]
+async fn a_create_run_waits_on_its_card_and_ends_created_on_approval() {
+    let f = fixture();
+    let (run, step) = create_step(&f, &unattended_manifest("1.2.0")).await;
+    let id = card_the_run_waits_on(&step);
+
+    let waiting = outcome(&f, run, id).await;
+    assert!(!waiting.ok, "{:?}", waiting.result);
+    assert_eq!(
+        waiting.result["approval_pending"]["approval_id"],
+        id.to_string(),
+        "the run stops waiting before its person answered: {:?} {:?}",
+        waiting.result,
+        waiting.sentence
+    );
+    assert_eq!(registered_version(&f).await, None);
+
+    f.approvals
+        .decide(
+            id,
+            &f.tenant,
+            PERSON,
+            ToolApprovalDecision::Once,
+            &f.service,
+        )
+        .await
+        .expect("the person approves");
+    let done = outcome(&f, run, id).await;
+    assert!(done.ok, "{:?} {:?}", done.result, done.sentence);
+    assert_eq!(done.sentence, None);
+    assert_eq!(
+        done.result["workflow"]["name"], "deploy-web",
+        "{:?}",
+        done.result
+    );
+    assert_eq!(
+        done.result["workflow"]["version"], "1.2.0",
+        "{:?}",
+        done.result
+    );
+    assert!(
+        !done.result["workflow"]["workflow_id"].is_null(),
+        "{:?}",
+        done.result
+    );
+    assert_eq!(registered_version(&f).await.as_deref(), Some("1.2.0"));
+}
+
+#[tokio::test]
+async fn a_create_run_ends_not_created_when_its_card_is_denied() {
+    let f = fixture();
+    let (run, step) = create_step(&f, &unattended_manifest("1.2.0")).await;
+    let id = card_the_run_waits_on(&step);
+
+    f.approvals
+        .decide(
+            id,
+            &f.tenant,
+            PERSON,
+            ToolApprovalDecision::Deny,
+            &f.service,
+        )
+        .await
+        .expect("the person denies");
+    let done = outcome(&f, run, id).await;
+    assert!(!done.ok, "{:?}", done.result);
+    assert!(
+        done.result.get("approval_pending").is_none()
+            && done.result.get("approval_running").is_none(),
+        "the run still waits on a denied card: {:?}",
+        done.result
+    );
+    let reason = done.sentence.unwrap_or_default();
+    assert!(
+        reason.starts_with("not created:")
+            && reason.contains("consent")
+            && reason.contains("denied"),
+        "{reason}"
+    );
+    assert_eq!(registered_version(&f).await, None);
+}

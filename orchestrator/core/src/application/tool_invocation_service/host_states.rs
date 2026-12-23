@@ -335,7 +335,9 @@ impl ToolInvocationService {
         if action == "workflow_create" {
             return self.workflow_create_run(tenant, run, &args).await;
         }
-        if self.host_state_service.is_none() {
+        // A run waiting on its gated step reads the outcome on any node: a
+        // create run's consent card needs no host states (aa ITEM-74).
+        if self.host_state_service.is_none() && action != HOST_ACTION_OUTCOME {
             return HostActionAnswer::refused(NO_HOST_STATES);
         }
         // The run's person: who the run acts for, attested to the edges (D12)
@@ -539,6 +541,11 @@ impl ToolInvocationService {
             }
             Err(e) => return HostActionAnswer::refused(e.to_string()),
         };
+        // A create run's consent card ends the run CREATED or NOT_CREATED
+        // (AEGIS DEC-54 C3, C4; aa ITEM-74).
+        if request.tool_name == crate::domain::tool_approval::REGISTRATION_CONSENT_TOOL {
+            return consent_card_outcome(&approval_id.to_string(), request);
+        }
         match request.status {
             ToolApprovalStatus::Pending => {
                 awaiting_approval(&approval_id.to_string(), &request.tool_name)
@@ -1426,18 +1433,37 @@ impl ToolInvocationService {
 }
 
 /// `aegis.workflow.create`'s answer as the step's: done when it registered
-/// the workflow, else failed with the reason it gives.
+/// the workflow, waiting when it raised its consent card, else failed with
+/// the reason it gives.
 fn workflow_create_answer(answer: Value) -> HostActionAnswer {
-    // A raised consent card is the step done: the person's approval of it
-    // registers the manifest (AEGIS ADR-164, Update of 2026-12-16, item 3).
-    if answer.get("deployed").and_then(Value::as_bool) == Some(true)
-        || answer.get("status").and_then(Value::as_str) == Some("approval_pending")
-    {
+    if answer.get("deployed").and_then(Value::as_bool) == Some(true) {
         return HostActionAnswer {
             ok: true,
             result: answer,
             sentence: None,
         };
+    }
+    // A raised consent card is not the step done (AEGIS DEC-54 C3, C4; aa
+    // ITEM-74): the run waits on the card by `host_action_outcome`, durably,
+    // and ends CREATED once the person's approval registered the manifest,
+    // or NOT_CREATED when they deny it or it expires.
+    if answer.get("status").and_then(Value::as_str) == Some("approval_pending") {
+        if let Some(approval_id) = answer
+            .get("approval_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            let tool = crate::domain::tool_approval::REGISTRATION_CONSENT_TOOL;
+            let mut result = answer;
+            result["approval_pending"] = json!({ "approval_id": approval_id, "tool": tool });
+            return HostActionAnswer {
+                ok: false,
+                result,
+                sentence: Some(format!(
+                    "{tool} waits for the run's person to answer approval {approval_id}"
+                )),
+            };
+        }
     }
     let text = |value: &Value| value.as_str().map(str::to_string);
     let semantic = &answer["semantic_validation"];
@@ -1479,6 +1505,54 @@ fn workflow_create_answer(answer: Value) -> HostActionAnswer {
         ok: false,
         result: answer,
         sentence: Some(format!("not created: {sentence}")),
+    }
+}
+
+/// The outcome of a create run's consent card, read while the run waits on
+/// it (AEGIS DEC-54 C3, C4; aa ITEM-74): still waiting while its person has
+/// not answered; the workflow their approval registered; else not created,
+/// with the failed consent check, or the registration's own refusal, as the
+/// reason.
+fn consent_card_outcome(
+    approval_id: &str,
+    request: crate::domain::tool_approval::ToolApprovalRequest,
+) -> HostActionAnswer {
+    use crate::domain::tool_approval::ToolApprovalStatus;
+
+    match request.status {
+        ToolApprovalStatus::Pending => awaiting_approval(approval_id, &request.tool_name),
+        ToolApprovalStatus::ApprovedOnce
+        | ToolApprovalStatus::ApprovedAlways
+        | ToolApprovalStatus::AutoAllowed => match (request.result, request.error) {
+            (Some(result), _) if result["registered"].is_object() => HostActionAnswer {
+                ok: true,
+                result: json!({
+                    "tool": "aegis.workflow.create",
+                    "deployed": true,
+                    "approval_id": approval_id,
+                    "workflow": result["registered"].clone(),
+                }),
+                sentence: None,
+            },
+            (_, Some(error)) => HostActionAnswer::refused(format!("not created: {error}")),
+            (Some(result), None) => HostActionAnswer::refused(format!(
+                "not created: the approved registration answered no workflow: {result}"
+            )),
+            (None, None) => HostActionAnswer {
+                ok: false,
+                result: json!({ "approval_running": {
+                    "approval_id": approval_id,
+                    "tool": request.tool_name,
+                } }),
+                sentence: Some(format!(
+                    "approval {approval_id} was answered; its registration is running"
+                )),
+            },
+        },
+        status => HostActionAnswer::refused(format!(
+            "not created: the consent check failed: the person's consent card {approval_id} was {}, so nothing was registered",
+            status.as_str()
+        )),
     }
 }
 
