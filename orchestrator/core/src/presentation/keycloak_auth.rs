@@ -102,6 +102,12 @@ pub fn refuses_connection_token(path: &str, scope: &str) -> bool {
     is_connection_scope(scope) && path != CONNECTION_RESOLVE_PATH
 }
 
+/// The routes on which a declared client keeps its own secrets (AEGIS
+/// ADR-150 V10). Zaru Web's vault clients are no platform service accounts,
+/// so their tokens are accepted here alone, and the routes' handlers refuse
+/// every client `spec.vault.client_secret_clients` does not list.
+const VAULT_CLIENT_SECRETS_PREFIX: &str = "/v1/vault/client-secrets/";
+
 /// Paths exempt from IAM/OIDC JWT auth.
 /// These endpoints use other auth mechanisms (SEAL attestation, HMAC, or are unauthenticated).
 const EXEMPT_PATH_PREFIXES: &[&str] = &[
@@ -285,7 +291,12 @@ pub async fn iam_auth_middleware(
     };
 
     // Validate JWT
-    match iam_service.validate_token(token).await {
+    let checked = if path.starts_with(VAULT_CLIENT_SECRETS_PREFIX) {
+        iam_service.validate_vault_client_token(token).await
+    } else {
+        iam_service.validate_token(token).await
+    };
+    match checked {
         Ok(validated) => {
             // Insert UserIdentity into request extensions for downstream handlers
             request.extensions_mut().insert(validated.identity);

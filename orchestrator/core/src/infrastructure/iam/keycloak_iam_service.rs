@@ -133,7 +133,8 @@ const REALM_FAMILY_PREFIXES: &[&str] = &["tenant-", "team-"];
 /// the realm (`relay-coordinator`, whose token no code path uses,
 /// `zaru-client-system`, `aegis-cli`, a third party) without `aegis_role`
 /// is refused rather than given a service account's power to name any
-/// tenant.
+/// tenant. Zaru Web's vault clients are not listed: their tokens reach the
+/// client-secret routes alone (`validate_vault_client_token`).
 const SERVICE_ACCOUNT_CLIENTS: &[&str] = &["aegis-orchestrator", "aegis-temporal-worker"];
 
 /// Every realm whose name is `prefix` followed by a tenant slug, on one
@@ -694,11 +695,32 @@ impl StandardIamService {
             IdentityKind::Workload { .. } => "workload",
         }
     }
-}
 
-#[async_trait]
-impl IdentityProvider for StandardIamService {
-    async fn validate_token(&self, raw_jwt: &str) -> Result<ValidatedIdentityToken, IamError> {
+    /// The identity of a system-realm client whose token carries no
+    /// `aegis_role`, on the client-secret routes alone (AEGIS ADR-150 V10).
+    fn vault_client_kind(
+        &self,
+        claims: &KeycloakClaims,
+        realm: &IdentityRealm,
+    ) -> Option<IdentityKind> {
+        if !matches!(realm.realm_kind, RealmKind::System)
+            || claims.extra.contains_key(&self.claims_config.aegis_role)
+        {
+            return None;
+        }
+        claims
+            .azp
+            .clone()
+            .map(|client_id| IdentityKind::ServiceAccount { client_id })
+    }
+
+    /// Verify `raw_jwt` and resolve its identity. `vault_client_route` is
+    /// true for the client-secret routes alone.
+    async fn validate(
+        &self,
+        raw_jwt: &str,
+        vault_client_route: bool,
+    ) -> Result<ValidatedIdentityToken, IamError> {
         // 1. Decode header to get kid + determine issuer from unvalidated claims
         let header = decode_header(raw_jwt).map_err(|e| IamError::DecodeError(e.to_string()))?;
 
@@ -842,7 +864,13 @@ impl IdentityProvider for StandardIamService {
         }
 
         // 8. Resolve identity kind from claims
-        let identity_kind = self.resolve_identity_kind(&claims, realm)?;
+        let identity_kind = match self.resolve_identity_kind(&claims, realm) {
+            Ok(kind) => kind,
+            Err(refusal) if vault_client_route => {
+                self.vault_client_kind(&claims, realm).ok_or(refusal)?
+            }
+            Err(refusal) => return Err(refusal),
+        };
 
         let identity = UserIdentity {
             sub: claims.sub.clone(),
@@ -936,6 +964,20 @@ impl IdentityProvider for StandardIamService {
             expires_at,
             raw_claims,
         })
+    }
+}
+
+#[async_trait]
+impl IdentityProvider for StandardIamService {
+    async fn validate_token(&self, raw_jwt: &str) -> Result<ValidatedIdentityToken, IamError> {
+        self.validate(raw_jwt, false).await
+    }
+
+    async fn validate_vault_client_token(
+        &self,
+        raw_jwt: &str,
+    ) -> Result<ValidatedIdentityToken, IamError> {
+        self.validate(raw_jwt, true).await
     }
 
     fn resolve_tier(&self, token: &ValidatedIdentityToken) -> Result<ZaruTier, IamError> {
@@ -1512,6 +1554,111 @@ mod tests {
                 other => panic!("azp '{azp}' must stay a service account, got {other:?}"),
             }
         }
+    }
+
+    /// Regression (zaru ITEM-1728): the service-account list of ITEM-1471
+    /// refused Zaru Web's vault client (AEGIS ADR-150 V10), whose token
+    /// carries no `aegis_role`, so every session write and read answered 401
+    /// and nobody could stay signed in. The client's token reaches the
+    /// client-secret routes, and no other: elsewhere it is still refused, so
+    /// it never stands as a service account able to name a tenant.
+    #[tokio::test]
+    async fn a_vault_clients_token_reaches_the_client_secret_routes_alone() {
+        use crate::presentation::keycloak_auth::iam_auth_middleware;
+        use axum::http::{Request, StatusCode};
+        use axum::routing::{get, put};
+        use tower::util::ServiceExt;
+
+        /// The client id the route is given.
+        async fn client_of(identity: axum::Extension<UserIdentity>) -> String {
+            match &identity.identity_kind {
+                IdentityKind::ServiceAccount { client_id } => client_id.clone(),
+                other => format!("{other:?}"),
+            }
+        }
+
+        const SYSTEM_ISSUER: &str = "https://auth.example.com/realms/aegis-system";
+        let config = IamConfig {
+            realms: vec![IamRealmConfig {
+                slug: "aegis-system".to_string(),
+                issuer_url: SYSTEM_ISSUER.into(),
+                jwks_uri: format!("{SYSTEM_ISSUER}/protocol/openid-connect/certs").into(),
+                audience: TEST_AUDIENCE.to_string(),
+                kind: "system".to_string(),
+                first_party_clients: vec![],
+            }],
+            jwks_cache_ttl_seconds: 300,
+            claims: IamClaimsConfig::default(),
+            keycloak_admin: None,
+            operator_escalation: Default::default(),
+        };
+        let service = StandardIamService::new(&config, Arc::new(EventBus::with_default_capacity()))
+            .expect("test config must build");
+        service.jwks_cache.write().await.insert(
+            "aegis-system".to_string(),
+            CachedJwks {
+                keys: JwksResponse {
+                    keys: vec![JwkKey {
+                        kty: "RSA".to_string(),
+                        kid: TEST_KID.to_string(),
+                        n: TEST_JWK_N.to_string(),
+                        e: TEST_JWK_E.to_string(),
+                        alg: Some("RS256".to_string()),
+                        key_use: Some("sig".to_string()),
+                    }],
+                },
+                fetched_at: Instant::now(),
+                ttl: Duration::from_secs(300),
+            },
+        );
+        let now = now_secs();
+        let token = sign_test_jwt(serde_json::json!({
+            "sub": "4b7c3c1e-0000-4000-8000-000000000002",
+            "iss": SYSTEM_ISSUER,
+            "aud": TEST_AUDIENCE,
+            "azp": "zaru-web",
+            "iat": now,
+            "exp": now + 300,
+        }));
+        assert!(
+            service.validate_token(&token).await.is_err(),
+            "every surface that calls validate_token keeps refusing the client"
+        );
+
+        let app = axum::Router::new()
+            .route("/v1/vault/client-secrets/{kind}/{id}", put(client_of))
+            .route("/v1/vault/bindings", get(|| async { "bindings" }))
+            .route("/v1/agents", get(|| async { "agents" }))
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::new(service) as Arc<dyn IdentityProvider>,
+                iam_auth_middleware,
+            ));
+        let send = |method: &str, uri: &str| {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+
+        for uri in ["/v1/vault/bindings", "/v1/agents"] {
+            let status = send("GET", uri).await.unwrap().status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+
+        let response = send(
+            "PUT",
+            "/v1/vault/client-secrets/session/0b6c2f4e-1a2b-4c3d-8e9f-0a1b2c3d4e5f",
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body, "zaru-web".as_bytes());
     }
 
     /// A token's `zaru_tier` claim decides nothing: it may predate a change

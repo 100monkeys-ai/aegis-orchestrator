@@ -382,6 +382,18 @@ pub trait IdentityProvider: Send + Sync {
     /// Returns a resolved `ValidatedIdentityToken` or an `IamError`.
     async fn validate_token(&self, raw_jwt: &str) -> Result<ValidatedIdentityToken, IamError>;
 
+    /// Validate a Bearer JWT for the client-secret routes alone (AEGIS
+    /// ADR-150 V10): as [`Self::validate_token`], and a system-realm client
+    /// that is no platform service account is named by its client id, for
+    /// the route to hold to `spec.vault.client_secret_clients`. Call it for
+    /// no other route.
+    async fn validate_vault_client_token(
+        &self,
+        raw_jwt: &str,
+    ) -> Result<ValidatedIdentityToken, IamError> {
+        self.validate_token(raw_jwt).await
+    }
+
     /// Resolve the ZaruTier for a consumer user (extracts zaru_tier claim).
     /// Only valid for tokens from the zaru-consumer realm or a tenant realm.
     /// Implementations MUST validate the token realm and return `Err(IamError)`
