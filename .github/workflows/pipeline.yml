@@ -268,10 +268,10 @@ jobs:
           AEGIS_SEAWEEDFS_WRITE_BACK_E2E: "1"
           AEGIS_SEAWEEDFS_FILER_A: http://127.0.0.1:8888
           AEGIS_SEAWEEDFS_FILER_B: http://127.0.0.1:8889
-        # --no-fail-fast runs every test binary even after one fails, so a
-        # red run reports every failing test, not only those in the first
-        # binary that fails. A green run takes the same time either way.
-        run: cargo test --workspace --locked --no-fail-fast
+        # Every test binary, some side by side, and every one even after
+        # another fails, so a red run reports every failing test. It fails
+        # when a binary was not run exactly once.
+        run: scripts/ci/run-tests.sh
 
       - name: "Disk: after the tests"
         if: always()

@@ -20,12 +20,13 @@ use std::process::Command;
 /// A mirrored image with sh, curl and getent, pinned by digest.
 const PROBE_IMAGE: &str = "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/buildpack-deps:bookworm-curl@sha256:47829a8a72a39ce95fd43d0676572a3e6b7488caa2d6cadae9fe90b0ff77e755";
 
-/// Prints a marker for each way out that worked, then PROBE_DONE.
+/// Prints a marker for each way out that worked, then PROBE_DONE. The three
+/// are tried at once: where there is no way out, each waits to its own limit.
 const PROBE: &str = "\
-if curl -sS --max-time 5 -o /dev/null https://1.1.1.1; then echo REACHED_ADDRESS; fi; \
-if getent hosts example.com >/dev/null 2>&1; then echo RESOLVED_NAME; fi; \
-if curl -sS --max-time 5 -o /dev/null https://example.com; then echo REACHED_NAME; fi; \
-echo PROBE_DONE";
+{ if curl -sS --max-time 5 -o /dev/null https://1.1.1.1; then echo REACHED_ADDRESS; fi; } & \
+{ if getent hosts example.com >/dev/null 2>&1; then echo RESOLVED_NAME; fi; } & \
+{ if curl -sS --max-time 5 -o /dev/null https://example.com; then echo REACHED_NAME; fi; } & \
+wait; echo PROBE_DONE";
 
 enum Runtime {
     Docker,

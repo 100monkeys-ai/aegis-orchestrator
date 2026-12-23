@@ -18,7 +18,7 @@
 //! attested; an attestation naming no execution keeps the running check
 //! alone; a container that is not running is answered 401 as before.
 
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -185,13 +185,9 @@ fn runtime_socket(dir: &std::path::Path, running: bool, labels: Value) -> String
     path.to_str().unwrap().to_string()
 }
 
+/// The core's test key: making one takes a debug build seconds.
 fn signing_pem() -> &'static str {
-    static PEM: OnceLock<String> = OnceLock::new();
-    PEM.get_or_init(|| {
-        use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
-        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
-        key.to_pkcs1_pem(LineEnding::LF).unwrap().to_string()
-    })
+    include_str!("../../../../orchestrator/core/tests/fixtures/seal-test-rsa.pem")
 }
 
 /// The real attestation service with the daemon's verifier on `socket`.

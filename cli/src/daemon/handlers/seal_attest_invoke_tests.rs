@@ -418,12 +418,10 @@ impl EventPublisher for NoOpPublisher {
     async fn publish_storage_event(&self, _event: StorageEvent) {}
 }
 
-/// A 2048-bit SEAL signing key made for this run, as `aegis init` makes one.
-fn seal_signing_pem() -> String {
-    use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
-    let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
-    key.to_pkcs1_pem(LineEnding::LF).unwrap().to_string()
-}
+/// A 2048-bit SEAL signing key, as `aegis init` makes one: the core's test key.
+/// Making one takes a debug build seconds, and each test here made its own.
+const SEAL_SIGNING_PEM: &str =
+    include_str!("../../../../orchestrator/core/tests/fixtures/seal-test-rsa.pem");
 
 struct Mcp {
     service: ToolInvocationService,
@@ -513,12 +511,8 @@ async fn attest_through(
     contexts.save(context).await.unwrap();
     let sessions = Arc::new(InMemorySealSessionRepository::new());
     let issuer = Arc::new(
-        SecurityTokenIssuer::new(
-            &seal_signing_pem(),
-            "aegis-orchestrator",
-            &Default::default(),
-        )
-        .unwrap(),
+        SecurityTokenIssuer::new(SEAL_SIGNING_PEM, "aegis-orchestrator", &Default::default())
+            .unwrap(),
     );
     let attestation = AttestationServiceImpl::new(contexts.clone(), sessions.clone(), issuer);
 
@@ -1752,12 +1746,8 @@ async fn attest_as(caller: &AttestCaller, body: Value) -> Attested {
     }
     let sessions = Arc::new(InMemorySealSessionRepository::new());
     let issuer = Arc::new(
-        SecurityTokenIssuer::new(
-            &seal_signing_pem(),
-            "aegis-orchestrator",
-            &Default::default(),
-        )
-        .unwrap(),
+        SecurityTokenIssuer::new(SEAL_SIGNING_PEM, "aegis-orchestrator", &Default::default())
+            .unwrap(),
     );
     let attestation = AttestationServiceImpl::new(contexts, sessions.clone(), issuer);
     let request: HttpAttestationRequest =

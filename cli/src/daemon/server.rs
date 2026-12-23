@@ -6398,8 +6398,13 @@ mod tests {
     /// deployment's key may be either.
     #[test]
     fn a_pkcs8_seal_signing_key_publishes_its_jwks() {
+        use rsa::pkcs1::DecodeRsaPrivateKey;
         use rsa::pkcs8::{EncodePrivateKey, LineEnding};
-        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        // The core's test key: making one takes a debug build seconds.
+        let key = rsa::RsaPrivateKey::from_pkcs1_pem(include_str!(
+            "../../../orchestrator/core/tests/fixtures/seal-test-rsa.pem"
+        ))
+        .unwrap();
         let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap().to_string();
         let issuer =
             aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer::new(
