@@ -616,6 +616,131 @@ pub struct VolumeSpec {
     pub ttl_hours: Option<u32>,
 }
 
+/// The host paths a tenant's manifest may name in a `hostPath` volume on
+/// this node (zaru ITEM-1721). The default allows none, and it is the only
+/// value on a shared platform node, where a host path reaches the container
+/// socket, the orchestrator's config and secrets and other tenants' data
+/// (zaru ITEM-1521). A local single-tenant node that opts in allows the
+/// prefixes its owner lists, never a container socket, a directory it
+/// refuses, a path holding one of them, or `/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TenantHostPaths {
+    allow: Vec<String>,
+    refuse: Vec<String>,
+}
+
+/// The container runtimes' sockets and their directories, which no tenant's
+/// hostPath reaches whatever a node allows (zaru ITEM-1721).
+const CONTAINER_SOCKET_PATHS: &[&str] = &[
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+    "/var/run/podman",
+    "/run/podman",
+    "/var/run/containerd",
+    "/run/containerd",
+    "/run/user",
+];
+
+impl TenantHostPaths {
+    /// A local single-tenant node's allowance: hostPath volumes under one of
+    /// `allow`, clear of every one of `refuse` (the node's config and state
+    /// directories).
+    pub fn allowed_under(allow: Vec<String>, refuse: Vec<String>) -> Self {
+        Self { allow, refuse }
+    }
+
+    /// Whether a tenant's hostPath volume may name `path`: an absolute plain
+    /// path under an allowed prefix that neither lies in nor holds a
+    /// container socket or a refused directory. `/` is never a prefix.
+    pub fn admits(&self, path: &str) -> bool {
+        if !path.starts_with('/') || crate::domain::storage::check_plain_storage_path(path).is_err()
+        {
+            return false;
+        }
+        let requested = path_segments(path);
+        if requested.is_empty() {
+            return false;
+        }
+        let overlaps = |other: &str| {
+            let other = path_segments(other);
+            !other.is_empty()
+                && (segments_start_with(&requested, &other)
+                    || segments_start_with(&other, &requested))
+        };
+        if CONTAINER_SOCKET_PATHS
+            .iter()
+            .copied()
+            .chain(self.refuse.iter().map(String::as_str))
+            .any(overlaps)
+        {
+            return false;
+        }
+        self.allow.iter().any(|prefix| {
+            let prefix = path_segments(prefix);
+            !prefix.is_empty() && segments_start_with(&requested, &prefix)
+        })
+    }
+}
+
+fn path_segments(path: &str) -> Vec<&str> {
+    path.split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect()
+}
+
+/// Whether `path` is `prefix` or lies under it, segment by segment.
+fn segments_start_with(path: &[&str], prefix: &[&str]) -> bool {
+    path.len() >= prefix.len() && path.iter().zip(prefix).all(|(a, b)| a == b)
+}
+
+impl VolumeSpec {
+    /// Whether `tenant_id` may declare this volume (zaru ITEM-1521,
+    /// ITEM-1721): the one predicate a deploy
+    /// ([`AgentManifest::validate_for_tenant`]) and an execution's volume
+    /// creation (`StandardVolumeService::create_volumes_for_execution`) both
+    /// ask, so the deploy refuses what the mount would refuse.
+    ///
+    /// A hostPath volume names a plain storage path, and only the platform's
+    /// own agents declare one, but for a path `host_paths` allows on a local
+    /// single-tenant node. A seal volume names another node's volume, and
+    /// only the platform's own agents declare one. Every other type is a
+    /// tenant's to declare.
+    pub fn admission(
+        &self,
+        tenant_id: &TenantId,
+        host_paths: &TenantHostPaths,
+    ) -> Result<(), String> {
+        let refused = |unless: &str| {
+            format!(
+                "Volume '{}' is refused: a {} volume is declared by only the platform's own agents{unless}",
+                self.name, self.volume_type
+            )
+        };
+        match self.volume_type.as_str() {
+            "hostPath" => {
+                let path = self
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.get("path"))
+                    .and_then(|value| value.as_str());
+                if let Some(path) = path {
+                    crate::domain::storage::check_plain_storage_path(path)
+                        .map_err(|e| format!("Volume '{}' is refused: {e}", self.name))?;
+                }
+                if tenant_id.is_system() || path.is_some_and(|path| host_paths.admits(path)) {
+                    Ok(())
+                } else if host_paths.allow.is_empty() {
+                    Err(refused(""))
+                } else {
+                    Err(refused(", or under a host path this node allows"))
+                }
+            }
+            "seal" if !tenant_id.is_system() => Err(refused("")),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
 pub struct TaskConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1420,6 +1545,25 @@ impl AgentManifest {
         Ok(())
     }
 
+    /// [`Self::validate`], then each declared volume held to
+    /// [`VolumeSpec::admission`] for the tenant the manifest is deployed in
+    /// (zaru ITEM-1521): a deploy or an update refuses the volume an
+    /// execution would refuse to create, rather than storing an agent whose
+    /// every run fails at the mount.
+    pub fn validate_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        host_paths: &TenantHostPaths,
+    ) -> Result<(), String> {
+        self.validate()?;
+        for volume in &self.spec.volumes {
+            volume
+                .admission(tenant_id, host_paths)
+                .map_err(|refusal| format!("spec.volumes: {refusal}"))?;
+        }
+        Ok(())
+    }
+
     /// Get the runtime as a combined string (for standard runtimes)
     /// Returns None for custom runtimes (use image field instead)
     pub fn runtime_string(&self) -> Option<String> {
@@ -1498,6 +1642,142 @@ mod tests {
                 profile: None,
             },
         }
+    }
+
+    // ── Volume admission at deploy (zaru ITEM-1521, ITEM-1721) ───────────────
+
+    fn volume(volume_type: &str, config: serde_json::Value) -> VolumeSpec {
+        VolumeSpec {
+            name: "data".to_string(),
+            storage_class: "persistent".to_string(),
+            volume_type: volume_type.to_string(),
+            provider: None,
+            config: Some(config),
+            mount_path: "/data".to_string(),
+            access_mode: "read-write".to_string(),
+            size_limit: "1Gi".to_string(),
+            ttl_hours: None,
+        }
+    }
+
+    fn host_path(path: &str) -> VolumeSpec {
+        volume("hostPath", serde_json::json!({ "path": path }))
+    }
+
+    fn seal_volume() -> VolumeSpec {
+        volume(
+            "seal",
+            serde_json::json!({
+                "node_id": "another-node",
+                "volume_id": "6f0c2a8e-3b1d-4c5e-9f7a-1b2c3d4e5f60",
+            }),
+        )
+    }
+
+    fn with_volume(spec: VolumeSpec) -> AgentManifest {
+        let mut manifest = make_manifest("volume-agent");
+        manifest.spec.volumes = vec![spec];
+        manifest
+    }
+
+    /// zaru ITEM-1521: a tenant's manifest naming a hostPath or seal volume
+    /// is refused at deploy, not only when an execution mounts it.
+    #[test]
+    fn a_tenants_host_path_or_seal_volume_is_refused_at_deploy() {
+        for tenant_id in [
+            TenantId::consumer(),
+            TenantId::for_consumer_user("item-1521").unwrap(),
+        ] {
+            for spec in [
+                host_path("/aegis/volumes"),
+                host_path("/aegis/../etc"),
+                seal_volume(),
+            ] {
+                let volume_type = spec.volume_type.clone();
+                let refused = with_volume(spec)
+                    .validate_for_tenant(&tenant_id, &TenantHostPaths::default())
+                    .expect_err("a tenant's hostPath or seal volume is refused at deploy");
+                assert!(
+                    refused.starts_with("spec.volumes: Volume 'data' is refused"),
+                    "{tenant_id} {volume_type}: {refused}"
+                );
+            }
+        }
+    }
+
+    /// The platform's own manifests keep their hostPath (at a plain path)
+    /// and seal volumes (zaru ITEM-1521).
+    #[test]
+    fn a_platform_manifest_keeps_its_host_path_and_seal_volumes() {
+        let none = TenantHostPaths::default();
+        for spec in [host_path("/platform/data"), seal_volume()] {
+            let volume_type = spec.volume_type.clone();
+            with_volume(spec)
+                .validate_for_tenant(&TenantId::system(), &none)
+                .unwrap_or_else(|refusal| panic!("platform {volume_type}: {refusal}"));
+        }
+        let refused = with_volume(host_path("/aegis/../etc"))
+            .validate_for_tenant(&TenantId::system(), &none)
+            .expect_err("a dot segment is refused");
+        assert!(refused.contains("not a plain"), "{refused}");
+    }
+
+    /// zaru ITEM-1721: a local single-tenant node that opts in admits a
+    /// tenant's hostPath only under an allowed prefix, never the container
+    /// socket, a refused directory, a path holding either, or `/`; a seal
+    /// volume stays refused, and with no allow-list nothing changes.
+    #[test]
+    fn a_local_single_tenant_node_admits_only_its_allowed_host_paths() {
+        let allowed = TenantHostPaths::allowed_under(
+            vec!["/home/owner/projects".to_string(), "/var".to_string()],
+            vec!["/var/lib/aegis".to_string()],
+        );
+        let tenant = TenantId::consumer();
+        for path in [
+            "/home/owner/projects",
+            "/home/owner/projects/app",
+            "/var/data",
+        ] {
+            with_volume(host_path(path))
+                .validate_for_tenant(&tenant, &allowed)
+                .unwrap_or_else(|refusal| panic!("{path} is under an allowed prefix: {refusal}"));
+        }
+        for path in [
+            "/home/owner",
+            "/home/owner/projects-other",
+            "/home/owner/projects/../../.ssh",
+            "projects/app",
+            "/",
+            "/var/run/docker.sock",
+            "/var/run",
+            "/var/lib/aegis/secrets",
+            "/var/lib",
+        ] {
+            assert!(
+                with_volume(host_path(path))
+                    .validate_for_tenant(&tenant, &allowed)
+                    .is_err(),
+                "{path} is admitted"
+            );
+        }
+        assert!(
+            with_volume(volume("hostPath", serde_json::json!({})))
+                .validate_for_tenant(&tenant, &allowed)
+                .is_err(),
+            "a hostPath naming no path is admitted"
+        );
+        assert!(
+            with_volume(seal_volume())
+                .validate_for_tenant(&tenant, &allowed)
+                .is_err(),
+            "a tenant's seal volume is admitted"
+        );
+        assert!(
+            with_volume(host_path("/home/owner/projects/app"))
+                .validate_for_tenant(&tenant, &TenantHostPaths::default())
+                .is_err(),
+            "a node with no allow-list admits a tenant's hostPath"
+        );
     }
 
     // ── AgentId ──────────────────────────────────────────────────────────────

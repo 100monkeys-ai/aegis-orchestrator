@@ -28,7 +28,7 @@
 //! See ADR-032 (Unified Storage via SeaweedFS), ADR-036 (NFS Gateway),
 //! AGENTS.md §BC-7 Storage Gateway.
 
-use crate::domain::agent::VolumeSpec;
+use crate::domain::agent::{TenantHostPaths, VolumeSpec};
 use crate::domain::events::VolumeEvent;
 use crate::domain::execution::ExecutionId;
 use crate::domain::iam::ZaruTier;
@@ -201,6 +201,9 @@ pub struct StandardVolumeService {
     event_bus: Arc<EventBus>,
     filer_endpoint: FilerEndpoint,
     storage_mode: String,
+    /// The host paths a tenant's hostPath volume may name on this node:
+    /// none unless a local single-tenant node allows some (zaru ITEM-1721).
+    tenant_host_paths: TenantHostPaths,
 }
 
 impl StandardVolumeService {
@@ -219,7 +222,15 @@ impl StandardVolumeService {
             event_bus,
             filer_endpoint,
             storage_mode: storage_mode.into(),
+            tenant_host_paths: TenantHostPaths::default(),
         })
+    }
+
+    /// Wire the node's allowance of tenant host paths (zaru ITEM-1721); the
+    /// same one the node's agent lifecycle holds.
+    pub fn with_tenant_host_paths(mut self, tenant_host_paths: TenantHostPaths) -> Self {
+        self.tenant_host_paths = tenant_host_paths;
+        self
     }
 }
 
@@ -677,17 +688,12 @@ impl VolumeService for StandardVolumeService {
                     }
                 }
                 "opendal" | "hostPath" | "seal" => {
-                    // zaru ITEM-1521: a hostPath volume names a storage path,
-                    // and a seal volume another node's volume; neither is a
-                    // tenant's to choose, so only the platform's own agents
-                    // declare them.
-                    if spec.volume_type != "opendal" && !tenant_id.is_system() {
-                        return Err(anyhow::anyhow!(
-                            "Volume '{}' is refused: a {} volume is declared by only the platform's own agents",
-                            spec.name,
-                            spec.volume_type
-                        ));
-                    }
+                    // zaru ITEM-1521, ITEM-1721: the predicate the deploy
+                    // asked (AgentManifest::validate_for_tenant), asked again
+                    // for an agent stored before it or on a node whose
+                    // allowance has changed since.
+                    spec.admission(&tenant_id, &self.tenant_host_paths)
+                        .map_err(|refusal| anyhow::anyhow!(refusal))?;
                     // Custom non-standard volume types.
                     // Construct backend directly and persist without the standard SeaweedFS routine.
                     let backend = match spec.volume_type.as_str() {
@@ -709,11 +715,6 @@ impl VolumeService for StandardVolumeService {
                                         .to_string_lossy()
                                         .into_owned()
                                 });
-                            // A plain path only: no dot segment climbs out of
-                            // the storage root (zaru ITEM-1521, ITEM-1516).
-                            crate::domain::storage::check_plain_storage_path(&path).map_err(
-                                |e| anyhow::anyhow!("Volume '{}' is refused: {e}", spec.name),
-                            )?;
                             VolumeBackend::HostPath {
                                 path: PathBuf::from(path),
                             }
@@ -1431,6 +1432,56 @@ mod tests {
             VolumeBackend::HostPath {
                 path: PathBuf::from("/platform/data")
             }
+        );
+    }
+
+    /// zaru ITEM-1721: on a local single-tenant node that allows a host
+    /// path prefix, the tenant's hostPath volume under it is created, and
+    /// one outside it is refused by the same predicate deploy asks.
+    #[tokio::test]
+    async fn a_local_nodes_allowed_host_path_is_created_for_its_tenant() {
+        let (service, _repository, _tempdir) = create_local_host_test_service();
+        let service =
+            service.with_tenant_host_paths(crate::domain::agent::TenantHostPaths::allowed_under(
+                vec!["/home/owner/projects".to_string()],
+                Vec::new(),
+            ));
+        let inside = custom_volume_spec(
+            "hostPath",
+            serde_json::json!({ "path": "/home/owner/projects/app" }),
+        );
+        let volumes = service
+            .create_volumes_for_execution(
+                ExecutionId::new(),
+                TenantId::consumer(),
+                std::slice::from_ref(&inside),
+                "local_host",
+            )
+            .await
+            .expect("an allowed host path is created");
+        assert_eq!(
+            volumes[0].backend,
+            VolumeBackend::HostPath {
+                path: PathBuf::from("/home/owner/projects/app")
+            }
+        );
+
+        let outside =
+            custom_volume_spec("hostPath", serde_json::json!({ "path": "/aegis/volumes" }));
+        let refused = service
+            .create_volumes_for_execution(
+                ExecutionId::new(),
+                TenantId::consumer(),
+                std::slice::from_ref(&outside),
+                "local_host",
+            )
+            .await
+            .expect_err("a host path outside the allowed prefixes is refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("only the platform's own agents"),
+            "{refused}"
         );
     }
 

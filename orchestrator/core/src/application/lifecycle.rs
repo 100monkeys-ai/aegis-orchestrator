@@ -23,7 +23,9 @@
 
 use crate::application::agent::AgentLifecycleService;
 use crate::application::tenant_quota::TenantQuotaService;
-use crate::domain::agent::{Agent, AgentId, AgentManifest, AgentScope, ContextRefusal};
+use crate::domain::agent::{
+    Agent, AgentId, AgentManifest, AgentScope, ContextRefusal, TenantHostPaths,
+};
 use crate::domain::events::AgentLifecycleEvent;
 use crate::domain::iam::{IdentityKind, UserIdentity};
 use crate::domain::repository::AgentRepository;
@@ -41,6 +43,9 @@ pub struct StandardAgentLifecycleService {
     security_context_repo: Arc<dyn SecurityContextRepository>,
     /// Optional quota enforcement service (wired at composition root, ADR-056).
     quota_service: Option<Arc<TenantQuotaService>>,
+    /// The host paths a tenant's hostPath volume may name on this node:
+    /// none unless a local single-tenant node allows some (zaru ITEM-1721).
+    tenant_host_paths: TenantHostPaths,
 }
 
 impl StandardAgentLifecycleService {
@@ -54,7 +59,15 @@ impl StandardAgentLifecycleService {
             event_bus,
             security_context_repo,
             quota_service: None,
+            tenant_host_paths: TenantHostPaths::default(),
         }
+    }
+
+    /// Wire the node's allowance of tenant host paths (zaru ITEM-1721); the
+    /// same one the node's volume service holds.
+    pub fn with_tenant_host_paths(mut self, tenant_host_paths: TenantHostPaths) -> Self {
+        self.tenant_host_paths = tenant_host_paths;
+        self
     }
 
     /// Wire the quota enforcement service.
@@ -335,9 +348,11 @@ impl AgentLifecycleService for StandardAgentLifecycleService {
         caller: Option<&IdentityKind>,
     ) -> Result<AgentId> {
         // Validate manifest before deploying; a refusal is the caller's, 422
-        // (ITEM-65).
+        // (ITEM-65). Its volumes are held to the tenant's admission, so a
+        // tenant's hostPath or seal volume is refused here, not at the mount
+        // (zaru ITEM-1521).
         manifest
-            .validate()
+            .validate_for_tenant(tenant_id, &self.tenant_host_paths)
             .map_err(crate::domain::agent::ManifestRefusal)?;
         // AEGIS ADR-005 O4 and O5: refuse an agent whose declarations cannot do its work.
         crate::domain::tool_requirement::check(&manifest)?;
@@ -483,9 +498,10 @@ impl AgentLifecycleService for StandardAgentLifecycleService {
         caller: Option<&IdentityKind>,
     ) -> Result<()> {
         // The update is held to the manifest's own rules, its runtime's
-        // shape among them, as a create is (ITEM-65).
+        // shape and its volumes' admission among them, as a create is
+        // (ITEM-65, zaru ITEM-1521).
         manifest
-            .validate()
+            .validate_for_tenant(tenant_id, &self.tenant_host_paths)
             .map_err(crate::domain::agent::ManifestRefusal)?;
         // AEGIS ADR-005 O4 and O5: refuse an agent whose declarations cannot do its work.
         crate::domain::tool_requirement::check(&manifest)?;
@@ -1024,6 +1040,118 @@ spec:
             ));
         }
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+
+    fn declared_volume(
+        volume_type: &str,
+        config: serde_json::Value,
+    ) -> crate::domain::agent::VolumeSpec {
+        crate::domain::agent::VolumeSpec {
+            name: "data".to_string(),
+            storage_class: "persistent".to_string(),
+            volume_type: volume_type.to_string(),
+            provider: None,
+            config: Some(config),
+            mount_path: "/data".to_string(),
+            access_mode: "read-write".to_string(),
+            size_limit: "1Gi".to_string(),
+            ttl_hours: None,
+        }
+    }
+
+    /// zaru ITEM-1521: a tenant's hostPath or seal volume is refused on
+    /// create and on update, at deploy rather than only when an execution
+    /// mounts it, and nothing is saved or changed.
+    #[tokio::test]
+    async fn deploy_and_update_refuse_a_tenants_host_path_or_seal_volume() {
+        let (svc, _bus) = make_service();
+        let alice =
+            TenantId::for_consumer_user("alice").expect("valid per-user tenant id for alice");
+        let specs = [
+            declared_volume("hostPath", serde_json::json!({ "path": "/aegis/volumes" })),
+            declared_volume(
+                "seal",
+                serde_json::json!({
+                    "node_id": "another-node",
+                    "volume_id": "6f0c2a8e-3b1d-4c5e-9f7a-1b2c3d4e5f60",
+                }),
+            ),
+        ];
+        let mut complaints = Vec::new();
+
+        for spec in &specs {
+            let mut declaring = manifest("volume-agent", "1.0.0");
+            declaring.spec.volumes = vec![spec.clone()];
+            match svc
+                .deploy_agent_for_tenant(&alice, declaring, false, AgentScope::Tenant, None)
+                .await
+            {
+                Err(e) if e.to_string().contains("only the platform's own agents") => {}
+                other => complaints.push(format!(
+                    "create with a {} volume answered {other:?}",
+                    spec.volume_type
+                )),
+            }
+        }
+        if svc
+            .lookup_agent_for_tenant(&alice, "volume-agent")
+            .await
+            .expect("lookup ok")
+            .is_some()
+        {
+            complaints.push("a refused agent was saved".to_string());
+        }
+
+        let id = svc
+            .deploy_agent_for_tenant(
+                &alice,
+                manifest("volume-agent", "1.0.0"),
+                true,
+                AgentScope::Tenant,
+                None,
+            )
+            .await
+            .expect("an agent with no volume is deployed");
+        for spec in &specs {
+            let mut declaring = manifest("volume-agent", "1.0.1");
+            declaring.spec.volumes = vec![spec.clone()];
+            match svc.update_agent_for_tenant(&alice, id, declaring).await {
+                Err(e) if e.to_string().contains("only the platform's own agents") => {}
+                other => complaints.push(format!(
+                    "update to a {} volume answered {other:?}",
+                    spec.volume_type
+                )),
+            }
+        }
+        let kept = svc.get_agent_for_tenant(&alice, id).await.expect("get ok");
+        if !kept.manifest.spec.volumes.is_empty() {
+            complaints.push(format!(
+                "a refused update changed the deployed volumes to {:?}",
+                kept.manifest.spec.volumes
+            ));
+        }
+        assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+
+    /// The platform's own agents keep their hostPath volumes at deploy
+    /// (zaru ITEM-1521).
+    #[tokio::test]
+    async fn the_platform_deploys_an_agent_with_a_host_path_volume() {
+        let (svc, _bus) = make_service();
+        let mut declaring = manifest("platform-volume-agent", "1.0.0");
+        declaring.spec.volumes = vec![declared_volume(
+            "hostPath",
+            serde_json::json!({ "path": "/platform/data" }),
+        )];
+        svc.deploy_agent_for_tenant(
+            &TenantId::system(),
+            declaring,
+            false,
+            AgentScope::Global,
+            None,
+        )
+        .await
+        .expect("the platform's own agent declares a hostPath volume");
     }
 
     /// Trigger (n): at 1605 s, and at `max_retries: 1` with 900 s, the agent
